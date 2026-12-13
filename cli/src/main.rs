@@ -161,6 +161,9 @@ USAGE:
     gev --provider <name> \"…\"  ask via one provider, this once
     gev --model <id> \"…\"       ask with one model, this once
     gev --serve-ai               serve daemon asks (the daemon resolves config itself, uses its own proxy env; restart it to pick up new settings)
+    gev --session new \"…\"      ask in a new daemon-retained conversation (its id is printed on stderr)
+    gev --session <id> \"…\"     continue that conversation (daemon backend)
+    gev --close-session <id>   end a daemon-retained conversation
     gev open <path>            open in the editor
     gev new <path>             create and edit a new file
     gev model                  provider and model settings
@@ -231,6 +234,13 @@ fn run_invocation(
             }
             return daemon::serve().map_or_else(daemon::report_error, |()| 0);
         }
+        Some("--close-session") => {
+            if args.len() != 2 {
+                eprintln!("Usage: gev --close-session <session-id>");
+                return 2;
+            }
+            return daemon::close_session(&args[1].to_string_lossy());
+        }
         Some(action @ ("--update" | "--rollback")) => {
             if args.len() != 1 {
                 eprintln!("Usage: gev {action}");
@@ -284,8 +294,9 @@ fn text_args(args: &[OsString]) -> Vec<String> {
 //
 // The ask flags lead the question: `--log` (no
 // value), `--file <path>`, `--provider <name>`,
-// `--model <id>`, in any order, each at most
-// meaningful once (a repeat's last value wins).
+// `--model <id>`, `--session <id|new>`, in any
+// order, each at most meaningful once (a repeat's
+// last value wins).
 // The first non-flag token starts the question;
 // every remaining token joins it, and a `--` token
 // among them is a usage error — flags never appear
@@ -300,6 +311,11 @@ struct AskArgs {
     file: Option<String>,
     provider: Option<String>,
     model: Option<String>,
+    /// The PG4 session selection as given: `new`
+    /// (create a daemon-retained session) or a retained
+    /// session's id (resume it). `None` is the stateless
+    /// default.
+    session: Option<String>,
     /// The question tokens, when any were given.
     /// `None` — flags only, or no arguments at
     /// all — leaves the question to piped stdin.
@@ -362,6 +378,7 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
         file: None,
         provider: None,
         model: None,
+        session: None,
         question_tokens: None,
     };
     let mut i = 0;
@@ -372,12 +389,13 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
                 parsed.log = true;
                 i += 1;
             }
-            "--file" | "--provider" | "--model" => {
+            "--file" | "--provider" | "--model" | "--session" => {
                 // The error names the flag as a
                 // literal, not the borrowed token.
                 let flag: &'static str = match arg {
                     "--file" => "--file",
                     "--provider" => "--provider",
+                    "--session" => "--session",
                     _ => "--model",
                 };
                 let value = match args.get(i + 1) {
@@ -387,6 +405,7 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
                 match arg {
                     "--file" => parsed.file = Some(value),
                     "--provider" => parsed.provider = Some(value),
+                    "--session" => parsed.session = Some(value),
                     _ => parsed.model = Some(value),
                 }
                 i += 2;
@@ -1480,10 +1499,10 @@ fn ai_route(
     args: &[String],
     read_stdin: impl FnOnce() -> Result<Option<String>, i32>,
 ) -> i32 {
-    let (backend, args) = match args {
+    let (backend, backend_explicit, args) = match args {
         [flag, value, rest @ ..] if flag == "--backend" => match value.as_str() {
-            "embedded" => (daemon::Backend::Embedded, rest),
-            "daemon" => (daemon::Backend::Daemon, rest),
+            "embedded" => (daemon::Backend::Embedded, true, rest),
+            "daemon" => (daemon::Backend::Daemon, true, rest),
             _ => {
                 eprintln!("gev: --backend expects embedded or daemon");
                 return 2;
@@ -1493,7 +1512,7 @@ fn ai_route(
             eprintln!("gev: --backend expects embedded or daemon");
             return 2;
         }
-        _ => (daemon::Backend::Embedded, args),
+        _ => (daemon::Backend::Embedded, false, args),
     };
     if let Some(command) = parse_command_args(args) {
         if backend == daemon::Backend::Daemon {
@@ -1517,6 +1536,21 @@ fn ai_route(
             eprint!("{}", err.render());
             return 2;
         }
+    };
+    // PG4: retained sessions are a daemon feature, so
+    // `--session` selects the daemon backend — except
+    // against an explicit `--backend embedded`, which
+    // it contradicts (a usage error, never a silent
+    // choice between the two).
+    let backend = match (&parsed.session, backend, backend_explicit) {
+        (Some(_), daemon::Backend::Embedded, true) => {
+            eprintln!(
+                "gev: --session needs the AI daemon backend, not --backend embedded"
+            );
+            return 2;
+        }
+        (Some(_), _, _) => daemon::Backend::Daemon,
+        (None, backend, _) => backend,
     };
     if let Some(tokens) = &parsed.question_tokens {
         if let Some(input) = path_like_input(tokens) {
@@ -1558,6 +1592,7 @@ fn ai_route(
         },
         log: parsed.log,
         backend,
+        session: parsed.session,
     })
 }
 
@@ -5097,6 +5132,10 @@ struct AskSpec {
     selection: Selection,
     log: bool,
     backend: daemon::Backend,
+    /// The PG4 session selection as given on the
+    /// command line (`new` or a session id); `None`
+    /// is the stateless default.
+    session: Option<String>,
 }
 
 fn ask(spec: &AskSpec) -> i32 {
@@ -5135,6 +5174,13 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
             return 1;
         }
         let log_dir_cfg = AiProviders::load_from(&ai_path).log_dir;
+        let session = spec.session.as_ref().map(|value| {
+            if value == "new" {
+                daemon::SessionSel::create()
+            } else {
+                daemon::SessionSel::resume(value.clone())
+            }
+        });
         daemon::ask(
             &turn,
             &spec.selection,
@@ -5142,6 +5188,7 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
             &ai_path,
             spec.log,
             log_dir_cfg.as_deref(),
+            session,
         )
     } else {
         let (cfg, store, log_dir_cfg) = match prepare_for_backend(

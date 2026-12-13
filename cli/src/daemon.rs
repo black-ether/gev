@@ -12,7 +12,7 @@
 //! does not affect an already-running daemon — restart it to pick up
 //! new network settings.
 //!
-//! # Lifecycle protocol (version 4)
+//! # Lifecycle protocol (version 5)
 //!
 //! Consumer completion, execution release, and session
 //! closure are three distinct, separately observable
@@ -76,6 +76,80 @@
 //! turn-ended consumed = completion, the driver
 //! worker-wait returning = release, logger drop =
 //! closure.
+//!
+//! # Persistent sessions (PG4, version 5)
+//!
+//! The default stays stateless: a request with no
+//! `session` field is the one-shot lifecycle above,
+//! unchanged. Persistence is an explicitly selected
+//! per-session property of daemon asks:
+//!
+//! - **Retention.** A request with `session.create`
+//!   mints a session the daemon retains — session and
+//!   logger, keyed by the session id — after the
+//!   connection ends, once at least one turn has been
+//!   committed (a create whose first turn is refused
+//!   before commit retains nothing). The daemon-issued
+//!   id is reported to the client as a diagnostic
+//!   before dispatch. Retention is in-memory, across
+//!   client invocations while the daemon lives; it is
+//!   not durable storage. At most 64 sessions are
+//!   retained; creation beyond the cap is refused.
+//! - **Resume.** A request with `session.id` names the
+//!   retained session: the daemon takes it out of the
+//!   store for the turn and hands it back on every exit
+//!   path after the worker has been waited on, so its
+//!   history, turn sequence (never reused), and logger
+//!   continue. A resume sends only the new question and
+//!   a fresh document snapshot — documents are per-turn
+//!   data, never retained state. Resuming an unknown,
+//!   expired, or closed id refuses before dispatch
+//!   (`Failed` -> `Finished` -> `Released`, no provider
+//!   request, nothing created). Sessions are isolated:
+//!   a request names at most one session and can
+//!   observe only its history.
+//! - **Expiry.** A retained session expires 1800 s
+//!   after its last turn's release (overridable at
+//!   daemon startup with `GEV_SESSION_TTL_SECS`).
+//!   Expiry is decided at lookup — a resume naming an
+//!   expired id reaps it and refuses — and expired idle
+//!   sessions are also reaped opportunistically as new
+//!   connections are admitted. Reaping drops the
+//!   session and its logger (`session_end` last,
+//!   exactly once).
+//! - **Explicit closure.** A `{ "version": 5,
+//!   "close_session": "<id>" }` frame (no turn, no
+//!   envelope) drops the named retained session and is
+//!   answered `{ "closed_session": "<id>" }`; an
+//!   unknown or expired id is answered
+//!   `{ "error": … }` and changes nothing beyond
+//!   reaping that expired entry. Close connections are
+//!   admitted under the same execution slot as asks.
+//! - **Execution and drain.** The global single
+//!   execution slot is unchanged: one turn at a time
+//!   daemon-wide, so a second connection of any kind
+//!   is `Busy` while a turn is in flight. Turns remain
+//!   connection-bound — disconnect cancels the
+//!   in-flight turn exactly as one-shot, with the same
+//!   transport termination. A cancelled or failed
+//!   turn's effect on retained history is the shared
+//!   session semantics (the editor's): partial answer
+//!   text keeps the user message and the partial
+//!   assistant entry; no answer text pops the pending
+//!   user message; a provider error leaves the
+//!   dangling user message. For a persistent
+//!   connection, `Released` keeps its order and its
+//!   per-connection meaning (worker terminated,
+//!   transport terminated, this turn's log records
+//!   written, permit dropped) except that the driver
+//!   is handed back to the store rather than dropped:
+//!   the session does not end, and `session_end` is
+//!   deferred to closure, expiry, or daemon shutdown.
+//!   Daemon shutdown drops the store with `serve()`'s
+//!   frame; the daemon has no signal handling, so a
+//!   killed daemon does not guarantee `session_end`
+//!   for retained sessions — the same guarantee scope
+//!   one-shot in-flight turns have.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "daemon/unix.rs"]
@@ -84,15 +158,17 @@ mod local;
 #[path = "daemon/windows.rs"]
 mod local;
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gev_ai::ailog::{new_session_id, sha256_hex, TargetInfo};
 use gev_ai::client::{AiConfig, AiProviders, AuthMethod};
 use gev_ai::retrieval::{HostDocument, SectionEntry};
+use gev_ai::session::Session;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::session_driver::{Driver, Event, LogSetting, Output, TURN_TIMEOUT};
@@ -115,8 +191,13 @@ use crate::{Selection, Turn};
 /// not deserialize `Released`, so the bump keeps stale
 /// combinations refusing cleanly at admission and at
 /// the request-frame check, per the G3 rule that a
-/// schema change bumps the version.
-const VERSION: u16 = 4;
+/// schema change bumps the version. 5 adds the
+/// request's optional `session` selection and the
+/// close frame (PG4 persistent sessions): a version-4
+/// client could not express either, and a version-4
+/// daemon would deny the new field, so stale
+/// combinations refuse cleanly the same way.
+const VERSION: u16 = 5;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSY: &str = "the AI daemon is busy with another session";
@@ -152,6 +233,84 @@ struct Request {
     document: Document,
     assembly: Option<Assembly>,
     logging: LogSetting,
+    /// The PG4 session selection: absent = the
+    /// stateless one-shot default; present = create or
+    /// resume a daemon-retained session.
+    session: Option<SessionSel>,
+}
+
+/// A request's session selection (PG4). Exactly one of
+/// the two shapes is valid: `create` with no `id`
+/// (mint and retain a new session), or an `id` with
+/// `create` false (resume the retained session of that
+/// id). Any other combination is refused before
+/// dispatch.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SessionSel {
+    pub(crate) create: bool,
+    pub(crate) id: Option<String>,
+}
+
+impl SessionSel {
+    pub(crate) fn create() -> Self {
+        Self {
+            create: true,
+            id: None,
+        }
+    }
+
+    pub(crate) fn resume(id: String) -> Self {
+        Self {
+            create: false,
+            id: Some(id),
+        }
+    }
+}
+
+/// A session the daemon retains between connections
+/// (PG4): the executing session itself — history, turn
+/// sequence, logger — plus when its last turn released,
+/// which the idle TTL is measured from.
+struct RetainedSession {
+    session: Session,
+    last_used: Instant,
+}
+
+impl RetainedSession {
+    fn expired(&self, ttl: Duration) -> bool {
+        self.last_used.elapsed() > ttl
+    }
+}
+
+/// The daemon's retained sessions, keyed by session id.
+/// The global execution slot serializes turns, so the
+/// lock is never contended across a turn: a session is
+/// taken out for its turn's duration and handed back
+/// before the permit drops.
+type SessionStore = Mutex<HashMap<String, RetainedSession>>;
+
+const MAX_RETAINED_SESSIONS: usize = 64;
+const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(1800);
+
+/// The idle TTL for retained sessions: the
+/// `GEV_SESSION_TTL_SECS` startup override when it
+/// parses as a positive integer, else the default.
+fn session_ttl() -> Duration {
+    match std::env::var("GEV_SESSION_TTL_SECS") {
+        Ok(text) => match text.parse::<u64>() {
+            Ok(secs) if secs > 0 => Duration::from_secs(secs),
+            _ => DEFAULT_SESSION_TTL,
+        },
+        Err(_) => DEFAULT_SESSION_TTL,
+    }
+}
+
+/// Drop every expired retained session (closure
+/// semantics: each drop writes its `session_end`).
+fn sweep_expired(store: &SessionStore, ttl: Duration) {
+    let mut map = store.lock().unwrap();
+    map.retain(|_, retained| !retained.expired(ttl));
 }
 
 /// The document acquisition outputs the executing runtime needs to
@@ -287,8 +446,10 @@ pub(crate) fn ask(
     ai_path: &Path,
     log: bool,
     log_dir: Option<&str>,
+    session: Option<SessionSel>,
 ) -> Result<String, i32> {
-    ask_over_ipc(turn, selection, system_prompt, ai_path, log, log_dir).map_err(report_error)?
+    ask_over_ipc(turn, selection, system_prompt, ai_path, log, log_dir, session)
+        .map_err(report_error)?
 }
 
 fn ask_over_ipc(
@@ -298,6 +459,7 @@ fn ask_over_ipc(
     ai_path: &Path,
     log: bool,
     log_dir: Option<&str>,
+    session: Option<SessionSel>,
 ) -> io::Result<Result<String, i32>> {
     let mut stream = local::connect(&endpoint_key(&config_root(ai_path)?)).map_err(|error| {
         io::Error::new(
@@ -318,7 +480,7 @@ fn ask_over_ipc(
         eprintln!("gev: --log: {error} — asking without logging");
         LogSetting::Off
     });
-    let request = request_from_turn(turn, selection, system_prompt, logging);
+    let request = request_from_turn(turn, selection, system_prompt, logging, session);
     write_frame(&mut stream, &request)?;
     stream.set_read_timeout(Some(TURN_TIMEOUT + IO_TIMEOUT))?;
     let mut output = Output::default();
@@ -326,7 +488,7 @@ fn ask_over_ipc(
     // Consumer completion (`Finished`) decides the
     // outcome; execution release (`Released`) is then
     // observed with a bounded wait before returning
-    // (protocol v4 lifecycle, module doc). EOF or
+    // (protocol v5 lifecycle, module doc). EOF or
     // timeout without `Released` after `Finished` is
     // release-unobserved — the decided outcome still
     // returns, never hanging for the turn timeout —
@@ -386,6 +548,7 @@ fn request_from_turn(
     selection: &Selection,
     system_prompt: &str,
     logging: LogSetting,
+    session: Option<SessionSel>,
 ) -> Request {
     Request {
         version: VERSION,
@@ -412,6 +575,54 @@ fn request_from_turn(
             outline_text: crate::render_outline_text(&doc.tree),
         }),
         logging,
+        session,
+    }
+}
+
+/// Explicitly close a daemon-retained session (PG4):
+/// connect like an ask, send the close frame, and
+/// report the daemon's answer. The outcome is reported
+/// on stderr; the exit code is the result.
+pub(crate) fn close_session(id: &str) -> i32 {
+    match close_session_over_ipc(id) {
+        Ok(()) => {
+            eprintln!("gev: session {id} closed");
+            0
+        }
+        Err(error) => report_error(error),
+    }
+}
+
+fn close_session_over_ipc(id: &str) -> io::Result<()> {
+    let ai_path = gev_ai::paths::config_file_path_with(&crate::env_get, "ai.toml")
+        .ok_or_else(|| invalid("no AI configuration root"))?;
+    let mut stream =
+        local::connect(&endpoint_key(&config_root(&ai_path)?)).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "could not connect ({error}). Start `gev --serve-ai` under the same config root"
+                ),
+            )
+        })?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    match read_frame(&mut stream)? {
+        Admission::Ready { version: VERSION } => {}
+        Admission::Ready { .. } => return Err(invalid("incompatible AI daemon protocol version")),
+        Admission::Busy => return Err(io::Error::new(io::ErrorKind::WouldBlock, BUSY)),
+    }
+    write_frame(
+        &mut stream,
+        &serde_json::json!({ "version": VERSION, "close_session": id }),
+    )?;
+    let reply: serde_json::Value = read_frame(&mut stream)?;
+    if reply.get("closed_session").and_then(serde_json::Value::as_str) == Some(id) {
+        return Ok(());
+    }
+    match reply.get("error").and_then(serde_json::Value::as_str) {
+        Some(reason) => Err(invalid(reason)),
+        None => Err(invalid("unexpected AI daemon reply to a session close")),
     }
 }
 
@@ -422,6 +633,12 @@ pub(crate) fn serve() -> io::Result<()> {
     let mut listener = local::Listener::bind(&endpoint_key(&root))?;
     let root = Arc::new(root);
     let busy = Arc::new(AtomicBool::new(false));
+    // Retained sessions (PG4) live and die with the
+    // daemon: the store drops with this frame, which
+    // ends every retained session (each logger's drop
+    // writes its `session_end`).
+    let store = Arc::new(SessionStore::default());
+    let ttl = session_ttl();
     println!("gev: AI daemon ready");
     io::stdout().flush()?;
     loop {
@@ -433,8 +650,9 @@ pub(crate) fn serve() -> io::Result<()> {
         }
         let permit = Permit(Arc::clone(&busy));
         let root = Arc::clone(&root);
+        let store = Arc::clone(&store);
         std::thread::spawn(move || {
-            let _ = serve_client(stream, &root, permit);
+            let _ = serve_client(stream, &root, permit, &store, ttl);
         });
     }
 }
@@ -588,17 +806,83 @@ fn refuse_before_dispatch(
     failed.and(finished)
 }
 
-fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::Result<()> {
+/// How a connection's turn relates to the retained
+/// session store (PG4): the stateless default, a
+/// creation, or a resume.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    OneShot,
+    Create,
+    Resume,
+}
+
+/// Answer a close frame (PG4): drop the named retained
+/// session — closure, so its `session_end` is written
+/// by the logger drop before the acknowledgement is
+/// sent — and report the outcome as a bare JSON frame
+/// (a close is not a turn and carries no event
+/// envelope). An expired entry is reaped the same way
+/// and reported as unknown; an unknown id changes
+/// nothing.
+fn close_retained(
+    stream: &mut local::Stream,
+    store: &SessionStore,
+    ttl: Duration,
+    id_value: &serde_json::Value,
+    permit: Permit,
+) -> io::Result<()> {
+    let Some(id) = id_value.as_str() else {
+        let _ = write_frame(
+            stream,
+            &serde_json::json!({ "error": "invalid AI daemon close request" }),
+        );
+        drop(permit);
+        return Ok(());
+    };
+    let removed = {
+        let mut map = store.lock().unwrap();
+        match map.remove(id) {
+            Some(retained) if !retained.expired(ttl) => Some(retained),
+            Some(retained) => {
+                drop(retained);
+                None
+            }
+            None => None,
+        }
+    };
+    let reply = match removed {
+        Some(retained) => {
+            drop(retained);
+            serde_json::json!({ "closed_session": id })
+        }
+        None => serde_json::json!({
+            "error": format!("no retained session '{id}' (unknown, expired, or already closed)")
+        }),
+    };
+    let result = write_frame(stream, &reply);
+    drop(permit);
+    result
+}
+
+fn serve_client(
+    mut stream: local::Stream,
+    root: &Path,
+    permit: Permit,
+    store: &SessionStore,
+    ttl: Duration,
+) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     write_frame(&mut stream, &Admission::Ready { version: VERSION })?;
-    // The connection's session identity is minted here,
-    // before the executing session exists — refusal
-    // events precede driver construction — and the
-    // driver adopts it below, so every event and the
-    // session log name the same session (PG3).
-    let session_id = new_session_id();
-    let mut events = EventSequence::new(session_id);
+    // A provisional session identity for the refusals
+    // that precede session setup (stale version,
+    // unparseable request): an ephemeral id, minted
+    // here before the executing session exists, as
+    // one-shot connections have always done (PG3). A
+    // create or resume replaces it below with the
+    // retained session's own identity before any frame
+    // is written.
+    let mut events = EventSequence::new(new_session_id());
     // The version is checked on the raw frame before deserializing,
     // so a stale client's request is refused cleanly (a Failed
     // event), never silently misread: serde would otherwise ignore
@@ -614,6 +898,12 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
             "incompatible AI daemon protocol version".into(),
         );
     }
+    // The close frame (PG4) is a control frame, not a
+    // turn: it is distinguished by its field at this
+    // same pre-check, before request deserialization.
+    if let Some(id) = value.get("close_session") {
+        return close_retained(&mut stream, store, ttl, id, permit);
+    }
     let request: Request = match serde_json::from_value(value) {
         Ok(request) => request,
         Err(error) => {
@@ -625,9 +915,86 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
             );
         }
     };
+    // Expiry is reaped opportunistically as connections
+    // are admitted, as well as at lookup (PG4).
+    sweep_expired(store, ttl);
+    // Session setup (PG4): pick the mode, and for a
+    // resume take the retained session out of the
+    // store. From here the connection's events carry
+    // the retained session's own identity, so later
+    // refusals name that session and its next turn,
+    // exactly as one-shot refusals name the would-be
+    // turn.
+    let mut mode = Mode::OneShot;
+    let mut taken: Option<RetainedSession> = None;
+    match &request.session {
+        None => {}
+        Some(sel) if sel.create && sel.id.is_none() => {
+            events = EventSequence::new(new_session_id());
+            if store.lock().unwrap().len() >= MAX_RETAINED_SESSIONS {
+                return refuse_before_dispatch(
+                    &mut stream,
+                    &mut events,
+                    permit,
+                    "too many retained sessions; close one or let some expire first".into(),
+                );
+            }
+            mode = Mode::Create;
+        }
+        Some(sel) if !sel.create && sel.id.is_some() => {
+            let id = sel.id.as_deref().unwrap();
+            events = EventSequence::new(id.to_string());
+            let mut map = store.lock().unwrap();
+            match map.remove(id) {
+                None => {
+                    return refuse_before_dispatch(
+                        &mut stream,
+                        &mut events,
+                        permit,
+                        format!(
+                            "no retained session '{id}' (unknown, expired, or already closed)"
+                        ),
+                    );
+                }
+                Some(retained) if retained.expired(ttl) => {
+                    events.turn_id = retained.session.next_turn_id();
+                    drop(map);
+                    // Reaping is closure: the drop writes
+                    // the session's `session_end`.
+                    drop(retained);
+                    return refuse_before_dispatch(
+                        &mut stream,
+                        &mut events,
+                        permit,
+                        format!("session '{id}' has expired"),
+                    );
+                }
+                Some(retained) => {
+                    events.turn_id = retained.session.next_turn_id();
+                    taken = Some(retained);
+                    mode = Mode::Resume;
+                }
+            }
+        }
+        Some(_) => {
+            return refuse_before_dispatch(
+                &mut stream,
+                &mut events,
+                permit,
+                "invalid session selection".into(),
+            );
+        }
+    }
     let cfg = match resolve(root, &request) {
         Ok(cfg) => cfg,
         Err(reason) => {
+            // A resolution refusal commits nothing; a
+            // taken session goes back to the store
+            // exactly as it was (PG4 hand-back).
+            if let Some(retained) = taken {
+                let key = retained.session.id().to_string();
+                store.lock().unwrap().insert(key, retained);
+            }
             return refuse_before_dispatch(&mut stream, &mut events, permit, reason);
         }
     };
@@ -664,7 +1031,25 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
             }
         });
         let resolved = cfg.clone();
-        let mut driver = Driver::new_with_id(cfg, None, &request.system_prompt, events.session_id.clone());
+        // A resumed turn runs the retained session
+        // itself — its identity, history, turn sequence
+        // and logger continue — under this connection's
+        // freshly resolved configuration. A one-shot or
+        // created turn mints a fresh session adopting
+        // the connection's identity, as before (PG3).
+        let mut taken_last_used = None;
+        let mut driver = match taken {
+            Some(retained) => {
+                taken_last_used = Some(retained.last_used);
+                Driver::from_session(retained.session, cfg, None, &request.system_prompt)
+            }
+            None => Driver::new_with_id(
+                cfg,
+                None,
+                &request.system_prompt,
+                events.session_id.clone(),
+            ),
+        };
         // The executing session adopted the connection's
         // identity; its turn identity is the one the
         // pre-driver events already carried.
@@ -672,6 +1057,7 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
         let mut send_error = None;
         let mut timed_out = false;
         let mut refused = false;
+        let mut drove = false;
         // Dispatch-time freshness (E2 placement): the recheck runs
         // here — after assembly, control-thread setup, and driver
         // construction, immediately before drive — and the asking
@@ -680,15 +1066,26 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
         // verified resolution's own.
         match recheck_fresh(root, &request, &resolved) {
             Ok(()) => {
-                send_error = events
-                    .write(
+                let mut written = events.write(
+                    &mut stream,
+                    Event::Diagnostic(format!(
+                        "gev: asking {} ({})…",
+                        resolved.provider_name, resolved.model
+                    )),
+                );
+                // A created session's daemon-issued id
+                // is reported before dispatch, on the
+                // diagnostic channel (stderr at the
+                // client; stdout stays answer-only). If
+                // the first turn never commits, nothing
+                // is retained under the id (PG4).
+                if written.is_ok() && mode == Mode::Create {
+                    written = events.write(
                         &mut stream,
-                        Event::Diagnostic(format!(
-                            "gev: asking {} ({})…",
-                            resolved.provider_name, resolved.model
-                        )),
-                    )
-                    .err();
+                        Event::Diagnostic(format!("gev: session {}", events.session_id)),
+                    );
+                }
+                send_error = written.err();
             }
             Err(reason) => {
                 refused = true;
@@ -696,6 +1093,7 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
             }
         }
         if !refused && send_error.is_none() {
+            drove = true;
             driver.drive(
                 &request.question,
                 initial_message,
@@ -734,8 +1132,38 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
         // returning: the stream drops and the consumer
         // observes EOF after `Released` (lagging by the
         // watcher's <=100 ms poll).
+        //
+        // For a retained session (PG4) the drop is a
+        // hand-back instead: after the same worker wait,
+        // the session returns to the store — its log
+        // stays open and `session_end` is deferred to
+        // closure, expiry, or daemon shutdown — and the
+        // rest of the order is unchanged. A created
+        // session whose turn never committed is dropped
+        // like a one-shot; nothing is retained under its
+        // id. Hand-back never depends on `Finished` or
+        // `Released` delivery.
         driver.wait_for_worker();
-        drop(driver);
+        match mode {
+            Mode::OneShot => drop(driver),
+            Mode::Create if driver.committed_turns() == 0 => drop(driver),
+            _ => {
+                let session = driver.into_session();
+                let key = session.id().to_string();
+                let last_used = if drove {
+                    Instant::now()
+                } else {
+                    taken_last_used.unwrap_or_else(Instant::now)
+                };
+                store.lock().unwrap().insert(
+                    key,
+                    RetainedSession {
+                        session,
+                        last_used,
+                    },
+                );
+            }
+        }
         drop(permit);
         if finished.is_ok() {
             // Best-effort: a disconnect or write error
@@ -788,7 +1216,7 @@ mod tests {
         use gev_ai::client::ContextPolicy;
         let doc = crate::SnapshotDoc::from_piped("fn alpha() {\n    alpha_body_marker\n}\n");
         let turn = Turn::with_doc("explain alpha", doc);
-        let request = request_from_turn(&turn, &Selection::NONE, "host prompt", LogSetting::Off);
+        let request = request_from_turn(&turn, &Selection::NONE, "host prompt", LogSetting::Off, None);
         for policy in [
             ContextPolicy::View,
             ContextPolicy::Folded,
@@ -803,7 +1231,7 @@ mod tests {
             );
         }
         let bare = Turn::bare("ordinary question");
-        let request = request_from_turn(&bare, &Selection::NONE, "host prompt", LogSetting::Off);
+        let request = request_from_turn(&bare, &Selection::NONE, "host prompt", LogSetting::Off, None);
         let cfg = AiConfig::default();
         assert_eq!(assemble_first_message(&request, &cfg), "ordinary question");
     }
@@ -829,7 +1257,7 @@ mod tests {
         assert!(serde_json::from_value::<Request>(v1).is_err());
         // An unknown field on an otherwise current shape is denied too.
         let mut v2 = serde_json::to_value(
-            request_from_turn(&Turn::bare("q"), &Selection::NONE, "", LogSetting::Off),
+            request_from_turn(&Turn::bare("q"), &Selection::NONE, "", LogSetting::Off, None),
         )
         .unwrap();
         v2.as_object_mut().unwrap().insert("surprise".into(), 1.into());
@@ -843,6 +1271,7 @@ mod tests {
             &Selection::NONE,
             "HOST PROMPT PIN",
             LogSetting::Off,
+            None,
         );
         assert_eq!(request.system_prompt, "HOST PROMPT PIN");
         assert_eq!(request.version, VERSION);
@@ -874,6 +1303,7 @@ mod tests {
             &Selection::NONE,
             "",
             LogSetting::Off,
+            None,
         );
         let resolved = resolve(&root, &request).expect("initial resolution");
         assert!(recheck_fresh(&root, &request, &resolved).is_ok());
@@ -893,5 +1323,69 @@ mod tests {
                 .unwrap();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         }
+    }
+
+    #[test]
+    fn session_selection_shapes_round_trip_and_reject_unknown_fields() {
+        // PG4: the request's session field is absent for
+        // the stateless default, and otherwise exactly
+        // the create or resume shape.
+        let bare = request_from_turn(&Turn::bare("q"), &Selection::NONE, "", LogSetting::Off, None);
+        let value = serde_json::to_value(&bare).unwrap();
+        assert_eq!(value["session"], serde_json::Value::Null);
+        let create = request_from_turn(
+            &Turn::bare("q"),
+            &Selection::NONE,
+            "",
+            LogSetting::Off,
+            Some(SessionSel::create()),
+        );
+        let value = serde_json::to_value(&create).unwrap();
+        assert_eq!(value["session"], serde_json::json!({"create": true, "id": null}));
+        let parsed: Request = serde_json::from_value(value).unwrap();
+        assert!(parsed.session.is_some_and(|sel| sel.create && sel.id.is_none()));
+        let resume = request_from_turn(
+            &Turn::bare("q"),
+            &Selection::NONE,
+            "",
+            LogSetting::Off,
+            Some(SessionSel::resume("sess-x".into())),
+        );
+        let value = serde_json::to_value(&resume).unwrap();
+        assert_eq!(
+            value["session"],
+            serde_json::json!({"create": false, "id": "sess-x"})
+        );
+        // An unknown field inside the selection is denied.
+        let mut bad = serde_json::to_value(&bare).unwrap();
+        bad["session"] = serde_json::json!({"create": true, "id": null, "extra": 1});
+        assert!(serde_json::from_value::<Request>(bad).is_err());
+    }
+
+    #[test]
+    fn retained_session_expiry_and_sweep() {
+        // PG4: expiry is measured from the last turn's
+        // release; the sweep drops exactly the expired
+        // entries.
+        let store = SessionStore::default();
+        let old = RetainedSession {
+            session: Session::with_id("sess-old".into()),
+            last_used: Instant::now() - Duration::from_secs(120),
+        };
+        let fresh = RetainedSession {
+            session: Session::with_id("sess-fresh".into()),
+            last_used: Instant::now(),
+        };
+        assert!(old.expired(Duration::from_secs(60)));
+        assert!(!fresh.expired(Duration::from_secs(60)));
+        {
+            let mut map = store.lock().unwrap();
+            map.insert("sess-old".into(), old);
+            map.insert("sess-fresh".into(), fresh);
+        }
+        sweep_expired(&store, Duration::from_secs(60));
+        let map = store.lock().unwrap();
+        assert!(!map.contains_key("sess-old"));
+        assert!(map.contains_key("sess-fresh"));
     }
 }
