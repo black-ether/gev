@@ -249,6 +249,66 @@
 //!   first and reads the reply or the event stream.
 //!   The main endpoint's admission, `Busy` behavior,
 //!   and close handling are unchanged.
+//!
+//! Process lifecycle (PG6) is a management layer over
+//! the same daemon — no second runtime, no wire
+//! change to any existing frame (the protocol version
+//! stays 7):
+//!
+//! - **Metadata.** After both endpoints are bound and
+//!   before readiness is announced, the daemon writes
+//!   `daemon.json` in its configuration root
+//!   (atomically, temp + rename): pid, a freshly minted
+//!   instance id, start time (Unix seconds), protocol
+//!   version, config root. Process identification is
+//!   the tuple (pid, instance, config root) — a pid
+//!   alone is never trusted; metadata whose daemon
+//!   does not answer on the control endpoint, or whose
+//!   pid is dead, is stale and is reported and removed
+//!   as such, never reported as running.
+//! - **Background start.** `gev daemon start` spawns
+//!   this same binary with `--serve-ai`, stdin from
+//!   null, stdout/stderr appended to `daemon.log` in
+//!   the config root (operational diagnostics only —
+//!   AI session logs are separate — and a regular
+//!   file, so the daemon can never block on an
+//!   abandoned terminal or an unread pipe), inheriting
+//!   the invoking environment. Unix children call
+//!   `setsid()` (new session, no controlling terminal);
+//!   Windows children are created with
+//!   `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`.
+//!   Start returns only after the control endpoint
+//!   answers a status request naming the instance the
+//!   child wrote to the metadata (bounded, 10 s); a
+//!   daemon already answering for the root is a
+//!   duplicate refusal, and a child that exits first
+//!   is a startup failure reported with the log tail.
+//! - **Status.** A `{ "version": 7, "daemon_status":
+//!   true }` control frame, answered with pid,
+//!   instance, uptime (daemon-measured), protocol
+//!   version, config root and whether the execution
+//!   permit is occupied — served on the never-Busy
+//!   control endpoint, so status works during an
+//!   execution. No session/execution listings.
+//! - **Shutdown.** A `{ "version": 7,
+//!   "daemon_shutdown": true }` control frame. While
+//!   an execution holds the permit it REFUSES —
+//!   an active execution is never terminated by a
+//!   stop. When idle it replies first, naming the
+//!   retained-session and uncollected-execution counts
+//!   it is about to discard (an explicit stop never
+//!   discards silently), then drains the session
+//!   store (each session removed before its drop, so
+//!   `session_end` is written exactly once), drops the
+//!   registry, removes the metadata, logs the shutdown
+//!   and exits 0. Shutdown is claimed exactly once;
+//!   connections accepted after the claim are answered
+//!   `Busy` and never dispatched. `gev daemon stop`
+//!   is bounded (10 s) and confirms the endpoint and
+//!   pid are gone before reporting stopped.
+//! - **Foreground preserved.** `gev --serve-ai` is
+//!   the same `serve()` under the same contracts;
+//!   nothing starts the daemon automatically.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "daemon/unix.rs"]
@@ -721,6 +781,538 @@ fn control_endpoint_key(root: &Path) -> String {
     sha256_hex(&bytes)[..24].to_string()
 }
 
+// ---------------------------------------------------------------------
+// PG6: daemon process lifecycle (contracts L1–L8 in
+// tasks/2026-12-13-pg6-daemon-lifecycle.md)
+// ---------------------------------------------------------------------
+
+/// Shared daemon state for the PG6 lifecycle
+/// operations: identity, start instant, the execution
+/// permit flag (shared with `serve()`'s admission),
+/// and the exactly-once shutdown claim.
+struct DaemonState {
+    pid: u32,
+    instance: String,
+    started: Instant,
+    started_unix: u64,
+    root: PathBuf,
+    busy: Arc<AtomicBool>,
+    shutdown_claimed: AtomicBool,
+}
+
+impl DaemonState {
+    fn status(&self) -> DaemonStatus {
+        DaemonStatus {
+            pid: self.pid,
+            instance: self.instance.clone(),
+            uptime_secs: self.started.elapsed().as_secs(),
+            version: VERSION,
+            config_root: self.root.to_string_lossy().into_owned(),
+            busy: self.busy.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// The status a live daemon reports about itself
+/// (L4), also the shape persisted in the metadata
+/// file in part (L1).
+#[derive(Clone, Serialize, Deserialize)]
+struct DaemonStatus {
+    pid: u32,
+    instance: String,
+    uptime_secs: u64,
+    version: u16,
+    config_root: String,
+    busy: bool,
+}
+
+/// The on-disk process metadata (L1): written by the
+/// daemon itself after both endpoints are bound.
+#[derive(Clone, Serialize, Deserialize)]
+struct DaemonMetadata {
+    pid: u32,
+    instance: String,
+    started_unix: u64,
+    version: u16,
+    config_root: String,
+}
+
+fn metadata_path(root: &Path) -> PathBuf {
+    root.join("daemon.json")
+}
+
+fn log_path(root: &Path) -> PathBuf {
+    root.join("daemon.log")
+}
+
+fn write_metadata(root: &Path, metadata: &DaemonMetadata) -> io::Result<()> {
+    let temp = root.join(format!(".daemon.json.tmp-{}", metadata.pid));
+    std::fs::write(&temp, serde_json::to_vec_pretty(metadata)?)?;
+    std::fs::rename(&temp, metadata_path(root))
+}
+
+fn read_metadata(root: &Path) -> Option<DaemonMetadata> {
+    let bytes = std::fs::read(metadata_path(root)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn remove_metadata(root: &Path) {
+    let _ = std::fs::remove_file(metadata_path(root));
+}
+
+/// Is `pid` a live process? Used only together with
+/// the instance id and the control endpoint (L1) —
+/// never as identification on its own.
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: signal 0 performs error checking only.
+    (unsafe { libc::kill(pid as libc::pid_t, 0) } == 0)
+        || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    use std::os::windows::io::AsRawHandle as _;
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: a read-only process query with an owned
+    // result handle, closed on drop.
+    let handle = unsafe {
+        windows_sys::Win32::System::Threading::OpenProcess(
+            windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        return false;
+    }
+    let owned = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) };
+    drop(owned);
+    true
+}
+
+#[cfg(not(any(unix, windows)))]
+fn pid_alive(_pid: u32) -> bool {
+    false
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The config root the lifecycle commands operate on
+/// (the same resolution `serve()` uses), when it can
+/// be resolved and exists.
+fn lifecycle_root() -> Option<PathBuf> {
+    let path = gev_ai::paths::config_file_path_with(&crate::env_get, "ai.toml")?;
+    config_root(&path).ok()
+}
+
+/// Connect to the control endpoint for an explicit
+/// root (the lifecycle commands' form of
+/// `connect_control`).
+fn connect_control_for(root: &Path) -> io::Result<local::Stream> {
+    #[allow(unused_mut)] // Windows stores the timeouts on this handle wrapper.
+    let mut stream = local::connect(&control_endpoint_key(root))?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    Ok(stream)
+}
+
+/// What a status query to the control endpoint found
+/// (L1/L4).
+enum DaemonQuery {
+    Running(DaemonStatus),
+    /// A daemon answers the endpoint but predates the
+    /// PG6 status operation.
+    OldDaemon,
+    NotRunning,
+}
+
+fn query_status(root: &Path) -> DaemonQuery {
+    let Ok(mut stream) = connect_control_for(root) else {
+        return DaemonQuery::NotRunning;
+    };
+    let frame = serde_json::json!({ "version": VERSION, "daemon_status": true });
+    if write_frame(&mut stream, &frame).is_err() {
+        return DaemonQuery::NotRunning;
+    }
+    let reply: serde_json::Value = match read_frame(&mut stream) {
+        Ok(reply) => reply,
+        Err(_) => return DaemonQuery::NotRunning,
+    };
+    if let Some(status) = reply.get("status") {
+        if let Ok(status) = serde_json::from_value::<DaemonStatus>(status.clone()) {
+            return DaemonQuery::Running(status);
+        }
+    }
+    if reply.get("error").and_then(serde_json::Value::as_str)
+        == Some("invalid AI daemon control request")
+    {
+        return DaemonQuery::OldDaemon;
+    }
+    DaemonQuery::NotRunning
+}
+
+/// If metadata exists but its daemon is not the one
+/// answering (the NotRunning path establishes that),
+/// classify it: a dead pid is provably stale and is
+/// removed; a live pid with no answering endpoint is
+/// reported as uncertain and left in place (L1).
+/// Returns a note for the caller's output, if any.
+fn stale_metadata_note(root: &Path) -> Option<String> {
+    let metadata = read_metadata(root)?;
+    if pid_alive(metadata.pid) {
+        Some(format!(
+            "note: daemon metadata names pid {} but its endpoint does not answer; leaving the metadata in place",
+            metadata.pid
+        ))
+    } else {
+        remove_metadata(root);
+        Some(format!(
+            "note: removed stale daemon metadata (pid {} is not running)",
+            metadata.pid
+        ))
+    }
+}
+
+const LIFECYCLE_BOUND: Duration = Duration::from_secs(10);
+
+/// `gev daemon …` (PG6): the lifecycle command
+/// surface. Each subcommand takes no further
+/// arguments; anything else is a usage error.
+pub(crate) fn daemon_command(args: &[std::ffi::OsString]) -> i32 {
+    let sub = args.first().and_then(|arg| arg.to_str());
+    match (sub, args.len()) {
+        (Some("start"), 1) => daemon_start(),
+        (Some("stop"), 1) => daemon_stop(),
+        (Some("restart"), 1) => daemon_restart(),
+        (Some("status"), 1) => daemon_status(),
+        (Some("logs"), 1) => daemon_logs(),
+        _ => {
+            eprintln!("Usage: gev daemon start|stop|restart|status|logs");
+            2
+        }
+    }
+}
+
+fn daemon_status() -> i32 {
+    let Some(root) = lifecycle_root() else {
+        println!("gev daemon: stopped (no configuration root)");
+        return 1;
+    };
+    match query_status(&root) {
+        DaemonQuery::Running(status) => {
+            println!("gev daemon: running");
+            println!("  pid: {}", status.pid);
+            println!("  uptime: {}s", status.uptime_secs);
+            println!("  protocol: {}", status.version);
+            println!("  config root: {}", status.config_root);
+            println!(
+                "  execution: {}",
+                if status.busy { "active" } else { "idle" }
+            );
+            0
+        }
+        DaemonQuery::OldDaemon => {
+            println!(
+                "gev daemon: running (pre-PG6 daemon without a status operation; restart it to manage it)"
+            );
+            println!("  config root: {}", root.display());
+            0
+        }
+        DaemonQuery::NotRunning => {
+            println!("gev daemon: stopped");
+            if let Some(note) = stale_metadata_note(&root) {
+                println!("  {note}");
+            }
+            1
+        }
+    }
+}
+
+fn daemon_logs() -> i32 {
+    let Some(root) = lifecycle_root() else {
+        eprintln!("gev: no daemon log (no configuration root)");
+        return 1;
+    };
+    match std::fs::read_to_string(log_path(&root)) {
+        Ok(contents) => {
+            print!("{contents}");
+            let _ = io::stdout().flush();
+            0
+        }
+        Err(_) => {
+            eprintln!(
+                "gev: no daemon log yet at {}",
+                log_path(&root).display()
+            );
+            1
+        }
+    }
+}
+
+/// Spawn this binary as the background daemon (L2)
+/// and confirm readiness (L3).
+fn daemon_start() -> i32 {
+    let Some(dir) = gev_ai::paths::config_dir_with(&crate::env_get) else {
+        eprintln!("gev: daemon start: no AI configuration root");
+        return 1;
+    };
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        eprintln!("gev: daemon start: {error}");
+        return 1;
+    }
+    let Ok(root) = config_root(&dir.join("ai.toml")) else {
+        eprintln!("gev: daemon start: no AI configuration root");
+        return 1;
+    };
+    match query_status(&root) {
+        DaemonQuery::Running(status) => {
+            eprintln!(
+                "gev: an AI daemon is already running for this config root (pid {})",
+                status.pid
+            );
+            return 1;
+        }
+        DaemonQuery::OldDaemon => {
+            eprintln!(
+                "gev: an AI daemon is already running for this config root (pre-PG6 daemon)"
+            );
+            return 1;
+        }
+        DaemonQuery::NotRunning => {
+            // Clear provably stale metadata before the
+            // new daemon writes its own (L1).
+            if let Some(metadata) = read_metadata(&root) {
+                if !pid_alive(metadata.pid) {
+                    remove_metadata(&root);
+                }
+            }
+        }
+    }
+    let log = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path(&root))
+    {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!("gev: daemon start: cannot open the daemon log: {error}");
+            return 1;
+        }
+    };
+    let log_err = match log.try_clone() {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!("gev: daemon start: cannot open the daemon log: {error}");
+            return 1;
+        }
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            eprintln!("gev: daemon start: {error}");
+            return 1;
+        }
+    };
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("--serve-ai")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log))
+        .stderr(std::process::Stdio::from(log_err));
+    // Detachment (L2): the child must survive its
+    // launching terminal. Unix: a new session via
+    // setsid in pre_exec. Windows: a detached process
+    // with its own process group and no console.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: setsid has no preconditions; the
+        // closure runs in the child before exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("gev: daemon start: {error}");
+            return 1;
+        }
+    };
+    // Readiness (L3): the control endpoint answers a
+    // status request AND the metadata names the same
+    // instance — or the child exits, which is a
+    // startup failure reported with the log tail.
+    let deadline = Instant::now() + LIFECYCLE_BOUND;
+    loop {
+        if let Ok(Some(exit)) = child.try_wait() {
+            eprintln!(
+                "gev: daemon start: the daemon exited during startup ({exit}); daemon log tail:"
+            );
+            eprint!("{}", log_tail(&root));
+            if let Some(metadata) = read_metadata(&root) {
+                if !pid_alive(metadata.pid) {
+                    remove_metadata(&root);
+                }
+            }
+            return 1;
+        }
+        if let DaemonQuery::Running(status) = query_status(&root) {
+            if read_metadata(&root)
+                .is_some_and(|metadata| metadata.instance == status.instance)
+            {
+                println!(
+                    "gev: AI daemon started (pid {}, config root {})",
+                    status.pid,
+                    status.config_root
+                );
+                return 0;
+            }
+        }
+        if Instant::now() >= deadline {
+            eprintln!(
+                "gev: daemon start: the daemon did not confirm readiness within {}s; daemon log tail:",
+                LIFECYCLE_BOUND.as_secs()
+            );
+            eprint!("{}", log_tail(&root));
+            return 1;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn log_tail(root: &Path) -> String {
+    let Ok(contents) = std::fs::read_to_string(log_path(root)) else {
+        return "  (no daemon log)\n".to_string();
+    };
+    let tail: String = contents
+        .chars()
+        .rev()
+        .take(2000)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if tail.is_empty() {
+        "  (daemon log is empty)\n".to_string()
+    } else {
+        tail
+    }
+}
+
+/// Ask the daemon to shut down (L6) and confirm it
+/// is gone. Returns 0 only on a confirmed stop.
+fn daemon_stop() -> i32 {
+    let Some(root) = lifecycle_root() else {
+        eprintln!("gev: daemon stop: the AI daemon is not running (no configuration root)");
+        return 1;
+    };
+    let status = match query_status(&root) {
+        DaemonQuery::Running(status) => status,
+        DaemonQuery::OldDaemon => {
+            eprintln!(
+                "gev: daemon stop: the running daemon predates PG6 and has no shutdown operation; stop its process directly"
+            );
+            return 1;
+        }
+        DaemonQuery::NotRunning => {
+            eprintln!("gev: daemon stop: the AI daemon is not running");
+            if let Some(note) = stale_metadata_note(&root) {
+                eprintln!("  {note}");
+            }
+            return 1;
+        }
+    };
+    let mut stream = match connect_control_for(&root) {
+        Ok(stream) => stream,
+        Err(error) => return report_error(error),
+    };
+    let frame = serde_json::json!({ "version": VERSION, "daemon_shutdown": true });
+    if let Err(error) = write_frame(&mut stream, &frame) {
+        return report_error(error);
+    }
+    let reply: serde_json::Value = match read_frame(&mut stream) {
+        Ok(reply) => reply,
+        Err(error) => return report_error(error),
+    };
+    if let Some(reason) = reply.get("error").and_then(serde_json::Value::as_str) {
+        eprintln!("gev: daemon stop: {reason}");
+        return 1;
+    }
+    let sessions = reply
+        .get("retained_sessions")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let executions = reply
+        .get("uncollected_executions")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    // Bounded confirmation: the endpoint stops
+    // answering and the pid is dead (L6).
+    let deadline = Instant::now() + LIFECYCLE_BOUND;
+    loop {
+        let gone = matches!(query_status(&root), DaemonQuery::NotRunning)
+            && !pid_alive(status.pid);
+        if gone {
+            if read_metadata(&root).is_some() && !pid_alive(status.pid) {
+                remove_metadata(&root);
+            }
+            println!(
+                "gev: AI daemon stopped (pid {}; discarded {sessions} retained session(s), {executions} uncollected execution record(s))",
+                status.pid
+            );
+            return 0;
+        }
+        if Instant::now() >= deadline {
+            eprintln!(
+                "gev: daemon stop: the daemon accepted shutdown but did not exit within {}s",
+                LIFECYCLE_BOUND.as_secs()
+            );
+            return 1;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn daemon_restart() -> i32 {
+    // Stop only when something is running; a refusal
+    // (e.g. an active execution) stops the restart
+    // too. The start below inherits this process's
+    // environment, as every start does (L2).
+    if let Some(root) = lifecycle_root() {
+        if !matches!(query_status(&root), DaemonQuery::NotRunning) {
+            let code = daemon_stop();
+            if code != 0 {
+                return code;
+            }
+        }
+    }
+    daemon_start()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ask(
     turn: &Turn,
@@ -1104,6 +1696,18 @@ pub(crate) fn serve() -> io::Result<()> {
     // drops with this frame too.
     let registry = Arc::new(ExecRegistry::default());
     let ttl = session_ttl();
+    // PG6 lifecycle state (L1/L4/L6): identity and
+    // start instant for status and metadata, sharing
+    // the admission permit flag with the accept loop.
+    let state = Arc::new(DaemonState {
+        pid: std::process::id(),
+        instance: new_session_id(),
+        started: Instant::now(),
+        started_unix: unix_now(),
+        root: (*root).clone(),
+        busy: Arc::clone(&busy),
+        shutdown_claimed: AtomicBool::new(false),
+    });
     // The control endpoint (PG5) serves attach and
     // cancel-turn frames; it is never Busy-gated, so
     // those operations work while an execution holds
@@ -1116,6 +1720,8 @@ pub(crate) fn serve() -> io::Result<()> {
     {
         let control_key = control_endpoint_key(&root);
         let registry = Arc::clone(&registry);
+        let state = Arc::clone(&state);
+        let store = Arc::clone(&store);
         let (bound_tx, bound_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut control = match local::Listener::bind(&control_key) {
@@ -1132,8 +1738,10 @@ pub(crate) fn serve() -> io::Result<()> {
                 match control.accept() {
                     Ok(mut stream) => {
                         let registry = Arc::clone(&registry);
+                        let state = Arc::clone(&state);
+                        let store = Arc::clone(&store);
                         std::thread::spawn(move || {
-                            let _ = serve_control(&mut stream, &registry, ttl);
+                            let _ = serve_control(&mut stream, &registry, ttl, &state, &store);
                         });
                     }
                     Err(_) => continue,
@@ -1142,10 +1750,34 @@ pub(crate) fn serve() -> io::Result<()> {
         });
         bound_rx.recv().map_err(|_| invalid("AI daemon control endpoint failed"))??;
     }
+    // Metadata (L1): both endpoints are bound, so the
+    // daemon writes its identity before announcing
+    // readiness. A failed write fails startup — a
+    // daemon that cannot record its identity cannot
+    // be managed honestly.
+    write_metadata(
+        &root,
+        &DaemonMetadata {
+            pid: state.pid,
+            instance: state.instance.clone(),
+            started_unix: state.started_unix,
+            version: VERSION,
+            config_root: root.to_string_lossy().into_owned(),
+        },
+    )?;
     println!("gev: AI daemon ready");
     io::stdout().flush()?;
     loop {
         let mut stream = listener.accept()?;
+        // After a shutdown claim (L6) no new execution
+        // is dispatched: the connection is answered
+        // Busy and dropped, and the shutdown thread
+        // exits the process.
+        if state.shutdown_claimed.load(Ordering::Acquire) {
+            stream.set_write_timeout(Some(IO_TIMEOUT))?;
+            let _ = write_frame(&mut stream, &Admission::Busy);
+            continue;
+        }
         if busy.swap(true, Ordering::AcqRel) {
             stream.set_write_timeout(Some(IO_TIMEOUT))?;
             let _ = write_frame(&mut stream, &Admission::Busy);
@@ -1527,13 +2159,82 @@ fn pump(
     end
 }
 
+/// Answer a shutdown frame (PG6, L6/L7): refuse
+/// while an execution holds the permit; otherwise
+/// claim shutdown exactly once, reply naming the
+/// in-memory state about to be discarded, and finish
+/// the shutdown on a detached thread after the reply
+/// is written — drain the session store (removal
+/// before drop, so each `session_end` is written
+/// exactly once), drop the registry, remove the
+/// metadata, log the shutdown, and exit 0.
+fn shutdown_daemon(
+    stream: &mut local::Stream,
+    registry: &Arc<ExecRegistry>,
+    state: &Arc<DaemonState>,
+    store: &Arc<SessionStore>,
+) -> io::Result<()> {
+    if state.busy.load(Ordering::Acquire) {
+        return write_frame(
+            stream,
+            &serde_json::json!({
+                "error": "the AI daemon is busy with an active execution; \
+                          stop refused — cancel the execution or let it finish, then stop"
+            }),
+        );
+    }
+    if state.shutdown_claimed.swap(true, Ordering::AcqRel) {
+        return write_frame(
+            stream,
+            &serde_json::json!({ "error": "daemon shutdown is already in progress" }),
+        );
+    }
+    let sessions = store.lock().unwrap().len();
+    let executions = registry.lock().unwrap().len();
+    let reply = write_frame(
+        stream,
+        &serde_json::json!({
+            "daemon_shutdown": "accepted",
+            "retained_sessions": sessions,
+            "uncollected_executions": executions,
+        }),
+    );
+    let store = Arc::clone(store);
+    let registry = Arc::clone(registry);
+    let root = state.root.clone();
+    std::thread::spawn(move || {
+        // Let the reply reach the stop client before
+        // the process goes away.
+        std::thread::sleep(Duration::from_millis(150));
+        // Drain (L7): take every retained session out
+        // of the map first, then drop them — each one
+        // ends exactly once, here and nowhere else.
+        let drained: Vec<RetainedSession> = {
+            let mut map = store.lock().unwrap();
+            map.drain().map(|(_, retained)| retained).collect()
+        };
+        drop(drained);
+        registry.lock().unwrap().clear();
+        remove_metadata(&root);
+        println!(
+            "gev: AI daemon stopped (discarded {sessions} retained session(s), \
+             {executions} uncollected execution record(s))"
+        );
+        let _ = io::stdout().flush();
+        std::process::exit(0);
+    });
+    reply
+}
+
 /// Serve one control-endpoint connection (PG5): an
 /// attach or cancel-turn frame, answered without an
 /// admission frame and never Busy-gated.
 fn serve_control(
     stream: &mut local::Stream,
-    registry: &ExecRegistry,
+    registry: &Arc<ExecRegistry>,
     ttl: Duration,
+    state: &Arc<DaemonState>,
+    store: &Arc<SessionStore>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -1546,6 +2247,15 @@ fn serve_control(
             stream,
             &serde_json::json!({ "error": "incompatible AI daemon protocol version" }),
         );
+    }
+    // PG6 lifecycle operations (L4/L6): status and
+    // shutdown, served here so both work while the
+    // execution permit is occupied.
+    if value.get("daemon_status").and_then(serde_json::Value::as_bool) == Some(true) {
+        return write_frame(stream, &serde_json::json!({ "status": state.status() }));
+    }
+    if value.get("daemon_shutdown").and_then(serde_json::Value::as_bool) == Some(true) {
+        return shutdown_daemon(stream, registry, state, store);
     }
     if let Some(attach) = value.get("attach") {
         return attach_consumer(stream, registry, ttl, attach);

@@ -3437,3 +3437,295 @@ fn second_daemon_refuses_with_daemon_lock_message() {
         stderr(&output)
     );
 }
+
+// ---- PG6: daemon process lifecycle ----------------
+
+fn daemon_config_dir(home: &TempHome) -> PathBuf {
+    home.ai().parent().unwrap().to_path_buf()
+}
+
+fn daemon_status_pid(output: &Output) -> u32 {
+    stdout(output)
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("pid: "))
+        .expect("status names a pid")
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// PG6: the full lifecycle over the CLI surface —
+/// status (stopped) → start (confirmed readiness; the
+/// `daemon start` process exits and the daemon keeps
+/// answering, so it is not tied to a launching
+/// terminal) → duplicate start refused → status
+/// (running, with pid/uptime/protocol/root/idle) →
+/// logs (the operational log, separate from any AI
+/// session log) → restart (a new pid) → stop
+/// (confirmed gone, metadata removed) → status and
+/// stop both report stopped.
+#[test]
+fn daemon_lifecycle_start_status_restart_stop() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-lifecycle", &stub, "auth = \"none\"");
+    let cfg = daemon_config_dir(&home);
+
+    let status = home.run(&["daemon", "status"]);
+    assert_eq!(status.status.code(), Some(1), "{}", stderr(&status));
+    assert!(stdout(&status).contains("stopped"), "{}", stdout(&status));
+    let stop = home.run(&["daemon", "stop"]);
+    assert_eq!(stop.status.code(), Some(1), "{}", stderr(&stop));
+
+    let started = home.run(&["daemon", "start"]);
+    assert_eq!(started.status.code(), Some(0), "{}", stderr(&started));
+    assert!(stdout(&started).contains("started"), "{}", stdout(&started));
+
+    // Metadata (L1): written by the daemon itself,
+    // naming the pid the status operation reports.
+    let status = home.run(&["daemon", "status"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let out = stdout(&status);
+    assert!(out.contains("running"), "{out}");
+    assert!(out.contains("protocol: 7"), "{out}");
+    assert!(out.contains("execution: idle"), "{out}");
+    assert!(
+        out.contains(&format!("config root: {}", cfg.canonicalize().unwrap().display())),
+        "{out}"
+    );
+    let pid = daemon_status_pid(&status);
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(cfg.join("daemon.json")).unwrap()).unwrap();
+    assert_eq!(metadata["pid"], pid, "metadata: {metadata}");
+    assert_eq!(metadata["version"], 7, "metadata: {metadata}");
+    assert!(
+        metadata["instance"].as_str().is_some_and(|s| s.len() == 16),
+        "metadata carries an instance id: {metadata}"
+    );
+
+    // The daemon answers asks while managed (the
+    // PG1–PG5 paths are untouched).
+    let asked = home.run(&["--backend", "daemon", "a managed question"]);
+    assert_eq!(asked.status.code(), Some(0), "{}", stderr(&asked));
+    assert_eq!(stdout(&asked), format!("{REPLY}\n"));
+
+    // Duplicate start (L3): refused, nothing spawned.
+    let dup = home.run(&["daemon", "start"]);
+    assert_eq!(dup.status.code(), Some(1), "{}", stderr(&dup));
+    assert!(stderr(&dup).contains("already running"), "{}", stderr(&dup));
+    assert_eq!(daemon_status_pid(&home.run(&["daemon", "status"])), pid);
+
+    // Operational log (L5): the daemon's own output,
+    // in the config root.
+    let logs = home.run(&["daemon", "logs"]);
+    assert_eq!(logs.status.code(), Some(0), "{}", stderr(&logs));
+    assert!(stdout(&logs).contains("AI daemon ready"), "{}", stdout(&logs));
+
+    // Restart: a new pid, still answering.
+    let restarted = home.run(&["daemon", "restart"]);
+    assert_eq!(restarted.status.code(), Some(0), "{}", stderr(&restarted));
+    let new_pid = daemon_status_pid(&home.run(&["daemon", "status"]));
+    assert_ne!(new_pid, pid, "restart replaces the process");
+
+    // Stop: confirmed gone — endpoint silent, metadata
+    // removed, status reports stopped.
+    let stopped = home.run(&["daemon", "stop"]);
+    assert_eq!(stopped.status.code(), Some(0), "{}", stderr(&stopped));
+    assert!(stdout(&stopped).contains("stopped"), "{}", stdout(&stopped));
+    assert!(!cfg.join("daemon.json").exists(), "metadata removed at shutdown");
+    let status = home.run(&["daemon", "status"]);
+    assert_eq!(status.status.code(), Some(1), "{}", stderr(&status));
+    assert!(stdout(&status).contains("stopped"), "{}", stdout(&status));
+    let logs = home.run(&["daemon", "logs"]);
+    assert!(
+        stdout(&logs).contains("AI daemon stopped"),
+        "the shutdown is in the operational log: {}",
+        stdout(&logs)
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+/// PG6 (Linux): the background daemon leads its own
+/// session (setsid at spawn), so it has no controlling
+/// terminal to lose when the launcher's closes.
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_background_child_leads_its_own_session() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-setsid", &stub, "auth = \"none\"");
+    let started = home.run(&["daemon", "start"]);
+    assert_eq!(started.status.code(), Some(0), "{}", stderr(&started));
+    let pid = daemon_status_pid(&home.run(&["daemon", "status"]));
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let after_comm = stat.rsplit(')').next().unwrap();
+    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+    // After the comm: state, ppid, pgrp, session, …
+    let session: u32 = fields[3].parse().unwrap();
+    assert_eq!(session, pid, "the daemon is its own session leader: {stat}");
+    let stopped = home.run(&["daemon", "stop"]);
+    assert_eq!(stopped.status.code(), Some(0), "{}", stderr(&stopped));
+}
+
+/// PG6: stale metadata is handled honestly (L1) — a
+/// metadata file naming a dead pid is reported as
+/// stale and removed by status, never as running, and
+/// a later start is unaffected.
+#[test]
+fn daemon_stale_metadata_is_reported_and_removed() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-stale", &stub, "auth = \"none\"");
+    let cfg = daemon_config_dir(&home);
+    std::fs::write(
+        cfg.join("daemon.json"),
+        serde_json::json!({
+            "pid": 2147483647u32,
+            "instance": "0123456789abcdef",
+            "started_unix": 1,
+            "version": 7,
+            "config_root": cfg.canonicalize().unwrap().to_string_lossy(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let status = home.run(&["daemon", "status"]);
+    assert_eq!(status.status.code(), Some(1), "{}", stderr(&status));
+    let out = stdout(&status);
+    assert!(out.contains("stopped"), "{out}");
+    assert!(out.contains("stale"), "the staleness is named: {out}");
+    assert!(!cfg.join("daemon.json").exists(), "stale metadata removed");
+    let started = home.run(&["daemon", "start"]);
+    assert_eq!(started.status.code(), Some(0), "{}", stderr(&started));
+    let stopped = home.run(&["daemon", "stop"]);
+    assert_eq!(stopped.status.code(), Some(0), "{}", stderr(&stopped));
+}
+
+/// PG6: a startup failure is reported as a failure
+/// (L3), with the operational log as the diagnostic —
+/// here the daemon cannot write its metadata (the
+/// metadata path is a directory), so it exits during
+/// startup and `daemon start` must not report success.
+#[test]
+fn daemon_start_failure_is_reported_not_success() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-startfail", &stub, "auth = \"none\"");
+    let cfg = daemon_config_dir(&home);
+    std::fs::create_dir(cfg.join("daemon.json")).unwrap();
+    let started = home.run(&["daemon", "start"]);
+    assert_eq!(started.status.code(), Some(1), "stdout: {}", stdout(&started));
+    assert!(
+        stderr(&started).contains("daemon start"),
+        "the failure is named: {}",
+        stderr(&started)
+    );
+    assert!(!stdout(&started).contains("started (pid"), "no false success");
+    let status = home.run(&["daemon", "status"]);
+    assert_eq!(status.status.code(), Some(1), "{}", stderr(&status));
+}
+
+/// PG6: while an execution is active, status still
+/// answers (control endpoint, never Busy-gated) and
+/// reports the active execution, and stop REFUSES
+/// (L6) — the execution is never terminated by a
+/// stop. Once it finishes, stop succeeds.
+#[test]
+fn daemon_status_and_stop_refusal_while_busy() {
+    let release = Arc::new(AtomicBool::new(false));
+    let stall = release.clone();
+    let stub = start_scripted_stub_with(&[REPLY], move |_served, stream, response| {
+        let waited = std::time::Instant::now();
+        while !stall.load(Ordering::SeqCst) && waited.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
+    });
+    let home = daemon_fixture("daemon-busy", &stub, "auth = \"none\"");
+    let started = home.run(&["daemon", "start"]);
+    assert_eq!(started.status.code(), Some(0), "{}", stderr(&started));
+    let mut client = home
+        .base_command(Path::new(env!("CARGO_BIN_EXE_gev")))
+        .args(["--backend", "daemon", "a slow question"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while stub.bodies().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the ask reaches the provider");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let status = home.run(&["daemon", "status"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    assert!(
+        stdout(&status).contains("execution: active"),
+        "status reports the active execution: {}",
+        stdout(&status)
+    );
+    let stop = home.run(&["daemon", "stop"]);
+    assert_eq!(stop.status.code(), Some(1), "{}", stderr(&stop));
+    assert!(
+        stderr(&stop).contains("busy"),
+        "the refusal names the active execution: {}",
+        stderr(&stop)
+    );
+    // The daemon and its execution are untouched.
+    let status = home.run(&["daemon", "status"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    release.store(true, Ordering::SeqCst);
+    let output = client.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    let stopped = home.run(&["daemon", "stop"]);
+    assert_eq!(stopped.status.code(), Some(0), "{}", stderr(&stopped));
+    assert_eq!(stub.dropped(), 0);
+}
+
+/// PG6: an orderly stop with a retained session
+/// discards it explicitly — the stop output names the
+/// discard — and the session's log is terminated
+/// exactly once (L6/L7): one `session_end`, last.
+#[test]
+fn daemon_stop_with_retained_session_ends_its_log_exactly_once() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-stop-session", &stub, "auth = \"none\"");
+    let logs = home.root.join("stop-session-logs");
+    home.set_top_level(&format!("log_dir = '{}'", logs.display()));
+    let started = home.run(&["daemon", "start"]);
+    assert_eq!(started.status.code(), Some(0), "{}", stderr(&started));
+    let created = home.run(&["--session", "new", "--log", "a retained question"]);
+    assert_eq!(created.status.code(), Some(0), "{}", stderr(&created));
+    let sessions = logged_events(&logs);
+    assert_eq!(sessions.len(), 1);
+    let kinds: Vec<&str> = sessions[0].iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert!(!kinds.contains(&"session_end"), "retained, not ended: {kinds:?}");
+    let stopped = home.run(&["daemon", "stop"]);
+    assert_eq!(stopped.status.code(), Some(0), "{}", stderr(&stopped));
+    assert!(
+        stdout(&stopped).contains("discarded 1 retained session"),
+        "the discard is named, never silent: {}",
+        stdout(&stopped)
+    );
+    let sessions = logged_events(&logs);
+    let kinds: Vec<&str> = sessions[0].iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds.iter().filter(|k| **k == "session_end").count(),
+        1,
+        "exactly one session_end: {kinds:?}"
+    );
+    assert_eq!(kinds.last(), Some(&"session_end"), "session_end is last: {kinds:?}");
+    assert_eq!(stub.dropped(), 0);
+}
+
+/// PG6: a foreground daemon (`gev --serve-ai`, the
+/// preserved mode) writes the same metadata and
+/// answers the same status operation.
+#[test]
+fn daemon_foreground_writes_metadata_and_answers_status() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-foreground-meta", &stub, "auth = \"none\"");
+    let cfg = daemon_config_dir(&home);
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    assert!(cfg.join("daemon.json").exists(), "foreground daemon writes metadata");
+    let status = home.run(&["daemon", "status"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    assert!(stdout(&status).contains("running"), "{}", stdout(&status));
+}

@@ -159,7 +159,7 @@ USAGE:
     gev --file <path> \"…\"      ask about a file
     gev --provider <name> \"…\"  ask via one provider, this once
     gev --model <id> \"…\"       ask with one model, this once
-    gev --serve-ai               serve daemon asks (the daemon resolves config itself, uses its own proxy env; restart it to pick up new settings)
+    gev --serve-ai               serve daemon asks in the foreground (gev daemon start|stop|restart|status|logs manages the background daemon)
     gev --session new|<id> \"…\"  ask in a daemon-retained conversation (id on stderr; gev --close-session <id> ends it)
     gev open <path>            open in the editor
     gev new <path>             create and edit a new file
@@ -291,6 +291,7 @@ fn run_invocation(
         Some(command @ ("open" | "new")) => {
             return extensions::run_registered("gev-editor", command, &args[1..]);
         }
+        Some("daemon") => return daemon::daemon_command(&args[1..]),
         Some("model") => return model(&text_args(&args[1..])),
         Some("config") => {
             eprintln!(
@@ -6731,6 +6732,7 @@ auth = \"none\"
         assert!(HELP.contains("gev open <path>"), "open is listed since A8c: {HELP}");
         assert!(HELP.contains("gev new <path>"), "new is listed since A8c: {HELP}");
         assert!(HELP.contains("gev --session"), "sessions are listed since PG4: {HELP}");
+        assert!(HELP.contains("gev daemon"), "daemon management is listed since PG6: {HELP}");
         assert!(HELP.contains("gev --close-session"), "session closure is listed since PG4: {HELP}");
         assert!(HELP.contains("gev --detach"), "detached asks are listed since PG5: {HELP}");
         assert!(HELP.contains("--attach"), "attach is listed since PG5: {HELP}");
