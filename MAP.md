@@ -113,7 +113,22 @@ cli/src/daemon.rs                 AI daemon: `gev --serve-ai` host and
                                   acknowledgement after `Released`.
                                   Network configuration is the daemon's
                                   own: proxy changes in a frontend shell
-                                  do not affect a running daemon
+                                  do not affect a running daemon.
+                                  PG6 adds process lifecycle management
+                                  over the same daemon: `gev daemon
+                                  start|stop|restart|status|logs`
+                                  spawns it detached (Unix setsid,
+                                  Windows DETACHED_PROCESS) with
+                                  stdout/stderr in the config root's
+                                  `daemon.log`, the daemon writes
+                                  `daemon.json` metadata (pid, instance
+                                  id, config root — a pid alone is
+                                  never trusted), and status/shutdown
+                                  run over the control endpoint:
+                                  status works while an execution is
+                                  active, and shutdown refuses while
+                                  one is, otherwise discarding
+                                  retained state explicitly, by count
 ```
 
 - Depends on: `gev-ai` (`ai/`) only, plus crossterm and small

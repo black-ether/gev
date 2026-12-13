@@ -2,19 +2,42 @@
 
 Agent: Ether
 Started: 2026-12-13T21:46:08+08:00
-Completed: unknown
+Completed: 2026-12-13T22:09:55+08:00
 
 ## Report
 
-- Outcome: in progress
-- What changed:
-- How:
-- Left over:
-- Binary size: release `gev` 13,574,328 bytes before
-  the first PG6 edit (Linux x86-64, the PG5 corrective
-  head's build).
+- Outcome: done (implementation and local verification
+  complete; stopped at awaiting-evaluation)
+- What changed: PG5 closed and archived (accepted,
+  E1/E2 and D1'–D6' preserved); the roadmap now
+  defers gevh until gevh is ready and continues
+  daemon development one milestone at a time; PG6
+  adds daemon process lifecycle management —
+  `gev daemon start|stop|restart|status|logs` over
+  the existing daemon, with (pid, instance, config
+  root) metadata, control-endpoint status/shutdown,
+  and platform detachment — protocol stays v7.
+- How: contracts L1–L8 were established before
+  production changes; `daemon start` spawns the same
+  binary with `--serve-ai` (Unix setsid, Windows
+  DETACHED_PROCESS), stdio appended to the config
+  root's `daemon.log`, and returns only after the
+  control endpoint answers status with the instance
+  the child wrote to `daemon.json`; shutdown refuses
+  while an execution is active and otherwise discards
+  retained state explicitly, by count, draining each
+  retained session exactly once.
+- Left over: Windows and macOS behavior rests on the
+  CI run submitted at close-out (the local Windows
+  target check cannot run here — the `ring` build
+  script needs a Windows toolchain — so the Windows
+  detachment/metadata code is verified by CI, not
+  locally). No PG7 or other milestone was begun.
+- Binary size: release `gev` 13,574,328 → 13,650,768
+  bytes (+76,440, +0.6%), Linux x86-64, measured
+  before the first edit and at the final head.
 
-Status: in progress
+Status: awaiting evaluation
 Branch: cli-daemon-g1
 
 ## Prompt (Jojo, 2026-12-13, verbatim)
@@ -351,35 +374,35 @@ disk-backed sessions, no gevh integration.
 
 ## Requirements
 
-- [ ] `gev daemon start` launches the existing daemon
+- [x] `gev daemon start` launches the existing daemon
       in the background, detached per L2, and returns
       only after confirmed endpoint readiness (L3).
-- [ ] `gev daemon stop` gracefully shuts the daemon
+- [x] `gev daemon stop` gracefully shuts the daemon
       down under L6, bounded, targeting only the
       selected config root's daemon.
-- [ ] `gev daemon restart` stops (L6) and starts
+- [x] `gev daemon restart` stops (L6) and starts
       (L3) again, inheriting the invoking environment.
-- [ ] `gev daemon status` reports running/stopped,
+- [x] `gev daemon status` reports running/stopped,
       pid, uptime, protocol version, config root and
       busy state, and works while the permit is
       occupied (L4).
-- [ ] `gev daemon logs` displays the operational log
+- [x] `gev daemon logs` displays the operational log
       (L5).
-- [ ] `gev --serve-ai` foreground mode preserved.
-- [ ] Duplicate daemons under one config root are
+- [x] `gev --serve-ai` foreground mode preserved.
+- [x] Duplicate daemons under one config root are
       prevented; different roots are independent.
-- [ ] Process identification uses (pid, instance,
+- [x] Process identification uses (pid, instance,
       config root), never pid alone; stale metadata
       is handled honestly (L1).
-- [ ] Startup failures are reported with the
+- [x] Startup failures are reported with the
       operational-log diagnostic, never as success.
-- [ ] Active execution is never silently terminated
+- [x] Active execution is never silently terminated
       and retained state is never silently discarded
       (L6); exactly-once `session_end` on orderly
       shutdown (L7).
-- [ ] Operational logging is separate from AI session
+- [x] Operational logging is separate from AI session
       logs and can never block the daemon (L5).
-- [ ] PG1–PG5 behavior and protocol guarantees
+- [x] PG1–PG5 behavior and protocol guarantees
       preserved; embedded default; no auto-start, no
       concurrent scheduling, no disk-backed sessions,
       no gevh integration (L8).
@@ -389,17 +412,160 @@ disk-backed sessions, no gevh integration.
 - [x] S1: This task record: prompt verbatim, roadmap
       update, inspection, contracts L1–L8. PG5 closure
       committed separately first. No production code.
-- [ ] S2: Daemon side: metadata (L1), status and
+- [x] S2: Daemon side: metadata (L1), status and
       shutdown control operations (L4/L6/L7), shared
       daemon state, protocol text, unit tests.
-- [ ] S3: Client side: `gev daemon start|stop|restart|
+- [x] S3: Client side: `gev daemon start|stop|restart|
       status|logs` routing and implementation (L2/L3/
       L5), help line within the 20-line pin.
-- [ ] S4: Integration tests: start/status/stop,
+- [x] S4: Integration tests: start/status/stop,
       duplicate start, stale metadata, restart,
       status + stop-refusal while busy, shutdown with
       a retained session (exactly-once `session_end`),
       logs separation, foreground preservation.
-- [ ] S5: Full local verification, fixture-harness
+- [x] S5: Full local verification, fixture-harness
       equivalence, MAP.md update, CI submission,
       close-out report; stop at awaiting-evaluation.
+
+## Close-out (2026-12-13) — implemented, awaiting evaluation
+
+Implementation: S2/S3/S4 at `61aa8b3` (daemon side,
+client side, tests), Windows handle-import fix at
+`1587e86`, MAP.md updated in the close-out commit.
+All code is in `cli/src/daemon.rs` (lifecycle state,
+metadata, status/shutdown operations, the
+`gev daemon` client commands) plus routing and the
+merged help line in `cli/src/main.rs`; the daemon's
+protocol text in `daemon.rs` records the PG6
+contracts beside PG1–PG5.
+
+### Evidence per acceptance criterion
+
+- **Background start with confirmed readiness (L2/L3).**
+  `daemon_lifecycle_start_status_restart_stop`: start
+  exits 0 only after the endpoint answers; the daemon
+  keeps answering after the starting process has
+  exited, serves a `--backend daemon` ask, and its
+  metadata pid equals the status pid. On Linux,
+  `daemon_background_child_leads_its_own_session`
+  verifies the child is its own session leader
+  (setsid). Windows detachment (DETACHED_PROCESS |
+  CREATE_NEW_PROCESS_GROUP) is code-only locally and
+  rests on CI.
+- **Duplicate prevention.** The same test: a second
+  `daemon start` refuses "already running" and the
+  pid is unchanged; the pre-existing per-root endpoint
+  lock / first-pipe-instance remains the guard
+  (`second_daemon_refuses_with_daemon_lock_message`
+  still green).
+- **Status (L4), including while busy.**
+  `daemon_status_and_stop_refusal_while_busy`: with a
+  stalled provider holding the execution, status
+  exits 0 and reports `execution: active`; the
+  lifecycle test pins pid, uptime, protocol 7, config
+  root and `execution: idle` when free.
+- **Stop / restart (L6).** The lifecycle test:
+  restart replaces the pid and the daemon keeps
+  answering; stop exits 0, removes `daemon.json`,
+  and status then reports stopped (exit 1); the
+  shutdown line is in `daemon.log`. Restart inherits
+  the invoking environment because start spawns with
+  the default (inherited) environment — the fixture
+  homes in these tests are themselves selected purely
+  through the child's environment.
+- **Never silently terminate / discard (L6/L7).**
+  While busy, stop refuses naming the active
+  execution and the turn then completes normally with
+  its exact answer. `daemon_stop_with_retained_session_ends_its_log_exactly_once`:
+  stop with one retained session reports
+  "discarded 1 retained session(s)" and the session
+  log gains exactly one `session_end`, last.
+- **Stale metadata and startup failure (L1/L3).**
+  `daemon_stale_metadata_is_reported_and_removed`
+  (dead-pid metadata: status reports stopped + stale,
+  removes the file, a later start succeeds) and
+  `daemon_start_failure_is_reported_not_success`
+  (metadata path made a directory: the child exits in
+  startup, start exits 1 with the log tail, no
+  success claim).
+- **Operational logs (L5).** `daemon logs` prints
+  `daemon.log` from the config root (readiness and
+  shutdown lines asserted); it is a regular file the
+  child inherits as stdout/stderr, never a pipe or
+  terminal; AI session logs stay in their own
+  location (the retained-session test's log_dir).
+- **Foreground preserved.** All pre-existing
+  `DaemonChild` (`--serve-ai`) tests pass unchanged,
+  and `daemon_foreground_writes_metadata_and_answers_status`
+  pins that the foreground daemon writes the same
+  metadata and answers the same status operation.
+- **Preservation (L8).** Full suites below; the
+  fixture harness is EQUIVALENT in embedded, cold and
+  warm modes against the PG1 baselines (provider
+  fingerprints and log event sequences identical).
+  Embedded remains the default and nothing
+  auto-starts the daemon (status/stop on a fresh home
+  report stopped / not running).
+
+### Suites (Linux, this machine, 2026-12-13, untruncated logs)
+
+- gev-ai: 297 lib + 30 integration = 327 — baseline
+  exact (untouched by PG6). One environment artifact
+  on the first run: with TMPDIR pointed at a
+  home-disk directory the `gevcard` nobody test could
+  not traverse it (the same class of artifact as
+  PG5's); with the default TMPDIR the suite is
+  fully green.
+- gev-cli: bin 154 passed + 2 ignored — baseline
+  exact; integration 111 (cli_pipes 52 = PG5's 45 +
+  7 new PG6 tests; cli_ask 11, cli_command 13,
+  cli_delegate 27, cli_model 4, cli_recovery 1,
+  cli_setup 3), exit 0. The bin suite's first run
+  failed two update tests with "No space left on
+  device" — the 512 MiB tmpfs `/tmp` of this VM —
+  and passed in full with TMPDIR on disk; not a code
+  issue. The daemon tests also pass with a private
+  `XDG_RUNTIME_DIR` set (33/33).
+- gev-editor: 627 and rrg root: 259 — baselines
+  exact.
+- Fixture harness: EQUIVALENT in embedded, cold, and
+  warm modes against the PG1 baselines.
+- Release `gev`: 13,574,328 → 13,650,768 bytes
+  (+76,440 for PG6).
+
+### CI
+
+Submitted on push of the final head; the run
+reference is recorded in the delivery report (per
+Flowork: submitted, not polled). The decisive legs
+are Windows (detachment flags, `pid_alive`, named
+pipes under the lifecycle commands) and macOS
+(setsid/status/stop), neither of which can be
+exercised from this Linux VM.
+
+### Not verified / limitations
+
+- Windows and macOS behavior of the lifecycle
+  commands rests on the pending CI run; locally
+  everything above is Linux (including the setsid
+  session-leader check, which is Linux-only by
+  construction; macOS shares the Unix code path).
+- Orderly shutdown is the `daemon stop` operation
+  (and only it): a daemon killed by signal keeps the
+  pre-PG6 guarantee scope — retained sessions do not
+  guarantee `session_end`, and its `daemon.json` /
+  socket files are left for the stale handling in
+  L1 / the existing bind path.
+- A pre-PG6 daemon (protocol v7 without the status
+  operation) is reported by status as running but
+  unmanageable, and stop directs the user to stop
+  its process directly; it is never misreported as
+  stopped or as a PG6 daemon.
+- Status is the minimal L4 set only: no session or
+  execution listings, per the prompt.
+- The mid-verification VM restart (2026-12-13
+  ~21:52 CST) interrupted one suite run; every suite
+  was re-run to completion afterwards, so no result
+  above rests on the interrupted run.
+
+Status: **awaiting evaluation**.
