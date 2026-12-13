@@ -41,7 +41,8 @@ use std::time::Instant;
 
 use super::ailog::{AiLogger, RequestEnd, RequestTrace, ResponseData, TargetInfo};
 use super::client::{
-    parse_need, request_body_bytes, resolve_key_live, spawn_request_traced, AiConfig, AiEvent,
+    parse_need, request_body_bytes, resolve_key_live, spawn_request_traced_with_facts, AiConfig,
+    AiEvent, RequestFacts,
     AuthMethod, ChatMessage, CredentialStore, KeyResolution, Need, Usage,
 };
 use super::context::{est_messages_tokens, system_content};
@@ -403,6 +404,12 @@ pub struct Session {
     rx: Option<Receiver<AiEvent>>,
     cancel: Option<Arc<AtomicBool>>,
     worker: Option<std::thread::JoinHandle<()>>,
+    /// Facts the in-flight worker publishes as it
+    /// observes them (HTTP status, usage), so the
+    /// cancellation claim below records the real
+    /// values instead of `status: None` when headers
+    /// had already arrived (E2 B2.4).
+    request_facts: Option<RequestFacts>,
     /// The in-flight request's accumulated reasoning
     /// and answer text (A5c): while a request runs,
     /// its stream text lives here — the finish logic
@@ -501,6 +508,7 @@ impl Session {
             rx: None,
             cancel: None,
             worker: None,
+            request_facts: None,
             cur_reasoning: String::new(),
             cur_answer: String::new(),
             fetch_rounds: 0,
@@ -818,9 +826,19 @@ impl Session {
         self.cur_answer.clear();
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.worker = Some(spawn_request_traced(cfg, key, body, tx, cancel.clone(), trace));
+        let facts = RequestFacts::new();
+        self.worker = Some(spawn_request_traced_with_facts(
+            cfg,
+            key,
+            body,
+            tx,
+            cancel.clone(),
+            trace,
+            Some(facts.clone()),
+        ));
         self.rx = Some(rx);
         self.cancel = Some(cancel);
+        self.request_facts = Some(facts);
     }
 
     /// Reset the conversation: drop its engine-owned
@@ -845,6 +863,7 @@ impl Session {
         }
         self.rx = None;
         self.cancel = None;
+        self.request_facts = None;
         self.history.clear();
         self.cur_reasoning.clear();
         self.cur_answer.clear();
@@ -895,10 +914,10 @@ impl Session {
                 turn_id: tid,
                 request_id: self.log_req_seq,
                 outcome: "cancelled",
-                status: None,
+                status: self.request_facts.as_ref().and_then(|f| f.status()),
                 duration_ms,
                 time_to_first_token_ms: ttft_ms,
-                usage: None,
+                usage: self.request_facts.as_ref().and_then(|f| f.usage()),
                 error: None,
                 response: Some(ResponseData {
                     content: self.cur_answer.clone(),
@@ -914,6 +933,7 @@ impl Session {
         }
         self.rx = None;
         self.cancel = None;
+        self.request_facts = None;
         let answer_had_text = !self.cur_answer.is_empty();
         if answer_had_text {
             let text = std::mem::take(&mut self.cur_answer);

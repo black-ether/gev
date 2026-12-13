@@ -36,6 +36,11 @@ impl LogSetting {
     }
 }
 
+/// The daemon protocol's event vocabulary. `Finished`
+/// (consumer completion) and `Released` (execution
+/// release) are synthesized by the daemon host, never
+/// emitted by `Driver::drive`; see the lifecycle
+/// protocol text in `daemon.rs`.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Event {
     Diagnostic(String),
@@ -45,6 +50,7 @@ pub(crate) enum Event {
     Cancelled,
     TimedOut,
     Finished,
+    Released,
 }
 
 /// Session ownership is independent of the event consumer and the transport.
@@ -209,7 +215,9 @@ impl Output {
                 eprintln!("gev: the provider did not answer in time");
                 self.failed = true;
             }
-            _ => {}
+            // Lifecycle frames carry no output; the
+            // daemon client consumes them itself.
+            Event::Dispatched | Event::Finished | Event::Released => {}
         }
     }
 

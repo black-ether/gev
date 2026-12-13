@@ -1060,3 +1060,85 @@ fn a8g_logger_redacts_the_key_from_events_and_payloads() {
         "exactly one request reached the provider"
     );
 }
+
+/// G7 (E2 B2.4): cancelling after headers and a
+/// usage chunk have arrived claims `request_end`
+/// with the real HTTP status and usage, not
+/// `status: None`. The provider goes silent after
+/// the partial output; the session cancel claim
+/// reads the worker-published facts.
+#[test]
+fn cancel_after_headers_claims_real_status_and_usage() {
+    scrub_proxy_env();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut buf = [0u8; 8192];
+        let _ = stream.read(&mut buf);
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n",
+        );
+        let _ = stream.flush();
+        // Silent until the client closes at cancel.
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut byte = [0u8; 1];
+        let _ = stream.read(&mut byte);
+    });
+    let tmp = TempDir::new("cancel-claim");
+    let cfg = load_stub_config(&tmp, &format!("http://{addr}/v1"));
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    let log_base = tmp.0.join("logs");
+    let logger = AiLogger::create(&log_base).expect("the log session creates");
+    logger.session_start(serde_json::json!({"host": "g7-test"}));
+    let session_dir = logger.session_dir().to_path_buf();
+    session.attach_logger(logger);
+    let doc = EmptyDoc::new();
+    let question = "What does alpha do?";
+    let outcome = session.send(question, pending(&session, &cfg, question), &document_target());
+    assert_eq!(outcome, SendOutcome::Dispatched);
+    // Poll until the partial answer has been consumed
+    // (headers, chunk and usage have all arrived),
+    // then cancel mid-silence.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let outcomes = session.poll(&doc);
+        if outcomes
+            .iter()
+            .any(|o| matches!(o, Outcome::AnswerDelta(t) if t == "partial"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the partial chunk arrives");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Give the worker a beat to publish the usage fact
+    // that followed the content chunk.
+    std::thread::sleep(Duration::from_millis(200));
+    let _ = session.poll(&doc);
+    session.cancel();
+    session.wait_for_request_worker();
+    let text = std::fs::read_to_string(session_dir.join("events.jsonl")).unwrap();
+    let records: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let request_end = records
+        .iter()
+        .find(|r| r["kind"] == "request_end")
+        .expect("request_end is claimed");
+    assert_eq!(request_end["outcome"], "cancelled");
+    assert_eq!(
+        request_end["status"], 200,
+        "the claim carries the real status: {request_end}"
+    );
+    assert_eq!(
+        request_end["usage"]["prompt_tokens"], 7,
+        "the claim carries the received usage: {request_end}"
+    );
+}

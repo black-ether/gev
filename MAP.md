@@ -88,7 +88,10 @@ cli/src/daemon.rs                 AI daemon: `gev --serve-ai` host and
                                   context policy, and transports ordered
                                   session events over native IPC
                                   (daemon/windows.rs named pipes,
-                                  daemon/unix.rs Unix domain sockets);
+                                  daemon/unix.rs Unix domain sockets),
+                                  protocol v4 lifecycle Finished ->
+                                  Released -> EOF (completion, execution
+                                  release, closure distinct);
                                   one keyless invocation at a time,
                                   fresh session per connection. Network
                                   configuration is the daemon's own:
@@ -113,8 +116,10 @@ Strictly internal: no binary, no user-facing surface.
 
 ```text
 ai/src/client.rs                  provider config (ai.toml parsing,
-                                  resolution, presets), transport,
-                                  model discovery,
+                                  resolution, presets), transport
+                                  (model execution: reqwest/rustls async
+                                  with genuine cancel termination;
+                                  discovery: ureq), model discovery,
                                   endpoint_origin, freshness_change
 ai/src/manage.rs                  provider definition management
     + spanwrite.rs                (add/edit/remove/rename over

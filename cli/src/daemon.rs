@@ -11,6 +11,71 @@
 //! boundary. Changing proxy variables in a frontend shell therefore
 //! does not affect an already-running daemon — restart it to pick up
 //! new network settings.
+//!
+//! # Lifecycle protocol (version 4)
+//!
+//! Consumer completion, execution release, and session
+//! closure are three distinct, separately observable
+//! points, in a defined order. For every admitted
+//! connection that submits a request frame, the daemon
+//! writes the turn's terminal events, then `Finished`
+//! (consumer completion: the turn's terminal state has
+//! been delivered), then `Released` (execution
+//! release), and then closes the connection (session
+//! closure, observed as EOF after `Released` —
+//! distinguishable from daemon death, which shows EOF
+//! without `Released`, for a consumer that stays
+//! connected). EOF may lag `Released` by the control
+//! watcher's poll interval (<=100 ms).
+//!
+//! `Finished` is attempted before the daemon waits for
+//! the request worker, on normal, interrupted,
+//! timed-out, and refusal paths alike, so completion
+//! always precedes release on the wire. `Released` is
+//! attempted only after, in order: the request worker
+//! has terminated (which implies the local transport
+//! socket is closed), the driver is dropped (the
+//! session log is finalized, `session_end` last and
+//! exactly once), and the execution permit is dropped
+//! — and only when `Finished` was delivered, so
+//! `Released` never precedes `Finished` and release is
+//! never reported before transport termination and
+//! resource reclamation. Release is never inferred
+//! from admission.
+//!
+//! Runtime cleanup — worker wait, log finalization,
+//! permit release — is unconditional and never depends
+//! on `Finished` or `Released` delivery. `Released`
+//! delivery is best-effort: a disconnect or write error
+//! makes it unobservable to that consumer and does not
+//! fail the session or delay cleanup.
+//!
+//! Scoped invariant: `Busy` admission is pre-admission
+//! (that connection holds no session, turn, or permit)
+//! and carries only the `Busy` admission frame. A
+//! connection that disconnects or times out before
+//! submitting a request frame carries no event
+//! envelope; its permit is released by drop. Refusals
+//! after a request frame (stale version, invalid
+//! request, resolution/freshness refusal, driver
+//! refusal) follow the same `Failed` -> `Finished` ->
+//! `Released` -> EOF order with nothing held.
+//!
+//! The version-4 client consumes `Finished` as the
+//! outcome decision, then waits bounded (5 s) for
+//! `Released`/EOF before returning the decided
+//! outcome; EOF or timeout without `Released` after
+//! `Finished` is release-unobserved, not outcome
+//! failure, and never hangs for the turn timeout. EOF
+//! before `Finished`, or `Released` before `Finished`,
+//! is protocol failure. Stale version combinations
+//! refuse cleanly at admission and at the request
+//! version pre-check, with zero provider requests.
+//!
+//! Embedded mode has no wire; the correspondence is:
+//! turn-ended consumed = completion, the driver
+//! worker-wait returning = release, logger drop =
+//! closure.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "daemon/unix.rs"]
@@ -43,15 +108,24 @@ use crate::{Selection, Turn};
 /// directions instead of silently misinterpreting each other.
 /// Protocol version: 2 was PG2's daemon-authority
 /// schema; 3 adds the turn identity to the daemon's
-/// event envelope (PG3) — a version-2 client could not
-/// deserialize the new envelope, so the bump keeps
-/// stale combinations refusing cleanly at admission and
-/// at the request-frame check, per the G3 rule that a
+/// event envelope (PG3); 4 adds the `Released`
+/// execution-release event and the Finished ->
+/// Released -> EOF lifecycle order (PG3 G7) — a
+/// version-3 client would stop at `Finished` and could
+/// not deserialize `Released`, so the bump keeps stale
+/// combinations refusing cleanly at admission and at
+/// the request-frame check, per the G3 rule that a
 /// schema change bumps the version.
-const VERSION: u16 = 3;
+const VERSION: u16 = 4;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSY: &str = "the AI daemon is busy with another session";
+/// The second-daemon refusal, shared by the Unix and
+/// Windows bind paths so the message cannot drift
+/// between platforms (PG3 G7 S7: it previously
+/// surfaced the generic file-lock text).
+pub(crate) const ALREADY_RUNNING: &str =
+    "another gev AI daemon is already running for this config root";
 pub(crate) const KEYLESS_ONLY: &str = "the AI daemon supports only providers with auth = \"none\"";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -249,10 +323,30 @@ fn ask_over_ipc(
     stream.set_read_timeout(Some(TURN_TIMEOUT + IO_TIMEOUT))?;
     let mut output = Output::default();
     let mut session_id = String::new();
+    // Consumer completion (`Finished`) decides the
+    // outcome; execution release (`Released`) is then
+    // observed with a bounded wait before returning
+    // (protocol v4 lifecycle, module doc). EOF or
+    // timeout without `Released` after `Finished` is
+    // release-unobserved — the decided outcome still
+    // returns, never hanging for the turn timeout —
+    // while EOF before `Finished` or `Released`
+    // before `Finished` is protocol failure.
+    let mut finished: Option<Result<String, i32>> = None;
     for sequence in 1.. {
-        let frame: SessionEvent = match read_frame(&mut stream) {
-            Ok(frame) => frame,
+        let frame: SessionEvent = match read_frame::<SessionEvent>(&mut stream) {
+            Ok(frame) => {
+                if finished.is_some() && !matches!(frame.event, Event::Released) {
+                    return Err(invalid(
+                        "AI daemon sent an event after Finished that is not Released",
+                    ));
+                }
+                frame
+            }
             Err(error) => {
+                if let Some(outcome) = finished {
+                    return Ok(outcome);
+                }
                 // EOF from this process also stops the server-side turn.
                 return Err(io::Error::new(
                     error.kind(),
@@ -266,10 +360,18 @@ fn ask_over_ipc(
         if frame.sequence != sequence || session_id.is_empty() || frame.session_id != session_id {
             return Err(invalid("AI daemon session event identity changed"));
         }
-        if matches!(frame.event, Event::Finished) {
-            return Ok(output.finish());
+        match frame.event {
+            Event::Finished => {
+                finished = Some(output.finish());
+                output = Output::default();
+                stream.set_read_timeout(Some(IO_TIMEOUT))?;
+            }
+            Event::Released => match finished {
+                Some(outcome) => return Ok(outcome),
+                None => return Err(invalid("AI daemon sent Released before Finished")),
+            },
+            event => output.apply(event),
         }
-        output.apply(frame.event);
     }
     unreachable!("event sequences are unbounded within a one-shot turn")
 }
@@ -464,6 +566,28 @@ fn recheck_fresh(root: &Path, request: &Request, resolved: &AiConfig) -> Result<
     Ok(())
 }
 
+/// Refuse an admitted connection that submitted a
+/// request frame but never dispatched: `Failed`,
+/// then `Finished` attempted regardless, then the
+/// permit dropped, then `Released` attempted only
+/// when `Finished` was delivered (best-effort; its
+/// failure does not fail the session). Cleanup — the
+/// permit drop — never depends on frame delivery.
+fn refuse_before_dispatch(
+    stream: &mut local::Stream,
+    events: &mut EventSequence,
+    permit: Permit,
+    reason: String,
+) -> io::Result<()> {
+    let failed = events.write(stream, Event::Failed(reason));
+    let finished = events.write(stream, Event::Finished);
+    drop(permit);
+    if finished.is_ok() {
+        let _ = events.write(stream, Event::Released);
+    }
+    failed.and(finished)
+}
+
 fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -483,30 +607,28 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
     let value: serde_json::Value = serde_json::from_slice(&raw)
         .map_err(|error| invalid(&format!("invalid AI daemon request ({error})")))?;
     if value.get("version").and_then(serde_json::Value::as_u64) != Some(u64::from(VERSION)) {
-        events.write(
+        return refuse_before_dispatch(
             &mut stream,
-            Event::Failed("incompatible AI daemon protocol version".into()),
-        )?;
-        drop(permit);
-        return events.write(&mut stream, Event::Finished);
+            &mut events,
+            permit,
+            "incompatible AI daemon protocol version".into(),
+        );
     }
     let request: Request = match serde_json::from_value(value) {
         Ok(request) => request,
         Err(error) => {
-            events.write(
+            return refuse_before_dispatch(
                 &mut stream,
-                Event::Failed(format!("invalid AI daemon request ({error})")),
-            )?;
-            drop(permit);
-            return events.write(&mut stream, Event::Finished);
+                &mut events,
+                permit,
+                format!("invalid AI daemon request ({error})"),
+            );
         }
     };
     let cfg = match resolve(root, &request) {
         Ok(cfg) => cfg,
         Err(reason) => {
-            events.write(&mut stream, Event::Failed(reason))?;
-            drop(permit);
-            return events.write(&mut stream, Event::Finished);
+            return refuse_before_dispatch(&mut stream, &mut events, permit, reason);
         }
     };
     let initial_message = assemble_first_message(&request, &cfg);
@@ -548,7 +670,6 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
         // pre-driver events already carried.
         events.turn_id = driver.turn_id();
         let mut send_error = None;
-        let mut interrupted = false;
         let mut timed_out = false;
         let mut refused = false;
         // Dispatch-time freshness (E2 placement): the recheck runs
@@ -584,7 +705,6 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
                 || cancel.load(Ordering::Acquire),
                 |event| {
                     timed_out |= matches!(&event, Event::TimedOut);
-                    interrupted |= matches!(&event, Event::Cancelled | Event::TimedOut);
                     send_error = events.write(&mut stream, event).err();
                     send_error.is_none()
                 },
@@ -593,44 +713,39 @@ fn serve_client(mut stream: local::Stream, root: &Path, permit: Permit) -> io::R
                 driver.cancel();
             }
         }
-        // The client can receive cancellation promptly.
-        // The execution slot is kept until the request
-        // worker leaves — which, since PG3's pump, is
-        // within the documented release bound after
-        // cancellation even when the provider has not
-        // finished responding: release no longer waits
-        // for the provider, only for the worker.
-        if (interrupted || refused) && send_error.is_none() {
-            send_error = events.write(&mut stream, Event::Finished).err();
-        }
-        // The daemon lifecycle's three distinct points
-        // (PG3): consumer completion — the Finished
-        // event (written below on the normal path, or
-        // above on the interrupted/refused path, where
-        // it deliberately precedes release so the
-        // consumer learns the outcome promptly); every
-        // terminal event has then been delivered and the
-        // consumer's turn is complete — a protocol
-        // signal, not transport EOF. Execution release —
-        // the request worker has left (wait_for_worker),
-        // the driver and its session are dropped (which
-        // terminates the session log: session_end, last
+        // Consumer completion: `Finished` is attempted
+        // before waiting for the worker on every path
+        // (normal, interrupted, timed-out, refused), so
+        // completion always precedes release on the
+        // wire and the consumer learns the outcome
+        // promptly. An earlier send error does not skip
+        // the attempt; whether it was delivered gates
+        // the `Released` attempt below.
+        let finished = events.write(&mut stream, Event::Finished);
+        // Execution release, in order: the request
+        // worker has terminated (which, since G7's
+        // async transport, implies the local transport
+        // socket is closed), the driver is dropped (the
+        // session log is finalized, `session_end` last
         // and exactly once), and the permit drop frees
-        // the execution slot for the next connection.
-        // Session closure — this function returning: the
-        // stream is dropped and the connection ends,
-        // which the consumer observes as EOF after
-        // Finished. None of the three is inferred from
-        // another: completion is the Finished frame,
-        // release is the permit, closure is the
-        // connection's end.
+        // the execution slot. Cleanup is unconditional
+        // and never depends on `Finished` or `Released`
+        // delivery. Session closure is this function
+        // returning: the stream drops and the consumer
+        // observes EOF after `Released` (lagging by the
+        // watcher's <=100 ms poll).
         driver.wait_for_worker();
         drop(driver);
         drop(permit);
+        if finished.is_ok() {
+            // Best-effort: a disconnect or write error
+            // makes release unobservable to that
+            // consumer; it does not fail the session.
+            let _ = events.write(&mut stream, Event::Released);
+        }
         let result = match send_error {
             Some(error) => Err(error),
-            None if interrupted || refused => Ok(()),
-            None => events.write(&mut stream, Event::Finished),
+            None => finished,
         };
         done.store(true, Ordering::Release);
         result

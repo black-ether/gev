@@ -36,6 +36,23 @@ toml = "=1.2.3"
 # blocking, no async runtime; the rustls feature keeps
 # the TLS stack in Rust (ring provider).
 ureq = { version = "=3.1.4", features = ["rustls", "json"] }
+# The model-request execution transport (PG3 G7,
+# Jo's R3 decision after the E2 evaluation): the
+# pinned ureq stack has no supported cancellation
+# for an in-flight call, so genuine local transport
+# termination on cancel requires an async transport.
+# reqwest + rustls (webpki roots, as ureq) on a
+# current-thread Tokio runtime scoped to the
+# existing worker thread; features are pinned
+# exactly because they are behaviour-bearing
+# (gzip = accept-encoding/decompression,
+# system-proxy = env-proxy reading; no socks, no
+# native-tls, no http2 — http1_only at the call
+# site). Discovery (list_models/test_connection)
+# and the gev-cli updater stay on ureq above,
+# unchanged; this pair serves model execution only.
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-webpki-roots", "stream", "gzip", "system-proxy"] }
+tokio = { version = "=1.54.1", features = ["rt", "net", "time", "macros"] }
 # gevcard keyring backend (A6e-E2): native OS credential
 # storage — Windows Credential Manager, macOS Keychain,
 # Linux Secret Service — behind the engine's

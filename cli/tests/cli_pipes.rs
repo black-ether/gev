@@ -1199,11 +1199,15 @@ fn daemon_assembles_each_context_policy_like_embedded() {
     }
 }
 
-/// A one-shot HTTP proxy fixture (blocking discipline). ureq 3
-/// tunnels through HTTP proxies with CONNECT (even for http://
-/// targets), so the fixture answers CONNECT with 200, records the
-/// CONNECT head, and then relays raw bytes between the client and
-/// the real stub until both sides close.
+/// A one-shot HTTP proxy fixture (blocking discipline).
+/// The G7 reqwest transport forwards plain-http targets
+/// through a proxy in absolute form (the recorded delta
+/// from ureq, which CONNECT-tunneled even http://
+/// targets; https targets CONNECT in both). The fixture
+/// records the request head, rewrites an absolute-form
+/// request line to origin form for the real stub, and
+/// relays the response; a CONNECT head is answered 200
+/// and relayed raw, as before.
 struct StubProxy {
     url: String,
     heads: Arc<Mutex<Vec<String>>>,
@@ -1227,7 +1231,7 @@ fn start_stub_proxy(target: std::net::SocketAddr) -> StubProxy {
             stream
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
-            // Read the CONNECT head (headers only, no body).
+            // Read the request head.
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
             let mut head_end = None;
@@ -1245,26 +1249,68 @@ fn start_stub_proxy(target: std::net::SocketAddr) -> StubProxy {
             }
             let Some(head_end) = head_end else { continue };
             let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-            if !head.starts_with("CONNECT ") {
-                continue;
-            }
-            lock_unpoisoned(&seen).push(head);
+            lock_unpoisoned(&seen).push(head.clone());
             let Ok(mut upstream) = std::net::TcpStream::connect(target) else {
                 continue;
             };
             upstream
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
-            if stream
-                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                .is_err()
-            {
-                continue;
-            }
-            // Any bytes already read past the head belong to the
-            // tunnel; forward them, then relay both ways.
-            if buf.len() > head_end {
-                let _ = upstream.write_all(&buf[head_end..]);
+            if head.starts_with("CONNECT ") {
+                if stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .is_err()
+                {
+                    continue;
+                }
+                // Any bytes already read past the head belong to the
+                // tunnel; forward them, then relay both ways.
+                if buf.len() > head_end {
+                    let _ = upstream.write_all(&buf[head_end..]);
+                }
+            } else {
+                // Absolute form: rewrite the request line
+                // to origin form, forward head + body
+                // (reading any body bytes not yet read),
+                // then relay the response below.
+                let mut lines = head.lines();
+                let request_line = lines.next().unwrap_or_default();
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let uri = parts.next().unwrap_or("/");
+                let path = uri
+                    .strip_prefix("http://")
+                    .and_then(|rest| rest.find('/').map(|i| &rest[i..]))
+                    .unwrap_or(uri);
+                let mut forwarded = format!("{method} {path} HTTP/1.1\r\n");
+                for line in lines {
+                    if line.to_ascii_lowercase().starts_with("proxy-") {
+                        continue;
+                    }
+                    forwarded.push_str(line);
+                    forwarded.push_str("\r\n");
+                }
+                forwarded.push_str("\r\n");
+                let content_length: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                let mut body = buf[head_end..].to_vec();
+                while body.len() < content_length {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => body.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                if upstream.write_all(forwarded.as_bytes()).is_err()
+                    || upstream.write_all(&body).is_err()
+                {
+                    continue;
+                }
             }
             let Ok(mut client_read) = stream.try_clone() else {
                 continue;
@@ -1352,10 +1398,11 @@ fn daemon_executes_through_its_own_proxy_environment() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(stdout(&output), format!("{REPLY}\n"));
     let heads = lock_unpoisoned(&proxy.heads).clone();
-    assert_eq!(heads.len(), 1, "exactly one tunnel was opened through the proxy");
+    assert_eq!(heads.len(), 1, "exactly one request traversed the proxy");
     assert!(
-        heads[0].starts_with("CONNECT provider.test:"),
-        "CONNECT for the provider's authority: {}",
+        heads[0].starts_with("POST http://provider.test:"),
+        "plain-http through a proxy is absolute-form under reqwest \
+         (the recorded G7 delta from ureq's CONNECT): {}",
         heads[0]
     );
     assert_eq!(stub.bodies().len(), 1, "the proxy forwarded to the stub");
@@ -1392,9 +1439,9 @@ fn daemon_events_and_log_share_one_session_identity() {
         serde_json::from_slice(&bytes).unwrap()
     };
     let admission = read_value(&mut stream);
-    assert_eq!(admission["Ready"]["version"], 3, "admission: {admission}");
+    assert_eq!(admission["Ready"]["version"], 4, "admission: {admission}");
     let request = serde_json::json!({
-        "version": 3,
+        "version": 4,
         "selection": {"provider": null, "model": null},
         "system_prompt": "",
         "question": "what does this do?",
@@ -1412,21 +1459,34 @@ fn daemon_events_and_log_share_one_session_identity() {
     let mut frames = Vec::new();
     loop {
         let frame = read_value(&mut stream);
-        let done = frame["event"] == "Finished";
+        let done = frame["event"] == "Released";
         frames.push(frame);
         if done {
             break;
         }
     }
-    // Session closure is observable on the transport
-    // itself: after Finished, the daemon ends the
-    // connection (a read returns EOF), distinct from
-    // the completion signal the Finished frame carries.
+    // Lifecycle order (protocol v4): consumer
+    // completion (Finished), then execution release
+    // (Released), then session closure (EOF) — three
+    // distinct observable points.
+    let kinds: Vec<&str> = frames
+        .iter()
+        .map(|f| f["event"].as_str().unwrap_or("object"))
+        .collect();
+    let finished_at = kinds.iter().position(|k| *k == "Finished").unwrap();
+    assert_eq!(
+        kinds.last(),
+        Some(&"Released"),
+        "Released is the last frame: {kinds:?}"
+    );
+    assert!(finished_at < kinds.len() - 1, "Finished precedes Released");
+    // The session log is already finalized when
+    // Released is observed (release precondition).
     let mut byte = [0u8; 1];
     assert_eq!(
         stream.read(&mut byte).unwrap(),
         0,
-        "the connection closes after Finished"
+        "the connection closes after Released"
     );
     let session_id = frames[0]["session_id"].as_str().unwrap().to_string();
     assert!(!session_id.is_empty());
@@ -1665,22 +1725,35 @@ fn read_json_frame(stream: &mut std::os::unix::net::UnixStream) -> serde_json::V
 fn read_events_until_finished(
     stream: &mut std::os::unix::net::UnixStream,
 ) -> Vec<serde_json::Value> {
+    // Protocol v4: read through Finished and Released,
+    // asserting the lifecycle order and EOF after
+    // Released, and return every event.
+    use std::io::Read;
     let mut events = Vec::new();
     loop {
         let frame = read_json_frame(stream);
         let event = frame["event"].clone();
-        let finished = event == serde_json::json!("Finished");
+        let released = event == serde_json::json!("Released");
         events.push(event);
-        if finished {
-            return events;
+        if released {
+            break;
         }
     }
+    let finished_at = events
+        .iter()
+        .position(|e| *e == serde_json::json!("Finished"))
+        .expect("Finished precedes Released");
+    assert_eq!(finished_at, events.len() - 2, "Finished then Released: {events:?}");
+    let mut byte = [0u8; 1];
+    assert_eq!(stream.read(&mut byte).unwrap(), 0, "EOF after Released");
+    events
 }
 
 #[cfg(unix)]
 #[test]
-fn daemon_refuses_a_version_1_request_frame_cleanly() {
-    // G3/E1: a stale (version-1) client meeting a current daemon is
+fn daemon_refuses_a_version_3_request_frame_cleanly() {
+    // G3/E1, retargeted at G7: a stale (version-3) client meeting a
+    // version-4 daemon is
     // refused with a clean incompatibility failure — never silently
     // misread — and no provider request is made.
     let stub = start_scripted_stub(&[REPLY]);
@@ -1691,19 +1764,18 @@ fn daemon_refuses_a_version_1_request_frame_cleanly() {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let admission = read_json_frame(&mut stream);
-    assert_eq!(admission, serde_json::json!({"Ready": {"version": 3}}));
+    assert_eq!(admission, serde_json::json!({"Ready": {"version": 4}}));
     write_json_frame(
         &mut stream,
         &serde_json::json!({
-            "version": 1,
+            "version": 3,
             "selection": {"provider": null, "model": null},
-            "expected_config": "abc",
-            "expected_proxy": "def",
+            "system_prompt": "",
             "question": "explain alpha",
-            "initial_message": "the old client assembled this",
             "ranges": [],
             "breadcrumb": "",
             "document": {"lines": [], "sections": []},
+            "assembly": null,
             "logging": "Off",
         }),
     );
@@ -1722,9 +1794,10 @@ fn daemon_refuses_a_version_1_request_frame_cleanly() {
 
 #[cfg(unix)]
 #[test]
-fn daemon_client_refuses_a_version_1_daemon_cleanly() {
-    // G3/E1, the other direction: a current client meeting a stale
-    // (version-1) daemon refuses at admission, cleanly, with zero
+fn daemon_client_refuses_a_version_3_daemon_cleanly() {
+    // G3/E1, the other direction, retargeted at G7: a version-4
+    // client meeting a stale (version-3) daemon refuses at
+    // admission, cleanly, with zero
     // provider requests.
     let stub = start_scripted_stub(&[REPLY]);
     let home = daemon_fixture("daemon-stale-daemon", &stub, "auth = \"none\"");
@@ -1747,7 +1820,7 @@ fn daemon_client_refuses_a_version_1_daemon_cleanly() {
     let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
     let fake = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        write_json_frame(&mut stream, &serde_json::json!({"Ready": {"version": 1}}));
+        write_json_frame(&mut stream, &serde_json::json!({"Ready": {"version": 3}}));
         // Keep the socket open briefly; the client must refuse on
         // the admission version alone.
         std::thread::sleep(Duration::from_millis(200));
@@ -1781,7 +1854,7 @@ fn daemon_executes_the_request_system_prompt() {
     write_json_frame(
         &mut stream,
         &serde_json::json!({
-            "version": 3,
+            "version": 4,
             "selection": {"provider": null, "model": null},
             "system_prompt": "HOST PROMPT PIN",
             "question": "ordinary question",
@@ -1867,35 +1940,72 @@ fn daemon_refuses_concurrent_asks_and_cancels_on_client_exit() {
     active.0.kill().unwrap();
     active.0.wait().unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    // Lifecycle-aware synchronization (G7, E2 B3):
+    // `turn_end` is flushed before the cancel flag is
+    // even stored, so single-shotting admission after
+    // observing it races release (this test failed
+    // ~7/40 locally and in CI). Instead: wait for the
+    // cancelled session's log to finalize
+    // (`session_end`, a release precondition), then
+    // poll admission against a bound-based deadline —
+    // a follow-up attempt refused Busy is retried, and
+    // admission is proven deterministically by the
+    // follow-up session's log appearing, never by a
+    // sub-bound latency assert. PG3/G7 contract:
+    // execution release follows the worker and its
+    // transport termination, not the provider, which
+    // has still not finished its response (resume is
+    // unsent) when the follow-up is admitted.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         if logged_events(&logs).iter().flatten().any(|event| {
-            event["kind"] == "turn_end" && event["outcome"] == "cancelled"
+            event["kind"] == "session_end"
         }) {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "turn never cancelled");
+        assert!(std::time::Instant::now() < deadline, "session never finalized");
         std::thread::sleep(Duration::from_millis(20));
     }
-    // PG3 contract: execution release follows the
-    // worker, not the provider. The cancelled worker
-    // returns within the release bound even though the
-    // provider has not finished its response (resume
-    // is still unsent), so a follow-up ask is admitted
-    // — not refused busy — and waits on the provider;
-    // it completes once the stub is resumed and serves
-    // it. (Before PG3 the slot stayed busy until the
-    // provider finished.)
     assert_eq!(stub.bodies().len(), 1);
-    let mut next = home.base_command(exe)
-        .args(["--backend", "daemon", "second question"])
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(750));
-    assert!(
-        next.try_wait().unwrap().is_none(),
-        "the follow-up ask is admitted and waiting on the provider, not refused busy"
-    );
+    let follow_logs = home.root.join("follow-logs");
+    std::fs::create_dir_all(&follow_logs).unwrap();
+    let next = loop {
+        let mut attempt = home.base_command(exe)
+            .args(["--backend", "daemon", "--log", "second question"])
+            .env("GEV_AI_LOG_DIR", &follow_logs)
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().unwrap();
+        // Admitted: the daemon creates the follow-up
+        // session's log. Refused Busy: the attempt
+        // exits; retry until the bound deadline.
+        let admitted = loop {
+            if std::fs::read_dir(&follow_logs).is_ok_and(|mut d| d.next().is_some()) {
+                break true;
+            }
+            if attempt.try_wait().unwrap().is_some() {
+                break false;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "follow-up ask was not admitted within the release bound"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        if admitted {
+            break attempt;
+        }
+        let output = attempt.wait_with_output().unwrap();
+        assert!(
+            stderr(&output).contains("busy"),
+            "a refused follow-up attempt is refused Busy, not otherwise: {}",
+            stderr(&output)
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "follow-up ask was not admitted within the release bound"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
     resume_tx.send(()).unwrap();
     let next = next.wait_with_output().unwrap();
     assert!(next.status.success(), "follow-up ask succeeds: {}", stderr(&next));
@@ -2056,4 +2166,162 @@ fn piped_content_is_never_a_prompt_answer() {
     }
     assert_eq!(home.config_bytes(), before);
     assert_eq!(stub.dropped(), 0);
+}
+
+/// G7 (E2 B3): in-band cancellation over the raw
+/// protocol. The client cancels with a control byte
+/// while the provider is silent; the frame order is
+/// Cancelled, Finished, Released, EOF, the session
+/// log is already finalized when Released is
+/// observed, and a follow-up connection is admitted
+/// immediately after Released — release observed
+/// directly, never inferred from admission.
+#[cfg(unix)]
+#[test]
+fn daemon_in_band_cancel_orders_finished_released_eof() {
+    use std::io::Read as _;
+    let release = Arc::new(AtomicBool::new(false));
+    let stall = release.clone();
+    let stub = start_scripted_stub_with(&[REPLY], move |_, stream, _| {
+        if stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+            )
+            .is_err()
+            || stream.flush().is_err()
+        {
+            return false;
+        }
+        let stalled = std::time::Instant::now();
+        while !stall.load(Ordering::SeqCst) && stalled.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    });
+    let home = daemon_fixture("daemon-in-band-cancel", &stub, "auth = \"none\"");
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let log_dir = home.root.join("cancel-order-logs");
+    let mut stream = std::os::unix::net::UnixStream::connect(daemon_socket_path(&home)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let admission = read_json_frame(&mut stream);
+    assert_eq!(admission, serde_json::json!({"Ready": {"version": 4}}));
+    write_json_frame(
+        &mut stream,
+        &serde_json::json!({
+            "version": 4,
+            "selection": {"provider": null, "model": null},
+            "system_prompt": "",
+            "question": "what is this?",
+            "ranges": [],
+            "breadcrumb": "",
+            "document": {"lines": [], "sections": []},
+            "assembly": null,
+            "logging": {"Directory": {"path": log_dir, "label": "cancel-order-logs"}},
+        }),
+    );
+    // Wait until the request is dispatched and the
+    // partial chunk has been delivered, then cancel
+    // in-band with a control byte.
+    let mut events: Vec<serde_json::Value> = Vec::new();
+    loop {
+        let frame = read_json_frame(&mut stream);
+        let event = frame["event"].clone();
+        let dispatched = event == serde_json::json!("Dispatched");
+        events.push(event);
+        if dispatched {
+            break;
+        }
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while stub.bodies().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the ask reaches the provider");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    stream.write_all(b"\x03").unwrap();
+    stream.flush().unwrap();
+    loop {
+        let frame = read_json_frame(&mut stream);
+        let event = frame["event"].clone();
+        let released = event == serde_json::json!("Released");
+        events.push(event);
+        if released {
+            break;
+        }
+    }
+    let names: Vec<String> = events
+        .iter()
+        .map(|e| {
+            e.as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| e.as_object().unwrap().keys().next().unwrap().clone())
+        })
+        .collect();
+    let cancelled_at = names.iter().position(|n| n == "Cancelled").expect("Cancelled frame");
+    let finished_at = names.iter().position(|n| n == "Finished").expect("Finished frame");
+    assert_eq!(names.last().map(String::as_str), Some("Released"));
+    assert!(
+        cancelled_at < finished_at && finished_at == names.len() - 2,
+        "Cancelled, Finished, Released in order: {names:?}"
+    );
+    // Release precondition: the session log is already
+    // finalized when Released is observed.
+    let sessions = logged_events(&log_dir);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(
+        sessions[0].last().unwrap()["kind"],
+        "session_end",
+        "session_end is logged before Released is observed"
+    );
+    assert_eq!(
+        sessions[0]
+            .iter()
+            .find(|e| e["kind"] == "request_end")
+            .unwrap()["outcome"],
+        "cancelled"
+    );
+    // Session closure: EOF after Released.
+    let mut byte = [0u8; 1];
+    assert_eq!(stream.read(&mut byte).unwrap(), 0, "EOF after Released");
+    drop(stream);
+    // Immediate follow-up admission: the slot is free
+    // (the provider is still stalled — release did not
+    // wait for it).
+    let mut probe = std::os::unix::net::UnixStream::connect(daemon_socket_path(&home)).unwrap();
+    probe
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let admission = read_json_frame(&mut probe);
+    assert_eq!(
+        admission,
+        serde_json::json!({"Ready": {"version": 4}}),
+        "follow-up admitted immediately after Released"
+    );
+    drop(probe);
+    release.store(true, Ordering::SeqCst);
+}
+
+/// G7 S7: a second daemon for the same config root
+/// refuses with a message naming the AI daemon, not
+/// the generic file-lock text.
+#[test]
+fn second_daemon_refuses_with_daemon_lock_message() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-second", &stub, "auth = \"none\"");
+    let exe = Path::new(env!("CARGO_BIN_EXE_gev"));
+    let _daemon = DaemonChild::start(&home, exe);
+    let output = home.run(&["--serve-ai"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("another gev AI daemon is already running"),
+        "the refusal names the daemon: {}",
+        stderr(&output)
+    );
+    assert!(
+        !stderr(&output).contains("updating this file"),
+        "no generic file-lock text: {}",
+        stderr(&output)
+    );
 }

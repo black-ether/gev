@@ -26,7 +26,6 @@
 //! and any future standalone interface share the one
 //! config file and this one loader.
 
-use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -3155,10 +3154,11 @@ pub fn request_body_bytes(cfg: &AiConfig, messages: &[ChatMessage]) -> Vec<u8> {
 
 /// Spawn the streaming request on a worker thread.
 /// Events arrive on `tx`; setting `cancel` makes the
-/// worker exit promptly — within the pump poll
-/// granularity, even if the provider has gone silent
-/// mid-stream (PG3) — and exit silently (the caller
-/// owns the cancelled UI state).
+/// worker exit promptly and terminates the local
+/// transport — even if the provider has gone silent
+/// mid-stream or the connection is still being
+/// established (PG3 G7) — and exit silently (the
+/// caller owns the cancelled UI state).
 pub fn spawn_request(
     cfg: AiConfig,
     key: Option<String>,
@@ -3184,8 +3184,31 @@ pub fn spawn_request_traced(
     cancel: Arc<AtomicBool>,
     trace: Option<super::ailog::RequestTrace>,
 ) -> std::thread::JoinHandle<()> {
+    spawn_request_traced_with_facts(cfg, key, body, tx, cancel, trace, None)
+}
+
+/// `spawn_request_traced` with a facts cell the
+/// worker publishes the observed HTTP status and
+/// usage into (see [`RequestFacts`]).
+pub fn spawn_request_traced_with_facts(
+    cfg: AiConfig,
+    key: Option<String>,
+    body: Vec<u8>,
+    tx: Sender<AiEvent>,
+    cancel: Arc<AtomicBool>,
+    trace: Option<super::ailog::RequestTrace>,
+    facts: Option<RequestFacts>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        run_request(&cfg, key.as_deref(), &body, &tx, &cancel, trace);
+        run_request(
+            &cfg,
+            key.as_deref(),
+            &body,
+            &tx,
+            &cancel,
+            trace,
+            facts.as_ref(),
+        );
     })
 }
 
@@ -3268,8 +3291,9 @@ fn run_request(
     tx: &Sender<AiEvent>,
     cancel: &AtomicBool,
     trace: Option<super::ailog::RequestTrace>,
+    facts: Option<&RequestFacts>,
 ) {
-    let outcome = run_stream(cfg, key, body, tx, cancel);
+    let outcome = run_stream(cfg, key, body, tx, cancel, facts);
     if let Some(t) = trace {
         let need_line = if outcome.error.is_none() && parse_need(&outcome.content).is_some() {
             outcome
@@ -3318,115 +3342,293 @@ fn run_request(
     }
 }
 
-/// One raw material the pump thread (below) hands the
-/// request worker: the blocking transport calls happen
-/// on the pump; the worker assembles the outcome.
-enum PumpEvent {
-    /// Response headers arrived with a 2xx status; body
-    /// lines follow.
-    Response(u16),
-    /// One body line, or the read error that ended the
-    /// stream.
-    Line(std::io::Result<String>),
-    /// The send itself failed: the user-facing
-    /// transport message.
-    SendFailed(String),
-    /// A non-2xx response: status and body text.
-    ErrorBody(u16, String),
+/// Facts the request worker publishes as it observes
+/// them, so a host-side cancellation claim
+/// (`Session::cancel`) records the real HTTP status
+/// and usage instead of claiming `status: None` for a
+/// request whose headers had already arrived (E2
+/// B2.4). The worker remains the exact recorder when
+/// it claims `request_end` itself; this cell only
+/// closes the claim race.
+#[derive(Clone, Default)]
+pub struct RequestFacts {
+    inner: Arc<std::sync::Mutex<RequestFactsInner>>,
 }
 
-/// How often the request worker re-checks the cancel
-/// flag while waiting for the pump: the granularity of
-/// the cancellation bound (PG3). The documented
-/// execution-release bound after cancellation is
-/// **2 seconds** — from the cancel taking effect to
-/// the worker's return, and in daemon mode to the
-/// execution slot's release — regardless of provider
-/// silence. Measured locally against a silent-provider
-/// fixture (PG3): ~30 ms cancel-to-worker-return,
-/// ~52 ms client-disconnect-to-daemon-release; the
-/// bound carries the margin for loaded CI runners.
-const PUMP_POLL: Duration = Duration::from_millis(25);
+#[derive(Default)]
+struct RequestFactsInner {
+    status: Option<u16>,
+    usage: Option<serde_json::Value>,
+}
 
-/// The pump thread's blocking half (PG3): build the
-/// agent, send the request, and forward the raw
-/// materials — response status, then body lines — to
-/// the request worker. Every blocking transport call
-/// lives here, so the worker never blocks on the
-/// provider. When the worker goes away (cancellation),
-/// the next failed send ends the pump; a provider that
-/// stays silent leaves it blocked in the read until
-/// data, close, or the transport's global timeout.
-fn pump_request(
-    cfg: &AiConfig,
-    key: Option<&str>,
-    body: Vec<u8>,
-    pump_tx: std::sync::mpsc::Sender<PumpEvent>,
-) {
-    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-    // Redirect discipline (A6e-E4, characterized
-    // against the pinned ureq 3.1.4): the default
-    // agent follows redirects (max_redirects = 10)
-    // and, while ureq's `RedirectAuthHeaders::Never`
-    // default withholds the Authorization header
-    // from a redirected call, the follow itself
-    // still transmits the request to the new
-    // origin — header stripping alone is not the
-    // rule Jojo set. For stored-auth requests
-    // redirects are therefore disabled outright:
-    // a redirect response surfaces as the error it
-    // is (http_status_as_error is off), and neither
-    // the credential nor the request content ever
-    // reaches a second origin. Other methods keep
-    // the transport's default behavior, pinned by
-    // the characterization tests.
-    let agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_global(Some(Duration::from_secs(600)))
-        .http_status_as_error(false)
-        .max_redirects(if cfg.auth == AuthMethod::Stored {
-            0
-        } else {
-            10
-        })
-        .build()
-        .new_agent();
-    let mut req = agent
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .header("HTTP-Referer", "https://github.com/black-ether/gev")
-        .header("X-Title", "gev");
-    if let Some(key) = key {
-        req = req.header("Authorization", &format!("Bearer {key}"));
+impl RequestFacts {
+    pub fn new() -> RequestFacts {
+        RequestFacts::default()
     }
-    let mut resp = match req.send(body.as_slice()) {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = pump_tx.send(PumpEvent::SendFailed(friendly_transport_error(&e)));
+
+    pub fn status(&self) -> Option<u16> {
+        self.inner.lock().ok().and_then(|f| f.status)
+    }
+
+    pub fn usage(&self) -> Option<serde_json::Value> {
+        self.inner.lock().ok().and_then(|f| f.usage.clone())
+    }
+
+    fn record_status(&self, status: u16) {
+        if let Ok(mut f) = self.inner.lock() {
+            f.status = Some(status);
+        }
+    }
+
+    fn record_usage(&self, usage: serde_json::Value) {
+        if let Ok(mut f) = self.inner.lock() {
+            f.usage = Some(usage);
+        }
+    }
+}
+
+/// How often the async request loop re-checks the
+/// cancel flag while an await is pending: the
+/// granularity of the cancellation bound (PG3/G7).
+/// The documented execution-release bound after
+/// cancellation is **2 seconds** — from the cancel
+/// taking effect to the worker's return (which, since
+/// G7, implies the local transport socket is closed),
+/// and in daemon mode to the execution slot's release
+/// and the Released event — regardless of provider
+/// silence, including during connection establishment.
+/// Measured locally against silent-provider fixtures;
+/// the bound carries the margin for loaded CI runners.
+/// The pre-existing 600 s total request cap still
+/// bounds a request nobody cancels.
+const CANCEL_POLL: Duration = Duration::from_millis(10);
+
+async fn cancel_wait(cancel: &AtomicBool) {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
             return;
         }
-    };
-    let status = resp.status().as_u16();
-    if !(200..300).contains(&status) {
-        let text = resp.body_mut().read_to_string().unwrap_or_default();
-        let _ = pump_tx.send(PumpEvent::ErrorBody(status, text));
-        return;
+        tokio::time::sleep(CANCEL_POLL).await;
     }
-    if pump_tx.send(PumpEvent::Response(status)).is_err() {
-        return;
+}
+
+/// Race one await against cancellation. `None` means
+/// cancelled: the future is dropped, which drops the
+/// in-flight request/response and closes the local
+/// transport socket — the genuine termination G7
+/// exists for. Partial state lives outside the raced
+/// futures, so cancellation never discards the facts
+/// already accumulated.
+async fn race_cancel<T>(
+    cancel: &AtomicBool,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = cancel_wait(cancel) => None,
+        value = fut => Some(value),
     }
-    let reader = resp.into_body().into_reader();
-    let mut lines = BufReader::new(reader).lines();
-    loop {
-        match lines.next() {
-            Some(result) => {
-                if pump_tx.send(PumpEvent::Line(result)).is_err() {
-                    return;
-                }
+}
+
+enum SendOutcome {
+    Response(reqwest::Response),
+    Cancelled,
+    Failed(String),
+}
+
+/// Send the model request (following redirects only
+/// under the non-stored discipline), racing every
+/// await against cancellation.
+#[allow(clippy::too_many_arguments)]
+async fn send_model_request(
+    client: &reqwest::Client,
+    cfg: &AiConfig,
+    key: Option<&str>,
+    body: &[u8],
+    cancel: &AtomicBool,
+    deadline: std::time::Instant,
+) -> SendOutcome {
+    // Redirect discipline (A6e-E4, preserved under
+    // G7): for stored-auth requests redirects are
+    // disabled outright — a redirect response surfaces
+    // as the error it is and neither the credential
+    // nor the request content reaches a second origin.
+    // Other auth methods follow up to 10 redirects,
+    // but the Authorization header is withheld from
+    // every redirected call (ureq's
+    // `RedirectAuthHeaders::Never` behaviour, which
+    // reqwest's own policy does not reproduce for
+    // same-host redirects — hence the manual loop with
+    // reqwest's redirect handling disabled), and no
+    // Referer is added. 301/302/303 convert to a
+    // bodyless GET; 307/308 resend the body without
+    // the credential.
+    let mut url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let mut method = reqwest::Method::POST;
+    let mut send_body = true;
+    let mut send_auth = true;
+    for hop in 0..=10usize {
+        if cancel.load(Ordering::Relaxed) {
+            return SendOutcome::Cancelled;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return SendOutcome::Failed(
+                "request failed: operation timed out".to_string(),
+            );
+        }
+        let mut req = client
+            .request(method.clone(), &url)
+            .timeout(remaining)
+            .header("HTTP-Referer", "https://github.com/black-ether/gev")
+            .header("X-Title", "gev");
+        if send_body {
+            req = req
+                .header("Content-Type", "application/json")
+                .body(body.to_vec());
+        }
+        if send_auth {
+            if let Some(key) = key {
+                req = req.header("Authorization", format!("Bearer {key}"));
             }
-            None => return,
+        }
+        let resp = match race_cancel(cancel, req.send()).await {
+            None => return SendOutcome::Cancelled,
+            Some(Err(e)) => return SendOutcome::Failed(friendly_reqwest_error(&e)),
+            Some(Ok(resp)) => resp,
+        };
+        let status = resp.status().as_u16();
+        let redirect = matches!(status, 301 | 302 | 303 | 307 | 308)
+            && cfg.auth != AuthMethod::Stored
+            && resp.headers().contains_key(reqwest::header::LOCATION);
+        if !redirect {
+            return SendOutcome::Response(resp);
+        }
+        if hop == 10 {
+            return SendOutcome::Failed(
+                "request failed: too many redirects".to_string(),
+            );
+        }
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let next = match resp.url().join(&location) {
+            Ok(next) => next,
+            Err(_) => {
+                return SendOutcome::Failed(
+                    "request failed: invalid redirect location".to_string(),
+                )
+            }
+        };
+        drop(resp);
+        if matches!(status, 301 | 302 | 303) {
+            method = reqwest::Method::GET;
+            send_body = false;
+        }
+        send_auth = false;
+        url = next.to_string();
+    }
+    unreachable!("the redirect loop returns within 11 hops")
+}
+
+enum LineFlow {
+    Continue,
+    Done,
+    Cancelled,
+    Failed(ReqOutcome),
+}
+
+/// Process one SSE line into the partial state,
+/// forwarding deltas to the host. Cancellation is
+/// re-checked by the caller before each line, so a
+/// chunk that landed while the read was pending is
+/// not delivered once the user has cancelled.
+fn process_sse_line(
+    line: &str,
+    partial: &mut ReqPartial,
+    tx: &Sender<AiEvent>,
+    started: std::time::Instant,
+    facts: Option<&RequestFacts>,
+) -> LineFlow {
+    let Some(data) = line.strip_prefix("data:") else {
+        return LineFlow::Continue; // SSE comments / keepalives
+    };
+    let data = data.trim();
+    if data == "[DONE]" {
+        return LineFlow::Done;
+    }
+    if data.is_empty() {
+        return LineFlow::Continue;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+        return LineFlow::Continue; // a malformed chunk must not kill the stream
+    };
+    if let Some(err) = v.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("provider error");
+        let mut out = ReqOutcome::failed(
+            started,
+            partial.status,
+            msg.to_string(),
+            std::mem::take(&mut partial.content),
+        );
+        out.reasoning = std::mem::take(&mut partial.reasoning);
+        out.ttft_ms = partial.ttft_ms;
+        out.usage = partial.usage.take();
+        out.partial = true;
+        return LineFlow::Failed(out);
+    }
+    if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+        if let Some(facts) = facts {
+            facts.record_usage(u.clone());
+        }
+        partial.usage = Some(Usage {
+            prompt_tokens: u.get("prompt_tokens").and_then(|t| t.as_u64()),
+            completion_tokens: u.get("completion_tokens").and_then(|t| t.as_u64()),
+            cost: u.get("cost").and_then(|c| c.as_f64()),
+            raw: Some(u.clone()),
+        });
+    }
+    let Some(delta) = v
+        .pointer("/choices/0/delta")
+        .cloned()
+        .filter(|d| !d.is_null())
+    else {
+        return LineFlow::Continue;
+    };
+    if let Some(r) = delta
+        .get("reasoning")
+        .or_else(|| delta.get("reasoning_content"))
+        .and_then(|r| r.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        if partial.ttft_ms.is_none() {
+            partial.ttft_ms = Some(started.elapsed().as_millis() as u64);
+        }
+        partial.reasoning.push_str(r);
+        if tx.send(AiEvent::Reasoning(r.to_string())).is_err() {
+            return LineFlow::Cancelled;
         }
     }
+    if let Some(c) = delta
+        .get("content")
+        .and_then(|c| c.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        if partial.ttft_ms.is_none() {
+            partial.ttft_ms = Some(started.elapsed().as_millis() as u64);
+        }
+        partial.content.push_str(c);
+        if tx.send(AiEvent::Token(c.to_string())).is_err() {
+            return LineFlow::Cancelled;
+        }
+    }
+    LineFlow::Continue
 }
 
 fn run_stream(
@@ -3435,72 +3637,97 @@ fn run_stream(
     body: &[u8],
     tx: &Sender<AiEvent>,
     cancel: &AtomicBool,
+    facts: Option<&RequestFacts>,
 ) -> ReqOutcome {
     let started = std::time::Instant::now();
-    // The pump (PG3): the pinned ureq exposes no
-    // cancellation handle for an in-flight call, and
-    // its body reader blocks in a socket read — a
-    // provider that goes silent mid-stream (or never
-    // answers) would hold the worker until the 600 s
-    // global timeout, and with it the session and, in
-    // daemon mode, the execution slot. So the blocking
-    // calls (send, then the line reads) run on a
-    // detached pump thread that forwards raw materials;
-    // this worker waits with a short poll, checking the
-    // cancel flag between waits, and returns the
-    // cancelled outcome promptly. The pump then exits
-    // on its next failed send, or stays blocked in the
-    // read until the provider sends, closes, or the
-    // existing global timeout fires: it owns only the
-    // response, holds no session state, and is never
-    // joined. No receive timeout is introduced — a
-    // slow-but-live stream is waited on indefinitely,
-    // exactly as before.
-    let (pump_tx, pump_rx) = std::sync::mpsc::channel::<PumpEvent>();
-    {
-        let cfg = cfg.clone();
-        let key = key.map(str::to_string);
-        let body = body.to_vec();
-        std::thread::spawn(move || pump_request(&cfg, key.as_deref(), body, pump_tx));
+    // Preset cancellation dispatches nothing (E1:
+    // the pump sent anyway).
+    if cancel.load(Ordering::Relaxed) {
+        return ReqOutcome::cancelled(started, ReqPartial::default());
     }
-    // Wait for the response (or its failure), checking
-    // for cancellation between waits.
-    let status = loop {
-        if cancel.load(Ordering::Relaxed) {
-            return ReqOutcome::cancelled(started, ReqPartial::default());
-        }
-        match pump_rx.recv_timeout(PUMP_POLL) {
-            Ok(PumpEvent::Response(status)) => break status,
-            Ok(PumpEvent::SendFailed(message)) => {
-                return ReqOutcome::failed(started, None, message, String::new());
-            }
-            Ok(PumpEvent::ErrorBody(status, text)) => {
-                return ReqOutcome::failed(
-                    started,
-                    Some(status),
-                    http_error_message(status, &text),
-                    text,
-                );
-            }
-            Ok(PumpEvent::Line(_)) => {
-                return ReqOutcome::failed(
-                    started,
-                    None,
-                    "stream broke: body data before response headers".into(),
-                    String::new(),
-                );
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return ReqOutcome::failed(
-                    started,
-                    None,
-                    "stream broke: the request thread ended".into(),
-                    String::new(),
-                );
-            }
+    // The async transport (G7): a current-thread
+    // Tokio runtime scoped to this existing worker
+    // thread. Dropping the in-flight future on cancel
+    // drops the request/response and closes the local
+    // socket in every phase — connection
+    // establishment, before headers, silent streaming,
+    // partial output, [DONE] held open — so worker
+    // return implies transport termination. No
+    // receive/inactivity timeout is introduced: a
+    // slow-but-live stream is waited on until it
+    // completes, the user cancels, or the pre-existing
+    // 600 s total cap fires.
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            return ReqOutcome::failed(
+                started,
+                None,
+                format!("request failed: could not start the request runtime ({e})"),
+                String::new(),
+            )
         }
     };
+    runtime.block_on(run_stream_async(cfg, key, body, tx, cancel, facts, started))
+}
+
+async fn run_stream_async(
+    cfg: &AiConfig,
+    key: Option<&str>,
+    body: &[u8],
+    tx: &Sender<AiEvent>,
+    cancel: &AtomicBool,
+    facts: Option<&RequestFacts>,
+    started: std::time::Instant,
+) -> ReqOutcome {
+    // Client per request, pooling disabled: no idle
+    // socket outlives the request, so resource
+    // baselines never depend on pool state (E2 B2.1).
+    // http1_only pins the wire protocol ureq spoke
+    // (no ALPN HTTP/2); rustls with webpki roots as
+    // before; gzip + system-proxy features preserve
+    // accept-encoding/decompression and env-proxy
+    // handling; redirects are handled manually in
+    // send_model_request. The User-Agent value is the
+    // one the ureq transport sent, pinned explicitly
+    // for request equivalence.
+    let client = match reqwest::Client::builder()
+        .http1_only()
+        .pool_max_idle_per_host(0)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(600))
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+        .user_agent("ureq/3.1.4")
+        .build()
+    {
+        Ok(client) => client,
+        Err(e) => {
+            return ReqOutcome::failed(
+                started,
+                None,
+                friendly_reqwest_error(&e),
+                String::new(),
+            )
+        }
+    };
+    let deadline = started + Duration::from_secs(600);
+    let mut resp = match send_model_request(&client, cfg, key, body, cancel, deadline).await {
+        SendOutcome::Cancelled => {
+            return ReqOutcome::cancelled(started, ReqPartial::default())
+        }
+        SendOutcome::Failed(message) => {
+            return ReqOutcome::failed(started, None, message, String::new())
+        }
+        SendOutcome::Response(resp) => resp,
+    };
+    let status = resp.status().as_u16();
+    if let Some(facts) = facts {
+        facts.record_status(status);
+    }
     let mut partial = ReqPartial {
         status: Some(status),
         ttft_ms: None,
@@ -3508,131 +3735,106 @@ fn run_stream(
         content: String::new(),
         reasoning: String::new(),
     };
-    loop {
+    if !(200..300).contains(&status) {
+        // The error body is read whole, as before
+        // (unbounded accumulation accepted as the
+        // pre-existing shape, E2 B2.6), raced against
+        // cancellation like every other await.
+        let text = match race_cancel(cancel, resp.text()).await {
+            None => return ReqOutcome::cancelled(started, partial),
+            Some(Ok(text)) => text,
+            Some(Err(_)) => String::new(),
+        };
+        drop(client);
+        return ReqOutcome::failed(
+            started,
+            Some(status),
+            http_error_message(status, &text),
+            text,
+        );
+    }
+    // Incremental chunk consumption restores the TCP
+    // backpressure the unbounded pump channel removed.
+    // A single newline-free line remains an unbounded
+    // accumulation, as before (E2 B2.6).
+    let mut buffer: Vec<u8> = Vec::new();
+    let outcome = 'stream: loop {
         if cancel.load(Ordering::Relaxed) {
-            return ReqOutcome::cancelled(started, partial);
+            break ReqOutcome::cancelled(started, partial);
         }
-        let line = match pump_rx.recv_timeout(PUMP_POLL) {
-            Ok(PumpEvent::Line(Ok(l))) => l,
-            Ok(PumpEvent::Line(Err(e))) => {
-                let mut out = ReqOutcome::failed(
-                    started,
-                    Some(status),
-                    format!("stream broke: {e}"),
-                    std::mem::take(&mut partial.content),
-                );
-                out.reasoning = partial.reasoning;
-                out.ttft_ms = partial.ttft_ms;
-                out.usage = partial.usage;
-                out.partial = true;
-                return out;
+        let chunk = match race_cancel(cancel, resp.chunk()).await {
+            None => break ReqOutcome::cancelled(started, partial),
+            Some(Ok(Some(chunk))) => chunk,
+            Some(Ok(None)) => {
+                // End of stream: a final unterminated
+                // line is processed as the exhausted
+                // line iterator processed it before.
+                if !buffer.is_empty() {
+                    let line = match String::from_utf8(std::mem::take(&mut buffer)) {
+                        Ok(line) => line,
+                        Err(e) => {
+                            break stream_broke(started, &mut partial, &e.to_string())
+                        }
+                    };
+                    match process_sse_line(line.trim_end_matches('\r'), &mut partial, tx, started, facts) {
+                        LineFlow::Continue | LineFlow::Done => {}
+                        LineFlow::Cancelled => {
+                            break ReqOutcome::cancelled(started, partial)
+                        }
+                        LineFlow::Failed(out) => break out,
+                    }
+                }
+                if cancel.load(Ordering::Relaxed) {
+                            break ReqOutcome::cancelled(started, partial);
+                        }
+                        break completed_outcome(started, partial);
             }
-            Ok(_) => {
-                // Response / SendFailed / ErrorBody
-                // cannot arrive after the response: a
-                // broken stream.
-                let mut out = ReqOutcome::failed(
-                    started,
-                    Some(status),
-                    "stream broke: unexpected response event".into(),
-                    std::mem::take(&mut partial.content),
-                );
-                out.reasoning = partial.reasoning;
-                out.ttft_ms = partial.ttft_ms;
-                out.usage = partial.usage;
-                out.partial = true;
-                return out;
+            Some(Err(e)) => {
+                break stream_broke(started, &mut partial, &reqwest_error_cause(&e))
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            // The pump ended without another line: end
-            // of stream, as the exhausted line iterator
-            // was before.
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        // …and again after the read: a chunk that
-        // landed while the read was blocked must not be
-        // delivered once the user has cancelled.
-        if cancel.load(Ordering::Relaxed) {
-            return ReqOutcome::cancelled(started, partial);
-        }
-        let Some(data) = line.strip_prefix("data:") else {
-            continue; // SSE comments / keepalives (": OPENROUTER PROCESSING", ...)
-        };
-        let data = data.trim();
-        if data == "[DONE]" {
-            break;
-        }
-        if data.is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
-            continue; // a malformed chunk must not kill the stream
-        };
-        if let Some(err) = v.get("error") {
-            let msg = err
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("provider error");
-            let mut out = ReqOutcome::failed(
+        buffer.extend_from_slice(&chunk);
+        while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
+            let raw: Vec<u8> = buffer.drain(..=pos).collect();
+            if cancel.load(Ordering::Relaxed) {
+                break 'stream ReqOutcome::cancelled(started, partial);
+            }
+            let line = match String::from_utf8(raw) {
+                Ok(line) => line,
+                Err(e) => break 'stream stream_broke(started, &mut partial, &e.to_string()),
+            };
+            match process_sse_line(
+                line.trim_end_matches(['\n', '\r']),
+                &mut partial,
+                tx,
                 started,
-                Some(status),
-                msg.to_string(),
-                std::mem::take(&mut partial.content),
-            );
-            out.reasoning = partial.reasoning;
-            out.ttft_ms = partial.ttft_ms;
-            out.usage = partial.usage;
-            out.partial = true;
-            return out;
-        }
-        if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
-            partial.usage = Some(Usage {
-                prompt_tokens: u.get("prompt_tokens").and_then(|t| t.as_u64()),
-                completion_tokens: u.get("completion_tokens").and_then(|t| t.as_u64()),
-                cost: u.get("cost").and_then(|c| c.as_f64()),
-                raw: Some(u.clone()),
-            });
-        }
-        let Some(delta) = v
-            .pointer("/choices/0/delta")
-            .cloned()
-            .filter(|d| !d.is_null())
-        else {
-            continue;
-        };
-        if let Some(r) = delta
-            .get("reasoning")
-            .or_else(|| delta.get("reasoning_content"))
-            .and_then(|r| r.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            if partial.ttft_ms.is_none() {
-                partial.ttft_ms = Some(started.elapsed().as_millis() as u64);
-            }
-            partial.reasoning.push_str(r);
-            if tx.send(AiEvent::Reasoning(r.to_string())).is_err() {
-                return ReqOutcome::cancelled(started, partial);
+                facts,
+            ) {
+                LineFlow::Continue => {}
+                // [DONE]: the response and client drop
+                // below, closing a held-open connection
+                // in the same step (E1's pump leaked it).
+                LineFlow::Done => {
+                    if cancel.load(Ordering::Relaxed) {
+                        break 'stream ReqOutcome::cancelled(started, partial);
+                    }
+                    break 'stream completed_outcome(started, partial)
+                }
+                LineFlow::Cancelled => {
+                    break 'stream ReqOutcome::cancelled(started, partial)
+                }
+                LineFlow::Failed(out) => break 'stream out,
             }
         }
-        if let Some(c) = delta
-            .get("content")
-            .and_then(|c| c.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            if partial.ttft_ms.is_none() {
-                partial.ttft_ms = Some(started.elapsed().as_millis() as u64);
-            }
-            partial.content.push_str(c);
-            if tx.send(AiEvent::Token(c.to_string())).is_err() {
-                return ReqOutcome::cancelled(started, partial);
-            }
-        }
-    }
-    if cancel.load(Ordering::Relaxed) {
-        return ReqOutcome::cancelled(started, partial);
-    }
+    };
+    drop(resp);
+    drop(client);
+    outcome
+}
+
+fn completed_outcome(started: std::time::Instant, partial: ReqPartial) -> ReqOutcome {
     ReqOutcome {
-        status: Some(status),
+        status: partial.status,
         duration_ms: started.elapsed().as_millis() as u64,
         ttft_ms: partial.ttft_ms,
         usage: partial.usage,
@@ -3642,6 +3844,62 @@ fn run_stream(
         cancelled: false,
         partial: false,
     }
+}
+
+fn stream_broke(
+    started: std::time::Instant,
+    partial: &mut ReqPartial,
+    cause: &str,
+) -> ReqOutcome {
+    let mut out = ReqOutcome::failed(
+        started,
+        partial.status,
+        format!("stream broke: {cause}"),
+        std::mem::take(&mut partial.content),
+    );
+    out.reasoning = std::mem::take(&mut partial.reasoning);
+    out.ttft_ms = partial.ttft_ms;
+    out.usage = partial.usage.take();
+    out.partial = true;
+    out
+}
+
+/// The specific cause inside a reqwest error, via
+/// its source chain: reqwest's top-level Display is
+/// generic and embeds the request URL ("error
+/// sending request for url (…)") for refused, DNS
+/// and TLS failures alike. The deepest specific
+/// cause preserves the diagnostics ureq's Display
+/// gave, without the URL or any credential (E2
+/// B2.5).
+fn reqwest_error_cause(e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        return "operation timed out".to_string();
+    }
+    let mut messages: Vec<String> = Vec::new();
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(error) = current {
+        messages.push(error.to_string());
+        current = error.source();
+    }
+    messages
+        .iter()
+        .rev()
+        .find(|m| {
+            !m.contains("error sending request")
+                && !m.contains("error decoding response body")
+                && !m.starts_with("http://")
+                && !m.starts_with("https://")
+        })
+        .cloned()
+        .unwrap_or_else(|| "transport error".to_string())
+}
+
+/// The user-facing text for a model-transport
+/// failure. Never includes the request URL, headers,
+/// or the key.
+fn friendly_reqwest_error(e: &reqwest::Error) -> String {
+    format!("request failed: {}", reqwest_error_cause(e))
 }
 
 /// The user-facing text for a non-2xx response: the
@@ -6469,178 +6727,75 @@ credential = "cred-c"
         )
     }
 
-    /// Characterization, pinned ureq 3.1.4, DEFAULT
-    /// agent (what a non-stored request uses): a
+    /// Redirect discipline, non-stored auth (G7): a
     /// credentialed POST answered with a cross-origin
-    /// 302 IS followed — ureq connects to the second
-    /// origin and sends a follow-up request. What the
-    /// second origin receives (observed on the wire,
-    /// 2026-12-07): a GET for the redirect target,
-    /// with the Authorization header WITHHELD (the
-    /// `RedirectAuthHeaders::Never` default) — but
-    /// retaining the original POST's Content-Length
-    /// while the body itself is dropped, so the
-    /// exchange never completes against a conforming
-    /// server: ureq's follow of a body-carrying POST
-    /// does not terminate. (A status-retaining
-    /// 307/308, by contrast, is not followed at all:
-    /// ureq-proto's redirect logic declines to
-    /// re-issue a body-needing call and the request
-    /// fails with "redirect failed".)
-    ///
-    /// Two conclusions the E4 rule rests on: header
-    /// stripping alone is not the rule (the follow
-    /// itself transmits to an unapproved origin, and
-    /// garbles the request besides); and the default
-    /// behavior is not a safe fall-back for
-    /// stored-auth — which is why stored-auth
-    /// disables redirects outright (next tests).
-    ///
-    /// The probe runs in a child process (the
-    /// suite's established `current_exe`
-    /// re-invocation pattern) precisely because the
-    /// characterized follow does not terminate: the
-    /// child records both request heads to a file
-    /// and exits as soon as the second head lands,
-    /// and the parent asserts on the recording.
+    /// 302 is followed as a bodyless GET with the
+    /// Authorization header withheld from the
+    /// redirected call (ureq's
+    /// `RedirectAuthHeaders::Never` behaviour,
+    /// preserved by the manual redirect loop), no
+    /// Referer added, and the exchange completes.
+    /// (Under the pinned ureq this follow retained the
+    /// POST's Content-Length while dropping its body
+    /// and never terminated; G7 does not preserve
+    /// that defect.)
     #[test]
-    fn e4_characterize_default_agent_post_redirect_attempt() {
-        const PROBE_ENV: &str = "GEV_E4_REDIRECT_PROBE";
-        if let Ok(out_path) = std::env::var(PROBE_ENV) {
-            // ---- Child: run the probe, record the
-            // heads, exit (never returns).
-            scrub_proxy_env();
-            // The second origin: accept one
-            // connection, read its request HEAD
-            // only (the characterized follow keeps
-            // the POST's Content-Length but sends
-            // no body, so a body read would wait
-            // forever), and hand the head over.
-            let second_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let second_addr = second_listener.local_addr().unwrap();
-            let (head_tx, head_rx) = std::sync::mpsc::channel::<String>();
-            std::thread::spawn(move || {
-                let Ok((mut stream, _)) = second_listener.accept() else {
-                    return;
-                };
-                let mut raw: Vec<u8> = Vec::new();
-                let mut buf = [0u8; 4096];
-                loop {
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    raw.extend_from_slice(&buf[..n]);
-                    if find_subslice(&raw, b"\r\n\r\n").is_some() {
-                        break;
-                    }
+    fn e4_nonstored_post_redirect_withholds_authorization_and_completes() {
+        scrub_proxy_env();
+        let (second_base, second) = recording_stub(vec![sse_response("landed")]);
+        let (first_base, first) = recording_stub(vec![redirect_response(&format!(
+            "{second_base}/chat/completions"
+        ))]);
+        let cfg = AiConfig::from_toml_str(&format!(
+            "base_url = \"{first_base}/v1\"\nmodel = \"m\"\n"
+        ));
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_request(
+            cfg,
+            Some("sk-characterize".to_string()),
+            vec![],
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut done = false;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(10)) {
+            match ev {
+                AiEvent::Done { .. } => {
+                    done = true;
+                    break;
                 }
-                let _ = head_tx.send(String::from_utf8_lossy(&raw).to_string());
-                // Park: the parent process image is
-                // about to exit; nothing here may
-                // answer the follow-up request.
-                std::thread::sleep(Duration::from_secs(30));
-            });
-            let (first_base, first) = recording_stub(vec![redirect_response(
-                &format!("http://{second_addr}/chat/completions"),
-            )]);
-            let cfg = AiConfig::from_toml_str(&format!(
-                "base_url = \"{first_base}/v1\"\nmodel = \"m\"\n"
-            ));
-            let (tx, _rx) = std::sync::mpsc::channel();
-            spawn_request(
-                cfg,
-                Some("sk-characterize".to_string()),
-                vec![],
-                tx,
-                Arc::new(AtomicBool::new(false)),
-            );
-            match head_rx.recv_timeout(Duration::from_secs(20)) {
-                Ok(second_head) => {
-                    let first_head = first
-                        .lock()
-                        .unwrap()
-                        .first()
-                        .map(|r| r.head.clone())
-                        .unwrap_or_default();
-                    std::fs::write(
-                        &out_path,
-                        format!("{first_head}\n===\n{second_head}"),
-                    )
-                    .unwrap();
-                    std::process::exit(0);
-                }
-                Err(_) => std::process::exit(3),
+                AiEvent::Error(m) => panic!("the redirect follow completes: {m}"),
+                _ => {}
             }
         }
-        // ---- Parent: re-invoke, then assert on the
-        // recorded heads.
-        let out_path = std::env::temp_dir().join(format!(
-            "gev-e4-redirect-probe-{}-{}.txt",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "client::tests::e4_characterize_default_agent_post_redirect_attempt",
-                "--test-threads=1",
-                "--nocapture",
-            ])
-            .env(PROBE_ENV, &out_path)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(45);
-        let status = loop {
-            match child.try_wait().unwrap() {
-                Some(status) => break status,
-                None if std::time::Instant::now() > deadline => {
-                    let _ = child.kill();
-                    panic!("the redirect probe child did not finish in time");
-                }
-                None => std::thread::sleep(Duration::from_millis(50)),
-            }
-        };
+        assert!(done, "the redirected request completes");
+        let first = first.lock().unwrap();
+        assert_eq!(first.len(), 1);
         assert!(
-            status.success(),
-            "the redirect probe child failed: {status}"
+            first[0].head.to_ascii_lowercase().contains("authorization: bearer sk-characterize"),
+            "the first origin receives the credential: {}",
+            first[0].head
         );
-        let recorded = std::fs::read_to_string(&out_path).unwrap();
-        let _ = std::fs::remove_file(&out_path);
-        let (first_head, second_head) = recorded
-            .split_once("\n===\n")
-            .expect("the probe records both heads");
-        let first_head = first_head.to_ascii_lowercase();
-        let second_head_lc = second_head.to_ascii_lowercase();
+        drop(first);
+        let second = second.lock().unwrap();
+        assert_eq!(second.len(), 1);
+        let head = second[0].head.to_ascii_lowercase();
         assert!(
-            first_head.contains("post /v1/chat/completions"),
-            "the first origin receives the POST: {first_head}"
+            head.starts_with("get /chat/completions"),
+            "the follow converts the POST to a GET: {}",
+            second[0].head
         );
         assert!(
-            first_head.contains("authorization: bearer sk-characterize"),
-            "the first origin receives the credential"
-        );
-        let content_length = first_head
-            .lines()
-            .find_map(|l| l.strip_prefix("content-length:").map(str::to_string))
-            .expect("the POST carries a content-length");
-        assert!(
-            second_head.contains("GET /chat/completions"),
-            "the follow converts the POST to a GET at the second origin: {second_head}"
+            !head.contains("authorization"),
+            "the redirected call carries no credential: {}",
+            second[0].head
         );
         assert!(
-            !second_head_lc.contains("authorization"),
-            "ureq's default withholds the Authorization header from the redirected call"
+            !head.contains("referer:"),
+            "no Referer is added on redirect: {}",
+            second[0].head
         );
-        assert!(
-            second_head_lc.contains(&format!("content-length:{content_length}")),
-            "the follow retains the POST's Content-Length while dropping its body: {second_head}"
-        );
+        assert!(second[0].body.is_empty(), "the follow carries no body");
     }
 
     /// Enforcement, chat path: a stored-auth request

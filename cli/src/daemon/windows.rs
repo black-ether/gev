@@ -4,8 +4,8 @@ use std::ptr::{null, null_mut};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+    LocalFree, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
+    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -174,7 +174,17 @@ impl Listener {
             return Err(io::Error::last_os_error());
         }
         let descriptor = Local(raw);
-        let pending = Self::instance(&name, &descriptor, true)?;
+        let pending = Self::instance(&name, &descriptor, true).map_err(|error| {
+            // First-instance creation failing with
+            // access denied means another daemon holds
+            // this pipe name: name that, matching the
+            // Unix message (PG3 G7 S7).
+            if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+                io::Error::new(io::ErrorKind::AddrInUse, super::ALREADY_RUNNING)
+            } else {
+                error
+            }
+        })?;
         Ok(Self {
             name,
             descriptor,

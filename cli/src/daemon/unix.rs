@@ -6,7 +6,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gev_ai::persist::{acquire_open_lock_guard, LockGuard};
+use gev_ai::persist::{acquire_open_lock_guard, LockGuard, PersistError};
 
 pub(super) type Stream = UnixStream;
 
@@ -117,8 +117,17 @@ impl Listener {
                 "unsafe AI daemon lock",
             ));
         }
-        let lock = acquire_open_lock_guard(lock, Duration::ZERO)
-            .map_err(|error| io::Error::new(io::ErrorKind::AddrInUse, error.to_string()))?;
+        let lock = acquire_open_lock_guard(lock, Duration::ZERO).map_err(|error| {
+            // Contention means another daemon holds this
+            // config root's endpoint: name that, not the
+            // generic file-lock text (PG3 G7 S7). Other
+            // lock failures keep their own text.
+            if matches!(error, PersistError::LockContended) {
+                io::Error::new(io::ErrorKind::AddrInUse, super::ALREADY_RUNNING)
+            } else {
+                io::Error::new(io::ErrorKind::AddrInUse, error.to_string())
+            }
+        })?;
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_socket() && meta.uid() == uid() => {
                 fs::remove_file(&path)?;

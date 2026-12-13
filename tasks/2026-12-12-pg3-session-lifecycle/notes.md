@@ -327,8 +327,8 @@ should cite E2's evidence, not unreachable artifacts.
   accept-encoding/decompression and env-proxy reading silently
   change); no `socks` (parity with ureq as built), no
   native-tls, no http2 — `http1_only()` pins HTTP/1.1 and no
-  ALPN HTTP/2 negotiation. Tokio `=1.54.1`, features `rt`,
-  `time`; current-thread runtime scoped to the existing worker
+  ALPN HTTP/2 negotiation. Tokio `=1.54.1`, features `rt`, `net`,
+  `time`, `macros` (the IO driver and `select!`); current-thread runtime scoped to the existing worker
   thread per request.
 - Cancel-outcome facts: the cancel race lives inside the
   send/stream loop over shared partial state, never as a

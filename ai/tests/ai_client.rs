@@ -482,3 +482,319 @@ fn cancel_releases_the_worker_while_the_provider_is_silent() {
         "a cancelled request sends no terminal event"
     );
 }
+
+// ---- G7 async transport pins ----------------------
+//
+// Genuine local transport termination on cancel, in
+// every phase, measured provider-side (socket
+// closure) as well as worker-side (join). The pump
+// these replace abandoned the socket in each case.
+
+/// Read one HTTP request (head + body) from a stub
+/// stream. Returns false on EOF/error.
+fn read_request(stream: &mut std::net::TcpStream) -> bool {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut body_at = None;
+    while body_at.is_none() {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = find(&buf, b"\r\n\r\n") {
+                    body_at = Some(pos + 4);
+                }
+            }
+        }
+    }
+    let body_at = body_at.unwrap();
+    let head = String::from_utf8_lossy(&buf[..body_at]).to_string();
+    let len: usize = head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .and_then(|v| v.trim().parse().ok())
+        })
+        .unwrap_or(0);
+    while buf.len() < body_at + len {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    true
+}
+
+#[test]
+fn preset_cancel_sends_zero_provider_requests() {
+    scrub_proxy_env();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(true));
+    let handle = ai::spawn_request_traced(
+        cfg(&format!("http://{addr}/v1")),
+        None,
+        ai::request_body_bytes(
+            &cfg(&format!("http://{addr}/v1")),
+            &[ChatMessage::user("Explain.".to_string())],
+        ),
+        tx,
+        cancel,
+        None,
+    );
+    handle.join().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        listener.accept().is_err(),
+        "a preset-cancelled request never connects"
+    );
+    assert!(rx.try_recv().is_err(), "no terminal event on cancel");
+}
+
+#[test]
+fn cancel_before_headers_terminates_the_transport() {
+    scrub_proxy_env();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (closed_tx, closed_rx) = mpsc::channel::<()>();
+    let (seen_tx, seen_rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        if !read_request(&mut stream) {
+            return;
+        }
+        let _ = seen_tx.send(());
+        // Headers never arrive; the provider-side
+        // socket must close when the client cancels.
+        let mut byte = [0u8; 1];
+        match stream.read(&mut byte) {
+            Ok(0) | Err(_) => {
+                let _ = closed_tx.send(());
+            }
+            Ok(_) => {}
+        }
+    });
+    let (tx, _rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let handle = ai::spawn_request_traced(
+        cfg(&format!("http://{addr}/v1")),
+        None,
+        ai::request_body_bytes(
+            &cfg(&format!("http://{addr}/v1")),
+            &[ChatMessage::user("Explain.".to_string())],
+        ),
+        tx,
+        cancel.clone(),
+        None,
+    );
+    seen_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the request reaches the provider");
+    let cancelled_at = Instant::now();
+    cancel.store(true, Ordering::Relaxed);
+    while !handle.is_finished() {
+        assert!(
+            cancelled_at.elapsed() < Duration::from_secs(2),
+            "the worker returns within the bound before headers"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    closed_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the provider observes the socket close at cancel");
+}
+
+#[test]
+fn done_with_held_open_connection_closes_the_transport() {
+    scrub_proxy_env();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (closed_tx, closed_rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        if !read_request(&mut stream) {
+            return;
+        }
+        // [DONE], then hold the connection open: no
+        // content-length, no close. The client must
+        // close it itself at completion.
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
+        );
+        let _ = stream.flush();
+        let mut byte = [0u8; 1];
+        match stream.read(&mut byte) {
+            Ok(0) | Err(_) => {
+                let _ = closed_tx.send(());
+            }
+            Ok(_) => {}
+        }
+    });
+    let events = run(&cfg(&format!("http://{addr}/v1")));
+    assert!(
+        events.iter().any(|e| matches!(e, AiEvent::Done { .. })),
+        "the answer completes: {events:?}"
+    );
+    closed_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the held-open connection closes at [DONE]");
+}
+
+#[test]
+fn transport_error_names_the_cause_without_the_url() {
+    scrub_proxy_env();
+    // A port with nothing listening: connection refused.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let events = run(&cfg(&format!("http://{addr}/v1")));
+    match events.last() {
+        Some(AiEvent::Error(m)) => {
+            assert!(
+                m.to_lowercase().contains("connection refused"),
+                "the specific cause is named: {m}"
+            );
+            assert!(
+                !m.contains("error sending request") && !m.contains("127.0.0.1"),
+                "no generic reqwest text, no URL: {m}"
+            );
+        }
+        other => panic!("expected an error event, got {other:?}"),
+    }
+}
+
+/// Repeated silent cancellations must not accumulate
+/// threads, descriptors, or provider sockets. Runs in
+/// a child process (the suite's re-invocation pattern)
+/// so the resource counts are this test's alone, not
+/// the parallel suite's.
+#[cfg(target_os = "linux")]
+#[test]
+fn repeated_cancellations_return_resources_to_baseline() {
+    const CHILD_ENV: &str = "GEV_G7_REPEAT_CANCEL_CHILD";
+    fn threads() -> usize {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("Threads:"))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap()
+    }
+    fn fds() -> usize {
+        std::fs::read_dir("/proc/self/fd").unwrap().count()
+    }
+    if std::env::var(CHILD_ENV).is_ok() {
+        scrub_proxy_env();
+        // One silent provider for all rounds: headers +
+        // one chunk, then silence until the client
+        // closes (observed as EOF on the stub side).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let closed_stub = closed.clone();
+        std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                if !read_request(&mut stream) {
+                    return;
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                );
+                let _ = stream.flush();
+                let mut byte = [0u8; 1];
+                match stream.read(&mut byte) {
+                    Ok(0) | Err(_) => {
+                        closed_stub.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+        let base_threads = threads();
+        let base_fds = fds();
+        for round in 0..8 {
+            let (tx, rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let handle = ai::spawn_request_traced(
+                cfg(&format!("http://{addr}/v1")),
+                None,
+                ai::request_body_bytes(
+                    &cfg(&format!("http://{addr}/v1")),
+                    &[ChatMessage::user("Explain.".to_string())],
+                ),
+                tx,
+                cancel.clone(),
+                None,
+            );
+            let first = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the chunk arrives");
+            assert!(matches!(first, AiEvent::Token(_)), "round {round}: {first:?}");
+            cancel.store(true, Ordering::Relaxed);
+            handle.join().unwrap();
+        }
+        // Settle, then every provider socket must have
+        // closed at its cancel and resources must be
+        // back at baseline (the stub thread itself is
+        // in both measurements).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while closed.load(Ordering::SeqCst) < 8 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        println!(
+            "G7-REPEAT closed={} threads={}->{} fds={}->{}",
+            closed.load(Ordering::SeqCst),
+            base_threads,
+            threads(),
+            base_fds,
+            fds()
+        );
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "repeated_cancellations_return_resources_to_baseline",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(output.status.success(), "child failed: {text}");
+    let line = text
+        .lines()
+        .find(|l| l.contains("G7-REPEAT"))
+        .unwrap_or_else(|| panic!("child reported no measurements: {text}"));
+    println!("{line}");
+    let parse = |key: &str| -> (usize, usize) {
+        let raw = line
+            .split_whitespace()
+            .find_map(|p| p.strip_prefix(key))
+            .unwrap_or_else(|| panic!("missing {key} in {line}"));
+        let (a, b) = raw.split_once("->").unwrap();
+        (a.parse().unwrap(), b.parse().unwrap())
+    };
+    assert!(line.contains("closed=8"), "all 8 sockets closed: {line}");
+    let (t0, t1) = parse("threads=");
+    let (f0, f1) = parse("fds=");
+    assert!(t1 <= t0, "threads return to baseline: {line}");
+    assert!(f1 <= f0, "descriptors return to baseline: {line}");
+}
