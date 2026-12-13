@@ -435,3 +435,291 @@ Acceptance should confirm it 12/12.
 
 Status: **awaiting evaluation** (the assessment
 requires evaluation for this contract change).
+
+## Independent evaluation E1 (2026-12-13) — not-yet
+
+Evaluated revisions: implementation `61a0037`, documentation
+head `9f61c1c` (tip of `cli-daemon-g1` at evaluation time;
+`735b4ef` and `9f61c1c` touch only this task file). Basis: the
+accepted shared-harness-runtime assessment (§6, §9 PG5, §10)
+and contracts D1–D6 above, read before the close-out.
+Accepted PG4 baseline: `b4a6b32` (E1 accept `69600c6`).
+Method: independent black-box probes against the actual v5
+(`b4a6b32`) and v6 (`61a0037`) binaries with counting stub
+providers and raw IPC consumers, CI run 49090632468 forensics,
+and local suite re-runs. No production changes were made by
+the evaluator.
+
+**Verdict: not-yet.** Three blocking findings: the macOS
+`--attach` collection flow fails deterministically and loses
+the outcome (B1); a completed record is collected when its
+frames are written to the socket buffer, not when a consumer
+receives them, so a consumer dying mid-attach loses the
+result — including an attach that is served zero frames
+(B2); and a turn id reused after a pre-commit refusal or
+preset cancel silently overwrites the previous uncollected
+registry record, so attaching to the old id returns a
+different turn's stream (B3). Status remains
+awaiting-evaluation / awaiting Jojo's acceptance; a
+recommendation is not acceptance. No merge, no gevh
+integration, no further implementation by the evaluator.
+
+### Blocking findings
+
+**B1 — macOS: `--attach` to a completed execution fails with
+EINVAL and the outcome is lost (D3, D4).** CI run 49090632468
+(at `61a0037`, 9/12; Windows 3/3) fails
+`daemon_detached_turn_completes_after_client_death_and_attach_collects`
+on both macOS architectures at cli_pipes.rs:1970: `--attach`
+exits 1 with `gev: AI daemon: Invalid argument (os error 22)`
+after replaying the turn/asking diagnostics; the answer is
+never printed. The doc-head runs (49090711246, 49090727469)
+fail identically, and across S4/evaluated/tip runs this is
+5 of 6 macOS job-runs — deterministic, not flakiness. Cause,
+established from the bare unwrapped error and the code path:
+attach is to a completed record, so the pump writes the whole
+backlog (…`Finished`, `Released`), marks the record
+collected, and the control stream closes; the client then
+processes `Finished` and calls
+`stream.set_read_timeout(Some(IO_TIMEOUT))?`
+(cli/src/daemon.rs:935 in `attach_over_ipc`), and macOS
+rejects `setsockopt(SO_RCVTIMEO)` on a peer-closed socket
+with EINVAL where Linux tolerates it and the Windows wrapper
+stores the timeout locally. The same latent race exists at
+daemon.rs:750 (live ask/attach completion). Because the
+record was already collected server-side (B2), a retry
+refuses unknown: the result survives only in the log. The
+cancel test's macOS pass does not verify cancelled-record
+attach — it asserts only exit ≠ 0, which this error
+satisfies. Fix direction: tolerate failure of the
+post-`Finished` timeout shrink at both sites (the outcome is
+already decided and the loop already tolerates EOF/timeout
+after `Finished`), then re-run macOS CI. Unverified on macOS
+until then: production `--attach` from sequence 0 collecting
+the answer to stdout, the post-attach log-identity
+assertions, and cancelled-record attach semantics.
+Daemon-side D1/D2/D5 behavior is verified on macOS (Busy
+held, slot freed, cancel release, raw replay after a named
+sequence, stale-version refusal).
+
+**B2 — Collection is on socket-buffer write, not receipt;
+a consumer dying mid-attach loses the result (D3, D4, D5).**
+The pump marks a record collected when its cursor reaches
+the end of a completed buffer (cli/src/daemon.rs `pump`),
+i.e. after the last frame is written to the kernel, with no
+consumer acknowledgement. Reproduced on Linux: (a) attach to
+a completed record, wait 0.3 s without reading, close —
+re-attach refuses "no detached execution"; (b) attach, read
+through `Finished`, close before `Released` — same loss;
+(c) attach with `after_sequence` beyond the end (999999) is
+served zero frames, silently collects and deletes the
+record, and a subsequent attach from 0 refuses. (c) is
+unambiguous: nothing was delivered to anyone. (a)/(b)
+violate D4's "a consumer that disconnects mid-attach
+re-attaches … with no loss" whenever the whole backlog fits
+the socket buffer (the common case), and B1 is this loss
+happening to the shipped CLI on macOS. A large backlog
+behaves correctly (mid-replay disconnect of a 300 KB answer
+keeps the record; full re-attach succeeds), which makes the
+loss size-dependent. Fix direction: collect only on an
+explicit consumer acknowledgement after `Released` (or
+retain collected records until expiry), and refuse an
+`after_sequence` beyond the buffered end instead of
+clamping it into a collection.
+
+**B3 — Turn-id reuse overwrites an uncollected registry
+record (D1, D3).** The registry is keyed by turn id
+(`<session>/<n>`), but `<n>` advances only when a turn
+commits in `Session::send`. A detachment-selected turn in a
+retained session that ends before commit — reproduced with
+an empty-model configuration (send refuses pre-commit, zero
+provider requests) and with a preset cancel racing dispatch
+(zero provider requests) — registers and completes a record
+under the session's next turn id without advancing it. The
+next detached turn in that session reuses the same id and
+`serve_detached`'s registry insert silently replaces the
+previous uncollected record: attaching to the old id then
+returns the replacement turn's stream and answer, and the
+refusal/cancel outcome is gone. In PG4 the reused refusal
+envelope id was cosmetic because nothing was keyed by it;
+the PG5 registry makes reuse destructive and identity-
+confusing. Fix direction: never overwrite an existing
+registry entry (refuse, or key executions by a unique
+execution identity), and/or advance the turn sequence when
+an execution is registered.
+
+### CI run 49090632468 (at `61a0037`, 9/12)
+
+Windows passed all three jobs; each failing job
+(ubuntu, macos-15, macos-15-intel) failed only in cli_pipes,
+41 passed / 1 failed, all other suites green. The macOS
+failure is B1 above (production, blocking). The Ubuntu
+failure is test-only: `daemon_attach_replays_events_after_the_named_sequence`
+panics at cli_pipes.rs:2063 with OS error 2 because the new
+helper `daemon_control_socket_path` (cli_pipes.rs:1869)
+hardcodes `/tmp/gev-ai-{uid}/…` while production `endpoint()`
+(cli/src/daemon/unix.rs:30) selects a valid
+`XDG_RUNTIME_DIR` (GitHub Ubuntu: `/run/user/1001`), so the
+raw control connect looks in the wrong directory. Production
+bind and production attach/cancel clients share `endpoint()`
+and are self-consistent — attach/cancel passed on Ubuntu —
+and the main test helper already replicates the selection
+rule (the PG2 fix); the PG5 control helper is the only
+remaining hardcoded-/tmp helper. Reproduced locally
+env-only: with a private `XDG_RUNTIME_DIR` the test fails
+exactly as in CI; unset, it passes. Classification:
+non-blocking for D1–D6 on Linux, blocking only for green CI;
+raw replay-after-sequence is unverified on Ubuntu CI until
+the helper shares the main helper's runtime-dir selection
+(it is verified on macOS and by this evaluation on Linux).
+
+### Verified per priority
+
+1. **Survival.** Clean close, linger-0/RST close, and
+   `kill -9` of the CLI client mid-turn: the execution
+   completes exactly once (provider count 1), admission stays
+   `Busy` while it runs and frees after. A non-reading
+   consumer with a 4 MiB answer: the pump's blocked write
+   times out and detaches, the execution still completes,
+   and a later attach collects the whole answer.
+2. **Cancellation.** Disconnect does not cancel (provider
+   socket held, still `Busy`); `--cancel-turn` terminates
+   the provider socket and frees the slot in ~0.09 s, with
+   threads/fds back to baseline. Cancel while attached:
+   consumer sees `Cancelled` → `Finished` → `Released`.
+   Cancel of completed/unknown ids refuses; the cancelled
+   record attaches once and is collected. Preset cancel
+   (spammed against a predictable retained-session turn id)
+   sends zero provider requests — but see B3 and the
+   non-blocking note on its missing `Cancelled` event.
+3. **Reattachment/replay.** Attach active and completed;
+   three detach/reattach cycles resuming from the last seen
+   sequence with no loss or duplication; replayed frames
+   byte-identical to the live frames; attach stdout equals
+   the stub answer and the log's response payload under the
+   same session/turn identity, `session_end` exactly once.
+   Second attach after collection refuses.
+4. **Ownership races.** Concurrent attach while a consumer
+   is attached refuses 30/30. A polling second consumer
+   racing the first consumer's mid-stream death (30 trials)
+   and write-error death with unread data (25 trials) was
+   never spuriously detached. The pump watcher has no
+   consumer-generation guard (see non-blocking), but the
+   window was not hit in 55 trials and the consequence is a
+   re-attachable detach, not a cancellation or loss.
+5. **Collection.** Mid-replay disconnect of a large record
+   keeps it; initial consumer staying through completion
+   collects it and later attach refuses (intended). But B2:
+   small records are lost when the attach consumer dies
+   unread or after `Finished`, and a beyond-end
+   `after_sequence` collects unseen.
+6. **Registry identity.** Pre-dispatch refusals
+   (unknown session, unknown provider, capacity) register
+   nothing and send zero provider requests, with
+   `Failed` → `Finished` → `Released`. Repeated detached
+   turns in a retained session take `/1`, `/2`, …; a
+   committed-then-cancelled turn's id is not reused (`/3`
+   cancelled, next `/4`). But B3 for pre-commit endings.
+7. **Capacity/resources.** Driven to 64 uncollected records
+   for real: the 65th detachment-selected dispatch refuses
+   explicitly before dispatch with zero provider requests,
+   connection-bound asks still work at capacity, and
+   collecting one record recovers capacity. With
+   `GEV_SESSION_TTL_SECS=2` a completed record expires and
+   attach refuses, while a running execution does not
+   expire (cancel still accepted after the TTL). A 6 MiB
+   answer is replayed whole; daemon RSS rose ~11.7 → ~29.8
+   MiB with the record retained (no per-record byte cap —
+   see non-blocking). Threads/fds stable after 40
+   detach/collect cycles and after control churn.
+8. **PG4 sessions + detached.** Detached create with the
+   client killed, attach collects, resume history contains
+   q1/a1 exactly once; detached cancel in a session, then
+   resume works; concurrent ask during a detached turn is
+   `Busy`; close writes `session_end` exactly once.
+9. **Control endpoint.** While the permit is occupied:
+   attach-refused, unknown attach/cancel, stale-version and
+   garbage frames all answer with an error in well under
+   2 s; cancel works after 60 control connections and 10
+   partial-frame connections; partial-frame connections are
+   cleaned up by the 5 s read timeout without client close,
+   and fds/threads return to baseline.
+10. **Preservation/compatibility.** Stateless daemon and
+    embedded scenarios against v5 and v6: exit codes,
+    stdout, stderr, complete provider bodies, and normalized
+    log payloads identical. Connection-bound disconnect
+    still cancels in v6 (transport closed, slot freed).
+    Actual v5 client ↔ v6 daemon and v6 client ↔ v5 daemon
+    (ask, session, detach, attach, cancel-turn): clean
+    refusal, zero provider requests, no partial execution.
+    CLI: `--detach` with explicit embedded backend refuses
+    (rc 2); `--attach`/`--cancel-turn` sole-form usage
+    errors rc 2; help stays 20 lines with the PG5 forms.
+
+### Non-blocking findings
+
+- Ubuntu CI helper hardcodes `/tmp` for the control socket
+  (above): test-only, but CI is red at the evaluated head
+  until fixed.
+- The consumer watcher carries no generation identity: a
+  pump that ends by write error sets `consumer = false` and
+  `done`, but its watcher, if its blocked read then returns
+  EOF/error rather than timing out, still calls
+  `note_consumer_gone` on the shared execution; a consumer
+  claiming the slot in that window would be detached by the
+  old watcher. Not reproduced in 55 race trials; consequence
+  is a spurious detach the consumer can re-attach from.
+  A generation counter checked in `note_consumer_gone`
+  would close it.
+- A consumer that half-closes (`shutdown(WR)`) after its
+  attach frame, or sends a stray byte, is treated as gone
+  and detached after 1–3 frames. The shipped CLI never does
+  this and D2 names EOF as detachment, but a raw consumer
+  that half-closes after sending its frame is plausible;
+  worth documenting or handling.
+- Preset cancel ends the drive silently: the record is
+  diagnostics → `Finished` → `Released` with no `Cancelled`
+  event, so the consumer outcome is the generic "turn ended
+  without an answer" (rc 1).
+- `--detach -c "…"` (and `--session new -c "…"`, pre-existing
+  PG4 grammar) treats `-c …` as question text and dispatches
+  it, rather than refusing as D6's wording suggests; only
+  `-c` first is refused. The provider body literally
+  contains "-c list files".
+- Event buffers are unbounded per record: 64 records × an
+  arbitrarily large answer are retained until collection or
+  the 1800 s TTL (6 MiB answer ≈ +18 MiB RSS retained).
+  D5 bounds record count, not bytes.
+- Control connections spawn a thread each with no bound
+  (10 partial-frame connections: +14 threads/+17 fds),
+  reclaimed by the 5 s read timeout; a slow-reading attach
+  consumer is detached when a pump write blocks past the
+  5 s write timeout (record retained, re-attachable).
+- The capacity refusal's envelope carries a provisional
+  random session/turn identity even for a resume detach
+  (the check precedes session setup); cosmetic.
+
+### Intentional limitations (not findings)
+
+In-memory only: daemon termination ends a running detached
+turn and drops uncollected records. One consumer at a time;
+the global permit and `Busy` admission are unchanged (no
+concurrent scheduling). Uncollected records expire under the
+session TTL, after which the outcome survives only in the
+log. No gevh integration. The 300 s turn timeout and PG3
+transport-termination mechanism were carried forward, not
+re-investigated, no regression having been found.
+
+### Not verified
+
+macOS production `--attach` collection (B1) and Windows
+behavior beyond CI (Windows CI passed 3/3 at `61a0037`,
+including the detached/attach/cancel tests). Detached NEED
+document-fetch rounds and the 300 s timeout under detachment
+were not separately probed; the drive path is the PG3/PG4
+one. Suite counts: close-out counts reconciled against CI
+(cli_pipes 42 = 41 passed + 1 failed per failing job) and
+local re-runs (gev-cli bin 153 passed + 2 ignored;
+cli_pipes 42 total, the 23 `daemon_` tests and
+`detach_selection_refuses_an_explicit_embedded_backend`
+passing locally with `XDG_RUNTIME_DIR` unset).
