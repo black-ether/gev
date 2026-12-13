@@ -974,7 +974,8 @@ the exact start time is taken from his message timestamp —
 the system clock at the time of recording reads
 2026-12-14T00:0x+08:00; the brief's time is used rather
 than guessed)
-Status: in progress
+Status: awaiting evaluation (corrective round complete)
+Completed: 2026-12-14T00:05:31+08:00
 
 Jojo's decisions, verbatim in substance:
 
@@ -1158,4 +1159,163 @@ the stage diagnostics prepared for that work.
 L2, L4, L7 and L8 otherwise stand as written; L4's
 "never misreported" wording is read through L3′(d)'s
 classification.
+
+## Corrective close-out (2026-12-14) — implemented, awaiting evaluation
+
+Implementation at `69bcd71` (contracts at `cb20ae5`),
+on top of E1 (`ad049ff`). Each E1 blocker and each of
+Jojo's decisions, addressed:
+
+- **B1 (L1').** Production Unix `endpoint()` now
+  selects a FIXED `/tmp/gev-ai-<uid>/` directory —
+  `XDG_RUNTIME_DIR` and all other environment are
+  ignored for endpoint selection; the test helper
+  shares the rule. The canonical config root alone
+  keys ownership: same endpoints, same lock file,
+  every environment. Regression test
+  `daemon_xdg_environments_share_one_daemon`: start
+  under a private XDG_RUNTIME_DIR, then status /
+  duplicate-start / stop from an environment without
+  it — one daemon throughout. (This supersedes the
+  PG2-era XDG endpoint selection deliberately; the
+  PG2 daemon-side config/proxy authority is
+  untouched, and the daemon tests also pass with a
+  private XDG_RUNTIME_DIR set in the environment.)
+- **B2 (L6').** `process_running` (renamed from
+  `pid_alive`) is termination-aware: Linux reads
+  `/proc/<pid>/stat` (Z/X = not running), macOS reads
+  state via `ps`, Windows uses `OpenProcess` +
+  `GetExitCodeProcess` (STILL_ACTIVE required).
+  Stop/restart confirmation, stale classification
+  and start cleanup all use it. Regression test
+  `daemon_stop_confirms_for_unreaped_zombie`: a
+  foreground daemon whose parent never reaps it is
+  stopped and confirmed in well under the bound
+  (the E1 false 10 s timeout case).
+- **B3 (L6'').** The two atomics are gone. Admission,
+  shutdown claim and status all transition/read ONE
+  mutex-guarded `Lifecycle` phase
+  (`Accepting { busy }` / `ShuttingDown`); the permit
+  is issued and released only through it. Unit test
+  `lifecycle_state_makes_dispatch_and_shutdown_mutually_exclusive`
+  pins: held permit → shutdown refuses with state
+  unchanged; claimed shutdown → no admission; second
+  claim → Already. All pre-existing race-sensitive
+  behavior (busy refusal, Busy admission inside the
+  shutdown window, concurrent shutdowns) still
+  passes in the daemon suites.
+- **Decision 4 (L3').** (a) Concurrent starts:
+  success requires the answering daemon's pid to
+  equal the spawned child's pid plus the metadata
+  instance; a loser kills its own child if needed
+  and reports "already running".
+  `daemon_concurrent_starts_report_success_once`
+  (6 racing starts: exactly one success, every loser
+  "already running", one daemon). (b) Startup
+  timeout: the start kills and reaps its child and
+  removes the child's own metadata before reporting
+  failure — implemented in the timeout branch; not
+  directly test-covered (no stall injection exists
+  short of stopping the child externally; recorded
+  honestly). (c) Metadata mismatch: status prints a
+  "metadata disagrees" note naming both pids and
+  reports the endpoint daemon's true values;
+  `daemon_metadata_mismatch_is_flagged_and_endpoint_wins`.
+  (d) Diagnostics: query outcomes are now
+  Running / OldDaemon / Incompatible / Unresponsive /
+  NotRunning; status and stop never report the
+  middle classes as stopped/not running
+  (`daemon_incompatible_endpoint_is_not_reported_stopped`,
+  `daemon_unresponsive_endpoint_is_not_reported_stopped`
+  — fake endpoints in-test).
+- **Decision 5 (L5').** `daemon.log` handling:
+  regular-file validation before append (start),
+  before read (logs) and in the tail; the tail reads
+  at most the last 8 KiB by seeking; `daemon logs`
+  streams via `io::copy`. The E1 `/dev/full` read
+  path is closed by the type check (a device is not
+  a regular file). The `--serve-ai` help line again
+  states the daemon's own proxy-environment ownership
+  and that a restart picks up new settings. Full log
+  rotation remains deferred, per Jojo.
+- **B4 (L2').** Suspected blocking paths are
+  recorded in the amended contracts (handle
+  inheritance first). The mitigation for path (1) is
+  implemented: on Windows, `daemon start` clears the
+  inherit flag on its standard handles before
+  spawning, so the daemon cannot inherit the write
+  ends of a capturing parent's pipes. Path (2) is
+  addressed by L6'. All PG6 lifecycle tests now run
+  lifecycle commands through a bounded runner
+  (30 s per command, kill on expiry) that writes a
+  stage log (`daemon-test-stages.log` in the fixture
+  root: every command, its exit code and elapsed)
+  and fails WITH the stage log and daemon.log
+  attached — a recurrence fails fast with evidence
+  instead of stalling a job.
+
+### Suites (Linux, this machine, 2026-12-14)
+
+- gev-ai: 297 + 30 = 327 — baseline exact.
+- gev-cli: bin 155 passed + 2 ignored (154 + the new
+  Lifecycle unit test); integration 117 (cli_pipes
+  58 = 52 + 6 corrective tests, cli_ask 11,
+  cli_command 13, cli_delegate 27, cli_model 4,
+  cli_recovery 1, cli_setup 3). One combined-run
+  failure, investigated: `cli_delegate`'s
+  `extension_launch_releases_the_registry_lock_while_the_child_is_running`
+  failed once inside the long combined run (a
+  timing-sensitive registry-lock test in extension
+  code this round does not touch) and passes
+  standalone (27/27) and in its own target run; the
+  remaining targets were then run individually and
+  are all green. Recorded as a load flake, not
+  hidden.
+- gev-editor: 627; rrg root: 259 — baselines exact.
+- Fixture harness: EQUIVALENT in embedded, cold and
+  warm modes against the PG1 baselines.
+- Release `gev`: 13,650,768 → 13,654,160 bytes
+  (+3,392 for the corrective round), Linux x86-64.
+
+### Remaining Windows verification requirements (for Codex's native run)
+
+Per Jojo's decision 6, remote CI is submitted ONCE
+for this head and not repeated blindly; the Windows
+determination is a native one. What it must settle:
+
+1. Whether the four B4 tests
+   (`daemon_lifecycle_start_status_restart_stop`,
+   `daemon_stale_metadata_is_reported_and_removed`,
+   `daemon_status_and_stop_refusal_while_busy`,
+   `daemon_stop_with_retained_session_ends_its_log_exactly_once`)
+   now complete. If any exceeds the bounded runner's
+   30 s deadline, the failure message carries the
+   stage log: the last RUN line without a DONE line
+   names the exact hanging command (start vs status
+   vs stop vs restart), which discriminates the
+   suspected paths — start ⇒ handle inheritance or
+   readiness; stop ⇒ pipe connect/accept or the
+   daemon's shutdown exit; status ⇒ pipe connect.
+2. Whether `daemon start` invoked from a parent that
+   captures its output through pipes returns while
+   the daemon keeps running (the handle-inheritance
+   hypothesis, path 1) — the lifecycle test exercises
+   exactly this shape; its stage log shows start's
+   elapsed time.
+3. `process_running`'s exit-code check on a
+   terminated-but-held process object (path 2) —
+   exercised indirectly by every stop confirmation.
+4. Windows console closure with a background daemon
+   (detachment), which no CI test exercises anywhere
+   (E1 item 1) — a manual check: start from a console,
+   close the console, confirm status/ask from a new
+   console.
+
+macOS: the lifecycle code paths are the Unix ones
+verified locally (setsid, /tmp endpoints); the
+`ps`-based zombie check is macOS-only code that
+Linux cannot compile-check — the macOS CI leg is
+its first execution.
+
+Status: **awaiting evaluation**.
 

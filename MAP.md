@@ -128,7 +128,19 @@ cli/src/daemon.rs                 AI daemon: `gev --serve-ai` host and
                                   status works while an execution is
                                   active, and shutdown refuses while
                                   one is, otherwise discarding
-                                  retained state explicitly, by count
+                                  retained state explicitly, by count.
+                                  Admission and shutdown are
+                                  transitions of one mutex-guarded
+                                  lifecycle state (mutually exclusive
+                                  by construction); Unix endpoints
+                                  are fixed at /tmp/gev-ai-<uid>/
+                                  regardless of XDG_RUNTIME_DIR, so
+                                  the config root alone keys daemon
+                                  ownership; running-checks are
+                                  termination-aware (a zombie is not
+                                  running) and lifecycle queries
+                                  distinguish incompatible and
+                                  unresponsive daemons from stopped
 ```
 
 - Depends on: `gev-ai` (`ai/`) only, plus crossterm and small
