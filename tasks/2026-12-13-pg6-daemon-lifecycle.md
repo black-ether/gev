@@ -965,3 +965,197 @@ Windows.
 Status: **awaiting Jo's acceptance** (E1 verdict:
 not-yet; blockers B1–B4). No production changes, no
 merge, no PG7, no gevh integration by the evaluator.
+
+## Corrective round (2026-12-13) — E1 not-yet; Jojo's decisions
+
+Agent: Ether
+Started: 2026-12-13T23:51:12+08:00 (Jojo's corrective brief;
+the exact start time is taken from his message timestamp —
+the system clock at the time of recording reads
+2026-12-14T00:0x+08:00; the brief's time is used rather
+than guessed)
+Status: in progress
+
+Jojo's decisions, verbatim in substance:
+
+1. B1: Establish authoritative daemon ownership per
+   canonical configuration root, independent of
+   `XDG_RUNTIME_DIR` and other environment-dependent
+   endpoint locations. Ensure clients can discover the
+   existing daemon across differing runtime-directory
+   environments. Prevent duplicate ownership by
+   construction.
+2. B2: Correct stop/restart completion detection. A
+   terminated but unreaped process must not be
+   classified as a running daemon. Do not rely on PID
+   existence alone.
+3. B3: Replace independent busy/shutdown admission
+   decisions with one synchronized lifecycle state.
+   Dispatch and shutdown must be mutually exclusive by
+   construction. The absence of a reproduced race does
+   not waive this requirement.
+4. Correct concurrent-start success reporting,
+   startup-timeout child cleanup, metadata mismatch
+   handling and misleading stopped/not-running
+   diagnostics for unresponsive or incompatible
+   daemons.
+5. Bound startup diagnostic reads and validate
+   operational log file types. Restore
+   proxy-environment/restart documentation. Full log
+   rotation remains deferred.
+6. B4: The Windows lifecycle test hang requires
+   native Windows investigation. Identify the
+   suspected blocking paths and prepare bounded
+   reproduction tests with stage diagnostics. Do not
+   blindly repeat remote CI runs. Codex will assist
+   with native Windows verification.
+
+### Amended contracts (established before implementation)
+
+**L1′ (amends L1/L3; B1).** Daemon ownership is keyed
+by the canonical configuration root ALONE. On Unix
+the endpoint directory is FIXED at
+`/tmp/gev-ai-<uid>/` — `XDG_RUNTIME_DIR` and every
+other environment variable are ignored for endpoint
+selection (production `endpoint()` and the test
+helper share the rule). The same root therefore maps
+to the same ask/control endpoints and the same
+endpoint lock file in every invoking environment, so
+clients discover the existing daemon across differing
+runtime-directory environments and a second daemon
+for the root cannot bind: duplicate prevention by
+construction, not by environment agreement. (This
+supersedes the PG2-era XDG endpoint selection; the
+socket directory stays owner-private 0700 and the
+path-length bound is unchanged. Windows named pipes
+are already environment-independent and unchanged.)
+Metadata handling per L1 stands, with L3′ mismatch
+rules below.
+
+**L6′ (amends L6; B2).** "Running" means the process
+exists AND has not terminated. The lifecycle
+running-check is platform termination-aware: on
+Linux a `/proc/<pid>/stat` state of Z (zombie) or X
+counts as not running even though `kill(pid, 0)`
+succeeds; on macOS the process state is read via
+`ps` for the same distinction; on Windows the check
+is `OpenProcess` plus `GetExitCodeProcess` (a
+terminated process whose object still exists is not
+running). Stop/restart confirmation, stale-metadata
+classification and start's stale cleanup all use
+this one check. PID existence alone is never the
+criterion.
+
+**L6″ (amends L6; B3).** Admission and shutdown share
+ONE synchronized lifecycle state: a mutex-guarded
+phase, `Accepting { busy }` or `ShuttingDown`. The
+execution permit is issued only by an atomic
+transition of that state (Accepting + not busy →
+busy); shutdown is claimed only by an atomic
+transition of the same state (Accepting + not busy →
+ShuttingDown; busy → refusal with the state
+unchanged; ShuttingDown → already in progress). The
+permit's release transitions the same state back to
+not-busy. Dispatch and shutdown are therefore
+mutually exclusive by construction: no interleaving
+of separate flag loads/stores can admit an execution
+after shutdown commits, and no shutdown can commit
+while a permit is outstanding. Status reads the same
+state.
+
+**L3′ (amends L3; decision 4).** (a) Concurrent
+starts: a start reports success only when the
+answering daemon's pid is the pid of the child IT
+spawned (and the metadata instance matches). If its
+child exits and a different daemon answers, the start
+reports "already running" (refusal, exit 1) — never
+success and never "exited during startup". If its
+child is still running but a different daemon
+answers, the start kills its own child first, then
+reports the refusal. (b) Startup timeout: on expiry
+the start kills and reaps its child before reporting
+failure; if the dying child had written metadata
+naming itself, that metadata is removed when the
+child is confirmed not running. A start failure
+never leaves its child behind. (c) Metadata mismatch:
+the endpoint answer is authoritative; when readable
+metadata disagrees with it (pid or instance),
+status says so explicitly (a mismatch note naming
+both) while reporting the endpoint daemon's true
+values; stop targets the endpoint daemon (never a
+pid) as before. (d) Diagnostics: query outcomes are
+classified Running / pre-PG6 v7 (OldDaemon) /
+Incompatible (a daemon answered with a
+protocol-version refusal) / Unresponsive (the
+endpoint accepted but did not answer within the IO
+timeout, or the reply was unreadable) / NotRunning
+(no endpoint). Status and stop must never report
+"stopped"/"not running" for the Incompatible or
+Unresponsive classes: status reports the daemon as
+present-but-unmanageable (exit 1), stop refuses with
+the reason (exit 1).
+
+**L5′ (amends L5; decision 5).** All reads of
+`daemon.log` are bounded and type-checked: the file
+must be a regular file (symlinks followed to their
+target's type) before it is read or appended to by a
+lifecycle command; a non-regular target (device,
+directory, fifo) is refused with a plain error. The
+startup-failure tail reads at most the last 8 KiB
+(seek from end). `daemon logs` streams the file to
+stdout in chunks — memory use does not grow with log
+size. `daemon start` refuses before spawning when an
+existing `daemon.log` is not a regular file. Full
+log rotation remains deferred (Jojo's decision); the
+unbounded-growth concern is recorded, not solved.
+The `--serve-ai` help line again documents the
+daemon's own proxy-environment ownership and that a
+restart picks up new settings (restoring the PG2
+guidance PG6 dropped).
+
+**L2′ (amends L2; B4).** The Windows lifecycle hang
+(CI run 49119687834: the four tests that start and
+later stop a background daemon hung past 60 s each;
+the two PG6 tests that never stop a background daemon
+passed) is treated as a defect in the Windows
+start/stop path until native evidence says otherwise.
+Suspected blocking paths, in order of fit:
+(1) handle inheritance — `daemon start` is typically
+invoked by a parent capturing its output through
+pipes (a test harness, CI); on Windows the daemon
+spawn inherits every inheritable handle of the start
+process, including the write ends of the start
+process's own captured stdout/stderr pipes, so the
+parent's read-for-exit never sees EOF while the
+daemon lives and the INVOKING command appears to hang
+inside `daemon start` itself. Mitigation implemented
+in this round: before spawning on Windows, the start
+process clears the inherit flag on its standard
+handles (`SetHandleInformation`), so the daemon
+cannot inherit them. (2) `pid_alive` true forever for
+a terminated process whose object persists while any
+handle is open — addressed by L6′'s exit-code check.
+(3) Named-pipe connect/accept stalls in the readiness
+or stop-confirmation loops — bounded by the existing
+IO timeouts per attempt, but the loops' total bound
+relies on `pid_alive`, so (2) poisons (3).
+(4) The daemon's shutdown path (`process::exit` from
+a spawned thread while overlapped pipe IO is
+outstanding) not terminating the process.
+Verification strategy for this round (per Jojo): all
+PG6 lifecycle tests invoke lifecycle commands through
+a BOUNDED runner (per-command deadline, kill on
+expiry) that records a stage log (command, stage,
+elapsed, daemon.log tail on failure), so any
+recurrence fails fast with diagnostics instead of
+stalling a 90-minute job; local (Linux) verification
+runs in full; remote CI is submitted ONCE at
+close-out and not repeated blindly — native Windows
+determination (which path actually blocks, and
+whether the mitigation fixes it) is Codex's, with
+the stage diagnostics prepared for that work.
+
+L2, L4, L7 and L8 otherwise stand as written; L4's
+"never misreported" wording is read through L3′(d)'s
+classification.
+
