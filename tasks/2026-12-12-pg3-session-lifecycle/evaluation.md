@@ -243,3 +243,42 @@ CI at the corrective revision. PG4 remains not begun: B1/B2
 are precisely the identity/completion prerequisites PG4/PG5
 inherit, so building persistence on the current release model
 would bake in the ambiguity.
+
+## Evaluation E2 — G6 cancellation investigation and G7 plan
+
+Verdict: **not-yet**. The recommended mechanism (reqwest +
+rustls + current-thread Tokio on the existing worker thread,
+http1_only, redirect mapping, pre-dispatch cancel check) is
+independently reproduced: genuine local transport termination
+at every cancellation phase including connection
+establishment, provider-observed socket closure at the cancel
+point, repeat-cancellation resources return to baseline, slow
+streams complete, proxy/TLS/credential-origin behaviour
+preserved with the recorded plain-http proxy delta. Process
+isolation also terminates genuinely but is the larger
+architectural change; bounded abandonment remains rejected
+under R2.
+
+Blocking: (B1) the record's claim that transport-level
+cancellation "is not available on the pinned ureq stack" is
+overbroad — an unversioned custom-connector shutdown
+mechanism terminates every phase except TCP connect/DNS
+establishment and was not evaluated, so the dependency
+decision is not yet informed; (B2) the G7 plan does not pin
+client lifecycle/pooling, connect/total timeouts, exact
+reqwest features/versions (gzip/system-proxy/roots change
+behaviour silently), cancel-outcome status/partial facts,
+error-text mapping, line/error-body bounds, transport scope
+(discovery/update ureq), or the cancel-wakeup integration;
+(B3) the Released design does not specify Busy/pre-request/
+disconnect/write-error paths, Finished timing, or v4 client
+semantics, and G7 does not fix the cancel-then-readmit test
+that fails ~7/40 locally and caused CI 10/12 at cba648f on
+code identical to fd946d8.
+
+Corrective path: amend the G6 record (B1) for Jo's explicit
+dependency decision; amend G7 with the B2/B3 pins and
+regression shapes. No mechanism change required. G7
+implementation and PG4 remain unauthorized until Jo accepts
+the amended plan. Full evidence: evaluator's report
+(2026-12-13-muse-evaluation-pg3-g6-cancellation/EVALUATION.md).
