@@ -259,3 +259,157 @@ change than the transport swap.
   documented (TurnEnded consumed = completion; drive's
   worker-wait return = release; logger drop = closure)
   and needs no change.
+
+## G7 plan amendment (E2/R3, 2026-12-13)
+
+Jo accepted Hana's E2 evaluation (recorded in evaluation.md),
+authorized recording/pushing it, and decided: adopt
+reqwest/rustls with current-thread Tokio for model request
+execution only, accepting the projected dependency/binary
+footprint increase; do not adopt the custom ureq connector;
+retain process isolation as a fallback; amend the plan with all
+E2 findings, then implement G7 with no additional investigation
+approval cycle; local verification, remote CI, stop at
+awaiting-evaluation; no PG4. Verbatim request: requests.md R3.
+Index revision bumped to 3; G7 steps rewritten with the pins
+below. The verified identity work and all existing G7 regression
+requirements are retained.
+
+### Correction to the G6 record (E2 B1)
+
+The G6 statement above, "Transport-level cancellation is not
+available on the pinned ureq stack", is overbroad and is
+superseded by this correction (the G6 text stands as written).
+What E2 verified: ureq 3.1.4's *supported* API has no cancel
+token, socket handle, or shutdown. But its `unversioned`
+connector chain (`Agent::with_parts`, `Connector`/`Transport`
+traits, not semver-stable) allows a custom connector that
+registers a `TcpStream` clone per connection and calls
+`shutdown(Both)` on cancel (~120 lines replicating
+`TcpTransport` semantics). Hana's measured evidence: preset
+cancel 0 provider requests; before-headers, silent, partial,
+[DONE]-held, TLS-stall and CONNECT-stall all terminate at the
+cancel point with provider-observed closure; slow stream
+completes; 8x repeated silent cancels return threads/fds to
+baseline with RSS plateaued; no new dependencies. Its limits:
+connection establishment does not terminate — SYN-pending
+connect has no socket handle until `connect_timeout` returns
+(worker not returned 4 s after cancel, bounded only by the
+10 s connect timeout, outside the 2 s release bound), and DNS
+resolution has the same shape; it also costs owning a
+TcpTransport replica, a per-connection socket registry, and
+breakage risk on ureq minor bumps. Jo rejected it for exactly
+the establishment limitation and the unversioned interface.
+Reqwest terminated the SYN-pending phase at cancel (501 ms vs
+cancel 500 ms) through a supported API. Process isolation
+(spawn 0-3 ms, kill+reap 0.5-2.7 ms, closure in every phase)
+remains the retained fallback, not the chosen mechanism.
+Ether's G6 prototype source/results were absent from the
+evaluator's machine and are not in this repo; G6's transcribed
+numbers were independently reproduced by E2 and the record
+should cite E2's evidence, not unreachable artifacts.
+
+### E2 B2 pins adopted into G7
+
+- Client lifecycle/pooling: reqwest `Client` constructed per
+  model request on the worker, `pool_max_idle_per_host(0)`; no
+  idle socket or pooled [DONE] connection outlives a request,
+  so baseline resource pins do not depend on pooling.
+- Timeouts: existing connect 10 s and total 600 s preserved
+  (`connect_timeout` + `timeout`); no receive/inactivity
+  timeout is added, so legitimate slow streams complete; the
+  600 s total cap remains a pre-existing bound on a single
+  request and comments must say so.
+- Versions/features: reqwest `=0.12.28`,
+  `default-features = false`, features
+  `rustls-tls-webpki-roots`, `stream`, `gzip`, `system-proxy`
+  (gzip and system-proxy are behaviour-bearing: without them
+  accept-encoding/decompression and env-proxy reading silently
+  change); no `socks` (parity with ureq as built), no
+  native-tls, no http2 — `http1_only()` pins HTTP/1.1 and no
+  ALPN HTTP/2 negotiation. Tokio `=1.54.1`, features `rt`,
+  `time`; current-thread runtime scoped to the existing worker
+  thread per request.
+- Cancel-outcome facts: the cancel race lives inside the
+  send/stream loop over shared partial state, never as a
+  whole-future select that discards accumulated facts; cancel
+  after headers records the real status, TTFT, partial
+  content/reasoning and usage when received. The
+  `Session::cancel` log claim reads worker-published
+  status/usage facts instead of claiming `status: None`.
+- Error semantics: reqwest errors are mapped through their
+  source chain to specific user-facing text (connection
+  refused, TLS, DNS causes named), never embedding the request
+  URL or credential; non-2xx/provider-error text unchanged.
+- Line/error-body bounds: SSE line accumulation and the
+  non-2xx body remain unbounded, explicitly accepted as the
+  pre-existing shape; incremental `chunk()` consumption
+  restores TCP backpressure that the unbounded pump channel
+  removed. No new cap is introduced in G7.
+- Transport scope: model request execution only. Discovery
+  (`list_models`/`test_connection`, 60 s global) and gev-cli
+  update stay on ureq unchanged, so the footprint is additive
+  in both host binaries, as E2 projected.
+- Cancel wakeup: bounded poll race (<=25 ms) on the existing
+  `Arc<AtomicBool>` inside the async loop; host signatures
+  (`spawn_request_traced`, `Session::cancel`/`reset`) and the
+  three hosts are unchanged in shape.
+- Preservation deltas recorded, not hidden: plain-http
+  through a proxy is absolute-form under reqwest vs CONNECT
+  under ureq (https CONNECTs in both; NO_PROXY bypass in
+  both); redirect handling pins Authorization withheld on
+  every redirect (stored auth: no redirects at all; other
+  auth: limited 10) and disables the added Referer, matching
+  ureq's `RedirectAuthHeaders::Never` behaviour rather than
+  reqwest's same-host forwarding default; the existing
+  User-Agent value is sent explicitly.
+
+### E2 B3 pins adopted into G7
+
+- Scoped invariant: Finished -> Released -> EOF holds for
+  every admitted connection that submits a request frame.
+  Busy admission is pre-admission (no session, turn, or
+  permit for that connection) and carries only the Busy
+  admission frame. Pre-request disconnect/timeout (no request
+  frame read) carries no envelope; the permit is released by
+  drop and the connection ends.
+- Finished timing: attempted before `wait_for_worker` on
+  normal, interrupted, timed-out and refusal paths alike, so
+  consumer completion always precedes release on the wire.
+- Released preconditions, in order: worker terminated (which
+  under the async transport implies the local socket is
+  closed), driver dropped (session log finalized,
+  `session_end` last and exactly once), permit dropped. Only
+  then is Released attempted, and only if Finished was
+  delivered, so Released never precedes Finished.
+- Cleanup independence: worker wait, log finalization and
+  permit release are unconditional and never depend on
+  Finished or Released delivery. Released delivery is
+  best-effort; its failure (disconnect/write error) does not
+  fail the session or delay cleanup. Disconnect makes
+  Finished/Released unobservable to that consumer; the
+  EOF-after-Released vs daemon-death distinction holds for a
+  connected consumer, and the protocol text says so. EOF may
+  lag Released by the control watcher's <=100 ms poll.
+- Client consumption (v4): Finished decides the outcome; the
+  client then waits bounded (5 s) for Released/EOF, returns
+  the decided outcome on Released, EOF, or timeout (release
+  unobserved is not outcome failure and must not hang for the
+  turn timeout), and treats EOF before Finished or Released
+  before Finished as protocol failure. Stale v3/v4
+  combinations refuse cleanly at admission and at the request
+  version pre-check, zero provider requests.
+- Racy test fix: in-band-cancel raw-socket test asserting
+  Cancelled, Finished, Released, EOF in order, `session_end`
+  already logged when Released is observed, and immediate
+  follow-up admission; killed-client variant polls admission
+  against a bound-based deadline. No sub-bound latency
+  asserts; the single-shot admission assert that failed 7/40
+  locally (admission Ready median 20.8 ms/max 89.5 ms after
+  `turn_end` — the test raced the flush, release was not
+  stuck) is removed.
+- Footprint: actual production stripped sizes per host binary
+  and dependency counts (gev-ai closure, lock total) are
+  measured after implementation against the pre-G7 baseline
+  and E2's projection (+1.3-1.6 MB/host, gev-ai closure
+  130->183) and recorded in the close-out.

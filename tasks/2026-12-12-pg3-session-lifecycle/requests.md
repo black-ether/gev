@@ -51,3 +51,28 @@
 > Correct the close-out's test counts and baseline references, and account for the outstanding lock-message discrepancy.
 >
 > Stop after presenting the investigation, measured evidence, recommended mechanism and corrective plan. No production implementation and no PG4.
+
+## R3 — Jo, 2026-12-13
+
+> I accept Hana's G6 evaluation and authorize recording and pushing the E2 findings.
+>
+> Decision: adopt reqwest/rustls with current-thread Tokio for model request execution. I accept the projected dependency and binary footprint increase in exchange for genuine local transport cancellation.
+>
+> Do not adopt the custom ureq connector because of its cancellation limitations during connection establishment and reliance on the unversioned interface. Retain process isolation as a fallback.
+>
+> Before implementing G7, amend the plan to incorporate all E2 findings:
+>
+> - Correct G6's overbroad ureq conclusion and document Hana's custom connector evidence.
+> - Preserve the existing timeout, proxy, TLS, redirect, credential-origin and error-reporting contracts. Explicitly specify HTTP version, dependency versions/features and client pooling behavior.
+> - Limit transport replacement to model request execution. Leave discovery and update transport unchanged.
+> - Specify protocol v4 client consumption, release ordering, pre-admission refusals, disconnects and failed event delivery.
+> - Ensure runtime cleanup never depends on successful delivery of Released.
+> - Correct the racy cancellation/readmission test using lifecycle-aware synchronization.
+> - Measure actual production binary and dependency footprint after implementation.
+>
+> Retain the verified identity work and all existing G7 regression requirements.
+>
+> Once the plan is amended, proceed with G7 implementation. No additional investigation approval cycle is necessary.
+>
+> Run local verification, submit remote CI and stop at awaiting-evaluation. No PG4.
+
