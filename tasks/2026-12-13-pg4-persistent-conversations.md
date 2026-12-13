@@ -340,11 +340,24 @@ and the follow-up commit says so.
   traversable TMPDIR; it fails under a home-directory
   TMPDIR and passes under `/tmp` — the same evaluator
   environment artifact E3 recorded, not a regression.)
-- gev-cli: bin 154 passed + 2 ignored (the only new bin
-  tests vs the E3 evaluation tree are the two PG4
-  daemon unit tests); integration 105 total, of which
-  cli_pipes 38 = the PG3-era 32 + 6 new PG4 tests, all
-  passing.
+- gev-cli: bin 152 passed + 2 ignored; integration 97
+  total (cli_ask 11, cli_command 13, cli_delegate 27,
+  cli_model 4, cli_pipes 38, cli_recovery 1, cli_setup
+  3). Against the PG3/E3 counts (bin 150 + 2 ignored;
+  integration 91 with cli_pipes 32) the only growth is
+  PG4's: +2 bin unit tests and +6 cli_pipes tests.
+  **Correction (later on 2026-12-13):** the first
+  close-out draft of this section reported the cli
+  suite as fully green with bin "154 passed" — that
+  was read from truncated output of a run that in fact
+  had one failure, `help_is_terse_and_does_not_advertise_the_delimiter`:
+  the three `--session` help lines added in S4 pushed
+  HELP past Jojo's 20-line terseness pin. Fixed in
+  `4e0d855` (help compressed back to 20 lines — the
+  `-c` pair merged, the session forms on one line —
+  and the pin extended with the PG4 forms), then the
+  full cli suite was re-run to an untruncated log:
+  exit 0, every target ok, counts as stated above.
 - gev-editor: 602 lib + 25 integration = 627 — baseline
   exact. rrg root: 259 passing. No new build warnings
   (the two warnings present are pre-existing at the
@@ -352,7 +365,7 @@ and the follow-up commit says so.
 
 ### Not verified
 
-- CI for the implementation head `0ed700c`: run
+- CI for the implementation head `0ed700c` (help fix `4e0d855`): run
   **49076653146**, submitted on push, status **queued**
   at close-out (per Flowork: submitted, not polled).
   Acceptance should confirm it green.
