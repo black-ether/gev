@@ -323,10 +323,14 @@ gevh integration, editor driver migration, PG4+ work.
     before the change); release images remain far below
     either bound and the archive stays bounded by
     MAX_EXPANDED/MAX_ARCHIVE_BYTES.
-  - **CI.** Implementation head 2852371 submitted as run
-    49066377132; this close-out commit's run is the final
-    head's. Conclusion recorded separately once observed;
-    not claimed here.
+  - **CI.** Implementation head 2852371 run 49066377132:
+    11/12; the Windows test job failed only on this
+    task's new transport-error test asserting the Unix
+    wording "connection refused" against Windows' "actively
+    refused it (os error 10061)" — the error mapping named
+    the cause correctly. Assertion relaxed to "refused";
+    the fix commit's run is the final head's, conclusion
+    recorded separately once observed, not claimed here.
   - Stop at awaiting-evaluation for independent E3. No
     PG4, no merge, nothing published.
 

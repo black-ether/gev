@@ -660,7 +660,7 @@ fn transport_error_names_the_cause_without_the_url() {
     match events.last() {
         Some(AiEvent::Error(m)) => {
             assert!(
-                m.to_lowercase().contains("connection refused"),
+                m.to_lowercase().contains("refused"),
                 "the specific cause is named: {m}"
             );
             assert!(
