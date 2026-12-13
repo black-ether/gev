@@ -546,3 +546,52 @@ acceptance; no PG5, no merge.
   DNS-phase cancellation remains the PG3-recorded
   limitation; PG4 introduces no transport regression
   observed here.
+
+## Closure (2026-12-13)
+
+Accepted by Jojo on 2026-12-13, following Hana's E1
+evaluation of the implementation (verdict: accept),
+preserved in full in the "Independent evaluation E1"
+section above. This file is archived as the task's
+record.
+Final CI state, superseding the "queued" note in the
+close-out: run **49078373992** for the final head
+`b4a6b32` completed **success, 12/12 jobs** (verified
+via `gh`), including the macOS legs that were still
+queued at close-out.
+
+### Documented behavior: provider changes within a retained session
+
+Recorded at Jojo's direction on acceptance, and
+preserved deliberately (also stated in the daemon's
+protocol text in `cli/src/daemon.rs`): resolution is
+per connection (PG2), so a resume may select a
+different provider or model than earlier turns used.
+The session's history belongs to the session, not to
+the provider that produced it — the full history is
+transmitted to the newly selected provider, including
+user messages that carry previously attached document
+context (the assembled first message and fetched NEED
+content). Switching providers mid-conversation never
+truncates or re-assembles history. PG4 was not
+expanded to add context management or additional
+session policies around this.
+
+### Remaining non-blocking findings and limitations
+
+- The 64-session retention cap is enforced in code and
+  stated in the protocol text but was not driven to
+  the cap by a test.
+- Retention is in-memory only: daemon termination ends
+  all retained sessions, and a killed daemon does not
+  guarantee `session_end` for them (no signal handling;
+  the C4 guarantee scope).
+- The idle TTL is a daemon-startup setting (default
+  1800 s, `GEV_SESSION_TTL_SECS` override), not a
+  per-session policy; no other session policies exist.
+- The client-side stale-version refusal is the
+  unchanged PG3 admission check; there is no in-tree
+  v4 daemon left to probe that direction against.
+- Cross-provider history transmission (above) is
+  documented behavior, not a defect; any future
+  context management is a separate, unassigned topic.

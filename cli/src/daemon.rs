@@ -108,6 +108,18 @@
 //!   request, nothing created). Sessions are isolated:
 //!   a request names at most one session and can
 //!   observe only its history.
+//! - **Provider changes within a session.** Resolution
+//!   is per connection (PG2), so a resume may select a
+//!   different provider or model than earlier turns
+//!   used. The session's history belongs to the
+//!   session, not to the provider that produced it:
+//!   the full history is transmitted to the newly
+//!   selected provider, including user messages that
+//!   carry previously attached document context (the
+//!   assembled first message, fetched NEED content).
+//!   This is deliberate and preserved: switching
+//!   providers mid-conversation never truncates or
+//!   re-assembles history.
 //! - **Expiry.** A retained session expires 1800 s
 //!   after its last turn's release (overridable at
 //!   daemon startup with `GEV_SESSION_TTL_SECS`).
