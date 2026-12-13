@@ -78,30 +78,67 @@ there (Hana's E1 limitations list plus the closure's).
 
 ## Requirements
 
-- [ ] A turn dispatched with detachment selected runs
+- [x] A turn dispatched with detachment selected runs
       to completion even if its client disconnects
       (assessment §9: the probe).
-- [ ] Cancellation of a detached turn is an explicit
+  - Where: `cli/src/daemon.rs`, `serve_detached` +
+    `Execution` registry; `pump` (consumer detach).
+  - Evidence: `daemon_detached_turn_completes_after_client_death_and_attach_collects`
+    (killed client, Busy admission while running,
+    completion after the provider answers).
+- [x] Cancellation of a detached turn is an explicit
       operation naming its turn id, with PG3's
       release guarantee and bound.
-- [ ] A client can reattach to an active or completed
+  - Where: `cancel_execution` (control endpoint),
+    `Execution.cancel` read by the drive's
+    `cancelled` closure; CLI `--cancel-turn`.
+  - Evidence: `daemon_cancel_turn_releases_a_detached_execution`
+    (Ready within the 5 s bound after cancel).
+- [x] A client can reattach to an active or completed
       detached execution and receive the full ordered
       event stream and the same final answer the log
       records.
-- [ ] Missed events are recoverable: reattachment can
+  - Where: `attach_consumer`, `attach_over_ipc`;
+    CLI `--attach`.
+  - Evidence: the disconnect probe's attach phase
+    (stdout == the stub reply == the log's recorded
+    answer, same session/turn identity).
+- [x] Missed events are recoverable: reattachment can
       resume from a named sequence position.
-- [ ] One-shot and PG4 connection-bound behavior is
+  - Where: attach frame's `after_sequence`, honored
+    in `attach_consumer` against the buffered frames.
+  - Evidence: `daemon_attach_replays_events_after_the_named_sequence`
+    (replay from sequence 3, contiguous, Finished →
+    Released).
+- [x] One-shot and PG4 connection-bound behavior is
       preserved by default (no detachment selected →
       no change; harness equivalence holds).
-- [ ] PG1–PG4 guarantees preserved: answer-only
+  - Where: the `request.detach` branch in
+    `serve_client` is the only new dispatch path.
+  - Evidence: fixture harness EQUIVALENT in embedded /
+    cold / warm modes vs the PG1 baselines; all
+    PG3/PG4 tests green. 
+- [x] PG1–PG4 guarantees preserved: answer-only
       stdout, identity, freshness, provider refusal
       honesty, PG3 release semantics, PG4 retention
       semantics.
-- [ ] No concurrent execution scheduling, no
+  - Evidence: full suites (close-out counts); the
+    detach dispatch sits after the unchanged
+    resolution + freshness recheck, and its release
+    sequence is PG3's order performed by the
+    executing thread; a detached turn on a retained
+    session hands the session back at completion.
+- [x] No concurrent execution scheduling, no
       sub-agent orchestration, no gevh integration.
-- [ ] Each acceptance criterion is verified with
+  - Evidence: the execution holds the single global
+    permit from dispatch to release (Busy admission
+    asserted in the disconnect probe); no scheduler
+    or gevh code exists in the change.
+- [x] Each acceptance criterion is verified with
       implementation locations and evidence in the
       close-out; the task stops at awaiting-evaluation.
+  - Evidence: the close-out below; final CI run
+    49090632468 submitted (queued at close-out).
 
 ## Contracts (established before implementation, per the prompt)
 
@@ -260,6 +297,12 @@ no provider requests.
   closure verified complete at `7746759` (archived,
   E1 preserved, cross-provider behavior documented,
   final CI 12/12 recorded in the evaluation).
+- 2026-12-13: S2–S4 implemented and pushed; the
+  intermediate CI run exposed a Windows build error
+  in the control-endpoint thread (listener not
+  `Send`), fixed at `61a0037`; S5 verification and
+  close-out at `735b4ef`-plus this tick-off. Stopped
+  at awaiting-evaluation.
 
 ## Close-out (2026-12-13) — implemented, awaiting evaluation
 
