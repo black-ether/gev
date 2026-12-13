@@ -1439,9 +1439,9 @@ fn daemon_events_and_log_share_one_session_identity() {
         serde_json::from_slice(&bytes).unwrap()
     };
     let admission = read_value(&mut stream);
-    assert_eq!(admission["Ready"]["version"], 6, "admission: {admission}");
+    assert_eq!(admission["Ready"]["version"], 7, "admission: {admission}");
     let request = serde_json::json!({
-        "version": 6,
+        "version": 7,
         "selection": {"provider": null, "model": null},
         "system_prompt": "",
         "question": "what does this do?",
@@ -1864,16 +1864,43 @@ fn daemon_persistent_session_survives_a_killed_client_turn() {
 }
 
 /// The control endpoint's socket path (PG5): the same
-/// derivation the daemon client uses.
+/// key derivation the daemon client uses, and the
+/// same runtime-directory selection as the main
+/// socket helper (shared, per E1: the production
+/// `endpoint()` rule — a valid `XDG_RUNTIME_DIR`,
+/// else `/tmp`).
 #[cfg(unix)]
 fn daemon_control_socket_path(home: &TempHome) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
     let root = home.ai().parent().unwrap().canonicalize().unwrap();
     let mut bytes = root.as_os_str().as_bytes().to_vec();
     bytes.extend_from_slice(b"|gev-control");
-    let key = &gev_ai::ailog::sha256_hex(&bytes)[..24];
+    let key = gev_ai::ailog::sha256_hex(&bytes)[..24].to_string();
+    daemon_socket_path_for_key(home, &key)
+}
+
+/// The runtime-directory selection shared by both
+/// socket helpers: production `endpoint()`'s rule.
+#[cfg(unix)]
+fn daemon_socket_path_for_key(_home: &TempHome, key: &str) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
     let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/gev-ai-{uid}/{key}.sock"))
+    let subdir = format!("gev-ai-{uid}");
+    let socket = format!("{key}.sock");
+    let private_dir = |path: &Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| {
+            meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700
+        })
+    };
+    let root = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| {
+            path.is_absolute()
+                && private_dir(path)
+                && path.join(&subdir).join(&socket).as_os_str().len() < 104
+        })
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    root.join(subdir).join(socket)
 }
 
 /// PG5, the assessment's probe: a detachment-selected
@@ -2026,11 +2053,11 @@ fn daemon_attach_replays_events_after_the_named_sequence() {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let admission = read_json_frame(&mut stream);
-    assert_eq!(admission, serde_json::json!({"Ready": {"version": 6}}));
+    assert_eq!(admission, serde_json::json!({"Ready": {"version": 7}}));
     write_json_frame(
         &mut stream,
         &serde_json::json!({
-            "version": 6,
+            "version": 7,
             "selection": {"provider": null, "model": null},
             "system_prompt": "",
             "question": "replay question",
@@ -2088,7 +2115,7 @@ fn daemon_attach_replays_events_after_the_named_sequence() {
     write_json_frame(
         &mut control,
         &serde_json::json!({
-            "version": 6,
+            "version": 7,
             "attach": {"turn_id": turn_id, "after_sequence": 2},
         }),
     );
@@ -2117,6 +2144,388 @@ fn daemon_attach_replays_events_after_the_named_sequence() {
     );
     let tail: Vec<&str> = kinds.iter().rev().take(2).map(String::as_str).collect();
     assert_eq!(tail, vec!["Released", "Finished"], "lifecycle order holds in replay: {kinds:?}");
+    assert_eq!(stub.dropped(), 0);
+}
+
+/// Attach to a detached execution on the raw control
+/// endpoint, retrying while a previous consumer's
+/// detach is still being processed, and return the
+/// stream plus the first frame received.
+#[cfg(unix)]
+fn raw_attach_retry(
+    home: &TempHome,
+    turn_id: &str,
+    after: u64,
+) -> (std::os::unix::net::UnixStream, serde_json::Value) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut stream =
+            std::os::unix::net::UnixStream::connect(daemon_control_socket_path(home)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        write_json_frame(
+            &mut stream,
+            &serde_json::json!({
+                "version": 7,
+                "attach": {"turn_id": turn_id, "after_sequence": after},
+            }),
+        );
+        let first = read_json_frame(&mut stream);
+        let busy = first["error"]
+            .as_str()
+            .is_some_and(|text| text.contains("already has an attached consumer"));
+        if !busy {
+            return (stream, first);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the previous consumer detaches"
+        );
+        drop(stream);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Read frames until the named event kind arrives;
+/// return every frame read, including it.
+#[cfg(unix)]
+fn read_frames_until(
+    stream: &mut std::os::unix::net::UnixStream,
+    kind: &str,
+) -> Vec<serde_json::Value> {
+    let mut frames = Vec::new();
+    loop {
+        let frame = read_json_frame(stream);
+        let this = match &frame["event"] {
+            serde_json::Value::String(name) => name.clone(),
+            other => other
+                .as_object()
+                .and_then(|event| event.keys().next().cloned())
+                .unwrap_or_default(),
+        };
+        frames.push(frame);
+        if this == kind {
+            return frames;
+        }
+    }
+}
+
+/// PG5 amendment D3′ (E1 B2): collection requires an
+/// explicit acknowledgement. A completed record whose
+/// attach consumer disconnects unread, mid-replay,
+/// after `Finished`, or after `Released` without
+/// acknowledging survives every time and stays fully
+/// re-attachable; an out-of-range cursor refuses and
+/// collects nothing; only the acknowledged attach
+/// collects.
+#[cfg(unix)]
+#[test]
+fn daemon_unacknowledged_attach_never_collects_the_record() {
+    let release = Arc::new(AtomicBool::new(false));
+    let stall = release.clone();
+    let stub = start_scripted_stub_with(&[REPLY], move |served, stream, response| {
+        if served > 0 {
+            return stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok();
+        }
+        let stalled = std::time::Instant::now();
+        while !stall.load(Ordering::SeqCst) && stalled.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
+    });
+    let home = daemon_fixture("daemon-ack", &stub, "auth = \"none\"");
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    // Produce a completed, uncollected record: detach,
+    // kill the dispatching client mid-turn, then let
+    // the provider answer.
+    let mut client = home
+        .base_command(Path::new(env!("CARGO_BIN_EXE_gev")))
+        .args(["--detach", "ack question"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut turn_id = String::new();
+    {
+        use std::io::Read as _;
+        let mut buf = [0u8; 512];
+        let mut text = String::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while turn_id.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the turn id is reported");
+            match client.stderr.as_mut().unwrap().read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if let Some(line) = text.lines().find(|l| l.starts_with("gev: turn ")) {
+                        turn_id = line.trim_start_matches("gev: turn ").trim().to_string();
+                    }
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
+    }
+    client.kill().unwrap();
+    let _ = client.wait();
+    release.store(true, Ordering::SeqCst);
+    let socket = daemon_socket_path(&home);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut probe = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        probe
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        if read_json_frame(&mut probe).get("Ready").is_some() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the execution completes");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // (c) An out-of-range cursor refuses and collects
+    // nothing.
+    let mut control =
+        std::os::unix::net::UnixStream::connect(daemon_control_socket_path(&home)).unwrap();
+    control
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write_json_frame(
+        &mut control,
+        &serde_json::json!({
+            "version": 7,
+            "attach": {"turn_id": turn_id, "after_sequence": 999_999},
+        }),
+    );
+    let refusal = read_json_frame(&mut control);
+    assert!(
+        refusal["error"]
+            .as_str()
+            .is_some_and(|text| text.contains("beyond the end")),
+        "the invalid cursor refuses explicitly: {refusal}"
+    );
+    drop(control);
+    // (a) An attach that is never read and drops.
+    let (stream, _first) = raw_attach_retry(&home, &turn_id, 0);
+    drop(stream);
+    // (b) An attach interrupted after `Finished`.
+    let (mut stream, first) = raw_attach_retry(&home, &turn_id, 0);
+    let mut read = vec![first];
+    read.extend(read_frames_until(&mut stream, "Finished"));
+    drop(stream);
+    drop(read);
+    // (d) An attach that reads through `Released` but
+    // never acknowledges.
+    let (mut stream, first) = raw_attach_retry(&home, &turn_id, 0);
+    let mut read = vec![first];
+    read.extend(read_frames_until(&mut stream, "Released"));
+    drop(stream);
+    drop(read);
+    // The record survived all three: a full attach
+    // replays the same stream and, this time,
+    // acknowledges — which collects it.
+    let (mut stream, first) = raw_attach_retry(&home, &turn_id, 0);
+    let mut frames = vec![first];
+    frames.extend(read_frames_until(&mut stream, "Released"));
+    let answer_text = frames
+        .iter()
+        .filter_map(|frame| frame["event"]["Engine"]["Answer"].as_str().map(str::to_string))
+        .collect::<Vec<_>>()
+        .join("");
+    assert!(
+        answer_text.contains(REPLY) || format!("{frames:?}").contains(REPLY),
+        "the recovered attach replays the turn's answer: {frames:?}"
+    );
+    write_json_frame(
+        &mut stream,
+        &serde_json::json!({"version": 7, "collect": turn_id}),
+    );
+    drop(stream);
+    // Collected at last: a further attach refuses.
+    let gone = home.run(&["--attach", &turn_id]);
+    assert_eq!(gone.status.code(), Some(1));
+    assert!(
+        stderr(&gone).contains("no detached execution"),
+        "{}",
+        stderr(&gone)
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+/// PG5 amendment D1′ (E1 B3): a detached turn that
+/// ends before committing (here: a pre-commit
+/// no-model refusal, dispatched raw so its record is
+/// left uncollected) burns its reserved turn number.
+/// The session's next detached turn registers under a
+/// fresh identity, and attaching to the burned id
+/// still returns the refusal's own stream — never the
+/// later turn's.
+#[cfg(unix)]
+#[test]
+fn daemon_precommit_refusal_burns_its_turn_identity() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-burn", &stub, "auth = \"none\"");
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    // Turn 1 commits in a new retained session.
+    let first = home.run(&["--session", "new", "--detach", "first question"]);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let session_id = stderr(&first)
+        .lines()
+        .find_map(|line| line.strip_prefix("gev: session "))
+        .expect("the session id is reported")
+        .trim()
+        .to_string();
+    let burned = format!("{session_id}/2");
+    // Turn 2, dispatched raw with an empty model: the
+    // send refuses pre-commit. Read its stream to the
+    // end, then disconnect without acknowledging, so
+    // the refusal record stays uncollected.
+    let mut stream =
+        std::os::unix::net::UnixStream::connect(daemon_socket_path(&home)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let admission = read_json_frame(&mut stream);
+    assert_eq!(admission, serde_json::json!({"Ready": {"version": 7}}));
+    write_json_frame(
+        &mut stream,
+        &serde_json::json!({
+            "version": 7,
+            "selection": {"provider": null, "model": ""},
+            "system_prompt": "",
+            "question": "second question",
+            "ranges": [],
+            "breadcrumb": "",
+            "document": {"lines": [], "sections": []},
+            "assembly": null,
+            "logging": "Off",
+            "session": {"create": false, "id": session_id},
+            "detach": true,
+        }),
+    );
+    let frames = read_frames_until(&mut stream, "Released");
+    assert!(
+        frames.iter().all(|frame| frame["turn_id"] == burned),
+        "the refusal stream carries the reserved identity: {frames:?}"
+    );
+    assert!(
+        frames.iter().any(|frame| frame["event"]["Failed"]
+            .as_str()
+            .is_some_and(|text| text.contains("no model chosen"))),
+        "the stream is the no-model refusal: {frames:?}"
+    );
+    assert_eq!(stub.bodies().len(), 1, "the refusal sent no provider request");
+    drop(stream);
+    // Turn 3 commits normally — under a FRESH identity,
+    // not the burned one.
+    let third = home.run(&["--session", &session_id, "--detach", "third question"]);
+    assert_eq!(third.status.code(), Some(0), "{}", stderr(&third));
+    assert_eq!(stdout(&third), format!("{REPLY}\n"));
+    let third_id = stderr(&third)
+        .lines()
+        .find_map(|line| line.strip_prefix("gev: turn "))
+        .expect("the turn id is reported")
+        .trim()
+        .to_string();
+    assert_eq!(
+        third_id,
+        format!("{session_id}/3"),
+        "the burned number is never reissued"
+    );
+    // The burned record still holds its own outcome:
+    // attaching to it returns the refusal, not turn
+    // 3's answer.
+    let attached = home.run(&["--attach", &burned]);
+    assert_eq!(attached.status.code(), Some(1));
+    assert!(
+        stderr(&attached).contains("no model chosen"),
+        "the burned record kept its own outcome: {}",
+        stderr(&attached)
+    );
+    assert_eq!(stdout(&attached), "", "no later answer leaks into the burned record");
+    assert_eq!(stub.dropped(), 0);
+}
+
+/// PG5 amendment D2′: a cancellation that lands
+/// before the drive begins (preset cancel) produces
+/// an explicit `Cancelled` outcome — never a silent
+/// end. The cancel is spammed against the predictable
+/// next turn id while the turn dispatches; when it
+/// lands pre-drive, the turn's own client reports
+/// `gev: cancelled` and no provider request was made
+/// for it. (When a trial's cancel lands after the
+/// turn commits instead, that turn is an ordinary
+/// committed turn and the next trial runs; the
+/// identity invariants are asserted either way.)
+#[cfg(unix)]
+#[test]
+fn daemon_preset_cancel_emits_a_cancelled_outcome() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-preset-cancel", &stub, "auth = \"none\"");
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let first = home.run(&["--session", "new", "--detach", "first question"]);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let session_id = stderr(&first)
+        .lines()
+        .find_map(|line| line.strip_prefix("gev: session "))
+        .expect("the session id is reported")
+        .trim()
+        .to_string();
+    let control_path = daemon_control_socket_path(&home);
+    let mut preset_seen = false;
+    for n in 2..=5u64 {
+        let predicted = format!("{session_id}/{n}");
+        let bodies_before = stub.bodies().len();
+        let stop = Arc::new(AtomicBool::new(false));
+        let spammer = {
+            let stop = Arc::clone(&stop);
+            let predicted = predicted.clone();
+            let control_path = control_path.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&control_path)
+                    else {
+                        continue;
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    write_json_frame(
+                        &mut stream,
+                        &serde_json::json!({"version": 7, "cancel_turn": predicted}),
+                    );
+                    let _ = read_json_frame(&mut stream);
+                }
+            })
+        };
+        let out = home.run(&["--session", &session_id, "--detach", "racing question"]);
+        stop.store(true, Ordering::SeqCst);
+        spammer.join().unwrap();
+        let turn_id = stderr(&out)
+            .lines()
+            .find_map(|line| line.strip_prefix("gev: turn "))
+            .expect("the turn id is reported")
+            .trim()
+            .to_string();
+        assert_eq!(turn_id, predicted, "turn identities are issued in order, never reused");
+        if stub.bodies().len() == bodies_before {
+            // The cancel landed before the drive: the
+            // turn made no provider request, and its
+            // outcome is an explicit cancellation.
+            preset_seen = true;
+            assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+            assert!(
+                stderr(&out).contains("gev: cancelled"),
+                "a preset cancel reports the cancelled outcome: {}",
+                stderr(&out)
+            );
+            break;
+        }
+    }
+    assert!(
+        preset_seen,
+        "the preset cancel landed in at least one trial (the D2′ path was exercised)"
+    );
     assert_eq!(stub.dropped(), 0);
 }
 
@@ -2202,15 +2611,24 @@ fn daemon_cancel_turn_releases_a_detached_execution() {
     release.store(true, Ordering::SeqCst);
     // The completed (cancelled) record attaches once —
     // its stream is the cancelled turn's — and is then
-    // collected.
+    // collected. The outcome must be the turn's own
+    // cancellation, specifically (E1 B1: a generic
+    // non-zero exit — e.g. a transport error — must
+    // not satisfy this test).
     let attached = home.run(&["--attach", &turn_id]);
-    assert_ne!(
+    assert_eq!(
         attached.status.code(),
-        Some(0),
-        "a cancelled turn does not report success: {} / {}",
+        Some(1),
+        "attaching a cancelled record exits 1: {} / {}",
         stdout(&attached),
         stderr(&attached)
     );
+    assert!(
+        stderr(&attached).contains("gev: cancelled"),
+        "the attach reports the cancelled outcome itself: {}",
+        stderr(&attached)
+    );
+    assert_eq!(stdout(&attached), "", "no answer is printed for a cancelled turn");
     let again = home.run(&["--attach", &turn_id]);
     assert_eq!(again.status.code(), Some(1));
     assert!(
@@ -2385,26 +2803,9 @@ fn daemon_bypasses_proxy_for_local_provider_per_its_own_no_proxy() {
 #[cfg(unix)]
 fn daemon_socket_path(home: &TempHome) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
     let root = home.ai().parent().unwrap().canonicalize().unwrap();
-    let key = &gev_ai::ailog::sha256_hex(root.as_os_str().as_bytes())[..24];
-    let uid = unsafe { libc::geteuid() };
-    let subdir = format!("gev-ai-{uid}");
-    let socket = format!("{key}.sock");
-    let private_dir = |path: &Path| {
-        std::fs::symlink_metadata(path).is_ok_and(|meta| {
-            meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700
-        })
-    };
-    let root = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|path| {
-            path.is_absolute()
-                && private_dir(path)
-                && path.join(&subdir).join(&socket).as_os_str().len() < 104
-        })
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    root.join(subdir).join(socket)
+    let key = gev_ai::ailog::sha256_hex(root.as_os_str().as_bytes())[..24].to_string();
+    daemon_socket_path_for_key(home, &key)
 }
 
 #[cfg(unix)]
@@ -2471,7 +2872,7 @@ fn daemon_refuses_a_version_3_request_frame_cleanly() {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let admission = read_json_frame(&mut stream);
-    assert_eq!(admission, serde_json::json!({"Ready": {"version": 6}}));
+    assert_eq!(admission, serde_json::json!({"Ready": {"version": 7}}));
     write_json_frame(
         &mut stream,
         &serde_json::json!({
@@ -2561,7 +2962,7 @@ fn daemon_executes_the_request_system_prompt() {
     write_json_frame(
         &mut stream,
         &serde_json::json!({
-            "version": 6,
+            "version": 7,
             "selection": {"provider": null, "model": null},
             "system_prompt": "HOST PROMPT PIN",
             "question": "ordinary question",
@@ -2915,11 +3316,11 @@ fn daemon_in_band_cancel_orders_finished_released_eof() {
         .set_read_timeout(Some(Duration::from_secs(15)))
         .unwrap();
     let admission = read_json_frame(&mut stream);
-    assert_eq!(admission, serde_json::json!({"Ready": {"version": 6}}));
+    assert_eq!(admission, serde_json::json!({"Ready": {"version": 7}}));
     write_json_frame(
         &mut stream,
         &serde_json::json!({
-            "version": 6,
+            "version": 7,
             "selection": {"provider": null, "model": null},
             "system_prompt": "",
             "question": "what is this?",
@@ -3007,7 +3408,7 @@ fn daemon_in_band_cancel_orders_finished_released_eof() {
     let admission = read_json_frame(&mut probe);
     assert_eq!(
         admission,
-        serde_json::json!({"Ready": {"version": 6}}),
+        serde_json::json!({"Ready": {"version": 7}}),
         "follow-up admitted immediately after Released"
     );
     drop(probe);
