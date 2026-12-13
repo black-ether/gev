@@ -1013,3 +1013,296 @@ the final run 12/12.
   addressed in this round, per Jojo's direction.
 
 Status: **awaiting evaluation**.
+
+## Independent evaluation E2 (2026-12-13) — accept
+
+Agent: Hana (independent evaluator)
+Started: 2026-12-13T20:10:28+08:00 (Jo's approval to
+  build/test the fetched head, after the execution-risk
+  blocker at the 19:24 CST brief)
+Completed: 2026-12-13T20:20:31+08:00
+
+Evaluated revision: `f255934`
+(`f25593477d74a3f4645562e53578b3f02bc76be1`, exact tip of
+`cli-daemon-g1` at evaluation time; corrective commits
+`e1f1bd1`..`f255934` on top of the E1 record `a4dca65`).
+Basis: amended contracts D1′–D6′ above, read before the
+corrective close-out. Targeted re-evaluation only: all
+verified E1 findings carry forward by reference (survival,
+explicit cancel, replay/log equivalence, 64-cap, PG4
+hand-back, stateless preservation, and the E1 non-blocking
+list); the checks below cover the three E1 blockers, the
+corrective mechanisms, and the two source-review concerns
+in Jo's E2 brief. Method: black-box probes against the
+actual v6 (`61a0037`) and v7 (`f255934`) binaries with a
+counting stub provider and raw IPC consumers on Linux,
+source inspection of both timeout sites / the pump / the
+registry, and CI run 49100733409 forensics including both
+macOS job logs and the test source they ran. No production
+changes were made by the evaluator.
+
+**Verdict: accept.** B1, B2 and B3 are fixed as amended;
+consumer generations, preset cancellation, the shared
+socket helper and v6/v7 refusal all verify; CI run
+49100733409 is 12/12 at the exact head. The two
+source-review concerns are real behaviours but neither
+violates D1′–D6′ as written — both are recorded below as
+non-blocking limitations with the exact contract wording
+that bounds them. Status remains awaiting-evaluation /
+awaiting Jo's acceptance; a recommendation is not
+acceptance. No merge, no gevh integration, no further
+implementation by the evaluator.
+
+### Verified per brief item
+
+1. **B1 (macOS attach, both timeout sites).** Both
+   post-`Finished` timeout shrinks are best-effort
+   (`let _ = stream.set_read_timeout(...)`): the ask
+   consumer in `ask_over_ipc` and the attach consumer in
+   `attach_over_ipc`, each with the EINVAL rationale; the
+   outcome is decided before the shrink and the release
+   wait already tolerates EOF/timeout (D4′). CI run
+   49100733409 at exact `f255934` is 12/12 success; both
+   macOS test jobs (`test (macos-15)`,
+   `test (macos-15-intel)`) pass
+   `daemon_detached_turn_completes_after_client_death_and_attach_collects`
+   and `daemon_cancel_turn_releases_a_detached_execution`.
+   Test source confirms these assert actual output, not
+   just exit codes: successful attach asserts exit 0 and
+   stdout == the stub reply == the log's recorded answer,
+   then a second attach refuses as collected; cancelled
+   attach asserts exit 1, stderr contains `gev: cancelled`
+   specifically, stdout empty, then collected. Linux
+   mirror probes reproduce both exactly (answer printed
+   exit 0; cancelled record exit 1 / `gev: cancelled` /
+   empty stdout; second attach refuses in both cases).
+   macOS evidence is CI logs + test source; no local macOS
+   black-box was possible.
+2. **B2 (collection by acknowledgement, D3′/D4′).**
+   Separate Linux checks, each followed by a full
+   re-attach proving the record whole: (a) attach-close
+   unread, immediately and after 0.4 s — survives;
+   (b) interruption after `Finished`, before
+   `Released`/ack — survives; (c) full receipt through
+   `Released` without ack, then disconnect — survives;
+   (d) acknowledgement loss: a truncated ack frame, a
+   wrong-version ack and a wrong-turn ack all leave the
+   record retrievable whole; ack followed immediately by
+   RST collected in 10/10 trials (the ack reached the
+   daemon before the reset was processed — true ack loss
+   on a Unix socket is indistinguishable from daemon
+   receipt once sent, so the truncated/wrong-frame cases
+   are the observable loss simulations, and no trial
+   produced a partial or wrong-answer state);
+   (e) invalid cursors: `after_sequence` at end+1,
+   999999 and u64-max each refuse explicitly
+   ("beyond the end"), deliver zero event frames and
+   collect nothing; a cursor exactly at the end is
+   accepted and holds the consumer slot delivering no
+   further frames on a completed record (disconnect
+   without ack leaves it retrievable); malformed cursors
+   (negative, string, float, null, missing) are treated
+   as 0 and replay from the start — lenient, recorded
+   non-blocking below; (f) successful acknowledged
+   collection exactly once: raw ack and CLI `--attach`
+   both collect, and every second attach refuses
+   "no detached execution … (unknown, collected, or
+   expired)".
+3. **B3 (identity reservation, D1′).** Pre-commit refusal
+   (empty-model detached turn in a retained session,
+   zero provider requests, `Failed` outcome, record left
+   uncollected) followed by an ordinary connection-bound
+   turn and then a detached turn: ids `/2` (refusal,
+   burned), `/3` (ordinary), `/4` (detached) — never
+   reused; attaching `/2` afterwards returns the
+   refusal's own `Failed` stream with no answer, and
+   `/4` returns its own answer. Preset cancellation
+   (below) followed by ordinary then detached turns:
+   same pattern, detached = preset+2, preset record
+   still returns its own `Cancelled` stream afterwards.
+   Source: `Session::reserve_turn_id` advances a
+   monotonic high-water mark at detached registration,
+   commits consume the reservation or take the next
+   number past the high-water, abandonment burns without
+   reissue; registry insertion in `serve_detached`
+   refuses on an existing key instead of replacing it,
+   so insertion cannot overwrite an earlier record.
+   Unit test `reserved_turn_numbers_are_never_reissued`
+   passes locally and in CI.
+4. **Consumer generations (D5′).** Rapid detach/reattach
+   during an active drip: concurrent attach refused
+   25/25 while a consumer was attached; polling
+   re-attach after the first consumer died mid-stream
+   received the whole answer through `Released` in
+   25/25 trials, no spurious detach. Write-error races
+   (tiny receive buffer, non-reading first consumer,
+   close/RST mid-write, polling second consumer):
+   12/12 whole-answer completions. Thirty rapid
+   attach/detach cycles on a completed record (unread /
+   one-frame / full-receipt-no-ack) left it retrievable
+   whole, then ack-collected. Source: claims carry a
+   generation; `note_consumer_gone` and `note_ack` act
+   only for the current generation and a gone-report
+   after ack is suppressed; unit test
+   `execution_collection_needs_the_current_generations_ack`
+   passes locally and on both macOS CI jobs.
+5. **Preset cancellation (D2′).** Spam-cancel against
+   the predictable next id while dispatching: the
+   preset trial (cancel observed before the drive)
+   produced `Cancelled` → `Finished` → `Released` with
+   provider delta 0 for that turn, counted directly on
+   the stub; mid-drive cancel trials showed `Dispatched`
+   then `Cancelled` with provider delta 1, as expected.
+   The preset record remained attachable with its own
+   cancellation semantics after later turns (item 3).
+   `preset_cancel_sends_zero_provider_requests` and
+   `daemon_preset_cancel_emits_a_cancelled_outcome` pass
+   in CI on both macOS jobs and locally (unit leg).
+6. **Shared socket helper / XDG_RUNTIME_DIR (D6′).**
+   Both test helpers share `daemon_socket_path_for_key`,
+   replicating production `endpoint()`'s rule (absolute
+   + private 0700 + path-length, else `/tmp`). Black-box
+   daemon + `--detach` ask + control operations verified
+   under four configurations, sockets at the
+   production-rule path in each: valid private
+   `XDG_RUNTIME_DIR` (sockets under it), unset (sockets
+   under `/tmp`), non-private 0755 `XDG_RUNTIME_DIR`
+   (falls back to `/tmp`), relative `XDG_RUNTIME_DIR`
+   (falls back to `/tmp`). Ubuntu CI — the leg that
+   failed at E1 — is green in run 49100733409.
+7. **v6/v7 compatibility (D6′).** Actual binaries both
+   directions: v6 client against v7 daemon and v7 client
+   against v6 daemon each refuse cleanly
+   ("incompatible AI daemon protocol version", exit 1)
+   for daemon ask, session create, `--detach`,
+   `--attach` and `--cancel-turn`, with zero provider
+   requests counted in both directions. Raw v6 and v5
+   attach frames to the v7 control endpoint refuse and
+   collect nothing (record intact afterwards); a raw v7
+   attach frame to the v6 daemon refuses incompatibly
+   and delivers no answer.
+8. **CI.** Run 49100733409: head
+   `f25593477d74a3f4645562e53578b3f02bc76be1`, branch
+   `cli-daemon-g1`, completed success, 12/12 jobs
+   (test/lifecycle/installer × ubuntu, windows,
+   macos-15, macos-15-intel). The evaluated head is the
+   branch tip; no separating commits.
+
+### Source-review concerns
+
+**Ack before stdout — limitation within the amended
+guarantee, not a violation.** Both shipped clients send
+the collection ack inside `ask_over_ipc` /
+`attach_over_ipc` immediately after `Released` is
+received and the `Finished` outcome decided, and only
+then does `main` write the answer to stdout, ignoring
+write errors (`let _ = lock.write_all(...)`, exit 0).
+Probed deterministically: `--attach` with stdout =
+`/dev/full`, `--attach` with a closed stdout fd, and
+`--detach` ask with stdout = `/dev/full` all exit 0,
+print nothing, and the record is already collected —
+re-attach refuses as unknown; the answer survives only
+in the log, and only if logging was on. Interruption in
+the same window (kill between ack and stdout) loses the
+answer the same way, though the window is microseconds.
+Judged against the amended wording this is the
+contract's chosen boundary, not a breach of it: D3′
+defines collection as the consumer's acknowledgement
+"sent … after that consumer has received `Released` and
+decided the turn's outcome from `Finished`", and D4′
+pins the shipped clients' ack to exactly that point —
+neither promises user-visible stdout delivery, so the
+guarantee is at-most-once after ack, with the client
+process as the receiving consumer. It is nevertheless a
+real delivery limitation, and the silent exit 0 on an
+observable stdout failure is false success. If Jo wants
+at-least-once user delivery instead, the fix is to ack
+only after a successful stdout write/flush and exit
+non-zero on write failure, accepting the opposite
+window (kill after printing, before ack → the record
+stays and a re-attach duplicates the answer). That is a
+guarantee change for Jo to direct, not an E2 blocker
+under D3′/D4′ as written.
+
+**Unacknowledged `Released` holder — bounded-resource
+limitation, not a violation.** A raw consumer that read
+through `Released` and then held the connection without
+acknowledging left the pump waiting indefinitely (no
+timeout in the pump's condvar wait; the watcher polls
+the socket every 100 ms). Measured on the daemon:
+threads 2 → 4 and fds 7 → 9 while held (pump + watcher
++ socket pair), returning to base after disconnect or
+a late ack. The execution permit and session are
+already released — an ordinary ask completed in 0.01 s
+while held — so what is held is the consumer slot, the
+record's frames, and two threads. A second attach while
+held refuses "already has an attached consumer" (D3's
+one-consumer rule). Expiry is not blocked by the hold:
+with `GEV_SESSION_TTL_SECS=3`, a re-attach attempt after
+the TTL swept the record and refused as expired even
+though the holder was still connected; the holder's
+late ack then ended the orphaned pump cleanly.
+Disconnect before expiry unblocks re-attachment with
+the record whole (verified). No contract bound is
+violated — D5 sets expiry from completion judged at
+lookup/sweep, and neither D3′ nor D5′ bounds how long a
+consumer may hold — but each held record pins two
+threads indefinitely, bounded only by the 64-record cap
+and TTL sweeping on later admissions. An idle timeout
+for a post-`Released` unacknowledged consumer would
+bound this if Jo wants it; non-blocking.
+
+### Non-blocking findings
+
+- Malformed `after_sequence` values (negative, string,
+  float, null, missing) silently default to 0 and replay
+  from the start instead of refusing as invalid. No loss
+  results — the consumer receives the full stream before
+  any ack can collect — but the cursor is misread rather
+  than refused, unlike the beyond-end case D3′ pins.
+- The ack is trusted, not gated on delivery: a raw
+  consumer that acks a completed record before reading
+  any frame collects it unseen (the pump delivers to the
+  socket buffer, then collects on `completed && acked`).
+  D3′ defines the ack as sent after receipt; the daemon
+  cannot observe receipt, and the shipped clients obey
+  the timing, so this is a protocol-trust boundary — a
+  consumer can only collect its own record early.
+  (An early ack during a running execution did not
+  collect: the record remained retrievable whole.)
+- A cursor exactly at the buffered end of a completed
+  record is accepted but delivers no frames and no
+  `Released`; the consumer holds the slot until it
+  disconnects or acks blind. Consistent with D3′ ("a
+  cursor exactly at the end is valid — the consumer
+  follows completion live"), but on a completed record
+  nothing will ever arrive.
+- E1 non-blocking findings carry forward unchanged
+  (half-close/stray-byte consumers, `--detach -c`
+  grammar, unbounded per-record buffer bytes, unbounded
+  control-connection threads, cosmetic capacity-refusal
+  identity).
+
+### Not verified
+
+- macOS black-box beyond CI: B1's macOS evidence is the
+  two macOS CI job logs at the exact head plus the test
+  source they ran; no local macOS run was possible.
+  Windows likewise rests on CI 3/3 in run 49100733409.
+- True acknowledgement loss after the daemon has read
+  the ack frame is indistinguishable from receipt on a
+  Unix socket; the observable loss simulations
+  (truncated, wrong-version, wrong-turn, RST race) are
+  what item 2 reports.
+- The unacknowledged-holder wait has no timeout to
+  measure against; "indefinite" is source-established
+  (condvar wait, 100 ms watcher poll) with bounded
+  observation, and expiry was verified at a 3 s TTL,
+  not the 1800 s default.
+- Detached NEED rounds and the 300 s timeout under
+  detachment remain unverified, as at E1; the full E1
+  matrix was not repeated, per the brief.
+
+Status: **awaiting Jo's acceptance** (E2 verdict:
+accept). No production changes, no merge, no gevh
+integration by the evaluator.
