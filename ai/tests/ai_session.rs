@@ -1142,3 +1142,63 @@ fn cancel_after_headers_claims_real_status_and_usage() {
         "the claim carries the received usage: {request_end}"
     );
 }
+
+/// PG5 amendment D1′: turn-identity reservation. A
+/// reserved number is burned whether or not the turn
+/// commits; a committing turn carries its reserved
+/// number; an abandoned reservation is never
+/// inherited by a later turn and never reissued.
+#[test]
+fn reserved_turn_numbers_are_never_reissued() {
+    let tmp = TempDir::new("reserve");
+    let stub = start_stub(vec![
+        reply(&["one"], (10, 1)),
+        reply(&["two"], (10, 1)),
+        reply(&["three"], (10, 1)),
+    ]);
+    let cfg = load_stub_config(&tmp, &stub.base_url);
+    let doc = fixture_doc();
+    let mut session = Session::with_id("reserve-session".to_string());
+    session.set_config(cfg.clone());
+    assert_eq!(session.next_turn_id(), "reserve-session/1");
+
+    // Reserve /1 and abandon it (the reserving turn
+    // ended pre-commit): the number stays burned.
+    assert_eq!(session.reserve_turn_id(), "reserve-session/1");
+    assert_eq!(session.next_turn_id(), "reserve-session/2");
+    session.abandon_turn_reservation();
+    assert_eq!(session.next_turn_id(), "reserve-session/2");
+    assert_eq!(session.turn_seq(), 0, "nothing committed yet");
+
+    // Reserve /2 and commit under it: the turn carries
+    // the reserved number, and the sequence reflects
+    // the commit (not a count of commits).
+    assert_eq!(session.reserve_turn_id(), "reserve-session/2");
+    let question = "first committed";
+    let outcome = session.send(question, pending(&session, &cfg, question), &document_target());
+    assert_eq!(outcome, SendOutcome::Dispatched);
+    assert_eq!(session.turn_id().as_deref(), Some("reserve-session/2"));
+    let _ = drive(&mut session, &doc);
+    assert_eq!(session.turn_seq(), 2);
+    assert_eq!(session.next_turn_id(), "reserve-session/3");
+
+    // A pre-commit refusal does not consume a
+    // reservation by itself; after the host abandons
+    // it, the next commit takes the following number.
+    assert_eq!(session.reserve_turn_id(), "reserve-session/3");
+    let mut no_model = cfg.clone();
+    no_model.model = String::new();
+    session.set_config(no_model);
+    let question = "refused";
+    let outcome = session.send(question, pending(&session, &cfg, question), &document_target());
+    assert!(matches!(outcome, SendOutcome::Refused(Refusal::NoModel)));
+    assert_eq!(session.turn_seq(), 2, "the refusal committed nothing");
+    session.abandon_turn_reservation();
+    session.set_config(cfg.clone());
+    let question = "second committed";
+    let outcome = session.send(question, pending(&session, &cfg, question), &document_target());
+    assert_eq!(outcome, SendOutcome::Dispatched);
+    assert_eq!(session.turn_id().as_deref(), Some("reserve-session/4"));
+    let _ = drive(&mut session, &doc);
+    assert_eq!(session.next_turn_id(), "reserve-session/5");
+}

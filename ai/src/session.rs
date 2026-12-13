@@ -388,6 +388,16 @@ pub struct Session {
     /// attached, so a turn's identity is one value
     /// across its runtime events and its log records.
     turn_seq: u64,
+    /// The highest turn number ever reserved by a host
+    /// (`reserve_turn_id`, PG5 amendment D1′): numbers
+    /// at or below it are never reissued, even when the
+    /// reserving turn ended before it could commit.
+    turn_high_water: u64,
+    /// A reservation not yet consumed by a commit: the
+    /// next committed turn carries this number instead
+    /// of `turn_seq + 1`. Cleared by the commit that
+    /// consumes it or by `abandon_turn_reservation`.
+    reserved_turn: Option<u64>,
     /// The committed turn currently in flight, if any:
     /// what `turn_id` reports, independent of logging.
     active_turn: Option<u64>,
@@ -508,6 +518,8 @@ impl Session {
         Session {
             id,
             turn_seq: 0,
+            turn_high_water: 0,
+            reserved_turn: None,
             active_turn: None,
             config: None,
             history: Vec::new(),
@@ -550,18 +562,56 @@ impl Session {
     /// The identity the next committed turn will carry:
     /// for a host speaking immediately before dispatch
     /// (the daemon's per-connection events).
-    /// The number of turns committed so far. Turn
-    /// identities are `<id>/<n>` for n in 1..=turn_seq;
-    /// the sequence only advances (never reused, never
-    /// reset — see `reset`), so a host retaining the
-    /// session across connections (PG4) can tell whether
-    /// any turn was ever committed.
+    /// The number of turns committed so far. Committed
+    /// turn identities are `<id>/<n>` with n drawn from
+    /// a monotonic sequence: n advances at each commit
+    /// and is never reused or reset (see `reset`), but
+    /// reservations (`reserve_turn_id`) can leave gaps —
+    /// a burned number names no committed turn. A host
+    /// retaining the session across connections (PG4)
+    /// can still tell whether any turn was ever
+    /// committed (this is zero exactly then).
     pub fn turn_seq(&self) -> u64 {
         self.turn_seq
     }
 
     pub fn next_turn_id(&self) -> String {
-        format!("{}/{}", self.id, self.turn_seq + 1)
+        format!("{}/{}", self.id, self.next_turn_number())
+    }
+
+    /// The number the next turn identity will use: one
+    /// past the greater of the last committed number
+    /// and the reservation high-water mark.
+    fn next_turn_number(&self) -> u64 {
+        self.turn_seq.max(self.turn_high_water) + 1
+    }
+
+    /// Reserve the next turn identity for a turn whose
+    /// identity must be fixed before it can commit
+    /// (PG5 amendment D1′: a daemon-owned detached
+    /// execution registers under this identity). The
+    /// number is burned immediately — the high-water
+    /// mark advances whether or not the turn commits —
+    /// and if the turn does commit, it commits under
+    /// this number, so its runtime events and its log
+    /// records carry the reserved identity. The host
+    /// calls `abandon_turn_reservation` when the
+    /// reserving turn ends without committing, so a
+    /// later unrelated turn does not inherit the
+    /// reservation (the number stays burned either way).
+    pub fn reserve_turn_id(&mut self) -> String {
+        let n = self.next_turn_number();
+        self.turn_high_water = n;
+        self.reserved_turn = Some(n);
+        format!("{}/{}", self.id, n)
+    }
+
+    /// Drop a pending reservation without committing:
+    /// the number stays burned (the high-water mark
+    /// does not move back), but no later turn will
+    /// commit under it.
+    pub fn abandon_turn_reservation(&mut self) {
+        self.reserved_turn = None;
     }
 
     /// Hand in the host's resolved configuration
@@ -741,8 +791,18 @@ impl Session {
         // sequence advances whether or not a logger is
         // attached — the turn identity exists in both
         // worlds, and the log turn takes the same
-        // number when one is.
-        self.turn_seq += 1;
+        // number when one is. A pending reservation
+        // (PG5 amendment D1′) is consumed here: the
+        // turn commits under its reserved number.
+        // Without one, the commit takes the next
+        // number past the high-water mark, so a burned
+        // reservation is never reissued by an ordinary
+        // commit either.
+        let committed = match self.reserved_turn.take() {
+            Some(n) => n,
+            None => self.next_turn_number(),
+        };
+        self.turn_seq = committed;
         self.active_turn = Some(self.turn_seq);
         if let Some(log) = &self.log {
             self.log_turn_seq = self.turn_seq;
