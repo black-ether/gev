@@ -1439,9 +1439,9 @@ fn daemon_events_and_log_share_one_session_identity() {
         serde_json::from_slice(&bytes).unwrap()
     };
     let admission = read_value(&mut stream);
-    assert_eq!(admission["Ready"]["version"], 4, "admission: {admission}");
+    assert_eq!(admission["Ready"]["version"], 5, "admission: {admission}");
     let request = serde_json::json!({
-        "version": 4,
+        "version": 5,
         "selection": {"provider": null, "model": null},
         "system_prompt": "",
         "question": "what does this do?",
@@ -1450,6 +1450,7 @@ fn daemon_events_and_log_share_one_session_identity() {
         "document": {"lines": ["fn alpha() {", "}"], "sections": []},
         "assembly": null,
         "logging": {"Directory": {"path": log_dir, "label": "identity-logs"}},
+        "session": null,
     });
     let bytes = serde_json::to_vec(&request).unwrap();
     stream
@@ -1465,7 +1466,7 @@ fn daemon_events_and_log_share_one_session_identity() {
             break;
         }
     }
-    // Lifecycle order (protocol v4): consumer
+    // Lifecycle order (protocol v5): consumer
     // completion (Finished), then execution release
     // (Released), then session closure (EOF) — three
     // distinct observable points.
@@ -1531,6 +1532,334 @@ fn daemon_events_and_log_share_one_session_identity() {
         1,
         "session_end exactly once: {kinds:?}"
     );
+}
+
+/// PG4: a session created with `--session new` is
+/// retained by the daemon across invocations — the
+/// daemon-issued id is printed to stderr only, a resume
+/// continues the same conversation (the provider sees
+/// the retained history), one log spans both turns and
+/// stays open while the session is retained, and
+/// `--close-session` ends it (`session_end` last,
+/// exactly once), after which a resume refuses with no
+/// provider request.
+#[test]
+fn daemon_persistent_session_resumes_with_history_and_closes() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-persistent", &stub, "auth = \"none\"");
+    let logs = home.root.join("persistent-logs");
+    home.set_top_level(&format!("log_dir = '{}'", logs.display()));
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let created = home.run(&["--session", "new", "--log", "first question"]);
+    assert_eq!(created.status.code(), Some(0), "{}", stderr(&created));
+    assert_eq!(stdout(&created), format!("{REPLY}\n"));
+    let id = stderr(&created)
+        .lines()
+        .find_map(|line| line.strip_prefix("gev: session "))
+        .expect("the daemon-issued session id is printed to stderr")
+        .trim()
+        .to_string();
+    assert!(
+        id.len() == 16 && id.chars().all(|c| c.is_ascii_hexdigit()),
+        "daemon-issued id: {id}"
+    );
+    let resumed = home.run(&["--session", &id, "--log", "second question"]);
+    assert_eq!(resumed.status.code(), Some(0), "{}", stderr(&resumed));
+    assert_eq!(stdout(&resumed), format!("{REPLY}\n"));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(
+        bodies[0].contains("first question") && !bodies[0].contains("second question"),
+        "the first turn starts empty: {}", bodies[0]
+    );
+    assert!(
+        bodies[1].contains("first question")
+            && bodies[1].contains(REPLY)
+            && bodies[1].contains("second question"),
+        "the resumed turn carries the retained history: {}",
+        bodies[1]
+    );
+    let sessions = logged_events(&logs);
+    assert_eq!(sessions.len(), 1, "one logged session: {sessions:?}");
+    let events = &sessions[0];
+    assert!(
+        events.iter().all(|e| e["session_id"] == id),
+        "every record carries the retained identity"
+    );
+    let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds.iter().filter(|k| **k == "session_start").count(), 1);
+    assert_eq!(kinds.iter().filter(|k| **k == "turn_start").count(), 2);
+    assert!(
+        !kinds.contains(&"session_end"),
+        "no session_end while the session is retained: {kinds:?}"
+    );
+    let closed = home.run(&["--close-session", &id]);
+    assert_eq!(closed.status.code(), Some(0), "{}", stderr(&closed));
+    assert!(stderr(&closed).contains("closed"), "{}", stderr(&closed));
+    let sessions = logged_events(&logs);
+    let kinds: Vec<&str> = sessions[0]
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds.last(), Some(&"session_end"), "closure ends the log: {kinds:?}");
+    assert_eq!(kinds.iter().filter(|k| **k == "session_end").count(), 1);
+    let gone = home.run(&["--session", &id, "third question"]);
+    assert_eq!(gone.status.code(), Some(1), "{}", stderr(&gone));
+    assert!(
+        stderr(&gone).contains("no retained session"),
+        "{}",
+        stderr(&gone)
+    );
+    assert_eq!(stub.bodies().len(), 2, "no provider request after close");
+    assert_eq!(stub.dropped(), 0);
+}
+
+/// PG4: retained sessions are isolated — a resume
+/// observes only its own session's history.
+#[test]
+fn daemon_persistent_sessions_are_isolated() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-persistent-isolation", &stub, "auth = \"none\"");
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let create = |home: &TempHome, question: &str| -> String {
+        let output = home.run(&["--session", "new", question]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        stderr(&output)
+            .lines()
+            .find_map(|line| line.strip_prefix("gev: session "))
+            .expect("session id on stderr")
+            .trim()
+            .to_string()
+    };
+    let a = create(&home, "apple question");
+    let b = create(&home, "banana question");
+    assert_ne!(a, b);
+    let resumed = home.run(&["--session", &a, "cherry question"]);
+    assert_eq!(resumed.status.code(), Some(0), "{}", stderr(&resumed));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 3);
+    assert!(
+        bodies[1].contains("banana question") && !bodies[1].contains("apple question"),
+        "the second session starts with its own history only: {}",
+        bodies[1]
+    );
+    assert!(
+        bodies[2].contains("apple question")
+            && bodies[2].contains("cherry question")
+            && !bodies[2].contains("banana question"),
+        "the resume sees only its own session's history: {}",
+        bodies[2]
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+/// PG4: resuming or closing an id the daemon does not
+/// hold refuses cleanly, before any provider request.
+#[test]
+fn daemon_unknown_session_resume_and_close_refuse() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-persistent-unknown", &stub, "auth = \"none\"");
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let resumed = home.run(&["--session", "sess-unknown", "a question"]);
+    assert_eq!(resumed.status.code(), Some(1), "{}", stderr(&resumed));
+    assert!(
+        stderr(&resumed).contains("no retained session"),
+        "{}",
+        stderr(&resumed)
+    );
+    let closed = home.run(&["--close-session", "sess-unknown"]);
+    assert_eq!(closed.status.code(), Some(1), "{}", stderr(&closed));
+    assert!(
+        stderr(&closed).contains("no retained session"),
+        "{}",
+        stderr(&closed)
+    );
+    assert!(stub.heads().is_empty(), "no provider request was made");
+    assert_eq!(stub.dropped(), 0);
+}
+
+/// PG4: a retained session expires after the idle TTL
+/// (here 1 s, via the daemon's startup override); the
+/// resume that finds it expired reaps it — the log's
+/// `session_end` is written — and refuses as expired,
+/// with no provider request.
+#[test]
+fn daemon_persistent_session_expires_after_the_idle_ttl() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-persistent-expiry", &stub, "auth = \"none\"");
+    let logs = home.root.join("expiry-logs");
+    home.set_top_level(&format!("log_dir = '{}'", logs.display()));
+    let _daemon = DaemonChild::start_with_env(
+        &home,
+        Path::new(env!("CARGO_BIN_EXE_gev")),
+        &[("GEV_SESSION_TTL_SECS", "1")],
+    );
+    let created = home.run(&["--session", "new", "--log", "first question"]);
+    assert_eq!(created.status.code(), Some(0), "{}", stderr(&created));
+    let id = stderr(&created)
+        .lines()
+        .find_map(|line| line.strip_prefix("gev: session "))
+        .expect("session id on stderr")
+        .trim()
+        .to_string();
+    std::thread::sleep(Duration::from_millis(1300));
+    let resumed = home.run(&["--session", &id, "second question"]);
+    assert_eq!(resumed.status.code(), Some(1), "{}", stderr(&resumed));
+    assert!(
+        stderr(&resumed).contains("has expired"),
+        "{}",
+        stderr(&resumed)
+    );
+    assert_eq!(stub.bodies().len(), 1, "no provider request for the expired resume");
+    let sessions = logged_events(&logs);
+    assert_eq!(sessions.len(), 1);
+    let kinds: Vec<&str> = sessions[0]
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds.last(),
+        Some(&"session_end"),
+        "reaping closed the log: {kinds:?}"
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+/// PG4: `--session` against an explicit
+/// `--backend embedded` is a usage error — the two
+/// contradict, and neither silently wins.
+#[test]
+fn session_selection_refuses_an_explicit_embedded_backend() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-session-embedded", &stub, "auth = \"none\"");
+    let output = home.run(&["--backend", "embedded", "--session", "new", "a question"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("--session needs the AI daemon backend"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(stub.heads().is_empty(), "no provider request was made");
+}
+
+/// PG4 drain: a client killed mid-turn on a retained
+/// session cancels the turn (execution releases within
+/// the PG3 bound) and the session is handed back — a
+/// later resume continues it, with the shared session
+/// semantics for the interrupted turn (the partial
+/// answer is retained as history) and turn identities
+/// continuing without reuse.
+#[cfg(unix)]
+#[test]
+fn daemon_persistent_session_survives_a_killed_client_turn() {
+    use std::io::Read as _;
+    let release = Arc::new(AtomicBool::new(false));
+    let stall = release.clone();
+    let stub = start_scripted_stub_with(&[REPLY], move |served, stream, response| {
+        if served > 0 {
+            return stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok();
+        }
+        // First request: headers and one chunk, then
+        // silence until the test releases the socket.
+        if stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+            )
+            .is_err()
+            || stream.flush().is_err()
+        {
+            return false;
+        }
+        let stalled = std::time::Instant::now();
+        while !stall.load(Ordering::SeqCst) && stalled.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    });
+    let home = daemon_fixture("daemon-persistent-drain", &stub, "auth = \"none\"");
+    let logs = home.root.join("drain-logs");
+    home.set_top_level(&format!("log_dir = '{}'", logs.display()));
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let mut client = home
+        .base_command(Path::new(env!("CARGO_BIN_EXE_gev")))
+        .args(["--session", "new", "--log", "first question"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while stub.bodies().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the ask reaches the provider");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    client.kill().unwrap();
+    let _ = client.wait();
+    let mut client_stderr = String::new();
+    client
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut client_stderr)
+        .unwrap();
+    let id = client_stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("gev: session "))
+        .expect("the session id was reported before the kill")
+        .trim()
+        .to_string();
+    // Execution releases within the bound (the PG3
+    // admission probe), even though the turn's session
+    // is retained rather than dropped.
+    let socket = daemon_socket_path(&home);
+    let cancelled_at = std::time::Instant::now();
+    loop {
+        let mut probe = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        probe
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let frame = read_json_frame(&mut probe);
+        if frame.get("Ready").is_some() {
+            break;
+        }
+        assert!(
+            cancelled_at.elapsed() < Duration::from_secs(5),
+            "execution must release within the bound after the client disconnects"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    release.store(true, Ordering::SeqCst);
+    // The session was handed back: the resume continues
+    // it, and the interrupted turn's partial answer is
+    // part of its history.
+    let resumed = home.run(&["--session", &id, "--log", "second question"]);
+    assert_eq!(resumed.status.code(), Some(0), "{}", stderr(&resumed));
+    assert_eq!(stdout(&resumed), format!("{REPLY}\n"));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(
+        bodies[1].contains("first question")
+            && bodies[1].contains("partial")
+            && bodies[1].contains("second question"),
+        "the resumed history holds the interrupted turn per the shared semantics: {}",
+        bodies[1]
+    );
+    let sessions = logged_events(&logs);
+    assert_eq!(sessions.len(), 1, "one log for the retained session");
+    let events = &sessions[0];
+    let turn_starts: Vec<i64> = events
+        .iter()
+        .filter(|e| e["kind"] == "turn_start")
+        .map(|e| e["turn_id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(turn_starts, [1, 2], "turn identities continue without reuse");
+    let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert!(
+        !kinds.contains(&"session_end"),
+        "the session is still retained after the resume: {kinds:?}"
+    );
+    assert_eq!(stub.dropped(), 0);
 }
 
 /// PG3 execution-release bound, daemon level: a
@@ -1752,8 +2081,8 @@ fn read_events_until_finished(
 #[cfg(unix)]
 #[test]
 fn daemon_refuses_a_version_3_request_frame_cleanly() {
-    // G3/E1, retargeted at G7: a stale (version-3) client meeting a
-    // version-4 daemon is
+    // G3/E1, retargeted at G7 and PG4: a stale (version-3) client meeting a
+    // version-5 daemon is
     // refused with a clean incompatibility failure — never silently
     // misread — and no provider request is made.
     let stub = start_scripted_stub(&[REPLY]);
@@ -1764,7 +2093,7 @@ fn daemon_refuses_a_version_3_request_frame_cleanly() {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let admission = read_json_frame(&mut stream);
-    assert_eq!(admission, serde_json::json!({"Ready": {"version": 4}}));
+    assert_eq!(admission, serde_json::json!({"Ready": {"version": 5}}));
     write_json_frame(
         &mut stream,
         &serde_json::json!({
@@ -1854,7 +2183,7 @@ fn daemon_executes_the_request_system_prompt() {
     write_json_frame(
         &mut stream,
         &serde_json::json!({
-            "version": 4,
+            "version": 5,
             "selection": {"provider": null, "model": null},
             "system_prompt": "HOST PROMPT PIN",
             "question": "ordinary question",
@@ -1863,6 +2192,7 @@ fn daemon_executes_the_request_system_prompt() {
             "document": {"lines": [], "sections": []},
             "assembly": null,
             "logging": "Off",
+            "session": null,
         }),
     );
     let events = read_events_until_finished(&mut stream);
@@ -2206,11 +2536,11 @@ fn daemon_in_band_cancel_orders_finished_released_eof() {
         .set_read_timeout(Some(Duration::from_secs(15)))
         .unwrap();
     let admission = read_json_frame(&mut stream);
-    assert_eq!(admission, serde_json::json!({"Ready": {"version": 4}}));
+    assert_eq!(admission, serde_json::json!({"Ready": {"version": 5}}));
     write_json_frame(
         &mut stream,
         &serde_json::json!({
-            "version": 4,
+            "version": 5,
             "selection": {"provider": null, "model": null},
             "system_prompt": "",
             "question": "what is this?",
@@ -2219,6 +2549,7 @@ fn daemon_in_band_cancel_orders_finished_released_eof() {
             "document": {"lines": [], "sections": []},
             "assembly": null,
             "logging": {"Directory": {"path": log_dir, "label": "cancel-order-logs"}},
+            "session": null,
         }),
     );
     // Wait until the request is dispatched and the
@@ -2296,7 +2627,7 @@ fn daemon_in_band_cancel_orders_finished_released_eof() {
     let admission = read_json_frame(&mut probe);
     assert_eq!(
         admission,
-        serde_json::json!({"Ready": {"version": 4}}),
+        serde_json::json!({"Ready": {"version": 5}}),
         "follow-up admitted immediately after Released"
     );
     drop(probe);

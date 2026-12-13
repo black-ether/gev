@@ -915,33 +915,21 @@ fn serve_client(
             );
         }
     };
-    // Expiry is reaped opportunistically as connections
-    // are admitted, as well as at lookup (PG4).
-    sweep_expired(store, ttl);
     // Session setup (PG4): pick the mode, and for a
     // resume take the retained session out of the
     // store. From here the connection's events carry
     // the retained session's own identity, so later
     // refusals name that session and its next turn,
     // exactly as one-shot refusals name the would-be
-    // turn.
+    // turn. A resume is settled before the
+    // opportunistic sweep below, so the named
+    // session's own expiry is judged at its lookup —
+    // reaped and refused as expired — rather than
+    // being swept first and reported as unknown.
     let mut mode = Mode::OneShot;
     let mut taken: Option<RetainedSession> = None;
-    match &request.session {
-        None => {}
-        Some(sel) if sel.create && sel.id.is_none() => {
-            events = EventSequence::new(new_session_id());
-            if store.lock().unwrap().len() >= MAX_RETAINED_SESSIONS {
-                return refuse_before_dispatch(
-                    &mut stream,
-                    &mut events,
-                    permit,
-                    "too many retained sessions; close one or let some expire first".into(),
-                );
-            }
-            mode = Mode::Create;
-        }
-        Some(sel) if !sel.create && sel.id.is_some() => {
+    if let Some(sel) = &request.session {
+        if !sel.create && sel.id.is_some() {
             let id = sel.id.as_deref().unwrap();
             events = EventSequence::new(id.to_string());
             let mut map = store.lock().unwrap();
@@ -975,6 +963,27 @@ fn serve_client(
                     mode = Mode::Resume;
                 }
             }
+        }
+    }
+    // Expiry is also reaped opportunistically as
+    // connections are admitted (PG4).
+    sweep_expired(store, ttl);
+    match &request.session {
+        None => {}
+        Some(sel) if sel.create && sel.id.is_none() => {
+            events = EventSequence::new(new_session_id());
+            if store.lock().unwrap().len() >= MAX_RETAINED_SESSIONS {
+                return refuse_before_dispatch(
+                    &mut stream,
+                    &mut events,
+                    permit,
+                    "too many retained sessions; close one or let some expire first".into(),
+                );
+            }
+            mode = Mode::Create;
+        }
+        Some(sel) if !sel.create && sel.id.is_some() => {
+            // Settled above, before the sweep.
         }
         Some(_) => {
             return refuse_before_dispatch(
