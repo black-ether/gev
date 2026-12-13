@@ -328,9 +328,9 @@ gevh integration, editor driver migration, PG4+ work.
     task's new transport-error test asserting the Unix
     wording "connection refused" against Windows' "actively
     refused it (os error 10061)" — the error mapping named
-    the cause correctly. Assertion relaxed to "refused";
-    the fix commit's run is the final head's, conclusion
-    recorded separately once observed, not claimed here.
+    the cause correctly. Assertion relaxed to "refused"
+    in `d5f20c4`; its run 49067829900 completed success,
+    12/12, at that exact head (observed 2026-12-13).
   - Stop at awaiting-evaluation for independent E3. No
     PG4, no merge, nothing published.
 
