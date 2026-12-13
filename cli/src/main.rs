@@ -154,16 +154,13 @@ gev — ask a question, answered by your configured AI provider
 USAGE:
     gev \"question\"             ask
     … | gev \"question\"         piped text is the document (no question: the question)
-    gev -c \"instruction\"       print a shell command for it
-    gev -c \"…\" --shell <name>  in that shell's dialect
+    gev -c \"instruction\"       print a shell command for it (--shell <name>: that dialect)
     gev --log \"question\"       ask, with research logging
     gev --file <path> \"…\"      ask about a file
     gev --provider <name> \"…\"  ask via one provider, this once
     gev --model <id> \"…\"       ask with one model, this once
     gev --serve-ai               serve daemon asks (the daemon resolves config itself, uses its own proxy env; restart it to pick up new settings)
-    gev --session new \"…\"      ask in a new daemon-retained conversation (its id is printed on stderr)
-    gev --session <id> \"…\"     continue that conversation (daemon backend)
-    gev --close-session <id>   end a daemon-retained conversation
+    gev --session new|<id> \"…\"  ask in a daemon-retained conversation (id on stderr; gev --close-session <id> ends it)
     gev open <path>            open in the editor
     gev new <path>             create and edit a new file
     gev model                  provider and model settings
@@ -6684,6 +6681,8 @@ auth = \"none\"
         assert!(HELP.contains("gev --model <id>"), "model flag is listed since A8f: {HELP}");
         assert!(HELP.contains("gev open <path>"), "open is listed since A8c: {HELP}");
         assert!(HELP.contains("gev new <path>"), "new is listed since A8c: {HELP}");
+        assert!(HELP.contains("gev --session"), "sessions are listed since PG4: {HELP}");
+        assert!(HELP.contains("gev --close-session"), "session closure is listed since PG4: {HELP}");
         assert!(HELP.contains("gev --update"), "the update command is listed: {HELP}");
         assert!(HELP.contains("gev model"), "model is listed since A8e: {HELP}");
         assert!(
