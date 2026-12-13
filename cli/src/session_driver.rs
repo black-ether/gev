@@ -135,6 +135,22 @@ impl Driver {
             .unwrap_or_else(|| self.session.next_turn_id())
     }
 
+    /// Reserve the session's next turn identity for a
+    /// turn whose identity must be fixed before it can
+    /// commit (PG5 amendment D1′: detached execution
+    /// registration). See `Session::reserve_turn_id`.
+    pub(crate) fn reserve_turn_id(&mut self) -> String {
+        self.session.reserve_turn_id()
+    }
+
+    /// Abandon a pending turn reservation after the
+    /// reserving turn ended without committing (PG5
+    /// amendment D1′). See
+    /// `Session::abandon_turn_reservation`.
+    pub(crate) fn abandon_turn_reservation(&mut self) {
+        self.session.abandon_turn_reservation();
+    }
+
     pub(crate) fn drive(
         &mut self,
         question: &str,
@@ -146,6 +162,11 @@ impl Driver {
         mut emit: impl FnMut(Event) -> bool,
     ) {
         if cancelled() {
+            // A cancellation observed before the drive
+            // begins (a preset cancel) is an explicit
+            // outcome, exactly as one observed mid-drive
+            // (PG5 amendment D2′): never a silent return.
+            emit(Event::Cancelled);
             return;
         }
         // A retained session (PG4) keeps the logger its
@@ -166,8 +187,11 @@ impl Driver {
         if let SendOutcome::CapWarning { est_tokens } = outcome {
             if !emit(Event::Diagnostic(format!(
                 "gev: the request is estimated at {est_tokens} tokens, over the soft cap — sending"
-            ))) || cancelled()
-            {
+            ))) {
+                return;
+            }
+            if cancelled() {
+                emit(Event::Cancelled);
                 return;
             }
             outcome = self.session.send(question, messages, target);

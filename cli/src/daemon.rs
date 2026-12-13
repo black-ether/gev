@@ -163,7 +163,7 @@
 //!   for retained sessions — the same guarantee scope
 //!   one-shot in-flight turns have.
 //!
-//! Detached execution (PG5, protocol version 6) is a
+//! Detached execution (PG5, protocol version 7) is a
 //! per-turn opt-in layered on the above; nothing in
 //! this section changes any behavior when it is not
 //! selected.
@@ -177,13 +177,19 @@
 //!   its first consumer. The daemon emits the turn id
 //!   as a diagnostic (`gev: turn <id>`) at dispatch —
 //!   the first buffered event — so the user learns the
-//!   id before detaching.
+//!   id before detaching. The turn identity is
+//!   reserved at registration (the session's
+//!   `reserve_turn_id`): the number is burned whether
+//!   or not the turn commits, so a pre-commit refusal
+//!   or preset cancellation can never let a later turn
+//!   reuse the id, and registration never replaces an
+//!   existing registry entry.
 //! - **Detachment is not cancellation.** For a
 //!   detached execution, any consumer connection
 //!   ending (EOF, write error, client death) merely
 //!   detaches that consumer; the turn runs to
 //!   completion. Cancellation happens only through the
-//!   explicit operation: a `{ "version": 6,
+//!   explicit operation: a `{ "version": 7,
 //!   "cancel_turn": "<turn_id>" }` frame on the
 //!   control endpoint (below), answered
 //!   `{ "cancel_requested": "<turn_id>" }`, which sets
@@ -193,9 +199,12 @@
 //!   sequence (worker terminated, transport
 //!   terminated, session handed back or dropped, turn
 //!   log finalized, then `Released`) runs unchanged.
+//!   A cancellation observed before the drive begins
+//!   emits an explicit `Cancelled` outcome, as one
+//!   observed mid-drive does.
 //! - **Reattachment and replay.** A detached
 //!   execution's events are sequenced per execution
-//!   and buffered in order. A `{ "version": 6,
+//!   and buffered in order. A `{ "version": 7,
 //!   "attach": { "turn_id": …, "after_sequence": n } }`
 //!   frame on the control endpoint attaches a new
 //!   consumer: buffered events after `n` replay in
@@ -206,11 +215,22 @@
 //!   consumer is attached at a time; attaching while
 //!   one is attached, or to an unknown, collected, or
 //!   expired execution, is refused with
-//!   `{ "error": … }`. An attach never cancels,
-//!   re-dispatches, or re-resolves anything.
-//! - **Collection and expiry.** A consumer that
-//!   receives the execution's `Released` event
-//!   collects its record. An uncollected completed
+//!   `{ "error": … }`, as is an `after_sequence`
+//!   beyond the buffered end. An attach never cancels,
+//!   re-dispatches, or re-resolves anything. Each
+//!   consumer claim carries a generation; a connection
+//!   watcher can detach only its own generation, never
+//!   a subsequent consumer.
+//! - **Collection and expiry.** A completed record is
+//!   collected only on an explicit collection
+//!   acknowledgement — a `{ "version": 7,
+//!   "collect": "<turn_id>" }` frame the consumer sends
+//!   on its own connection after receiving `Released`
+//!   and deciding the outcome from `Finished` — never
+//!   on socket writes alone. A consumer that
+//!   disconnects before acknowledging, at any point,
+//!   leaves the record in place for a later attach.
+//!   An uncollected completed
 //!   record is retained until the session TTL (above)
 //!   measured from completion, judged at lookup with
 //!   opportunistic sweeping; expiry drops the buffered
@@ -279,7 +299,7 @@ use crate::{Selection, Turn};
 /// the request's `detach` field and the control
 /// endpoint's attach / cancel-turn frames (PG5
 /// detached execution), with the same refusal story.
-const VERSION: u16 = 6;
+const VERSION: u16 = 7;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSY: &str = "the AI daemon is busy with another session";
@@ -417,17 +437,28 @@ struct ExecState {
     /// A consumer pump currently holds the consumer
     /// slot (at most one, contract D3).
     consumer: bool,
+    /// The generation of the current consumer claim
+    /// (amendment D5′): incremented at every claim, so
+    /// a watcher belonging to an obsolete claim cannot
+    /// detach a subsequent consumer.
+    consumer_generation: u64,
     /// The attached consumer's connection ended; the
     /// pump observing this detaches (never cancels).
     consumer_gone: bool,
+    /// The current consumer sent the collection
+    /// acknowledgement (amendment D3′): it received
+    /// `Released` and decided the outcome. Only then
+    /// may a pump collect the record — never on
+    /// socket writes alone.
+    acked: bool,
     /// The release sequence has completed and the
     /// `Released` payload has been appended.
     completed: bool,
     completed_at: Option<Instant>,
-    /// A consumer received the full stream through
-    /// `Released` and collected the record; the
-    /// registry entry is removed by that consumer and
-    /// later attaches refuse as unknown.
+    /// A consumer acknowledged collection after
+    /// receiving the full stream; the registry entry
+    /// is removed by that consumer and later attaches
+    /// refuse as unknown.
     collected: bool,
 }
 
@@ -437,7 +468,9 @@ impl Execution {
             state: Mutex::new(ExecState {
                 frames: Vec::new(),
                 consumer: true,
+                consumer_generation: 1,
                 consumer_gone: false,
+                acked: false,
                 completed: false,
                 completed_at: None,
                 collected: false,
@@ -445,6 +478,23 @@ impl Execution {
             changed: Condvar::new(),
             cancel: AtomicBool::new(false),
         }
+    }
+
+    /// Claim the consumer slot for a new attach,
+    /// returning its generation, or `None` when a
+    /// consumer is attached or the record is
+    /// collected. The caller holds no lock; claiming
+    /// is atomic here.
+    fn claim(&self) -> Option<u64> {
+        let mut state = self.state.lock().unwrap();
+        if state.consumer || state.collected {
+            return None;
+        }
+        state.consumer = true;
+        state.consumer_gone = false;
+        state.acked = false;
+        state.consumer_generation += 1;
+        Some(state.consumer_generation)
     }
 
     /// Append one serialized event payload and wake
@@ -465,10 +515,34 @@ impl Execution {
     }
 
     /// The attached consumer's connection ended: wake
-    /// its pump so it detaches.
-    fn note_consumer_gone(&self) {
-        self.state.lock().unwrap().consumer_gone = true;
-        self.changed.notify_all();
+    /// its pump so it detaches. Only the watcher of
+    /// the CURRENT consumer generation may report
+    /// this (amendment D5′): an obsolete watcher's
+    /// late report must not detach a subsequent
+    /// consumer. A consumer that already acknowledged
+    /// collection has nothing to detach.
+    fn note_consumer_gone(&self, generation: u64) {
+        let mut state = self.state.lock().unwrap();
+        if state.consumer
+            && state.consumer_generation == generation
+            && !state.acked
+        {
+            state.consumer_gone = true;
+            drop(state);
+            self.changed.notify_all();
+        }
+    }
+
+    /// The consumer of the given generation sent the
+    /// collection acknowledgement (amendment D3′):
+    /// wake its pump so it can collect the record.
+    fn note_ack(&self, generation: u64) {
+        let mut state = self.state.lock().unwrap();
+        if state.consumer_generation == generation {
+            state.acked = true;
+            drop(state);
+            self.changed.notify_all();
+        }
     }
 
     /// A completed record expires under the session
@@ -747,10 +821,32 @@ fn ask_over_ipc(
             Event::Finished => {
                 finished = Some(output.finish());
                 output = Output::default();
-                stream.set_read_timeout(Some(IO_TIMEOUT))?;
+                // Best-effort (E1 B1): the outcome is
+                // decided; the release wait below
+                // already tolerates EOF and timeout.
+                // Shrinking the timeout must never fail
+                // the turn — macOS rejects SO_RCVTIMEO
+                // on a peer-closed socket with EINVAL.
+                let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
             }
             Event::Released => match finished {
-                Some(outcome) => return Ok(outcome),
+                Some(outcome) => {
+                    if detach {
+                        // Collection acknowledgement
+                        // (amendment D3′/D4′): sent only
+                        // now — `Released` received and
+                        // the outcome decided — so the
+                        // daemon may collect the record.
+                        let _ = write_frame(
+                            &mut stream,
+                            &serde_json::json!({
+                                "version": VERSION,
+                                "collect": frame.turn_id,
+                            }),
+                        );
+                    }
+                    return Ok(outcome);
+                }
                 None => return Err(invalid("AI daemon sent Released before Finished")),
             },
             event => output.apply(event),
@@ -932,10 +1028,27 @@ fn attach_over_ipc(turn_id: &str) -> io::Result<Result<String, i32>> {
             Event::Finished => {
                 finished = Some(output.finish());
                 output = Output::default();
-                stream.set_read_timeout(Some(IO_TIMEOUT))?;
+                // Best-effort (E1 B1): see the ask
+                // client's note — the decided outcome
+                // must never fail on the timeout shrink.
+                let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
             }
             Event::Released => match finished {
-                Some(outcome) => return Ok(outcome),
+                Some(outcome) => {
+                    // Collection acknowledgement
+                    // (amendment D3′/D4′): `Released`
+                    // received and the outcome decided —
+                    // only now may the daemon collect
+                    // the record.
+                    let _ = write_frame(
+                        &mut stream,
+                        &serde_json::json!({
+                            "version": VERSION,
+                            "collect": turn_id,
+                        }),
+                    );
+                    return Ok(outcome);
+                }
                 None => return Err(invalid("AI daemon sent Released before Finished")),
             },
             event => output.apply(event),
@@ -1277,17 +1390,76 @@ enum PumpEnd {
 fn pump(
     stream: &mut local::Stream,
     exec: &Arc<Execution>,
+    turn_id: &str,
+    generation: u64,
     mut cursor: usize,
 ) -> PumpEnd {
     let done = Arc::new(AtomicBool::new(false));
     if let Ok(mut controls) = stream.try_clone() {
         let exec = Arc::clone(exec);
         let done = Arc::clone(&done);
+        let turn_id = turn_id.to_string();
         std::thread::spawn(move || {
+            // The consumer watcher (PG5, amended by
+            // D3′/D5′): it reads FRAMES from the
+            // consumer's connection. A collection
+            // acknowledgement naming this turn is the
+            // one expected inbound frame; EOF or a
+            // read error means the consumer is gone;
+            // the in-band cancel byte remains a
+            // connection-ending signal only. Reports
+            // carry this claim's generation, so a
+            // watcher outliving its pump cannot detach
+            // a later consumer.
             let _ = controls.set_read_timeout(Some(Duration::from_millis(100)));
-            let mut byte = [0];
+            let mut buffer: Vec<u8> = Vec::new();
+            let mut chunk = [0; 4096];
             while !done.load(Ordering::Acquire) {
-                match controls.read(&mut byte) {
+                match controls.read(&mut chunk) {
+                    Ok(0) => {
+                        exec.note_consumer_gone(generation);
+                        return;
+                    }
+                    Ok(n) => {
+                        buffer.extend_from_slice(&chunk[..n]);
+                        if buffer.first() == Some(&0x03) {
+                            exec.note_consumer_gone(generation);
+                            return;
+                        }
+                        loop {
+                            if buffer.len() < 4 {
+                                break;
+                            }
+                            let length =
+                                u32::from_be_bytes(buffer[..4].try_into().unwrap()) as usize;
+                            if length == 0 || length > MAX_FRAME {
+                                exec.note_consumer_gone(generation);
+                                return;
+                            }
+                            if buffer.len() < 4 + length {
+                                break;
+                            }
+                            let frame: Vec<u8> = buffer.drain(..4 + length).collect();
+                            let value: serde_json::Value =
+                                match serde_json::from_slice(&frame[4..]) {
+                                    Ok(value) => value,
+                                    Err(_) => {
+                                        exec.note_consumer_gone(generation);
+                                        return;
+                                    }
+                                };
+                            if value.get("collect").and_then(serde_json::Value::as_str)
+                                == Some(turn_id.as_str())
+                                && value.get("version").and_then(serde_json::Value::as_u64)
+                                    == Some(u64::from(VERSION))
+                            {
+                                exec.note_ack(generation);
+                            } else {
+                                exec.note_consumer_gone(generation);
+                            }
+                            return;
+                        }
+                    }
                     Err(error)
                         if matches!(
                             error.kind(),
@@ -1295,8 +1467,8 @@ fn pump(
                                 | io::ErrorKind::WouldBlock
                                 | io::ErrorKind::Interrupted
                         ) => {}
-                    _ => {
-                        exec.note_consumer_gone();
+                    Err(_) => {
+                        exec.note_consumer_gone(generation);
                         return;
                     }
                 }
@@ -1320,7 +1492,15 @@ fn pump(
                 if cursor < state.frames.len() {
                     break Next::Frame(state.frames[cursor].clone());
                 }
-                if state.completed {
+                if state.completed && state.acked {
+                    // Collection happens only here: the
+                    // whole stream was delivered AND the
+                    // consumer acknowledged it after
+                    // deciding the outcome (D3′). A
+                    // consumer that disconnects before
+                    // acknowledging — even after the
+                    // last frame was written — leaves
+                    // the record in place.
                     state.consumer = false;
                     state.collected = true;
                     break Next::Collected;
@@ -1331,7 +1511,10 @@ fn pump(
         match next {
             Next::Frame(payload) => {
                 if write_frame_bytes(stream, &payload).is_err() {
-                    exec.state.lock().unwrap().consumer = false;
+                    let mut state = exec.state.lock().unwrap();
+                    if state.consumer_generation == generation {
+                        state.consumer = false;
+                    }
                     break PumpEnd::Detached;
                 }
                 cursor += 1;
@@ -1411,8 +1594,8 @@ fn attach_consumer(
             }),
         );
     };
-    let cursor = {
-        let mut state = exec.state.lock().unwrap();
+    let generation = {
+        let state = exec.state.lock().unwrap();
         if state.collected {
             drop(state);
             return write_frame(
@@ -1424,22 +1607,38 @@ fn attach_consumer(
                 }),
             );
         }
-        if state.consumer {
+        // A cursor beyond the buffered end is a
+        // refusal, never a clamp (amendment D3′): it
+        // delivers nothing and collects nothing. A
+        // cursor exactly at the end is valid — the
+        // consumer follows completion live.
+        if after > state.frames.len() {
             drop(state);
             return write_frame(
                 stream,
                 &serde_json::json!({
                     "error": format!(
-                        "execution '{turn_id}' already has an attached consumer"
+                        "sequence {after} is beyond the end of execution '{turn_id}'"
                     )
                 }),
             );
         }
-        state.consumer = true;
-        state.consumer_gone = false;
-        after.min(state.frames.len())
+        drop(state);
+        match exec.claim() {
+            Some(generation) => generation,
+            None => {
+                return write_frame(
+                    stream,
+                    &serde_json::json!({
+                        "error": format!(
+                            "execution '{turn_id}' already has an attached consumer"
+                        )
+                    }),
+                );
+            }
+        }
     };
-    if pump(stream, &exec, cursor) == PumpEnd::Collected {
+    if pump(stream, &exec, turn_id, generation, after) == PumpEnd::Collected {
         registry.lock().unwrap().remove(turn_id);
     }
     Ok(())
@@ -1506,16 +1705,41 @@ fn serve_detached(
     let turn_id = events.turn_id.clone();
     let session_id = events.session_id.clone();
     let exec = Arc::new(Execution::new());
-    registry
-        .lock()
-        .unwrap()
-        .insert(turn_id.clone(), Arc::clone(&exec));
+    {
+        // Registration never silently replaces an
+        // existing record (amendment D1′): with turn
+        // identities reserved before this point the
+        // collision cannot occur, and the guard makes
+        // that structural — a collision refuses the
+        // dispatch instead of overwriting the earlier
+        // execution's record.
+        let mut map = registry.lock().unwrap();
+        if map.contains_key(&turn_id) {
+            drop(map);
+            let mut stream = stream;
+            let mut events = events;
+            return refuse_before_dispatch(
+                &mut stream,
+                &mut events,
+                permit,
+                format!("detached execution '{turn_id}' is already registered"),
+            );
+        }
+        map.insert(turn_id.clone(), Arc::clone(&exec));
+    }
     {
         let exec = Arc::clone(&exec);
         let thread_turn_id = turn_id.clone();
         std::thread::spawn(move || {
             let mut events = events;
             let mut driver = driver;
+            // The turn identity was reserved before
+            // dispatch (amendment D1′); if the drive
+            // ends without committing a turn, the
+            // reservation is abandoned — its number
+            // stays burned, but no later turn inherits
+            // it.
+            let seq_before = driver.committed_turns();
             let append = |events: &mut EventSequence, exec: &Execution, event: Event| {
                 if let Ok(payload) = events.build(event) {
                     exec.append(payload);
@@ -1557,6 +1781,9 @@ fn serve_detached(
             if timed_out {
                 driver.cancel();
             }
+            if driver.committed_turns() == seq_before {
+                driver.abandon_turn_reservation();
+            }
             // The PG3 release sequence, owned by the
             // execution: `Finished` appended before the
             // worker wait, then the worker terminated,
@@ -1586,7 +1813,7 @@ fn serve_detached(
             exec.complete();
         });
     }
-    if pump(&mut stream, &exec, 0) == PumpEnd::Collected {
+    if pump(&mut stream, &exec, &turn_id, 1, 0) == PumpEnd::Collected {
         registry.lock().unwrap().remove(&turn_id);
     }
     Ok(())
@@ -1799,7 +2026,12 @@ fn serve_client(
         // serve this connection as its first consumer.
         // A freshness refusal (the `recheck` error)
         // dispatches nothing and falls through to the
-        // ordinary refusal path below.
+        // ordinary refusal path below. The turn
+        // identity is reserved now (amendment D1′):
+        // the execution registers under it, and the
+        // number is burned even if the turn ends
+        // before committing.
+        events.turn_id = driver.reserve_turn_id();
         return serve_detached(
             stream,
             events,
@@ -2175,6 +2407,49 @@ mod tests {
         assert!(exec.expired(Duration::ZERO));
         sweep_executions(&registry, Duration::ZERO);
         assert_eq!(registry.lock().unwrap().len(), 0, "expired records go");
+    }
+
+    #[test]
+    fn execution_collection_needs_the_current_generations_ack() {
+        // PG5 amendments D3′/D5′: the dispatch claim is
+        // generation 1; an acknowledgement from it is
+        // what a pump may collect on. A gone-report
+        // from an obsolete generation must not mark
+        // the current consumer gone, and an ack from a
+        // stale generation must not arm collection for
+        // the current one.
+        let exec = Execution::new();
+        assert_eq!(exec.state.lock().unwrap().consumer_generation, 1);
+        assert!(exec.claim().is_none(), "the dispatch consumer holds the slot");
+        exec.note_ack(1);
+        assert!(exec.state.lock().unwrap().acked);
+        // Simulate the dispatch pump detaching and a
+        // new consumer claiming generation 2.
+        {
+            let mut state = exec.state.lock().unwrap();
+            state.consumer = false;
+            state.acked = false;
+        }
+        let generation = exec.claim().expect("a free slot claims");
+        assert_eq!(generation, 2);
+        exec.note_consumer_gone(1);
+        assert!(
+            !exec.state.lock().unwrap().consumer_gone,
+            "an obsolete watcher cannot detach the current consumer"
+        );
+        exec.note_ack(1);
+        assert!(
+            !exec.state.lock().unwrap().acked,
+            "a stale generation's ack does not arm collection"
+        );
+        exec.note_consumer_gone(2);
+        assert!(exec.state.lock().unwrap().consumer_gone);
+        // Once the current consumer acknowledges, a
+        // gone-report is a no-op (nothing to detach).
+        let exec = Execution::new();
+        exec.note_ack(1);
+        exec.note_consumer_gone(1);
+        assert!(!exec.state.lock().unwrap().consumer_gone);
     }
 
     #[test]
