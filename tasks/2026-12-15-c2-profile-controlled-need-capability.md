@@ -1,9 +1,9 @@
 # C2 — Profile-controlled NEED capability
 
-- Outcome: done — implemented, locally verified, CI submitted; awaiting Hana's evaluation
-- What changed: named profiles gained a typed `[capabilities] need` toggle (default enabled); the shared Session enforces it from the turn snapshot, the protocol core omits NEED instructions when disabled, and the research log records the effective capability per turn and classifies disabled NEED-shaped text as syntactic, never executed
-- How: five reviewable stage commits on `cli-daemon-g1` (contracts record, schema, prompt, enforcement/observability, tests, map + close-out); full untruncated suites at the final revision with cargo's own exit codes (below)
-- Left over: CI run submitted, not polled (recorded in §4); Hana's evaluation is the gate; not merged to main; no C2 item left unverified locally
+- Outcome: done — implemented, locally verified, CI submitted; §5 pre-evaluation corrective round also done (all four profile-persistence suspicions reproduced and corrected, detached-session test added); awaiting Hana's evaluation
+- What changed: named profiles gained a typed `[capabilities] need` toggle (default enabled); the shared Session enforces it from the turn snapshot, the protocol core omits NEED instructions when disabled, and the research log records the effective capability per turn and classifies disabled NEED-shaped text as syntactic, never executed. §5: scalar appends now land in the top-level space, capabilities headers are decoded, dotted-key/inline-table capability forms edit in place, and clearing rescues the header comment
+- How: five reviewable stage commits on `cli-daemon-g1` (contracts record, schema, prompt, enforcement/observability, tests, map + close-out), plus three §5 commits (reproduction record, fixes, detached test); full untruncated suites at the final revisions with cargo's own exit codes (§4, §5.3)
+- Left over: CI runs submitted, not polled (recorded in §4 and §5.3); Hana's evaluation is the gate; not merged to main; no C2 item left unverified locally
 - Binary size: gev 13,776,160 → 13,837,736 bytes; gev-editor 53,702,296 → 56,298,144 bytes (release builds on this VM before the first edit vs at close — the editor delta includes unrelated relink variance of the shared target dir, no new dependency was added)
 
 Agent: Ether
@@ -211,6 +211,7 @@ Method (standing lesson applied): every suite ran with full output captured to a
 
 Agent: Ether (corrective round)
 Started: 2026-12-15T02:12:30+08:00
+Completed: 2026-12-15T02:33:22+08:00
 
 ### Follow-up prompt (verbatim)
 
@@ -244,7 +245,8 @@ No C3, BIOS interface or unrelated changes.
 - [x] Add one detached-session test (PG5 detached path) with NEED disabled: final response collected via attach, exactly one provider request, zero retrievals
   - Where: `cli/tests/cli_pipes.rs`, `c2_detached_turn_with_need_disabled_collects_the_final_answer` (unix; modeled on the PG5 client-death detached test: dispatch `--detach --profile quiet`, kill the client mid-turn while the provider stalls, release, wait for the slot to free, then `--attach`)
   - Evidence: passes — attach collects the NEED-shaped reply verbatim as the final answer (under NEED enabled it would have been discarded for a fetched redispatch's answer), `stub.bodies().len() == 1` (exactly one provider request ⇒ no fetch and no redispatch ⇒ zero retrievals), `stub.dropped() == 0`. This closes the §2/§4 gap noted in the original C2 record (detached sessions previously had no C2-specific test)
-- [ ] Full verification at the exact committed revision (untruncated output, cargo's own exit codes, TMPDIR on the workspace disk for gev-cli); push, submit CI, do not poll; stop at awaiting-evaluation
+- [x] Full verification at the exact committed revision (untruncated output, cargo's own exit codes, TMPDIR on the workspace disk for gev-cli); push, submit CI, do not poll; stop at awaiting-evaluation
+  - Evidence: §5.3 — verified at `4ca9ab1`, all suites exit 0
 
 ### §5.1 Reproduction (pre-fix, at `fea1ace`)
 
@@ -270,3 +272,15 @@ All in `ai/src/profile.rs`; no capability-engine redesign, no parser change (the
 4. **Header comment on clear (item 4).** The empty-section cleanup in `set_need_span` now rescues a comment trailing the header line (found after the header's closing `]`) as its own comment line before removing the header — the E2/N3 rule the scalar clear already applied; the scalar clear's copy of that logic was factored into `remove_assignment_line`, shared by both. Regression: `c2x_clearing_capability_preserves_header_comment` (header comment alone, and header + need-line comments together).
 
 One implementation note: the first fix attempt at the inline-table entry span reused `value_end` for the entry's bare scalar, which scans to end-of-line and swallowed the closing brace (`capabilities = { need = true` — caught by the regression test's re-parse, exactly the parser/editor disagreement this item exists to prevent); `find_inline_need` now bounds bare scalars at their delimiter.
+
+### §5.3 Final verification (at the exact committed revision `4ca9ab1`)
+
+Method as §4: `git pull --ff-only` first (already up to date), release rebuild of all four packages (ai/cli/tui/root `cargo build --release`, all exit 0), then every suite with full output captured to a file; the exit codes below are cargo's own, never a pipeline's; tails read. Working tree was clean at `4ca9ab1` throughout the runs (only this record was written afterwards).
+
+- gev-ai (`cargo test` in `ai/`): exit 0 — lib 328 passed (324 + the 4 new `c2x_*` regressions); integration 12 + 5 + 2 + 13 + 3 + 1 passed; 0 failed.
+- gev-cli (`cargo test` in `cli/`, `TMPDIR` on the workspace disk): exit 0 — bin 164 passed (2 ignored), cli_pipes 66/66 (65 + the new detached test), cli_ask 11, cli_command 13, cli_delegate 27, cli_model 4, cli_recovery 1, cli_setup 3; 0 failed.
+- gev-editor (`cargo test` in `tui/`): exit 0 — lib 615 passed; integration 7 + 5 + 2 + 9 + 2 passed; 0 failed.
+- rrg (`cargo test` at root): exit 0 — lib 195 passed; integration 46 + 9 + 3 + 4 + 2 passed; 0 failed.
+- CI: submitted by the push of this round's commits on `cli-daemon-g1` — run reference recorded below after the push, not polled.
+
+§5 status: awaiting-evaluation (Hana) — not merged to main. No C3, BIOS or unrelated changes were made; the one pre-existing warning observed (`unused import: HostPromptKind` in `ai/src/session.rs`) was verified present at the pre-§5 baseline and left untouched.
