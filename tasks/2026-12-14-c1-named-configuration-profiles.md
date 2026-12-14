@@ -1,0 +1,617 @@
+# C1 — Named configuration profile foundation (assessment)
+
+Agent: Ether
+Started: 2026-12-14T17:37:13+08:00
+Revised: 2026-12-14T18:05:44+08:00 (Revision 2, §9 — Jojo's provisional approval with architectural corrections; §9 supersedes the sections it names)
+Status: assessment direction provisionally approved as corrected in §9 — no production implementation begun. This document is committed and pushed on its own for independent review, per Jojo's instruction.
+
+Repository baseline examined: `cli-daemon-g1` @ `ad7f5f2` (PG6 closure), clean working tree. PG1–PG6 accepted and archived.
+
+## User prompt (verbatim)
+
+# C1 — Named configuration profile foundation
+
+PG1–PG6 are accepted and archived. The daemon roadmap remains deferred. Begin the configurable capability development series.
+
+## Objective
+
+Establish named, independently editable configuration profiles over the existing shared AI engine.
+
+Users should be able to assign different profiles to gev, gev-editor and future gevh, assign the same profile to multiple frontends, or create custom profiles.
+
+The objective is to share infrastructure without forcing shared behavior.
+
+## 1. Configuration ownership
+
+Shared infrastructure:
+
+- Provider definitions and endpoint configuration.
+- API credential references and credential storage.
+- Existing configuration-root resolution and persistence machinery.
+
+Profile-owned settings:
+
+- Provider and model selection.
+- System prompt.
+- Context policy.
+- Existing configurable behavioral settings.
+- Future capability settings.
+
+Runtime and frontend-specific settings remain independent of profiles where appropriate, including daemon resource limits, layout, keybindings and appearance.
+
+## 2. Profile storage
+
+Investigate using individual TOML files under the existing configuration root's `profiles/` directory.
+
+Requirements:
+
+- Named built-in defaults and user-created profiles.
+- Shared typed schema, validation and resolution.
+- Safe profile-name handling and path containment.
+- Comment-preserving edits where practical.
+- Atomic persistence using existing machinery.
+- No API key material in profile files.
+- No profile inheritance in C1.
+- No placeholder settings for unimplemented capabilities.
+
+Establish whether existing provider and behavior fields in `ai.toml` should remain there, migrate to profiles, or be supported through a compatibility layer.
+
+Do not destructively rewrite existing user configuration.
+
+## 3. Profile resolution
+
+Define an explicit resolution contract covering:
+
+- Frontend defaults.
+- Remembered profile assignments.
+- Explicit per-invocation profile selection.
+- Missing, malformed or deleted profiles.
+- Existing provider/model selection behavior and precedence.
+- Daemon-side authoritative resolution.
+- Retained session profile identity.
+- Settings changes between turns.
+
+A retained conversation should remember its profile identity. Ordinary profile edits should take effect at a defined subsequent turn boundary, not silently alter an active turn.
+
+The daemon must resolve profiles under its own configuration authority. Do not transfer fully resolved behavioral configuration from the client merely to bypass that boundary.
+
+## 4. Shared configuration API
+
+The profile model and resolution logic belong in the shared AI layer, not in the CLI, editor or daemon individually.
+
+Establish reusable operations for loading, validating, enumerating, creating, updating and duplicating profiles.
+
+Provide the minimum CLI surface necessary to exercise profile selection and management, but do not build the BIOS-style settings interface yet.
+
+## 5. Compatibility and migration
+
+With no explicit profile configuration:
+
+- Existing gev behavior must remain unchanged.
+- Existing gev-editor behavior must remain unchanged.
+- Existing system prompts and NEED behavior must remain unchanged.
+- Existing provider definitions, credential bindings and remembered selections must continue to work.
+- Embedded and daemon execution must remain equivalent.
+- No destructive migration or silent loss of user settings.
+
+Explicitly assess legacy configuration conflicts and precedence rather than assuming profile configuration can replace existing state immediately.
+
+## 6. Observability
+
+Determine how profile identity and effective behavioral settings should be recorded in existing research logs for reproducibility.
+
+Do not introduce another logging system or expose credentials.
+
+## 7. Scope exclusions
+
+- No BIOS-style settings interface.
+- No NEED enable/disable implementation.
+- No native tool calling.
+- No shell execution.
+- No new execution scheduler.
+- No gevh integration.
+- No PG7–PG10 implementation.
+- No merge into main.
+
+## Development procedure
+
+C1 changes foundational configuration semantics. Start with a repository inspection and architecture assessment before implementation.
+
+Document:
+
+1. Current configuration ownership and resolution paths.
+2. Proposed profile schema and file layout.
+3. Precedence and migration contracts.
+4. Required changes across the shared engine, CLI, daemon and editor.
+5. Compatibility risks and verification plan.
+
+Stop at awaiting assessment approval before production implementation.
+
+Do not treat the illustrative schema or filenames from our discussion as finalized contracts. Establish the design against the current source first.
+
+---
+
+# Assessment report
+
+## 0. Headline conclusions
+
+1. **The profile-owned surface that actually exists today is small and exact.** Only four behavioral settings are currently configurable anywhere: provider selection, per-provider model, `system_prompt_extra`, and `context_policy` (`view`/`folded`/`full`). Everything else the brief lists as future capability settings does not exist as a setting yet — the token/fetch caps (`SOFT_CAP_TOKENS = 8_000`, `MAX_FETCH_ROUNDS = 4`, `ai/src/session.rs`) are compiled-in constants, NEED has no toggle, and there is no tool-calling setting. Per the brief's own rule (no placeholder settings), the C1 schema is exactly those four fields, all optional.
+2. **A compatibility layer, not a migration, is the only non-destructive option.** Provider selection and model overrides do not live in `ai.toml` alone: the remembered pick and per-provider model overrides live in `state.toml`'s AI slice, and panel-added provider *definitions* live there too. Moving fields out of `ai.toml`/`state.toml` into profiles would strand those. The proposal below makes a profile an overlay over the existing resolution walk: a field the profile does not set falls through to today's behavior byte-for-byte, and the built-in `default` profile sets nothing at all.
+3. **The daemon boundary needs one honest correction and one protocol bump.** The daemon already resolves provider/model/context-policy itself from names alone (PG2) — a profile *name* fits that contract cleanly. But the request frame already carries one piece of fully-resolved behavioral configuration from the client: `system_prompt` (the host prompt string). That is a pre-existing PG2-era fact, not something C1 introduces, and C1 must not extend the pattern: the profile's `system_prompt_extra` must be resolved daemon-side from the profile name, never sent by the client. Adding a profile field to the request frame changes the schema (`deny_unknown_fields`), so this is protocol **v8**, with the established stale-combination refusal in both directions.
+4. **No new persistence or TOML machinery is needed, but comment preservation for profiles is real work.** Atomicity and locking already exist (`ai/src/persist.rs`); span-scoped, comment-preserving edits already exist for `[[providers]]` entries and the top-level selector (`ai/src/spanwrite.rs`, used by `ai/src/manage.rs`). There is no `toml_edit` dependency and `state.toml` writes deliberately re-render (preserving unknown *values*, not comments). Profile scalar edits can reuse the span approach; the multi-line `system_prompt_extra` is the one field that does not fit the existing span writer without extending it.
+5. **Seven decisions are genuinely Jojo's** (§7). The rest of the design follows from the source. Implementation should not start until at least D1–D4 are settled, because they change the schema and the precedence walk.
+
+## 1. Current configuration ownership and resolution paths
+
+### 1.1 Configuration root and files
+
+One chain, engine-side, in `ai/src/paths.rs`: `GEV_CONFIG_DIR` when set and non-empty, else `<home>/.config/gev` (home from `HOME`, then `USERPROFILE`, then `HOMEDRIVE`+`HOMEPATH`). Every host resolves through it. Under the root today:
+
+| File | Owner / writer | Contents |
+|---|---|---|
+| `ai.toml` | user + `gev-ai` management layer (`manage.rs` over `spanwrite.rs` + `persist.rs`) | provider definitions `[[providers]]`, top-level `provider` selector, `system_prompt_extra`, `context_policy`, `log_dir`, `[gevcard]` credential-store policy (parsed separately, `ai/src/gevcard/policy.rs`) |
+| `state.toml` | two owners, one machinery (`ai/src/statefile.rs`, `ai/src/persist.rs`): `gev-ai`'s `aistate` and the editor's `tui/src/state.rs` | AI slice: `ai_provider` remembered pick, `[ai_models]` per-provider model overrides, `[[ai_providers]]` panel-added fallback definitions, `[[ai_blocked]]` removal blocks. Viewer slice: `preset`, `compact`, `comments` |
+| `theme.toml` | editor | appearance — frontend-specific, out of profile scope |
+| `gevcard.toml` | `gev-ai` gevcard file backend | credential material — shared infrastructure, never profile content |
+| `daemon.json` / `daemon.log` | daemon lifecycle (PG6) | pid/instance/root metadata, operational log — runtime, out of profile scope |
+| extension registry | `cli/src/extensions.rs` | frontend/runtime, out of profile scope |
+
+Keyring credentials are namespaced by the resolved config root, so a profile can never partition credentials — correctly, per the brief's shared-infrastructure rule.
+
+### 1.2 What is in `ai.toml`, exactly
+
+Parsed by `AiProviders::from_toml_str` / `load_from` in `ai/src/client.rs` into `AiProviders { list, preferred, system_prompt_extra, log_dir, context_policy, auth_errors, auth_rejections, selection_blocks }`:
+
+- `[[providers]]` entries: `name`, `base_url`, `model` (the provider's own default), `api_key_env`, `auth` (`env`/`stored`/`none`, or the legacy derivation when absent), `credential` (a *reference*, never a key value). A v1 flat shape (`base_url`/`model`/`api_key_env` at top level) synthesises one provider. Entries with no usable name/endpoint are skipped; duplicate names keep the first; explicitly invalid `auth` shapes are rejected and recorded, never derived around.
+- Top-level scalars: `provider` (the file's own selector), `system_prompt_extra` (one string, trimmed at parse), `context_policy` (parsed leniently: unrecognised → `View`, the default), `log_dir`.
+- Parse discipline is *lenient wholesale*: unparseable TOML yields the built-in default set (OpenRouter, stored auth, `openrouter-main` credential reference) with no error surfaced. This matters for §3.4: profiles should **not** copy this discipline (see D4).
+- `[gevcard]` is a separate, strict parser over the same file text (malformed policy is a named `PolicyError`, never a silent downgrade; plaintext storage requires explicit consent as an API parameter). It is shared infrastructure and stays where it is.
+
+### 1.3 Resolution walk (the contract C1 must extend, not replace)
+
+The one send-path assembly is `AiProviders::merged_with_state(&AiSlice)` → `resolve(active, model_override)` (thin form: `resolve_for_use(&slice)`), in `client.rs`:
+
+1. Merge: `ai.toml` definitions first; state-file fallback definitions join after, file wins exact-name clashes; the slice's removal blocks are threaded in as `selection_blocks` (un-omittable by construction since A7e).
+2. Walk, in order: the remembered state pick (`slice.provider`), then `ai.toml`'s `provider` selector. First name that is blocked or auth-rejected returns the **blocked stand-in** (names the provider, carries no endpoint/model/key source, sends nothing — no silent substitution). First name found in the list selects it. A name absent for any other reason falls through.
+3. Fallthrough: the first list entry (or the built-in default) — except a removal block naming the stand-in, or naming a provider no longer listed, still blocks.
+4. Model: the per-provider state override (`slice.model_for(name)`) beats the provider's own `model`; a blank override is ignored (`config_for`).
+
+The result is `AiConfig { provider_name, base_url, model, api_key_env, auth, credential, system_prompt_extra, context_policy, selection_block }`. Key *values* are never in this struct; they are resolved at send time through the `CredentialStore` contract, origin-bound via the one `endpoint_origin` parser.
+
+Invocation-local selection (A8f, `cli/src/main.rs::resolve_selection`): `--provider`/`--model` steer one invocation, write no state, and ride this same walk (an override naming a blocked/rejected provider resolves to the stand-in and refuses; an unknown name is an error, not a fallthrough). `gev model use` / the editor's switcher persist by writing the state slice (`manage::select_provider`, `AiStateOp::SetAiProvider` / `SetAiModel`).
+
+### 1.4 System prompt — there are two layers, and the distinction decides the schema
+
+- **User layer:** `AiConfig.system_prompt_extra`, from `ai.toml` only. At dispatch the engine builds `context::system_content(cfg)` = `system_prompt_extra` + the fixed protocol core for the config's context policy (`ai/src/context.rs`). The protocol core (NEED syntax etc.) is code, not configuration, and must stay that way — C1 changes no NEED behavior.
+- **Host layer:** `Session.system_prompt` (`ai/src/session.rs::set_system_prompt`), a host-supplied *replacement* for the whole engine system message. The editor never sets it (permanent `None` → `system_content`). The CLI always sets it: `CLI_SYSTEM_PROMPT = ""` for asks (A8: the CLI's dedicated blank prompt), and a separate generated prompt for `gev -c` command generation. In daemon mode the CLI's host prompt travels in the request frame and the daemon installs it on the session (`Driver::from_session(..., &request.system_prompt)`).
+
+So the profile-owned "system prompt" can only mean the **user layer** (`system_prompt_extra`). A profile must never override the host layer: the CLI's blank prompt and the editor's protocol core are frontend contracts, and letting a profile replace them would break the CLI's answer-only contract and the editor's NEED loop respectively. This is a schema boundary, stated explicitly in §2.
+
+### 1.5 Freshness — the turn boundary that already exists
+
+`freshness_change(installed, fresh)` (`client.rs`, A8d) compares exactly six security fields — selection block, provider name, endpoint, auth method, credential reference, model — and deliberately does **not** compare `system_prompt_extra` or `context_policy`. Each host re-resolves at its dispatch boundary and refuses on a difference, naming it; the fresh values are adopted, if at all, by the next turn's ordinary re-resolution:
+
+- Embedded CLI: `verify_fresh_before_dispatch` immediately before the turn.
+- Editor: `ai_freshness_gate` at the top of every `ai_send`; the panel's installed config is a snapshot taken at panel open and at every provider/model switch (`Session::set_config`).
+- Daemon: `recheck_fresh` — a second daemon-side resolution immediately before `drive`, compared against the first.
+
+Changes landing mid-turn are an accepted, named residual in all three: NEED rounds reuse the turn-start config; the next turn catches the change. **This is exactly the "defined subsequent turn boundary" the brief asks for** — C1 should reuse this machinery and its vocabulary rather than invent a second one.
+
+### 1.6 Daemon authority today
+
+Protocol v7 (`cli/src/daemon.rs`). The request frame is `{ version, selection { provider, model }, system_prompt, question, ranges, breadcrumb, document, assembly, logging, session, detach }` with `deny_unknown_fields`. The daemon's `resolve(root, request)` loads `ai.toml` and the *checked* state slice from **its own** config root, runs the same `resolve_selection`, refuses blocked selections, and refuses any provider whose `auth != None` (keyless-only is a standing daemon constraint — profiles do not change it). `recheck_fresh` repeats the resolution before dispatch. Retained sessions (PG4): `RetainedSession { session, last_used }` in an in-memory store (cap 64, idle TTL 1800 s, `GEV_SESSION_TTL_SECS` override); a resumed turn constructs `Driver::from_session(retained.session, cfg, ...)` with a **freshly resolved config each turn** — the session retains history and identity, not a config snapshot. Detached executions (PG5) resolve the same way at registration.
+
+Two consequences for C1: (a) a retained session's *profile identity* is a new field the store must carry — the `Session` itself holds no profile concept today; (b) because the daemon re-resolves per turn anyway, "profile edits take effect at the next turn" is the daemon's natural behavior once resolution is profile-aware, with the freshness recheck extended to catch mid-dispatch changes (§3.5).
+
+### 1.7 Editor specifics
+
+The editor drives `Session` in-process from `tui/src/app/ai_panel.rs`. It holds its own working copies refreshed at panel open (`merged.system_prompt_extra`, `merged.context_policy`), resolves through the two-step panel shape (`resolve(pick, None)` then `config_for` with the displayed provider's override), and all provider management (add/edit/remove/rename/key) goes through `gev-ai::manage` over both definition homes. The editor does not use the daemon. Its viewer settings (`preset`/`compact`/`comments`, `theme.toml`) are frontend-specific and stay out of profiles; only its *assignment* (§3.2) touches profile machinery.
+
+### 1.8 Observability today
+
+`ai/src/ailog.rs::session_start_record` — the one research-log system, off unless `log_dir`/`GEV_AI_LOG_DIR` is set — already records, per session: `provider`, `base_url`, `model`, `api_key_env`, `auth`, `key_present` (bool only), `system_prompt_extra` (+ char count), `context_policy`, `soft_cap_tokens`, `max_fetch_rounds`, `gev_version`, `log_dir`, plus a host extra (`host` for the CLI, `file` for the editor). Payload sidecars hold the exact request bodies. There is no profile field because there are no profiles. §6 needs one additive field, not a new system.
+
+### 1.9 Persistence and comment preservation today
+
+- `persist.rs`: locked, atomic read-modify-write (sidecar lock, fresh read inside the lock, temp + fsync + rename) plus `create_new_file`. This is the atomicity machinery profiles must use.
+- `ai.toml` edits: `spanwrite.rs` — line-span edits proven against the real parser before writing; everything outside the target span is preserved byte-for-byte, including comments, under a documented comment-attachment rule (the comment block directly above a `[[providers]]` header belongs to that entry; an ambiguously attached block is preserved). Top-level selector rewrite/clear spans also exist.
+- `state.toml` edits: `statefile.rs` re-renders each owner's slice canonically, preserving the *other* owner's keys and unknown keys as values. Comments in `state.toml` are **not** preserved — an accepted, standing property of that file.
+- No `toml_edit`-style dependency exists in any manifest; adding one is a dependency decision the repo's pinned-exact convention makes deliberate, and §2.4 argues it is unnecessary for C1.
+
+
+## 2. Proposed profile schema and file layout
+
+### 2.1 Layout
+
+```text
+<config root>/
+  ai.toml            unchanged — shared provider definitions, [gevcard] policy, log_dir,
+                     and the legacy behavioral scalars (see §2.3, compatibility layer)
+  state.toml         unchanged in shape; gains the profile-assignment records (§3.2)
+  profiles/
+    <name>.toml      one file per user profile; no other files are read from here
+```
+
+- The directory is created on demand by the first profile-creating operation, never at startup — a user who never touches profiles sees no new files, which is part of the §5 compatibility contract.
+- A new path helper belongs in `ai/src/paths.rs` beside the existing ones (`profiles_dir_with`, `profile_path_with`), following the same environment-parameter shape so the whole chain stays testable through fake environments. The engine still resolves no paths on its own in the send path: hosts hand paths in, as they do today for `ai.toml`.
+
+### 2.2 Name safety and containment
+
+There is no existing profile-name precedent; provider names (free-form, exact case-sensitive match) are the wrong model for a filename. Proposed rules, enforced at every entry point (CLI, API, and load — load re-validates, it does not trust the directory listing):
+
+- Grammar: `^[a-z0-9][a-z0-9_-]{0,63}$` — lowercase ASCII letters, digits, `-`, `_`; must start alphanumeric. This excludes path separators, `.` (so `..`, hidden files, and extension tricks are impossible by construction), whitespace, and case-folding collisions on Windows/macOS filesystems.
+- `default` is reserved: it names the built-in profile (§2.5) and can never be a file in `profiles/`. Creating, copying to, or deleting it is refused with that reason.
+- Enumeration lists only regular files whose stem satisfies the grammar and whose extension is exactly `.toml`; anything else in the directory is ignored by listing and unreachable by name (a name is always resolved by joining the validated name + `.toml` to the profiles directory, then verifying the result's parent is that directory — belt and braces behind the grammar).
+- Names are compared exactly; no case folding, no trimming beyond rejecting names with surrounding whitespace as invalid.
+
+### 2.3 The schema — four optional fields, nothing else
+
+```toml
+# profiles/research.toml — an example, not a contract fixture
+provider = "Ollama"
+model = "qwen3.5:0.8b"          # per-profile model for the profile's provider
+system_prompt_extra = "Answer tersely. Cite line numbers."
+context_policy = "folded"       # view | folded | full
+```
+
+Typed schema in `gev-ai` (a new `profile` module; §4), deserialised strictly:
+
+| Field | Type | When absent |
+|---|---|---|
+| `provider` | provider name (string) | falls through to the existing walk (state pick → `ai.toml` selector → first entry) |
+| `model` | model slug (string) | falls through to the existing model rule (state per-provider override → provider's own default) — see D3 for the exact interplay |
+| `system_prompt_extra` | string | falls through to `ai.toml`'s `system_prompt_extra` |
+| `context_policy` | `view`/`folded`/`full` | falls through to `ai.toml`'s `context_policy` |
+
+Design rules, each grounded in an existing discipline:
+
+- **All fields optional, absence means "no opinion".** This is what makes the compatibility layer (§5) possible without a migration: the built-in `default` profile is the all-absent profile.
+- **Strict validation, unlike `ai.toml`'s lenient parse.** A profile file that is unparseable TOML, has a field of the wrong type, an unrecognised `context_policy`, or an unknown top-level key is *malformed* and reported as such (§3.4). Rationale: `ai.toml`'s leniency is a legacy property of a file that mixes definitions with behavior; a profile is a small, single-purpose, machine-managed file, and silently treating a malformed one as "no opinions" would silently change which endpoint a user's question goes to — the exact failure class the blocked-selection and freshness rules exist to prevent. Unknown keys are rejected rather than preserved-and-ignored so a typo (`contex_policy`) cannot silently no-op; the forward-compatibility cost is real and is D7.
+- **No key material, enforced, not just documented.** The strict key whitelist is the enforcement: `auth`, `credential`, `api_key_env`, `base_url`, and any key containing key/secret/token material has no valid spelling in the schema, so a profile file *cannot* express a credential or an endpoint. A profile names a provider; the provider's definition (endpoint, auth, credential reference) stays in the shared layer, where the origin-binding and freshness rules already govern it. Validation additionally refuses a file whose text contains a top-level key outside the whitelist before parsing, so the error names the offending key.
+- **No inheritance, no placeholders.** No `extends`/`base` key (rejected as unknown). No caps, no NEED toggle, no `log_dir`, no `[gevcard]` — those settings either don't exist or are shared/runtime configuration (§1.1).
+- **The host system-prompt layer is not in the schema** (§1.4): no field can replace the CLI's blank prompt, the `-c` prompt, or the editor's protocol core.
+
+### 2.4 Edits and atomicity
+
+- Creation: `persist::create_new_file` with a commented template (the `ensure_template_at` discipline — never overwrites, a partial write removes itself).
+- Updates: `persist::transact` (locked read-modify-write, fresh read inside the lock) with span-scoped replacement for the scalar fields, reusing `spanwrite`'s proven-span approach. `provider`, `model`, and `context_policy` are single-line scalars and fit the existing machinery's shape.
+- `system_prompt_extra` is the hard case: it is naturally a multi-line TOML string, and the existing span writer proves spans for `[[providers]]` entries and one selector line, not for a multi-line string value. Options, in preference order: (a) extend the span approach with a value-span proof for this one key (parser-verified, comment rules as in `spanwrite`); (b) accept re-rendering this one field's span in canonical form while preserving everything else in the file byte-for-byte. Either way the rest of the file — comments included — is preserved; a whole-file re-render (the `state.toml` discipline) is **not** acceptable for a file the brief explicitly wants hand-editable with comments.
+- A profile file written by hand, with comments and unknown formatting, must survive a management-layer edit of one field with only that field's span changed. This is a testable requirement (§5.3), mirroring the existing `spanwrite` tests (`a6f3_template_edit_and_remove_preserve_everything_else` and siblings).
+
+### 2.5 Built-in profiles
+
+Exactly one built-in is justified by the source: **`default`** — virtual (no file), all fields absent, resolving exactly as today. It exists so every frontend has a named default assignment and the resolution contract can speak uniformly.
+
+Any further built-in (e.g. a keyless-local or a terse-answers preset) would be inventing product behavior not in the current source — the Ollama *provider* preset exists (`Provider::default_ollama`), but a provider preset is not a profile. **D1 asks Jojo to name any additional built-ins**; the design supports code-defined virtual built-ins that materialise as a file only when the user edits one (copy-on-write), so adding them later costs nothing in C1.
+
+### 2.6 What stays in `ai.toml` — the compatibility-layer verdict
+
+- `[[providers]]`, `[gevcard]`, `log_dir`: stay, untouched. Shared infrastructure.
+- `provider` selector, `system_prompt_extra`, `context_policy`: **stay and remain live** — they become the values the `default` profile (and any profile not setting that field) resolves through. They are not copied into any profile file, not rewritten, and not deprecated in C1. A future milestone could revisit once profiles have real usage; C1's contract is that both spellings work, with the precedence in §3.3 saying which wins when both speak.
+
+## 3. Precedence and migration contracts
+
+### 3.1 Terms
+
+- **Active profile**: the profile selected for one ask/turn by the contract in §3.2.
+- **Effective profile**: the parsed profile (built-in `default` when the name is `default` or no assignment exists).
+- **Resolution**: the existing §1.3 walk, extended by one overlay step (§3.3) — not a parallel resolver.
+
+### 3.2 Selecting the active profile, highest first
+
+1. **Per-invocation selection**: a new `--profile <name>` on the ask routes (and on `gev -c`; see §4.3 note). Invocation-local exactly like A8f's `--provider`/`--model`: it writes no state, and naming an unknown/missing/malformed profile is an error before any provider work.
+2. **Retained-session binding**: for a daemon ask resuming a retained session, the session's bound profile (§3.5) — a `--profile` that names a *different* profile than the bound one is a conflict; D5 decides refuse-vs-rebind, recommendation: **refuse and name both**, because silently rebinding would change the behavioral identity of a conversation whose history was produced under another profile, and starting a new session is one flag away (`--session new`).
+3. **Remembered assignment**: a per-frontend assignment persisted in `state.toml`'s AI slice (§3.2.1).
+4. **Frontend default**: `default` for both `gev` and `gev-editor` in C1. (A future frontend — gevh — would enter at this line with its own default; nothing in C1 pre-decides it.)
+
+#### 3.2.1 Where assignments live
+
+Recommendation: **the AI slice of `state.toml`**, as two new remembered values (working names: `profile_cli`, `profile_editor`), written through the existing `statefile`/`persist` machinery via new `AiStateOp` variants. Reasons: assignments are remembered selections, and remembered selections are precisely what the AI slice already is (`ai_provider`, `[ai_models]`); the write machinery, corruption discipline (checked load, fail-closed), and two-owner file sharing are already solved there; and both hosts already read that slice on every resolution. Alternatives considered: a `[profiles]` table in `ai.toml` (mixes user-authored definitions with machine-remembered selections — the exact split A6/A7 established against) and a separate `profiles.toml` (a third state file with its own lock/corruption story for two strings — unjustified). Cost to note honestly: `state.toml` re-rendering preserves values, not comments (§1.9) — assignments inherit that standing property, they do not worsen it.
+
+Assignments are frontend-keyed, not profile-keyed: assigning `research` to the editor and `default` to the CLI is the brief's headline use case, and one shared assignment value could not express it. The *same* profile assigned to both frontends is then simply two records naming the same profile — sharing happens at the profile file, which is the layer meant to be shared.
+
+### 3.3 Within resolution: profile vs legacy state
+
+The overlay, stated as amendments to the §1.3 walk — everything not mentioned is unchanged:
+
+- **Provider**: if the effective profile sets `provider`, that name enters the walk as the *first* explicit selection, ahead of the state pick and the `ai.toml` selector — with identical semantics: blocked/rejected under that name returns the blocked stand-in; a name not in the merged list and not blocked/rejected is, for a profile, an **error** (a profile naming a provider that does not exist is a broken profile, surfaced like §3.4 — not a fallthrough, because a fallthrough would send the user's question to an endpoint they did not choose; this is stricter than the legacy walk's treatment of a stale state pick, deliberately, and is part of D4). If the profile sets no provider, the walk is today's walk, untouched.
+- **Model**: if the profile sets `model`, it applies as the model for the profile's provider selection. Its interplay with the remembered per-provider override is D3; recommendation: **profile model beats the state override when the profile also selects the provider** (the profile is the more specific, more recent statement of intent), and a profile that sets `model` without `provider` is invalid at validation time (a model without its provider is ambiguous the moment the selection walk lands elsewhere) — validation rejects it rather than guessing.
+- **System prompt / context policy**: profile value when set, else the `ai.toml` value. These are behavioral, not security fields; no block semantics attach.
+- **`--provider`/`--model` (invocation-local) still beat everything**, including the profile — A8f's rule ("steer this invocation, persist nothing") is unchanged and now sits at the top of a longer walk. A `--provider` override does not change which profile's `system_prompt_extra`/`context_policy` apply; selection of *behavior* and selection of *endpoint* remain separable, as they already are today.
+
+Worked legacy-conflict examples (the brief's §5 demand, explicitly):
+
+| Situation | Result under this contract |
+|---|---|
+| No `profiles/` dir, no assignments (every existing user) | Active profile is `default` (all-absent) on both frontends; the walk is byte-for-byte today's. |
+| `ai.toml` sets `context_policy = "full"`; assigned profile sets none | `full` — legacy value flows through the absent field. |
+| `ai.toml` sets `system_prompt_extra = "A"`; profile sets `"B"` | `"B"` for asks under that profile; `"A"` under `default`. `ai.toml` is not edited. |
+| State pick is `OpenRouter`; profile sets `provider = "Ollama"` | `Ollama` (profile is the first selection in the walk); the state pick still governs `default`-profile asks. |
+| Profile sets `provider = "Ollama"`; user runs `gev --provider OpenRouter "…"` | `OpenRouter` for this invocation, profile's prompt/policy still apply; nothing persisted. |
+| Profile names a provider that was since removed via `gev model rm` | Removal blocks apply by name first (existing A6f-3 semantics); if not blocked, the profile resolution errors (§3.4) — it never falls through to `OpenRouter`. |
+| Panel-added provider (state fallback definition) named by a profile | Works: profiles resolve against the *merged* set, exactly like every other selection. |
+| Two frontends, profiles `research` (CLI) and `default` (editor) | Each resolves under its own assignment against the same shared definitions and credential store. |
+
+### 3.4 Missing, malformed, deleted
+
+Following the repository's two established disciplines — fail-closed checked loads for security-relevant state (`load_from_path_checked`), blocked stand-ins for rejected selections — and *not* `ai.toml`'s legacy leniency:
+
+- **Named but missing** (assignment, `--profile`, or session binding names a profile with no file, and the name is not `default`): refusal before dispatch, naming the profile and where it was expected (`<root>/profiles/<name>.toml`). No fallback to `default`: a fallback would silently re-route behavior, and the user can repair by creating the profile or clearing the assignment. The one exception path is interactive first-run-style recovery in the editor/CLI picker (§4.3) — an explicit user choice to switch to `default`, never an automatic one.
+- **Malformed** (unparseable, wrong types, unknown key, invalid `context_policy`, `model` without `provider`, invalid name on disk): refusal before dispatch naming the file and the validation failure, in the checked-load style. A malformed profile never partially applies.
+- **Deleted between turns**: identical to missing at the next turn's re-resolution — which, in every host, happens at the turn boundary (§3.5), so a deletion can never alter an active turn, only refuse the next one.
+- **Enumeration** (`profile list`) reports malformed files as malformed entries rather than omitting them — omission is how a broken profile becomes undebuggable (the `auth_errors` precedent: record and surface, never silently vanish).
+
+### 3.5 Turn boundaries, retained sessions, and the freshness extension
+
+- **Profile identity is bound at session creation.** The daemon's `RetainedSession` gains a `profile: String` (the name, not the resolved contents); the CLI's stateless asks and the editor's panel session bind per turn/invocation equivalently. The name is what is remembered — contents are re-read at every turn boundary, so an ordinary edit to the profile file takes effect at the **next turn**, in all three hosts, through the re-resolution each host already performs (§1.5, §1.6). An active turn is never re-resolved: NEED rounds and cap redispatches reuse the turn-start config, as today.
+- **Freshness**: the six-field comparison stays as the security gate. Profile awareness enters it in two scoped ways:
+  1. The daemon's and embedded CLI's re-resolution now goes *through* the active profile, so a profile edit that changes provider/endpoint/auth/credential/model between resolution and dispatch is caught by the existing six fields with no new comparison code.
+  2. A change of profile *identity* between resolution and dispatch (assignment rewritten by another process mid-invocation; session binding mismatch) is a new refusal class, `ProfileChanged`, rendered in plain words beside the existing six in `freshness_change_text` and the editor's gate text. `system_prompt_extra`/`context_policy` edits alone still do **not** refuse — consistent with their standing exclusion from the gate — they simply apply next turn.
+- **Editor**: the panel's installed config snapshot gains the active profile name; the freshness gate re-resolves through it; a profile-file edit made outside the panel is picked up by the same reconcile path that already lands fresh state for the next send. No panel UI changes in C1 (§4.3).
+
+### 3.6 Daemon contract
+
+- The request frame gains one field: `profile: Option<String>` — the profile **name only**. `None` means "no per-invocation selection; use the daemon-side assignment/default", so the daemon, not the client, reads assignments (they live in the daemon's config root's `state.toml`, which the daemon already loads checked). The client never sends resolved profile contents, a resolved provider from a profile, or the profile's prompt text. The pre-existing `system_prompt` host-prompt field is untouched by C1 and is not a precedent for sending more (see §0.3): it is the *host* layer, and the profile's user-layer prompt is resolved by the daemon from the name.
+- Schema change ⇒ **protocol v8**, `deny_unknown_fields` unchanged, stale client/daemon pairs refuse cleanly in both directions with zero provider requests — the PG2/PG3 versioning rule, with its tests repeated for v7↔v8.
+- Daemon resolution order inside `resolve(root, request)`: per-invocation name → retained-session binding (conflict rule §3.2) → daemon-side remembered assignment for the CLI frontend → `default`. The keyless-only refusal, blocked-selection refusal, and dispatch-time `recheck_fresh` all apply to the profile-resolved config unchanged.
+- Detached executions (PG5) bind the profile name at registration, like the session store; attach/cancel carry no profile input.
+
+### 3.7 Migration contract
+
+There is **no migration step**. Nothing is moved, copied, rewritten, or deleted in any existing file at upgrade, at first run, or at profile creation. Creating a profile writes exactly one new file under `profiles/`; assigning one writes the assignment values into `state.toml` through the existing transaction machinery (which preserves the other owner's slice and unknown keys). Removing all profiles and assignments returns the installation to a state indistinguishable from pre-C1. Downgrade safety: a pre-C1 binary ignores `profiles/` entirely and treats the new `state.toml` keys as preserved unknowns — it resolves exactly as it did before C1, because the legacy fields it reads were never altered. (One caveat to verify in implementation: the pre-C1 `aistate` parser must in fact round-trip unknown *scalar* keys in its slice — `statefile`'s unknown-preservation says it does; §5.3 includes a downgrade fixture test to prove it rather than assume it.)
+
+## 4. Required changes across the shared engine, CLI, daemon and editor
+
+### 4.1 `gev-ai` (the shared layer — all profile logic lives here)
+
+- New module `ai/src/profile.rs`: the typed `Profile` schema (four optional fields), strict validation with named errors, name grammar + containment, load (checked) / load-builtin, enumeration (including malformed entries), and the overlay resolution — implemented as an extension of the existing walk in `client.rs` (a profile-aware entry beside `resolve_for_use`, e.g. `resolve_with_profile`), **not** a second resolver. Blocked/rejected semantics are inherited by construction.
+- `ai/src/paths.rs`: `profiles_dir_with` / `profile_path_with` helpers in the existing style.
+- `ai/src/aistate.rs`: assignment values on `AiSlice` + `AiStateOp` variants to set/clear them; `statefile` scalar-order list extended accordingly.
+- `ai/src/client.rs`: `AiConfig` gains `profile_name: String` (resolved identity, `"default"` when none) — carried for logging and session binding, not a security field; `freshness_change` gains the `ProfileChanged` class (§3.5). `session_start_record` gains the profile fields (§6).
+- Profile management operations beside `manage.rs` (or a `profile` section within it, reusing `ManagementLock` so a profile write and a provider write cannot interleave): `create`, `duplicate`, `update` (span-scoped), `remove` (refusing `default`; refusing or explicitly warning when the profile is currently assigned or session-bound — recommendation: removal succeeds but assignments/bindings then hit §3.4's named refusal; deleting an assigned profile must not silently reassign), `validate` (the load path's own check, exposed for the CLI).
+- The credential-reference scan discipline from provider removal (A6g) is *not* needed for profiles — profiles hold no references — and §2.3's whitelist is the whole credential story.
+
+### 4.2 CLI (`gev`)
+
+- Ask and `-c` argument parsing: `--profile <name>` alongside `--provider`/`--model`/`--session`, same invocation-local discipline, same error shape (missing value → usage error, exit 2). For `-c`: the profile selects provider/model/context policy; the command-generation system prompt remains CLI-owned and is **not** the profile's `system_prompt_extra` (the `-c` prompt replaces the system message wholesale today — applying a document-Q&A prompt layer to it would change `-c` behavior; flagged here as a deliberate decision, D6, not an oversight).
+- Embedded path: `prepare_for_backend` / `resolve_selection` take the active profile name; `verify_fresh_before_dispatch` re-resolves through it.
+- Daemon path: the client sends the name (§3.6) and nothing else; it still reads only `log_dir` from the providers file for the `--log` path.
+- `gev model` is **unchanged** in C1. Its writes keep targeting the legacy state (D3 decides what that means under a non-default profile).
+
+### 4.3 Minimum CLI surface for profiles
+
+A sibling of `gev model`, deliberately the same five-form shape, nothing more:
+
+```text
+gev profile list            profiles (built-in first), their assignments, malformed marked
+gev profile show <name>     effective fields + where each falls through to
+gev profile create <name>   commented template via create_new_file; refuses existing/reserved
+gev profile copy <from> <to>
+gev profile rm <name>       refuses `default`
+gev profile use <name> [--editor|--cli]   set the remembered assignment (default target: cli)
+```
+
+Plus `--profile` per-invocation selection (§4.2). `show` printing fall-through provenance ("provider: Ollama (profile)", "context_policy: full (ai.toml)") is the one piece of surface that earns its place beyond symmetry: it is how a user debugs precedence without reading code, and it is the CLI form of §6's reproducibility record. No interactive picker in C1, no editor settings UI, no BIOS-style interface (excluded).
+
+### 4.4 Daemon (`cli/src/daemon.rs`)
+
+- Protocol v8; `Request.profile: Option<String>`; `resolve` and `recheck_fresh` take the profile through the §3.6 order; `RetainedSession` and the detached-execution record carry the bound name; refusal texts name the profile for missing/malformed/conflict cases. `gev daemon status` output gains nothing (profile is per-ask state, not daemon state).
+
+### 4.5 Editor (`gev-editor`)
+
+- Reads its assignment at panel open (default `default` ⇒ today's behavior exactly); re-resolves through the profile at the existing freshness-gate boundary; the installed snapshot carries the profile name. Provider/model switching in the panel continues to write legacy state (D3). **No new UI, no settings screen.** The editor's shim (`tui/src/ai.rs`) re-exports the profile entry points, as it does for the rest of `gev-ai`.
+
+### 4.6 Explicitly untouched
+
+`rrg` (no AI knowledge, as now); the extension system; the updater/installer; `theme.toml` and the viewer state slice; gevcard backends and policy; the NEED loop, caps, and protocol core; PG7–PG10; `main` (work stays on `cli-daemon-g1`).
+
+## 5. Compatibility risks and verification plan
+
+### 5.1 Risks, ranked
+
+1. **Precedence surprise (highest).** Any user with a state pick *and* a new profile can be surprised by which wins. Mitigated by: `default` being all-absent, profile-provider-beats-state being the documented first-selection rule, and `gev profile show` provenance. The residual risk is real and is why D3 needs Jojo's explicit call.
+2. **Dual spelling drift.** `ai.toml`'s behavioral scalars remain live indefinitely under the compatibility layer; a user can edit `ai.toml` expecting a change that their assigned profile overrides. Mitigation is observability (`show` provenance, log record), not removal — removal is the destructive option the brief forbids.
+3. **Daemon version skew.** v8 refuses v7 peers; a user running a stale daemon gets a clean refusal and must restart it — the established pattern, but C1 is the first bump since PG5/PG6 lifecycle commands shipped, so `gev daemon status`'s version reporting must make the skew diagnosable (it already reports protocol version).
+4. **Editor/CLI divergence.** The editor's two-step resolution shape (resolve-then-`config_for`) must apply the overlay identically to the CLI's `resolve_for_use` path; a shared `gev-ai` entry point (§4.1) is the mitigation, with a cross-host equivalence test (§5.3) as the proof.
+5. **Strict-validation support cost.** Users hand-editing profiles will hit unknown-key refusals for typos — intended — but also for any key a *future* gev adds, if they downgrade. Accepted under D7's decision either way; the refusal must name the key.
+6. **`state.toml` downgrade round-trip** (§3.7 caveat): if the pre-C1 parser drops unknown scalars in its own slice rather than preserving them, a downgrade after assigning profiles would lose the *legacy* values sharing that render — this must be tested, not assumed, before the assignment storage in §3.2.1 is finalised. If the test fails, assignments move to the `ai.toml`-side alternative and §3.2.1 is revised before implementation proceeds.
+
+### 5.2 What "unchanged" means, measurably
+
+With no `profiles/` directory and no assignments: identical `AiConfig` from every existing fixture config; identical provider-request bytes in the harness's embedded and daemon modes; identical `session_start` log records except the one additive `profile` field (§6); all existing suites green at their PG6 counts (gev-ai 327, gev-cli bin 155+2 + integration 117, gev-editor 627, rrg 259) plus C1's new tests. The harness-EQUIVALENT discipline from PG1–PG5 is the acceptance shape.
+
+### 5.3 Verification plan (for the implementation stage, not this assessment)
+
+- **Characterisation first**: pin today's resolution outcomes for a matrix of legacy configs (flat v1 file, selector + state pick, state fallback definitions, blocked selection, auth rejection) before touching the walk — the A2 discipline.
+- **Unit (gev-ai)**: name grammar/containment (including `..`, separators, case, 64-char bound, reserved `default`); strict validation (each malformed class named); overlay walk (every row of §3.3's table); fall-through per field; `model`-without-`provider` rejection; enumeration with malformed entries; span-edit comment preservation on a hand-written profile fixture.
+- **State**: assignment ops round-trip through `statefile` preserving the viewer slice and unknowns; the §5.1.6 downgrade fixture.
+- **Hosts**: CLI `--profile` (known/unknown/missing/malformed; never persists; beats assignment; loses to nothing except `--provider`/`--model` interplay as specified); `gev profile` five forms; editor assignment read + freshness gate through a profile; `-c` prompt isolation (D6).
+- **Daemon**: v7↔v8 refusal both directions with zero provider requests; daemon-side assignment resolution (client sends `None`); session binding (create under profile A, resume, edit A's file → next turn uses new contents under the same identity; resume with `--profile B` → D5 outcome); detached binding; keyless-only still enforced under profiles; `recheck_fresh` catching a profile edit that moves the endpoint.
+- **Equivalence & logs**: same ask embedded vs daemon under a named profile → identical request bytes and identical `session_start` records including profile fields; logging off ⇒ no profile data anywhere.
+- **Platforms**: local suites, then CI submitted once on the work branch per Flowork (Windows/macOS legs decisive for path grammar — case-insensitive filesystems are exactly where name rules bite); no merge to `main`.
+
+## 6. Observability
+
+One additive change to the existing record, in `ailog::session_start_record`: `"profile": cfg.profile_name` and `"profile_source": "builtin" | "file"`. Everything else needed for reproducibility is already recorded — provider, endpoint, model, auth, `system_prompt_extra`, `context_policy`, caps — so a logged session under a profile is reproducible by naming the profile and reading the same record's effective fields, even if the profile file is later edited (the record holds the *effective* values, not a pointer). No per-turn record change: a retained session's turns share its `session_start`, and a profile edit landing between turns is visible in the *next* session's record; within a long retained session, the turn records' payload sidecars already capture the exact system message sent, which is the ground truth. No new logging system, no new file, and no credential can enter the record through this change: profile files cannot contain credentials (§2.3), and `profile_name` passes the §2.2 grammar. The daemon's operational log (`daemon.log`) and `gev daemon status` gain no profile data.
+
+## 7. Decisions needed from Jojo
+
+**Superseded by §9.7 (Revision 2): all seven decisions are now recorded as decided there. This section is preserved as the original assessment text.**
+
+- **D1 — Built-ins beyond `default`?** Recommendation: none in C1; name any you want as code-defined virtuals. (§2.5)
+- **D2 — Assignment storage.** Recommendation: `state.toml` AI slice, per-frontend keys, contingent on the §5.1.6 downgrade test. (§3.2.1)
+- **D3 — Profile vs remembered state.** Recommendation: profile `provider` is the first selection in the walk; profile `model` beats the state override for that provider; `model` without `provider` is invalid; `gev model use` and the panel switcher keep writing legacy state in C1 (and therefore visibly lose to a profile that sets the field — surfaced by `gev profile show`). Alternative: management writes under an active non-default profile write into the profile file instead. (§3.3)
+- **D4 — Missing/malformed strictness.** Recommendation: named refusal before dispatch in all hosts, no fallback, including for a profile naming a non-existent provider. This is stricter than the legacy walk's fallthrough for stale state picks; the alternative (fallthrough + notice) reintroduces silent re-routing. (§3.4)
+- **D5 — Session/profile conflict on resume.** Recommendation: refuse, naming both profiles; `--session new` is the escape. (§3.2)
+- **D6 — `--profile` on `gev -c`.** Recommendation: applies to provider/model/context-policy selection only; the profile's `system_prompt_extra` does not enter command generation. (§4.2)
+- **D7 — Unknown keys in profile files.** Recommendation: reject with the key named (typo safety), accepting the downgrade friction in §5.1.5. Alternative: preserve-and-ignore unknowns, `state.toml`-style. (§2.3)
+
+## 8. Scope check
+
+No production code was changed in this assessment; no tests were run (nothing to run against); no CI was submitted; nothing was committed. Exclusions honoured: no settings UI, no NEED toggle, no tool calling, no shell execution, no scheduler, no gevh integration, no PG7–PG10, no merge. The daemon roadmap remains deferred; C1 is the first task of the configurable-capability series, on `cli-daemon-g1`.
+
+## Report (for the final reply)
+
+- Outcome: done — assessment complete, stopped at awaiting assessment approval
+- What changed: nothing in production code; this task file is the deliverable (current-state inspection of `client.rs`/`aistate.rs`/`paths.rs`/`persist.rs`/`spanwrite.rs`/`manage.rs`/`session.rs`/`context.rs`/`ailog.rs`, `cli/src/main.rs`, `cli/src/daemon.rs`, `tui/src/app/ai_panel.rs` at `ad7f5f2`, plus the proposed schema, precedence/migration contracts, per-package change list, and verification plan above)
+- How: repository inspection only, against the current source; every current-state claim cites its module
+- Left over: decisions D1–D7 (§7) are Jojo's; implementation, tests, and CI wait on assessment approval
+- Binary size: n/a (no code changed)
+
+---
+
+## 9. Revision 2 — provisional approval with architectural corrections
+
+### 9.0 Jojo's follow-up prompt (verbatim, appended per Flowork)
+
+> C1 assessment direction is provisionally approved, subject to the following architectural corrections.
+>
+> D1: Only the built-in default profile in C1.
+>
+> D2: Per-frontend assignments in state.toml are acceptable, contingent on downgrade round-trip preservation.
+>
+> D3: Revise the overlay model. The implicit/default profile may preserve today's legacy resolution, but explicit named profiles must not inherit mutable global behavioral state. Providers and credentials are shared; provider/model selection, prompts and context policy belong to the selected profile.
+>
+> Changing provider/model through gev or the editor must affect only the selected named profile, or explicitly profile-scoped remembered state. Do not continue writing global behavioral selections under a named profile.
+>
+> Multiple frontends selecting the same profile intentionally share its behavior.
+>
+> D4: Missing, malformed or deleted explicitly selected profiles must refuse before dispatch, without fallback.
+>
+> Additional requirements:
+>
+> 1. Inspect actual system-prompt composition. The CLI currently supplies its own empty host prompt while the editor uses system_prompt_extra plus the document protocol. A profile-specific system_prompt_extra alone may not provide the intended configurable prompt across hosts. Establish a composition contract separating user-defined instructions from host/capability instructions, preserving legacy behavior.
+> 2. Record sufficient effective profile-resolution information per turn, not only at session_start. Profile edits between turns must remain reproducible through existing research logs without unnecessary payload duplication.
+> 3. Approve protocol v8 and daemon-authoritative resolution of the profile name.
+> 4. Retained sessions bind to their profile identity. Changing a frontend's default assignment must not implicitly switch existing sessions. Profile contents are resolved at the next turn boundary and remain stable throughout an active turn.
+> 5. Profile creation or duplication should allow users to capture an existing effective configuration without maintaining a live dependency on mutable legacy settings.
+>
+> Revise the assessment accordingly. Provide all seven decisions from section 7 and commit/push the assessment document only, so it can be independently reviewed.
+>
+> Do not begin production implementation yet.
+
+### 9.1 Supersession map
+
+Revision 2 changes the design in substance, not just wording. Where this section and §§0–8 disagree, **this section governs**:
+
+| Earlier text | Revision 2 replacement |
+|---|---|
+| §0.2, §2.3, §3.3: a profile is an overlay; absent fields fall through to legacy state (state pick, `ai.toml` selector, state model overrides, `ai.toml` prompt/policy) for **all** profiles | §9.2: fall-through applies **only** to the implicit/default profile. An explicit named profile is a closed resolution: no mutable global behavioral state is inherited, for any field. |
+| §3.3 table rows implying a named profile coexists with the state pick as a fallback | §9.2's worked examples replace that table for named profiles; the table still describes the `default` profile exactly. |
+| §4.2/§4.5: `gev model` and the panel switcher keep writing legacy state under any profile (old D3 recommendation) | §9.3: selection writes are scoped to the active profile. Under a named profile they write that profile and nothing global. |
+| §2.3: `model` without `provider` is a validation error | §9.2: under the closed model a profile may set `model` alone; it is the model for whichever provider the profile's own provider rule selects. (Still no legacy interplay to be ambiguous about.) |
+| §6: profile identity recorded at `session_start` only | §9.5: an effective-resolution record is added **per turn** (`turn_start`). §6's `session_start` addition remains. |
+| §2.5 / D1: possibly further built-ins later | §9.7 D1: `default` is the only built-in in C1. |
+| §4.3: `create` writes a commented template only | §9.6: `create`/`copy` gain capture of an existing effective configuration as a frozen snapshot. |
+| §1.4: two prompt layers identified, schema boundary stated | §9.4: full composition inspection and a three-part composition contract, including the finding that the CLI today discards the user layer entirely. |
+| §7: seven open decisions | §9.7: all seven decisions, decided. |
+
+What does **not** change: §§1.1–1.3, 1.5–1.9 (current-state inspection), §2.1–2.2 (layout, name safety), §2.4 (atomicity/comment preservation), §2.6 (`ai.toml` keeps its fields; the compatibility layer is now explicitly a *default-profile* property), §3.1, §3.2 (selection order and assignment storage), §3.4 as strengthened by D4 (§9.7), §3.5's turn-boundary mechanics as restated in §9.4/§9.7-D5, §3.6/§9.7 (protocol v8 approved), §4.1's placement of all profile logic in `gev-ai`, §4.4, §5's verification shape (with §9.8's additions), and §8's scope check.
+
+### 9.2 Revised D3 — two resolution regimes, not one overlay
+
+There are two regimes, and which one applies is determined solely by whether the active profile is the implicit `default` or an explicit named profile.
+
+**Regime A — the implicit/default profile (unchanged legacy).** No file, all-absent by definition. Resolution is §1.3's walk exactly as it runs today: merged definitions (ai.toml then state-added), state pick → `ai.toml` selector → first entry, state per-provider model overrides, `ai.toml`'s `system_prompt_extra` and `context_policy`, removal blocks and auth-rejection blocks as today. Selection writes go to the legacy state slice, as today. This regime is the compatibility contract: every existing installation lives here and notices nothing.
+
+**Regime B — an explicit named profile (closed resolution).** The profile is the *only* source of behavioral selection. Mutable global behavioral state — the state pick (`ai_provider`), the state model overrides (`[ai_models]`), the `ai.toml` `provider` selector, `ai.toml`'s `system_prompt_extra`, `ai.toml`'s `context_policy` — is **not consulted, for any field, whether the profile sets that field or not**. Shared infrastructure is still shared and still consulted: the merged provider *definitions* (endpoint, auth, credential reference — from `ai.toml` and state-added definitions alike, since definitions are infrastructure, not selection), the credential store and `[gevcard]` policy, and the removal/auth-rejection **blocks** (safety records about a name, not selections; a blocked name blocks under any regime).
+
+Field-by-field, for a named profile:
+
+| Field | Profile sets it | Profile omits it (intrinsic default — never a legacy value) |
+|---|---|---|
+| `provider` | That name, resolved against the merged definitions with today's block semantics; a name that is neither defined, blocked, nor rejected is a resolution **error** (§3.4/D4 discipline), never a fallthrough | The first provider in merged definition order (`ai.toml` definitions in file order, then state-added definitions) — a definition-order default, not a remembered selection. If that name is blocked/rejected, the blocked stand-in results, as today |
+| `model` | That slug, for the selected provider | The selected provider's **own default model from its definition**. State overrides are not consulted. An empty result is the existing NoModel condition, and the model-pick flow (§9.3) writes the pick into the profile |
+| `system_prompt_extra` | That string is the user layer (§9.4) | Empty string |
+| `context_policy` | That policy | `View` (the `ContextPolicy` enum's own default) |
+
+Consequences, stated plainly:
+
+- Two frontends assigned the same named profile resolve identically and share its behavior intentionally — there is no per-frontend behavioral state left to diverge through. (Assignments themselves remain per-frontend records, D2; what is shared is the profile they name.)
+- A named profile's behavior can change only by editing that profile (by hand, by a selection write under §9.3, or by a management operation on it) or by a change to shared infrastructure (a provider definition edited/removed, a credential revoked). It cannot change because the user switched provider in a differently-assigned frontend, or edited `ai.toml`'s behavioral scalars.
+- The freshness gate (§1.5) gets *stronger* under Regime B for free: legacy state writes by another process can no longer register as a change at all, because the re-resolution does not read them. The six compared fields and the `ProfileChanged` identity class (§3.5) are unchanged.
+- Regime B is also the honest answer to §5.1's risk 2 (dual-spelling drift): drift is possible only under `default`, where it is today's behavior preserved deliberately. Under a named profile there is exactly one spelling of each behavioral setting.
+
+### 9.3 Selection writes are profile-scoped
+
+- **Under `default`**: `gev model use`, the CLI's model-pick flow, and the editor panel's provider/model switching write the legacy state slice exactly as today (`manage::select_provider`, `AiStateOp::SetAiProvider`/`SetAiModel`).
+- **Under a named profile**: the same user actions write **that profile file** — `provider` and/or `model` span edits through the §2.4 machinery (`persist::transact` + span writer, comment-preserving, parser-proven) — and write nothing to the state slice's behavioral keys. Implementation shape: the management layer's selection operation takes the already-resolved active profile as a parameter and dispatches on regime; hosts do not hand-write the branch (the A7e lesson: the security/behavior-relevant step must be part of the input type, not a step in a recipe each host can omit). Working name: `select_provider_scoped(ai_path, state_path, profiles_dir, active_profile, name, model)`.
+- The editor panel under a named profile therefore edits the profile the user is looking at through the panel — including when another frontend shares that profile, in which case the change is the profile's change, visible to both at their next turn boundaries. That is the brief's "share infrastructure without forcing shared behavior" inverted correctly: sharing a *profile* is the opt-in to shared behavior.
+- **Provider definition management is unchanged and remains global**: `gev model add/rm/key`, panel add/edit/remove/rename operate on definitions and credentials (shared infrastructure). Two interactions are named, not discovered later: (a) removing/renaming a provider that a profile names leaves the profile pointing at a missing name — resolution then refuses under §3.4, and `gev profile list`/`show` should surface the dangling reference (a scan of profiles on removal, warning only, never blocking the removal and never rewriting a profile silently); (b) the removal-block mechanism continues to work by name under both regimes.
+- `gev model use` gains the same scoping awareness: it acts on the CLI frontend's active profile (per-invocation `--profile` on the `model` route is out of C1's minimum surface; the assignment is the scope).
+
+### 9.4 Requirement 1 — system-prompt composition, inspected
+
+What the source actually does today (verified in this revision, `ai/src/session.rs::dispatch_with`, `cli/src/session_driver.rs::with_session`, `cli/src/main.rs`, `tui/src/app/ai_panel.rs`):
+
+1. `Session` holds an optional host prompt (`system_prompt: Option<String>`). At every dispatch the wire system message is: **the host prompt verbatim if one is set, otherwise `context::system_content(cfg)`**. There is no composition path — the host prompt *replaces* the engine's system message wholesale.
+2. The **editor never sets a host prompt** (it calls `set_config` only). Its wire prompt is therefore always `system_content(cfg)` = `cfg.system_prompt_extra` (the `ai.toml` user layer), then the protocol core for the config's context policy (NEED syntax + context description). User layer present, capability layer present.
+3. The **CLI always sets a host prompt** — `Driver::with_session` calls `set_system_prompt` unconditionally, and both execution modes route through `Driver`. For asks the prompt is `CLI_SYSTEM_PROMPT = ""`; for `gev -c` it is the generated command-generation prompt. Consequence, stated exactly: **on every CLI ask today, `system_prompt_extra` and the protocol core are both discarded** — the wire system message is the empty string, whether or not the user set `system_prompt_extra` in `ai.toml`, and whether the ask is bare, `--file`, or piped. (The NEED loop still functions on CLI document asks because the fetch machinery is engine-side and the context builders shape the first *user* message; the model is simply never told the NEED protocol by the CLI. That is today's accepted A8 behavior, recorded here as fact, not re-litigated.)
+4. The **daemon** receives the CLI's host prompt in the request frame and installs it through the same `Driver` path, so daemon asks are byte-identical to embedded asks in this respect.
+
+So Jojo's concern is confirmed and is stronger than "may not provide": under the current API a profile's `system_prompt_extra` would have **zero effect in the CLI** and full effect in the editor. A composition contract is therefore a required part of C1, not a refinement.
+
+**Composition contract (new, to be implemented in `gev-ai`).** The wire system message is composed from three distinct layers, in this order, by one engine function (working name `context::compose_system(user_layer, host_layer)`), and no host may bypass it:
+
+- **Layer 1 — user instructions** (profile-owned): the active profile's `system_prompt_extra` under Regime B; `ai.toml`'s `system_prompt_extra` under Regime A. This is the only layer a profile can express.
+- **Layer 2 — host/capability instructions** (host-owned, never user-editable, never in a profile file): what the executing frontend needs the model to be. Editor: the protocol core for the effective context policy (as today). CLI ask: the CLI's own prompt — today the empty string. CLI `-c`: the command-generation prompt (as today). Future capability instructions (e.g. a gevh host layer) enter here, in the host, without touching profiles.
+- **Composition rule**: `user_layer` first, then `host_layer`, joined exactly as `system_content` joins today (`extra + "\n\n" + core`); an empty layer contributes nothing and no separator. `system_content(cfg)` becomes the editor's special case of this function (host layer = protocol core), byte-identical to today.
+
+**Legacy preservation, per host, is then a statement about the layers, not a special case in the engine:**
+
+- Editor, Regime A: layer 1 = `ai.toml` extra, layer 2 = protocol core → byte-identical to today. ✔
+- Editor, Regime B: layer 1 = profile extra, layer 2 = protocol core for the *profile's* policy.
+- CLI ask, Regime A: layer 1 exists (`ai.toml` extra) but today's wire is `""` — so preserving legacy behavior requires the CLI's Regime-A composition to remain the empty string, i.e. **the CLI does not apply layer 1 under the default profile**. This is stated as an explicit legacy pin (with the A8b regression tests as its evidence shape), not smuggled in: the day Jojo wants `ai.toml`'s extra to reach CLI asks, it is a one-line contract change under Regime A, taken deliberately.
+- CLI ask, Regime B: layer 1 = profile extra, layer 2 = `""` → wire = the profile's extra verbatim (or `""` when the profile sets none). This is the new capability C1 exists to provide: a named profile's prompt works identically in both frontends, each under its own host layer.
+- CLI `-c`, both regimes: layer 2 = command-generation prompt; layer 1 is **not applied** (see D6, §9.7). The `-c` output contract (a raw command, nothing else) is a capability contract, and user Q&A instructions have no defined meaning inside it in C1.
+
+**API consequence**: `Session::set_system_prompt(String)`'s replacement semantics cannot express this contract. C1 replaces it with a host-layer setter (working name `set_host_prompt`) plus the resolved `AiConfig` carrying layer 1 (it already carries `system_prompt_extra` — under Regime B that field now holds the *profile's* value, which is precisely what resolution produces). `dispatch_with` composes. The daemon frame's existing `system_prompt` field is reinterpreted as **layer 2 only** (the host layer — which is what it has always in fact carried), renamed in documentation at v8; the profile's layer 1 is resolved by the daemon from the profile name and never crosses the wire (§9.7, requirement 3). Editor behavior is unchanged because the editor sets no host prompt and composition with an absent host layer *is* `system_content`.
+
+### 9.5 Requirement 2 — per-turn effective-resolution records
+
+`session_start` alone cannot reproduce a session whose profile changed between turns — and under PG4 a retained session's logger spans all its turns, so this gap is real today for config changes generally, not only profiles. Inspected current state: `ailog::turn_start` records only `turn_id`, `question`, and `target`; the effective config appears per *request* only as `provider`/`model`/`base_url` in `request_start`, plus the full request body (system message included) in that request's payload sidecar.
+
+Revision 2 contract — one additive change, in the existing logger, no new system:
+
+- `turn_start` gains an **`effective` object** recorded from the turn's resolved `AiConfig` at the moment the turn commits (the values the freshness gate verified for this turn): `profile` (name), `profile_source` (`builtin`/`file`), `provider`, `model`, `context_policy`, `system_prompt_extra_sha256` and `system_prompt_extra_chars`, and `host_prompt` as a *kind* tag (`editor-protocol` / `cli` / `cli-command`), not its text.
+- **No payload duplication**: the prompt *text* is deliberately not copied into `turn_start` — the turn's first `request_start` payload sidecar already holds the exact composed system message in the request body, fingerprinted by that event's `sha256`. The hash + char count in `turn_start` are the compact cross-check that ties the turn's record to that payload and detects a between-turns edit at a glance, without re-reading sidecars.
+- With these fields, every turn of a retained (or editor) session is independently reproducible: profile identity, the profile file's effective contribution (via the hash), the resolved endpoint/model/policy, and the host layer kind. A profile edit between turns shows up as a changed hash (and any changed fields) on the next turn's record — exactly the boundary §9.7-D5 defines.
+- `session_start` keeps §6's additive `profile`/`profile_source` fields (the session's binding at creation). When logging is off, nothing is recorded anywhere, as today. No credential material can enter through this change (§2.3's whitelist; the record carries references and hashes only).
+
+### 9.6 Requirement 5 — capture on create/copy
+
+- `gev profile create <name> --from-effective` (and `copy` from the pseudo-source `default`): resolve the *current* effective configuration under the caller's active regime, and write the new profile with **all four fields set explicitly** to the resolved values — provider name, effective model, effective `system_prompt_extra` (the empty string written explicitly when empty), effective `context_policy`. The file is a frozen snapshot: it holds values, not references, so later edits to `ai.toml`, the state slice, or the source profile cannot move it. This is the bridge from Regime A to Regime B that loses nothing.
+- Capture under a blocked selection refuses (the blocked stand-in has no provider/model to capture) and names the block. Capture naming a provider that exists only as a state-added definition is fine — the profile records the *name*; the definition remains shared infrastructure.
+- Plain `create` (no flag) still writes the commented template with fields commented out — a hand-authored starting point whose omissions mean Regime B's intrinsic defaults (§9.2), a fact the template's comments must state plainly so nobody mistakes an omitted field for a legacy fallthrough.
+- `copy <existing> <new>` duplicates the source file's field values (a snapshot of the source at copy time, by construction of copying the file's spans), preserving its comments where the span machinery allows.
+- No live-link mode exists: there is no `extends`, no reference syntax, and no way for a profile to say "whatever the default resolves to" for a single field. That absence is deliberate (brief: no inheritance in C1).
+
+### 9.7 All seven decisions, decided
+
+- **D1 — Built-ins. DECIDED (Jojo):** `default` is the only built-in profile in C1. No other code-defined profiles; §2.5's copy-on-write discussion for future built-ins is out of C1 scope.
+- **D2 — Assignment storage. DECIDED (Jojo):** per-frontend assignments in `state.toml`'s AI slice (new remembered values per frontend, written through the existing `statefile`/`persist` machinery), **contingent on the downgrade round-trip test** (§5.1 risk 6 / §9.8): if a pre-C1 binary does not preserve the new keys, assignment storage is revisited before implementation proceeds past that test.
+- **D3 — Profile vs global state. DECIDED (Jojo), as revised in §9.2–9.3:** the default profile preserves legacy resolution and legacy selection writes; a named profile is a closed resolution inheriting no mutable global behavioral state, and provider/model changes made under it write only that profile (or explicitly profile-scoped remembered state — this design uses the profile file itself). Frontends sharing a profile share its behavior intentionally.
+- **D4 — Missing/malformed/deleted. DECIDED (Jojo):** an explicitly selected profile (per-invocation, assignment, or session binding) that is missing, malformed, or deleted refuses **before dispatch, in every host, with no fallback** — naming the profile, the expected path, and (for malformed) the validation failure. This includes a named profile whose `provider` names no defined provider. The `default` profile cannot be missing or malformed (it has no file). Enumeration surfaces malformed files as malformed entries (§3.4).
+- **D5 — Session binding. DECIDED (Jojo, requirement 4):** a retained session binds its profile *identity* at creation; changing a frontend's assignment does not switch any existing session; resuming with a per-invocation `--profile` naming a different profile than the binding refuses and names both (§3.2's recommendation, now the contract); profile *contents* are re-resolved at each turn boundary and are stable throughout an active turn (mid-turn edits and NEED rounds never see a change; the freshness recheck catches security-field changes between resolution and dispatch as before). The same binding rule applies to the editor's panel session and to detached executions (bound at registration).
+- **D6 — `--profile` on `gev -c`. DECIDED (Ether, under the composition contract, for review):** the profile selects provider/model for command generation, but layer 1 (the profile's `system_prompt_extra`) is **not** applied to `-c`; its system message remains the command-generation prompt alone, as today. Rationale in §9.4: the `-c` prompt is a capability contract (raw command output), and C1 defines no meaning for Q&A user instructions inside it. If Jojo wants user instructions in `-c` later, it is a deliberate contract change, not a C1 ambiguity.
+- **D7 — Unknown keys in profile files. DECIDED (Ether, for review):** strict — an unknown top-level key makes the profile malformed (D4 refusal), with the offending key named. Rationale: a typo'd key silently ignored would silently change which behavior a profile expresses; the downgrade friction (§5.1 risk 5) is accepted and is itself loud (a refusal naming the key) rather than silent.
+
+Protocol v8 and daemon-authoritative resolution of the profile name are **approved (Jojo, requirement 3)** as specified in §3.6: the client sends the name only (`None` = daemon-side assignment/default), the daemon resolves contents under its own config root, layer 1 never crosses the wire, and stale v7↔v8 combinations refuse cleanly in both directions with zero provider requests.
+
+### 9.8 Verification plan — additions over §5.3
+
+- **Regime separation matrix**: for each behavioral field, a fixture where legacy state and a named profile disagree, asserting the profile's value (or its intrinsic default when omitted) wins and the legacy value is *unread* — including the case where the profile omits every field. Plus the mirror: the same fixtures under `default` asserting byte-identical legacy outcomes.
+- **Scoped-write tests**: `gev model use` and the panel switch under a named profile change the profile file's spans (comments elsewhere preserved) and leave `state.toml`'s behavioral keys byte-identical; under `default` the inverse. Two frontends sharing one profile: a selection write from one is the other's next-turn resolution.
+- **Composition tests**: per host × regime, the exact wire system message — editor/default byte-identical to today; editor/named = profile extra + protocol core for the profile's policy; CLI/default = `""` (the A8b pin, extended); CLI/named = profile extra verbatim; `-c` unchanged under both regimes. Daemon mode repeats the CLI rows byte-for-byte (harness equivalence), with layer 1 proven absent from the request frame.
+- **Per-turn log tests**: a retained session whose profile file is edited between turns produces `turn_start` records whose `effective` fields/hash differ exactly at the edit boundary; logging-off runs record nothing; no prompt text appears in any `turn_start` line.
+- **Capture tests**: `--from-effective` under a legacy fixture config writes all four fields at their resolved values; subsequent legacy edits do not move the captured profile's resolution; capture under a blocked selection refuses.
+- **D2 gate test** (before any assignment-writing code lands): a state file written by the C1 build, read and re-written by the pre-C1 build's machinery, preserves the assignment keys — run against the actual pre-C1 parser, not a re-implementation.
+- **D5 tests**: assignment change mid-retention does not move an existing session; resume with a conflicting `--profile` refuses naming both; a mid-turn profile edit is invisible until the next turn.
+
+### 9.9 Revised report
+
+- Outcome: done — assessment revised per Jojo's corrections, stopped before production implementation as instructed
+- What changed: this document only (§9 supersedes the named parts of §§0–8; all seven decisions recorded as decided in §9.7; the D3 overlay replaced by the two-regime model; the system-prompt composition contract, per-turn log record, and capture-on-create added from direct source inspection)
+- How: re-inspection of `ai/src/session.rs` (`dispatch_with`, host-prompt replacement semantics), `cli/src/session_driver.rs`, `cli/src/main.rs` (CLI/`-c` prompts), `tui/src/app/ai_panel.rs` (no host prompt — `set_config` only), and `ai/src/ailog.rs` (`turn_start`'s current fields)
+- Left over: D6 and D7 are decided by Ether and flagged for Jojo's review in §9.7; production implementation awaits Jojo's go after independent review of this document
+- Binary size: n/a (no code changed)
