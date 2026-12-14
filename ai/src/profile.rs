@@ -856,6 +856,18 @@ fn set_need_span(text: &mut String, rendered: Option<bool>) {
     // the byte range of its body (up to the next
     // table header or EOF).
     let section = find_capabilities_section(text);
+    // No header section stands: the capability may
+    // still be written as a dotted key or an inline
+    // table (§5 item 3) — representations the parser
+    // accepts, so the edit must land THERE, never as
+    // an appended duplicate section, and a clear must
+    // not silently do nothing.
+    if section.is_none() {
+        if let Some(alt) = find_capabilities_value(text) {
+            apply_capabilities_value_edit(text, alt, rendered);
+            return;
+        }
+    }
     match rendered {
         Some(value) => {
             let value = if value { "true" } else { "false" };
@@ -923,14 +935,268 @@ fn set_need_span(text: &mut String, rendered: Option<bool>) {
             }
             // If the section now holds nothing but
             // comments and blank lines, remove its
-            // header line as well.
+            // header line as well — but a comment
+            // trailing the header itself is unrelated
+            // user text (§5 item 4): it stays behind
+            // as its own comment line, the same rule
+            // the scalar clear applies (E2/N3).
             if let Some(sec) = find_capabilities_section(text) {
                 let body = &text[sec.body.clone()];
                 let empty = body
                     .lines()
                     .all(|l| l.trim().is_empty() || l.trim_start().starts_with('#'));
                 if empty {
-                    text.replace_range(sec.header_start..sec.body.start, "");
+                    let header_line = &text[sec.header_start..sec.body.start];
+                    let comment = header_line
+                        .rfind(']')
+                        .map(|close| &header_line[close + 1..])
+                        .and_then(|tail| {
+                            let tail = tail.trim_start_matches([' ', '\t']);
+                            tail.starts_with('#').then(|| tail.trim_end().to_string())
+                        });
+                    match comment {
+                        Some(comment) => {
+                            let kept = format!("{comment}\n");
+                            text.replace_range(sec.header_start..sec.body.start, &kept);
+                        }
+                        None => {
+                            text.replace_range(sec.header_start..sec.body.start, "");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A `capabilities` value written WITHOUT a table
+/// header (§5 item 3): a dotted key
+/// (`capabilities.need = false`) or an inline table
+/// (`capabilities = { need = false }`). Both are
+/// valid TOML that `parse_profile` accepts, so the
+/// editor must agree with the parser on them.
+enum CapabilitiesValue {
+    /// `capabilities.need = <value>`: the span is the
+    /// value's.
+    Dotted(AssignmentSpan),
+    /// `capabilities = { ... }`: the span is the
+    /// whole inline table's.
+    Inline(AssignmentSpan),
+}
+
+/// Locate a headerless `capabilities` value in the
+/// top-level space: the same tokenizer walk as
+/// [`find_assignment`], matching the decoded key
+/// path. Stops at the first table header.
+fn find_capabilities_value(text: &str) -> Option<CapabilitiesValue> {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let line_start = pos;
+        let mut i = skip_inline_ws(bytes, pos);
+        match bytes.get(i) {
+            None => break,
+            Some(b'\n') => {
+                pos = i + 1;
+                continue;
+            }
+            Some(b'#') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                pos = i + usize::from(i < bytes.len());
+                continue;
+            }
+            Some(b'[') => return None,
+            _ => {}
+        }
+        let Some((first, after_key)) = parse_key(bytes, i) else {
+            let mut j = i;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                j += 1;
+            }
+            pos = j + usize::from(j < bytes.len());
+            continue;
+        };
+        let mut segments = vec![first];
+        i = skip_inline_ws(bytes, after_key);
+        while bytes.get(i) == Some(&b'.') {
+            let seg_start = skip_inline_ws(bytes, i + 1);
+            let Some((seg, seg_end)) = parse_key(bytes, seg_start) else {
+                break;
+            };
+            segments.push(seg);
+            i = skip_inline_ws(bytes, seg_end);
+        }
+        if bytes.get(i) != Some(&b'=') {
+            let mut j = i;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                j += 1;
+            }
+            pos = j + usize::from(j < bytes.len());
+            continue;
+        }
+        let value_start = skip_inline_ws(bytes, i + 1);
+        let vend = value_end(bytes, value_start);
+        let span = AssignmentSpan {
+            line_start,
+            value_start,
+            value_end: vend,
+        };
+        if segments.len() == 2 && segments[0] == "capabilities" && segments[1] == "need" {
+            return Some(CapabilitiesValue::Dotted(span));
+        }
+        if segments.len() == 1
+            && segments[0] == "capabilities"
+            && bytes.get(value_start) == Some(&b'{')
+        {
+            return Some(CapabilitiesValue::Inline(span));
+        }
+        let mut j = vend;
+        while j < bytes.len() && bytes[j] != b'\n' {
+            j += 1;
+        }
+        pos = j + usize::from(j < bytes.len());
+    }
+    None
+}
+
+/// One entry inside an inline table: its key start
+/// and its value's byte span.
+struct InlineEntry {
+    key_start: usize,
+    value_start: usize,
+    value_end: usize,
+}
+
+/// Locate the `need` entry inside an inline table's
+/// braces (`range` excludes the braces themselves).
+fn find_inline_need(text: &str, range: std::ops::Range<usize>) -> Option<InlineEntry> {
+    let bytes = text.as_bytes();
+    let mut pos = range.start;
+    while pos < range.end {
+        while pos < range.end
+            && matches!(bytes[pos], b' ' | b'\t' | b',' | b'\n' | b'\r')
+        {
+            pos += 1;
+        }
+        if pos >= range.end {
+            break;
+        }
+        let key_start = pos;
+        let Some((key, after_key)) = parse_key(bytes, pos) else {
+            return None;
+        };
+        let mut i = skip_inline_ws(bytes, after_key);
+        let mut dotted = false;
+        while bytes.get(i) == Some(&b'.') {
+            dotted = true;
+            let seg_start = skip_inline_ws(bytes, i + 1);
+            let Some((_, seg_end)) = parse_key(bytes, seg_start) else {
+                break;
+            };
+            i = skip_inline_ws(bytes, seg_end);
+        }
+        if bytes.get(i) != Some(&b'=') {
+            return None;
+        }
+        let value_start = skip_inline_ws(bytes, i + 1);
+        // A bare scalar inside an inline table ends
+        // at its delimiter (`,` / `}` / whitespace) —
+        // `value_end` alone would scan to the end of
+        // the line and swallow the closing brace.
+        let vend = if matches!(bytes[value_start], b'"' | b'\'' | b'[' | b'{') {
+            value_end(bytes, value_start)
+        } else {
+            let mut e = value_start;
+            while e < range.end
+                && !matches!(bytes[e], b',' | b'}' | b' ' | b'\t' | b'\n' | b'\r')
+            {
+                e += 1;
+            }
+            e
+        };
+        if key == "need" && !dotted {
+            return Some(InlineEntry {
+                key_start,
+                value_start,
+                value_end: vend,
+            });
+        }
+        pos = vend;
+    }
+    None
+}
+
+/// Apply a capability set/clear to a headerless
+/// representation, in place: a dotted value's span
+/// is replaced (a clear removes its line, rescuing
+/// a trailing comment like any scalar clear); an
+/// inline table's `need` entry is replaced, inserted
+/// inside the braces, or removed with one adjacent
+/// comma — and a table a clear leaves empty loses
+/// its whole assignment line (comment rescued), so
+/// no `capabilities = {}` husk remains.
+fn apply_capabilities_value_edit(
+    text: &mut String,
+    alt: CapabilitiesValue,
+    rendered: Option<bool>,
+) {
+    let rendered_value = rendered.map(|v| if v { "true" } else { "false" });
+    match alt {
+        CapabilitiesValue::Dotted(span) => match rendered_value {
+            Some(value) => {
+                text.replace_range(span.value_start..span.value_end, value);
+            }
+            None => remove_assignment_line(text, &span),
+        },
+        CapabilitiesValue::Inline(span) => {
+            let inner = span.value_start + 1..span.value_end - 1;
+            match find_inline_need(text, inner.clone()) {
+                Some(entry) => match rendered_value {
+                    Some(value) => {
+                        text.replace_range(entry.value_start..entry.value_end, value);
+                    }
+                    None => {
+                        // Remove the entry with one
+                        // adjacent comma.
+                        let bytes = text.as_bytes();
+                        let after = skip_inline_ws(bytes, entry.value_end);
+                        if bytes.get(after) == Some(&b',') {
+                            text.replace_range(entry.key_start..after + 1, "");
+                        } else {
+                            let mut start = entry.key_start;
+                            let mut p = start;
+                            while p > 0 && matches!(bytes[p - 1], b' ' | b'\t') {
+                                p -= 1;
+                            }
+                            if p > 0 && bytes[p - 1] == b',' {
+                                start = p - 1;
+                            }
+                            text.replace_range(start..entry.value_end, "");
+                        }
+                        // An emptied table loses its
+                        // assignment line.
+                        if let Some(CapabilitiesValue::Inline(span)) =
+                            find_capabilities_value(text)
+                        {
+                            if text[span.value_start + 1..span.value_end - 1]
+                                .trim()
+                                .is_empty()
+                            {
+                                remove_assignment_line(text, &span);
+                            }
+                        }
+                    }
+                },
+                None => {
+                    if let Some(value) = rendered_value {
+                        if text[inner.clone()].trim().is_empty() {
+                            text.insert_str(inner.end, &format!(" need = {value} "));
+                        } else {
+                            text.insert_str(inner.end, &format!(", need = {value} "));
+                        }
+                    }
                 }
             }
         }
@@ -988,10 +1254,23 @@ fn find_capabilities_section(text: &str) -> Option<SectionSpan> {
                 while end < bytes.len() && bytes[end] != b'\n' {
                     end += 1;
                 }
-                let line = &text[i..end];
-                let close = line.find(']')?;
-                let name = line[1..close].trim();
-                let rest = line[close + 1..].trim_start();
+                // The header key is DECODED with
+                // `parse_key` (§5 item 3): quoted and
+                // escaped spellings (`["capabilities"]`,
+                // `["capabilit\u0069es"]`) name the
+                // same table the parser sees — comparing
+                // the raw text would miss them and a
+                // later append would duplicate the
+                // table.
+                let Some((name, after_key)) = parse_key(bytes, skip_inline_ws(bytes, i + 1))
+                else {
+                    return None;
+                };
+                let close = skip_inline_ws(bytes, after_key);
+                if bytes.get(close) != Some(&b']') {
+                    return None;
+                }
+                let rest = text[close + 1..end].trim_start();
                 if name != "capabilities" || !(rest.is_empty() || rest.starts_with('#')) {
                     return None;
                 }
@@ -1129,63 +1408,139 @@ struct AssignmentSpan {
     value_end: usize,
 }
 
+/// Remove the logical line an assignment stands on
+/// (from its line start through the end of the line
+/// its value ends on, newline included) — but a
+/// trailing comment on that line is unrelated user
+/// text (E2/N3): it stays behind as its own comment
+/// line, at the removed line's indentation.
+fn remove_assignment_line(text: &mut String, span: &AssignmentSpan) {
+    let mut end = span.value_end;
+    while end < text.len() && !text[end..].starts_with('\n') {
+        end += 1;
+    }
+    let comment = {
+        let tail = &text[span.value_end..end];
+        let tail = tail.trim_start_matches([' ', '\t']);
+        if tail.starts_with('#') {
+            Some(tail.trim_end().to_string())
+        } else {
+            None
+        }
+    };
+    if end < text.len() {
+        end += 1;
+    }
+    match comment {
+        Some(comment) => {
+            let indent_len = text[span.line_start..]
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .map(char::len_utf8)
+                .sum::<usize>();
+            let indent = text[span.line_start..span.line_start + indent_len].to_string();
+            let kept = format!("{indent}{comment}\n");
+            text.replace_range(span.line_start..end, &kept);
+        }
+        None => {
+            text.replace_range(span.line_start..end, "");
+        }
+    }
+}
+
+/// The end of the top-level space in profile text:
+/// the offset where the first table header's line
+/// begins, or the end of the text when no header
+/// stands. The walk has the tokenizer's discipline
+/// (values are skipped whole, so a header-shaped
+/// line inside a multiline string is content, and
+/// dotted-key statements are skipped by their
+/// value). A missing top-level scalar is inserted
+/// HERE, never appended at EOF (§5 item 1: at EOF it
+/// would land inside a trailing `[capabilities]`
+/// section and change meaning).
+fn top_level_end(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let line_start = pos;
+        let mut i = skip_inline_ws(bytes, pos);
+        match bytes.get(i) {
+            None => break,
+            Some(b'\n') => {
+                pos = i + 1;
+                continue;
+            }
+            Some(b'#') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                pos = i + usize::from(i < bytes.len());
+                continue;
+            }
+            Some(b'[') => return line_start,
+            _ => {}
+        }
+        let Some((_, after_key)) = parse_key(bytes, i) else {
+            let mut j = i;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                j += 1;
+            }
+            pos = j + usize::from(j < bytes.len());
+            continue;
+        };
+        i = skip_inline_ws(bytes, after_key);
+        while bytes.get(i) == Some(&b'.') {
+            let seg_start = skip_inline_ws(bytes, i + 1);
+            let Some((_, seg_end)) = parse_key(bytes, seg_start) else {
+                break;
+            };
+            i = skip_inline_ws(bytes, seg_end);
+        }
+        if bytes.get(i) != Some(&b'=') {
+            let mut j = i;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                j += 1;
+            }
+            pos = j + usize::from(j < bytes.len());
+            continue;
+        }
+        let value_start = skip_inline_ws(bytes, i + 1);
+        let vend = value_end(bytes, value_start);
+        let mut j = vend;
+        while j < bytes.len() && bytes[j] != b'\n' {
+            j += 1;
+        }
+        pos = j + usize::from(j < bytes.len());
+    }
+    text.len()
+}
+
 /// Set (or, with `None`, remove) one top-level scalar
 /// in profile text, replacing exactly its value span
 /// (key spelling, spacing and any trailing comment
 /// survive), removing its whole logical line(s), or
-/// appending a new line at the end of the file.
+/// inserting a new line at the end of the top-level
+/// space (before the first table header, if one
+/// stands — §5 item 1).
 fn set_scalar_span(text: &mut String, key: &str, rendered: Option<String>) {
     if let Some(span) = find_assignment(text, key) {
         match rendered {
             Some(value) => {
                 text.replace_range(span.value_start..span.value_end, &value);
             }
-            None => {
-                // Remove from the line's start through
-                // the end of the line the value ends
-                // on, newline included — but a trailing
-                // comment on that line is unrelated
-                // user text (E2/N3): it stays behind as
-                // its own comment line, at the removed
-                // line's indentation.
-                let mut end = span.value_end;
-                while end < text.len() && !text[end..].starts_with('\n') {
-                    end += 1;
-                }
-                let comment = {
-                    let tail = &text[span.value_end..end];
-                    let tail = tail.trim_start_matches([' ', '\t']);
-                    if tail.starts_with('#') {
-                        Some(tail.trim_end().to_string())
-                    } else {
-                        None
-                    }
-                };
-                if end < text.len() {
-                    end += 1;
-                }
-                match comment {
-                    Some(comment) => {
-                        let indent_len = text[span.line_start..]
-                            .chars()
-                            .take_while(|c| *c == ' ' || *c == '\t')
-                            .map(char::len_utf8)
-                            .sum::<usize>();
-                        let indent = &text[span.line_start..span.line_start + indent_len];
-                        let kept = format!("{indent}{comment}\n");
-                        text.replace_range(span.line_start..end, &kept);
-                    }
-                    None => {
-                        text.replace_range(span.line_start..end, "");
-                    }
-                }
-            }
+            None => remove_assignment_line(text, &span),
         }
     } else if let Some(value) = rendered {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
+        let at = top_level_end(text);
+        if at == text.len() {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!("{key} = {value}\n"));
+        } else {
+            text.insert_str(at, &format!("{key} = {value}\n"));
         }
-        text.push_str(&format!("{key} = {value}\n"));
     }
 }
 
