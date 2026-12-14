@@ -699,6 +699,35 @@ fn scalar_span(text: &str, key: &str) -> Option<(usize, usize)> {
     None
 }
 
+/// Record a provider/model selection INTO a named
+/// profile (the profile-scoped write of §9.3): the
+/// provider is set; an explicit model is set with it;
+/// with no explicit model, the profile's model is
+/// kept when the provider is unchanged and CLEARED
+/// when the provider changes — a model is bound to
+/// its provider (C1.1) and never carried across a
+/// switch. Nothing outside the profile file is
+/// written by this function.
+pub fn record_selection(
+    dir: &Path,
+    name: &str,
+    provider: &str,
+    model: Option<&str>,
+) -> Result<Profile, ProfileError> {
+    let current = load_profile(dir, name)?;
+    let provider_changed = current.provider.as_deref() != Some(provider);
+    let changes = ProfileChanges {
+        provider: Some(Some(provider.to_string())),
+        model: match model {
+            Some(m) => Some(Some(m.to_string())),
+            None if provider_changed => Some(None),
+            None => None,
+        },
+        ..ProfileChanges::default()
+    };
+    update_profile(dir, name, &changes)
+}
+
 /// This frontend's remembered assignment, when the
 /// slice carries a usable one.
 pub fn assignment(slice: &AiSlice, frontend: Frontend) -> Option<&str> {

@@ -129,6 +129,7 @@
 //! 2 usage error, 130 interrupted.
 
 mod daemon;
+mod profile_cmd;
 mod extensions;
 mod session_driver;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -163,7 +164,7 @@ USAGE:
     gev --session new|<id> \"…\"  ask in a daemon-retained conversation (id on stderr; gev --close-session <id> ends it)
     gev open <path>            open in the editor
     gev new <path>             create and edit a new file
-    gev model                  provider and model settings
+    gev model                  provider and model settings (profiles: gev profile, --profile <name>)
     gev ext                    extensions (see gev ext --help)
     gev --help | gev --version  show help or version
     gev --update | --rollback  install a verified release or restore the previous version
@@ -293,6 +294,7 @@ fn run_invocation(
         }
         Some("daemon") => return daemon::daemon_command(&args[1..]),
         Some("model") => return model(&text_args(&args[1..])),
+        Some("profile") => return profile_cmd::profile_command_route(&text_args(&args[1..])),
         Some("config") => {
             eprintln!(
                 "gev: `gev config` is not a command — provider and model \
@@ -336,6 +338,9 @@ struct AskArgs {
     file: Option<String>,
     provider: Option<String>,
     model: Option<String>,
+    /// The C1 per-invocation profile selection
+    /// (`--profile <name>`), a name only.
+    profile: Option<String>,
     /// The PG4 session selection as given: `new`
     /// (create a daemon-retained session) or a retained
     /// session's id (resume it). `None` is the stateless
@@ -406,6 +411,7 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
         file: None,
         provider: None,
         model: None,
+        profile: None,
         session: None,
         detach: false,
         question_tokens: None,
@@ -422,13 +428,14 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
                 parsed.detach = true;
                 i += 1;
             }
-            "--file" | "--provider" | "--model" | "--session" => {
+            "--file" | "--provider" | "--model" | "--session" | "--profile" => {
                 // The error names the flag as a
                 // literal, not the borrowed token.
                 let flag: &'static str = match arg {
                     "--file" => "--file",
                     "--provider" => "--provider",
                     "--session" => "--session",
+                    "--profile" => "--profile",
                     _ => "--model",
                 };
                 let value = match args.get(i + 1) {
@@ -439,6 +446,7 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
                     "--file" => parsed.file = Some(value),
                     "--provider" => parsed.provider = Some(value),
                     "--session" => parsed.session = Some(value),
+                    "--profile" => parsed.profile = Some(value),
                     _ => parsed.model = Some(value),
                 }
                 i += 2;
@@ -1269,10 +1277,11 @@ fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, AskParseErr
                 log = true;
                 i += 1;
             }
-            "--provider" | "--model" | "--shell" => {
+            "--provider" | "--model" | "--shell" | "--profile" => {
                 let flag: &'static str = match arg {
                     "--provider" => "--provider",
                     "--model" => "--model",
+                    "--profile" => "--profile",
                     _ => "--shell",
                 };
                 let value = match args.get(i + 1) {
@@ -1282,6 +1291,7 @@ fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, AskParseErr
                 match arg {
                     "--provider" => selection.provider = Some(value),
                     "--model" => selection.model = Some(value),
+                    "--profile" => selection.profile = Some(value),
                     _ => shell = Some(value),
                 }
                 i += 2;
@@ -1305,10 +1315,11 @@ fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, AskParseErr
                 log = true;
                 j += 1;
             }
-            "--provider" | "--model" | "--shell" => {
+            "--provider" | "--model" | "--shell" | "--profile" => {
                 let flag: &'static str = match arg {
                     "--provider" => "--provider",
                     "--model" => "--model",
+                    "--profile" => "--profile",
                     _ => "--shell",
                 };
                 let value = match args.get(j + 1) {
@@ -1318,6 +1329,7 @@ fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, AskParseErr
                 match arg {
                     "--provider" => selection.provider = Some(value),
                     "--model" => selection.model = Some(value),
+                    "--profile" => selection.profile = Some(value),
                     _ => shell = Some(value),
                 }
                 j += 2;
@@ -1630,6 +1642,7 @@ fn ai_route(
         selection: Selection {
             provider: parsed.provider,
             model: parsed.model,
+            profile: parsed.profile,
         },
         log: parsed.log,
         backend,
@@ -2065,6 +2078,68 @@ fn model_use(
             "gev: no provider named '{name}' — see `gev model list`."
         ));
         return 1;
+    }
+    // C1 scoped write (§9.3): under a named profile the
+    // selection lands in the profile file, never in
+    // the global state slice. The one shared-infra
+    // side effect kept from the legacy path is the
+    // block lift: an explicit selection of a blocked
+    // name lifts its removal block (the block list is
+    // shared safety state, not a selection).
+    let active = gev_ai::profile::active_profile_name(
+        &slice,
+        gev_ai::profile::Frontend::Cli,
+        None,
+    );
+    if active != gev_ai::profile::DEFAULT_PROFILE {
+        let profiles_dir = ai_path
+            .parent()
+            .map(|d| d.join("profiles"))
+            .unwrap_or_default();
+        if let Err(e) = gev_ai::profile::load_profile(&profiles_dir, &active) {
+            prompt.note(&format!("gev: {e}"));
+            return 1;
+        }
+        let lifted = slice.blocked.iter().any(|b| b.name == name);
+        if lifted {
+            let remaining: Vec<gev_ai::aistate::BlockedSelection> = slice
+                .blocked
+                .iter()
+                .filter(|b| b.name != name)
+                .cloned()
+                .collect();
+            let ops = [gev_ai::aistate::AiStateOp::SetAiBlocked(remaining)];
+            if let Err(e) = gev_ai::aistate::transact_state(
+                state_path,
+                &gev_ai::persist::TransactOpts::default(),
+                &ops,
+            ) {
+                prompt.note(&format!(
+                    "gev: the removal block against '{name}' could not be lifted: {e}"
+                ));
+                return 1;
+            }
+        }
+        return match gev_ai::profile::record_selection(&profiles_dir, &active, name, model) {
+            Ok(_) => {
+                if lifted {
+                    prompt.note(&format!(
+                        "gev: '{name}' is now the provider for profile '{active}' — and the \
+                         removal block recorded against it is lifted by this \
+                         explicit selection."
+                    ));
+                } else {
+                    prompt.note(&format!(
+                        "gev: '{name}' is now the provider for profile '{active}'."
+                    ));
+                }
+                0
+            }
+            Err(e) => {
+                prompt.note(&format!("gev: the selection could not be saved: {e}"));
+                1
+            }
+        };
     }
     use gev_ai::manage::SelectOutcome;
     match gev_ai::manage::select_provider(ai_path, state_path, name) {
@@ -4742,6 +4817,50 @@ fn ensure_model(
         );
         return Err(1);
     };
+    // C1 scoped write (§9.3): a config resolved under a
+    // named profile remembers its model IN that
+    // profile — but only when the model belongs to the
+    // profile's own provider (C1.1). A pick made under
+    // an invocation provider override is this run's
+    // only: writing it anywhere would bind it to the
+    // wrong provider or leak it into global state.
+    if cfg.profile_name != gev_ai::profile::DEFAULT_PROFILE {
+        let profiles_dir = state_path
+            .parent()
+            .map(|d| d.join("profiles"))
+            .unwrap_or_default();
+        match gev_ai::profile::load_profile(&profiles_dir, &cfg.profile_name) {
+            Ok(profile) if profile.provider.as_deref() == Some(cfg.provider_name.as_str()) => {
+                let changes = gev_ai::profile::ProfileChanges {
+                    model: Some(Some(model.clone())),
+                    ..gev_ai::profile::ProfileChanges::default()
+                };
+                if let Err(e) =
+                    gev_ai::profile::update_profile(&profiles_dir, &cfg.profile_name, &changes)
+                {
+                    prompt.note(&format!("gev: the model choice could not be saved: {e}"));
+                    return Err(1);
+                }
+                prompt.note(&format!(
+                    "gev: model {model} remembered for {} in profile '{}'.",
+                    cfg.provider_name, cfg.profile_name
+                ));
+            }
+            Ok(_) => {
+                prompt.note(&format!(
+                    "gev: model {model} chosen for {} for this run only — it is \
+                     not the provider of profile '{}', so nothing was saved.",
+                    cfg.provider_name, cfg.profile_name
+                ));
+            }
+            Err(e) => {
+                prompt.note(&format!("gev: the model choice could not be saved: {e}"));
+                return Err(1);
+            }
+        }
+        cfg.model = model;
+        return Ok(());
+    }
     let ops = [gev_ai::aistate::AiStateOp::SetAiModel {
         provider: cfg.provider_name.clone(),
         model: model.clone(),
@@ -4802,6 +4921,13 @@ fn manual_model(prompt: &mut dyn Prompt, cfg: &AiConfig) -> Option<String> {
 struct Selection {
     provider: Option<String>,
     model: Option<String>,
+    /// The C1 per-invocation profile selection
+    /// (`--profile <name>`): a NAME only. Resolution
+    /// happens where the executing runtime's config
+    /// authority lives (embedded: here; daemon: the
+    /// daemon, protocol v8) — never a resolved config.
+    #[serde(default)]
+    profile: Option<String>,
 }
 
 impl Selection {
@@ -4811,10 +4937,11 @@ impl Selection {
     const NONE: Selection = Selection {
         provider: None,
         model: None,
+        profile: None,
     };
 
     fn active(&self) -> bool {
-        self.provider.is_some() || self.model.is_some()
+        self.provider.is_some() || self.model.is_some() || self.profile.is_some()
     }
 }
 
@@ -4838,7 +4965,30 @@ fn resolve_selection(
     providers: &AiProviders,
     slice: &gev_ai::aistate::AiSlice,
     sel: &Selection,
+    profiles_dir: &Path,
 ) -> Result<AiConfig, String> {
+    // C1: the profile regime is decided first. The
+    // default profile takes the legacy walk below,
+    // byte-for-byte; a named profile takes the closed
+    // resolution in gev-ai and never reaches it.
+    let profile_name = gev_ai::profile::active_profile_name(
+        slice,
+        gev_ai::profile::Frontend::Cli,
+        sel.profile.as_deref(),
+    );
+    let profile = gev_ai::profile::load_profile(profiles_dir, &profile_name)
+        .map_err(|e| e.to_string())?;
+    if !profile.is_default() {
+        let base = gev_ai::profile::resolve_profile_config(providers, slice, &profile)?;
+        return gev_ai::profile::apply_profile_overrides(
+            providers,
+            slice,
+            &profile,
+            &base,
+            sel.provider.as_deref(),
+            sel.model.as_deref(),
+        );
+    }
     let Some(name) = &sel.provider else {
         let mut cfg = providers.resolve_for_use(slice);
         if let Some(model) = &sel.model {
@@ -4919,7 +5069,11 @@ fn prepare_for_backend(
     // resolve_for_use clones the file's set, so the
     // value here is the resolved set's own.
     let log_dir_cfg = providers.log_dir.clone();
-    let mut cfg: AiConfig = match resolve_selection(&providers, &slice, sel) {
+    let profiles_dir = ai_path
+        .parent()
+        .map(|d| d.join("profiles"))
+        .unwrap_or_default();
+    let mut cfg: AiConfig = match resolve_selection(&providers, &slice, sel, &profiles_dir) {
         Ok(cfg) => cfg,
         Err(message) => {
             eprintln!("gev: {message}");
@@ -5123,7 +5277,11 @@ fn verify_fresh_before_dispatch(
     // override target that has vanished or been
     // blocked since `prepare` refuses here, as
     // any freshness change does.
-    let fresh = match resolve_selection(&AiProviders::load_from(ai_path), &slice, sel) {
+    let profiles_dir = ai_path
+        .parent()
+        .map(|d| d.join("profiles"))
+        .unwrap_or_default();
+    let fresh = match resolve_selection(&AiProviders::load_from(ai_path), &slice, sel, &profiles_dir) {
         Ok(cfg) => cfg,
         Err(_) => {
             let name = sel.provider.as_deref().unwrap_or_default();
@@ -6528,31 +6686,40 @@ auth = \"none\"
         let providers = AiProviders::from_toml_str(TWO_PROVIDERS);
         let slice = gev_ai::aistate::AiSlice::default();
         // No override: the standing resolution.
-        let cfg = resolve_selection(&providers, &slice, &Selection::NONE).unwrap();
+        let cfg = resolve_selection(
+            &providers,
+            &slice,
+            &Selection::NONE,
+            std::path::Path::new("/nonexistent-profiles"),
+        )
+        .unwrap();
         assert_eq!(cfg.provider_name, "Alpha");
         assert_eq!(cfg.model, "stub/alpha-1");
         // --provider only: Beta under its own model.
         let sel = Selection {
             provider: Some("Beta".to_string()),
             model: None,
+            profile: None,
         };
-        let cfg = resolve_selection(&providers, &slice, &sel).unwrap();
+        let cfg = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles")).unwrap();
         assert_eq!(cfg.provider_name, "Beta");
         assert_eq!(cfg.model, "stub/beta-1");
         // --provider + --model.
         let sel = Selection {
             provider: Some("Beta".to_string()),
             model: Some("stub/beta-9".to_string()),
+            profile: None,
         };
-        let cfg = resolve_selection(&providers, &slice, &sel).unwrap();
+        let cfg = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles")).unwrap();
         assert_eq!(cfg.model, "stub/beta-9");
         // --model only: the standing provider, the
         // one-off model.
         let sel = Selection {
             provider: None,
             model: Some("stub/alpha-9".to_string()),
+            profile: None,
         };
-        let cfg = resolve_selection(&providers, &slice, &sel).unwrap();
+        let cfg = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles")).unwrap();
         assert_eq!(cfg.provider_name, "Alpha");
         assert_eq!(cfg.model, "stub/alpha-9");
         // A remembered per-provider model in state
@@ -6566,9 +6733,77 @@ auth = \"none\"
         let sel = Selection {
             provider: Some("Beta".to_string()),
             model: None,
+            profile: None,
         };
-        let cfg = resolve_selection(&providers, &slice, &sel).unwrap();
+        let cfg = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles")).unwrap();
         assert_eq!(cfg.model, "stub/beta-7");
+    }
+
+    #[test]
+    fn c1_ask_args_carry_a_profile_name() {
+        let parsed = parse_ask_args(&[
+            "--profile".to_string(),
+            "research".to_string(),
+            "hello".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.profile.as_deref(), Some("research"));
+        assert_eq!(
+            parsed.question_tokens.as_deref(),
+            Some(&["hello".to_string()][..])
+        );
+        // A profile flag inside the question is a usage
+        // error, like every ask flag.
+        assert!(parse_ask_args(&[
+            "hello".to_string(),
+            "--profile".to_string(),
+            "research".to_string(),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn c1_resolve_selection_named_profile_is_a_closed_regime() {
+        // Two providers; the state pick names Beta and a
+        // state override dresses Alpha — a named profile
+        // naming Alpha must ignore both.
+        let providers = AiProviders::from_toml_str(TWO_PROVIDERS);
+        let mut slice = gev_ai::aistate::AiSlice::default();
+        slice.provider = Some("Beta".to_string());
+        slice.set_model("Alpha", "legacy-override");
+        let dir = std::env::temp_dir().join(format!(
+            "gev-c1-resolve-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("research.toml"),
+            "provider = \"Alpha\"\n",
+        )
+        .unwrap();
+        let sel = Selection {
+            profile: Some("research".to_string()),
+            ..Selection::NONE
+        };
+        let cfg = resolve_selection(&providers, &slice, &sel, &dir).unwrap();
+        assert_eq!(cfg.provider_name, "Alpha");
+        assert_eq!(cfg.model, "stub/alpha-1", "the state override is not read under a named profile");
+        assert_eq!(cfg.profile_name, "research");
+        // A missing named profile refuses (D4).
+        let sel = Selection {
+            profile: Some("ghost".to_string()),
+            ..Selection::NONE
+        };
+        assert!(resolve_selection(&providers, &slice, &sel, &dir).is_err());
+        // The assignment path resolves the same way.
+        slice.profile_cli = Some("research".to_string());
+        let cfg = resolve_selection(&providers, &slice, &Selection::NONE, &dir).unwrap();
+        assert_eq!(cfg.profile_name, "research");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -6578,8 +6813,9 @@ auth = \"none\"
         let sel = Selection {
             provider: Some("NeverExisted".to_string()),
             model: None,
+            profile: None,
         };
-        let err = resolve_selection(&providers, &slice, &sel)
+        let err = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles"))
             .expect_err("an unknown provider is an error, not a fallthrough");
         assert!(err.contains("NeverExisted"), "the error names it: {err}");
         // A name under a removal block resolves to
@@ -6596,8 +6832,9 @@ auth = \"none\"
         let sel = Selection {
             provider: Some("Beta".to_string()),
             model: None,
+            profile: None,
         };
-        let cfg = resolve_selection(&providers, &slice, &sel)
+        let cfg = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles"))
             .expect("a blocked name still resolves — to the stand-in");
         assert!(
             cfg.selection_block.is_some(),
@@ -7867,6 +8104,7 @@ auth = \"none\"
         let sel = Selection {
             provider: Some("Flow Beta".to_string()),
             model: Some("stub/beta-9".to_string()),
+            profile: None,
         };
         let mut prompt = ScriptedPrompt::new();
         let (code, answer) = flow_command(

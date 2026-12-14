@@ -1799,6 +1799,7 @@ fn request_from_turn(
         selection: Selection {
             provider: selection.provider.clone(),
             model: selection.model.clone(),
+            profile: selection.profile.clone(),
         },
         system_prompt: system_prompt.to_string(),
         question: turn.question.clone(),
@@ -2154,7 +2155,12 @@ fn resolve(root: &Path, request: &Request) -> Result<AiConfig, String> {
         gev_ai::aistate::load_from_path_checked(&root.join("state.toml")).map_err(|error| {
             format!("AI state could not be read reliably ({error}); nothing was sent")
         })?;
-    let cfg = crate::resolve_selection(&AiProviders::load_from(&ai), &slice, &request.selection)?;
+    let cfg = crate::resolve_selection(
+        &AiProviders::load_from(&ai),
+        &slice,
+        &request.selection,
+        &root.join("profiles"),
+    )?;
     if let Some(block) = &cfg.selection_block {
         return Err(format!(
             "the selected provider '{}' is blocked: {}",
