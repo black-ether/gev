@@ -782,3 +782,7 @@ gates, as with PG6.
 scope and untouched: C2 NEED toggle, BIOS interface, native tools,
 shell execution, PG7–PG10, gevh integration, merge into main.
 
+**CI.** Implementation head `1dc7923` was submitted as run
+**49275305417** (queued at close-out; not polled, per Flowork). The
+stage commits each submitted their own runs (stage 3: 49272736304,
+stage 4: 49273077338). This addendum commit changes no code.
