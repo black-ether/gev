@@ -42,10 +42,10 @@ use std::time::Instant;
 use super::ailog::{self, AiLogger, RequestEnd, RequestTrace, ResponseData, TargetInfo};
 use super::client::{
     parse_need, request_body_bytes, resolve_key_live, spawn_request_traced_with_facts, AiConfig,
-    AiEvent, RequestFacts,
+    AiEvent, Capabilities, RequestFacts,
     AuthMethod, ChatMessage, CredentialStore, KeyResolution, Need, Usage,
 };
-use super::context::{est_messages_tokens, system_content, HostPromptKind};
+use super::context::{est_messages_tokens, system_content_with, HostPromptKind};
 use super::retrieval::{fetch, HostDocument};
 
 /// The whole-request soft cap, in estimated tokens: a
@@ -432,6 +432,14 @@ pub struct Session {
     /// redispatch alike.
     cur_reasoning: String,
     cur_answer: String,
+    /// The active turn's capability snapshot (C2):
+    /// taken from the resolved config at `send`'s
+    /// commit and consulted by every NEED decision
+    /// and redispatch of that turn. A profile edit —
+    /// or even a `set_config` — landing mid-turn
+    /// cannot alter it; the next turn re-snapshots.
+    /// `None` between turns.
+    turn_capabilities: Option<Capabilities>,
     /// NEED fetch rounds spent on the current question.
     fetch_rounds: usize,
     /// The model has used its fetches and been told to
@@ -531,6 +539,7 @@ impl Session {
             request_facts: None,
             cur_reasoning: String::new(),
             cur_answer: String::new(),
+            turn_capabilities: None,
             fetch_rounds: 0,
             must_answer: false,
             cap_warned: false,
@@ -856,10 +865,22 @@ impl Session {
         if let Some(last) = messages.into_iter().last() {
             self.history.push(last);
         }
+        // The turn's capability snapshot (C2): from
+        // this commit on, the turn executes under
+        // exactly these capabilities, whatever edits
+        // land while it runs.
+        self.turn_capabilities = Some(cfg.capabilities);
         self.fetch_rounds = 0;
         self.must_answer = false;
         self.dispatch_with(dispatch_key);
         SendOutcome::Dispatched
+    }
+
+    /// The active turn's NEED capability, from its
+    /// snapshot (C2): enabled when no turn snapshot
+    /// stands (the legacy default).
+    fn turn_need_enabled(&self) -> bool {
+        self.turn_capabilities.map(|c| c.need).unwrap_or(true)
     }
 
     /// Redispatch within a turn (a NEED fetch round
@@ -925,7 +946,7 @@ impl Session {
                     content.clone()
                 }
             }
-            None => system_content(&cfg),
+            None => system_content_with(&cfg, self.turn_need_enabled()),
         };
         let mut messages = vec![ChatMessage::system(system)];
         messages.extend(self.history.iter().cloned());
@@ -944,6 +965,7 @@ impl Session {
                     logger: log,
                     turn_id: tid,
                     request_id: rid,
+                    need_enabled: self.turn_need_enabled(),
                 })
             }
             _ => None,
@@ -998,6 +1020,7 @@ impl Session {
         self.history.clear();
         self.cur_reasoning.clear();
         self.cur_answer.clear();
+        self.turn_capabilities = None;
         self.fetch_rounds = 0;
         self.must_answer = false;
         self.cap_warned = false;
@@ -1008,6 +1031,7 @@ impl Session {
     /// Session-internal since A5d.
     fn close_turn_cancelled(&mut self) {
         self.active_turn = None;
+        self.turn_capabilities = None;
         if let (Some(log), Some(tid)) = (self.log.clone(), self.log_turn.take()) {
             log.turn_end(tid, "cancelled");
         }
@@ -1150,6 +1174,7 @@ impl Session {
             PollEnd::Streaming => self.rx = Some(rx),
             PollEnd::Finished => {
                 self.cancel = None;
+                self.turn_capabilities = None;
                 self.finish_turn_log();
                 outcomes.push(Outcome::TurnEnded);
             }
@@ -1217,7 +1242,15 @@ impl Session {
             return PollEnd::Finished;
         }
         self.history.push(ChatMessage::assistant(text.clone()));
-        if !self.must_answer {
+        // C2 enforcement: the NEED interpretation runs
+        // only under the turn's enabled capability.
+        // Disabled, the reply — NEED-shaped or not —
+        // is ordinary response text: no retrieval, no
+        // redispatch, no fetch-budget consumption, no
+        // discarded/retained disposition; it falls
+        // through to the Final completion below with
+        // its exact text standing in history.
+        if self.turn_need_enabled() && !self.must_answer {
             if let Some(need) = parse_need(&text) {
                 if self.fetch_rounds < MAX_FETCH_ROUNDS {
                     // The reply was a request, not an

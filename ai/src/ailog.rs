@@ -440,7 +440,14 @@ pub struct ResponseData {
     /// The full reasoning text, when the provider
     /// streamed any.
     pub reasoning: String,
-    /// The raw `NEED:` line, when the reply was one.
+    /// The raw `NEED:` line, when the reply was one
+    /// AND the turn's NEED capability was enabled —
+    /// i.e. the line was an executed retrieval
+    /// request (C2). A reply containing NEED-shaped
+    /// text under a disabled capability is ordinary
+    /// answer text (**syntactic NEED text**, never
+    /// executed) and records `None` here; its full
+    /// text still stands in `content`.
     pub need_line: Option<String>,
     /// The stream ended early (cancelled, or an error
     /// mid-stream): the text is what arrived.
@@ -479,6 +486,17 @@ pub struct RequestTrace {
     pub logger: Arc<AiLogger>,
     pub turn_id: u64,
     pub request_id: u64,
+    /// The turn's effective NEED capability (C2): the
+    /// worker's request-end classification may record
+    /// a response's NEED line as an executed retrieval
+    /// request only when the capability was enabled
+    /// for the turn. With it disabled, NEED-shaped
+    /// text in a response is **syntactic NEED text**
+    /// — ordinary answer text — and is never recorded
+    /// as a retrieval request. Non-session spawn paths
+    /// construct traces with this enabled, preserving
+    /// the legacy classification.
+    pub need_enabled: bool,
 }
 
 /// One session's logger. All methods are best-effort
@@ -1024,6 +1042,7 @@ pub fn turn_effective_record(
         "provider": cfg.provider_name,
         "model": cfg.model,
         "context_policy": cfg.context_policy.as_str(),
+        "capabilities": { "need": cfg.capabilities.need },
         "system_prompt_extra_sha256": sha256_hex(cfg.system_prompt_extra.as_bytes()),
         "system_prompt_extra_chars": cfg.system_prompt_extra.chars().count(),
         "user_prompt_applied": user_prompt_applied,
@@ -1202,6 +1221,12 @@ mod tests {
             sha256_hex(b"secret sauce instructions")
         );
         assert_eq!(eff["user_prompt_applied"], true);
+        // C2: the effective NEED capability is part
+        // of the per-turn record.
+        assert_eq!(eff["capabilities"]["need"], true);
+        cfg.capabilities.need = false;
+        let effective = turn_effective_record(&cfg, crate::context::HostPromptKind::Cli, true);
+        assert_eq!(effective["capabilities"]["need"], false);
         assert!(
             !start.to_string().contains("secret sauce"),
             "the prompt text is not duplicated: {start}"

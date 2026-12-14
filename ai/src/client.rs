@@ -3354,7 +3354,16 @@ fn run_request(
 ) {
     let outcome = run_stream(cfg, key, body, tx, cancel, facts);
     if let Some(t) = trace {
-        let need_line = if outcome.error.is_none() && parse_need(&outcome.content).is_some() {
+        // C2 classification: a NEED line is recorded
+        // as an executed retrieval request only when
+        // the turn's NEED capability was enabled.
+        // Disabled, the same text is syntactic NEED
+        // text — an ordinary final answer — and no
+        // `need` is recorded for it.
+        let need_line = if outcome.error.is_none()
+            && t.need_enabled
+            && parse_need(&outcome.content).is_some()
+        {
             outcome
                 .content
                 .lines()
