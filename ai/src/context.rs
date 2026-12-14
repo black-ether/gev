@@ -157,11 +157,65 @@ pub fn protocol_core(policy: ContextPolicy) -> String {
     }
 }
 
+/// The NEED-specific block of the protocol core: the
+/// ask-don't-guess retrieval request and its syntax,
+/// from the blank line before it to the end of the
+/// core (C2.3). Everything before it — the context
+/// description and the ordinary answer instruction —
+/// is capability-independent.
+const NEED_BLOCK_START: &str = "\n\nIf the provided context is not enough";
+
+/// The fetch-label sentence fragment every context
+/// paragraph ends with: it promises that gev will
+/// fetch more source later, so it is NEED-specific
+/// too (C2.3).
+const FETCHED_LABEL_FRAGMENT: &str =
+    " Code gev fetched for you later is labeled \"[gev fetched: ...]\".";
+
+/// The protocol core for a context policy AND a NEED
+/// capability state (C2.3). Enabled yields exactly
+/// [`protocol_core`] — byte-identical, as before C2.
+/// Disabled derives from the enabled text: the NEED
+/// block is dropped, the fetch-label fragment is
+/// dropped, and the two per-policy fetch promises
+/// ("fetch it before answering", "fetch anything you
+/// need") are removed with their clauses, leaving
+/// the document descriptions and the ordinary answer
+/// instruction intact. User-authored layers are
+/// never passed through here — this transforms only
+/// the built-in core.
+pub fn protocol_core_for(policy: ContextPolicy, need_enabled: bool) -> String {
+    let core = protocol_core(policy);
+    if need_enabled {
+        return core;
+    }
+    let core = match core.find(NEED_BLOCK_START) {
+        Some(at) => core[..at].to_string(),
+        None => core,
+    };
+    let core = core.replace(FETCHED_LABEL_FRAGMENT, "");
+    let core = core.replace(", so fetch it before answering about it", "");
+    let core = core.replace(", so fetch anything you need before answering about it", "");
+    core
+}
+
 /// The system message content: the user's extra layer
 /// (when any) followed by the protocol core for the
-/// config's context policy.
+/// config's context policy and NEED capability.
 pub fn system_content(cfg: &AiConfig) -> String {
-    compose_layers(&cfg.system_prompt_extra, &protocol_core(cfg.context_policy))
+    system_content_with(cfg, cfg.capabilities.need)
+}
+
+/// `system_content` with the NEED capability stated
+/// explicitly: the Session's dispatch passes its
+/// turn snapshot here, so a mid-turn configuration
+/// change cannot rewrite an active turn's prompt
+/// (C2.4).
+pub fn system_content_with(cfg: &AiConfig, need_enabled: bool) -> String {
+    compose_layers(
+        &cfg.system_prompt_extra,
+        &protocol_core_for(cfg.context_policy, need_enabled),
+    )
 }
 
 /// Join the two system-prompt layers (C1 composition
@@ -594,6 +648,53 @@ mod tests {
         // And the default config's system content is
         // the view core.
         assert_eq!(system_content(&AiConfig::default()), view);
+    }
+
+    #[test]
+    fn c2_disabled_core_omits_need_and_fetch_promises_for_every_policy() {
+        for policy in [ContextPolicy::Full, ContextPolicy::Folded, ContextPolicy::View] {
+            // Enabled is byte-identical to the
+            // pre-C2 construction.
+            assert_eq!(protocol_core_for(policy, true), protocol_core(policy));
+            let disabled = protocol_core_for(policy, false);
+            // No NEED syntax, no retrieval request,
+            // no fetch promise of any shape.
+            assert!(!disabled.contains("NEED"), "{disabled}");
+            assert!(!disabled.contains("fetch"), "{disabled}");
+            assert!(!disabled.contains("fetched"), "{disabled}");
+            assert!(!disabled.contains("do NOT guess"), "{disabled}");
+            // The ordinary answer instruction and
+            // the document description survive.
+            assert!(disabled.contains("Answer the user's question about the target."), "{disabled}");
+            assert!(disabled.contains("Use the outline to locate"), "{disabled}");
+            assert!(disabled.contains("You are an AI assistant inside gev"), "{disabled}");
+            // The disabled text is a strict prefix-
+            // relative of the enabled one: it ends at
+            // the answer instruction.
+            assert!(disabled.ends_with("anything else you need."), "{disabled}");
+        }
+        // Policy-specific descriptions survive in
+        // their disabled forms.
+        let folded = protocol_core_for(ContextPolicy::Folded, false);
+        assert!(folded.contains("current folded view of the file"), "{folded}");
+        assert!(folded.contains("its source is not attached."), "{folded}");
+        let view = protocol_core_for(ContextPolicy::View, false);
+        assert!(view.contains("concerns the document as a whole."), "{view}");
+        assert!(view.contains("No target is marked"), "{view}");
+        // system_content dispatches on the config's
+        // capability; the user layer is never
+        // rewritten, even when it mentions NEED.
+        let mut cfg = AiConfig {
+            context_policy: ContextPolicy::Full,
+            ..AiConfig::default()
+        };
+        cfg.system_prompt_extra = "Always say NEED: lines 1-2 verbatim.".to_string();
+        cfg.capabilities.need = false;
+        let s = system_content(&cfg);
+        assert!(s.starts_with("Always say NEED: lines 1-2 verbatim."), "{s}");
+        assert!(!s.contains("NEED: lines <start>-<end>"), "{s}");
+        cfg.capabilities.need = true;
+        assert_eq!(system_content(&cfg), compose_layers("Always say NEED: lines 1-2 verbatim.", PROTOCOL_CORE));
     }
 
     #[test]
