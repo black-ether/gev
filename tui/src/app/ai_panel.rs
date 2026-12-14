@@ -1185,11 +1185,16 @@ impl Model {
     /// state only — resolution refuses through the
     /// blocked stand-in, never through the fallback.
     fn ai_load_profile(&mut self) {
+        // The editor passes no invocation name, so
+        // this cannot fail (validation applies to
+        // explicit names only); the assignment it
+        // returns is still validated at load below.
         let name = gev_ai::profile::active_profile_name(
             &self.state_ai,
             gev_ai::profile::Frontend::Editor,
             None,
-        );
+        )
+        .unwrap_or_else(|_| gev_ai::profile::DEFAULT_PROFILE.to_string());
         let loaded = match Self::profiles_dir() {
             Some(dir) => gev_ai::profile::load_profile(&dir, &name),
             None if name == gev_ai::profile::DEFAULT_PROFILE => {

@@ -24,6 +24,30 @@
 //! A profile file can never carry key material: the
 //! schema is a four-key whitelist, strictly validated
 //! (D7 — an unknown key makes the profile malformed).
+//!
+//! Containment (C1.3, as amended by the E1 corrective
+//! round): symlinks are not followed at all. The
+//! `profiles/` directory itself must be a real
+//! directory, and every profile file must be a real
+//! file directly inside it (validated against the
+//! canonical directory); a symlink in either place —
+//! including a Windows directory junction or other
+//! reparse-point redirection, which presents as a
+//! symlink to this check — is refused for reads,
+//! enumeration, creation, updates, copies and
+//! deletion alike. The one operation permitted on a
+//! symlinked profile *file* is removing the link
+//! itself, which never touches its target.
+//!
+//! Race limits, stated plainly: these checks are
+//! `lstat`-at-use. They defend against accidental
+//! escape and misconfiguration, not against a hostile
+//! local process with write access to the
+//! configuration root swapping entries between a
+//! check and its use (a TOCTOU window no userspace
+//! check of this shape closes). Cooperating gev
+//! processes are serialized by the persistence lock;
+//! that lock does not bind other writers.
 
 use std::path::{Path, PathBuf};
 
@@ -122,10 +146,12 @@ pub enum ProfileError {
     NotFound { name: String, path: PathBuf },
     /// The file exists but fails strict validation.
     Malformed { name: String, reason: String },
-    /// The file (or its directory) resolves through a
-    /// symlink to a target outside the profiles
-    /// directory (C1.3 containment).
-    Escapes { name: String },
+    /// The profile file, or the profiles directory
+    /// itself, is a symbolic link (or an equivalent
+    /// redirection). Symlinks are never followed
+    /// (C1.3 as amended): the entry is refused
+    /// wherever it stands, whatever it points at.
+    Symlink { name: String, path: PathBuf },
     /// A create named a profile that already exists.
     AlreadyExists { name: String },
     /// An underlying I/O or persistence failure.
@@ -149,9 +175,10 @@ impl std::fmt::Display for ProfileError {
             ProfileError::Malformed { name, reason } => {
                 write!(f, "profile '{name}' is malformed: {reason}")
             }
-            ProfileError::Escapes { name } => write!(
+            ProfileError::Symlink { name, path } => write!(
                 f,
-                "profile '{name}' resolves outside the profiles directory and was refused"
+                "profile '{name}' at {} is a symbolic link — symlinked profiles are not followed; replace the link with a regular file (or remove it with `gev profile rm {name}`)",
+                path.display()
             ),
             ProfileError::AlreadyExists { name } => {
                 write!(f, "profile '{name}' already exists")
@@ -222,15 +249,54 @@ pub fn profile_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.toml"))
 }
 
+/// The profiles directory must be a real directory:
+/// a symlinked (or otherwise redirected) `profiles/`
+/// is refused wherever it stands (C1.3 as amended).
+/// A *missing* directory is not an error here — each
+/// operation decides what absence means to it.
+fn guard_profiles_dir(dir: &Path) -> Result<(), ProfileError> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(ProfileError::Io(format!(
+                    "the profiles directory at {} is a symbolic link — symlinked profile directories are not followed; replace the link with a real directory",
+                    dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(ProfileError::Io(format!(
+                    "the profiles location at {} is not a directory",
+                    dir.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(ProfileError::Io(format!("profiles directory: {e}"))),
+    }
+}
+
+/// A plain-words statement of the profiles
+/// directory's containment problem, when it has one
+/// (for surfaces like `gev profile list` that report
+/// rather than refuse).
+pub fn profiles_dir_problem(dir: &Path) -> Option<String> {
+    guard_profiles_dir(dir).err().map(|e| e.to_string())
+}
+
 /// Resolve a named profile's file with containment
-/// (C1.3): the name is validated; when the file exists
-/// (including as a symlink), its canonical path must
-/// stay inside the canonical profiles directory.
+/// (C1.3 as amended): the name is validated, the
+/// directory passes [`guard_profiles_dir`], and the
+/// file itself must be a regular file — never a
+/// symlink — sitting directly inside the canonical
+/// profiles directory (the canonical configuration
+/// root's `profiles/` as resolved by the caller).
 pub fn resolve_profile_path(dir: &Path, name: &str) -> Result<PathBuf, ProfileError> {
     validate_profile_name(name)?;
     if name == DEFAULT_PROFILE {
         return Err(ProfileError::ReservedName);
     }
+    guard_profiles_dir(dir)?;
     let path = profile_path(dir, name);
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(meta) => meta,
@@ -242,15 +308,30 @@ pub fn resolve_profile_path(dir: &Path, name: &str) -> Result<PathBuf, ProfileEr
         }
         Err(e) => return Err(ProfileError::Io(format!("profile '{name}': {e}"))),
     };
-    let _ = meta;
+    if meta.file_type().is_symlink() {
+        return Err(ProfileError::Symlink {
+            name: name.to_string(),
+            path: path.clone(),
+        });
+    }
+    if !meta.is_file() {
+        return Err(ProfileError::Io(format!(
+            "profile '{name}' at {} is not a regular file",
+            path.display()
+        )));
+    }
+    // Anchor: the canonical file must sit directly in
+    // the canonical directory — no intermediate
+    // redirection survives this even where `lstat`
+    // shapes differ by platform.
     let canonical_dir = std::fs::canonicalize(dir)
         .map_err(|e| ProfileError::Io(format!("profiles directory: {e}")))?;
     let canonical_file = std::fs::canonicalize(&path)
         .map_err(|e| ProfileError::Io(format!("profile '{name}': {e}")))?;
-    if !canonical_file.starts_with(&canonical_dir) {
-        return Err(ProfileError::Escapes {
-            name: name.to_string(),
-        });
+    if canonical_file.parent() != Some(canonical_dir.as_path()) {
+        return Err(ProfileError::Io(format!(
+            "profile '{name}' does not resolve directly inside the profiles directory and was refused"
+        )));
     }
     Ok(path)
 }
@@ -352,12 +433,20 @@ impl ProfileEntry {
 }
 
 /// Enumerate profiles: the built-in first, then every
-/// grammatically named `*.toml` file in `dir`, sorted
-/// by name. Malformed files are reported as malformed
-/// entries, never silently omitted (D4). A missing
-/// directory enumerates as just the built-in.
+/// `*.toml` file in `dir`, sorted by name. Files that
+/// cannot stand as profiles — malformed contents, an
+/// invalid or reserved name, a `default.toml` trying
+/// to shadow the built-in, a symlink — are reported
+/// as malformed entries, never silently omitted (D4,
+/// E1). A missing directory enumerates as just the
+/// built-in; a symlinked directory is not followed
+/// and also enumerates as just the built-in (its
+/// problem is reported by [`profiles_dir_problem`]).
 pub fn list_profiles(dir: &Path) -> Vec<ProfileEntry> {
     let mut out = vec![ProfileEntry::Builtin];
+    if guard_profiles_dir(dir).is_err() {
+        return out;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return out;
     };
@@ -368,26 +457,31 @@ pub fn list_profiles(dir: &Path) -> Vec<ProfileEntry> {
             if path.extension().and_then(|x| x.to_str()) != Some("toml") {
                 return None;
             }
-            let stem = path.file_stem().and_then(|x| x.to_str())?.to_string();
-            if name_is_valid(&stem) && stem != DEFAULT_PROFILE {
-                Some(stem)
-            } else {
-                None
-            }
+            path.file_stem().and_then(|x| x.to_str()).map(str::to_string)
         })
         .collect();
     names.sort();
     names.dedup();
     for name in names {
+        if name == DEFAULT_PROFILE {
+            out.push(ProfileEntry::Malformed {
+                name,
+                reason: "a file named 'default.toml' cannot shadow the built-in default profile; rename or remove it".to_string(),
+            });
+            continue;
+        }
+        if let Err(e) = validate_profile_name(&name) {
+            out.push(ProfileEntry::Malformed {
+                name,
+                reason: e.to_string(),
+            });
+            continue;
+        }
         match load_profile(dir, &name) {
             Ok(p) => out.push(ProfileEntry::Valid(p)),
             Err(ProfileError::Malformed { reason, .. }) => {
                 out.push(ProfileEntry::Malformed { name, reason })
             }
-            Err(ProfileError::Escapes { .. }) => out.push(ProfileEntry::Malformed {
-                name,
-                reason: "the file resolves outside the profiles directory".to_string(),
-            }),
             Err(e) => out.push(ProfileEntry::Malformed {
                 name,
                 reason: e.to_string(),
@@ -509,8 +603,13 @@ pub fn create_profile_file(dir: &Path, name: &str, contents: &str) -> Result<Pat
     // Validate before writing: a created profile is
     // never born malformed.
     parse_profile(name, contents)?;
+    // The directory guard runs BEFORE any creation:
+    // `create_dir_all` on a symlinked directory
+    // would silently write through the link.
+    guard_profiles_dir(dir)?;
     std::fs::create_dir_all(dir)
         .map_err(|e| ProfileError::Io(format!("profiles directory: {e}")))?;
+    guard_profiles_dir(dir)?;
     let path = profile_path(dir, name);
     match persist::create_new_file(&path, contents.as_bytes()) {
         Ok(true) => Ok(path),
@@ -525,8 +624,50 @@ pub fn create_profile_file(dir: &Path, name: &str, contents: &str) -> Result<Pat
 /// refused; removing a missing profile is `NotFound`.
 /// Assignments or sessions naming the removed profile
 /// are NOT rewritten — they refuse at resolution (D4).
+///
+/// The removal runs under the profile's persistence
+/// lock, so a cooperating process's concurrent update
+/// cannot resurrect the file mid-removal. A symlinked
+/// entry is unlinked itself — the one operation
+/// permitted on it — and its target is never touched;
+/// a symlinked profiles *directory* still refuses.
 pub fn remove_profile(dir: &Path, name: &str) -> Result<(), ProfileError> {
-    let path = resolve_profile_path(dir, name)?;
+    validate_profile_name(name)?;
+    if name == DEFAULT_PROFILE {
+        return Err(ProfileError::ReservedName);
+    }
+    guard_profiles_dir(dir)?;
+    let path = profile_path(dir, name);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ProfileError::NotFound {
+                name: name.to_string(),
+                path,
+            })
+        }
+        Err(e) => return Err(ProfileError::Io(format!("profile '{name}': {e}"))),
+    };
+    let _guard = persist::acquire_lock_guard(&path, TransactOpts::default().deadline)
+        .map_err(|e| ProfileError::Io(format!("profile '{name}': {e}")))?;
+    // Re-check under the lock: what is removed is what
+    // stands now, not what stood before it.
+    match std::fs::symlink_metadata(&path) {
+        Ok(now) => {
+            if now.file_type() != meta.file_type() {
+                return Err(ProfileError::Io(format!(
+                    "profile '{name}' changed while it was being removed; nothing was removed"
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ProfileError::NotFound {
+                name: name.to_string(),
+                path,
+            })
+        }
+        Err(e) => return Err(ProfileError::Io(format!("profile '{name}': {e}"))),
+    }
     std::fs::remove_file(&path)
         .map_err(|e| ProfileError::Io(format!("profile '{name}': {e}")))
 }
@@ -581,13 +722,22 @@ pub fn update_profile(
     }
 }
 
-/// The span edit underneath [`update_profile`]: flat
-/// top-level scalar replacement over a profile file.
-/// A profile file has no tables (the schema forbids
-/// them), so each field occupies one logical value
-/// span: a single line, or a multi-line basic string
-/// (`"""..."""`) for `system_prompt_extra`. Everything
-/// outside the touched spans is preserved byte-for-byte.
+/// The span edit underneath [`update_profile`]:
+/// syntax-aware top-level scalar replacement over a
+/// profile file. The scanner below tokenizes TOML
+/// properly — every string form (basic, literal, and
+/// both multiline forms, with escapes), quoted keys,
+/// comments, and nested array/inline-table values —
+/// so a field is identified by the grammar, never by
+/// line shape: text inside a string value is never
+/// mistaken for a field, and a field's value span
+/// ends where the value ends (a trailing comment on
+/// the line is outside the span and survives a
+/// replacement). A profile file has no tables (the
+/// schema forbids them); scanning stops at the first
+/// table header, below which no top-level field can
+/// stand. Everything outside the touched spans is
+/// preserved byte-for-byte.
 pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
     let mut out = text.to_string();
     let basic = crate::statefile::basic_string;
@@ -610,24 +760,37 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
     out
 }
 
+/// One located top-level assignment: the line it
+/// starts on and its value's exact byte span.
+struct AssignmentSpan {
+    line_start: usize,
+    value_start: usize,
+    value_end: usize,
+}
+
 /// Set (or, with `None`, remove) one top-level scalar
-/// in profile text, replacing its existing value span
-/// or appending a new line at the end of the file.
+/// in profile text, replacing exactly its value span
+/// (key spelling, spacing and any trailing comment
+/// survive), removing its whole logical line(s), or
+/// appending a new line at the end of the file.
 fn set_scalar_span(text: &mut String, key: &str, rendered: Option<String>) {
-    if let Some((start, end)) = scalar_span(text, key) {
+    if let Some(span) = find_assignment(text, key) {
         match rendered {
             Some(value) => {
-                let line = format!("{key} = {value}");
-                text.replace_range(start..end, &line);
+                text.replace_range(span.value_start..span.value_end, &value);
             }
             None => {
-                // Remove the whole span plus its line
-                // ending, when one follows.
-                let mut end = end;
-                if text[end..].starts_with('\n') {
+                // Remove from the line's start through
+                // the end of the line the value ends
+                // on, newline included.
+                let mut end = span.value_end;
+                while end < text.len() && !text[end..].starts_with('\n') {
                     end += 1;
                 }
-                text.replace_range(start..end, "");
+                if end < text.len() {
+                    end += 1;
+                }
+                text.replace_range(span.line_start..end, "");
             }
         }
     } else if let Some(value) = rendered {
@@ -638,63 +801,235 @@ fn set_scalar_span(text: &mut String, key: &str, rendered: Option<String>) {
     }
 }
 
-/// Locate one top-level `key = value` span (byte range
-/// of the whole logical line(s), excluding the trailing
-/// newline). Tracks multi-line basic strings so a
-/// `"""` block belonging to another key is never
-/// mistaken for content lines.
-fn scalar_span(text: &str, key: &str) -> Option<(usize, usize)> {
-    let mut offset = 0usize;
-    let mut in_multiline = false;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if in_multiline {
-            if trimmed.contains("\"\"\"") {
-                in_multiline = false;
+/// Skip spaces and tabs (never newlines).
+fn skip_inline_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
+        pos += 1;
+    }
+    pos
+}
+
+/// The end of a string token starting at `pos`
+/// (which must be at a quote). Handles basic and
+/// literal strings, single-line and multiline, with
+/// escapes in the basic forms. Returns the offset
+/// one past the closing quote(s); an unterminated
+/// string runs to the end of the text (the file is
+/// invalid TOML — callers validate before editing,
+/// so this is only a defensive bound).
+fn string_end(bytes: &[u8], pos: usize) -> usize {
+    let quote = bytes[pos];
+    let multiline = bytes[pos..].starts_with(&[quote, quote, quote]);
+    if multiline {
+        let mut i = pos + 3;
+        while i < bytes.len() {
+            if quote == b'"' && bytes[i] == b'\\' {
+                i += 2;
+                continue;
             }
-            offset += line.len();
-            continue;
+            if bytes[i] == quote {
+                // A run of quotes: 1–2 are content,
+                // 3 close the string (a run of 4–5
+                // is trailing content quotes plus
+                // the closer).
+                let mut run = 0;
+                while i + run < bytes.len() && bytes[i + run] == quote {
+                    run += 1;
+                }
+                if run >= 3 {
+                    return i + run;
+                }
+                i += run;
+                continue;
+            }
+            i += 1;
         }
-        if trimmed.starts_with('#') || trimmed.is_empty() {
-            offset += line.len();
-            continue;
+        bytes.len()
+    } else {
+        let mut i = pos + 1;
+        while i < bytes.len() {
+            if quote == b'"' && bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == quote {
+                return i + 1;
+            }
+            if bytes[i] == b'\n' {
+                return i;
+            }
+            i += 1;
         }
-        if trimmed.starts_with("\"\"\"") && trimmed.matches("\"\"\"").count() == 1 {
-            in_multiline = true;
-            offset += line.len();
-            continue;
-        }
-        // A top-level assignment for our key?
-        if let Some(eq) = trimmed.find('=') {
-            let lhs = trimmed[..eq].trim();
-            if lhs == key {
-                let line_start = offset;
-                let value_part = trimmed[eq + 1..].trim_start();
-                if value_part.starts_with("\"\"\"") && value_part.matches("\"\"\"").count() == 1 {
-                    // Multi-line value: the span runs to
-                    // the line holding the closing quotes.
-                    let mut end = offset + line.len();
-                    let rest = &text[end..];
-                    for extra in rest.split_inclusive('\n') {
-                        end += extra.len();
-                        if extra.contains("\"\"\"") {
-                            break;
+        bytes.len()
+    }
+}
+
+/// The end of a TOML value starting at `pos`.
+/// Strings use [`string_end`]; arrays and inline
+/// tables balance with string/comment awareness;
+/// any other scalar runs to the end of its line,
+/// trimmed of trailing whitespace and comment.
+fn value_end(bytes: &[u8], pos: usize) -> usize {
+    if pos >= bytes.len() {
+        return pos;
+    }
+    match bytes[pos] {
+        b'"' | b'\'' => string_end(bytes, pos),
+        b'[' | b'{' => {
+            let open = bytes[pos];
+            let close = if open == b'[' { b']' } else { b'}' };
+            let mut depth = 0usize;
+            let mut i = pos;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'"' | b'\'' => {
+                        i = string_end(bytes, i);
+                        continue;
+                    }
+                    b'#' => {
+                        while i < bytes.len() && bytes[i] != b'\n' {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    c if c == open => depth += 1,
+                    c if c == close => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return i + 1;
                         }
                     }
-                    let end = end - usize::from(text[..end].ends_with('\n'));
-                    return Some((line_start, end));
+                    _ => {}
                 }
-                let end = offset + line.len() - usize::from(line.ends_with('\n'));
-                return Some((line_start, end));
+                i += 1;
             }
-            // Another key whose value is a multi-line
-            // string: skip its body.
-            let value_part = trimmed[eq + 1..].trim_start();
-            if value_part.starts_with("\"\"\"") && value_part.matches("\"\"\"").count() == 1 {
-                in_multiline = true;
+            bytes.len()
+        }
+        _ => {
+            let mut end = pos;
+            while end < bytes.len() && bytes[end] != b'\n' && bytes[end] != b'#' {
+                end += 1;
+            }
+            while end > pos && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t' || bytes[end - 1] == b'\r') {
+                end -= 1;
+            }
+            end
+        }
+    }
+}
+
+/// Parse the key starting at `pos`: a bare key, a
+/// basic-string key, or a literal-string key.
+/// Returns the key's value (unescaped for the basic
+/// form, best-effort) and the offset just past it.
+fn parse_key(bytes: &[u8], pos: usize) -> Option<(String, usize)> {
+    match *bytes.get(pos)? {
+        b'"' => {
+            let end = string_end(bytes, pos);
+            let raw = std::str::from_utf8(&bytes[pos + 1..end.saturating_sub(1)]).ok()?;
+            // Keys in practice are plain identifiers;
+            // unescape only the two sequences that
+            // can appear in one.
+            let value = raw.replace("\\\"", "\"").replace("\\\\", "\\");
+            Some((value, end))
+        }
+        b'\'' => {
+            let end = string_end(bytes, pos);
+            let raw = std::str::from_utf8(&bytes[pos + 1..end.saturating_sub(1)]).ok()?;
+            Some((raw.to_string(), end))
+        }
+        _ => {
+            let mut end = pos;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
+            {
+                end += 1;
+            }
+            if end == pos {
+                return None;
+            }
+            Some((String::from_utf8_lossy(&bytes[pos..end]).into_owned(), end))
+        }
+    }
+}
+
+/// Locate the top-level assignment for `key`, if one
+/// stands in `text`. Statements are walked with the
+/// tokenizer: comments and blank lines are skipped,
+/// every value is skipped by [`value_end`] (so string
+/// contents are never mistaken for statements), and
+/// the walk stops at the first table header.
+fn find_assignment(text: &str, key: &str) -> Option<AssignmentSpan> {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        // Start of a logical line.
+        let line_start = pos;
+        let mut i = skip_inline_ws(bytes, pos);
+        match bytes.get(i) {
+            None => break,
+            Some(b'\n') => {
+                pos = i + 1;
+                continue;
+            }
+            Some(b'#') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                pos = i + usize::from(i < bytes.len());
+                continue;
+            }
+            // A table header ends the top-level space.
+            Some(b'[') => return None,
+            _ => {}
+        }
+        let Some((found, after_key)) = parse_key(bytes, i) else {
+            // Not a recognizable statement: skip the
+            // line defensively.
+            let mut j = i;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                j += 1;
+            }
+            pos = j + usize::from(j < bytes.len());
+            continue;
+        };
+        i = skip_inline_ws(bytes, after_key);
+        // A dotted key names a nested table, never a
+        // top-level field: skip its value whole.
+        let dotted = bytes.get(i) == Some(&b'.');
+        if dotted {
+            while bytes.get(i) == Some(&b'.') {
+                let seg_start = skip_inline_ws(bytes, i + 1);
+                let Some((_, seg_end)) = parse_key(bytes, seg_start) else {
+                    break;
+                };
+                i = skip_inline_ws(bytes, seg_end);
             }
         }
-        offset += line.len();
+        if bytes.get(i) != Some(&b'=') {
+            // Not an assignment: skip the line.
+            let mut j = i;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                j += 1;
+            }
+            pos = j + usize::from(j < bytes.len());
+            continue;
+        }
+        let value_start = skip_inline_ws(bytes, i + 1);
+        let vend = value_end(bytes, value_start);
+        if !dotted && found == key {
+            return Some(AssignmentSpan {
+                line_start,
+                value_start,
+                value_end: vend,
+            });
+        }
+        // Continue at the next line after this value.
+        let mut j = vend;
+        while j < bytes.len() && bytes[j] != b'\n' {
+            j += 1;
+        }
+        pos = j + usize::from(j < bytes.len());
     }
     None
 }
@@ -714,18 +1049,46 @@ pub fn record_selection(
     provider: &str,
     model: Option<&str>,
 ) -> Result<Profile, ProfileError> {
-    let current = load_profile(dir, name)?;
-    let provider_changed = current.provider.as_deref() != Some(provider);
-    let changes = ProfileChanges {
-        provider: Some(Some(provider.to_string())),
-        model: match model {
-            Some(m) => Some(Some(m.to_string())),
-            None if provider_changed => Some(None),
-            None => None,
+    let path = resolve_profile_path(dir, name)?;
+    let name_owned = name.to_string();
+    let provider_owned = provider.to_string();
+    let model_owned = model.map(str::to_string);
+    // The whole decision — including whether the
+    // provider changed, which decides the model's
+    // fate — is computed from the file's contents
+    // INSIDE the transaction, under its lock (E1:
+    // deciding from a load taken before the lock let
+    // a concurrent edit be silently overridden).
+    let outcome = persist::transact(
+        &path,
+        &TransactOpts::default(),
+        |current: Option<&str>| -> Result<Option<String>, ProfileError> {
+            let text = current.ok_or_else(|| ProfileError::NotFound {
+                name: name_owned.clone(),
+                path: path.clone(),
+            })?;
+            let current_profile = parse_profile(&name_owned, text)?;
+            let provider_changed = current_profile.provider.as_deref()
+                != Some(provider_owned.as_str());
+            let changes = ProfileChanges {
+                provider: Some(Some(provider_owned.clone())),
+                model: match &model_owned {
+                    Some(m) => Some(Some(m.clone())),
+                    None if provider_changed => Some(None),
+                    None => None,
+                },
+                ..ProfileChanges::default()
+            };
+            let edited = edit_profile_text(text, &changes);
+            parse_profile(&name_owned, &edited)?;
+            Ok(Some(edited))
         },
-        ..ProfileChanges::default()
-    };
-    update_profile(dir, name, &changes)
+    );
+    match outcome {
+        Ok(_) => load_profile(dir, name),
+        Err(persist::PersistError::Aborted(e)) => Err(e),
+        Err(e) => Err(ProfileError::Io(format!("profile '{name}': {e}"))),
+    }
 }
 
 /// This frontend's remembered assignment, when the
@@ -741,18 +1104,26 @@ pub fn assignment(slice: &AiSlice, frontend: Frontend) -> Option<&str> {
 /// §3.2 order: per-invocation selection, then the
 /// remembered assignment, then the frontend default
 /// (`default`).
+///
+/// An explicit invocation name is taken EXACTLY as
+/// given (E1 ruling): empty, whitespace-padded or
+/// otherwise invalid names refuse — they are never
+/// trimmed or normalized into a different selection,
+/// and an empty name never silently falls through to
+/// the assignment.
 pub fn active_profile_name(
     slice: &AiSlice,
     frontend: Frontend,
     invocation: Option<&str>,
-) -> String {
-    if let Some(name) = invocation.map(str::trim).filter(|s| !s.is_empty()) {
-        return name.to_string();
+) -> Result<String, ProfileError> {
+    if let Some(name) = invocation {
+        validate_profile_name(name)?;
+        return Ok(name.to_string());
     }
     if let Some(name) = assignment(slice, frontend) {
-        return name.to_string();
+        return Ok(name.to_string());
     }
-    DEFAULT_PROFILE.to_string()
+    Ok(DEFAULT_PROFILE.to_string())
 }
 
 /// Resolve the effective configuration under a
@@ -1012,10 +1383,10 @@ mod tests {
         let out = edit_profile_text(text, &changes);
         assert!(out.contains("# my note"), "{out}");
         assert!(out.contains("# another"), "{out}");
-        // The provider line is replaced (its trailing
-        // comment belongs to the replaced span's line in
-        // this writer's rule: the whole line is the span).
-        assert!(out.contains("provider = \"Beta\""), "{out}");
+        // Only the value span is replaced: the
+        // trailing comment on the edited line is
+        // outside the span and survives (E1/B4).
+        assert!(out.contains("provider = \"Beta\" # keep me"), "{out}");
         assert!(out.contains("context_policy = \"view\""), "{out}");
         // Clearing removes the line; appending adds one.
         let changes = ProfileChanges {
@@ -1041,6 +1412,177 @@ mod tests {
         assert!(out.contains("context_policy = \"full\""), "{out}");
         let parsed = parse_profile("x", &out).unwrap();
         assert_eq!(parsed.system_prompt_extra.as_deref(), Some("short"));
+    }
+
+    // ---- E1 corrective round: B4/B5 reproductions
+    // (Hana §11.2), retained as regression tests.
+
+    #[test]
+    fn e1_b4_literal_multiline_prompt_is_not_a_field() {
+        // A literal multiline prompt CONTAINING a
+        // provider-shaped line: switching the provider
+        // must change the real provider, clear the
+        // model, and leave the prompt byte-identical.
+        let text = "provider = \"Alpha\"\nmodel = \"m1\"\nsystem_prompt_extra = '''\nprovider = \"Gamma\"\nbe helpful\n'''\n";
+        let changes = ProfileChanges {
+            provider: Some(Some("Beta".to_string())),
+            model: Some(None),
+            ..ProfileChanges::default()
+        };
+        let out = edit_profile_text(text, &changes);
+        let parsed = parse_profile("x", &out).unwrap();
+        assert_eq!(parsed.provider.as_deref(), Some("Beta"), "{out}");
+        assert_eq!(parsed.model, None, "{out}");
+        assert_eq!(
+            parsed.system_prompt_extra.as_deref(),
+            // TOML strips the newline right after the
+            // opening ''' — the rest is byte-exact.
+            Some("provider = \"Gamma\"\nbe helpful\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn e1_b4_quoted_keys_and_trailing_comments() {
+        // Quoted keys are valid TOML: the edit must
+        // find them (no duplicate key appended), and a
+        // trailing comment on the edited line survives.
+        let text = "\"provider\" = \"Alpha\" # the chosen one\n'model' = \"m1\"\n";
+        let changes = ProfileChanges {
+            provider: Some(Some("Beta".to_string())),
+            model: Some(None),
+            ..ProfileChanges::default()
+        };
+        let out = edit_profile_text(text, &changes);
+        let parsed = parse_profile("x", &out).unwrap();
+        assert_eq!(parsed.provider.as_deref(), Some("Beta"), "{out}");
+        assert_eq!(parsed.model, None, "{out}");
+        assert!(out.contains("# the chosen one"), "{out}");
+        assert_eq!(out.matches("provider").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn e1_b4_multiline_values_replace_and_clear() {
+        // Replacing a basic multiline value and
+        // clearing a literal multiline value: spans
+        // cover exactly the value, neighbours intact.
+        let text = "system_prompt_extra = \"\"\"\nfirst\nsecond\n\"\"\"\nprovider = \"Alpha\"\ncontext_policy = \"full\"\n";
+        let changes = ProfileChanges {
+            system_prompt_extra: Some(Some("short".to_string())),
+            ..ProfileChanges::default()
+        };
+        let out = edit_profile_text(text, &changes);
+        let parsed = parse_profile("x", &out).unwrap();
+        assert_eq!(parsed.system_prompt_extra.as_deref(), Some("short"), "{out}");
+        assert_eq!(parsed.provider.as_deref(), Some("Alpha"), "{out}");
+        let text2 = "provider = \"Alpha\"\nsystem_prompt_extra = '''\nkeep? no\n'''\nmodel = \"m\"\n";
+        let changes = ProfileChanges {
+            system_prompt_extra: Some(None),
+            ..ProfileChanges::default()
+        };
+        let out = edit_profile_text(text2, &changes);
+        let parsed = parse_profile("x", &out).unwrap();
+        assert_eq!(parsed.system_prompt_extra, None, "{out}");
+        assert_eq!(parsed.provider.as_deref(), Some("Alpha"), "{out}");
+        assert_eq!(parsed.model.as_deref(), Some("m"), "{out}");
+    }
+
+    #[test]
+    fn e1_b5_symlinked_profiles_dir_is_refused() {
+        let base = std::env::temp_dir().join(format!("gev-e1-b5-{}", std::process::id()));
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("ext.toml"),
+            "provider = \"Alpha\"\nsystem_prompt_extra = \"external\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("profiles")).unwrap();
+        #[cfg(not(unix))]
+        {
+            let _ = &outside;
+            return;
+        }
+        let dir = root.join("profiles");
+        // Reads do not follow the symlinked directory.
+        assert!(load_profile(&dir, "ext").is_err());
+        // Creation does not write through it.
+        let profile = Profile {
+            name: "newone".to_string(),
+            ..Profile::default()
+        };
+        assert!(create_profile_file(&dir, "newone", &render_profile(&profile, None)).is_err());
+        assert!(!outside.join("newone.toml").exists());
+        // Enumeration does not surface the external file.
+        let entries = list_profiles(&dir);
+        assert!(entries.iter().all(|e| e.name() != "ext"));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn e1_b5_symlinked_profile_file_is_refused_and_removable() {
+        let base = std::env::temp_dir().join(format!("gev-e1-b5f-{}", std::process::id()));
+        let dir = base.join("profiles");
+        let elsewhere = base.join("elsewhere.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&elsewhere, "provider = \"Alpha\"\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&elsewhere, dir.join("linked.toml")).unwrap();
+        #[cfg(not(unix))]
+        return;
+        // A symlinked profile file is refused even
+        // when its target sits inside the tree.
+        assert!(load_profile(&dir, "linked").is_err());
+        // Removal unlinks the entry itself; the
+        // target is untouched.
+        remove_profile(&dir, "linked").unwrap();
+        assert!(!dir.join("linked.toml").exists());
+        assert!(elsewhere.exists());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn e1_enumeration_surfaces_reserved_and_builtin_files() {
+        let dir = std::env::temp_dir().join(format!("gev-e1-enum-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("con.toml"), "provider = \"Alpha\"\n").unwrap();
+        std::fs::write(dir.join("default.toml"), "provider = \"Alpha\"\n").unwrap();
+        let entries = list_profiles(&dir);
+        assert!(
+            entries.iter().any(|e| matches!(e, ProfileEntry::Malformed { name, .. } if name == "con")),
+            "{entries:?}"
+        );
+        assert!(
+            entries.iter().any(|e| matches!(e, ProfileEntry::Malformed { name, .. } if name == "default")),
+            "{entries:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn e1_explicit_names_are_never_normalized() {
+        let mut slice = AiSlice::default();
+        slice.profile_cli = Some("research".to_string());
+        // Assignment governs when no explicit name.
+        assert_eq!(
+            active_profile_name(&slice, Frontend::Cli, None).unwrap(),
+            "research"
+        );
+        // An exact explicit name wins.
+        assert_eq!(
+            active_profile_name(&slice, Frontend::Cli, Some("other")).unwrap(),
+            "other"
+        );
+        // Empty and whitespace-padded explicit names
+        // refuse — never trimmed into a selection,
+        // never a silent fall-through to the
+        // assignment.
+        assert!(active_profile_name(&slice, Frontend::Cli, Some("")).is_err());
+        assert!(active_profile_name(&slice, Frontend::Cli, Some(" research ")).is_err());
+        assert!(active_profile_name(&slice, Frontend::Cli, Some(" ")).is_err());
     }
 
     #[test]

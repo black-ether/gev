@@ -2087,11 +2087,17 @@ fn model_use(
     // block lift: an explicit selection of a blocked
     // name lifts its removal block (the block list is
     // shared safety state, not a selection).
-    let active = gev_ai::profile::active_profile_name(
+    let active = match gev_ai::profile::active_profile_name(
         &slice,
         gev_ai::profile::Frontend::Cli,
         None,
-    );
+    ) {
+        Ok(name) => name,
+        Err(e) => {
+            prompt.note(&format!("gev: {e}"));
+            return 1;
+        }
+    };
     if active != gev_ai::profile::DEFAULT_PROFILE {
         let profiles_dir = ai_path
             .parent()
@@ -2101,26 +2107,43 @@ fn model_use(
             prompt.note(&format!("gev: {e}"));
             return 1;
         }
-        let lifted = slice.blocked.iter().any(|b| b.name == name);
-        if lifted {
-            let remaining: Vec<gev_ai::aistate::BlockedSelection> = slice
-                .blocked
-                .iter()
-                .filter(|b| b.name != name)
-                .cloned()
-                .collect();
-            let ops = [gev_ai::aistate::AiStateOp::SetAiBlocked(remaining)];
-            if let Err(e) = gev_ai::aistate::transact_state(
-                state_path,
-                &gev_ai::persist::TransactOpts::default(),
-                &ops,
-            ) {
+        // The lift is computed from the slice INSIDE
+        // the state transaction (E1): deciding from
+        // this caller's earlier load could resurrect
+        // blocks another process recorded meanwhile,
+        // or drop ones it lifted.
+        let name_owned = name.to_string();
+        let lifted = match gev_ai::aistate::transact_state_with(
+            state_path,
+            &gev_ai::persist::TransactOpts::default(),
+            |fresh| {
+                let remaining: Vec<gev_ai::aistate::BlockedSelection> = fresh
+                    .blocked
+                    .iter()
+                    .filter(|b| b.name != name_owned)
+                    .cloned()
+                    .collect();
+                let lifted = remaining.len() != fresh.blocked.len();
+                let ops = if lifted {
+                    vec![gev_ai::aistate::AiStateOp::SetAiBlocked(remaining)]
+                } else {
+                    Vec::new()
+                };
+                Ok::<_, std::convert::Infallible>((ops, lifted))
+            },
+        ) {
+            Ok((_, lifted)) => lifted,
+            Err(e) => {
+                let detail = match e {
+                    gev_ai::aistate::StateTxError::Failed(e) => e.to_string(),
+                    gev_ai::aistate::StateTxError::Aborted(never) => match never {},
+                };
                 prompt.note(&format!(
-                    "gev: the removal block against '{name}' could not be lifted: {e}"
+                    "gev: the removal block against '{name}' could not be lifted: {detail}"
                 ));
                 return 1;
             }
-        }
+        };
         return match gev_ai::profile::record_selection(&profiles_dir, &active, name, model) {
             Ok(_) => {
                 if lifted {
@@ -4976,7 +4999,8 @@ fn resolve_selection(
         slice,
         gev_ai::profile::Frontend::Cli,
         sel.profile.as_deref(),
-    );
+    )
+    .map_err(|e| e.to_string())?;
     let profile = gev_ai::profile::load_profile(profiles_dir, &profile_name)
         .map_err(|e| e.to_string())?;
     if !profile.is_default() {
