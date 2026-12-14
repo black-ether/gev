@@ -9746,6 +9746,62 @@ fn e2_n1_fixture(tag: &str, url: &str) -> (ConfigHome, Model, std::path::PathBuf
 }
 
 #[test]
+fn e2_pending_pick_that_became_invalid_refuses_at_the_gate() {
+    // E2 (§13.5): a session-only pick (pending
+    // override) whose provider has since become
+    // BLOCKED must not be silently consumed while
+    // the turn sends under the profile's provider —
+    // the gate refuses and names the dropped pick.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["one"]), ai_sse(&["two"])]);
+    let (home, mut m, state_path) = a7f2_panel(
+        "e2-pending-pick",
+        &a8d_toml(&url),
+        "profile_editor = \"research\"\n",
+    );
+    let profiles = home.config_dir().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("research.toml"),
+        "provider = \"Alpha\"\nsystem_prompt_extra = \"research prompt\"\n",
+    )
+    .unwrap();
+    let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
+    m.open_ai_panel();
+    a8d_send(&mut m);
+    ai_wait_idle(&mut m);
+    {
+        let seen = lock_unpoisoned(&bodies);
+        assert_eq!(seen.len(), 1, "the first send dispatched");
+    }
+    // A session-only pick of Beta stands for the
+    // next turn — but Beta is then blocked by
+    // another process (the block lands in the state
+    // file the gate re-reads).
+    m.ai.pending_override = Some(("Beta".to_string(), Some("b-1".to_string())));
+    std::fs::write(
+        &state_path,
+        "profile_editor = \"research\"\n\n[[ai_blocked]]\nname = \"Beta\"\nreason = \"provider \\\"Beta\\\" was removed\"\n",
+    )
+    .unwrap();
+    a8d_send(&mut m);
+    ai_wait_idle(&mut m);
+    let seen = lock_unpoisoned(&bodies);
+    assert_eq!(
+        seen.len(),
+        1,
+        "nothing was dispatched under another provider: the invalid pick refuses the turn"
+    );
+    let notices = ai_notices(&m);
+    assert!(
+        notices.iter().any(|n| n.contains("Beta")),
+        "the refusal names the dropped pick: {notices:?}"
+    );
+    drop(m);
+    drop(home);
+}
+
+#[test]
 fn e2_n1_reset_releases_the_profile_binding() {
     // E2/N1: the binding is conversation-lifetime.
     // A plain reopen preserves it (the E1 guarantee);

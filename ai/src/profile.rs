@@ -1840,6 +1840,66 @@ mod tests {
         std::fs::remove_dir_all(&base).ok();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn e2_b5_windows_junction_profiles_dir_is_refused() {
+        // E2 (§13.6): the Unix symlink tests above
+        // early-return off-Unix, so Windows directory
+        // redirections were never natively verified.
+        // A junction (`mklink /J`, no administrator
+        // needed) standing in for the profiles dir
+        // must be refused exactly as a symlinked dir
+        // is: reads do not follow it, creation does
+        // not write through it, enumeration does not
+        // surface its target's files. Runs in the CI
+        // Windows leg.
+        let base = std::env::temp_dir().join(format!("gev-e2-b5w-{}", std::process::id()));
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("ext.toml"),
+            "provider = \"Alpha\"\nsystem_prompt_extra = \"external\"\n",
+        )
+        .unwrap();
+        let link = root.join("profiles");
+        let output = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .output()
+            .expect("mklink runs");
+        assert!(
+            output.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let dir = root.join("profiles");
+        assert!(
+            profiles_dir_problem(&dir).is_some(),
+            "the junctioned profiles dir is reported as a problem"
+        );
+        assert!(load_profile(&dir, "ext").is_err());
+        let profile = Profile {
+            name: "newone".to_string(),
+            ..Profile::default()
+        };
+        assert!(create_profile_file(&dir, "newone", &render_profile(&profile, None)).is_err());
+        assert!(!outside.join("newone.toml").exists());
+        let entries = list_profiles(&dir);
+        assert!(entries.iter().all(|e| e.name() != "ext"));
+        // Removing the junction itself does not touch
+        // its target.
+        std::fs::remove_dir(&link).unwrap();
+        assert!(outside.join("ext.toml").exists());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
     #[test]
     fn e1_b5_symlinked_profile_file_is_refused_and_removable() {
         let base = std::env::temp_dir().join(format!("gev-e1-b5f-{}", std::process::id()));

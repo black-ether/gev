@@ -3417,9 +3417,17 @@ impl Model {
             self.ai.session.set_config(fresh_cfg.clone());
             // A pending session-only pick applies to
             // exactly this turn, over the adopted
-            // resolution, and is then consumed.
+            // resolution, and is then consumed. E2:
+            // a pick that has since become invalid —
+            // its provider blocked or undefined in the
+            // fresh state — REFUSES the turn and is
+            // named in the notice; it is never
+            // silently dropped while the turn sends
+            // under the profile's provider instead
+            // (that dispatched a question the user
+            // believed was going elsewhere).
             if let Some((pname, pmodel)) = self.ai.pending_override.take() {
-                if let Ok(cfg) = gev_ai::profile::apply_profile_overrides(
+                match gev_ai::profile::apply_profile_overrides(
                     &parsed,
                     &fresh_slice,
                     &fresh_profile,
@@ -3427,8 +3435,30 @@ impl Model {
                     Some(&pname),
                     pmodel.as_deref(),
                 ) {
-                    if cfg.selection_block.is_none() {
+                    Ok(cfg) if cfg.selection_block.is_none() => {
                         self.ai.session.set_config(cfg);
+                    }
+                    Ok(cfg) => {
+                        let reason = cfg
+                            .selection_block
+                            .map(|b| b.reason)
+                            .unwrap_or_else(|| "it is no longer selectable".to_string());
+                        self.ai_notice(format!(
+                            "the session-only pick of {pname} for this ask is no longer \
+                             valid ({reason}) — this send was refused and nothing was \
+                             sent; the pick is dropped, and the profile's own \
+                             selection stands for the next ask"
+                        ));
+                        return false;
+                    }
+                    Err(reason) => {
+                        self.ai_notice(format!(
+                            "the session-only pick of {pname} for this ask is no longer \
+                             valid ({reason}) — this send was refused and nothing was \
+                             sent; the pick is dropped, and the profile's own \
+                             selection stands for the next ask"
+                        ));
+                        return false;
                     }
                 }
             }
@@ -4021,6 +4051,18 @@ impl Model {
             return false;
         };
         let profile_name = self.ai.profile.name.clone();
+        // E2: the profile write lands FIRST; the
+        // block lift follows only on its success (the
+        // reversed order left the block lifted when
+        // the profile write failed, silently
+        // unblocking a provider whose selection never
+        // landed).
+        if let Err(e) = gev_ai::profile::record_selection(&dir, &profile_name, name, None) {
+            self.ai_notice(format!(
+                "the selection of {name} for profile '{profile_name}' could not be saved: {e}"
+            ));
+            return true;
+        }
         // The lift is computed from the slice INSIDE
         // the state transaction (E1), never from this
         // panel's earlier load.
@@ -4055,34 +4097,32 @@ impl Model {
                     gev_ai::aistate::StateTxError::Failed(e) => e.to_string(),
                     gev_ai::aistate::StateTxError::Aborted(never) => match never {},
                 };
+                // The selection DID land; only the
+                // lift failed, so the provider remains
+                // blocked — say exactly that, and
+                // refresh so the panel shows the
+                // blocked truth.
+                self.ai_reresolve();
                 self.ai_notice(format!(
-                    "the removal block against {name} could not be lifted: {detail}"
+                    "{name} selected for profile '{profile_name}', but the removal \
+                     block against it could not be lifted: {detail} — it remains \
+                     blocked until the lift succeeds; select it again to retry"
                 ));
                 return true;
             }
         };
-        match gev_ai::profile::record_selection(&dir, &profile_name, name, None) {
-            Ok(_) => {
-                // Refresh the resolution through the
-                // one path, so the installed config is
-                // the resolver's result for the updated
-                // profile.
-                self.ai_reresolve();
-                if lifted {
-                    self.ai_notice(format!(
-                        "{name} selected for profile '{profile_name}' — its removal block is lifted"
-                    ));
-                } else {
-                    self.ai_notice(format!(
-                        "{name} selected for profile '{profile_name}'"
-                    ));
-                }
-            }
-            Err(e) => {
-                self.ai_notice(format!(
-                    "the selection of {name} for profile '{profile_name}' could not be saved: {e}"
-                ));
-            }
+        // Refresh the resolution through the one
+        // path, so the installed config is the
+        // resolver's result for the updated profile.
+        self.ai_reresolve();
+        if lifted {
+            self.ai_notice(format!(
+                "{name} selected for profile '{profile_name}' — its removal block is lifted"
+            ));
+        } else {
+            self.ai_notice(format!(
+                "{name} selected for profile '{profile_name}'"
+            ));
         }
         true
     }

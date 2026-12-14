@@ -2167,6 +2167,18 @@ fn model_use(
             prompt.note(&format!("gev: {e}"));
             return 1;
         }
+        // E2: the profile write lands FIRST; the
+        // block lift follows only on its success.
+        // (The order was reversed: a failed profile
+        // write — e.g. the profile deleted between
+        // the check above and the write — left the
+        // removal block lifted although the selection
+        // it belonged to never landed, silently
+        // unblocking a provider nobody selected.)
+        if let Err(e) = gev_ai::profile::record_selection(&profiles_dir, &active, name, model) {
+            prompt.note(&format!("gev: the selection could not be saved: {e}"));
+            return 1;
+        }
         // The lift is computed from the slice INSIDE
         // the state transaction (E1): deciding from
         // this caller's earlier load could resurrect
@@ -2198,32 +2210,30 @@ fn model_use(
                     gev_ai::aistate::StateTxError::Failed(e) => e.to_string(),
                     gev_ai::aistate::StateTxError::Aborted(never) => match never {},
                 };
+                // The selection DID land (above); only
+                // the lift failed, so the provider
+                // remains blocked — say exactly that.
                 prompt.note(&format!(
-                    "gev: the removal block against '{name}' could not be lifted: {detail}"
+                    "gev: '{name}' is now the provider for profile '{active}', but the \
+                     removal block against it could not be lifted: {detail} — the \
+                     provider remains blocked until the lift succeeds; run the \
+                     selection again to retry it."
                 ));
                 return 1;
             }
         };
-        return match gev_ai::profile::record_selection(&profiles_dir, &active, name, model) {
-            Ok(_) => {
-                if lifted {
-                    prompt.note(&format!(
-                        "gev: '{name}' is now the provider for profile '{active}' — and the \
-                         removal block recorded against it is lifted by this \
-                         explicit selection."
-                    ));
-                } else {
-                    prompt.note(&format!(
-                        "gev: '{name}' is now the provider for profile '{active}'."
-                    ));
-                }
-                0
-            }
-            Err(e) => {
-                prompt.note(&format!("gev: the selection could not be saved: {e}"));
-                1
-            }
-        };
+        if lifted {
+            prompt.note(&format!(
+                "gev: '{name}' is now the provider for profile '{active}' — and the \
+                 removal block recorded against it is lifted by this \
+                 explicit selection."
+            ));
+        } else {
+            prompt.note(&format!(
+                "gev: '{name}' is now the provider for profile '{active}'."
+            ));
+        }
+        return 0;
     }
     use gev_ai::manage::SelectOutcome;
     match gev_ai::manage::select_provider(ai_path, state_path, name) {
