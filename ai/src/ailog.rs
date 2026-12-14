@@ -999,9 +999,20 @@ pub fn standard_request_params() -> serde_json::Value {
 /// (SHA-256 + char count), never copied. Written on
 /// every `turn_start`, so a profile edit between turns
 /// shows up as a changed record on the next turn.
+///
+/// E1: the fingerprint fields describe the CONFIGURED
+/// layer 1; whether it was actually APPLIED to the
+/// turn's wire prompt is a separate fact
+/// (`user_prompt_applied`), computed by the session
+/// from the same composition rule the dispatcher
+/// applies. Under the default profile the CLI's
+/// configured extra is pinned out of the wire prompt,
+/// and `gev -c` never takes layer 1 — recording the
+/// hash alone overclaimed both as effective.
 pub fn turn_effective_record(
     cfg: &crate::client::AiConfig,
     host_prompt_kind: crate::context::HostPromptKind,
+    user_prompt_applied: bool,
 ) -> serde_json::Value {
     serde_json::json!({
         "profile": cfg.profile_name,
@@ -1015,6 +1026,7 @@ pub fn turn_effective_record(
         "context_policy": cfg.context_policy.as_str(),
         "system_prompt_extra_sha256": sha256_hex(cfg.system_prompt_extra.as_bytes()),
         "system_prompt_extra_chars": cfg.system_prompt_extra.chars().count(),
+        "user_prompt_applied": user_prompt_applied,
         "host_prompt_kind": host_prompt_kind.as_str(),
     })
 }
@@ -1165,7 +1177,7 @@ mod tests {
         cfg.provider_name = "Alpha".to_string();
         cfg.model = "alpha/one".to_string();
         cfg.system_prompt_extra = "secret sauce instructions".to_string();
-        let effective = turn_effective_record(&cfg, crate::context::HostPromptKind::Cli);
+        let effective = turn_effective_record(&cfg, crate::context::HostPromptKind::Cli, true);
         let target = TargetInfo {
             kind: "document",
             ranges: vec![],
@@ -1189,11 +1201,39 @@ mod tests {
             eff["system_prompt_extra_sha256"],
             sha256_hex(b"secret sauce instructions")
         );
+        assert_eq!(eff["user_prompt_applied"], true);
         assert!(
             !start.to_string().contains("secret sauce"),
             "the prompt text is not duplicated: {start}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e1_effective_record_distinguishes_configured_from_applied() {
+        // E1: a configured layer 1 that the
+        // composition rule kept OUT of the wire
+        // prompt (the default-profile CLI pin, or
+        // `gev -c`) must not read as effective: the
+        // fingerprint stays (it identifies the
+        // configuration) and `user_prompt_applied`
+        // carries the wire truth.
+        let mut cfg = crate::client::AiConfig::default();
+        cfg.system_prompt_extra = "legacy instructions".to_string();
+        let pinned = turn_effective_record(&cfg, crate::context::HostPromptKind::Cli, false);
+        assert_eq!(pinned["user_prompt_applied"], false);
+        assert_eq!(
+            pinned["system_prompt_extra_sha256"],
+            sha256_hex(b"legacy instructions"),
+            "the configured fingerprint is still recorded"
+        );
+        let command = turn_effective_record(
+            &cfg,
+            crate::context::HostPromptKind::CliCommand,
+            false,
+        );
+        assert_eq!(command["user_prompt_applied"], false);
+        assert_eq!(command["host_prompt_kind"], "cli-command");
     }
 
     fn bootstrap_logger_writes_session_start_and_scrubs_secrets() {

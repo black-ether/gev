@@ -660,6 +660,25 @@ impl Session {
         }
     }
 
+    /// Whether layer 1 (the config's user
+    /// instructions) actually joins this session's
+    /// wire prompt under the composition contract —
+    /// the same rule `dispatch_with` applies, stated
+    /// once for the per-turn effective record (E1):
+    /// with a host prompt, layer 1 joins only under a
+    /// named profile and never for command generation
+    /// (D6); with no host prompt the composition is
+    /// `system_content`, where layer 1 always joins.
+    fn layer1_applied(&self, cfg: &crate::client::AiConfig) -> bool {
+        match &self.system_prompt {
+            Some((_, kind)) => {
+                cfg.profile_name != crate::profile::DEFAULT_PROFILE
+                    && *kind != crate::context::HostPromptKind::CliCommand
+            }
+            None => true,
+        }
+    }
+
     /// Attach the installed credential store
     /// (A6e-E4): the backend the persisted storage
     /// policy selects, built by the host through
@@ -827,7 +846,11 @@ impl Session {
             // so a profile edit between turns is
             // visible as a changed record, never as a
             // silent mid-session drift.
-            let effective = ailog::turn_effective_record(&cfg, self.host_prompt_kind());
+            let effective = ailog::turn_effective_record(
+                &cfg,
+                self.host_prompt_kind(),
+                self.layer1_applied(&cfg),
+            );
             log.turn_start(tid, question, target, effective);
         }
         if let Some(last) = messages.into_iter().last() {
