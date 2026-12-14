@@ -9508,6 +9508,66 @@ fn a6a_assert_equivalent(
 }
 
 #[test]
+fn c1_editor_named_profile_is_a_closed_regime() {
+    // The editor's assignment names `research`; the
+    // state pick names Beta and a state override
+    // dresses Alpha — the panel must resolve from the
+    // profile alone: Alpha with the PROFILE's model,
+    // the profile's prompt layer and policy.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let home = ConfigHome::new("c1-editor-profile");
+    home.write_ai_toml(A6A_TWO_PROVIDERS);
+    let profiles = home.config_dir().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("research.toml"),
+        "provider = \"Alpha\"\nmodel = \"profile/alpha\"\nsystem_prompt_extra = \"profile prompt\"\ncontext_policy = \"full\"\n",
+    )
+    .unwrap();
+    let mut state = gev_ai::aistate::AiSlice::default();
+    state.provider = Some("Beta".to_string());
+    state.set_model("Alpha", "legacy/override");
+    state.profile_editor = Some("research".to_string());
+    let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
+    let mut m = two_root_model();
+    m.state_ai = state;
+    m.open_ai_panel();
+    assert!(m.ai.open, "the panel opened");
+    let cfg = m.ai.session.config().expect("a config is installed").clone();
+    assert_eq!(cfg.provider_name, "Alpha");
+    assert_eq!(cfg.model, "profile/alpha", "the profile's model, not the state override");
+    assert_eq!(cfg.system_prompt_extra, "profile prompt");
+    assert_eq!(cfg.context_policy, ai::ContextPolicy::Full);
+    assert_eq!(cfg.profile_name, "research");
+    drop(m);
+    drop(home);
+}
+
+#[test]
+fn c1_editor_missing_assigned_profile_refuses() {
+    // D4 in the editor: the assignment names a profile
+    // with no file — the panel installs the blocked
+    // stand-in naming the failure, never a legacy
+    // fallback resolution.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let home = ConfigHome::new("c1-editor-missing");
+    home.write_ai_toml(A6A_TWO_PROVIDERS);
+    let mut state = gev_ai::aistate::AiSlice::default();
+    state.profile_editor = Some("ghost".to_string());
+    let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
+    let mut m = two_root_model();
+    m.state_ai = state;
+    m.open_ai_panel();
+    let cfg = m.ai.session.config().expect("a config is installed").clone();
+    assert!(
+        cfg.selection_block.is_some(),
+        "a missing assigned profile installs the blocked stand-in: {cfg:?}"
+    );
+    drop(m);
+    drop(home);
+}
+
+#[test]
 fn a6a_equiv_selector_active_with_a_model_override() {
     // Group 2: the config selector picks Beta; the
     // remembered override for Beta beats its file

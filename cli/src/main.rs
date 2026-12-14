@@ -1527,6 +1527,7 @@ fn dispatch_command_after_prepare(
         log,
         &announce,
         &command_system_prompt(dialect, basis),
+        gev_ai::context::HostPromptKind::CliCommand,
     )
 }
 
@@ -5321,7 +5322,16 @@ fn dispatch_after_prepare(
 ) -> Result<String, i32> {
     verify_fresh_before_dispatch(ai_path, state_path, cfg, sel)?;
     let announce = format!("gev: asking {} ({})…", cfg.provider_name, cfg.model);
-    run_turn(turn, cfg, store, log_dir_cfg, log, &announce, CLI_SYSTEM_PROMPT)
+    run_turn(
+        turn,
+        cfg,
+        store,
+        log_dir_cfg,
+        log,
+        &announce,
+        CLI_SYSTEM_PROMPT,
+        gev_ai::context::HostPromptKind::Cli,
+    )
 }
 
 /// One ask, fully specified (A8f): the question,
@@ -5567,6 +5577,7 @@ fn run_turn(
     log: bool,
     announce: &str,
     system_prompt: &str,
+    kind: gev_ai::context::HostPromptKind,
 ) -> Result<String, i32> {
     eprintln!("{announce}");
     let logging = LogSetting::resolve(log, log_dir_cfg).unwrap_or_else(|error| {
@@ -5577,7 +5588,7 @@ fn run_turn(
         Some(doc) => doc,
         None => &EmptyDoc,
     };
-    let mut driver = session_driver::Driver::new(cfg.clone(), store, system_prompt);
+    let mut driver = session_driver::Driver::new(cfg.clone(), store, system_prompt, kind);
     let mut output = session_driver::Output::default();
     driver.drive(
         &turn.question,
@@ -7624,6 +7635,7 @@ auth = \"none\"
             false,
             "gev: asking (test)",
             CLI_SYSTEM_PROMPT,
+            gev_ai::context::HostPromptKind::Cli,
         ) {
             Ok(answer) => (0, Some(answer)),
             Err(code) => (code, None),

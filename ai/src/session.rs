@@ -459,17 +459,19 @@ pub struct Session {
     /// configured, and attached here. `None` — the
     /// default — changes nothing at all.
     log: Option<Arc<AiLogger>>,
-    /// A host-supplied system prompt replacing the
-    /// engine's document-protocol core
-    /// (`context::system_content`) on the wire
-    /// (A8b follow-up): a host that does not speak
+    /// The host's layer-2 system prompt and its kind
+    /// (C1 composition contract, `context::
+    /// compose_layers`): a host that does not speak
     /// the viewer's NEED protocol — the lightweight
-    /// CLI, whose prompt is its own and empty for
-    /// now — sets this; `None` — the default, and
-    /// the editor's permanent state — dispatches
-    /// build the system message from the config
-    /// exactly as before, byte-identically.
-    system_prompt: Option<String>,
+    /// CLI — sets this; `None` — the default, and the
+    /// editor's permanent state — composes layer 1
+    /// with the engine's protocol core, exactly as
+    /// before C1, byte-identically. Whether layer 1
+    /// (the profile's user instructions) joins a host
+    /// prompt is decided at dispatch by the profile
+    /// regime and the prompt kind — see
+    /// `dispatch_with`.
+    system_prompt: Option<(String, crate::context::HostPromptKind)>,
     /// The active turn's log id, while a turn runs,
     /// and the per-turn id sequence.
     log_turn: Option<u64>,
@@ -638,17 +640,24 @@ impl Session {
         self.log = Some(log);
     }
 
-    /// Substitute the host's own system content for
-    /// the engine's document-protocol core on every
-    /// dispatch (see the `system_prompt` field). The
-    /// content is used verbatim — an empty string is
-    /// a legitimate prompt (the CLI's, for now).
-    /// Hosts that never call this — the editor,
-    /// permanently — dispatch with
-    /// `context::system_content` exactly as before;
-    /// that builder itself is untouched.
-    pub fn set_system_prompt(&mut self, content: String) {
-        self.system_prompt = Some(content);
+    /// Install the host's layer-2 system prompt and
+    /// its kind (see the `system_prompt` field). An
+    /// empty string is a legitimate prompt (the CLI
+    /// ask's, for now). Hosts that never call this —
+    /// the editor, permanently — dispatch with
+    /// `context::system_content` exactly as before.
+    pub fn set_host_prompt(&mut self, content: String, kind: crate::context::HostPromptKind) {
+        self.system_prompt = Some((content, kind));
+    }
+
+    /// The kind of host prompt this session composes
+    /// with (the protocol core when none was set) —
+    /// the research log's per-turn record names it.
+    pub fn host_prompt_kind(&self) -> crate::context::HostPromptKind {
+        match &self.system_prompt {
+            Some((_, kind)) => *kind,
+            None => crate::context::HostPromptKind::Protocol,
+        }
     }
 
     /// Attach the installed credential store
@@ -868,8 +877,24 @@ impl Session {
         let Some(cfg) = self.config.clone() else {
             return;
         };
+        // The C1 composition contract (§9.4): layer 1
+        // (the config's user instructions) joins a
+        // host prompt ONLY under a named profile, and
+        // never joins the command-generation prompt
+        // (D6). Under the default profile a host
+        // prompt stands alone exactly as it did before
+        // C1 — the CLI's legacy pin, preserved
+        // deliberately. With no host prompt the
+        // composition is `system_content`, unchanged.
         let system = match &self.system_prompt {
-            Some(content) => content.clone(),
+            Some((content, kind)) => {
+                let named = cfg.profile_name != crate::profile::DEFAULT_PROFILE;
+                if named && *kind != crate::context::HostPromptKind::CliCommand {
+                    crate::context::compose_layers(&cfg.system_prompt_extra, content)
+                } else {
+                    content.clone()
+                }
+            }
             None => system_content(&cfg),
         };
         let mut messages = vec![ChatMessage::system(system)];

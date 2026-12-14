@@ -3057,16 +3057,27 @@ fn serve_client(
     // created turn mints a fresh session adopting
     // the connection's identity, as before (PG3).
     let mut taken_last_used = None;
+    // The host-prompt kind is inferred from the frame
+    // exactly as the CLI's two shapes divide: the ask
+    // prompt is the empty string, the command prompt
+    // never is (C1 composition; the frame carries
+    // layer 2 only).
+    let host_kind = if request.system_prompt.is_empty() {
+        gev_ai::context::HostPromptKind::Cli
+    } else {
+        gev_ai::context::HostPromptKind::CliCommand
+    };
     let mut driver = match taken {
         Some(retained) => {
             taken_last_used = Some(retained.last_used);
-            Driver::from_session(retained.session, cfg, None, &request.system_prompt)
+            Driver::from_session(retained.session, cfg, None, &request.system_prompt, host_kind)
         }
         None => Driver::new_with_id(
             cfg,
             None,
             &request.system_prompt,
             events.session_id.clone(),
+            host_kind,
         ),
     };
     // The executing session adopted the connection's

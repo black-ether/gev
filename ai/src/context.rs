@@ -161,11 +161,54 @@ pub fn protocol_core(policy: ContextPolicy) -> String {
 /// (when any) followed by the protocol core for the
 /// config's context policy.
 pub fn system_content(cfg: &AiConfig) -> String {
-    let core = protocol_core(cfg.context_policy);
-    if cfg.system_prompt_extra.is_empty() {
-        core
+    compose_layers(&cfg.system_prompt_extra, &protocol_core(cfg.context_policy))
+}
+
+/// Join the two system-prompt layers (C1 composition
+/// contract, assessment §9.4): layer 1 — the user's
+/// instructions (the active profile's
+/// `system_prompt_extra`, or `ai.toml`'s under the
+/// default profile) — first, then layer 2 — the
+/// host/capability instructions. An empty layer
+/// contributes nothing and no separator. This join is
+/// the ONLY composition rule; `system_content` above
+/// is its editor special case (layer 2 = the protocol
+/// core for the config's context policy).
+pub fn compose_layers(user_layer: &str, host_layer: &str) -> String {
+    if user_layer.is_empty() {
+        host_layer.to_string()
+    } else if host_layer.is_empty() {
+        user_layer.to_string()
     } else {
-        format!("{}\n\n{}", cfg.system_prompt_extra, core)
+        format!("{user_layer}\n\n{host_layer}")
+    }
+}
+
+/// Which host supplied a session's layer-2 prompt
+/// (C1): recorded in the research log's per-turn
+/// record (as a kind, never the text) and used by the
+/// composition rule to decide whether layer 1 applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostPromptKind {
+    /// No host prompt: the engine's own protocol core
+    /// is layer 2 (the editor's shape).
+    Protocol,
+    /// The CLI ask host prompt (today the empty
+    /// string, a dedicated blank prompt).
+    Cli,
+    /// The CLI command-generation prompt (`gev -c`):
+    /// a capability contract that takes no layer 1 in
+    /// either regime (D6).
+    CliCommand,
+}
+
+impl HostPromptKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HostPromptKind::Protocol => "editor-protocol",
+            HostPromptKind::Cli => "cli",
+            HostPromptKind::CliCommand => "cli-command",
+        }
     }
 }
 
@@ -462,6 +505,25 @@ mod tests {
         assert_eq!(fmt_tokens(950), "~950");
         assert_eq!(fmt_tokens(1_234), "~1.2k");
         assert_eq!(fmt_tokens(12_345), "~12k");
+    }
+
+    #[test]
+    fn compose_layers_joins_user_before_host() {
+        assert_eq!(compose_layers("", "host"), "host");
+        assert_eq!(compose_layers("user", ""), "user");
+        assert_eq!(compose_layers("user", "host"), "user\n\nhost");
+        assert_eq!(compose_layers("", ""), "");
+        // system_content IS the composition with the
+        // protocol core as layer 2.
+        let mut cfg = AiConfig {
+            context_policy: ContextPolicy::Full,
+            ..AiConfig::default()
+        };
+        cfg.system_prompt_extra = "Be terse.".to_string();
+        assert_eq!(
+            system_content(&cfg),
+            compose_layers("Be terse.", PROTOCOL_CORE)
+        );
     }
 
     #[test]

@@ -201,6 +201,20 @@ pub struct AiPanel {
     context_policy: ai::ContextPolicy,
     /// Index into `providers` of the active provider.
     pub(super) active_provider: usize,
+    /// The C1 profile this panel resolved under at
+    /// the last open (the built-in `default` unless
+    /// the editor's assignment names another):
+    /// refreshed by `ai_reresolve` at every open and
+    /// by scoped selection writes. Its fields — not
+    /// `ai.toml`'s, not the state slice's — are the
+    /// behavioral layer for every config the panel
+    /// installs while it stands.
+    pub(super) profile: gev_ai::profile::Profile,
+    /// Why the assigned profile could not be loaded
+    /// at the last open, when it could not: the panel
+    /// installs the blocked stand-in and refuses
+    /// (D4), exactly as for a blocked provider.
+    pub(super) profile_error: Option<String>,
     /// The selection block armed at the last open
     /// (A6d follow-up): the explicitly selected
     /// provider was rejected for an invalid
@@ -1153,8 +1167,57 @@ impl Model {
     /// explicitly requested provider name (the
     /// remembered pick, else the config selector)
     /// for the caller's notices.
+    /// The profiles directory beside `ai.toml`.
+    fn profiles_dir() -> Option<std::path::PathBuf> {
+        ai::ai_path()
+            .and_then(|p| p.parent().map(|d| d.join("profiles")))
+    }
+
+    /// Whether the panel currently stands under a
+    /// named profile (C1 closed regime).
+    fn ai_named_profile(&self) -> bool {
+        !self.ai.profile.name.is_empty() && !self.ai.profile.is_default()
+    }
+
+    /// (Re)load the editor's assigned profile into
+    /// panel state. A load failure is recorded as
+    /// `profile_error` and the built-in stands in
+    /// state only — resolution refuses through the
+    /// blocked stand-in, never through the fallback.
+    fn ai_load_profile(&mut self) {
+        let name = gev_ai::profile::active_profile_name(
+            &self.state_ai,
+            gev_ai::profile::Frontend::Editor,
+            None,
+        );
+        let loaded = match Self::profiles_dir() {
+            Some(dir) => gev_ai::profile::load_profile(&dir, &name),
+            None if name == gev_ai::profile::DEFAULT_PROFILE => {
+                Ok(gev_ai::profile::Profile::builtin_default())
+            }
+            None => Err(gev_ai::profile::ProfileError::Io(
+                "no configuration location could be resolved".to_string(),
+            )),
+        };
+        match loaded {
+            Ok(profile) => {
+                self.ai.profile = profile;
+                self.ai.profile_error = None;
+            }
+            Err(e) => {
+                self.ai.profile = gev_ai::profile::Profile::builtin_default();
+                self.ai.profile_error = Some(e.to_string());
+            }
+        }
+    }
+
     fn ai_reresolve(&mut self) -> (ai::AiConfig, Vec<String>, Option<String>) {
         let parsed = ai::load_providers();
+        // C1: the editor's assigned profile is loaded
+        // first; under a named profile the behavioral
+        // layer (selection, prompt, policy) comes from
+        // it alone.
+        self.ai_load_profile();
         // A6f-3 (carried requirement 4) via A7e:
         // the effective set is built from the
         // complete state snapshot through the
@@ -1196,7 +1259,38 @@ impl Model {
         // index falls back to 0 as bookkeeping only,
         // and the block is armed for
         // `ai_apply_provider` to apply.
-        let selected = merged.resolve(self.state_ai.provider.as_deref(), None);
+        let selected = if let Some(error) = self.ai.profile_error.clone() {
+            // D4: the assigned profile cannot load —
+            // the blocked stand-in carries the refusal;
+            // nothing falls back to legacy resolution.
+            let block = ai::SelectionBlock {
+                provider_name: self
+                    .state_ai
+                    .profile_editor
+                    .clone()
+                    .unwrap_or_else(|| "profile".to_string()),
+                reason: error,
+            };
+            self.ai.system_extra = String::new();
+            ai::blocked_config(&block, "", self.ai.context_policy)
+        } else if self.ai_named_profile() {
+            match gev_ai::profile::resolve_profile_config(&parsed, &self.state_ai, &self.ai.profile) {
+                Ok(cfg) => {
+                    self.ai.system_extra = cfg.system_prompt_extra.clone();
+                    self.ai.context_policy = cfg.context_policy;
+                    cfg
+                }
+                Err(reason) => {
+                    let block = ai::SelectionBlock {
+                        provider_name: self.ai.profile.name.clone(),
+                        reason,
+                    };
+                    ai::blocked_config(&block, "", self.ai.context_policy)
+                }
+            }
+        } else {
+            merged.resolve(self.state_ai.provider.as_deref(), None)
+        };
         self.ai.selection_block = selected.selection_block.clone();
         self.ai.active_provider = self
             .ai
@@ -1435,7 +1529,31 @@ impl Model {
             self.ai.session.set_config(cfg);
             return;
         }
-        if let Some(block) = self.ai.selection_block.clone() {
+        // C1: under a named profile an armed block
+        // binds only the provider it names (the
+        // profile's provider, re-derived at every
+        // reresolve); switching the panel's index to
+        // another provider is the moved-on case by
+        // construction, and the named branch below
+        // handles both.
+        if self.ai_named_profile() && self.ai.profile_error.is_none() {
+            if let Some(block) = self.ai.selection_block.clone() {
+                let active_name = self
+                    .ai
+                    .providers
+                    .get(self.ai.active_provider)
+                    .map(|p| p.name.as_str());
+                if active_name == Some(block.provider_name.as_str()) {
+                    let cfg = ai::blocked_config(
+                        &block,
+                        &self.ai.system_extra,
+                        self.ai.context_policy,
+                    );
+                    self.ai.session.set_config(cfg);
+                    return;
+                }
+            }
+        } else if let Some(block) = self.ai.selection_block.clone() {
             let moved_on = self.state_ai.provider.as_deref().is_some_and(|pick| {
                 pick != block.provider_name && self.ai.providers.iter().any(|p| p.name == pick)
             });
@@ -1445,6 +1563,37 @@ impl Model {
                 return;
             }
             self.ai.selection_block = None;
+        }
+        // C1 closed regime: under a named profile the
+        // installed config is built from the profile's
+        // own fields — the provider at the panel's
+        // index, the profile's model when the index
+        // names the profile's provider (otherwise the
+        // provider's own default: a model never
+        // carries across providers, C1.1), the
+        // profile's prompt layer and policy (already
+        // in `system_extra`/`context_policy` via
+        // `ai_reresolve`). The state slice's pick and
+        // model overrides are not consulted.
+        if self.ai_named_profile() && self.ai.profile_error.is_none() {
+            let Some(provider) = self.ai.providers.get(self.ai.active_provider) else {
+                return;
+            };
+            let provider = provider.clone();
+            let model = if self.ai.profile.provider.as_deref() == Some(provider.name.as_str()) {
+                self.ai.profile.model.as_deref()
+            } else {
+                None
+            };
+            let mut cfg = ai::config_for(
+                &provider,
+                model,
+                &self.ai.system_extra,
+                self.ai.context_policy,
+            );
+            cfg.profile_name = self.ai.profile.name.clone();
+            self.ai.session.set_config(cfg);
+            return;
         }
         let Some(provider) = self.ai.providers.get(self.ai.active_provider) else {
             return;
@@ -2957,25 +3106,54 @@ impl Model {
             }
         };
         // The panel's resolution shape over the
-        // fresh inputs: build through the one
+        // fresh inputs. Under a named profile the
+        // fresh resolution re-reads THE SESSION'S
+        // BOUND profile (C1.5: the installed config's
+        // profile identity governs — a changed
+        // assignment neither switches nor refuses
+        // this session) through the closed regime;
+        // under the default profile it is the legacy
+        // shape below: build through the one
         // assembly, resolve the pick, then apply the
         // selected provider's remembered override —
         // exactly what `ai_reresolve` +
         // `ai_apply_provider` would install.
         let parsed = ai::load_providers();
-        let merged = parsed.merged_with_state(&fresh_slice);
-        let selected = merged.resolve(fresh_slice.provider.as_deref(), None);
-        let fresh_cfg = if let Some(block) = &selected.selection_block {
-            ai::blocked_config(block, &merged.system_prompt_extra, merged.context_policy)
-        } else if let Some(provider) = merged.provider_named(&selected.provider_name) {
-            ai::config_for(
-                provider,
-                fresh_slice.model_for(&provider.name),
-                &merged.system_prompt_extra,
-                merged.context_policy,
-            )
+        let fresh_cfg = if installed.profile_name != gev_ai::profile::DEFAULT_PROFILE {
+            let loaded = Self::profiles_dir()
+                .ok_or_else(|| "no configuration location could be resolved".to_string())
+                .and_then(|dir| {
+                    gev_ai::profile::load_profile(&dir, &installed.profile_name)
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|profile| {
+                    gev_ai::profile::resolve_profile_config(&parsed, &fresh_slice, &profile)
+                });
+            match loaded {
+                Ok(cfg) => cfg,
+                Err(reason) => {
+                    self.ai_notice(format!(
+                        "profile '{}' could not be re-read ({reason}) — this send was refused and nothing was sent",
+                        installed.profile_name
+                    ));
+                    return false;
+                }
+            }
         } else {
-            selected.clone()
+            let merged = parsed.merged_with_state(&fresh_slice);
+            let selected = merged.resolve(fresh_slice.provider.as_deref(), None);
+            if let Some(block) = &selected.selection_block {
+                ai::blocked_config(block, &merged.system_prompt_extra, merged.context_policy)
+            } else if let Some(provider) = merged.provider_named(&selected.provider_name) {
+                ai::config_for(
+                    provider,
+                    fresh_slice.model_for(&provider.name),
+                    &merged.system_prompt_extra,
+                    merged.context_policy,
+                )
+            } else {
+                selected.clone()
+            }
         };
         let Some(change) = ai::freshness_change(&installed, &fresh_cfg) else {
             return true;
@@ -3532,6 +3710,117 @@ impl Model {
     /// is announced at once. When no management
     /// paths exist the pick keeps the historical
     /// in-memory + preference-write path.
+    /// The C1 scoped provider selection (§9.3): the
+    /// write lands in the active profile file via
+    /// gev-ai's `record_selection` (a provider switch
+    /// clears the profile's model — C1.1), with the
+    /// one shared-infra side effect the legacy path
+    /// has: an explicit selection lifts the name's
+    /// removal block, through the state transaction.
+    /// The state slice's pick is NEVER written here.
+    /// Returns false when the profile write could not
+    /// be made (no profiles dir) so the caller can
+    /// fall back to session-only behavior.
+    fn ai_scoped_select(&mut self, name: &str, state_path: &std::path::Path) -> bool {
+        let Some(dir) = Self::profiles_dir() else {
+            return false;
+        };
+        let profile_name = self.ai.profile.name.clone();
+        let lifted = self.state_ai.blocked.iter().any(|b| b.name == name);
+        if lifted {
+            let remaining: Vec<gev_ai::aistate::BlockedSelection> = self
+                .state_ai
+                .blocked
+                .iter()
+                .filter(|b| b.name != name)
+                .cloned()
+                .collect();
+            let ops = [gev_ai::aistate::AiStateOp::SetAiBlocked(remaining)];
+            if let Err(e) = gev_ai::aistate::transact_state(
+                state_path,
+                &gev_ai::persist::TransactOpts::default(),
+                &ops,
+            ) {
+                self.ai_notice(format!(
+                    "the removal block against {name} could not be lifted: {e}"
+                ));
+                return true;
+            }
+            self.ai_reload_state();
+        }
+        match gev_ai::profile::record_selection(&dir, &profile_name, name, None) {
+            Ok(profile) => {
+                self.ai.profile = profile;
+                if lifted {
+                    self.ai_notice(format!(
+                        "{name} selected for profile '{profile_name}' — its removal block is lifted"
+                    ));
+                } else {
+                    self.ai_notice(format!(
+                        "{name} selected for profile '{profile_name}'"
+                    ));
+                }
+            }
+            Err(e) => {
+                self.ai_notice(format!(
+                    "the selection of {name} for profile '{profile_name}' could not be saved: {e}"
+                ));
+            }
+        }
+        true
+    }
+
+    /// The C1 scoped model pick: a pick for the
+    /// profile's own provider is written into the
+    /// profile; a pick for any other provider is
+    /// session-only and announced as unsaved (a model
+    /// is bound to its provider, C1.1 — it cannot be
+    /// recorded against the profile's provider, and
+    /// global state is never written under a named
+    /// profile). Returns true when the pick was
+    /// handled under the profile regime.
+    fn ai_scoped_pick_model(&mut self, name: &str, id: &str) -> bool {
+        if !self.ai_named_profile() {
+            return false;
+        }
+        if self.ai.profile.provider.as_deref() == Some(name) {
+            if let Some(dir) = Self::profiles_dir() {
+                let changes = gev_ai::profile::ProfileChanges {
+                    model: Some(Some(id.to_string())),
+                    ..gev_ai::profile::ProfileChanges::default()
+                };
+                match gev_ai::profile::update_profile(&dir, &self.ai.profile.name, &changes) {
+                    Ok(profile) => self.ai.profile = profile,
+                    Err(e) => {
+                        self.ai_notice(format!(
+                            "the model choice could not be saved to profile '{}': {e}",
+                            self.ai.profile.name
+                        ));
+                        return true;
+                    }
+                }
+            }
+            self.ai_apply_provider();
+            self.ai_notice(format!("model switched to {id} ({name})"));
+        } else {
+            if let Some(provider) = self.ai.providers.get(self.ai.active_provider).cloned() {
+                let mut cfg = ai::config_for(
+                    &provider,
+                    Some(id),
+                    &self.ai.system_extra,
+                    self.ai.context_policy,
+                );
+                cfg.profile_name = self.ai.profile.name.clone();
+                self.ai.session.set_config(cfg);
+            }
+            self.ai_notice(format!(
+                "model switched to {id} ({name}) for this session only — {name} is not profile '{}' provider, so nothing was saved",
+                self.ai.profile.name
+            ));
+        }
+        true
+    }
+
     fn ai_switch_provider(&mut self, idx: usize) {
         if idx >= self.ai.providers.len() {
             return;
@@ -3539,6 +3828,15 @@ impl Model {
         self.ai.active_provider = idx;
         let name = self.ai.providers[idx].name.clone();
         match self.manage_paths() {
+            Some((ai_path, state_path)) if self.ai_named_profile() => {
+                // C1 scoped write (§9.3): the selection
+                // lands in the profile, never in the
+                // state pick. The session-side selection
+                // below stands on the panel's index, as
+                // the legacy path's stands on its write.
+                self.ai_scoped_select(&name, &state_path);
+                let _ = ai_path;
+            }
             Some((ai_path, state_path)) => {
                 match gev_ai::manage::select_provider(&ai_path, &state_path, &name) {
                     gev_ai::manage::SelectOutcome::Landed {
@@ -3574,8 +3872,13 @@ impl Model {
                 }
             }
             None => {
-                self.state_ai.provider = Some(name.clone());
-                self.persist_state();
+                // Under a named profile there is no
+                // global pick to write: the selection
+                // stands on the panel's index alone.
+                if !self.ai_named_profile() {
+                    self.state_ai.provider = Some(name.clone());
+                    self.persist_state();
+                }
             }
         }
         // The explicit selection supersedes an
@@ -3585,7 +3888,9 @@ impl Model {
         // above; a selection of a DIFFERENT name
         // disarms through ai_apply_provider's
         // moved-on rule, as before).
-        self.state_ai.provider = Some(name.clone());
+        if !self.ai_named_profile() {
+            self.state_ai.provider = Some(name.clone());
+        }
         if self
             .ai
             .selection_block
@@ -3642,6 +3947,10 @@ impl Model {
             return;
         };
         let name = provider.name.clone();
+        if self.ai_scoped_pick_model(&name, &id) {
+            self.ai.dropdown = None;
+            return;
+        }
         self.state_ai.set_model(&name, &id);
         self.persist_state();
         self.ai_apply_provider();
@@ -3918,6 +4227,9 @@ impl Model {
             return;
         };
         let name = provider.name.clone();
+        if self.ai_scoped_pick_model(&name, &id) {
+            return;
+        }
         self.state_ai.set_model(&name, &id);
         self.persist_state();
         self.ai_apply_provider();
@@ -4674,7 +4986,9 @@ impl Model {
         if let Some(idx) = self.ai.providers.iter().position(|p| p.name == name) {
             self.ai.active_provider = idx;
         }
-        self.state_ai.provider = Some(name.clone());
+        if !self.ai_named_profile() {
+            self.state_ai.provider = Some(name.clone());
+        }
         if self
             .ai
             .selection_block

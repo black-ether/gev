@@ -59,8 +59,13 @@ pub(crate) struct Driver {
 }
 
 impl Driver {
-    pub(crate) fn new(cfg: AiConfig, store: Option<Store>, system_prompt: &str) -> Self {
-        Self::with_session(Session::new(), cfg, store, system_prompt)
+    pub(crate) fn new(
+        cfg: AiConfig,
+        store: Option<Store>,
+        system_prompt: &str,
+        kind: gev_ai::context::HostPromptKind,
+    ) -> Self {
+        Self::with_session(Session::new(), cfg, store, system_prompt, kind)
     }
 
     /// A driver whose session carries a host-supplied
@@ -73,8 +78,9 @@ impl Driver {
         store: Option<Store>,
         system_prompt: &str,
         session_id: String,
+        kind: gev_ai::context::HostPromptKind,
     ) -> Self {
-        Self::with_session(Session::with_id(session_id), cfg, store, system_prompt)
+        Self::with_session(Session::with_id(session_id), cfg, store, system_prompt, kind)
     }
 
     fn with_session(
@@ -82,9 +88,10 @@ impl Driver {
         cfg: AiConfig,
         store: Option<Store>,
         system_prompt: &str,
+        kind: gev_ai::context::HostPromptKind,
     ) -> Self {
         session.set_config(cfg);
-        session.set_system_prompt(system_prompt.to_string());
+        session.set_host_prompt(system_prompt.to_string(), kind);
         if let Some(store) = store {
             session.attach_store(store);
         }
@@ -102,8 +109,9 @@ impl Driver {
         cfg: AiConfig,
         store: Option<Store>,
         system_prompt: &str,
+        kind: gev_ai::context::HostPromptKind,
     ) -> Self {
-        Self::with_session(session, cfg, store, system_prompt)
+        Self::with_session(session, cfg, store, system_prompt, kind)
     }
 
     /// Hand the session back to its host (PG4 retention):
