@@ -1206,3 +1206,83 @@ names the old-binary stop), but as contracted it fails.
 Status: **awaiting Jo's acceptance** (independent verdict:
 not-yet; blockers B1–B6 above). No production changes, no C2, no
 BIOS interface, no additional capabilities, no merge into main.
+
+## 12. Corrective round (2026-12-14) — against E1 `e1b3da4`
+
+Agent: Ether
+Started: 2026-12-14T21:06:08+08:00
+
+### 12.0 Jojo's prompt (verbatim)
+
+> C1 E1 verdict is accepted as not-yet. Perform the corrective round against `e1b3da4`, addressing Hana's §11 findings.
+>
+> The core architecture remains approved. Do not redesign the profile system.
+>
+> ### Required corrections
+>
+> **B1–B3 — Editor resolution and turn boundaries**
+>
+> Review the editor's resolution path as a whole rather than independently patching three symptoms.
+>
+> The shared gev-ai resolver must remain authoritative. A missing, malformed or undefined named profile must never become a sendable legacy or substituted configuration through editor-specific fallback logic.
+>
+> At each new turn, resolve the session's bound profile and adopt the appropriate fresh behavioral configuration, preserving the existing security freshness contract. Prompt/policy-only edits must apply at the next turn. Active turns and NEED redispatches retain their installed snapshot.
+>
+> Verify assignment changes do not switch existing editor sessions, including reopen and reconciliation paths.
+>
+> **B4 — Profile persistence**
+>
+> Replace or correct the unsafe scalar-span detection. Assess a syntax-aware TOML editing approach if the existing machinery cannot reliably identify the intended field.
+>
+> Support valid multiline basic/literal strings, quoted keys and trailing comments.
+>
+> Verify the semantic mutation, not merely successful reparsing. A successful provider switch must actually change the provider, clear the previous provider's model as appropriate, and preserve unrelated field values and text.
+>
+> **B5 — Containment**
+>
+> Amend C1.3: disallow symlinked profile directories and profile files, including equivalent Windows directory redirections. Anchor validation to the canonical configuration root.
+>
+> Apply the policy consistently to reads, enumeration, creation, updates, copies and deletion. Do not follow escaping targets.
+>
+> Document the limits of filesystem race protection accurately.
+>
+> **B6 — Protocol upgrade**
+>
+> Do not introduce cross-version shutdown support.
+>
+> The supported upgrade procedure is orderly shutdown using the binary matching the running daemon's protocol, followed by upgrade and restart.
+>
+> Correct incompatible-daemon diagnostics to identify the matching-version requirement. Remove instructions recommending direct process termination.
+>
+> Verify real v7/v8 binaries, busy-stop refusal, retained-session disposal counts and zero provider requests from incompatible asks. Document the upgrade procedure.
+>
+> ### Additional rulings
+>
+> - Empty or whitespace-padded explicit profile names refuse; do not normalize them into a different selection.
+> - An undefined profile provider remains a resolution error even with an invocation override.
+> - An explicit override to a different valid, unblocked provider may bypass selection of a blocked provider; it must never bypass that provider's own block.
+> - Implement `profile copy default` as contracted and correct misleading frozen-snapshot behavior.
+> - Model listing must reflect the selected profile rather than unrelated legacy state.
+> - Investigate provider-add activation, omitted-provider model picking, editor session-binding paths, and the concurrency windows identified in §11.4. Reproduce suspected defects where practical and correct confirmed C1 contract violations.
+> - Effective logging must distinguish a configured user prompt from a user prompt actually applied to the request.
+>
+> ### Verification
+>
+> Reproduce each B1–B6 failure before correcting it and retain permanent regression tests.
+>
+> Preserve all previously verified C1 and PG1–PG6 guarantees.
+>
+> Use the exact committed implementation revision, complete test outputs and actual process exit codes. Submit one cross-platform CI run without polling.
+>
+> Record the corrective round through Flowork and stop at awaiting-evaluation for Hana's E2.
+>
+> No C2, BIOS interface, additional capabilities, PG7–PG10 or merge into main.
+
+### 12.1 Plan
+
+- Stage A — gev-ai: B4 syntax-aware profile editing; B5 no-symlink containment anchored at the canonical config root; explicit-name validation (no trimming/normalization); atomic scoped writes (record-selection decision inside the transaction, locked removal, in-transaction block lift support); enumeration surfacing reserved/builtin-shadowing files; removal of a symlink entry itself.
+- Stage B — editor: resolution rework on the shared resolver (B1/B2), turn-boundary adoption (B3), session binding across reopen/reresolve, session-only pick as a consumed per-turn override.
+- Stage C — CLI: `profile copy default`, honest `--from` capture, `gev model list` reflects the selected profile, provider-add activation scoping, override/bypass pins.
+- Stage D — B6 diagnostics and the documented upgrade procedure (no cross-version shutdown).
+- Stage E — effective logging: configured vs applied user prompt.
+- Verification: reproduction-first regression tests per blocker; full untruncated suites at the exact committed revision; real-binary v7/v8 re-verification incl. busy-stop refusal and disposal counts; one CI run; stop at awaiting-evaluation.
