@@ -1731,6 +1731,7 @@ main.
 
 Agent: Ether
 Started: 2026-12-14T22:41:17+08:00
+Completed: 2026-12-14T23:04:36+08:00
 
 ### 14.0 Jojo's prompt (verbatim)
 
@@ -1758,3 +1759,170 @@ Started: 2026-12-14T22:41:17+08:00
 - Stage C — N1: release the panel's profile binding on genuine conversation reset (not on panel reopen); the next conversation resolves the current assignment. Verify selection-triggered conversation replacement and recovery after deletion of a previously bound profile.
 - Stage D — additional items: block-lift ordering (no lift when the paired profile write fails); pending session-only pick validated at the gate (refuse/report, never silently send through another provider); a Windows-native junction containment test for the CI Windows leg (the Unix symlink tests early-return off-Unix, §13.6).
 - Verification: reproduction-first regression tests per defect; full untruncated suites at the exact committed revision; one CI run, not polled; stop at awaiting-evaluation for Hana's E3.
+
+### 14.2 Implementation record
+
+Every defect was reproduced before it was corrected; the
+reproduction tests are retained as regression tests.
+
+- **Stage A — N3 assessment and TOML editing (`5ea63b8`, with
+  Stage B).** `toml_edit` 0.25.21 — already in the workspace lock
+  tree as `toml` 1.2.3's own dependency, so adoption would have
+  added no new crate — was assessed by a spike against the pinned
+  B4 matrix before any tokenizer change. Measured: it parses and
+  decodes keys to spec (the escaped key is found by its decoded
+  name), preserves untouched content byte-for-byte, fails closed
+  on duplicate keys, and appends cleanly — but value assignment
+  through its ordinary API silently DROPS the value's trailing
+  comment (`model = "m1" # keep this note` → `model = "m2"`),
+  and key removal drops the line's comment outright; preserving
+  either requires manual decor transfer/rescue through its
+  mutable-key API. The span editor exists precisely to preserve
+  that text, and the tokenizer's only content interpretation is
+  key decoding (values are span-located; their semantics come
+  from the real TOML parser in `parse_profile`). Decision: NOT
+  adopted; instead `parse_key`'s basic-string decoding is now
+  spec-complete (`decode_basic_string`: the full named-escape
+  set plus TOML 1.1's `\e`/`\xHH` and `\uXXXX`/`\UXXXXXXXX`;
+  literal keys have no escapes by spec), which closes the N3
+  class — TOML defines no other key escape forms. The spike file
+  was removed after the decision; the assessment is recorded
+  here and in `edit_profile_text`'s doc. Also in this stage:
+  clearing a field now preserves its line's trailing comment as
+  a standalone comment line at the same indentation (the §13.5
+  residual), pinned by
+  `e2_n3_clearing_a_model_preserves_its_trailing_comment`;
+  `e2_n3_escaped_quoted_keys_are_manageable` pins `\u`/`\U`
+  keys (managed in place, raw spelling preserved, no duplicate
+  appended).
+- **Stage B — N2 shared model-pick persistence (`5ea63b8`).**
+  New gev-ai `profile::record_model_pick` (+ `ModelPick`
+  outcome): inside ONE locked transaction it parses the
+  profile's current contents and decides the association —
+  explicit provider matching the pick → model written alone;
+  provider omitted → provider and model written together,
+  freezing the association the pick was made under; a different
+  provider named → nothing written, run-only outcome. CLI
+  `ensure_model` and the editor's `ai_scoped_pick_model` both
+  call it, replacing their check-from-a-stale-load-then-write
+  flows (the CLI's omitted-provider shape saved nothing and the
+  unsaved pick then tripped the freshness gate, so that profile
+  shape could not ask at all). Pinned by
+  `e2_n2_record_model_pick_validates_association_in_the_transaction`
+  (gev-ai) and `e2_n2_ensure_model_saves_an_omitted_provider_profile_pick`
+  (CLI: typed pick saves provider+model, no "for this run only").
+- **Stage C — N1 conversation-lifetime binding (`09fda06`).**
+  `clear_ai_conversation` — the one reset primitive behind both
+  `reset_ai_conversation` and the selection-triggered
+  replacement — now RELEASES the binding (plus the dead
+  conversation's pending override and resolved config) and
+  deliberately does not re-take it: an assignment change may
+  stand in the state file not yet reconciled into this process,
+  and a binding taken from stale state would stand for the
+  whole next conversation. Ordinary panel reopening does not
+  clear, so the E1 guarantee (reopen/reconciliation never
+  switch a standing conversation) is preserved. The
+  selection-triggered replacement is cleared after the open's
+  reconcile and before its resolution, so the fresh
+  conversation resolves the current assignment. A send in the
+  still-open panel after a reset meets the freshness gate with
+  no binding standing: the gate's new bind path binds and
+  adopts the current assignment from the FRESH slice (named:
+  load/resolve — refuse on load failure, stand-in on block;
+  default: the legacy fresh resolution) instead of governing
+  by the dead conversation's installed config. Pinned by
+  `e2_n1_reset_releases_the_profile_binding`,
+  `e2_n1_selection_triggered_replacement_rebinds`, and
+  `e2_n1_deleted_bound_profile_recovers_after_reset` (deleted
+  bound profile still refuses while assigned — D4 — and
+  recovers after reassignment + reset).
+- **Stage D — additional items (`10e408f`).**
+  (i) Block-lift ordering: in CLI `model use` and the editor's
+  `ai_scoped_select` the profile write now lands FIRST and the
+  removal-block lift follows only on its success; a failed lift
+  after a landed selection is reported as exactly that (the
+  provider remains blocked; reselect to retry). The
+  provider-add paths were investigated and left unchanged:
+  their lift is part of the add operation itself (the stale
+  block against a just-recreated name), the definition append
+  is the completed intent, and both hosts already report a
+  failed profile selection without claiming it ("was added,
+  but selecting it … could not be saved" / the scoped-select
+  notice). (ii) Pending-pick validation: the freshness gate
+  now refuses the turn and names the pick when a pending
+  session-only override's provider has become blocked or
+  undefined in the fresh state (previously it was silently
+  consumed and the turn sent under the profile's provider —
+  reproduced: a second request dispatched despite the block;
+  pinned by `e2_pending_pick_that_became_invalid_refuses_at_the_gate`).
+  (iii) Windows junctions: new `#[cfg(windows)]` test
+  `e2_b5_windows_junction_profiles_dir_is_refused` creates a
+  real junction with `mklink /J` (no administrator needed)
+  standing in for the profiles dir and asserts the guard
+  refuses reads, creation and enumeration through it. It runs
+  only in the CI Windows leg — this VM cannot execute it, and
+  a local Windows-target compile check is blocked by the
+  `ring` build script needing a Windows C toolchain (an
+  environment limit, not a code error); the test uses only
+  identifiers the Unix tests already exercise in the same
+  module. Whether std's metadata flags a junction as a
+  reparse point is precisely what the CI leg establishes.
+
+Not changed: the daemon, the protocol, and the B6 upgrade
+procedure (untouched by E2's findings; the E1 real-binary
+v7/v8 harness was not re-run as no code it exercises
+changed). The latent host-prompt-kind inference (§11.4,
+§12.2, §13.5) remains unreproduced and unchanged.
+
+### 14.3 Verification (exact revision `10e408f`, untruncated outputs, cargo's own exit codes)
+
+- gev-ai (`cargo test` in `ai/`): exit 0 — lib 318 passed
+  (315 + the two N3 tests + the N2 operation test); integration
+  suites 12 + 5 + 2 + 9 + 3 + 1 passed, 0 failed. The Windows
+  junction test is cfg(windows)-gated and does not run here.
+- gev-cli bin (`cargo test --bin gev`, TMPDIR on the workspace
+  disk per the E1 environmental note): exit 0 — 163 passed,
+  2 ignored, 0 failed.
+- gev-cli integration (`cargo test --test cli_pipes`): exit 0 —
+  64 passed, 0 failed.
+- gev-editor (`cargo test` in `tui/`): exit 0 — lib 612 passed
+  (608 + three N1 tests + the pending-pick test); integration
+  suites 7 + 5 + 2 + 9 + 2 passed, 0 failed.
+- rrg root (`cargo test`): exit 0 — 195 lib + 46 + 9 + 3 + 4 + 2
+  integration passed, 0 failed.
+- CI: the run for the implementation revision `10e408f` is
+  49316248564 (queued at the time of recording; the record
+  commits around it change no code). Submitted, not polled.
+  Its Windows test leg is the native verification of the
+  junction test above.
+
+### 14.4 Report
+
+- Outcome: done — the E2 targeted corrective round is complete
+  and stops at awaiting-evaluation for Hana's E3.
+- What changed: N1 profile binding is conversation-lifetime
+  (released on genuine reset, preserved across reopens, the
+  next conversation resolves the current assignment —
+  including recovery after deletion of a bound profile); N2
+  one shared `record_model_pick` validates the provider
+  association inside the locked transaction and writes
+  provider+model together for omitted-provider profiles, used
+  by both CLI and editor; N3 spec-complete TOML key decoding
+  (escaped quoted keys manageable) after a measured
+  `toml_edit` assessment, and comment-preserving field
+  clearing; block lifts follow the profile write they belong
+  to; an invalidated pending editor pick refuses by name at
+  the gate; a Windows junction containment test added for the
+  CI Windows leg.
+- How: three stage commits (`5ea63b8`, `09fda06`, `10e408f`)
+  on `cli-daemon-g1`; reproduction-first regression tests for
+  every defect; full untruncated suites at `10e408f`.
+- Left over: CI run 49316248564 pending (not polled) — its
+  Windows leg carries the junction verification, which could
+  not be executed or compile-checked locally (cfg(windows)
+  test; `ring`'s build script needs a Windows toolchain this
+  VM lacks). The E1 v7/v8 real-binary harness was not re-run
+  (no daemon/protocol code changed). No C2, BIOS interface,
+  unrelated refactoring, PG7–PG10 or merge into main.
+- Binary size: not applicable (no new dependency — `toml_edit`
+  was assessed and not adopted — and no large feature).
