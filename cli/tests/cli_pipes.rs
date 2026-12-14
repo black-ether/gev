@@ -1764,6 +1764,105 @@ fn c2_need_capability_across_embedded_daemon_and_retained_session() {
     assert_eq!(stub.dropped(), 0);
 }
 
+/// C2 §5: a DETACHED turn (the PG5 detached path,
+/// not a retained session) under a `need = false`
+/// profile. The turn is dispatched detached, its
+/// client is killed mid-turn, and the provider's
+/// NEED-shaped reply becomes the turn's final
+/// answer: a later attach collects it verbatim, and
+/// the provider saw exactly one request — a NEED
+/// execution would have fetched and redispatched
+/// (a second request), so one request also proves
+/// zero retrievals.
+#[cfg(unix)]
+#[test]
+fn c2_detached_turn_with_need_disabled_collects_the_final_answer() {
+    let need = "NEED: lines 1-2";
+    let release = Arc::new(AtomicBool::new(false));
+    let stall = release.clone();
+    let stub = start_scripted_stub_with(&[need], move |served, stream, response| {
+        if served > 0 {
+            return stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok();
+        }
+        let stalled = std::time::Instant::now();
+        while !stall.load(Ordering::SeqCst) && stalled.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
+    });
+    let home = daemon_fixture("c2-detached-need-disabled", &stub, "auth = \"none\"");
+    write_profile(
+        &home,
+        "quiet",
+        "provider = \"Fixture\"\n\n[capabilities]\nneed = false\n",
+    );
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let mut client = home
+        .base_command(Path::new(env!("CARGO_BIN_EXE_gev")))
+        .args(["--detach", "--profile", "quiet", "detached question"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The turn id is reported on stderr at dispatch.
+    let mut turn_id = String::new();
+    {
+        use std::io::Read as _;
+        let mut buf = [0u8; 512];
+        let mut text = String::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while turn_id.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the turn id is reported");
+            match client.stderr.as_mut().unwrap().read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if let Some(line) = text.lines().find(|l| l.starts_with("gev: turn ")) {
+                        turn_id = line.trim_start_matches("gev: turn ").trim().to_string();
+                    }
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
+    }
+    assert!(!turn_id.is_empty(), "the dispatch reported a turn id");
+    // Kill the client mid-turn: the detached
+    // execution keeps running without it.
+    client.kill().unwrap();
+    let _ = client.wait();
+    // The provider answers; the turn completes with
+    // no consumer attached, and the slot frees.
+    release.store(true, Ordering::SeqCst);
+    let socket = daemon_socket_path(&home);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut probe = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        probe
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let admission = read_json_frame(&mut probe);
+        if admission.get("Ready").is_some() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the slot frees at completion");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Attach collects the final answer: the NEED
+    // text itself, verbatim — under NEED enabled it
+    // would have been discarded for a fetched
+    // redispatch's answer instead.
+    let attached = home.run(&["--attach", &turn_id]);
+    assert_eq!(attached.status.code(), Some(0), "{}", stderr(&attached));
+    assert_eq!(stdout(&attached), format!("{need}\n"));
+    assert_eq!(
+        stub.bodies().len(),
+        1,
+        "exactly one provider request: no NEED fetch, no redispatch"
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
 /// Write a named profile file into a fixture home.
 fn write_profile(home: &TempHome, name: &str, contents: &str) {
     let profiles = home.home.join(".config").join("gev").join("profiles");

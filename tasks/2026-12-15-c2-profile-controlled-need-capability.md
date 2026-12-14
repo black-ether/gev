@@ -241,7 +241,9 @@ No C3, BIOS interface or unrelated changes.
   - Evidence: all four `c2x_*` tests pass; full gev-ai suite exit 0 (lib 328 = 324 + 4 new)
 - [x] Item 2: verify `record_model_pick` association guarantees under a standing `[capabilities]` section (omitted provider, omitted model, different provider)
   - Evidence: `c2x_record_model_pick_with_capabilities_section` — omitted provider ⇒ `ProviderAndModel` with both written at the top level and `need = false` preserved; omitted model ⇒ `ModelOnly`; different named provider ⇒ `DifferentProvider` and the file byte-identical. The defect was item 1's append path, not the association logic (decided inside the locked transaction, unchanged)
-- [ ] Add one detached-session test (PG5 detached path) with NEED disabled: final response collected via attach, exactly one provider request, zero retrievals
+- [x] Add one detached-session test (PG5 detached path) with NEED disabled: final response collected via attach, exactly one provider request, zero retrievals
+  - Where: `cli/tests/cli_pipes.rs`, `c2_detached_turn_with_need_disabled_collects_the_final_answer` (unix; modeled on the PG5 client-death detached test: dispatch `--detach --profile quiet`, kill the client mid-turn while the provider stalls, release, wait for the slot to free, then `--attach`)
+  - Evidence: passes — attach collects the NEED-shaped reply verbatim as the final answer (under NEED enabled it would have been discarded for a fetched redispatch's answer), `stub.bodies().len() == 1` (exactly one provider request ⇒ no fetch and no redispatch ⇒ zero retrievals), `stub.dropped() == 0`. This closes the §2/§4 gap noted in the original C2 record (detached sessions previously had no C2-specific test)
 - [ ] Full verification at the exact committed revision (untruncated output, cargo's own exit codes, TMPDIR on the workspace disk for gev-cli); push, submit CI, do not poll; stop at awaiting-evaluation
 
 ### §5.1 Reproduction (pre-fix, at `fea1ace`)
