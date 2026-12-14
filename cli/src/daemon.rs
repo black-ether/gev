@@ -314,6 +314,23 @@
 //!   `Busy` and never dispatched. `gev daemon stop`
 //!   is bounded (10 s) and confirms the endpoint and
 //!   pid are gone before reporting stopped.
+//! - **Cross-version upgrade (C1.4, corrected in E1).**
+//!   There is NO cross-version shutdown: a client
+//!   whose protocol differs from the running daemon's
+//!   cannot stop it, and no diagnostic may suggest
+//!   otherwise (an earlier text told users to run the
+//!   NEW binary's `gev daemon stop` against the old
+//!   daemon — which refuses — or to stop the process
+//!   directly; both instructions were wrong and are
+//!   removed). The supported procedure is: (1) stop
+//!   the daemon with the gev version that started it —
+//!   that version's `gev daemon stop` speaks the
+//!   running protocol, refuses while busy, and names
+//!   the retained sessions it discards; (2) install
+//!   the new version; (3) start the new daemon (the
+//!   first `--backend daemon` ask or `gev daemon
+//!   start`). Incompatible asks refuse at admission
+//!   with zero provider requests in both directions.
 //! - **Foreground preserved.** `gev --serve-ai` is
 //!   the same `serve()` under the same contracts;
 //!   nothing starts the daemon automatically.
@@ -1233,7 +1250,7 @@ fn daemon_status() -> i32 {
         }
         DaemonQuery::Incompatible => {
             println!(
-                "gev daemon: running (incompatible daemon — it refused this protocol's status request; restart it to manage it)"
+                "gev daemon: running (incompatible daemon — it speaks a different protocol and refused this protocol's status request; only the gev version that started it can manage it: stop it with that version's `gev daemon stop`, then start this version's daemon)"
             );
             println!("  config root: {}", root.display());
             1
@@ -1325,7 +1342,7 @@ fn daemon_start() -> i32 {
         }
         DaemonQuery::Incompatible => {
             eprintln!(
-                "gev: an incompatible AI daemon is already running for this config root; stop it before starting another"
+                "gev: an incompatible AI daemon is already running for this config root; stop it with the gev version that started it (that version's `gev daemon stop`), then start this version's daemon"
             );
             return 1;
         }
@@ -1577,13 +1594,13 @@ fn daemon_stop() -> i32 {
         DaemonQuery::Running(status) => status,
         DaemonQuery::OldDaemon => {
             eprintln!(
-                "gev: daemon stop: the running daemon predates PG6 and has no shutdown operation; stop its process directly"
+                "gev: daemon stop: the running daemon predates PG6 and has no shutdown operation, so no gev version can stop it over this endpoint; nothing was stopped"
             );
             return 1;
         }
         DaemonQuery::Incompatible => {
             eprintln!(
-                "gev: daemon stop: the running daemon is protocol-incompatible and cannot be shut down over this endpoint; stop its process directly"
+                "gev: daemon stop: the running daemon speaks a different protocol, and this gev cannot shut it down. Stop it with the gev version that started it (that version's `gev daemon stop` matches the running protocol), then run this gev; nothing was stopped"
             );
             return 1;
         }
@@ -1725,8 +1742,10 @@ fn ask_over_ipc(
         Admission::Ready { .. } => {
             return Err(invalid(
                 "incompatible AI daemon protocol version — the running daemon speaks a \
-                 different protocol than this gev. Restart it to upgrade: `gev daemon stop`, \
-                 then ask again (a stop counts and names any retained sessions it discards)",
+                 different protocol than this gev, and this gev cannot stop it. To upgrade: \
+                 stop the daemon with the gev version that started it (that version's \
+                 `gev daemon stop` matches the running protocol, and counts and names any \
+                 retained sessions it discards), then ask again with this gev",
             ))
         }
         Admission::Busy => return Err(io::Error::new(io::ErrorKind::WouldBlock, BUSY)),
@@ -1892,8 +1911,10 @@ fn close_session_over_ipc(id: &str) -> io::Result<()> {
         Admission::Ready { .. } => {
             return Err(invalid(
                 "incompatible AI daemon protocol version — the running daemon speaks a \
-                 different protocol than this gev. Restart it to upgrade: `gev daemon stop`, \
-                 then ask again (a stop counts and names any retained sessions it discards)",
+                 different protocol than this gev, and this gev cannot stop it. To upgrade: \
+                 stop the daemon with the gev version that started it (that version's \
+                 `gev daemon stop` matches the running protocol, and counts and names any \
+                 retained sessions it discards), then ask again with this gev",
             ))
         }
         Admission::Busy => return Err(io::Error::new(io::ErrorKind::WouldBlock, BUSY)),
