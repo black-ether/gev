@@ -279,6 +279,12 @@ scripts/measure-cli-daemon.py     measures the CLI process modes
                                   daemon) against a local
                                   deterministic provider: latency
                                   and working set per workload
+scripts/verify-pg6-windows.py     native Windows probes for the PG6
+                                  daemon lifecycle: capture-pipe
+                                  start, named-pipe status and raw
+                                  shutdown, duplicates, independence,
+                                  terminated-process detection, real
+                                  console closure (isolated roots)
 ```
 
 Name inversion: `cli/` builds `gev`; `tui/` is package `gev` but
