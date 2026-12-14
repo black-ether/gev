@@ -1474,3 +1474,342 @@ attach-replay test; until it reports, those remain CI-pending rather
 than verified.
 
 Status: **awaiting evaluation** (Hana's E2).
+
+## Independent evaluation E2 (2026-12-14) — accept
+
+Agent: Hana (independent evaluator)
+Started: 2026-12-14T15:11:19+08:00 (Jo's brief)
+Completed: 2026-12-14T15:19:06+08:00
+
+Prompt (Jo, 2026-12-14, verbatim):
+
+> Perform independent PG6 E2 evaluation at `c5810c9` on `cli-daemon-g1`.
+>
+> Hermes completed both the native Windows investigation and cross-platform integration. Review these records alongside the amended PG6 contracts and E1:
+>
+> - `tasks/2026-12-13-pg6-daemon-lifecycle.md`
+> - `tasks/2026-12-14-pg6-windows-native.md`
+> - `tasks/2026-12-14-pg6-integration-macos.md`
+>
+> Verify B1–B4 corrections, startup-timeout cleanup, unified lifecycle admission, diagnostic accuracy and the evidence supporting the macOS replay-test classification.
+>
+> Review Hermes's native Windows A/B reproduction and verification harness. Distinguish independently verified behavior from executor-reported evidence.
+>
+> CI run 49214536521 at implementation head `9c22713` completed 11/12. Windows failed before reaching the CLI tests, in two existing gevcard concurrency tests:
+>
+> - `verification_holds_under_concurrent_disjoint_writes`
+> - `two_processes_store_disjoint_credentials`
+>
+> Investigate whether these failures are pre-existing intermittency or related to the current changes. Do not assume they are flakes merely because gev-ai source was untouched.
+>
+> Determine whether PG6 meets its amended contracts and identify any remaining acceptance blockers.
+>
+> Targeted E2 only. No production changes, no PG7, no capability profiles, no gevh integration. Stop with an independent verdict.
+
+Evaluated revision: `c5810c9`
+(`c5810c9daa1ea8afcd39304beb972e0209caac91`, exact tip of
+`cli-daemon-g1` at evaluation time); implementation head
+`9c22713`, the only commit between them being the I4
+records commit `c5810c9` itself ([skip ci], task record
+only). Basis: amended contracts L1′/L2′/L3′/L5′/L6′/L6″
+above plus L2/L4/L7/L8 as written, read before the
+corrective close-outs; E1's verified findings carry
+forward. Method: black-box probes against the binary
+built at `c5810c9` on Linux with a counting stub
+provider, fake control endpoints, real process
+manipulation (unreaped zombies, SIGSTOP-injected startup
+stall, concurrent starts, endpoint-directory tampering),
+source inspection of the full `ad049ff..9c22713` diff,
+targeted suite re-runs, CI run 49214536521 job/log
+inspection plus prior-run comparison, and a critical
+read of `scripts/verify-pg6-windows.py`. No production
+changes were made by the evaluator.
+
+**Verdict: accept.** B1–B4 are each corrected and
+verified to the extent this machine plus CI allow; the
+startup-timeout cleanup, unified admission, diagnostic
+classes and the macOS classification all hold. The one
+red CI job is a pre-existing gevcard intermittency with
+no causal path from the PG6 changes (below), not a PG6
+regression. No remaining acceptance blockers. One small
+diagnostic residual and several record/harness
+overstatements are recorded as non-blocking; acceptance
+is Jo's, and this recommendation is not acceptance or a
+merge. No PG7, no capability profiles, no gevh
+integration by the evaluator.
+
+### B1–B4 corrections
+
+- **B1 (L1′) — fixed, independently verified.** Unix
+  `endpoint()` is fixed at `/tmp/gev-ai-<uid>/`; XDG and
+  TMPDIR are ignored, so one canonical root maps to one
+  endpoint/lock pair in every environment. Black-box:
+  start under a private `XDG_RUNTIME_DIR`+`TMPDIR`, then
+  status/duplicate-start/ask/stop from an environment
+  without them all address the same pid; no second
+  daemon; cross-environment stop actually stops it.
+  `daemon_xdg_environments_share_one_daemon` passes
+  locally and in both macOS CI jobs.
+- **B2 (L6′) — fixed, independently verified on Linux,
+  CI-verified on macOS.** `process_running` is
+  termination-aware (`/proc` Z/X on Linux, `ps` state on
+  macOS, `GetExitCodeProcess` STILL_ACTIVE on Windows)
+  and is the one check behind stop confirmation, stale
+  classification and start cleanup. The exact E1 probe
+  now passes: restart over a foreground daemon whose
+  parent never reaps it completes in 0.31 s with a
+  replacement daemon running (E1: false 10 s timeout, no
+  replacement); a SIGKILLed zombie's metadata is
+  classified stale and removed by status. The macOS
+  `ps` path executed for the first time in CI run
+  49214536521 — `test (macos-15)` and
+  `test (macos-15-intel)` both green, including the
+  `#[cfg(unix)]` zombie test. The Windows exit-code leg
+  is executor-reported (Hermes V5) plus code inspection;
+  see the evidence split below.
+- **B3 (L6″) — fixed by construction, verified.**
+  Admission, shutdown claim and status are transitions/
+  reads of one mutex-guarded `Lifecycle` phase; the
+  permit exists only as its transition and releases
+  back into the same state. Source audit found no
+  admission path bypassing it (control-endpoint
+  attach/cancel/status remain deliberately ungated per
+  PG5; they cannot admit an execution). The unit test
+  pins held-permit refusal with state unchanged,
+  no-admission-after-claim, and second-claim `Already`.
+  Black-box: stop refused while a gated execution held
+  the permit, the execution then completed; after a raw
+  shutdown claim a further ask executed nothing (zero
+  additional provider requests). `process::exit` in the
+  shutdown drain therefore cannot cut an admitted
+  execution.
+- **B4 (L2′) — cause established, correction verified
+  as far as artifacts allow.** The A/B logic is sound:
+  toggling only the inherit-clearing block at a fixed
+  head reproduces the CI symptom (stage log stops at
+  `RUN … daemon start`, no DONE, daemon alive), and the
+  standalone probe ties the held write end to the
+  daemon (start exits rc=0 in ~132 ms, capture EOF
+  withheld until the daemon is killed; EOF ≈ exit with
+  L2′ restored). That isolates inherited std handles as
+  the blocking mechanism, and the code is correct API
+  use (null/INVALID checks, borrowed handles not
+  closed, restart covered via `daemon_start`, compile
+  fix is feature-only with `Cargo.lock` untouched). The
+  bounded runner drain (`de81a74`) converts any
+  recurrence into a 10 s named failure. In CI at
+  `9c22713` the Windows installer and lifecycle jobs are
+  green; the Windows test job failed earlier, in gev-ai
+  (below), so the Windows CLI suite has no CI execution
+  at this head — its evidence is Hermes's native run
+  (executor-reported) at code identical for Windows
+  purposes. That is a record-completeness gap, not a
+  correctness finding; one CI rerun would close it and
+  simultaneously test the gevcard intermittency
+  hypothesis, at Jo's choice.
+
+### Startup timeout, concurrent starts, diagnostics
+
+- **Startup-timeout cleanup (L3′(b)) — verified
+  black-box**, closing the corrective close-out's
+  "not directly test-covered" gap: the spawned child was
+  SIGSTOPped after it wrote metadata, inside the
+  readiness window; `daemon start` reported the 10 s
+  readiness failure (10.6 s), the child was killed and
+  reaped (pid gone, not a zombie), its metadata was
+  removed, and status then reported stopped. A failed
+  start leaves no child behind.
+- **Concurrent starts (L3′(a)) — verified:** 15 rounds
+  of 6 barrier-synchronized starts each produced exactly
+  one success naming the surviving pid and five
+  "already running" refusals; no "exited during
+  startup", one daemon throughout.
+- **Diagnostic classes (L3′(d)) — verified** against
+  fake control endpoints (incompatible-version reply,
+  unrecognized reply, accept-and-hold silence bounded at
+  ~5.3 s) and a real pre-PG6 v7 daemon: status/stop/
+  start never report these as stopped/not-running, and
+  each refusal names its class. Metadata mismatch is
+  flagged with the endpoint pid authoritative (L3′(c));
+  `daemon.log` type checks refuse `/dev/null` and fifo
+  targets without blocking, the startup-failure tail is
+  bounded (8,279 bytes of stderr against a 1 MiB log,
+  marker present), `daemon logs` streams the full file,
+  and the `--serve-ai` help again documents proxy-env
+  ownership and restart (L5′).
+- **Residual (non-blocking): connect errors still
+  classify as NotRunning.** `query_status` maps every
+  connect failure to NotRunning, while L3′(d) reserves
+  that for "no endpoint". Reproduced: with the daemon
+  running and the endpoint directory's mode loosened to
+  0755, status prints the headline "gev daemon:
+  stopped" — mitigated by the stale-metadata note naming
+  the live pid and "endpoint does not answer", but the
+  headline is wrong. The same shape exists on Windows
+  for pipe-busy past the 1 s wait, and for peer-uid/
+  resource errors. No safety risk (nothing is signalled
+  by pid; start still fails on the endpoint lock;
+  restart degrades to an honest refusal), and the two
+  classes decision 4 named — unresponsive and
+  incompatible — are now correct, so this is recorded
+  as a small residual rather than a blocker. The fix is
+  one function: NotFound/ConnectionRefused →
+  NotRunning, other connect errors → Unresponsive. If
+  Jo reads L3′(d) strictly, that is a one-function
+  corrective round; the evaluator does not require it
+  for acceptance.
+
+### macOS attach-replay classification — supported
+
+The exclusion proof holds in code: "collected" requires
+`completed && acked` and no collect frame was sent;
+buffered frames never shrink, so beyond-end is
+impossible; the only reachable reply is the
+consumer-slot refusal PG5's one-consumer contract
+mandates, and slot release is inherently asynchronous
+(watcher EOF → condvar → pump clears the consumer), so
+a daemon that waited would violate PG5. `raw_attach_retry`
+is 10 s-bounded and gated on the exact refusal text; it
+cannot mask a never-release (deadline assert), lost
+events (contiguity asserted) or wrongful collection
+(not retried) — only release latency, which PG5 does
+not bound. The new test pins refusal-while-provably-open
+plus bounded release/replay. Independently: CI run
+49131814338's macOS failure matches the record exactly,
+both macOS test jobs are green at `9c22713`, and the
+replay test passed 30/30 locally under CPU load.
+Hermes's 10/40 → 0/40 soak numbers are executor-reported,
+not re-run. Two record nits: "four other attach tests"
+is four call sites in one test; and the shipped
+`gev --attach` client does not itself retry the
+transient refusal the new protocol text describes —
+a hard error with no data loss, a follow-up, not a PG6
+blocker.
+
+### Windows evidence: verified vs executor-reported
+
+Independently verifiable from artifacts in-repo: the
+diffs and code (L2′ mechanism, `process_running`,
+feature-only compile fix), the harness source, and
+record/commit consistency for `332799a..cc2d60c` (no
+production change beyond the compile fix).
+Executor-reported only, not independently inspectable:
+the MSVC toolchain, the E0432 reproduction, both A/B
+arms (n=1 each; `pipe_probe.py` and raw logs are not in
+the repo), all native timings and suite counts, the
+27/27 harness runs, console closure, and the release
+size. The mechanism conclusion does not depend on the
+weakest of these — the A/B design plus CI's green
+Windows installer/lifecycle jobs and the code audit
+carry it — but the records overstate in places, and
+those sentences should not be relied on:
+
+- "The only difference from the hanging head `b26f249`
+  on the start path is the L2′ block" is false as
+  written; that range changes `daemon.rs` by ~546 lines
+  including several `daemon_start` hunks. The A/B
+  isolation at a fixed head is the valid evidence;
+  original-hang causation is inference from symptom
+  identity, which is strong but is inference.
+- "27/27" and "every Stage 3 behaviour verified the
+  same way" overstate the harness: restart, refusal and
+  exactly-once are Rust tests, not harness checks; v5's
+  `OpenProcess`-still-resolves contrast is printed, not
+  asserted; v4's parent-gone check can pass vacuously;
+  capture EOF is asserted for stdout only; v6 shows
+  DETACHED_PROCESS survival, and "exactly as clicking
+  the close box" (WM_CLOSE vs CTRL_CLOSE_EVENT) is
+  asserted, not established. The harness also has no
+  per-probe exception isolation and no daemon cleanup
+  on failure. None of this undermines the lifecycle
+  behaviour; it bounds what the harness alone proves.
+- `SetHandleInformation`'s return value is ignored; a
+  clearing failure would silently restore the B4 hang
+  with no diagnostic. The stdio-only scope of the
+  mitigation (other inheritable handles still leak;
+  needs `STARTUPINFOEX`) is recorded honestly and
+  stands as a limitation.
+
+### CI 49214536521 and the gevcard failures
+
+11/12 at exact `9c22713`; the only red job is
+`test (windows-latest)`, failing in the gev-ai step —
+before the CLI step — in
+`verification_holds_under_concurrent_disjoint_writes`
+(churn thread `unwrap()` on `Err(Unavailable)`,
+`gevcard.rs:1414`) and
+`two_processes_store_disjoint_credentials` (child writer
+failed with empty stderr, `gevcard.rs:1380`; the
+assertion prints no exit status, so the child's exact
+failure mode is unrecoverable from the log — a
+test-diagnostics gap). Classification: **pre-existing
+Windows intermittency, not PG6-related**, on evidence,
+not on the untouched-source shortcut:
+
+- No causal path exists. `ad049ff..9c22713` touches only
+  `cli/`, `scripts/`, `MAP.md` and task records; no
+  `ai/`, no `Cargo.lock` change, the only dependency
+  change is the cli-only `Win32_System_Console` feature.
+  gev-ai does not link daemon code, and workflow order
+  (rrg → tui → ai → cli) means no CLI test or daemon had
+  run in that job, so leaked-process/contention theories
+  from PG6 are impossible.
+- The mechanism is designed behaviour meeting an
+  unconditional assertion: `Unavailable` is the fold for
+  lock contention past the 2 s deadline (and
+  rename-over-open-file failure, whose Windows retry is
+  only 8×10 ms while a competitor's pre-lock ACL
+  assessment runs outside the lock). The tests perform
+  10+10 / 8+8 serialized puts amid ~292 parallel tests
+  yet assert every put returns `Committed`. No
+  lost-update or content assertion failed; sibling
+  concurrency tests passed in the same suite, and both
+  tests passed on ubuntu/macOS in this run.
+- History: identical ai code passed the Windows ai step
+  at `332799a` and `b26f249` and at PG3/PG4/PG5 heads;
+  a failed-log search across 15 earlier failed/cancelled
+  branch runs found no prior gevcard failure — first
+  observed occurrence, consistent with low-rate
+  intermittency. A Linux repeat (30/30) excludes a
+  deterministic break and says nothing about Windows
+  timing, and is recorded as such.
+
+Under L8 nothing PG6 touched regressed; this is a
+gevcard test-robustness item (unconditional `Committed`
+assertion vs a designed contention outcome, plus child
+diagnostics) for a future round, not a PG6 acceptance
+blocker. The one consequence for this record is noted
+under B4: the Windows CLI suite has no CI execution at
+`9c22713`.
+
+### Suites re-run by the evaluator (Linux, `c5810c9`)
+
+- Black-box probe suite: 39 checks pass, 1 fail — the
+  connect-error residual above, reproduced deliberately.
+- `cargo test --test cli_pipes daemon_`: 40 passed.
+  Attach filter: 5 passed. Lifecycle unit test: 1
+  passed. Replay test under CPU load: 30/30.
+- Full suites were not re-run; Hermes's Linux/Windows
+  counts and the green ubuntu/macOS CI test jobs at
+  `9c22713` cover preservation, and E1's preservation
+  findings carry forward where the corrective diff does
+  not reach.
+
+### Non-blocking findings and limitations
+
+- Connect-error classification residual (above).
+- Record/harness overstatements (above); shipped
+  `--attach` does not retry the transient refusal;
+  instance-only metadata mismatch note names the same
+  pid twice instead of the instances; module doc
+  overstates "connections accepted after claim answered
+  Busy" (main endpoint only); close-out overclaims
+  suite coverage of concurrent shutdown.
+- Stdio-only handle hygiene, log rotation deferred,
+  pid-reuse and long-uptime behaviour unexercised —
+  as recorded by the executors, unchanged.
+
+Status: **awaiting Jo's acceptance** (E2 verdict:
+accept; no remaining acceptance blockers). No
+production changes, no merge, no PG7, no capability
+profiles, no gevh integration by the evaluator.
