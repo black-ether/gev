@@ -215,14 +215,17 @@ pub struct AiPanel {
     /// installs the blocked stand-in and refuses
     /// (D4), exactly as for a blocked provider.
     pub(super) profile_error: Option<String>,
-    /// The profile identity this panel session is
-    /// BOUND to (C1.5, E1): set at the first profile
-    /// load of the process and never revised by a
-    /// later assignment change — reopen and
-    /// re-resolution resolve THIS profile, so an
-    /// assignment change cannot switch an existing
-    /// editor session. A new editor process binds
-    /// afresh from the then-current assignment.
+    /// The profile identity the current CONVERSATION
+    /// is BOUND to (C1.5; E1 set it at first load,
+    /// E2/N1 corrected the lifetime): set when a
+    /// conversation's first profile load resolves
+    /// it, preserved across panel reopens while the
+    /// conversation stands — an assignment change
+    /// cannot switch an existing conversation — and
+    /// RELEASED when the conversation is genuinely
+    /// reset (`clear_ai_conversation`), so the next
+    /// conversation binds afresh from the
+    /// then-current assignment.
     pub(super) bound_profile: Option<String>,
     /// The config the shared gev-ai resolver produced
     /// at the last resolution under the profile
@@ -1387,21 +1390,6 @@ impl Model {
     /// file and the variable instead of a broken panel.
     pub(super) fn open_ai_panel(&mut self) {
         let _ = ai::ensure_template();
-        // A7f.2: reconcile the held AI slice against
-        // the fresh state file before anything
-        // builds on it — another process's provider
-        // removal and selection block must be in
-        // force at this open (the W1 window), and an
-        // unreadable state file fails the open
-        // closed rather than resolving from stale
-        // security state.
-        self.ai_reconcile_state_at_open();
-        // A fresh load on every open: an ai.toml edit
-        // takes effect on the next open. Providers the
-        // panel itself added that live in state join
-        // the file's list through the engine's merge
-        // (the file wins name clashes).
-        let (selected, auth_errors, requested) = self.ai_reresolve();
         // The selection snapshot, taken at the
         // open: it is both a fresh conversation's
         // initial target and the yardstick a
@@ -1411,6 +1399,15 @@ impl Model {
         // target following the selection — see
         // `ai_follow_selection`.)
         let sel_snapshot = self.selection_target();
+        // A7f.2: reconcile the held AI slice against
+        // the fresh state file before anything
+        // builds on it — another process's provider
+        // removal and selection block must be in
+        // force at this open (the W1 window), and an
+        // unreadable state file fails the open
+        // closed rather than resolving from stale
+        // security state.
+        self.ai_reconcile_state_at_open();
         if let Some((new_target, _)) = &sel_snapshot {
             // A selection-triggered open against an
             // existing conversation: the selection
@@ -1423,6 +1420,13 @@ impl Model {
             // a selection, so it always restarts. (A
             // plain open with no selection never lands
             // here and reopens exactly as before.)
+            // E2/N1: the replacement is cleared AFTER
+            // the reconcile and BEFORE this open's
+            // resolution — clearing releases the old
+            // conversation's profile binding, and the
+            // fresh conversation must be resolved
+            // under the current assignment, not the
+            // replaced conversation's binding.
             if !self.ai.session.history_is_empty() {
                 let same = match &self.ai.target {
                     Some(old) if old.selection => {
@@ -1435,6 +1439,12 @@ impl Model {
                 }
             }
         }
+        // A fresh load on every open: an ai.toml edit
+        // takes effect on the next open. Providers the
+        // panel itself added that live in state join
+        // the file's list through the engine's merge
+        // (the file wins name clashes).
+        let (selected, auth_errors, requested) = self.ai_reresolve();
         if self.ai.session.history_is_empty() {
             // An active outline selection is the ask
             // target when there is one (snapshotted
@@ -2080,8 +2090,24 @@ impl Model {
 
     /// Drop the conversation's contents — history,
     /// transcript, target, any in-flight request —
-    /// without a word. The panel's config and provider
-    /// state stay; only the conversation goes.
+    /// without a word. Only the conversation goes —
+    /// and with it, its profile binding (E2/N1): the
+    /// binding is conversation-lifetime, so a genuine
+    /// reset RELEASES it (a deleted bound profile can
+    /// no longer refuse every future conversation)
+    /// and the next conversation binds afresh at its
+    /// first resolution — the open's reconcile-then-
+    /// resolve, or the freshness gate's bind path for
+    /// a send in the still-open panel — from the
+    /// then-current assignment. The pending
+    /// session-only override was the old
+    /// conversation's next turn, and the resolved
+    /// config was its resolution; both go too. The
+    /// binding is deliberately NOT re-taken here: an
+    /// assignment change may stand in the state file
+    /// not yet reconciled into this process, and a
+    /// binding taken from stale state would stand
+    /// for the whole next conversation.
     fn clear_ai_conversation(&mut self) {
         // The engine-owned half (history, the
         // in-flight request, the loop counters, the
@@ -2097,6 +2123,9 @@ impl Model {
         self.ai.dropdown = None;
         self.ai.form = None;
         self.ai.credential_form = None;
+        self.ai.bound_profile = None;
+        self.ai.pending_override = None;
+        self.ai.resolved_cfg = None;
     }
 
     /// Reset the AI conversation (a reload adopted a
@@ -3174,6 +3203,114 @@ impl Model {
         // exactly what `ai_reresolve` +
         // `ai_apply_provider` would install.
         let parsed = ai::load_providers();
+        // E2/N1: no profile is BOUND — the previous
+        // conversation was reset (or none has resolved
+        // yet) and this send, in the still-open panel,
+        // starts a new conversation. The installed
+        // config belongs to the dead conversation and
+        // does not govern: bind and resolve the
+        // CURRENT assignment from the fresh slice and
+        // adopt it wholesale (a new conversation has
+        // no predecessor to freshness-compare
+        // against). A named assignment that cannot
+        // load refuses; a blocked resolution installs
+        // its stand-in and the engine's refusal
+        // stands, as at open.
+        if self.ai.bound_profile.is_none() {
+            let name = gev_ai::profile::active_profile_name(
+                &fresh_slice,
+                gev_ai::profile::Frontend::Editor,
+                None,
+            )
+            .unwrap_or_else(|_| gev_ai::profile::DEFAULT_PROFILE.to_string());
+            if name != gev_ai::profile::DEFAULT_PROFILE {
+                let loaded = Self::profiles_dir()
+                    .ok_or_else(|| "no configuration location could be resolved".to_string())
+                    .and_then(|dir| {
+                        gev_ai::profile::load_profile(&dir, &name).map_err(|e| e.to_string())
+                    });
+                let profile = match loaded {
+                    Ok(profile) => profile,
+                    Err(reason) => {
+                        self.ai_notice(format!(
+                            "profile '{name}' could not be loaded ({reason}) — this send was refused and nothing was sent"
+                        ));
+                        return false;
+                    }
+                };
+                let cfg = match gev_ai::profile::resolve_profile_config(
+                    &parsed,
+                    &fresh_slice,
+                    &profile,
+                ) {
+                    Ok(cfg) => cfg,
+                    Err(reason) => {
+                        let block = ai::SelectionBlock {
+                            provider_name: profile.name.clone(),
+                            reason,
+                        };
+                        ai::blocked_config(
+                            &block,
+                            &profile.system_prompt_extra.clone().unwrap_or_default(),
+                            profile.context_policy.unwrap_or_default(),
+                        )
+                    }
+                };
+                self.ai.bound_profile = Some(name);
+                self.ai.profile = profile;
+                self.ai.system_extra = cfg.system_prompt_extra.clone();
+                self.ai.context_policy = cfg.context_policy;
+                self.ai.resolved_cfg = Some(cfg.clone());
+                let merged = parsed.merged_with_state(&fresh_slice);
+                self.ai.providers = merged.list.clone();
+                if let Some(idx) = self
+                    .ai
+                    .providers
+                    .iter()
+                    .position(|p| p.name == cfg.provider_name)
+                {
+                    self.ai.active_provider = idx;
+                }
+                self.ai.session.set_config(cfg);
+                return true;
+            }
+            // A default assignment: adopt the legacy
+            // resolution computed from the fresh
+            // slice (the same shape the legacy branch
+            // below uses), bind the built-in, and let
+            // the turn proceed — the dead
+            // conversation's installed config takes no
+            // part in the comparison.
+            self.ai.bound_profile = Some(gev_ai::profile::DEFAULT_PROFILE.to_string());
+            self.ai_load_profile();
+            let merged = parsed.merged_with_state(&fresh_slice);
+            let selected = merged.resolve(fresh_slice.provider.as_deref(), None);
+            let cfg = if let Some(block) = &selected.selection_block {
+                ai::blocked_config(block, &merged.system_prompt_extra, merged.context_policy)
+            } else if let Some(provider) = merged.provider_named(&selected.provider_name) {
+                ai::config_for(
+                    provider,
+                    fresh_slice.model_for(&provider.name),
+                    &merged.system_prompt_extra,
+                    merged.context_policy,
+                )
+            } else {
+                selected.clone()
+            };
+            self.ai.providers = merged.list.clone();
+            self.ai.system_extra = merged.system_prompt_extra.clone();
+            self.ai.context_policy = merged.context_policy;
+            if let Some(idx) = self
+                .ai
+                .providers
+                .iter()
+                .position(|p| p.name == cfg.provider_name)
+            {
+                self.ai.active_provider = idx;
+            }
+            self.ai.session.set_config(cfg);
+            return true;
+        }
         if installed.profile_name != gev_ai::profile::DEFAULT_PROFILE {
             // E1/B3 — the named regime's turn boundary:
             // re-resolve the session's BOUND profile

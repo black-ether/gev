@@ -9725,6 +9725,142 @@ fn e1_editor_assignment_change_does_not_switch_the_session() {
     drop(home);
 }
 
+/// E2/N1 fixture: two profiles (research → Alpha,
+/// other → Beta) over the a8d two-provider config,
+/// the editor assigned `research`.
+fn e2_n1_fixture(tag: &str, url: &str) -> (ConfigHome, Model, std::path::PathBuf) {
+    let (home, m, state_path) = a7f2_panel(tag, &a8d_toml(url), "profile_editor = \"research\"\n");
+    let profiles = home.config_dir().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("research.toml"),
+        "provider = \"Alpha\"\nsystem_prompt_extra = \"research prompt\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        profiles.join("other.toml"),
+        "provider = \"Beta\"\nsystem_prompt_extra = \"other prompt\"\n",
+    )
+    .unwrap();
+    (home, m, state_path)
+}
+
+#[test]
+fn e2_n1_reset_releases_the_profile_binding() {
+    // E2/N1: the binding is conversation-lifetime.
+    // A plain reopen preserves it (the E1 guarantee);
+    // a genuine conversation reset releases it, and
+    // the next conversation resolves the CURRENT
+    // assignment.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let url = ai_stub(vec![ai_sse(&["unused"])]);
+    let (home, mut m, state_path) = e2_n1_fixture("e2-n1-reset", &url);
+    let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
+    m.open_ai_panel();
+    let cfg = m.ai.session.config().expect("a config is installed").clone();
+    assert_eq!(cfg.profile_name, "research");
+    // The assignment moves (another process rewrites
+    // the state file); a plain reopen keeps the
+    // existing conversation's binding.
+    std::fs::write(&state_path, "profile_editor = \"other\"\n").unwrap();
+    m.open_ai_panel();
+    let cfg = m.ai.session.config().expect("a config is installed").clone();
+    assert_eq!(cfg.profile_name, "research", "reopen preserves the binding");
+    // A genuine reset ends the conversation: the
+    // next one binds the current assignment.
+    m.reset_ai_conversation();
+    m.open_ai_panel();
+    let cfg = m.ai.session.config().expect("a config is installed").clone();
+    assert_eq!(
+        cfg.profile_name, "other",
+        "after a reset the new conversation resolves the current assignment: {cfg:?}"
+    );
+    assert_eq!(cfg.provider_name, "Beta");
+    assert_eq!(cfg.system_prompt_extra, "other prompt");
+    drop(m);
+    drop(home);
+}
+
+#[test]
+fn e2_n1_selection_triggered_replacement_rebinds() {
+    // E2/N1: a selection-triggered conversation
+    // replacement is a genuine new conversation —
+    // it resolves the current assignment, not the
+    // replaced conversation's binding. (The open
+    // previously resolved BEFORE the clear, so the
+    // fresh conversation inherited the old binding's
+    // resolution.)
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let url = ai_stub(vec![ai_sse(&["First answer."])]);
+    let (home, mut m, _state_path) = e2_n1_fixture("e2-n1-selection", &url);
+    let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
+    set_viewport(&mut m, 80, 24, 0);
+    m.expanded.insert(vec![0]);
+    m.rebuild();
+    drag_rows(&mut m, 2, 3);
+    press(&mut m, KeyCode::Char('a'));
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    assert_eq!(m.ai.session.history().len(), 2, "a conversation stands");
+    let cfg = m.ai.session.config().expect("a config is installed").clone();
+    assert_eq!(cfg.profile_name, "research");
+    // The assignment moves while the conversation
+    // stands; then a different selection reopens the
+    // panel, replacing the conversation.
+    std::fs::write(&_state_path, "profile_editor = \"other\"\n").unwrap();
+    press(&mut m, KeyCode::Esc);
+    drag_rows(&mut m, 5, 5);
+    press(&mut m, KeyCode::Char('a'));
+    assert!(m.ai.open);
+    assert!(
+        m.ai.session.history().is_empty(),
+        "the replacement conversation starts fresh"
+    );
+    let cfg = m.ai.session.config().expect("a config is installed").clone();
+    assert_eq!(
+        cfg.profile_name, "other",
+        "the replacement conversation resolves the current assignment: {cfg:?}"
+    );
+    assert_eq!(cfg.provider_name, "Beta");
+    drop(m);
+    drop(home);
+}
+
+#[test]
+fn e2_n1_deleted_bound_profile_recovers_after_reset() {
+    // E2/N1: the bound profile is deleted. While the
+    // assignment still names it, a new conversation
+    // refuses (D4) — but after reassignment + reset
+    // the editor recovers; under the process-lifetime
+    // binding every later conversation refused
+    // forever, whatever the assignment said.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let url = ai_stub(vec![ai_sse(&["unused"])]);
+    let (home, mut m, _state_path) = e2_n1_fixture("e2-n1-deleted", &url);
+    let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
+    m.open_ai_panel();
+    let cfg = m.ai.session.config().expect("a config is installed").clone();
+    assert_eq!(cfg.profile_name, "research");
+    std::fs::remove_file(home.config_dir().join("profiles").join("research.toml")).unwrap();
+    m.reset_ai_conversation();
+    m.open_ai_panel();
+    let cfg = m.ai.session.config().expect("a config is installed").clone();
+    assert!(
+        cfg.selection_block.is_some(),
+        "the deleted, still-assigned profile refuses: {cfg:?}"
+    );
+    // Reassign and reset: the new conversation
+    // resolves the new assignment.
+    std::fs::write(&_state_path, "profile_editor = \"other\"\n").unwrap();
+    m.reset_ai_conversation();
+    m.open_ai_panel();
+    let cfg = m.ai.session.config().expect("a config is installed").clone();
+    assert_eq!(cfg.profile_name, "other", "recovery after reassignment: {cfg:?}");
+    assert!(cfg.selection_block.is_none());
+    drop(m);
+    drop(home);
+}
+
 #[test]
 fn a6a_equiv_selector_active_with_a_model_override() {
     // Group 2: the config selector picks Beta; the
