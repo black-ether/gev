@@ -1688,6 +1688,82 @@ fn c1_daemon_session_binds_its_profile() {
     assert_eq!(stub.dropped(), 0);
 }
 
+/// C2: the NEED capability contract is the same in
+/// embedded CLI, daemon CLI and a daemon-retained
+/// session. Under a `need = false` profile, a NEED
+/// reply is the final answer (printed verbatim) with
+/// exactly one provider request in each mode; a
+/// malformed capability refuses before any dispatch;
+/// and a retained session adopts a between-turn
+/// capability edit under its bound profile (the
+/// reply then fetches and redispatches to the final
+/// answer).
+#[test]
+fn c2_need_capability_across_embedded_daemon_and_retained_session() {
+    let need = "NEED: lines 1-2";
+    let stub = start_scripted_stub(&[need, need, need, need, REPLY]);
+    let home = daemon_fixture("c2-need-capability", &stub, "auth = \"none\"");
+    write_profile(
+        &home,
+        "quiet",
+        "provider = \"Fixture\"\n\n[capabilities]\nneed = false\n",
+    );
+    write_profile(
+        &home,
+        "badcap",
+        "provider = \"Fixture\"\n\n[capabilities]\nbogus = true\n",
+    );
+
+    // Embedded: the NEED reply is the answer.
+    let embedded = home.run(&["--profile", "quiet", "a question"]);
+    assert_eq!(embedded.status.code(), Some(0), "{}", stderr(&embedded));
+    assert_eq!(stdout(&embedded), format!("{need}\n"));
+    assert_eq!(stub.bodies().len(), 1, "embedded: exactly one request");
+
+    // Malformed capability: refusal before dispatch.
+    let refused = home.run(&["--profile", "badcap", "a question"]);
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("unknown capability 'bogus'"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(stub.bodies().len(), 1, "the malformed profile dispatched nothing");
+
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+
+    // Daemon: the same contract under the daemon's
+    // own resolution authority.
+    let remote = home.run(&["--backend", "daemon", "--profile", "quiet", "a question"]);
+    assert_eq!(remote.status.code(), Some(0), "{}", stderr(&remote));
+    assert_eq!(stdout(&remote), format!("{need}\n"));
+    assert_eq!(stub.bodies().len(), 2, "daemon: exactly one request");
+
+    // Retained session created under the disabled
+    // profile: NEED text is its first turn's answer.
+    let created = home.run(&["--session", "new", "--profile", "quiet", "first question"]);
+    assert_eq!(created.status.code(), Some(0), "{}", stderr(&created));
+    assert_eq!(stdout(&created), format!("{need}\n"));
+    let id = stderr(&created)
+        .lines()
+        .find_map(|line| line.strip_prefix("gev: session "))
+        .expect("the daemon-issued session id is printed to stderr")
+        .trim()
+        .to_string();
+    assert_eq!(stub.bodies().len(), 3);
+
+    // The profile is edited between turns: the
+    // retained session adopts NEED enabled at the
+    // next turn boundary — the NEED reply now
+    // fetches and redispatches to the final answer.
+    write_profile(&home, "quiet", "provider = \"Fixture\"\n\n[capabilities]\nneed = true\n");
+    let resumed = home.run(&["--session", &id, "second question"]);
+    assert_eq!(resumed.status.code(), Some(0), "{}", stderr(&resumed));
+    assert_eq!(stdout(&resumed), format!("{REPLY}\n"));
+    assert_eq!(stub.bodies().len(), 5, "the resumed turn fetched and redispatched");
+    assert_eq!(stub.dropped(), 0);
+}
+
 /// Write a named profile file into a fixture home.
 fn write_profile(home: &TempHome, name: &str, contents: &str) {
     let profiles = home.home.join(".config").join("gev").join("profiles");

@@ -4207,6 +4207,46 @@ fn ai_ask_runs_the_need_fetch_loop() {
 }
 
 #[test]
+fn c2_editor_disabled_need_reply_is_an_ordinary_answer() {
+    // C2: the editor enforces the same capability
+    // contract through the shared Session — with
+    // NEED disabled, a NEED reply is rendered as the
+    // answer, no fetch notice appears, and history
+    // holds exactly the question and the reply.
+    let url = ai_stub(vec![ai_sse(&["NEED: lines 1-2"])]);
+    let mut m = two_root_model();
+    let mut cfg = ai_test_config(&url);
+    cfg.capabilities.need = false;
+    m.ai.session.set_config(cfg);
+    m.ai.providers = vec![ai::Provider {
+        name: "stub".to_string(),
+        base_url: url.clone(),
+        model: "stub/model".to_string(),
+        api_key_env: String::new(),
+        auth: ai::AuthMethod::None,
+        credential: String::new(),
+    }];
+    m.ai.active_provider = 0;
+    let (target, path) = m.ai_target();
+    m.ai.target = Some(target);
+    m.ai.target_path = path;
+    m.ai.open = true;
+    m.ai.input = "What does a do?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.streaming(), "the send dispatched a request");
+    ai_wait_idle(&mut m);
+    assert_eq!(ai_answers(&m), vec!["NEED: lines 1-2".to_string()]);
+    assert!(
+        ai_notices(&m).iter().all(|n| !n.contains("fetching")),
+        "no fetch ran: {:?}",
+        ai_notices(&m)
+    );
+    assert_eq!(m.ai.session.history().len(), 2);
+    assert_eq!(m.ai.session.history()[1].content, "NEED: lines 1-2");
+}
+
+#[test]
 fn ai_send_over_the_cap_warns_once_then_sends() {
     let url = ai_stub(vec![ai_sse(&["Big answer."])]);
     // A ~40k-char section: the assembled request

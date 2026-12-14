@@ -1265,3 +1265,259 @@ fn c1_composition_matrix_at_the_wire() {
 
     }
 }
+
+// ---- C2: profile-controlled NEED capability --------
+
+fn c2_cfg(dir: &TempDir, base_url: &str, need: bool) -> gev_ai::client::AiConfig {
+    let mut cfg = load_stub_config(dir, base_url);
+    cfg.capabilities.need = need;
+    cfg
+}
+
+/// C2.6 (2): with NEED disabled, every NEED form is
+/// ordinary response text: exactly one request, zero
+/// retrievals (the document is never consulted), no
+/// discarded disposition, and the exact reply stands
+/// in history as the final answer.
+#[test]
+fn c2_disabled_need_forms_are_ordinary_final_answers() {
+    for (i, need_text) in [
+        "NEED: lines 1-2",
+        "NEED: section \"alpha\"",
+        "NEED: find \"needle\"",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let tmp = TempDir::new(&format!("c2-disabled-{i}"));
+        let stub = start_stub(vec![reply(&[need_text], (10, 3))]);
+        let cfg = c2_cfg(&tmp, &stub.base_url, false);
+        let mut session = Session::new();
+        session.set_config(cfg.clone());
+        let doc = EmptyDoc::new();
+        let question = "What does alpha do?";
+        let outcome = session.send(question, pending(&session, &cfg, question), &document_target());
+        assert_eq!(outcome, SendOutcome::Dispatched);
+        let outcomes = drive(&mut session, &doc);
+        assert_eq!(
+            tags(&outcomes),
+            ["answer", "completed:Final", "turn-ended"],
+            "form {need_text}: one ordinary completion"
+        );
+        assert_eq!(
+            history_pairs(&session),
+            [("user", question), ("assistant", *need_text)],
+            "form {need_text}: the actual response stands in history"
+        );
+        assert_eq!(doc.consulted.get(), 0, "form {need_text}: no retrieval ran");
+        assert_eq!(
+            lock_unpoisoned(&stub.bodies).len(),
+            1,
+            "form {need_text}: exactly one model request, no redispatch"
+        );
+    }
+}
+
+/// C2.6 (4): both capability states across all three
+/// context policies. The system message on the wire
+/// carries the NEED protocol exactly when enabled;
+/// the initial context assembly (the first user
+/// message) is identical either way.
+#[test]
+fn c2_both_capability_states_across_all_context_policies() {
+    for policy in [
+        gev_ai::client::ContextPolicy::Full,
+        gev_ai::client::ContextPolicy::Folded,
+        gev_ai::client::ContextPolicy::View,
+    ] {
+        for need in [true, false] {
+            let tmp = TempDir::new(&format!("c2-policy-{policy:?}-{need}"));
+            let stub = if need {
+                start_stub(vec![
+                    reply(&["NEED: lines 1-2"], (10, 3)),
+                    reply(&["The answer."], (20, 2)),
+                ])
+            } else {
+                start_stub(vec![reply(&["NEED: lines 1-2"], (10, 3))])
+            };
+            let mut cfg = c2_cfg(&tmp, &stub.base_url, need);
+            cfg.context_policy = policy;
+            let mut session = Session::new();
+            session.set_config(cfg.clone());
+            let doc = fixture_doc();
+            let question = "What does alpha do?";
+            let outcome = session.send(question, pending(&session, &cfg, question), &document_target());
+            assert_eq!(outcome, SendOutcome::Dispatched);
+            let outcomes = drive(&mut session, &doc);
+            let bodies = lock_unpoisoned(&stub.bodies);
+            let first: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+            let system = first["messages"][0]["content"].as_str().unwrap();
+            if need {
+                assert_eq!(bodies.len(), 2, "{policy:?} enabled: the fetch redispatches");
+                assert!(system.contains("NEED: lines <start>-<end>"), "{policy:?}: {system}");
+                assert!(tags(&outcomes).iter().any(|t| t.starts_with("fetched:")), "{policy:?}");
+            } else {
+                assert_eq!(bodies.len(), 1, "{policy:?} disabled: one request only");
+                assert!(!system.contains("NEED"), "{policy:?} disabled system: {system}");
+                assert!(!system.contains("fetch"), "{policy:?} disabled system: {system}");
+            }
+            // The first user message (initial context
+            // assembly) does not depend on the
+            // capability.
+            assert_eq!(
+                first["messages"][1],
+                serde_json::json!({"role": "user", "content": question}),
+                "{policy:?} need={need}"
+            );
+        }
+    }
+}
+
+/// C2.6 (3): the research log of a disabled turn
+/// records the effective capability, classifies the
+/// NEED-shaped reply as syntactic text (no `need` on
+/// the response record, no retrieval event, zero
+/// need rounds), and keeps the full reply as the
+/// final answer's content.
+#[test]
+fn c2_disabled_turn_log_classifies_need_text_as_syntactic() {
+    let tmp = TempDir::new("c2-log");
+    let stub = start_stub(vec![reply(&["NEED: lines 1-2"], (10, 3))]);
+    let cfg = c2_cfg(&tmp, &stub.base_url, false);
+    let log_base = tmp.0.join("logs");
+    let logger = AiLogger::create(&log_base).expect("the log session creates");
+    logger.session_start(serde_json::json!({"host": "c2-test"}));
+    let session_dir = logger.session_dir().to_path_buf();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger);
+    let doc = fixture_doc();
+    let question = "What does alpha do?";
+    let outcome = session.send(question, pending(&session, &cfg, question), &document_target());
+    assert_eq!(outcome, SendOutcome::Dispatched);
+    let _ = drive(&mut session, &doc);
+    drop(session);
+
+    let text = std::fs::read_to_string(session_dir.join("events.jsonl")).unwrap();
+    let records: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let turn_start = records.iter().find(|r| r["kind"] == "turn_start").unwrap();
+    assert_eq!(
+        turn_start["effective"]["capabilities"]["need"], false,
+        "the per-turn record carries the effective capability: {turn_start}"
+    );
+    assert_eq!(
+        records.iter().filter(|r| r["kind"] == "retrieval").count(),
+        0,
+        "no retrieval was recorded"
+    );
+    assert_eq!(records.iter().filter(|r| r["kind"] == "request_start").count(), 1);
+    let turn_end = records.iter().find(|r| r["kind"] == "turn_end").unwrap();
+    assert_eq!(turn_end["need_rounds"], 0);
+    assert_eq!(turn_end["requests"], 1);
+    assert_eq!(turn_end["outcome"], "answered");
+    // The response sidecar: full text as content,
+    // `need` null — syntactic NEED text, not an
+    // executed or discarded retrieval request.
+    let payloads = session_dir.join("payloads");
+    let response_file = std::fs::read_dir(&payloads)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().contains("response"))
+        .expect("a response sidecar exists");
+    let response: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&response_file).unwrap()).unwrap();
+    assert_eq!(response["content"], "NEED: lines 1-2");
+    assert_eq!(response["need"], serde_json::Value::Null, "{response}");
+}
+
+/// C2.6 (6)+(7): capability edits apply at the next
+/// turn boundary with history preserved, and an
+/// active turn's snapshot is stable against a
+/// mid-turn configuration change in either direction.
+#[test]
+fn c2_turn_boundary_adoption_and_mid_turn_stability() {
+    // Between turns: turn 1 disabled (NEED text is
+    // the final answer), turn 2 enabled (the same
+    // text fetches and redispatches), history intact.
+    let tmp = TempDir::new("c2-boundary");
+    let stub = start_stub(vec![
+        reply(&["NEED: lines 1-2"], (10, 3)),
+        reply(&["NEED: lines 1-2"], (20, 3)),
+        reply(&["The answer."], (30, 2)),
+    ]);
+    let disabled = c2_cfg(&tmp, &stub.base_url, false);
+    let enabled = c2_cfg(&tmp, &stub.base_url, true);
+    let mut session = Session::new();
+    let doc = fixture_doc();
+    session.set_config(disabled.clone());
+    let q1 = "first question";
+    assert_eq!(
+        session.send(q1, pending(&session, &disabled, q1), &document_target()),
+        SendOutcome::Dispatched
+    );
+    let _ = drive(&mut session, &doc);
+    session.set_config(enabled.clone());
+    let q2 = "second question";
+    assert_eq!(
+        session.send(q2, pending(&session, &enabled, q2), &document_target()),
+        SendOutcome::Dispatched
+    );
+    let outcomes = drive(&mut session, &doc);
+    assert!(tags(&outcomes).iter().any(|t| t.starts_with("fetched:")), "turn 2 fetches under the adopted capability");
+    assert_eq!(
+        history_pairs(&session),
+        [
+            ("user", q1),
+            ("assistant", "NEED: lines 1-2"),
+            ("user", q2),
+            ("assistant", "NEED: lines 1-2"),
+            ("user", CHUNK_LINES_1_2),
+            ("assistant", "The answer."),
+        ],
+        "history is preserved across the capability change"
+    );
+    assert_eq!(lock_unpoisoned(&stub.bodies).len(), 3);
+
+    // Mid-turn, enabled → disabled installed: the
+    // active turn's snapshot still fetches.
+    let tmp = TempDir::new("c2-midturn-on");
+    let stub = start_stub(vec![
+        reply(&["NEED: lines 1-2"], (10, 3)),
+        reply(&["The answer."], (20, 2)),
+    ]);
+    let enabled = c2_cfg(&tmp, &stub.base_url, true);
+    let disabled = c2_cfg(&tmp, &stub.base_url, false);
+    let mut session = Session::new();
+    session.set_config(enabled.clone());
+    let q = "question";
+    assert_eq!(
+        session.send(q, pending(&session, &enabled, q), &document_target()),
+        SendOutcome::Dispatched
+    );
+    session.set_config(disabled);
+    let outcomes = drive(&mut session, &doc);
+    assert!(tags(&outcomes).iter().any(|t| t.starts_with("fetched:")), "the active turn keeps its snapshot");
+    assert_eq!(lock_unpoisoned(&stub.bodies).len(), 2);
+
+    // Mid-turn, disabled → enabled installed: the
+    // active turn still treats NEED text as an
+    // ordinary final answer.
+    let tmp = TempDir::new("c2-midturn-off");
+    let stub = start_stub(vec![reply(&["NEED: lines 1-2"], (10, 3))]);
+    let disabled = c2_cfg(&tmp, &stub.base_url, false);
+    let enabled = c2_cfg(&tmp, &stub.base_url, true);
+    let mut session = Session::new();
+    session.set_config(disabled.clone());
+    assert_eq!(
+        session.send(q, pending(&session, &disabled, q), &document_target()),
+        SendOutcome::Dispatched
+    );
+    session.set_config(enabled);
+    let outcomes = drive(&mut session, &doc);
+    assert_eq!(tags(&outcomes), ["answer", "completed:Final", "turn-ended"]);
+    assert_eq!(lock_unpoisoned(&stub.bodies).len(), 1, "no redispatch under the snapshot");
+}
