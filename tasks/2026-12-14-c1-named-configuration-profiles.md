@@ -1926,3 +1926,262 @@ changed). The latent host-prompt-kind inference (§11.4,
   unrelated refactoring, PG7–PG10 or merge into main.
 - Binary size: not applicable (no new dependency — `toml_edit`
   was assessed and not adopted — and no large feature).
+
+## 15. Independent E3 evaluation (2026-12-14) — not-yet
+
+Agent: Hana (independent evaluator)
+Started: 2026-12-14T23:48:23+08:00
+Completed: 2026-12-15T00:07:24+08:00
+
+### 15.0 Jo's prompt (verbatim)
+
+> Perform targeted C1 E3 evaluation at `ad4b649`, implementation revision `10e408f`, on `cli-daemon-g1`.
+>
+> Review §13 E2 and §14 corrective record.
+>
+> Concentrate on closure of the remaining findings:
+>
+> 1. N1: Verify conversation reset, selection-triggered replacement, ordinary reopening, assignment changes and recovery after deletion of a previously bound profile.
+> 2. N2: Reproduce the original omitted-provider CLI model-pick case. Verify successful persistence and dispatch. Review the shared record_model_pick operation in both hosts, including concurrent provider changes and run-only selections.
+> 3. N3: Verify escaped quoted keys, both Unicode escape forms, semantic mutation, raw key spelling preservation and trailing-comment preservation.
+> 4. Verify failed profile writes do not prematurely lift removal blocks.
+> 5. Verify invalid pending editor provider selections refuse with zero provider requests rather than silently falling back.
+> 6. Inspect CI run 49316248564, particularly actual execution of the native Windows junction regression test.
+>
+> Preserve the previously established B1–B6 corrections and C1 guarantees. Reuse established E1/E2 evidence where the relevant implementation has not changed.
+>
+> Do not repeat the entire evaluation matrix unnecessarily. Distinguish confirmed defects from hypothetical concerns and non-blocking maintenance items.
+>
+> Record the E3 verdict through Flowork.
+>
+> No production changes, C2, BIOS interface, unrelated refactoring or merge into main.
+
+(Jo additionally approved, after an execution-risk warning on the
+fetched content, building/testing/running it and recording the
+verdict; that approval is what the execution evidence below rests
+on.)
+
+**Verdict: not-yet.** N2 and N3 are closed as reproduced, the two
+§14 additional items (block-lift ordering, invalid pending pick)
+hold in both hosts, and the Windows junction test genuinely
+executed and passed in CI — the B5 native leg left open in E2 is
+settled. N1's core is fixed: reset (reopen or still-open send),
+selection-triggered replacement of a standing conversation,
+ordinary reopening, within-conversation assignment changes and
+deletion recovery all behave as §14 claims. But two reproduced
+residuals keep the binding from being purely
+conversation-lifetime: a panel that opened onto the
+missing-profile stand-in cannot recover by reassignment + reset +
+send in the still-open panel (the gate's blocked-stand-in shortcut
+pre-empts the new bind path; reopening recovers), and a
+selection-triggered replacement of an EMPTY conversation inherits
+the previous binding instead of resolving the current assignment.
+Either alone is narrow; together they are the same guarantee N1
+named, still not holding on every conversation boundary.
+
+Evaluated: record tip `ad4b649` (record-only over implementation;
+the only file separating it from `10e408f` is this task file),
+implementation `10e408f`, branch `cli-daemon-g1`; remote tip at
+start verified exactly `ad4b649`. The corrective diff against the
+E2 implementation `7c5c068` touches four code files
+(`ai/src/profile.rs`, `cli/src/main.rs`, `tui/src/app/ai_panel.rs`,
+`tui/src/app/tests.rs`) plus this record — no daemon, protocol or
+upgrade code. No production changes; temporary probe tests were
+appended in the evaluation worktree, run, and reverted. No C2, no
+BIOS interface, no merge.
+
+### 15.1 Method and evidence classes
+
+- [independent execution] Black-box probe against a freshly built
+  `10e408f` binary with counting stub providers and semantic TOML
+  parse before/after: 24 checks, 24 passed (N3 variants, N2 PTY
+  pick + dispatch, run-only selections, item-4 block-lift
+  ordering, B5 symlink-dir spot check). Editor probe tests
+  appended to `tui/src/app/tests.rs`, driven through the real
+  panel/dropdown/send paths against a recording stub: 14 run, 12
+  passed, 2 failed (the N1 residuals in §15.2), cargo exit 101.
+  gev-ai race probe tests for `record_model_pick`: 2 passed (60 +
+  60 threaded iterations).
+- [source inspection] Corrective diff mapped per finding; gate
+  bind path and its pre-existing shortcuts; provider-add
+  block-lift rationale.
+- [CI evidence] Run 49316248564 at exact `10e408f`, including the
+  completed Windows test job's log (§15.5).
+- [carried forward] E1/E2 evidence where the diff does not reach:
+  B6 upgrade/daemon (no daemon or protocol code changed), B1/B2/B3
+  editor refusal/adoption/freshness (retained regression tests in
+  the re-run editor suite; the gate code around them changed, so
+  the N1/item-5 probes above re-exercised the send path directly),
+  logging `user_prompt_applied`, explicit-name/override/copy
+  rulings, and E2 concurrency shapes other than the model-pick
+  association re-probed here. B4/B5 were spot-re-run where the
+  diff touches their code (literal-multiline prompt beside an
+  escaped key; symlinked profiles dir refusal with zero requests;
+  Windows junction natively in CI).
+
+### 15.2 N1 — core closed, two reproduced residuals (blocker)
+
+Closed [execution]: reset then reopen resolves the current
+assignment (retained test, re-run in suite); reset then send in
+the still-open panel binds the current assignment from the fresh
+slice — named→named, named→default (legacy prompt/pick) and
+default→named all dispatched under the new regime with the
+correct prompt and model on the wire; selection-triggered
+replacement of a standing conversation rebinds (retained test);
+ordinary reopening and a within-conversation assignment change
+keep the bound profile (second send still research/Alpha after
+the assignment moved to other/Beta); deletion of the bound
+profile while still assigned refuses with zero dispatch and names
+the profile, and reassignment recovers both by reopen and by
+still-open send; a pending session-only pick does not survive a
+reset into the next conversation.
+
+**Residual 1 — stand-in recovery in the still-open panel.**
+[execution] Panel opens while the assigned profile file is
+missing: the profile-error stand-in is installed (its
+`profile_name` is `default`, as `blocked_config` always writes).
+The assignment is repaired to `other`, the conversation reset,
+and a send attempted in the still-open panel: zero requests
+dispatched, `bound_profile` still `None`, and the notice blames
+an "invalid authentication definition" in the deleted profile.
+[inspection] `ai_freshness_gate`'s pre-existing shortcut —
+installed config blocked and `profile_name == default` returns
+before the fresh-slice read — pre-empts §14's new bind path,
+which sits below it. The same shortcut covers any
+default-profile blocked stand-in carried across a reset.
+Reopening after the reset recovers and dispatches under `other`
+[execution], so the workaround is one panel reopen; but §14.2
+claims the still-open send binds the current assignment, and
+deletion recovery was a named E3 check — on this path it does
+not.
+
+**Residual 2 — selection replacement of an empty conversation.**
+[execution] Panel opened under `research`, no send yet;
+assignment moves to `other`; a different selection reopens the
+panel, replacing the (empty) conversation: the installed config
+is still `research`/Alpha/"research prompt", and that binding
+then governs the new conversation. [inspection] `open_ai_panel`
+clears the replaced conversation only when history is non-empty,
+so the binding taken at first open survives a replacement that
+the open itself treats as a fresh conversation. (Plain reopening
+with no selection keeping the binding is the E1 session
+guarantee and is not counted against N1; the selection-triggered
+replacement is the conversation boundary Jo named.)
+
+### 15.3 N2, N3, items 4–5 — closed
+
+- **N2 closed [execution].** The original E2 PTY reproduction now
+  saves and sends: omitted-provider profile, typed `picked-model`
+  → profile gains `provider = "Alpha"` and
+  `model = "picked-model"` together, exactly one dispatch carrying
+  `picked-model`, no "for this run only", and a second run
+  dispatches the saved model with no pick prompt; the
+  explicit-provider control behaves the same (model alone).
+  Editor host: a dropdown pick under an omitted-provider profile
+  saves provider+model together; with the panel's loaded profile
+  stale against a concurrent file switch to Beta, an Alpha pick
+  writes nothing (Beta/`b-keep` intact), stands session-only, and
+  dispatches as such. Race probes against the shared operation:
+  60 iterations of pick-vs-provider-switch never bound the picked
+  model to the switched-to provider, and 60 iterations of two
+  racing picks on an omitted-provider profile always landed a
+  consistent provider/model pair — the association is decided
+  inside the transaction in both hosts, as §14 claims. Run-only
+  CLI selections: `--provider Beta --model beta-picked` dispatches
+  Beta/`beta-picked` and saves nothing anywhere;
+  `--provider Beta` alone with an empty Beta model refuses with
+  zero dispatch (the pre-existing invocation-override gate, not
+  part of this diff).
+- **N3 closed [execution].** Both unicode forms manage in place:
+  `"provid\u0065r"` and `"provid\U00000065r"` switch
+  Alpha→Beta semantically, the model clears, no duplicate key is
+  appended, and the raw escaped spelling survives byte-for-byte;
+  an escaped model key clears with its trailing comment rescued
+  as a comment line; escaped prompt keys and a `'''` literal
+  prompt containing a `provider = "Gamma"` line beside an escaped
+  provider key are preserved semantically and textually;
+  trailing comments survive clearing when indented, at EOF
+  without a newline, and under CRLF. The `toml_edit` assessment
+  in §14.2 is consistent with the measured behaviour it cites and
+  the decoder now matches the parser: gev's TOML parser accepts
+  the TOML 1.1 `\xHH` form and `"provid\x65r"` is likewise
+  managed in place (Python's `tomllib` rejects that form; gev's
+  own `profile show` confirms the semantic switch). Invalid
+  escapes (surrogate) and multiline-string keys refuse cleanly
+  with the file unchanged — the parser rejects them before any
+  edit, so they are malformed profiles, not unmanageable valid
+  ones.
+- **Item 4 closed [execution, both hosts].** CLI: with the
+  profiles directory read-only, `model use Beta` fails, the
+  profile is unchanged and Beta's removal block survives; a
+  successful selection lifts exactly Beta's block and leaves
+  another provider's standing; with the state directory
+  read-only the selection lands in the profile, the lift fails,
+  the block stands, and the message says exactly that ("remains
+  blocked … run the selection again to retry"), exit 1. Editor:
+  scoped select with the profile file deleted reports "could not
+  be saved" and the block survives in the state file; recreating
+  the profile and selecting again lifts only Beta's block. The
+  provider-add paths keep their earlier order by the §14.2
+  rationale (the lift belongs to recreating the provider, whose
+  definition append is the completed intent, and a failed profile
+  selection is reported as such) — accepted as designed, not a
+  premature lift.
+- **Item 5 closed [execution].** A pending session-only pick
+  whose provider became blocked (retained test) or undefined
+  (definition removed between turns; probe) refuses the turn with
+  zero dispatched requests — counted at the stub, not inferred —
+  names the dropped pick, and the next send dispatches under the
+  profile's own selection. A still-valid pending pick applies
+  session-only exactly once, profile file unchanged, and the
+  following send returns to the profile resolution. No silent
+  fallback to another provider was observed on any leg.
+
+### 15.4 Non-blocking findings and residuals
+
+- [execution] The rescued trailing-comment line is written with
+  an LF ending even in a CRLF profile (the rest of the file keeps
+  CRLF; semantic content and comment text are preserved). Textual
+  fidelity nit in the new clearing path.
+- [inspection, not reproduced] The gate's named bind path does
+  not clear `profile_error`/`selection_block` panel fields the
+  way `ai_load_profile` does; no path was found where the stale
+  fields govern a send (the stand-in case in §15.2 never reaches
+  the bind path), but the fields can describe the dead
+  conversation until the next open.
+- [inspection] §13.5's remaining items stand as recorded: the
+  pending-select retry under a profile-error regime, the latent
+  host-prompt-kind inference, and `user_prompt_applied` for an
+  empty editor prompt. None was touched by this diff or
+  reproduced here.
+
+### 15.5 CI and local suites
+
+- [CI evidence] Run 49316248564 at exact head `10e408f`, attempt
+  1, completed with conclusion failure — composed as: **10 of 12
+  jobs success**, including `test` on ubuntu, windows, macos-15
+  and macos-15-intel and lifecycle/installer on the other
+  platforms; `installer (macos-15)` and `lifecycle (macos-15)`
+  were cancelled after 60 minutes queued with no runner assigned
+  (0 steps executed), the same macos-15 runner scarcity that left
+  E2's run incomplete. Those two legs are unexecuted, not failed;
+  no completed job failed. The Windows test job's log shows
+  `profile::tests::e2_b5_windows_junction_profiles_dir_is_refused
+  ... ok` — the junction regression test genuinely executed
+  natively (real `mklink /J` junction refused for read, create
+  and enumeration), settling the B5 leg E2 could only source-
+  inspect. Windows gev-ai lib count 316 reflects the cfg-gated
+  Unix symlink tests not running there, with the junction test
+  running instead.
+- [independent execution] Local suites at `10e408f` (worktree at
+  record tip `ad4b649`, code identical), full output to files,
+  cargo's own exit codes: gev-ai exit 0 (lib 318; integration 12+5+2+9+3+1, TMPDIR unset per the nobody-test quirk); gev-cli bin exit 0 (163 passed, 2 ignored, disk-backed TMPDIR); cli_pipes exit 0 (64 passed); gev-editor exit 0 (lib 612; integration 7+5+2+9+2); rrg root exit 0 (195+46+9+3+4+2). Counts reconcile with
+  §14.3.
+
+### 15.6 Status
+
+Status: **awaiting Jo's acceptance** (independent verdict:
+not-yet; N2, N3 and items 4–5 closed, Windows junction natively
+verified, N1 core closed with the two residuals in §15.2; B1–B6
+corrections preserved). No production changes, no C2, no BIOS
+interface, no merge into main.
