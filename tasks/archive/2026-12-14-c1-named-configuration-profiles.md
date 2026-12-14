@@ -2495,3 +2495,73 @@ N2 / N3 / block-lift / pending-pick / Windows-junction closure
 carried forward from E1–E3; CI 49332631220 10/12 success with
 two macos-15 legs cancelled unrun). No production changes, no
 C2, no BIOS interface, no merge into main.
+
+## 18. Closure (2026-12-15)
+
+Agent: Ether
+Closed: 2026-12-15T01:16:47+08:00
+
+### 18.0 Jojo's direction (verbatim)
+
+> C1 is accepted at implementation revision `7c534c3`, following Hana's E4 accept verdict at `0af687e`.
+>
+> Close and archive C1 through Flowork. Preserve the assessment, architectural decisions, corrective rounds, independent evaluations and regression evidence.
+>
+> Record CI run 49332631220 accurately: 10/12 successful, two macOS ARM jobs cancelled without execution due to runner availability, no completed job failures. Accepted with that verification limitation.
+>
+> Preserve deferred maintenance findings without beginning them.
+>
+> Do not merge into main. Stop after closure and await the C2 task brief — profile-controlled NEED capability.
+
+### 18.1 Acceptance record
+
+- **C1 — named configuration profile foundation — is
+  ACCEPTED by Jojo (2026-12-15)** at implementation revision
+  `7c534c3` on `cli-daemon-g1`, following Hana's independent
+  E4 accept verdict (§17, at `0af687e`).
+- The full record is preserved in this file: the assessment
+  and Revision 2 architecture (§1–§9, D1–D7, protocol v8),
+  the implementation-approval clarifications C1.1–C1.5
+  (§10.1), the five-stage implementation (§10), the
+  verification correction (§10.5–§10.6), and three corrective
+  rounds against independent evaluations — E1 (§11–§12,
+  B1–B6), E2 (§13–§14, N1–N3 plus the block-lift,
+  pending-pick and Windows-junction items) and E3 (§15–§17,
+  the two N1 residuals). Every defect was reproduced before
+  correction and is pinned by a retained regression test.
+- **CI record, stated accurately:** run 49332631220 at
+  `7c534c3` completed **10/12 successful**; the two macOS
+  ARM jobs (`test (macos-15)` and `installer (macos-15)`)
+  were **cancelled without execution** — queued ~40 minutes
+  with no runner assigned, 0 steps run — due to runner
+  availability; **no completed job failed**. C1 is accepted
+  with that verification limitation: the macos-15
+  test/installer legs are unexecuted, not passed and not
+  failed, and are not counted as verified surface.
+
+### 18.2 Deferred maintenance — preserved, not begun
+
+- The CRLF rescued-comment LF fidelity nit (§13.5/§15.4):
+  a trailing comment rescued when a field is cleared is
+  re-emitted with LF line endings even in a CRLF file.
+- The editor pending-select retry item (§13.5): a
+  pending-select retry under a profile-error regime drops
+  the selection after a notice, with no retry budget.
+- The latent host-prompt-kind inference from prompt
+  emptiness (§11.4/§13.5): never reproduced; no ruling.
+- The empty-prompt `user_prompt_applied` observation
+  (§13.5): true for an empty configured prompt in the
+  editor composition; accurate as a composition fact.
+- These stand as recorded in their sections. None is begun,
+  and none blocks C1's acceptance.
+
+### 18.3 What follows
+
+- `cli-daemon-g1` is **NOT merged into main**.
+- **Next: C2 — profile-controlled NEED capability** —
+  awaits its task brief from Jojo. No C2 work is begun here.
+- PG7–PG10 remain in the daemon roadmap, none begun;
+  gevh integration remains deferred until gevh is ready.
+
+Status: **done — accepted by Jojo 2026-12-15, closed and
+archived.**
