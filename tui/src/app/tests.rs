@@ -9568,6 +9568,164 @@ fn c1_editor_missing_assigned_profile_refuses() {
 }
 
 #[test]
+fn e1_b1_editor_missing_profile_with_state_pick_still_refuses() {
+    // E1/B1 (Hana §11.2): the missing-profile case
+    // WITH a legacy state pick standing — the pick
+    // must not clear the block through the panel's
+    // moved-on rule. The installed config is the
+    // blocked stand-in, never a sendable legacy
+    // resolution.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let home = ConfigHome::new("e1-b1-editor-ghost-pick");
+    home.write_ai_toml(A6A_TWO_PROVIDERS);
+    let mut state = gev_ai::aistate::AiSlice::default();
+    state.provider = Some("Alpha".to_string());
+    state.set_model("Alpha", "legacy/override");
+    state.profile_editor = Some("ghost".to_string());
+    let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
+    let mut m = two_root_model();
+    m.state_ai = state;
+    m.open_ai_panel();
+    let cfg = m.ai.session.config().expect("a config is installed").clone();
+    assert!(
+        cfg.selection_block.is_some(),
+        "a missing assigned profile refuses even with a state pick: {cfg:?}"
+    );
+    assert_ne!(cfg.model, "legacy/override");
+    drop(m);
+    drop(home);
+}
+
+#[test]
+fn e1_b2_editor_undefined_profile_provider_refuses() {
+    // E1/B2: the profile names a provider that is
+    // not defined. The CLI refuses; the editor must
+    // install the blocked stand-in — never
+    // providers[0] dressed in the profile's name with
+    // legacy prompt/policy.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let home = ConfigHome::new("e1-b2-editor-undefined");
+    home.write_ai_toml(
+        "system_prompt_extra = \"legacy prompt\"\ncontext_policy = \"full\"\n\n[[providers]]\nname = \"Alpha\"\nbase_url = \"https://alpha.example/v1\"\nmodel = \"alpha/m\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"https://beta.example/v1\"\nmodel = \"beta/m\"\n",
+    );
+    let profiles = home.config_dir().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("research.toml"),
+        "provider = \"Ghost\"\nsystem_prompt_extra = \"profile prompt\"\n",
+    )
+    .unwrap();
+    let mut state = gev_ai::aistate::AiSlice::default();
+    state.provider = Some("Beta".to_string());
+    state.profile_editor = Some("research".to_string());
+    let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
+    let mut m = two_root_model();
+    m.state_ai = state;
+    m.open_ai_panel();
+    let cfg = m.ai.session.config().expect("a config is installed").clone();
+    assert!(
+        cfg.selection_block.is_some(),
+        "an undefined profile provider refuses: {cfg:?}"
+    );
+    assert_ne!(cfg.provider_name, "Alpha", "no providers[0] substitution");
+    drop(m);
+    drop(home);
+}
+
+#[test]
+fn e1_b3_editor_profile_edits_apply_at_the_next_turn() {
+    // E1/B3: two real sends; the profile file is
+    // edited between turns (prompt v1→v2, policy
+    // view→full). The second wire body must carry
+    // the NEW prompt and policy — contents re-resolve
+    // at the turn boundary (D5).
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["one"]), ai_sse(&["two"])]);
+    let (home, mut m, _state_path) = a7f2_panel(
+        "e1-b3-editor-edits",
+        &a8d_toml(&url),
+        "profile_editor = \"research\"\n",
+    );
+    let profiles = home.config_dir().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("research.toml"),
+        "provider = \"Alpha\"\nsystem_prompt_extra = \"prompt v1\"\ncontext_policy = \"view\"\n",
+    )
+    .unwrap();
+    m.open_ai_panel();
+    a8d_send(&mut m);
+    ai_wait_idle(&mut m);
+    {
+        let seen = lock_unpoisoned(&bodies);
+        assert_eq!(seen.len(), 1, "the first send dispatched");
+        let body = String::from_utf8_lossy(&seen[0]).to_string();
+        assert!(body.contains("prompt v1"), "first turn carries v1: {body}");
+    }
+    std::fs::write(
+        profiles.join("research.toml"),
+        "provider = \"Alpha\"\nsystem_prompt_extra = \"prompt v2\"\ncontext_policy = \"full\"\n",
+    )
+    .unwrap();
+    a8d_send(&mut m);
+    ai_wait_idle(&mut m);
+    let seen = lock_unpoisoned(&bodies);
+    assert_eq!(seen.len(), 2, "the second send dispatched");
+    let body = String::from_utf8_lossy(&seen[1]).to_string();
+    assert!(body.contains("prompt v2"), "second turn carries v2: {body}");
+    assert!(!body.contains("prompt v1"), "no stale prompt: {body}");
+    let cfg = m.ai.session.config().expect("a config is installed").clone();
+    assert_eq!(cfg.context_policy, ai::ContextPolicy::Full);
+    drop(m);
+    drop(home);
+}
+
+#[test]
+fn e1_editor_assignment_change_does_not_switch_the_session() {
+    // E1/C1.5: the panel binds its profile at first
+    // resolution; a later assignment change (written
+    // to the state file by another process) and a
+    // panel reopen must not switch the existing
+    // session's profile.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let home = ConfigHome::new("e1-editor-binding");
+    home.write_ai_toml(A6A_TWO_PROVIDERS);
+    let profiles = home.config_dir().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("research.toml"),
+        "provider = \"Alpha\"\nsystem_prompt_extra = \"research prompt\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        profiles.join("other.toml"),
+        "provider = \"Beta\"\nsystem_prompt_extra = \"other prompt\"\n",
+    )
+    .unwrap();
+    let mut state = gev_ai::aistate::AiSlice::default();
+    state.profile_editor = Some("research".to_string());
+    let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
+    let mut m = two_root_model();
+    m.state_ai = state;
+    m.open_ai_panel();
+    let cfg = m.ai.session.config().expect("a config is installed").clone();
+    assert_eq!(cfg.profile_name, "research");
+    // The assignment moves to `other` (as a CLI
+    // `gev profile use other --for editor` from
+    // another process would write it).
+    m.state_ai.profile_editor = Some("other".to_string());
+    m.open_ai_panel();
+    let cfg = m.ai.session.config().expect("a config is installed").clone();
+    assert_eq!(
+        cfg.profile_name, "research",
+        "the bound session keeps its profile: {cfg:?}"
+    );
+    assert_eq!(cfg.system_prompt_extra, "research prompt");
+    drop(m);
+    drop(home);
+}
+
+#[test]
 fn a6a_equiv_selector_active_with_a_model_override() {
     // Group 2: the config selector picks Beta; the
     // remembered override for Beta beats its file
