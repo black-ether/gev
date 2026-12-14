@@ -2308,3 +2308,190 @@ Both cases were reproduced first (both new tests failed at
   not merged to main.
 - Binary size: not applicable (no new dependency, no large
   feature).
+
+## 17. Independent E4 verification (2026-12-15) — accept
+
+Agent: Hana (independent evaluator)
+Started: 2026-12-15T01:01:26+08:00
+Completed: 2026-12-15T01:15+08:00
+
+### 17.0 Jo's prompt (verbatim)
+
+> Perform narrow C1 E4 verification at `f381b28`, implementation
+> revision `7c534c3`.
+>
+> Verify only the two remaining N1 residuals from §15.2 against
+> the corrections in §16:
+>
+> - Missing-profile stand-in recovery after reassignment and
+>   reset, without reopening the panel.
+> - Selection-triggered replacement of an empty conversation
+>   resolves the current assignment.
+>
+> Confirm ordinary reopening and existing-conversation binding
+> remain intact.
+>
+> Reuse established E1–E3 evidence. Inspect CI run 49332631220.
+> No comprehensive reevaluation, production changes or scope
+> expansion.
+>
+> Record the final acceptance verdict through Flowork.
+
+**Verdict: accept.** Both §15.2 N1 residuals are closed as
+reproduced — the exact E3 failing probe shapes now pass with
+the repaired/current assignment dispatched on the wire — and
+ordinary reopening, same-selection reopening, within-
+conversation stability and standing-conversation replacement
+all remain intact. With N2, N3, the block-lift and pending-pick
+items and the native Windows junction leg already closed in
+E3 (§15), no C1 blocker remains. This is a recommendation to
+accept, not acceptance itself and not a merge.
+
+Evaluated: record tip `f381b28` (record-only over
+implementation; the only file separating it from `7c534c3` is
+this task file), implementation `7c534c3`, branch
+`cli-daemon-g1`; remote tip at start verified exactly
+`f381b28`. The diff against the E3 implementation `10e408f`
+touches only `tui/src/app/ai_panel.rs` (the two boundary
+corrections plus discarded-conversation error-state clearing)
+and `tui/src/app/tests.rs` (the two retained regression tests)
+plus this record — no resolver, tokenizer, model-selection,
+daemon, protocol or logging code, as §16.2 claims. No
+production changes; temporary probe tests were appended in the
+evaluation worktree, run, and reverted before the suite run.
+
+### 17.1 Method and evidence classes
+
+[execution] = independently run here; [inspection] = source
+read; [CI evidence] = run 49332631220 job record; [carried
+forward] = E1–E3 evidence reused where this diff does not
+reach. The two residual probes are the E3 probe shapes
+verbatim in setup (same fixture, same transitions), strength-
+ened with stub-counted dispatch, wire provider/model/prompt,
+binding and notice assertions. Five tight regression guards
+cover the boundaries the correction touches. Everything else
+— B1–B6, N2, N3, block-lift ordering, invalid pending pick,
+Windows junction, daemon/upgrade behaviour — is carried
+forward from §11/§13/§15: the `10e408f..7c534c3` diff cannot
+reach it, and the full editor suite re-run below covers the
+retained tests for the editor-side items.
+
+### 17.2 Residual 1 — stand-in recovery still-open: closed
+
+[execution] Panel opens while the assigned profile file
+(`research`) is missing: the profile-error stand-in is
+installed (`selection_block` present, `profile_name` =
+`default`, as in E3). Assignment repaired to `other`,
+conversation reset, send attempted in the still-open panel —
+no reopen: **exactly 1 request dispatched** (counted at the
+recording stub), carrying `other`'s prompt and Beta's model
+`b/1` on the wire; `bound_profile` = `other`; no "invalid
+authentication definition" notice. This is the exact shape
+that dispatched 0 with a misleading notice at `10e408f`.
+
+[execution, guard] Clearing the discarded conversation's
+error state does not mask a still-broken assignment: stand-in
+installed, reset with `research` still missing and still
+assigned — send refuses with **0 dispatched**, notice names
+`research`; repairing the assignment to `other` then recovers
+in the still-open panel (1 dispatch, `other` prompt / `b/1`).
+
+[inspection] The mechanism matches §16.2: the gate's
+blocked-stand-in shortcut is now gated on a standing
+`bound_profile`, so after a genuine reset the fresh-slice bind
+path runs before any check against the discarded
+conversation's installed config; `clear_ai_conversation` also
+drops `profile_error`, the armed `selection_block` and resets
+the loaded profile to the built-in. While a binding stands,
+the shortcut is unchanged.
+
+### 17.3 Residual 2 — empty-conversation replacement: closed
+
+[execution] Panel opened by selection under `research`, no
+send (history empty, installed config `research`); assignment
+moves to `other`; a different selection reopens the panel,
+replacing the empty conversation: installed config is
+`other` / Beta / "other prompt", and a send then dispatches
+**exactly 1 request** carrying "other prompt" and `b/1`. At
+`10e408f` the installed config remained `research`/Alpha and
+governed the new conversation.
+
+[inspection] `open_ai_panel`'s same/different-selection
+comparison no longer sits inside the non-empty-history
+condition; a different-selection open clears (releasing the
+binding) regardless of history. Conversation identity is the
+replacement boundary itself, not turns sent — as directed.
+
+### 17.4 Regression guards — intact
+
+All [execution], stub-counted:
+
+- Ordinary reopening: conversation under `research`, one send,
+  assignment moves to `other`, plain reopen (no selection),
+  second send still dispatches `research` prompt / `a/1` — the
+  E1 session guarantee holds.
+- Same-selection reopening of an empty conversation: assignment
+  moves to `other`, reopening with the SAME selection keeps
+  `research` installed and governing the send — a same-selection
+  open is not a replacement boundary.
+- Existing-conversation binding: assignment change mid-
+  conversation does not rebind; second send still `research`
+  prompt / `a/1` (D5 stability).
+- Standing-conversation selection replacement: non-empty
+  conversation under `research`, assignment to `other`,
+  different selection replaces — installed config `other`, send
+  dispatches "other prompt" / `b/1`, as verified in E3.
+
+Probe run: 7 tests, **7 passed, 0 failed**, cargo exit 0
+(2 residual probes + 5 guards). The retained regression tests
+`e3_n1_standin_recovers_by_still_open_send_after_reset` and
+`e3_n1_selection_replacement_of_an_empty_conversation_rebinds`
+pass independently (2 passed, exit 0), so both reproduced
+cases stay pinned in-tree.
+
+### 17.5 CI and local suites
+
+- [CI evidence] Run 49332631220 at exact head `7c534c3`,
+  attempt 1, completed: **10 of 12 jobs success** — `test` on
+  ubuntu, windows and macos-15-intel; `lifecycle` on all four
+  platforms including macos-15; `installer` on ubuntu, windows
+  and macos-15-intel. `test (macos-15)` and
+  `installer (macos-15)` were cancelled after ~40 minutes
+  queued with no runner assigned (0 steps executed) — the same
+  macos-15 runner scarcity as E2/E3. Those two legs are
+  unexecuted, not failed; no completed job failed. The change
+  is platform-independent editor logic, exercised by the three
+  executed `test` legs, the macos-15 lifecycle leg, and the
+  local suite below; the unexecuted macos-15 test/installer
+  legs are the only unverified CI surface and are not counted
+  as a blocker, consistent with E2/E3 treatment.
+- [independent execution] Complete editor suite at `7c534c3`
+  (worktree at record tip `f381b28`, code identical), full
+  output to file, cargo's own exit code: exit 0 — lib 614
+  passed (612 + the two retained residual tests), integration
+  7+5+2+9+2 passed, 0 failed. Counts reconcile exactly with
+  §16.3. Other crates were not re-run: the diff touches only
+  `tui/`, and their E3 evidence at `10e408f` stands.
+
+### 17.6 Non-blocking residuals
+
+- [carried forward] §15.4's deferred items stand as recorded
+  and untouched, per Jo's §16.0 direction: the CRLF rescued-
+  comment LF nit, and §13.5's pending-select retry / host-
+  prompt-kind / empty-prompt `user_prompt_applied` items. None
+  was reproduced or disturbed here. (The §15.4 stale
+  `profile_error`/`selection_block` fields observation is
+  partly addressed by this round's clear-path change; no
+  governing path was found in E3 and none was sought here —
+  out of E4 scope.)
+- [CI evidence] The two cancelled-queued macos-15 legs above.
+
+### 17.7 Status
+
+Status: **awaiting Jo's acceptance** (independent verdict:
+accept — both §15.2 N1 residuals closed as reproduced,
+reopening and existing-conversation binding intact, B1–B6 /
+N2 / N3 / block-lift / pending-pick / Windows-junction closure
+carried forward from E1–E3; CI 49332631220 10/12 success with
+two macos-15 legs cancelled unrun). No production changes, no
+C2, no BIOS interface, no merge into main.
