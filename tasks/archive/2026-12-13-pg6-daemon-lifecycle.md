@@ -6,8 +6,9 @@ Completed: 2026-12-13T22:09:55+08:00
 
 ## Report
 
-- Outcome: done (implementation and local verification
-  complete; stopped at awaiting-evaluation)
+- Outcome: done — ACCEPTED by Jojo 2026-12-14 and
+  closed/archived (see the Closure section at the
+  end of this file)
 - What changed: PG5 closed and archived (accepted,
   E1/E2 and D1'–D6' preserved); the roadmap now
   defers gevh until gevh is ready and continues
@@ -1281,7 +1282,7 @@ Jojo's decisions, addressed:
 
 _(Answered natively by Hermes on 2026-12-14 — see the native Windows
 round section at the end of this file and
-`tasks/2026-12-14-pg6-windows-native.md`.)_
+`tasks/archive/2026-12-14-pg6-windows-native.md`.)_
 
 Per Jojo's decision 6, remote CI is submitted ONCE
 for this head and not repeated blindly; the Windows
@@ -1331,7 +1332,7 @@ Started: 2026-12-14T11:43:00+08:00
 Completed: 2026-12-14T12:20:00+08:00
 
 Full record, evidence tables and reproduction steps:
-`tasks/2026-12-14-pg6-windows-native.md`. Everything below was run on
+`tasks/archive/2026-12-14-pg6-windows-native.md`. Everything below was run on
 native Windows (MSVC toolchain, `stable-x86_64-pc-windows-msvc`,
 rustc 1.100.0) against isolated configuration roots with a
 deterministic local provider; the user's installed gev, configuration
@@ -1426,7 +1427,7 @@ Status: **awaiting evaluation**.
 Agent: Hermes (DeepSeek-V4.1-flash)
 Started: 2026-12-14T12:22:00+08:00
 Completed: 2026-12-14T13:05:00+08:00
-Record: `tasks/2026-12-14-pg6-integration-macos.md`.
+Record: `tasks/archive/2026-12-14-pg6-integration-macos.md`.
 
 The four native-Windows commits (`3d2e8d3` compile fix, `de81a74` runner
 bound, `15462d0` record + verification harness, `cc2d60c` MAP entry) sit
@@ -1488,8 +1489,8 @@ Prompt (Jo, 2026-12-14, verbatim):
 > Hermes completed both the native Windows investigation and cross-platform integration. Review these records alongside the amended PG6 contracts and E1:
 >
 > - `tasks/2026-12-13-pg6-daemon-lifecycle.md`
-> - `tasks/2026-12-14-pg6-windows-native.md`
-> - `tasks/2026-12-14-pg6-integration-macos.md`
+> - `tasks/archive/2026-12-14-pg6-windows-native.md`
+> - `tasks/archive/2026-12-14-pg6-integration-macos.md`
 >
 > Verify B1–B4 corrections, startup-timeout cleanup, unified lifecycle admission, diagnostic accuracy and the evidence supporting the macOS replay-test classification.
 >
@@ -1813,3 +1814,136 @@ Status: **awaiting Jo's acceptance** (E2 verdict:
 accept; no remaining acceptance blockers). No
 production changes, no merge, no PG7, no capability
 profiles, no gevh integration by the evaluator.
+
+## Closure (2026-12-14) — PG6 accepted and archived
+
+Agent: Ether
+Completed: 2026-12-14T15:41:44+08:00
+
+**PG6 is ACCEPTED by Jojo on 2026-12-14** and this
+task is closed. Hana's E2 verdict is **accept**
+(`1ba77e9`, evaluated at `c5810c9`, implementation
+head `9c22713`): B1–B4 each corrected and verified,
+startup-timeout cleanup and unified admission hold,
+diagnostic classes are accurate, and the macOS
+attach-replay classification is supported. No
+remaining acceptance blockers.
+
+### The whole arc, preserved in this record
+
+- Original implementation (contracts L1–L8):
+  `089be8e` (record), `61aa8b3` + `1587e86`
+  (implementation), `b26f249` (close-out).
+- **E1** (Hana, `ad049ff`): not-yet — B1 XDG
+  duplicate daemon, B2 zombie-parent false stop
+  timeout, B3 admission/shutdown race by
+  construction, B4 Windows CI hang (run
+  49119687834 cancelled at the 90-minute timeout).
+- **Corrective round** (Jojo's six decisions;
+  amended contracts L1′/L3′/L5′/L6′/L6″/L2′):
+  `cb20ae5` (contracts), `69bcd71` (implementation),
+  `332799a` (close-out). CI run 49131814338 then
+  exposed a Windows compile failure in the new L2′
+  code (missing `Win32_System_Console` feature) —
+  a build break, not a B4 recurrence.
+- **Hermes's native Windows investigation**
+  (record: `tasks/archive/2026-12-14-pg6-windows-native.md`,
+  commits `3d2e8d3`, `de81a74`, `15462d0`, `cc2d60c`):
+  the feature fix; A/B proof on native Windows that
+  B4's root cause was handle inheritance — the
+  detached daemon inherited the invoking command's
+  capture-pipe write ends, so the CALLER blocked
+  after `daemon start` had already succeeded — and
+  that Ether's L2′ standard-handle clearing resolves
+  exactly that; the lifecycle runner's capture-pipe
+  drain bounded (10 s) so any recurrence fails fast
+  naming the inherited pipe; a native verification
+  harness (`scripts/verify-pg6-windows.py`, v1–v6,
+  27/27), including a real console closure.
+- **Cross-platform integration / macOS record**
+  (record: `tasks/archive/2026-12-14-pg6-integration-macos.md`,
+  commit `9c22713`, records integrated at `c5810c9`):
+  the macOS ARM attach-replay failure classified
+  with evidence as a test assumption, not a
+  release-synchronization defect — the daemon's
+  "already has an attached consumer" reply is PG5's
+  documented transient answer while a closed
+  consumer's EOF is still being observed; the replay
+  test now attaches through the repo's existing
+  bounded, refusal-gated `raw_attach_retry`, a new
+  deterministic test pins the refusal plus the
+  release, and the protocol text names the transient
+  reply. Reproduced 10/40 under CPU load on Linux,
+  0/40 after.
+- **E2** (Hana, `1ba77e9`): accept, preserved in
+  full above, including its evidence split
+  (independently verified vs executor-reported) and
+  its record/harness overstatement nits, which stand
+  as recorded and are not relied on beyond what E2
+  states.
+
+### Final CI evidence
+
+CI run **49214536521** at implementation revision
+`9c22713`: attempt 1 completed 11/12 — the only red
+job was `test (windows-latest)`, failing in the
+gev-ai step (before any CLI test ran) in the two
+gevcard concurrency tests classified by E2 as
+pre-existing intermittency (see the separate record
+below). **Attempt 2 is 12/12 green** (verified from
+the run record at closure: all twelve jobs success,
+including `test (windows-latest)`), which also
+closes E2's record-completeness note — the Windows
+CLI suite now has a CI execution at this head.
+
+### Items carried forward (not PG6 blockers)
+
+- **Credential-store test robustness — recorded
+  separately** in
+  `tasks/2026-12-14-gevcard-test-robustness.md`:
+  the gevcard concurrency tests assert an
+  unconditional `Committed` against a designed
+  contention outcome (`Unavailable`), and one child
+  writer's failure prints no diagnostics. A future
+  gevcard round's item, per Jojo's direction; not a
+  PG6 defect (E2's classification, confirmed by
+  attempt 2's green Windows run).
+- **Endpoint-connect diagnostic limitation —
+  deferred to PG9** (Jojo's direction): E2's
+  residual — `query_status` maps every connect
+  failure to NotRunning, while L3′(d) reserves that
+  class for "no endpoint"; with the endpoint
+  directory's permissions loosened, status can print
+  a "stopped" headline for a live daemon (mitigated
+  by the stale-metadata note; no safety risk —
+  nothing is signalled by pid). The known fix shape
+  (NotFound/ConnectionRefused → NotRunning, other
+  connect errors → Unresponsive) is recorded with
+  the PG9 roadmap item below, not applied here.
+- E2's other non-blocking notes stand as recorded
+  in E2: stdio-only scope of the Windows handle
+  hygiene (other inheritable handles would need
+  `STARTUPINFOEX`), `SetHandleInformation`'s ignored
+  return value, the shipped `--attach` client not
+  retrying the transient refusal itself, log
+  rotation deferred, pid-reuse and long-uptime
+  behaviour unexercised.
+
+### Roadmap after PG6
+
+- **PG7–PG10 are preserved in the daemon roadmap
+  for future development**, one milestone at a
+  time, none begun. PG9 carries the deferred
+  endpoint-connect diagnostic item above.
+- gevh integration remains deferred until gevh is
+  ready (unchanged).
+- **Next development direction (Jojo, 2026-12-14):
+  C1 — named configuration profiles with shared
+  provider and credential infrastructure.** PG6
+  closes here; C1 awaits its task brief. PG7 is
+  NOT begun, and `cli-daemon-g1` is NOT merged into
+  main.
+
+Status: **done — accepted by Jojo 2026-12-14,
+closed and archived.**
+
