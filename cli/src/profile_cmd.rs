@@ -35,10 +35,12 @@ USAGE:
     gev profile use <name>        gev asks under this profile from now on
     gev profile use <name> editor gev-editor opens under this profile
 
-A profile sets provider/model selection, the user system prompt and the
-context policy for the frontends assigned to it. Provider definitions
-and credentials are shared and stay under `gev model`. The built-in
-'default' profile is gev's historical behavior and has no file.
+A profile sets provider/model selection, the user system prompt, the
+context policy and the [capabilities] section (need = true/false, the
+NEED retrieval protocol; omitted means enabled) for the frontends
+assigned to it. Provider definitions and credentials are shared and
+stay under `gev model`. The built-in 'default' profile is gev's
+historical behavior and has no file.
 ";
 
 /// The route entry: resolve the configuration paths,
@@ -196,6 +198,10 @@ fn show_profile(
             "  context_policy: {}",
             loaded.context_policy.map(|p| p.as_str()).unwrap_or("view (profile default)")
         );
+        println!(
+            "  capabilities.need: {}",
+            if loaded.capabilities.need { "enabled" } else { "disabled" }
+        );
     }
     // The effective resolution, when a configuration
     // exists to resolve against.
@@ -214,10 +220,11 @@ fn show_profile(
                     );
                 } else {
                     println!(
-                        "  effective: {} / {} (context policy {})",
+                        "  effective: {} / {} (context policy {}, NEED {})",
                         cfg.provider_name,
                         if cfg.model.is_empty() { "(no model)" } else { &cfg.model },
-                        cfg.context_policy.as_str()
+                        cfg.context_policy.as_str(),
+                        if cfg.capabilities.need { "enabled" } else { "disabled" }
                     );
                 }
             }
@@ -368,6 +375,7 @@ fn capture_effective(
         },
         system_prompt_extra: Some(cfg.system_prompt_extra.clone()),
         context_policy: Some(cfg.context_policy),
+        capabilities: cfg.capabilities,
     };
     let contents = profile::render_capture(&captured, disclosure.as_deref());
     match profile::create_profile_file(profiles_dir, name, &contents) {
@@ -442,6 +450,7 @@ fn capture_from_profile(
         },
         system_prompt_extra: Some(cfg.system_prompt_extra.clone()),
         context_policy: Some(cfg.context_policy),
+        capabilities: cfg.capabilities,
     };
     let note = format!(
         "Captured from profile '{source_name}': the values are that profile's \
@@ -729,6 +738,37 @@ mod tests {
             Some("legacy prompt"),
             "the capture froze the effective values"
         );
+        std::fs::remove_dir_all(&home.root).ok();
+    }
+
+    #[test]
+    fn c2_capture_and_copy_preserve_capabilities() {
+        let home = Home::new("c2-capture");
+        // A source profile with NEED disabled.
+        std::fs::write(
+            home.paths().2.join("quiet.toml"),
+            "provider = \"Alpha\"\n\n[capabilities]\nneed = false\n",
+        )
+        .unwrap();
+        // Capture (--from) freezes the resolved
+        // capability explicitly.
+        assert_eq!(home.run(&["create", "snap", "--from", "quiet"]).0, 0);
+        let text = std::fs::read_to_string(home.paths().2.join("snap.toml")).unwrap();
+        assert!(text.contains("[capabilities]\nneed = false\n"), "{text}");
+        let loaded = profile::load_profile(&home.paths().2, "snap").unwrap();
+        assert!(!loaded.capabilities.need);
+        // A raw copy preserves the file, capability
+        // included.
+        assert_eq!(home.run(&["copy", "quiet", "quiet2"]).0, 0);
+        let loaded = profile::load_profile(&home.paths().2, "quiet2").unwrap();
+        assert!(!loaded.capabilities.need);
+        // Capturing the effective (default-regime)
+        // configuration writes NEED enabled explicitly.
+        assert_eq!(home.run(&["create", "eff", "--from-effective"]).0, 0);
+        let loaded = profile::load_profile(&home.paths().2, "eff").unwrap();
+        assert!(loaded.capabilities.need);
+        let text = std::fs::read_to_string(home.paths().2.join("eff.toml")).unwrap();
+        assert!(text.contains("[capabilities]\nneed = true\n"), "{text}");
         std::fs::remove_dir_all(&home.root).ok();
     }
 

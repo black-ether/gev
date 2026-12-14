@@ -4223,6 +4223,11 @@ impl Model {
                     self.ai.context_policy,
                 );
                 cfg.profile_name = self.ai.profile.name.clone();
+                // C2: a run-only pick rebuilds the
+                // config from parts; the profile's
+                // capabilities ride along, as its
+                // name does — never a frontend switch.
+                cfg.capabilities = self.ai.profile.capabilities;
                 self.ai.session.set_config(cfg);
             }
             // The pick stands for the NEXT turn only:

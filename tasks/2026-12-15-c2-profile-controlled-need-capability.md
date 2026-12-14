@@ -175,4 +175,4 @@ No material architectural conflict was found; the design above follows the exist
 
 ## §3 Implementation log
 
-(filled per stage, with the commit wording of each stage)
+- Stage A — typed capability configuration and the profile schema (C2.1): `Capabilities { need }` in `ai/src/client.rs` on `AiConfig` (default enabled); `Profile.capabilities`; strict `[capabilities]` parsing (unknown key / non-table / non-boolean ⇒ Malformed); `resolve_profile_config` + `apply_profile_overrides` thread it on every path; section-aware scoped write (`ProfileChanges.need`, `set_need_span`) preserving comments/unrelated bytes; render/capture/template carry it (capture explicit, plain render only when disabled); `gev profile show` displays profile + effective NEED; both CLI captures freeze the resolved capability; the editor's run-only model-pick rebuild copies it from the profile. Evidence: gev-ai lib 323 passed (5 new C2 tests), gev-cli profile_cmd 6 passed (1 new capture/copy test).

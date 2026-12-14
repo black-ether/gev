@@ -156,6 +156,7 @@ fn cfg(base_url: &str) -> AiConfig {
         system_prompt_extra: String::new(),
         context_policy: gev_ai::client::ContextPolicy::Full,
         profile_name: "default".to_string(),
+        capabilities: gev_ai::client::Capabilities::default(),
         selection_block: None,
     }
 }

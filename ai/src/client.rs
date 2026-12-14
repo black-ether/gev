@@ -348,6 +348,32 @@ pub struct SelectionBlock {
     pub reason: String,
 }
 
+/// The typed capability configuration (C2): the
+/// behavioral toggles a named profile controls,
+/// shared through gev-ai so every host enforces the
+/// same resolved values. Exactly one capability is
+/// implemented — `need`, the NEED retrieval protocol.
+/// There are no placeholder fields: a new capability
+/// joins this struct when it is implemented, not
+/// before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    /// The NEED retrieval protocol is active: a model
+    /// reply containing NEED syntax is a fetch request
+    /// the Session engine executes. When false, such a
+    /// reply is ordinary response text.
+    pub need: bool,
+}
+
+impl Default for Capabilities {
+    /// The legacy behavior: NEED enabled. The built-in
+    /// default profile and every profile that omits
+    /// the setting resolve to this.
+    fn default() -> Self {
+        Capabilities { need: true }
+    }
+}
+
 /// The resolved AI configuration: one provider with
 /// its effective model (a per-provider `state.toml`
 /// override beats the provider's own default), plus
@@ -388,6 +414,14 @@ pub struct AiConfig {
     /// the research log — it is an identity, not a
     /// security field.
     pub profile_name: String,
+    /// The resolved capability configuration (C2):
+    /// under the default profile this is always the
+    /// enabled default; under a named profile it is
+    /// the profile's `[capabilities]` section as
+    /// resolved by `profile::resolve_profile_config`.
+    /// The Session engine enforces it; hosts never
+    /// interpret it on their own.
+    pub capabilities: Capabilities,
     /// Set when this config is the blocked stand-in
     /// for a rejected selected provider (see
     /// `SelectionBlock`): the endpoint fields are
@@ -408,6 +442,7 @@ impl Default for AiConfig {
             system_prompt_extra: String::new(),
             context_policy: ContextPolicy::default(),
             profile_name: "default".to_string(),
+            capabilities: Capabilities::default(),
             selection_block: None,
         }
     }
@@ -1032,6 +1067,7 @@ pub fn config_for(
         system_prompt_extra: system_prompt_extra.to_string(),
         context_policy,
         profile_name: "default".to_string(),
+        capabilities: Capabilities::default(),
         selection_block: None,
     }
 }
@@ -1060,6 +1096,7 @@ pub fn blocked_config(
         system_prompt_extra: system_prompt_extra.to_string(),
         context_policy,
         profile_name: "default".to_string(),
+        capabilities: Capabilities::default(),
         selection_block: Some(block.clone()),
     }
 }
@@ -5633,6 +5670,7 @@ credential = "cred-c"
             system_prompt_extra: String::new(),
             context_policy: ContextPolicy::Full,
             profile_name: "default".to_string(),
+            capabilities: Capabilities::default(),
             selection_block: None,
         };
         assert_eq!(freshness_change(&installed, &installed.clone()), None);

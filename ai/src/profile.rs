@@ -22,8 +22,10 @@
 //!   removal/auth-rejection selection blocks.
 //!
 //! A profile file can never carry key material: the
-//! schema is a four-key whitelist, strictly validated
-//! (D7 — an unknown key makes the profile malformed).
+//! schema is a whitelist — the four scalar keys plus
+//! the `[capabilities]` table (C2) — strictly
+//! validated (D7 — an unknown key makes the profile
+//! malformed).
 //!
 //! Containment (C1.3, as amended by the E1 corrective
 //! round): symlinks are not followed at all. The
@@ -52,7 +54,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::aistate::AiSlice;
-use crate::client::{config_for, AiConfig, AiProviders, ContextPolicy};
+use crate::client::{config_for, AiConfig, AiProviders, Capabilities, ContextPolicy};
 use crate::persist::{self, TransactOpts};
 
 /// The built-in profile's name. Reserved: no file in
@@ -88,9 +90,12 @@ impl Frontend {
 }
 
 /// One named profile: the four behavioral fields, each
-/// optional in the file. Under the closed regime an
+/// optional in the file, plus the typed capability
+/// configuration (C2). Under the closed regime an
 /// absent field takes its intrinsic default (see
-/// [`resolve_profile_config`]), never a legacy value.
+/// [`resolve_profile_config`]), never a legacy value;
+/// an absent capability likewise takes its intrinsic
+/// default (enabled).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Profile {
     pub name: String,
@@ -98,6 +103,10 @@ pub struct Profile {
     pub model: Option<String>,
     pub system_prompt_extra: Option<String>,
     pub context_policy: Option<ContextPolicy>,
+    /// The `[capabilities]` section, typed. The
+    /// default (an omitted section, or an omitted
+    /// `need` inside it) is NEED enabled.
+    pub capabilities: Capabilities,
 }
 
 impl Profile {
@@ -339,7 +348,10 @@ pub fn resolve_profile_path(dir: &Path, name: &str) -> Result<PathBuf, ProfileEr
 /// Parse and strictly validate profile text (D7).
 /// Unknown keys, wrong types, an unrecognised
 /// `context_policy`, and a `model` without a
-/// `provider` (C1.1) are all malformed.
+/// `provider` (C1.1) are all malformed. So are an
+/// unknown key inside `[capabilities]`, a
+/// non-table `capabilities`, and a non-boolean
+/// `need` (C2).
 pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     let malformed = |reason: String| ProfileError::Malformed {
         name: name.to_string(),
@@ -350,14 +362,46 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     let table = value
         .as_table()
         .ok_or_else(|| malformed("the file does not hold a TOML table".to_string()))?;
-    const KEYS: [&str; 4] = ["provider", "model", "system_prompt_extra", "context_policy"];
+    const KEYS: [&str; 5] = [
+        "provider",
+        "model",
+        "system_prompt_extra",
+        "context_policy",
+        "capabilities",
+    ];
     for key in table.keys() {
         if !KEYS.contains(&key.as_str()) {
             return Err(malformed(format!(
-                "unknown key '{key}' — a profile may only set provider, model, system_prompt_extra and context_policy (credentials and endpoints belong to provider definitions, never to a profile)"
+                "unknown key '{key}' — a profile may only set provider, model, system_prompt_extra, context_policy and [capabilities] (credentials and endpoints belong to provider definitions, never to a profile)"
             )));
         }
     }
+    // The capabilities section (C2): a table holding
+    // only `need`, a boolean. Omitted section or
+    // omitted key ⇒ the intrinsic default (enabled).
+    let capabilities = match table.get("capabilities") {
+        None => Capabilities::default(),
+        Some(v) => {
+            let caps = v.as_table().ok_or_else(|| {
+                malformed("'capabilities' must be a table (write [capabilities] with need = true/false)".to_string())
+            })?;
+            for key in caps.keys() {
+                if key != "need" {
+                    return Err(malformed(format!(
+                        "unknown capability '{key}' — the only implemented capability is 'need'"
+                    )));
+                }
+            }
+            match caps.get("need") {
+                None => Capabilities::default(),
+                Some(v) => Capabilities {
+                    need: v.as_bool().ok_or_else(|| {
+                        malformed("'capabilities.need' must be a boolean (true or false)".to_string())
+                    })?,
+                },
+            }
+        }
+    };
     let string_field = |key: &str| -> Result<Option<String>, ProfileError> {
         match table.get(key) {
             None => Ok(None),
@@ -398,6 +442,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         model,
         system_prompt_extra: string_field("system_prompt_extra")?,
         context_policy,
+        capabilities,
     })
 }
 
@@ -570,6 +615,17 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
             )
         ));
     }
+    // The capabilities section (C2): a capture writes
+    // it explicitly at its resolved value; a plain
+    // render writes it only when it departs from the
+    // intrinsic default (NEED disabled) — an omitted
+    // section resolves to enabled either way.
+    if explicit || !profile.capabilities.need {
+        text.push_str(&format!(
+            "\n[capabilities]\nneed = {}\n",
+            profile.capabilities.need
+        ));
+    }
     text
 }
 
@@ -589,7 +645,10 @@ pub fn profile_template(name: &str) -> String {
          # provider = \"OpenRouter\"\n\
          # model = \"\"\n\
          # system_prompt_extra = \"\"\n\
-         # context_policy = \"view\"\n"
+         # context_policy = \"view\"\n\
+         \n\
+         # [capabilities]\n\
+         # need = true\n"
     )
 }
 
@@ -680,6 +739,10 @@ pub struct ProfileChanges {
     pub model: Option<Option<String>>,
     pub system_prompt_extra: Option<Option<String>>,
     pub context_policy: Option<Option<ContextPolicy>>,
+    /// The `[capabilities] need` setting (C2):
+    /// `Some(Some(b))` sets it, `Some(None)` clears
+    /// it (back to the intrinsic default, enabled).
+    pub need: Option<Option<bool>>,
 }
 
 /// Apply field changes to a profile file through the
@@ -765,7 +828,297 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
         .context_policy
         .map(|v| v.map(|p| p.as_str().to_string()));
     apply("context_policy", &policy_change, &mut out);
+    if let Some(need) = &changes.need {
+        set_need_span(&mut out, *need);
+    }
     out
+}
+
+/// Set (or, with `None`, clear) the `need` key inside
+/// the `[capabilities]` table of profile text (C2).
+/// The scalar span editor stops at the first table
+/// header by design, so the capability lives behind
+/// its own section-aware edit with the same
+/// preservation discipline: an existing `need` value
+/// span is replaced in place (key spelling, spacing
+/// and trailing comment survive); a missing `need`
+/// is inserted at the end of the existing section;
+/// with no section standing, a `[capabilities]`
+/// section is appended. Clearing removes the `need`
+/// line (a trailing comment on it survives as its
+/// own comment line, as with scalar clears), and a
+/// section left holding nothing but comments/blank
+/// lines loses its header too, so no dangling empty
+/// `[capabilities]` remains. Everything else is
+/// preserved byte-for-byte.
+fn set_need_span(text: &mut String, rendered: Option<bool>) {
+    // Locate the section: its header line span and
+    // the byte range of its body (up to the next
+    // table header or EOF).
+    let section = find_capabilities_section(text);
+    match rendered {
+        Some(value) => {
+            let value = if value { "true" } else { "false" };
+            match &section {
+                Some(sec) => {
+                    if let Some(span) = find_assignment_in(text, sec.body.clone(), "need") {
+                        text.replace_range(span.value_start..span.value_end, value);
+                    } else {
+                        // Insert at the end of the
+                        // section body.
+                        let mut at = sec.body.end;
+                        if at > 0 && !text[..at].ends_with('\n') {
+                            text.insert(at, '\n');
+                            at += 1;
+                        }
+                        text.insert_str(at, &format!("need = {value}\n"));
+                    }
+                }
+                None => {
+                    if !text.is_empty() && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    text.push_str(&format!("\n[capabilities]\nneed = {value}\n"));
+                }
+            }
+        }
+        None => {
+            let Some(sec) = section else { return };
+            let Some(span) = find_assignment_in(text, sec.body.clone(), "need") else {
+                return;
+            };
+            // Remove the need line, preserving a
+            // trailing comment as its own line (the
+            // scalar clear's rule).
+            let mut end = span.value_end;
+            while end < text.len() && !text[end..].starts_with('\n') {
+                end += 1;
+            }
+            let comment = {
+                let tail = &text[span.value_end..end];
+                let tail = tail.trim_start_matches([' ', '\t']);
+                if tail.starts_with('#') {
+                    Some(tail.trim_end().to_string())
+                } else {
+                    None
+                }
+            };
+            if end < text.len() {
+                end += 1;
+            }
+            match comment {
+                Some(comment) => {
+                    let indent_len = text[span.line_start..]
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .map(char::len_utf8)
+                        .sum::<usize>();
+                    let indent = text[span.line_start..span.line_start + indent_len].to_string();
+                    let kept = format!("{indent}{comment}\n");
+                    text.replace_range(span.line_start..end, &kept);
+                }
+                None => {
+                    text.replace_range(span.line_start..end, "");
+                }
+            }
+            // If the section now holds nothing but
+            // comments and blank lines, remove its
+            // header line as well.
+            if let Some(sec) = find_capabilities_section(text) {
+                let body = &text[sec.body.clone()];
+                let empty = body
+                    .lines()
+                    .all(|l| l.trim().is_empty() || l.trim_start().starts_with('#'));
+                if empty {
+                    text.replace_range(sec.header_start..sec.body.start, "");
+                }
+            }
+        }
+    }
+}
+
+/// A located `[capabilities]` section: the header
+/// line's start, and the body's byte range (from
+/// just past the header line to the next table
+/// header or EOF).
+struct SectionSpan {
+    header_start: usize,
+    body: std::ops::Range<usize>,
+}
+
+/// Locate the `[capabilities]` table header in
+/// profile text. The walk has the tokenizer's
+/// discipline (the same shape as `find_assignment`):
+/// comments and blank lines are skipped, every
+/// top-level value is skipped by `value_end` — so a
+/// `[capabilities]`-shaped line inside a multiline
+/// string value is never mistaken for the header —
+/// and the walk stops at the first real table
+/// header. In a valid profile that header can only
+/// be `[capabilities]` (it is the schema's only
+/// table); any other header means no capabilities
+/// section stands.
+fn find_capabilities_section(text: &str) -> Option<SectionSpan> {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let line_start = pos;
+        let mut i = skip_inline_ws(bytes, pos);
+        match bytes.get(i) {
+            None => break,
+            Some(b'\n') => {
+                pos = i + 1;
+                continue;
+            }
+            Some(b'#') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                pos = i + usize::from(i < bytes.len());
+                continue;
+            }
+            Some(b'[') => {
+                // The first table header: parse its
+                // line. `[[` is an array-of-tables
+                // header — never this schema's.
+                if bytes.get(i + 1) == Some(&b'[') {
+                    return None;
+                }
+                let mut end = i;
+                while end < bytes.len() && bytes[end] != b'\n' {
+                    end += 1;
+                }
+                let line = &text[i..end];
+                let close = line.find(']')?;
+                let name = line[1..close].trim();
+                let rest = line[close + 1..].trim_start();
+                if name != "capabilities" || !(rest.is_empty() || rest.starts_with('#')) {
+                    return None;
+                }
+                let body_start = if end < bytes.len() { end + 1 } else { end };
+                // The body runs to the next header
+                // line or EOF (a valid profile has no
+                // second table; this bound is purely
+                // defensive).
+                let mut body_end = text.len();
+                let mut p = body_start;
+                while p < bytes.len() {
+                    let mut e = p;
+                    while e < bytes.len() && bytes[e] != b'\n' {
+                        e += 1;
+                    }
+                    if text[p..e].trim_start().starts_with('[') {
+                        body_end = p;
+                        break;
+                    }
+                    p = if e < bytes.len() { e + 1 } else { e };
+                }
+                return Some(SectionSpan {
+                    header_start: line_start,
+                    body: body_start..body_end,
+                });
+            }
+            _ => {}
+        }
+        // Skip one top-level statement by its value,
+        // exactly as `find_assignment` does.
+        let Some((_, after_key)) = parse_key(bytes, i) else {
+            let mut j = i;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                j += 1;
+            }
+            pos = j + usize::from(j < bytes.len());
+            continue;
+        };
+        i = skip_inline_ws(bytes, after_key);
+        while bytes.get(i) == Some(&b'.') {
+            let seg_start = skip_inline_ws(bytes, i + 1);
+            let Some((_, seg_end)) = parse_key(bytes, seg_start) else {
+                break;
+            };
+            i = skip_inline_ws(bytes, seg_end);
+        }
+        if bytes.get(i) != Some(&b'=') {
+            let mut j = i;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                j += 1;
+            }
+            pos = j + usize::from(j < bytes.len());
+            continue;
+        }
+        let value_start = skip_inline_ws(bytes, i + 1);
+        let vend = value_end(bytes, value_start);
+        let mut j = vend;
+        while j < bytes.len() && bytes[j] != b'\n' {
+            j += 1;
+        }
+        pos = j + usize::from(j < bytes.len());
+    }
+    None
+}
+
+/// Locate an assignment for `key` within `range` of
+/// `text` (a section body): the same tokenizer walk
+/// as `find_assignment`, bounded to the range.
+fn find_assignment_in(
+    text: &str,
+    range: std::ops::Range<usize>,
+    key: &str,
+) -> Option<AssignmentSpan> {
+    let bytes = text.as_bytes();
+    let mut pos = range.start;
+    while pos < range.end {
+        let line_start = pos;
+        let mut i = skip_inline_ws(bytes, pos);
+        match bytes.get(i) {
+            None => break,
+            Some(b'\n') => {
+                pos = i + 1;
+                continue;
+            }
+            Some(b'#') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                pos = i + usize::from(i < bytes.len());
+                continue;
+            }
+            Some(b'[') => return None,
+            _ => {}
+        }
+        let Some((found, after_key)) = parse_key(bytes, i) else {
+            let mut j = i;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                j += 1;
+            }
+            pos = j + usize::from(j < bytes.len());
+            continue;
+        };
+        i = skip_inline_ws(bytes, after_key);
+        if bytes.get(i) != Some(&b'=') {
+            let mut j = i;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                j += 1;
+            }
+            pos = j + usize::from(j < bytes.len());
+            continue;
+        }
+        let value_start = skip_inline_ws(bytes, i + 1);
+        let vend = value_end(bytes, value_start);
+        if found == key {
+            return Some(AssignmentSpan {
+                line_start,
+                value_start,
+                value_end: vend,
+            });
+        }
+        let mut j = vend;
+        while j < bytes.len() && bytes[j] != b'\n' {
+            j += 1;
+        }
+        pos = j + usize::from(j < bytes.len());
+    }
+    None
 }
 
 /// One located top-level assignment: the line it
@@ -1362,6 +1715,7 @@ pub fn resolve_profile_config(
     {
         let mut cfg = crate::client::blocked_config(block, extra, policy);
         cfg.profile_name = profile.name.clone();
+        cfg.capabilities = profile.capabilities;
         return Ok(cfg);
     }
     let Some(provider) = merged.provider_named(&name) else {
@@ -1372,6 +1726,7 @@ pub fn resolve_profile_config(
             };
             let mut cfg = crate::client::blocked_config(&block, extra, policy);
             cfg.profile_name = profile.name.clone();
+            cfg.capabilities = profile.capabilities;
             return Ok(cfg);
         }
         return Err(format!(
@@ -1391,6 +1746,7 @@ pub fn resolve_profile_config(
     };
     let mut cfg = config_for(provider, model_override, extra, policy);
     cfg.profile_name = profile.name.clone();
+    cfg.capabilities = profile.capabilities;
     Ok(cfg)
 }
 
@@ -1437,6 +1793,7 @@ pub fn apply_profile_overrides(
     {
         let mut cfg = crate::client::blocked_config(block, extra, policy);
         cfg.profile_name = profile.name.clone();
+        cfg.capabilities = profile.capabilities;
         return Ok(cfg);
     }
     let Some(provider) = merged.provider_named(name) else {
@@ -1447,6 +1804,7 @@ pub fn apply_profile_overrides(
             };
             let mut cfg = crate::client::blocked_config(&block, extra, policy);
             cfg.profile_name = profile.name.clone();
+            cfg.capabilities = profile.capabilities;
             return Ok(cfg);
         }
         return Err(format!(
@@ -1458,6 +1816,7 @@ pub fn apply_profile_overrides(
     // invocation model — nothing else (C1.1).
     let mut cfg = config_for(provider, sel_model, extra, policy);
     cfg.profile_name = profile.name.clone();
+    cfg.capabilities = profile.capabilities;
     Ok(cfg)
 }
 
@@ -1507,6 +1866,180 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.context_policy, Some(ContextPolicy::Full));
+    }
+
+    #[test]
+    fn c2_capabilities_parse_defaults_and_strictness() {
+        // Omitted section / omitted key ⇒ enabled.
+        assert!(parse_profile("x", "").unwrap().capabilities.need);
+        assert!(parse_profile("x", "[capabilities]\n").unwrap().capabilities.need);
+        // Explicit values.
+        assert!(parse_profile("x", "[capabilities]\nneed = true\n").unwrap().capabilities.need);
+        assert!(!parse_profile("x", "[capabilities]\nneed = false\n").unwrap().capabilities.need);
+        // Unknown capability, wrong types, non-table
+        // section: all malformed through the strict
+        // contract.
+        assert!(parse_profile("x", "[capabilities]\nneed = false\nshell = true\n").is_err());
+        assert!(parse_profile("x", "[capabilities]\nneed = \"false\"\n").is_err());
+        assert!(parse_profile("x", "[capabilities]\nneed = 0\n").is_err());
+        assert!(parse_profile("x", "capabilities = true\n").is_err());
+        assert!(parse_profile("x", "capabilities = \"need\"\n").is_err());
+        // The built-in default is enabled.
+        assert!(Profile::builtin_default().capabilities.need);
+        assert!(Capabilities::default().need);
+    }
+
+    #[test]
+    fn c2_capabilities_resolution_and_overrides() {
+        let slice = AiSlice::default();
+        let providers = providers();
+        let profile = parse_profile(
+            "r",
+            "provider = \"Alpha\"\n[capabilities]\nneed = false\n",
+        )
+        .unwrap();
+        let cfg = resolve_profile_config(&providers, &slice, &profile).unwrap();
+        assert!(!cfg.capabilities.need, "the resolved config carries the profile's capability");
+        // A provider override keeps the profile's
+        // capabilities (they are the profile's, not
+        // the provider's).
+        let switched =
+            apply_profile_overrides(&providers, &slice, &profile, &cfg, Some("Beta"), None)
+                .unwrap();
+        assert!(!switched.capabilities.need);
+        // The default regime stays enabled.
+        let cfg = resolve_profile_config(&providers, &slice, &Profile::builtin_default()).unwrap();
+        assert!(cfg.capabilities.need);
+    }
+
+    #[test]
+    fn c2_render_capture_and_template_carry_capabilities() {
+        let mut profile = Profile {
+            name: "r".to_string(),
+            provider: Some("Alpha".to_string()),
+            ..Profile::default()
+        };
+        // Plain render of an enabled profile omits the
+        // section (enabled is the intrinsic default);
+        // a capture writes it explicitly.
+        assert!(!render_profile(&profile, None).contains("[capabilities]"));
+        let capture = render_capture(&profile, None);
+        assert!(capture.contains("[capabilities]\nneed = true\n"), "{capture}");
+        assert_eq!(parse_profile("r", &capture).unwrap().capabilities, profile.capabilities);
+        // Disabled renders in both modes and parses back.
+        profile.capabilities = Capabilities { need: false };
+        let rendered = render_profile(&profile, None);
+        assert!(rendered.contains("[capabilities]\nneed = false\n"), "{rendered}");
+        assert_eq!(parse_profile("r", &rendered).unwrap(), profile);
+        let capture = render_capture(&profile, None);
+        assert_eq!(parse_profile("r", &capture).unwrap().capabilities, profile.capabilities);
+        // The commented template parses (all comments)
+        // and documents the section.
+        let template = profile_template("r");
+        assert!(template.contains("# need = true"), "{template}");
+        assert!(parse_profile("r", &template).is_ok());
+    }
+
+    #[test]
+    fn c2_edit_need_span_preserves_comments_and_unrelated_fields() {
+        // Set where no section stands: appended.
+        let text = "# my note\nprovider = \"Alpha\" # keep me\ncontext_policy = \"view\"\n";
+        let changes = ProfileChanges {
+            need: Some(Some(false)),
+            ..ProfileChanges::default()
+        };
+        let out = edit_profile_text(text, &changes);
+        let parsed = parse_profile("x", &out).unwrap();
+        assert!(!parsed.capabilities.need, "{out}");
+        assert_eq!(parsed.provider.as_deref(), Some("Alpha"), "{out}");
+        assert!(out.contains("# my note"), "{out}");
+        assert!(out.contains("provider = \"Alpha\" # keep me"), "{out}");
+        // Replace inside the standing section: the
+        // value span only; the trailing comment and a
+        // comment inside the section survive.
+        let text = "provider = \"Alpha\"\n\n[capabilities] # caps\nneed = false # turn it on later\n# section note\n";
+        let changes = ProfileChanges {
+            need: Some(Some(true)),
+            ..ProfileChanges::default()
+        };
+        let out = edit_profile_text(text, &changes);
+        assert!(out.contains("need = true # turn it on later"), "{out}");
+        assert!(out.contains("# section note"), "{out}");
+        assert!(parse_profile("x", &out).unwrap().capabilities.need);
+        // A scalar edit does not disturb the section
+        // below the first header.
+        let changes = ProfileChanges {
+            provider: Some(Some("Beta".to_string())),
+            ..ProfileChanges::default()
+        };
+        let out = edit_profile_text(&out, &changes);
+        let parsed = parse_profile("x", &out).unwrap();
+        assert_eq!(parsed.provider.as_deref(), Some("Beta"), "{out}");
+        assert!(parsed.capabilities.need, "{out}");
+        // Clear: the need line goes; with only a
+        // comment left, the header goes too, the
+        // comment stays.
+        let changes = ProfileChanges {
+            need: Some(None),
+            ..ProfileChanges::default()
+        };
+        let out = edit_profile_text(&out, &changes);
+        let parsed = parse_profile("x", &out).unwrap();
+        assert!(parsed.capabilities.need, "cleared ⇒ intrinsic default enabled: {out}");
+        assert!(!out.contains("[capabilities]"), "{out}");
+        assert!(out.contains("# turn it on later"), "{out}");
+        // A [capabilities]-shaped line inside a
+        // multiline prompt is content, not a header.
+        let text = "provider = \"Alpha\"\nsystem_prompt_extra = \"\"\"\n[capabilities]\nneed = false\n\"\"\"\n";
+        let changes = ProfileChanges {
+            need: Some(Some(false)),
+            ..ProfileChanges::default()
+        };
+        let out = edit_profile_text(text, &changes);
+        let parsed = parse_profile("x", &out).unwrap();
+        assert!(!parsed.capabilities.need, "{out}");
+        assert_eq!(
+            parsed.system_prompt_extra.as_deref(),
+            Some("[capabilities]\nneed = false\n"),
+            "{out}"
+        );
+        assert_eq!(out.matches("[capabilities]").count(), 2, "one real section appended: {out}");
+    }
+
+    #[test]
+    fn c2_update_profile_writes_capabilities_through_the_transaction() {
+        let dir = std::env::temp_dir().join(format!("gev-c2-update-{}", std::process::id()));
+        let pdir = dir.join("profiles");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("r.toml"),
+            "# note\nprovider = \"Alpha\" # keep\n",
+        )
+        .unwrap();
+        let updated = update_profile(
+            &pdir,
+            "r",
+            &ProfileChanges {
+                need: Some(Some(false)),
+                ..ProfileChanges::default()
+            },
+        )
+        .unwrap();
+        assert!(!updated.capabilities.need);
+        let text = std::fs::read_to_string(pdir.join("r.toml")).unwrap();
+        assert!(text.contains("# note"), "{text}");
+        assert!(text.contains("provider = \"Alpha\" # keep"), "{text}");
+        let updated = update_profile(
+            &pdir,
+            "r",
+            &ProfileChanges {
+                need: Some(None),
+                ..ProfileChanges::default()
+            },
+        )
+        .unwrap();
+        assert!(updated.capabilities.need);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
