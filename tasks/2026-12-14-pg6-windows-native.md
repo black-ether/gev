@@ -3,13 +3,36 @@
 Agent: Hermes (DeepSeek-V4.1-flash), taking over the native Windows portion
 from Codex (unavailable)
 Started: 2026-12-14T11:43:00+08:00
-Completed: <pending>
+Completed: 2026-12-14T12:20:00+08:00
 Base revision: `332799a`
 Branch: `pg6-windows`
 
 ## Report
 
-<filled at close-out>
+- Outcome: done — root cause established, compile failure fixed, the four
+  hanging tests pass natively, and every Stage 3 behaviour verified on
+  Windows; stopped at awaiting-evaluation.
+- What changed: `cli/Cargo.toml` (the missing `Win32_System_Console`
+  feature, the CI compile failure); `cli/tests/cli_pipes.rs` (the lifecycle
+  runner's capture-pipe drain is now bounded, so the defect this round
+  diagnosed fails fast instead of stalling a job); the new
+  `scripts/verify-pg6-windows.py` harness; this record. No production
+  behaviour was changed.
+- How: A/B experiments on native Windows established that the hang was
+  handle inheritance — the detached daemon inherited the write ends of the
+  invoking command's captured stdout/stderr pipes, so the *caller* blocked
+  forever after `daemon start` had already succeeded; Ether's L2'
+  standard-handle correction fixes exactly that and was proven both ways;
+  six probe families then verified the lifecycle on Windows, including a
+  real console closure.
+- Left over: nothing unverified in the Windows lifecycle path that this
+  machine can exercise. CI was not submitted (per the brief); macOS's
+  `ps`-based zombie check still has no native execution; a handle leak
+  beyond stdio would need a `STARTUPINFOEX` handle list (recorded, not
+  needed by the evidence); the release-size before/after comparison was
+  skipped as AGENTS.md exempts a feature-flag flip.
+- Binary size: not measured before → `target/release/gev.exe` 8,863,232
+  bytes, Windows x86-64 (no new dependency, no large feature).
 
 ## Prompt (Jojo, 2026-12-14, verbatim)
 
@@ -96,13 +119,42 @@ Branch: `pg6-windows`
 
 ## Checklist of requirements
 
-- [ ] Native MSVC toolchain confirmed (not WSL/Linux binaries).
-- [ ] `Win32_System_Console` feature added; native build compiles.
-- [ ] The four B4 tests run individually on native Windows, with outcomes and durations.
-- [ ] Root cause of the original hang established with evidence (not assumption).
-- [ ] Stage 3 behaviours verified natively.
-- [ ] Only evidence-supported corrections made; regression tests added.
-- [ ] Close-out recorded; corrections committed separately; stop at awaiting-evaluation.
+- [x] Native MSVC toolchain confirmed (not WSL/Linux binaries).
+  - Where: `rustup show` — host/active `stable-x86_64-pc-windows-msvc`,
+    rustc 1.100.0, only `x86_64-pc-windows-msvc` installed; every test
+    binary cargo runs is a `.exe`.
+- [x] `Win32_System_Console` feature added; native build compiles.
+  - Where: `cli/Cargo.toml`, Windows `windows-sys` feature list (commit
+    `3d2e8d3`).
+  - Evidence: `cargo check --all-targets` in `cli/` clean, 21.9 s; the
+    pre-fix error reproduced first (E0432 at `daemon.rs:1372`).
+- [x] The four B4 tests run individually on native Windows, with outcomes
+  and durations.
+  - Where: `cli/tests/cli_pipes.rs` (unchanged tests, bounded runner).
+  - Evidence: all four `ok` — 1.17 s / 0.46 s / 0.66 s / 0.46 s test time
+    (6.9 s / 1.5 s / 1.5 s / 1.3 s wall, debug, binary rebuilt per run).
+- [x] Root cause of the original hang established with evidence.
+  - Where: this file, S2 (Experiments A and B).
+  - Evidence: with L2' disabled the lifecycle test reproduces the CI
+    symptom and the stage log stops at `RUN … daemon start` with no DONE
+    while the daemon lives; the standalone probe shows the capture pipe
+    reaches EOF only when the daemon dies (T+8.3 s) with L2' off and at
+    T+150 ms with L2' on.
+- [x] Stage 3 behaviours verified natively.
+  - Where: `scripts/verify-pg6-windows.py` (v1–v6); the two execution
+    tests named in S3.
+  - Evidence: 27/27 checks passed twice (scratch harness, then the
+    committed harness); console closure verified by closing a real
+    console window.
+- [x] Only evidence-supported corrections made; regression tests added.
+  - Where: `cli/tests/cli_pipes.rs`, `daemon_cmd_env`.
+  - Evidence: with L2' disabled the lifecycle test now fails in 10.26 s
+    naming the inherited pipe; with L2' on it passes in 1.17 s.
+- [x] Close-out recorded; corrections committed separately; stop at
+  awaiting-evaluation.
+  - Where: this file; commits `S1` (compile fix), `S4` (runner), `S5`
+    (record + harness) on `pg6-windows`.
+  - Evidence: `git log --oneline` on the branch; no push, no merge.
 
 ## Plan
 
@@ -251,3 +303,92 @@ termination are covered natively by
 `daemon_status_and_stop_refusal_while_busy` and
 `daemon_stop_with_retained_session_ends_its_log_exactly_once` (both
 green above); stop/restart by the lifecycle test.
+
+### S4 — Targeted corrections (Stage 4)
+
+Only what the evidence supports; the accepted L1'–L8 contracts and
+PG1–PG5 behaviour are untouched.
+
+**C1 (commit `3d2e8d3`) — the build.** `cli/Cargo.toml`: add
+`Win32_System_Console` to the Windows `windows-sys` feature list.
+No crate entered the tree (0.61.2 was already resolved); the feature
+only enables `GetStdHandle`/`STD_*_HANDLE`. Where:
+`cli/Cargo.toml` (Windows-only `[target.'cfg(windows)'.dependencies]`
+block).
+
+**C2 — the runner's capture-pipe drain was unbounded.**
+`daemon_cmd_env` in `cli/tests/cli_pipes.rs` waited for the child
+with a 30 s deadline, then collected the pipes with
+`out_rx.recv()` — no deadline at all. That is exactly where the
+defect surfaced: the child had exited (so the deadline never fired),
+and only the pipe stayed open, so the runner stalled for as long as
+the daemon lived. The bounded runner that L2' introduced for the
+express purpose of "fail fast with diagnostics instead of stalling a
+90-minute job" was therefore itself the one unbounded wait left on
+the Linux-only path nobody had exercised on Windows.
+
+Fix: a `DRAIN_DEADLINE` (10 s) on each pipe's collection, and one
+`diagnostics()` helper shared by both failure paths (stage log +
+`daemon.log`). A missing EOF now fails the test with
+`… its captured stdout never reached EOF within 10s: a detached
+child inherited the write end of this capture pipe (Windows handle
+inheritance, L2' / E1 B4)`.
+
+Regression evidence (AGENTS.md: a bug fix gets a test that fails
+without the fix):
+
+| build | lifecycle test | outcome |
+|---|---|---|
+| L2' inherit-clearing disabled | `daemon_lifecycle_start_status_restart_stop` | **FAILED in 10.26 s** with the message above (previously: stalled for the full CI job) |
+| L2' restored (this head) | the same test | **ok in 1.17 s** |
+
+So the harness now fails fast and names the defect it guards, and
+the production behaviour it guards is the one Ether's L2' correction
+implements.
+
+**Not changed, and why.** No production behaviour was altered beyond
+C1: the A/B shows L2' works and that nothing else on the start/stop
+path was blocking. Two limits stay recorded rather than fixed:
+
+- The mitigation clears the inherit flag on the three *standard*
+  handles. Handles that an invoking parent holds beyond stdio (a
+  log pipe, a job object) would still leak into the daemon; closing
+  that fully needs a `STARTUPINFOEX` handle list
+  (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), which `std::process::Command`
+  cannot express — a custom spawn path is a larger change than the
+  evidence requires. Not observed in any invocation shape exercised.
+- `daemon start` still clears those flags on its own handle table
+  permanently; that is harmless because the process is one-shot.
+
+**Added for repeatability.** `scripts/verify-pg6-windows.py`
+(committed with the close-out): the Stage 3 probes as one runnable
+harness with an isolated root per probe and a deterministic local
+provider. Usage:
+`python scripts/verify-pg6-windows.py --gev target/debug/gev.exe`
+(all six probes, 27 checks, exit 0 only if all pass; `--only v6`
+runs one).
+
+### S5 — Close-out (Stage 5)
+
+Full CLI package, native Windows, `cargo test --all` after the final
+edits: **no failures**, 32 s wall with the test binaries already
+built — bin 154 passed + 2 ignored; `cli_pipes` 40, `cli_ask` 11,
+`cli_command` 11, `cli_delegate` 25, `cli_model` 4, `cli_recovery`
+1, `cli_setup` 3, and the trailing 3-test target green. (The Windows
+counts are lower than the Linux baselines for targets containing
+`#[cfg(unix)]` tests — 25 Unix-socket RAW-IPC tests in `cli_pipes`
+alone, plus a few in `cli_command`/`cli_delegate` — because those
+tests are not compiled on Windows; nothing was skipped at run time.)
+
+Release profile, the shape CI builds:
+`cargo build --release --locked --bin gev` → exit 0, no lock-file
+change needed; `target/release/gev.exe` = 8,863,232 bytes
+(Windows x86-64). No before/after size comparison was taken: the
+change is a feature-flag flip on a crate already in the tree plus
+test-only code, which AGENTS.md's size rule exempts (new dependency
+or large feature); the only newly linked symbols are two console
+API imports.
+
+Not submitted to CI, per the brief. Not started: PG7, capability
+profiles, gevh integration.
+

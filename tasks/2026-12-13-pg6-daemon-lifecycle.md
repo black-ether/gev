@@ -1319,3 +1319,100 @@ its first execution.
 
 Status: **awaiting evaluation**.
 
+## Native Windows round (2026-12-14) — B4 cause established and resolved
+
+Agent: Hermes (DeepSeek-V4.1-flash), taking over the native Windows
+portion because Codex was unavailable.
+Started: 2026-12-14T11:43:00+08:00
+Completed: 2026-12-14T12:20:00+08:00
+
+Full record, evidence tables and reproduction steps:
+`tasks/2026-12-14-pg6-windows-native.md`. Everything below was run on
+native Windows (MSVC toolchain, `stable-x86_64-pc-windows-msvc`,
+rustc 1.100.0) against isolated configuration roots with a
+deterministic local provider; the user's installed gev, configuration
+and credentials were not touched.
+
+**1. The compilation failure (CI run 49131814338).** Reproduced
+exactly (E0432, `daemon.rs:1372`, `System::Console` configured out)
+and fixed by adding `Win32_System_Console` to the Windows-only
+`windows-sys` features in `cli/Cargo.toml`. No crate entered the
+tree.
+
+**2. B4's cause — Windows handle inheritance, and L2' resolves it.**
+The four tests now pass individually on native Windows
+(`daemon_lifecycle_start_status_restart_stop` 1.17 s,
+`daemon_stale_metadata_is_reported_and_removed` 0.46 s,
+`daemon_status_and_stop_refusal_while_busy` 0.66 s,
+`daemon_stop_with_retained_session_ends_its_log_exactly_once`
+0.46 s). That the L2' correction is the cause was established by A/B,
+not inferred:
+
+- With the inherit-clearing block disabled, the lifecycle test
+  reproduces the CI symptom verbatim ("has been running for over 60
+  seconds"), the stage log ends at `RUN gev ["daemon","start"]` with
+  no DONE line, the 30 s command deadline never fires (so nothing was
+  waiting on a child), and the spawned daemon is still alive. The
+  blocking operation is the *caller's* read-for-exit on the `daemon
+  start` stdout pipe.
+- A standalone probe shows the pipe reaches EOF only when that daemon
+  is killed (T+8.3 s), and at T+150 ms with L2' restored while the
+  daemon keeps running. The detached child inherited the write ends
+  of the invoking command's captured stdout/stderr, so `daemon start`
+  succeeded in ~150 ms and the capture never ended. That is L2'
+  path (1), confirmed rather than suspected; L6' and the named-pipe
+  loops are not implicated.
+
+**3. Correction made this round.** The lifecycle tests' bounded runner
+had one unbounded wait left — the post-exit collection of the capture
+pipes (`out_rx.recv()`, no deadline), which is exactly where B4
+manifested. It now uses a 10 s `DRAIN_DEADLINE` and a shared
+`diagnostics()` helper, so the defect fails fast with the stage log
+and `daemon.log` attached: with L2' disabled the test now FAILS in
+10.26 s naming the inherited pipe (previously it stalled for the
+whole CI job); with L2' restored it passes in 1.17 s. No production
+behaviour was changed beyond the compile fix.
+
+**4. This section's earlier Windows list, answered.**
+
+1. The four B4 tests complete (see the timings above); no command
+   exceeds the runner's deadline.
+2. `daemon start` from a parent capturing stdout/stderr through pipes
+   returns in ~150 ms while the daemon keeps running (verified both
+   ways).
+3. `process_running`'s exit-code check verified directly: a
+   force-killed foreground daemon whose parent never reaps it → status
+   reports stopped and removes the stale metadata, stop reports not
+   running, while `OpenProcess` alone still resolves the dead pid (the
+   pre-L6' criterion that would have misreported it).
+4. Console closure verified natively, no human needed: the daemon was
+   started from a batch file in a separate real console window, the
+   window was closed (graceful taskkill → WM_CLOSE, as clicking the
+   close box does), and the daemon survived, answered status from a
+   fresh console, and answered an ask.
+
+All eight Stage 3 behaviours were verified the same way (capturing
+parent, background independence, named-pipe readiness and raw
+shutdown, duplicate-start prevention, stop/restart and terminated
+detection, active-execution refusal, exactly-once `session_end`,
+console closure): 27/27 checks pass in the committed harness
+`scripts/verify-pg6-windows.py`.
+
+**5. Suites on Windows.** `cargo test --all` in `cli/`: no failures
+(bin 154 + 2 ignored; `cli_pipes` 40, `cli_ask` 11, `cli_command` 11,
+`cli_delegate` 25, `cli_model` 4, `cli_recovery` 1, `cli_setup` 3 and
+3 more, 32 s). Windows counts are lower than the Linux baselines only
+because `#[cfg(unix)]` tests are not compiled there (25 in
+`cli_pipes`). `cargo build --release --locked --bin gev` builds clean
+(8,863,232 bytes, Windows x86-64).
+
+**6. Left over.** CI was not submitted (per the brief). macOS's
+`ps`-based zombie check still has no native execution. The L2'
+mitigation covers the standard handles only: a parent holding *other*
+inheritable handles (a log pipe, a job object) would still leak them
+into the daemon — closing that needs a `STARTUPINFOEX` handle list,
+which `std::process::Command` cannot express; not observed, and
+recorded rather than fixed. Long-uptime behaviour, pid reuse and the
+fixture-harness equivalence were not re-run on Windows.
+
+Status: **awaiting evaluation**.
