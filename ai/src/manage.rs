@@ -1418,11 +1418,93 @@ pub fn add_provider(ai_path: &Path, state_path: &Path, provider: &Provider) -> A
             };
         }
     };
-    add_provider_locked(ai_path, state_path, provider)
+    add_provider_locked(ai_path, state_path, provider, Activation::Global)
+}
+
+/// How an add's selection accompaniment lands
+/// (E1): the legacy global activation, or the
+/// profile-scoped form — no global pick is written
+/// and only the added provider's own removal block
+/// lifts; the host records the selection into the
+/// active profile itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Activation {
+    Global,
+    ProfileScoped,
+}
+
+/// Add a provider WITHOUT the global activation
+/// (C1 §9.3, E1): under a named profile the
+/// remembered global selection is behavioral state
+/// the profile regime never reads, and writing it
+/// (plus clearing every removal block, as the
+/// legacy activation does) would move legacy state
+/// a named-profile add has no business moving. The
+/// definition lands exactly as [`add_provider`]'s
+/// does; the outcome's `selection` reports the
+/// name-scoped block lift for the added provider
+/// only. The caller records the selection into the
+/// active profile (see
+/// [`crate::profile::record_selection`]).
+pub fn add_provider_for_profile(
+    ai_path: &Path,
+    state_path: &Path,
+    provider: &Provider,
+) -> AddOutcome {
+    let _lock = match acquire_management_lock(ai_path) {
+        Ok(lock) => lock,
+        Err(failure) => {
+            return AddOutcome {
+                definition: AddDefinition::Failed(failure),
+                selection: SelectionHalf::NotAttempted,
+                state_backup: None,
+            };
+        }
+    };
+    add_provider_locked(ai_path, state_path, provider, Activation::ProfileScoped)
+}
+
+/// Lift ONLY the named provider's removal block,
+/// computed from the fresh slice inside the
+/// transaction: the profile-scoped add's whole
+/// state accompaniment.
+fn lift_block_for(state_path: &Path, name: &str) -> (SelectionHalf, Option<PathBuf>) {
+    let opts = TransactOpts::new(PREF_DEADLINE);
+    let name = name.to_string();
+    let result = aistate::transact_state_with(state_path, &opts, |fresh| {
+        let remaining: Vec<aistate::BlockedSelection> = fresh
+            .blocked
+            .iter()
+            .filter(|b| b.name != name)
+            .cloned()
+            .collect();
+        let ops = if remaining.len() != fresh.blocked.len() {
+            vec![AiStateOp::SetAiBlocked(remaining)]
+        } else {
+            Vec::new()
+        };
+        Ok::<_, std::convert::Infallible>((ops, ()))
+    });
+    match result {
+        Ok((commit, ())) => (
+            SelectionHalf::Landed {
+                durability_uncertain: commit.durability_uncertain,
+            },
+            commit.backup,
+        ),
+        Err(StateTxError::Aborted(never)) => match never {},
+        Err(StateTxError::Failed(StateError::LockContended)) => (SelectionHalf::Pending, None),
+        Err(StateTxError::Failed(e)) => (SelectionHalf::Failed(e.to_string()), None),
+    }
 }
 
 /// [`add_provider`] under the management lock.
-fn add_provider_locked(ai_path: &Path, state_path: &Path, provider: &Provider) -> AddOutcome {
+fn add_provider_locked(
+    ai_path: &Path,
+    state_path: &Path,
+    provider: &Provider,
+    activation: Activation,
+) -> AddOutcome {
     let provider = normalized(provider);
     if let Some(failure) = validate_new(&provider) {
         return AddOutcome {
@@ -1431,11 +1513,15 @@ fn add_provider_locked(ai_path: &Path, state_path: &Path, provider: &Provider) -
             state_backup: None,
         };
     }
+    let accompany = |state_path: &Path, name: &str| match activation {
+        Activation::Global => activate(state_path, name),
+        Activation::ProfileScoped => lift_block_for(state_path, name),
+    };
     match management_append(ai_path, state_path, &provider) {
         MgmtAppend::Appended {
             durability_uncertain,
         } => {
-            let (selection, state_backup) = activate(state_path, &provider.name);
+            let (selection, state_backup) = accompany(state_path, &provider.name);
             AddOutcome {
                 definition: AddDefinition::Appended {
                     durability_uncertain,
@@ -1445,7 +1531,7 @@ fn add_provider_locked(ai_path: &Path, state_path: &Path, provider: &Provider) -
             }
         }
         MgmtAppend::AlreadyCommitted => {
-            let (selection, state_backup) = activate(state_path, &provider.name);
+            let (selection, state_backup) = accompany(state_path, &provider.name);
             AddOutcome {
                 definition: AddDefinition::AlreadyCommitted,
                 selection,
@@ -1465,7 +1551,7 @@ fn add_provider_locked(ai_path: &Path, state_path: &Path, provider: &Provider) -
             selection: SelectionHalf::NotAttempted,
             state_backup: None,
         },
-        MgmtAppend::Ineligible => add_to_state(ai_path, state_path, &provider),
+        MgmtAppend::Ineligible => add_to_state(ai_path, state_path, &provider, activation),
     }
 }
 
@@ -1473,7 +1559,12 @@ fn add_provider_locked(ai_path: &Path, state_path: &Path, provider: &Provider) -
 /// definition and its activation in one strict
 /// state transaction, validation computed from
 /// the fresh state inside the lock.
-fn add_to_state(ai_path: &Path, state_path: &Path, provider: &Provider) -> AddOutcome {
+fn add_to_state(
+    ai_path: &Path,
+    state_path: &Path,
+    provider: &Provider,
+    activation: Activation,
+) -> AddOutcome {
     let candidate = added_from_provider(provider);
     let name = provider.name.clone();
     let opts = TransactOpts::new(STRICT_DEADLINE);
@@ -1481,9 +1572,24 @@ fn add_to_state(ai_path: &Path, state_path: &Path, provider: &Provider) -> AddOu
         // Activation is an explicit selection
         // landing (A6f-3): recorded selection
         // blocks lift with it, in whichever
-        // branch lands.
+        // branch lands. The profile-scoped form
+        // lifts ONLY the added provider's own
+        // block and writes no pick (E1).
+        let scoped = activation == Activation::ProfileScoped;
         let block_clear: Vec<AiStateOp> = if fresh.blocked.is_empty() {
             Vec::new()
+        } else if scoped {
+            let remaining: Vec<aistate::BlockedSelection> = fresh
+                .blocked
+                .iter()
+                .filter(|b| b.name != name)
+                .cloned()
+                .collect();
+            if remaining.len() != fresh.blocked.len() {
+                vec![AiStateOp::SetAiBlocked(remaining)]
+            } else {
+                Vec::new()
+            }
         } else {
             vec![AiStateOp::SetAiBlocked(Vec::new())]
         };
@@ -1494,7 +1600,7 @@ fn add_to_state(ai_path: &Path, state_path: &Path, provider: &Provider) -> AddOu
             // (re-)applied — it is idempotent,
             // and a previous attempt's pick may
             // not have landed.
-            let mut ops = if fresh.provider.as_deref() == Some(name.as_str()) {
+            let mut ops = if scoped || fresh.provider.as_deref() == Some(name.as_str()) {
                 Vec::new()
             } else {
                 vec![AiStateOp::SetAiProvider(Some(name.clone()))]
@@ -1508,10 +1614,10 @@ fn add_to_state(ai_path: &Path, state_path: &Path, provider: &Provider) -> AddOu
         }
         let mut list = fresh.providers.clone();
         list.push(candidate.clone());
-        let mut ops = vec![
-            AiStateOp::SetAiProviders(list),
-            AiStateOp::SetAiProvider(Some(name.clone())),
-        ];
+        let mut ops = vec![AiStateOp::SetAiProviders(list)];
+        if !scoped {
+            ops.push(AiStateOp::SetAiProvider(Some(name.clone())));
+        }
         ops.extend(block_clear);
         Ok((ops, false))
     });
@@ -3858,6 +3964,41 @@ mod tests {
         let state = load_state(&state_path);
         assert_eq!(state.ai.provider.as_deref(), Some("NewOne"));
         assert!(state.ai.providers.is_empty(), "nothing fell back to state");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn e1_add_for_profile_writes_no_global_selection() {
+        // E1 (§11.4): the profile-scoped add must not
+        // perform the legacy activation — the global
+        // pick stays where it was, OTHER providers'
+        // removal blocks stay standing, and only the
+        // added provider's own block lifts.
+        let dir = test_dir("e1-add-scoped");
+        let ai = write(&dir, "ai.toml", ELIGIBLE_AI);
+        let state_path = dir.join("state.toml");
+        std::fs::write(
+            &state_path,
+            "ai_provider = \"Existing\"\n\n[[ai_blocked]]\nname = \"Other\"\nreason = \"provider \\\"Other\\\" was removed\"\n\n[[ai_blocked]]\nname = \"NewOne\"\nreason = \"provider \\\"NewOne\\\" was removed\"\n",
+        )
+        .unwrap();
+        let outcome =
+            add_provider_for_profile(&ai, &state_path, &provider("NewOne", "https://new.test/v1"));
+        assert!(
+            matches!(outcome.definition, AddDefinition::Appended { .. }),
+            "{:?}",
+            outcome.definition
+        );
+        let state = load_state(&state_path);
+        assert_eq!(
+            state.ai.provider.as_deref(),
+            Some("Existing"),
+            "the global pick did not move"
+        );
+        let blocked: Vec<&str> = state.ai.blocked.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(blocked, ["Other"], "only the added provider's block lifted");
+        let text = std::fs::read_to_string(&ai).unwrap();
+        assert!(text.contains("name = \"NewOne\""), "the definition landed");
         std::fs::remove_dir_all(&dir).ok();
     }
 

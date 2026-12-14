@@ -95,7 +95,9 @@ pub fn profile_command(
             &args[1],
             &args[2..],
         ),
-        "copy" if args.len() == 3 => copy_profile_cmd(prompt, profiles_dir, &args[1], &args[2]),
+        "copy" if args.len() == 3 => {
+            copy_profile_cmd(prompt, ai_path, state_path, profiles_dir, &args[1], &args[2])
+        }
         "rm" if args.len() == 2 => remove_profile_cmd(prompt, state_path, profiles_dir, &args[1]),
         "use" if args.len() == 2 || args.len() == 3 => assign_profile_cmd(
             prompt,
@@ -141,6 +143,9 @@ fn list_profiles(prompt: &mut dyn Prompt, paths: Option<(&Path, Option<&Path>, O
         cli_assignment.unwrap_or(DEFAULT_PROFILE),
         editor_assignment.unwrap_or(DEFAULT_PROFILE)
     );
+    if let Some(problem) = profile::profiles_dir_problem(&dir) {
+        println!("  ! {problem}");
+    }
     for entry in profile::list_profiles(&dir) {
         match &entry {
             ProfileEntry::Builtin => println!("  default (built-in)"),
@@ -260,20 +265,17 @@ fn create_profile_cmd(
             if other == DEFAULT_PROFILE {
                 return capture_effective(prompt, ai_path, state_path, profiles_dir, name);
             }
-            let source_profile = match profile::load_profile(profiles_dir, &other) {
-                Ok(p) => p,
-                Err(e) => {
-                    prompt.note(&format!("gev: {e}"));
-                    return 1;
-                }
-            };
-            profile::render_capture(
-                &Profile {
-                    name: name.to_string(),
-                    ..source_profile
-                },
-                None,
-            )
+            // E1: a capture writes the source's
+            // EFFECTIVE values, frozen — never its
+            // raw omissions. Rendering the source's
+            // fields directly wrote `provider = ""`
+            // for an omitted provider under a header
+            // claiming a frozen snapshot, while the
+            // result still resolved dynamically to
+            // whatever provider was first defined.
+            return capture_from_profile(
+                prompt, ai_path, state_path, profiles_dir, name, &other,
+            );
         }
         Source::Effective => {
             return capture_effective(prompt, ai_path, state_path, profiles_dir, name)
@@ -388,17 +390,97 @@ fn capture_effective(
     }
 }
 
+/// Capture a named profile's effective resolution as
+/// a new frozen profile (the honest `--from`): the
+/// source profile is resolved against the shared
+/// provider definitions, and the RESOLVED provider,
+/// model, prompt layer and policy are written
+/// explicitly. A source that cannot resolve (an
+/// undefined or blocked provider) refuses, as any
+/// capture of an unusable configuration must.
+fn capture_from_profile(
+    prompt: &mut dyn Prompt,
+    ai_path: &Path,
+    state_path: Option<&Path>,
+    profiles_dir: &Path,
+    name: &str,
+    source_name: &str,
+) -> i32 {
+    let source = match profile::load_profile(profiles_dir, source_name) {
+        Ok(p) => p,
+        Err(e) => {
+            prompt.note(&format!("gev: {e}"));
+            return 1;
+        }
+    };
+    let slice = match load_slice(prompt, state_path) {
+        Ok(slice) => slice,
+        Err(code) => return code,
+    };
+    let providers = AiProviders::load_from(ai_path);
+    let cfg = match profile::resolve_profile_config(&providers, &slice, &source) {
+        Ok(cfg) => cfg,
+        Err(message) => {
+            prompt.note(&format!("gev: {message}"));
+            return 1;
+        }
+    };
+    if let Some(block) = &cfg.selection_block {
+        prompt.note(&format!(
+            "gev: profile '{source_name}' resolves to the blocked provider '{}' ({}), which has no provider/model to capture. Repair or select another provider first.",
+            block.provider_name, block.reason
+        ));
+        return 1;
+    }
+    let captured = Profile {
+        name: name.to_string(),
+        provider: Some(cfg.provider_name.clone()),
+        model: if cfg.model.is_empty() {
+            None
+        } else {
+            Some(cfg.model.clone())
+        },
+        system_prompt_extra: Some(cfg.system_prompt_extra.clone()),
+        context_policy: Some(cfg.context_policy),
+    };
+    let note = format!(
+        "Captured from profile '{source_name}': the values are that profile's \
+         effective resolution at capture time, written explicitly. Fields the \
+         source omitted stand here at the values they resolved to."
+    );
+    let contents = profile::render_capture(&captured, Some(&note));
+    match profile::create_profile_file(profiles_dir, name, &contents) {
+        Ok(path) => {
+            println!(
+                "gev: created profile '{name}' at {} — captured from profile '{source_name}' ({} / {}).",
+                path.display(),
+                cfg.provider_name,
+                if cfg.model.is_empty() { "(no model)" } else { &cfg.model }
+            );
+            0
+        }
+        Err(e) => {
+            prompt.note(&format!("gev: {e}"));
+            1
+        }
+    }
+}
+
 fn copy_profile_cmd(
     prompt: &mut dyn Prompt,
+    ai_path: &Path,
+    state_path: Option<&Path>,
     profiles_dir: &Path,
     from: &str,
     to: &str,
 ) -> i32 {
     if from == DEFAULT_PROFILE {
-        prompt.note(
-            "gev: 'default' has no file to copy — use `gev profile create <name> --from-effective` to capture the effective configuration instead.",
-        );
-        return 1;
+        // §9.6 as contracted (E1): copying FROM the
+        // built-in default IS the capture — the
+        // effective configuration under the default
+        // regime, frozen into the new profile (with
+        // the C1.2 disclosure when it applies).
+        return capture_effective(prompt, ai_path, state_path, profiles_dir, to);
     }
     let source_path = match profile::resolve_profile_path(profiles_dir, from) {
         Ok(path) => path,
@@ -628,9 +710,45 @@ mod tests {
         let home = Home::new("copy");
         assert_eq!(home.run(&["create", "one"]).0, 0);
         assert_eq!(home.run(&["copy", "one", "two"]).0, 0);
-        assert_eq!(home.run(&["copy", "default", "three"]).0, 1);
         assert_eq!(home.run(&["create", "default"]).0, 1);
         assert_eq!(home.run(&["rm", "default"]).0, 1);
+        std::fs::remove_dir_all(&home.root).ok();
+    }
+
+    #[test]
+    fn e1_copy_default_is_the_capture() {
+        // §9.6 as contracted (E1): `copy default`
+        // captures the effective configuration —
+        // it does not refuse with a pointer.
+        let home = Home::new("e1-copy-default");
+        assert_eq!(home.run(&["copy", "default", "three"]).0, 0);
+        let loaded = profile::load_profile(&home.paths().2, "three").unwrap();
+        assert_eq!(loaded.provider.as_deref(), Some("Alpha"));
+        assert_eq!(
+            loaded.system_prompt_extra.as_deref(),
+            Some("legacy prompt"),
+            "the capture froze the effective values"
+        );
+        std::fs::remove_dir_all(&home.root).ok();
+    }
+
+    #[test]
+    fn e1_from_an_empty_profile_captures_effective_values() {
+        // E1: `--from` a profile that omits every
+        // field must write the values those fields
+        // RESOLVE to — not `provider = ""` under a
+        // frozen-snapshot header while the result
+        // keeps resolving dynamically.
+        let home = Home::new("e1-from-empty");
+        assert_eq!(home.run(&["create", "blank"]).0, 0);
+        assert_eq!(home.run(&["create", "snap", "--from", "blank"]).0, 0);
+        let text = std::fs::read_to_string(home.paths().2.join("snap.toml")).unwrap();
+        assert!(text.contains("provider = \"Alpha\""), "{text}");
+        assert!(text.contains("model = \"a-1\""), "{text}");
+        assert!(!text.contains("provider = \"\""), "{text}");
+        let loaded = profile::load_profile(&home.paths().2, "snap").unwrap();
+        assert_eq!(loaded.provider.as_deref(), Some("Alpha"));
+        assert_eq!(loaded.model.as_deref(), Some("a-1"));
         std::fs::remove_dir_all(&home.root).ok();
     }
 }

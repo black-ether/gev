@@ -2002,7 +2002,59 @@ fn model_list(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>
     };
     let file = AiProviders::load_from(ai_path);
     let merged = file.merged_with_state(&slice);
-    let cfg = file.resolve_for_use(&slice);
+    // E1: the listing reflects the SELECTED profile
+    // (the CLI's assignment), not unrelated legacy
+    // state. Under a named profile the current
+    // provider and the models shown are the
+    // profile's resolution: its own provider/model,
+    // definition models elsewhere — the remembered
+    // pick and per-provider overrides are legacy
+    // state the profile never reads.
+    let active = match gev_ai::profile::active_profile_name(
+        &slice,
+        gev_ai::profile::Frontend::Cli,
+        None,
+    ) {
+        Ok(name) => name,
+        Err(e) => {
+            prompt.note(&format!("gev: {e}"));
+            return 1;
+        }
+    };
+    let named = if active != gev_ai::profile::DEFAULT_PROFILE {
+        let profiles_dir = ai_path
+            .parent()
+            .map(|d| d.join("profiles"))
+            .unwrap_or_default();
+        match gev_ai::profile::load_profile(&profiles_dir, &active) {
+            Ok(profile) => Some(profile),
+            Err(e) => {
+                prompt.note(&format!("gev: {e}"));
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    let (cfg, profile_model): (gev_ai::client::AiConfig, Option<String>) = match &named {
+        Some(profile) => match gev_ai::profile::resolve_profile_config(&file, &slice, profile) {
+            Ok(cfg) => {
+                let model = profile.model.clone();
+                (cfg, model)
+            }
+            Err(e) => {
+                prompt.note(&format!("gev: {e}"));
+                return 1;
+            }
+        },
+        None => (file.resolve_for_use(&slice), None),
+    };
+    if let Some(profile) = &named {
+        println!(
+            "profile '{}' is active for gev — the selection below is the profile's:",
+            profile.name
+        );
+    }
     let current: Option<&str> = if cfg.selection_block.is_some() {
         None
     } else {
@@ -2011,10 +2063,18 @@ fn model_list(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>
     println!("providers:");
     for p in &merged.list {
         let marker = if Some(p.name.as_str()) == current { "*" } else { " " };
-        let model = slice
-            .model_for(&p.name)
-            .filter(|m| !m.trim().is_empty())
-            .unwrap_or(p.model.as_str());
+        let model = if named.is_some() {
+            if Some(p.name.as_str()) == current {
+                profile_model.as_deref().unwrap_or(p.model.as_str())
+            } else {
+                p.model.as_str()
+            }
+        } else {
+            slice
+                .model_for(&p.name)
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or(p.model.as_str())
+        };
         let model = if model.trim().is_empty() {
             "(no model chosen)"
         } else {
@@ -2562,7 +2622,27 @@ fn model_add(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>)
             credential,
         }
     };
-    let outcome = gev_ai::manage::add_provider(ai_path, state_path, &provider);
+    // E1: under a named profile the add must not
+    // perform the legacy global activation (it
+    // would move the remembered pick and clear
+    // every removal block — legacy behavioral
+    // state). The scoped add lands the definition
+    // and lifts only this provider's own block;
+    // the selection is then recorded into the
+    // profile, so "added and selected" is true of
+    // the profile the user is actually under.
+    let active_profile = match gev_ai::profile::active_profile_name(
+        &slice,
+        gev_ai::profile::Frontend::Cli,
+        None,
+    ) {
+        Ok(name) if name != gev_ai::profile::DEFAULT_PROFILE => Some(name),
+        _ => None,
+    };
+    let outcome = match &active_profile {
+        Some(_) => gev_ai::manage::add_provider_for_profile(ai_path, state_path, &provider),
+        None => gev_ai::manage::add_provider(ai_path, state_path, &provider),
+    };
     use gev_ai::manage::{AddDefinition, SelectionHalf};
     match &outcome.definition {
         AddDefinition::Appended { .. }
@@ -2588,7 +2668,30 @@ fn model_add(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>)
         );
         return 1;
     }
-    prompt.note(&format!("gev: provider {name} added and selected."));
+    if let Some(profile_name) = &active_profile {
+        let profiles_dir = ai_path
+            .parent()
+            .map(|d| d.join("profiles"))
+            .unwrap_or_default();
+        match gev_ai::profile::record_selection(&profiles_dir, profile_name, &name, None) {
+            Ok(_) => {
+                prompt.note(&format!(
+                    "gev: provider {name} added and selected for profile '{profile_name}'."
+                ));
+            }
+            Err(e) => {
+                prompt.note(&format!(
+                    "gev: provider {name} was added, but selecting it for profile \
+                     '{profile_name}' could not be saved: {e} — select it with \
+                     `gev model use {name}`."
+                ));
+                return 1;
+            }
+        }
+    }
+    if active_profile.is_none() {
+        prompt.note(&format!("gev: provider {name} added and selected."));
+    }
     if ollama {
         // The profile has no key step. The model
         // step still runs — discovery against the
@@ -2599,6 +2702,14 @@ fn model_add(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>)
             "",
             gev_ai::client::ContextPolicy::default(),
         );
+        // Under a named profile the add just
+        // recorded this provider INTO the profile:
+        // name it on the config so the model step's
+        // pick lands in the profile too (its scoped
+        // write keys off `profile_name`).
+        if let Some(profile_name) = &active_profile {
+            cfg.profile_name = profile_name.clone();
+        }
         if let Err(code) = ensure_model(prompt, Some(state_path), &mut cfg, None) {
             return code;
         }
@@ -5308,11 +5419,17 @@ fn verify_fresh_before_dispatch(
         .unwrap_or_default();
     let fresh = match resolve_selection(&AiProviders::load_from(ai_path), &slice, sel, &profiles_dir) {
         Ok(cfg) => cfg,
-        Err(_) => {
-            let name = sel.provider.as_deref().unwrap_or_default();
+        Err(e) => {
+            // E1 (§11.4): name the ACTUAL failure. The
+            // previous text discarded the error and
+            // blamed a provider that may never have
+            // been the problem — a profile deleted
+            // mid-invocation (or turned malformed) was
+            // reported as "the provider '' ... is no
+            // longer configured".
             eprintln!(
-                "gev: the provider '{name}' selected for this invocation \
-                 is no longer configured — nothing was sent. Run gev \
+                "gev: the configuration selected for this invocation no \
+                 longer resolves: {e} — nothing was sent. Run gev \
                  again to ask under the current configuration."
             );
             return Err(1);

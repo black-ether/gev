@@ -1688,6 +1688,140 @@ fn c1_daemon_session_binds_its_profile() {
     assert_eq!(stub.dropped(), 0);
 }
 
+/// Write a named profile file into a fixture home.
+fn write_profile(home: &TempHome, name: &str, contents: &str) {
+    let profiles = home.home.join(".config").join("gev").join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(profiles.join(format!("{name}.toml")), contents).unwrap();
+}
+
+/// E1 ruling: an empty or whitespace-padded explicit
+/// profile name REFUSES — it is never normalized into
+/// a different selection (the assignment, or a trimmed
+/// name). The exact name refuses with no provider
+/// request; the exact valid name is the control.
+#[test]
+fn e1_explicit_profile_names_are_never_normalized() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("e1-explicit-names", &stub, "auth = \"none\"");
+    write_profile(&home, "research", "provider = \"Fixture\"\n");
+    for bad in ["", " research ", "research "] {
+        let out = home.run(&["--profile", bad, "a question"]);
+        assert_eq!(out.status.code(), Some(1), "--profile {bad:?}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("invalid profile name"),
+            "--profile {bad:?}: {}",
+            stderr(&out)
+        );
+    }
+    assert_eq!(stub.bodies().len(), 0, "no refused name reached the provider");
+    let ok = home.run(&["--profile", "research", "a question"]);
+    assert_eq!(ok.status.code(), Some(0), "{}", stderr(&ok));
+    assert_eq!(stub.bodies().len(), 1, "the exact name sends");
+    assert_eq!(stub.dropped(), 0);
+}
+
+/// E1 ruling: a profile naming an UNDEFINED provider
+/// is a resolution error even when an invocation
+/// override names a valid provider — the override
+/// never rescues a profile that cannot resolve.
+#[test]
+fn e1_undefined_profile_provider_refuses_despite_override() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("e1-undefined-provider", &stub, "auth = \"none\"");
+    write_profile(&home, "ghost", "provider = \"Nope\"\n");
+    let out = home.run(&["--profile", "ghost", "--provider", "Fixture", "a question"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(stub.bodies().len(), 0, "no provider request for the refused ask");
+    assert_eq!(stub.dropped(), 0);
+}
+
+/// E1 ruling: an explicit override to a different
+/// valid, unblocked provider MAY bypass a profile's
+/// blocked provider — and must NEVER bypass the
+/// block on the override target itself.
+#[test]
+fn e1_blocked_provider_override_rules() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = TempHome::new_without_credentials("e1-blocked-override");
+    std::fs::write(
+        home.ai(),
+        format!(
+            "[[providers]]\nname = \"Fixture\"\nbase_url = \"{}\"\nmodel = \"fixture\"\nauth = \"none\"\n\n[[providers]]\nname = \"Blocked\"\nbase_url = \"{}\"\nmodel = \"fixture\"\nauth = \"none\"\n",
+            stub.base_url, stub.base_url
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        home.state(),
+        "[[ai_blocked]]\nname = \"Blocked\"\nreason = \"provider \\\"Blocked\\\" was removed\"\n",
+    )
+    .unwrap();
+    write_profile(&home, "blockedprof", "provider = \"Blocked\"\n");
+    write_profile(&home, "goodprof", "provider = \"Fixture\"\n");
+    // The profile's own provider is blocked: refuse.
+    let refused = home.run(&["--profile", "blockedprof", "a question"]);
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert_eq!(stub.bodies().len(), 0);
+    // An override to a valid unblocked provider bypasses.
+    let bypass = home.run(&[
+        "--profile",
+        "blockedprof",
+        "--provider",
+        "Fixture",
+        "a question",
+    ]);
+    assert_eq!(bypass.status.code(), Some(0), "{}", stderr(&bypass));
+    assert_eq!(stub.bodies().len(), 1, "the bypass ask sent");
+    // An override TO the blocked provider never bypasses its block.
+    let to_blocked = home.run(&[
+        "--profile",
+        "goodprof",
+        "--provider",
+        "Blocked",
+        "a question",
+    ]);
+    assert_eq!(to_blocked.status.code(), Some(1), "{}", stderr(&to_blocked));
+    assert_eq!(stub.bodies().len(), 1, "no request to the blocked provider");
+    assert_eq!(stub.dropped(), 0);
+}
+
+/// E1: `gev model list` under an assigned named
+/// profile reflects the PROFILE's selection — its
+/// provider and its model — not the legacy remembered
+/// pick or the legacy per-provider model override.
+#[test]
+fn e1_model_list_reflects_the_selected_profile() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("e1-model-list", &stub, "auth = \"none\"");
+    write_profile(
+        &home,
+        "research",
+        "provider = \"Fixture\"\nmodel = \"profile-model\"\n",
+    );
+    std::fs::write(
+        home.state(),
+        "profile_cli = \"research\"\n\n[ai_models]\nFixture = \"legacy-model\"\n",
+    )
+    .unwrap();
+    let out = home.run(&["model", "list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("profile 'research' is active"),
+        "the listing names the active profile: {text}"
+    );
+    assert!(
+        text.contains("* Fixture — model profile-model"),
+        "the profile's model is shown as current: {text}"
+    );
+    assert!(
+        !text.contains("legacy-model"),
+        "the legacy override is not presented as the selection: {text}"
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
 /// PG4: retained sessions are isolated — a resume
 /// observes only its own session's history.
 #[test]
