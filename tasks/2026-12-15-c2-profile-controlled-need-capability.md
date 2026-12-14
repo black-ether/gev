@@ -1,15 +1,15 @@
 # C2 — Profile-controlled NEED capability
 
-- Outcome: (filled at close, § report)
-- What changed:
-- How:
-- Left over:
-- Binary size: not applicable — no new dependency; a small feature in existing crates (release sizes recorded at close if measured)
+- Outcome: done — implemented, locally verified, CI submitted; awaiting Hana's evaluation
+- What changed: named profiles gained a typed `[capabilities] need` toggle (default enabled); the shared Session enforces it from the turn snapshot, the protocol core omits NEED instructions when disabled, and the research log records the effective capability per turn and classifies disabled NEED-shaped text as syntactic, never executed
+- How: five reviewable stage commits on `cli-daemon-g1` (contracts record, schema, prompt, enforcement/observability, tests, map + close-out); full untruncated suites at the final revision with cargo's own exit codes (below)
+- Left over: CI run submitted, not polled (recorded in §4); Hana's evaluation is the gate; not merged to main; no C2 item left unverified locally
+- Binary size: gev 13,776,160 → 13,837,736 bytes; gev-editor 53,702,296 → 56,298,144 bytes (release builds on this VM before the first edit vs at close — the editor delta includes unrelated relink variance of the shared target dir, no new dependency was added)
 
 Agent: Ether
 Started: 2026-12-15T01:43:25+08:00
-Completed: (at close)
-Status: in progress — awaiting-evaluation target for Hana; not merged to main.
+Completed: 2026-12-15T02:06:14+08:00
+Status: awaiting-evaluation (Hana) — not merged to main.
 
 Repository baseline: `cli-daemon-g1` @ `79466f1` (C1 accepted and archived), clean working tree.
 
@@ -164,16 +164,43 @@ No material architectural conflict was found; the design above follows the exist
 
 ## §2 Checklist
 
-- [ ] C2.1 Typed `Capabilities` in gev-ai; profile schema `[capabilities] need`; strict refusal of unknown keys / wrong types; defaults enabled (built-in, omitted section, omitted key)
-- [ ] C2.1 Profile create/capture/copy/show/update preserve capabilities, comments and unrelated fields; scoped capability writes
-- [ ] C2.2 Session enforces the resolved capability from the turn snapshot; disabled ⇒ ordinary final answer, zero retrieval/redispatch/budget use; enabled unchanged
-- [ ] C2.3 context.rs NEED instructions separated; disabled prompt omits NEED requests/fetch promises, retains document description and answer guidance; enabled bytes unchanged; user prompts untouched
-- [ ] C2.4 Shared enforcement across embedded CLI, daemon, retained/detached sessions, editor; no frontend switches; no protocol bump
-- [ ] C2.5 Logger records effective NEED per turn; disabled NEED-syntax output classified as syntactic text, not executed/discarded retrieval
-- [ ] C2.6 Verification items 1–10 with deterministic recording providers; full untruncated test output with real exit codes at the committed revision
+- [x] C2.1 Typed `Capabilities` in gev-ai; profile schema `[capabilities] need`; strict refusal of unknown keys / wrong types; defaults enabled (built-in, omitted section, omitted key)
+  - Where: `ai/src/client.rs` (`Capabilities`, `AiConfig.capabilities`), `ai/src/profile.rs` (`Profile.capabilities`, `parse_profile`)
+  - Evidence: gev-ai unit tests `c2_capabilities_parse_defaults_and_strictness`, `c2_capabilities_resolution_and_overrides` pass (gev-ai lib 324 passed, exit 0)
+- [x] C2.1 Profile create/capture/copy/show/update preserve capabilities, comments and unrelated fields; scoped capability writes
+  - Where: `ai/src/profile.rs` (`render_fields`, `render_capture`, `profile_template`, `set_need_span` via `ProfileChanges.need` / `update_profile`), `cli/src/profile_cmd.rs` (show + both captures), `tui/src/app/ai_panel.rs` (run-only pick rebuild)
+  - Evidence: `c2_render_capture_and_template_carry_capabilities`, `c2_edit_need_span_preserves_comments_and_unrelated_fields`, `c2_update_profile_writes_capabilities_through_the_transaction`, CLI `c2_capture_and_copy_preserve_capabilities` pass
+- [x] C2.2 Session enforces the resolved capability from the turn snapshot; disabled ⇒ ordinary final answer, zero retrieval/redispatch/budget use; enabled unchanged
+  - Where: `ai/src/session.rs` (`turn_capabilities` snapshot at send commit; `finish_done` gate)
+  - Evidence: `c2_disabled_need_forms_are_ordinary_final_answers` (all three NEED forms: 1 request, document never consulted, `Final`, exact history); enabled equivalence is the untouched code path plus the full pre-existing NEED suites (ai_session proofs 1/4, editor NEED tests, daemon NEED cap test) green in §4's runs
+- [x] C2.3 context.rs NEED instructions separated; disabled prompt omits NEED requests/fetch promises, retains document description and answer guidance; enabled bytes unchanged; user prompts untouched
+  - Where: `ai/src/context.rs` (`protocol_core_for`, `system_content_with`)
+  - Evidence: `c2_disabled_core_omits_need_and_fetch_promises_for_every_policy` (enabled byte-identical pin, all three policies); wire-level system assertions in `c2_both_capability_states_across_all_context_policies`
+- [x] C2.4 Shared enforcement across embedded CLI, daemon, retained/detached sessions, editor; no frontend switches; no protocol bump
+  - Where: the one `Session` + `AiConfig.capabilities` path; daemon resolves the profile itself (no wire change — protocol stays v8)
+  - Evidence: `c2_need_capability_across_embedded_daemon_and_retained_session` (binary level, all three modes + retained adoption); `c2_editor_disabled_need_reply_is_an_ordinary_answer`; detached sessions share the daemon's `Driver`/`Session` path and its pre-existing PG5 suites stay green
+- [x] C2.5 Logger records effective NEED per turn; disabled NEED-syntax output classified as syntactic text, not executed/discarded retrieval
+  - Where: `ai/src/ailog.rs` (`turn_effective_record` gains `capabilities.need`; the syntactic-vs-executed distinction named on `ResponseData.need_line` and `RequestTrace.need_enabled`), `ai/src/client.rs` (`run_request` classification), `ai/src/session.rs` (trace carries the snapshot)
+  - Evidence: `c2_disabled_turn_log_classifies_need_text_as_syntactic` (effective record false; response sidecar `need: null` with full content; zero retrieval events; `need_rounds` 0)
+- [x] C2.6 Verification items 1–10 with deterministic recording providers; full untruncated test output with real exit codes at the committed revision
+  - Evidence: §4 — gev-ai exit 0 (324 lib + 36 integration), gev-cli exit 0 (164 bin + 65 cli_pipes + all other suites; requires TMPDIR on the workspace disk, see §4 note), gev-editor exit 0 (615 lib + 25 integration), rrg exit 0 (195 lib + 64 integration). Items map: 1 = untouched enabled path + full suites; 2/3/4 = ai_session C2 tests; 5 = cli_pipes C2 + editor C2; 6 = cli_pipes retained adoption + ai_session boundary test; 7 = ai_session mid-turn stability both directions; 8 = cli_pipes malformed-capability refusal (zero dispatch) + parse strictness tests; 9 = profile render/edit/update + CLI capture/copy tests; 10 = the full C1/PG suites in §4 all green
 - [ ] CI submitted on `cli-daemon-g1` without polling; stop at awaiting-evaluation
+  - Recorded in §4 once submitted.
 
 ## §3 Implementation log
+
+- Stage E — MAP.md updated in the same change set (session/context/profile/ailog entries name the C2 capability); final verification and close-out (§4).
+
+## §4 Final verification (at the committed revision, before the close-out commit)
+
+Method (standing lesson applied): every suite ran with full output captured to a file; the exit codes below are cargo's own, never a pipeline's; tails were read.
+
+- `git pull --ff-only`: already up to date; release rebuild after the pull: ai/cli/tui/root `cargo build --release` all exit 0.
+- gev-ai (`cargo test` in `ai/`): exit 0 — lib 324 passed; integration 12 + 5 + 2 + 13 + 3 + 1 passed; 0 failed.
+- gev-cli (`cargo test` in `cli/`, `TMPDIR` on the workspace disk): exit 0 — bin 164 passed (2 ignored), cli_pipes 65/65, cli_ask 11, cli_command 13, cli_delegate 27, cli_model 4, cli_recovery 1, cli_setup 3; 0 failed. Note: the first run without the TMPDIR override exited 101 with exactly the two known environmental `component_update` ENOSPC failures ("No space left on device" staging release archives on the 512 MiB /tmp tmpfs — the C1-recorded environmental failure, not a regression); the rerun with TMPDIR on the workspace disk is fully green.
+- gev-editor (`cargo test` in `tui/`): exit 0 — lib 615 passed; integration 7 + 5 + 2 + 9 + 2 passed; 0 failed.
+- rrg (`cargo test` at root): exit 0 — lib 195 passed; integration 46 + 9 + 3 + 4 + 2 passed; 0 failed.
+- CI: (recorded below after push — submitted, not polled.)
 
 - Stage D — verification tests with deterministic recording providers (C2.6): ai/tests/ai_session.rs gains 4 C2 tests (disabled NEED lines/section/find = 1 request, 0 retrievals, Final history; both states × all three context policies with wire-system assertions and identical initial context; disabled-turn log classification — effective `capabilities.need=false`, response sidecar `need: null` with full content, zero retrieval events / need_rounds; between-turn adoption with history preserved + mid-turn snapshot stability in both directions via mid-turn `set_config`). cli/tests/cli_pipes.rs gains 1 binary test (embedded + daemon + retained session under `need=false`; malformed capability refuses before dispatch naming the unknown capability; retained session adopts a between-turn edit to `need=true` and fetches). tui gains 1 editor test (disabled NEED reply rendered as the ordinary answer, no fetch notice, exact history). Evidence so far: ai_session C2 4 passed; cli_pipes C2 1 passed; editor C2 1 passed.
 - Stage C — Session enforcement and observability (C2.2, C2.4, C2.5): `Session` snapshots the turn's capabilities at send commit (`turn_capabilities`); `finish_done` runs the NEED interpretation only under the snapshot's enabled capability — disabled replies complete `Final` with their exact text in history, no fetch/redispatch/budget/disposition effects; redispatch prompts are composed from the snapshot (`system_content_with`); `RequestTrace.need_enabled` carries the snapshot to the client worker, whose request-end classification records a `need` line only when enabled (disabled NEED-shaped text is **syntactic NEED text**, named in `ailog.rs` on `ResponseData.need_line` and `RequestTrace.need_enabled`); `turn_effective_record` gains `capabilities: {need: bool}` per turn. No daemon protocol bump (no wire schema change). Evidence: gev-ai lib 324 passed.

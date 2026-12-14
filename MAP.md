@@ -179,10 +179,15 @@ ai/src/manage.rs                  provider definition management
                                   ai.toml and state homes; span
                                   writer underneath)
 ai/src/session.rs                 conversation session + NEED loop
+                                  (enforces the resolved NEED
+                                  capability from the turn snapshot,
+                                  C2)
     + context.rs                  context policies (full/folded/view);
                                   system-prompt composition (layer 1
                                   profile instructions vs layer 2
-                                  host prompt, C1)
+                                  host prompt, C1); the protocol
+                                  core's NEED instructions are
+                                  omitted when NEED is disabled (C2)
     + retrieval.rs                NEED fetch against the host's
                                   HostDocument (plain data only)
 ai/src/gevcard.rs                 credential store: file backend,
@@ -198,10 +203,15 @@ ai/src/profile.rs                 named configuration profiles (C1):
                                   validation, containment, two-regime
                                   resolution (default = legacy; named =
                                   closed), per-frontend assignments,
-                                  profile-scoped selection writes
+                                  profile-scoped selection writes;
+                                  the [capabilities] section (C2:
+                                  typed `Capabilities` in client.rs,
+                                  one implemented toggle — `need`)
 ai/src/ailog.rs                   research logging (off unless on);
                                   turn_start carries the per-turn
                                   effective-resolution record
+                                  (including the effective NEED
+                                  capability, C2)
 ```
 
 - Depends on: nothing in this repo.
