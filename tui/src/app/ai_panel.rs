@@ -3950,74 +3950,58 @@ impl Model {
         true
     }
 
-    /// The C1 scoped model pick: a pick for the
+    /// The C1 scoped model pick, through the shared
+    /// `record_model_pick` (E2/N2): a pick for the
     /// profile's own provider is written into the
-    /// profile; a pick for any other provider is
-    /// session-only and announced as unsaved (a model
-    /// is bound to its provider, C1.1 — it cannot be
-    /// recorded against the profile's provider, and
-    /// global state is never written under a named
-    /// profile). Returns true when the pick was
-    /// handled under the profile regime.
+    /// profile (provider+model together when the
+    /// profile omits its provider); a pick for any
+    /// other provider is session-only and announced
+    /// as unsaved (a model is bound to its provider,
+    /// C1.1 — it cannot be recorded against the
+    /// profile's provider, and global state is never
+    /// written under a named profile). Returns true
+    /// when the pick was handled under the profile
+    /// regime.
     fn ai_scoped_pick_model(&mut self, name: &str, id: &str) -> bool {
         if !self.ai_named_profile() {
             return false;
         }
-        if self.ai.profile.provider.is_none() {
-            // A profile that omits its provider: the
-            // pick is for the provider the profile
-            // effectively resolves to, and §9.2
-            // promises the pick is written into the
-            // profile — provider AND model together,
-            // since a model cannot stand without its
-            // provider (C1.1).
-            if let Some(dir) = Self::profiles_dir() {
-                match gev_ai::profile::record_selection(
-                    &dir,
-                    &self.ai.profile.name,
-                    name,
-                    Some(id),
-                ) {
-                    Ok(_) => {
-                        self.ai_reresolve();
-                        self.ai_notice(format!(
-                            "model switched to {id} ({name}) — saved to profile '{}'",
-                            self.ai.profile.name
-                        ));
-                        return true;
-                    }
-                    Err(e) => {
-                        self.ai_notice(format!(
-                            "the model choice could not be saved to profile '{}': {e}",
-                            self.ai.profile.name
-                        ));
-                        return true;
-                    }
+        // E2/N2: the ONE shared model-pick persistence
+        // operation decides the association from the
+        // profile file's contents inside its locked
+        // transaction — the panel's loaded copy of the
+        // profile (the previous decision input) can be
+        // stale against a concurrent provider switch.
+        if let Some(dir) = Self::profiles_dir() {
+            use gev_ai::profile::ModelPick;
+            match gev_ai::profile::record_model_pick(&dir, &self.ai.profile.name, name, id) {
+                Ok(ModelPick::ModelOnly) => {
+                    self.ai_reresolve();
+                    self.ai_notice(format!("model switched to {id} ({name})"));
+                    return true;
+                }
+                Ok(ModelPick::ProviderAndModel) => {
+                    self.ai_reresolve();
+                    self.ai_notice(format!(
+                        "model switched to {id} ({name}) — saved to profile '{}'",
+                        self.ai.profile.name
+                    ));
+                    return true;
+                }
+                Ok(ModelPick::DifferentProvider { .. }) => {
+                    // Session-only pick: fall through to
+                    // the pending-override path below.
+                }
+                Err(e) => {
+                    self.ai_notice(format!(
+                        "the model choice could not be saved to profile '{}': {e}",
+                        self.ai.profile.name
+                    ));
+                    return true;
                 }
             }
-            return true;
         }
-        if self.ai.profile.provider.as_deref() == Some(name) {
-            if let Some(dir) = Self::profiles_dir() {
-                let changes = gev_ai::profile::ProfileChanges {
-                    model: Some(Some(id.to_string())),
-                    ..gev_ai::profile::ProfileChanges::default()
-                };
-                match gev_ai::profile::update_profile(&dir, &self.ai.profile.name, &changes) {
-                    Ok(_) => {
-                        self.ai_reresolve();
-                    }
-                    Err(e) => {
-                        self.ai_notice(format!(
-                            "the model choice could not be saved to profile '{}': {e}",
-                            self.ai.profile.name
-                        ));
-                        return true;
-                    }
-                }
-            }
-            self.ai_notice(format!("model switched to {id} ({name})"));
-        } else {
+        {
             if let Some(provider) = self.ai.providers.get(self.ai.active_provider).cloned() {
                 let mut cfg = ai::config_for(
                     &provider,

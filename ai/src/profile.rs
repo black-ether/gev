@@ -738,6 +738,14 @@ pub fn update_profile(
 /// table header, below which no top-level field can
 /// stand. Everything outside the touched spans is
 /// preserved byte-for-byte.
+///
+/// E2/N3 assessment (recorded in the C1 task file
+/// §14.2): `toml_edit` was spiked as a replacement
+/// and not adopted — its value assignment silently
+/// drops trailing comments (measured), which are
+/// exactly what this span editor exists to preserve;
+/// the tokenizer's only content interpretation is
+/// key decoding, now spec-complete.
 pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
     let mut out = text.to_string();
     let basic = crate::statefile::basic_string;
@@ -782,15 +790,42 @@ fn set_scalar_span(text: &mut String, key: &str, rendered: Option<String>) {
             None => {
                 // Remove from the line's start through
                 // the end of the line the value ends
-                // on, newline included.
+                // on, newline included — but a trailing
+                // comment on that line is unrelated
+                // user text (E2/N3): it stays behind as
+                // its own comment line, at the removed
+                // line's indentation.
                 let mut end = span.value_end;
                 while end < text.len() && !text[end..].starts_with('\n') {
                     end += 1;
                 }
+                let comment = {
+                    let tail = &text[span.value_end..end];
+                    let tail = tail.trim_start_matches([' ', '\t']);
+                    if tail.starts_with('#') {
+                        Some(tail.trim_end().to_string())
+                    } else {
+                        None
+                    }
+                };
                 if end < text.len() {
                     end += 1;
                 }
-                text.replace_range(span.line_start..end, "");
+                match comment {
+                    Some(comment) => {
+                        let indent_len = text[span.line_start..]
+                            .chars()
+                            .take_while(|c| *c == ' ' || *c == '\t')
+                            .map(char::len_utf8)
+                            .sum::<usize>();
+                        let indent = &text[span.line_start..span.line_start + indent_len];
+                        let kept = format!("{indent}{comment}\n");
+                        text.replace_range(span.line_start..end, &kept);
+                    }
+                    None => {
+                        text.replace_range(span.line_start..end, "");
+                    }
+                }
             }
         }
     } else if let Some(value) = rendered {
@@ -918,19 +953,87 @@ fn value_end(bytes: &[u8], pos: usize) -> usize {
     }
 }
 
+/// Decode a TOML basic string's raw contents with
+/// the FULL escape set (E2/N3): the named escapes
+/// (`\b \t \n \f \r \" \\`, plus TOML 1.1's `\e`
+/// and `\xHH`) and the unicode forms `\uXXXX` /
+/// `\UXXXXXXXX`. This is the one place the editing
+/// tokenizer interprets string CONTENT — values are
+/// only span-located, their semantics come from the
+/// real TOML parser in `parse_profile` — so the
+/// decoding here must be spec-complete: a partial
+/// table made a valid escaped quoted key
+/// (`"provid\u0065r"`) unrecognizable, and the edit
+/// appended a duplicate the revalidation then
+/// blamed on the file. An invalid escape or scalar
+/// yields `None` (such a file is malformed TOML and
+/// `parse_profile` refuses it before any edit).
+fn decode_basic_string(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            // Copy one UTF-8 char verbatim.
+            let ch_len = utf8_len(bytes[i]);
+            out.push_str(std::str::from_utf8(&bytes[i..i + ch_len]).ok()?);
+            i += ch_len;
+            continue;
+        }
+        i += 1;
+        let esc = *bytes.get(i)?;
+        i += 1;
+        match esc {
+            b'b' => out.push('\u{8}'),
+            b't' => out.push('\t'),
+            b'n' => out.push('\n'),
+            b'f' => out.push('\u{c}'),
+            b'r' => out.push('\r'),
+            b'e' => out.push('\u{1b}'),
+            b'"' => out.push('"'),
+            b'\\' => out.push('\\'),
+            b'x' | b'u' | b'U' => {
+                let digits = match esc {
+                    b'x' => 2,
+                    b'u' => 4,
+                    _ => 8,
+                };
+                let hex = std::str::from_utf8(bytes.get(i..i + digits)?).ok()?;
+                let scalar = u32::from_str_radix(hex, 16).ok()?;
+                out.push(char::from_u32(scalar)?);
+                i += digits;
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// The byte length of the UTF-8 sequence starting
+/// with `first` (1 for ASCII and for invalid lead
+/// bytes, which the caller's UTF-8 check rejects).
+fn utf8_len(first: u8) -> usize {
+    match first {
+        0x00..=0x7f => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf7 => 4,
+        _ => 1,
+    }
+}
+
 /// Parse the key starting at `pos`: a bare key, a
 /// basic-string key, or a literal-string key.
-/// Returns the key's value (unescaped for the basic
-/// form, best-effort) and the offset just past it.
+/// Returns the key's decoded value and the offset
+/// just past it. Basic-string keys are decoded with
+/// the full TOML escape set ([`decode_basic_string`]);
+/// literal-string keys have no escapes by spec.
 fn parse_key(bytes: &[u8], pos: usize) -> Option<(String, usize)> {
     match *bytes.get(pos)? {
         b'"' => {
             let end = string_end(bytes, pos);
             let raw = std::str::from_utf8(&bytes[pos + 1..end.saturating_sub(1)]).ok()?;
-            // Keys in practice are plain identifiers;
-            // unescape only the two sequences that
-            // can appear in one.
-            let value = raw.replace("\\\"", "\"").replace("\\\\", "\\");
+            let value = decode_basic_string(raw)?;
             Some((value, end))
         }
         b'\'' => {
@@ -1086,6 +1189,99 @@ pub fn record_selection(
     );
     match outcome {
         Ok(_) => load_profile(dir, name),
+        Err(persist::PersistError::Aborted(e)) => Err(e),
+        Err(e) => Err(ProfileError::Io(format!("profile '{name}': {e}"))),
+    }
+}
+
+/// The outcome of [`record_model_pick`]: what the
+/// profile file said about the pick's provider
+/// association, decided inside the write transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelPick {
+    /// The profile already named the pick's provider
+    /// explicitly: the model was written alone.
+    ModelOnly,
+    /// The profile omitted its provider: provider
+    /// and model were written together, freezing the
+    /// association the pick was made under (an
+    /// omitted provider otherwise keeps resolving
+    /// dynamically, and the pick would bind to
+    /// whatever it resolves to later).
+    ProviderAndModel,
+    /// The profile names a DIFFERENT provider
+    /// explicitly: nothing was written. The pick was
+    /// made under an invocation/session override and
+    /// is run-only — saving it would bind the model
+    /// to a provider the profile does not select
+    /// (C1.1).
+    DifferentProvider {
+        /// The provider the profile names.
+        named: String,
+    },
+}
+
+/// Persist a model pick INTO a named profile — the
+/// ONE model-selection persistence operation both
+/// hosts use (E2/N2). The provider association is
+/// validated from the file's contents INSIDE the
+/// locked transaction, never from a read taken
+/// before it: a provider switch landing between a
+/// host's check and its write cannot leave the
+/// picked model bound to the new provider. When the
+/// profile omits its provider, provider and model
+/// are written together (see
+/// [`ModelPick::ProviderAndModel`]).
+pub fn record_model_pick(
+    dir: &Path,
+    name: &str,
+    provider: &str,
+    model: &str,
+) -> Result<ModelPick, ProfileError> {
+    let path = resolve_profile_path(dir, name)?;
+    let name_owned = name.to_string();
+    let provider_owned = provider.to_string();
+    let model_owned = model.to_string();
+    let mut outcome = ModelPick::ModelOnly;
+    let result = persist::transact(
+        &path,
+        &TransactOpts::default(),
+        |current: Option<&str>| -> Result<Option<String>, ProfileError> {
+            let text = current.ok_or_else(|| ProfileError::NotFound {
+                name: name_owned.clone(),
+                path: path.clone(),
+            })?;
+            let current_profile = parse_profile(&name_owned, text)?;
+            let changes = match current_profile.provider.as_deref() {
+                Some(named) if named == provider_owned => {
+                    outcome = ModelPick::ModelOnly;
+                    ProfileChanges {
+                        model: Some(Some(model_owned.clone())),
+                        ..ProfileChanges::default()
+                    }
+                }
+                Some(named) => {
+                    outcome = ModelPick::DifferentProvider {
+                        named: named.to_string(),
+                    };
+                    return Ok(None);
+                }
+                None => {
+                    outcome = ModelPick::ProviderAndModel;
+                    ProfileChanges {
+                        provider: Some(Some(provider_owned.clone())),
+                        model: Some(Some(model_owned.clone())),
+                        ..ProfileChanges::default()
+                    }
+                }
+            };
+            let edited = edit_profile_text(text, &changes);
+            parse_profile(&name_owned, &edited)?;
+            Ok(Some(edited))
+        },
+    );
+    match result {
+        Ok(_) => Ok(outcome),
         Err(persist::PersistError::Aborted(e)) => Err(e),
         Err(e) => Err(ProfileError::Io(format!("profile '{name}': {e}"))),
     }
@@ -1374,6 +1570,59 @@ mod tests {
     }
 
     #[test]
+    fn e2_n2_record_model_pick_validates_association_in_the_transaction() {
+        // E2/N2: the shared model-pick persistence.
+        // The association is decided from the file's
+        // contents inside the locked transaction:
+        // omitted provider → provider+model written
+        // together; matching provider → model alone;
+        // a different named provider → nothing
+        // written, run-only outcome.
+        let base = std::env::temp_dir().join(format!("gev-e2-n2-{}", std::process::id()));
+        let dir = base.join("profiles");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(
+            dir.join("omitted.toml"),
+            "system_prompt_extra = \"hi\"\n",
+        )
+        .unwrap();
+        let outcome = record_model_pick(&dir, "omitted", "Alpha", "picked-model").unwrap();
+        assert_eq!(outcome, ModelPick::ProviderAndModel);
+        let loaded = load_profile(&dir, "omitted").unwrap();
+        assert_eq!(loaded.provider.as_deref(), Some("Alpha"));
+        assert_eq!(loaded.model.as_deref(), Some("picked-model"));
+        assert_eq!(loaded.system_prompt_extra.as_deref(), Some("hi"));
+
+        std::fs::write(dir.join("named.toml"), "provider = \"Alpha\"\n").unwrap();
+        let outcome = record_model_pick(&dir, "named", "Alpha", "m2").unwrap();
+        assert_eq!(outcome, ModelPick::ModelOnly);
+        let loaded = load_profile(&dir, "named").unwrap();
+        assert_eq!(loaded.model.as_deref(), Some("m2"));
+
+        std::fs::write(
+            dir.join("other.toml"),
+            "provider = \"Beta\"\nmodel = \"b-1\"\n",
+        )
+        .unwrap();
+        let outcome = record_model_pick(&dir, "other", "Alpha", "picked-model").unwrap();
+        assert_eq!(
+            outcome,
+            ModelPick::DifferentProvider {
+                named: "Beta".to_string()
+            }
+        );
+        let loaded = load_profile(&dir, "other").unwrap();
+        assert_eq!(loaded.provider.as_deref(), Some("Beta"));
+        assert_eq!(
+            loaded.model.as_deref(),
+            Some("b-1"),
+            "a run-only pick never lands in the profile"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
     fn edit_preserves_comments_and_other_fields() {
         let text = "# my note\nprovider = \"Alpha\" # keep me\n# another\ncontext_policy = \"view\"\n";
         let changes = ProfileChanges {
@@ -1485,6 +1734,75 @@ mod tests {
         assert_eq!(parsed.system_prompt_extra, None, "{out}");
         assert_eq!(parsed.provider.as_deref(), Some("Alpha"), "{out}");
         assert_eq!(parsed.model.as_deref(), Some("m"), "{out}");
+    }
+
+    #[test]
+    fn e2_n3_escaped_quoted_keys_are_manageable() {
+        // E2/N3: a quoted key written with TOML
+        // unicode escapes is valid TOML and resolves
+        // normally, so scoped writes must manage it:
+        // the key is decoded to the same field (no
+        // duplicate appended, no misleading
+        // "duplicate key" refusal), and the key's raw
+        // spelling is preserved.
+        for text in [
+            "\"provid\\u0065r\" = \"Alpha\"\nmodel = \"m1\"\n",
+            "\"provid\\U00000065r\" = \"Alpha\"\nmodel = \"m1\"\n",
+        ] {
+            let changes = ProfileChanges {
+                provider: Some(Some("Beta".to_string())),
+                model: Some(None),
+                ..ProfileChanges::default()
+            };
+            let out = edit_profile_text(text, &changes);
+            let parsed = parse_profile("x", &out)
+                .unwrap_or_else(|e| panic!("the edited profile must parse: {e}\n{out}"));
+            assert_eq!(parsed.provider.as_deref(), Some("Beta"), "{out}");
+            assert_eq!(parsed.model, None, "{out}");
+            assert_eq!(
+                out.matches("provid").count(),
+                1,
+                "no duplicate provider key was appended: {out}"
+            );
+            assert!(
+                out.contains("\\u0065") || out.contains("\\U00000065"),
+                "the key's raw spelling is preserved: {out}"
+            );
+        }
+        // An escaped quote inside a quoted key of an
+        // UNRELATED field must not break the walk.
+        let text = "\"provid\\u0065r\" = \"Alpha\"\n";
+        let changes = ProfileChanges {
+            model: Some(Some("m9".to_string())),
+            ..ProfileChanges::default()
+        };
+        let out = edit_profile_text(text, &changes);
+        let parsed = parse_profile("x", &out).unwrap();
+        assert_eq!(parsed.provider.as_deref(), Some("Alpha"), "{out}");
+        assert_eq!(parsed.model.as_deref(), Some("m9"), "{out}");
+    }
+
+    #[test]
+    fn e2_n3_clearing_a_model_preserves_its_trailing_comment() {
+        // E2 (§13.5) / N3: replacement preserved a
+        // line's trailing comment but removal deleted
+        // it with the line. The comment is unrelated
+        // user text: clearing the field leaves it
+        // standing as its own comment line.
+        let text = "provider = \"Alpha\"\nmodel = \"m1\" # the fast one\ncontext_policy = \"view\"\n";
+        let changes = ProfileChanges {
+            model: Some(None),
+            ..ProfileChanges::default()
+        };
+        let out = edit_profile_text(text, &changes);
+        let parsed = parse_profile("x", &out).unwrap();
+        assert_eq!(parsed.model, None, "{out}");
+        assert_eq!(parsed.provider.as_deref(), Some("Alpha"), "{out}");
+        assert!(out.contains("# the fast one"), "the comment survives: {out}");
+        assert!(
+            out.lines().any(|l| l.trim() == "# the fast one"),
+            "the comment stands as its own line: {out}"
+        );
     }
 
     #[test]

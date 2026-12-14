@@ -4952,39 +4952,46 @@ fn ensure_model(
         );
         return Err(1);
     };
-    // C1 scoped write (§9.3): a config resolved under a
-    // named profile remembers its model IN that
-    // profile — but only when the model belongs to the
-    // profile's own provider (C1.1). A pick made under
-    // an invocation provider override is this run's
-    // only: writing it anywhere would bind it to the
-    // wrong provider or leak it into global state.
+    // C1 scoped write (§9.3) through the ONE shared
+    // model-pick persistence operation (E2/N2): the
+    // provider association is validated inside the
+    // profile write transaction — a profile that
+    // OMITS its provider gets provider+model written
+    // together (the E1 CLI flow checked a stale load
+    // and saved nothing for that shape, so the pick
+    // looped forever against the freshness gate); a
+    // profile naming a different provider makes the
+    // pick run-only (C1.1).
     if cfg.profile_name != gev_ai::profile::DEFAULT_PROFILE {
         let profiles_dir = state_path
             .parent()
             .map(|d| d.join("profiles"))
             .unwrap_or_default();
-        match gev_ai::profile::load_profile(&profiles_dir, &cfg.profile_name) {
-            Ok(profile) if profile.provider.as_deref() == Some(cfg.provider_name.as_str()) => {
-                let changes = gev_ai::profile::ProfileChanges {
-                    model: Some(Some(model.clone())),
-                    ..gev_ai::profile::ProfileChanges::default()
-                };
-                if let Err(e) =
-                    gev_ai::profile::update_profile(&profiles_dir, &cfg.profile_name, &changes)
-                {
-                    prompt.note(&format!("gev: the model choice could not be saved: {e}"));
-                    return Err(1);
-                }
+        use gev_ai::profile::ModelPick;
+        match gev_ai::profile::record_model_pick(
+            &profiles_dir,
+            &cfg.profile_name,
+            &cfg.provider_name,
+            &model,
+        ) {
+            Ok(ModelPick::ModelOnly) => {
                 prompt.note(&format!(
                     "gev: model {model} remembered for {} in profile '{}'.",
                     cfg.provider_name, cfg.profile_name
                 ));
             }
-            Ok(_) => {
+            Ok(ModelPick::ProviderAndModel) => {
                 prompt.note(&format!(
-                    "gev: model {model} chosen for {} for this run only — it is \
-                     not the provider of profile '{}', so nothing was saved.",
+                    "gev: model {model} remembered for {} in profile '{}' — the \
+                     profile named no provider, so {} is now written into it \
+                     with the model.",
+                    cfg.provider_name, cfg.profile_name, cfg.provider_name
+                ));
+            }
+            Ok(ModelPick::DifferentProvider { named }) => {
+                prompt.note(&format!(
+                    "gev: model {model} chosen for {} for this run only — profile \
+                     '{}' selects {named}, so nothing was saved.",
                     cfg.provider_name, cfg.profile_name
                 ));
             }
@@ -6956,6 +6963,54 @@ auth = \"none\"
         let cfg = resolve_selection(&providers, &slice, &Selection::NONE, &dir).unwrap();
         assert_eq!(cfg.profile_name, "research");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn e2_n2_ensure_model_saves_an_omitted_provider_profile_pick() {
+        // E2/N2 (Hana's PTY reproduction): a profile
+        // that OMITS its provider resolves to the
+        // first defined provider; a typed model pick
+        // under it must SAVE — provider and model
+        // together — not report "for this run only"
+        // and loop against the freshness gate.
+        let home = FlowHome::new("e2-n2");
+        let profiles = home.root.join(".config").join("gev").join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::fs::write(
+            profiles.join("research.toml"),
+            "system_prompt_extra = \"hi\"\n",
+        )
+        .unwrap();
+        let provider = gev_ai::client::Provider {
+            name: "Alpha".to_string(),
+            // Port 9: discovery refuses instantly, so
+            // the flow takes the typed-entry path.
+            base_url: "http://127.0.0.1:9/v1".to_string(),
+            model: String::new(),
+            api_key_env: String::new(),
+            auth: gev_ai::client::AuthMethod::None,
+            credential: String::new(),
+        };
+        let mut cfg = gev_ai::client::config_for(
+            &provider,
+            None,
+            "",
+            gev_ai::client::ContextPolicy::default(),
+        );
+        cfg.profile_name = "research".to_string();
+        let mut prompt = ScriptedPrompt::new().with_line("picked-model");
+        let state = home.state();
+        ensure_model(&mut prompt, Some(&state), &mut cfg, None)
+            .expect("the pick flow completes");
+        assert_eq!(cfg.model, "picked-model");
+        let notes = prompt.notes_text();
+        assert!(
+            !notes.contains("for this run only"),
+            "the pick was saved, not run-only: {notes}"
+        );
+        let loaded = gev_ai::profile::load_profile(&profiles, "research").unwrap();
+        assert_eq!(loaded.provider.as_deref(), Some("Alpha"));
+        assert_eq!(loaded.model.as_deref(), Some("picked-model"));
     }
 
     #[test]
