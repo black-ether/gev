@@ -206,3 +206,51 @@ Method (standing lesson applied): every suite ran with full output captured to a
 - Stage C — Session enforcement and observability (C2.2, C2.4, C2.5): `Session` snapshots the turn's capabilities at send commit (`turn_capabilities`); `finish_done` runs the NEED interpretation only under the snapshot's enabled capability — disabled replies complete `Final` with their exact text in history, no fetch/redispatch/budget/disposition effects; redispatch prompts are composed from the snapshot (`system_content_with`); `RequestTrace.need_enabled` carries the snapshot to the client worker, whose request-end classification records a `need` line only when enabled (disabled NEED-shaped text is **syntactic NEED text**, named in `ailog.rs` on `ResponseData.need_line` and `RequestTrace.need_enabled`); `turn_effective_record` gains `capabilities: {need: bool}` per turn. No daemon protocol bump (no wire schema change). Evidence: gev-ai lib 324 passed.
 - Stage B — prompt composition (C2.3): `context.rs` gains `protocol_core_for(policy, need_enabled)` and `system_content_with`; enabled output is byte-identical to `protocol_core` (pinned), disabled output drops the NEED block, the "[gev fetched: …]" label fragment and both per-policy fetch promises while retaining the document descriptions and the ordinary answer instruction; user layers pass through untouched (pinned even when they mention NEED). Evidence: gev-ai context tests 12 passed (1 new C2 test covering all three policies).
 - Stage A — typed capability configuration and the profile schema (C2.1): `Capabilities { need }` in `ai/src/client.rs` on `AiConfig` (default enabled); `Profile.capabilities`; strict `[capabilities]` parsing (unknown key / non-table / non-boolean ⇒ Malformed); `resolve_profile_config` + `apply_profile_overrides` thread it on every path; section-aware scoped write (`ProfileChanges.need`, `set_need_span`) preserving comments/unrelated bytes; render/capture/template carry it (capture explicit, plain render only when disabled); `gev profile show` displays profile + effective NEED; both CLI captures freeze the resolved capability; the editor's run-only model-pick rebuild copies it from the profile. Evidence: gev-ai lib 323 passed (5 new C2 tests), gev-cli profile_cmd 6 passed (1 new capture/copy test).
+
+## §5 Follow-up — pre-evaluation profile-persistence investigation (2026-12-15)
+
+Agent: Ether (corrective round)
+Started: 2026-12-15T02:12:30+08:00
+
+### Follow-up prompt (verbatim)
+
+C2's core implementation direction is approved. Before Hana's evaluation, investigate a narrow profile-persistence concern identified during source review at `35a2e39`.
+
+1. `set_scalar_span` still appends missing top-level scalar fields at EOF. With an existing `[capabilities]` section, this may insert provider/model/prompt/policy into that table rather than the top level.
+
+2. Verify model picking under a profile that has `[capabilities]` but omits its provider or model. Preserve the shared record_model_pick association guarantees established in C1.
+
+3. Verify capability updates for valid TOML representations: quoted and escaped capabilities headers, dotted keys and inline tables. The parser and editor must agree on supported syntax.
+
+4. Verify clearing the capability preserves unrelated comments, including comments attached to the table header.
+
+Reproduce these suspected failures before changing anything. Correct confirmed defects and retain regression tests. Do not redesign the capability engine.
+
+Also add one targeted detached-session test with NEED disabled, verifying final response collection, exactly one provider request and zero retrievals.
+
+Record the findings and corrections, verify the exact committed revision, and stop at awaiting-evaluation for Hana.
+
+No C3, BIOS interface or unrelated changes.
+
+### Plan
+
+- [x] Reproduce items 1–4 with failing regression tests at the pre-fix revision (`fea1ace` / production `35a2e39`); record observed behavior per item before any production change
+  - Evidence: §5.1 — `cargo test --lib c2x_` at the unmodified tree: exit 101, 0 passed / 4 failed; all four suspicions confirmed
+- [ ] Correct confirmed defects only (span editor / capability editor agreement); no capability-engine redesign
+- [ ] Item 2: verify `record_model_pick` association guarantees under a standing `[capabilities]` section (omitted provider, omitted model, different provider)
+- [ ] Add one detached-session test (PG5 detached path) with NEED disabled: final response collected via attach, exactly one provider request, zero retrievals
+- [ ] Full verification at the exact committed revision (untruncated output, cargo's own exit codes, TMPDIR on the workspace disk for gev-cli); push, submit CI, do not poll; stop at awaiting-evaluation
+
+### §5.1 Reproduction (pre-fix, at `fea1ace`)
+
+Method: four regression tests asserting the CORRECT behavior were added to `ai/src/profile.rs` (`c2x_*`) and run against the unmodified production code: `cargo test --lib c2x_` exited 101, 0 passed / 4 failed. A throwaway probe (deleted after the run) additionally isolated the dotted-key and inline-table sub-cases of item 3. All four suspicions REPRODUCE:
+
+1. **Scalar append at EOF — CONFIRMED.** `c2x_scalar_append_lands_above_the_capabilities_section` fails: setting `provider` on `"[capabilities]\nneed = false\n"` appends `provider = "Alpha"` AFTER the `need` line, inside the section; the edited text re-parses as Malformed ("unknown capability 'provider'"). Root cause: `set_scalar_span`'s append branch pushes at EOF unconditionally, while `find_assignment` (correctly) never looks below the first table header. The same append branch serves all four scalar fields (provider, model, system_prompt_extra, context_policy) and both transactional writers built on `edit_profile_text` (`update_profile`, `record_selection`, `record_model_pick`). Because `update_profile` revalidates inside the transaction, the user-visible symptom is a refused write that changes nothing — not a corrupted file — but the write can never succeed while a `[capabilities]` section stands last and the field is missing.
+2. **Model pick under `[capabilities]` — CONFIRMED (via item 1).** `c2x_record_model_pick_with_capabilities_section` fails at the omitted-provider case: `record_model_pick` returns Malformed ("unknown capability 'model'") and writes nothing — provider and model both appended below the header. The association logic itself (decided inside the locked transaction) is untouched by the defect; it is the shared append path that breaks it. The omitted-model and different-provider cases are covered by the same test and verified after the fix.
+3. **Parser/editor disagreement on valid representations — CONFIRMED, in both failure shapes.** `c2x_capability_representations_parse_and_edit_in_agreement` fails at the first case. Observed per representation (all parse fine in `parse_profile`, need=false):
+   - Quoted header `["capabilities"]`, literal header `['capabilities']`, escaped header `["capabilit\u0069es"]`: SET appends a second `[capabilities]` section ⇒ the edited text is invalid TOML ("duplicate key") and the transactional write refuses; CLEAR is a silent no-op (need stays false, the operation reports success). Root cause: `find_capabilities_section` compares the header's raw text to `capabilities` instead of decoding it with `parse_key`.
+   - Dotted key `capabilities.need = false`: SET ⇒ duplicate-key invalid TOML (same appended section); CLEAR ⇒ silent no-op. The section editor has no notion of the dotted form.
+   - Inline table `capabilities = { need = false }`: SET ⇒ duplicate-key invalid TOML; CLEAR ⇒ silent no-op. Same gap.
+4. **Header comment lost on clear — CONFIRMED.** `c2x_clearing_capability_preserves_header_comment` fails: clearing `need` under `[capabilities] # why this profile is quiet` removes the whole header line including its trailing comment (output `provider = "Alpha"\n\n\n` — comment gone). Root cause: the empty-section cleanup in `set_need_span` deletes `header_start..body.start` wholesale, unlike the scalar clear, which rescues a trailing comment as its own line (the E2/N3 rule).
+
+No suspicion failed to reproduce; nothing outside these four defects is changed in this round.

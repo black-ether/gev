@@ -2042,6 +2042,234 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    // §5 item 1: a missing top-level scalar appended
+    // while a `[capabilities]` section stands must
+    // land in the TOP-LEVEL space (before the first
+    // table header), never inside the section — for
+    // every scalar field the span editor writes.
+    #[test]
+    fn c2x_scalar_append_lands_above_the_capabilities_section() {
+        let base = "provider = \"Alpha\"\n\n[capabilities]\nneed = false\n";
+        // provider: the section is the whole file.
+        let out = edit_profile_text(
+            "[capabilities]\nneed = false\n",
+            &ProfileChanges {
+                provider: Some(Some("Alpha".to_string())),
+                ..ProfileChanges::default()
+            },
+        );
+        let parsed = parse_profile("x", &out)
+            .unwrap_or_else(|e| panic!("provider append broke the profile: {e:?}\n{out}"));
+        assert_eq!(parsed.provider.as_deref(), Some("Alpha"), "{out}");
+        assert!(!parsed.capabilities.need, "{out}");
+        // model.
+        let out = edit_profile_text(
+            base,
+            &ProfileChanges {
+                model: Some(Some("a-9".to_string())),
+                ..ProfileChanges::default()
+            },
+        );
+        let parsed = parse_profile("x", &out)
+            .unwrap_or_else(|e| panic!("model append broke the profile: {e:?}\n{out}"));
+        assert_eq!(parsed.model.as_deref(), Some("a-9"), "{out}");
+        assert!(!parsed.capabilities.need, "{out}");
+        // system_prompt_extra.
+        let out = edit_profile_text(
+            base,
+            &ProfileChanges {
+                system_prompt_extra: Some(Some("be terse".to_string())),
+                ..ProfileChanges::default()
+            },
+        );
+        let parsed = parse_profile("x", &out)
+            .unwrap_or_else(|e| panic!("prompt append broke the profile: {e:?}\n{out}"));
+        assert_eq!(parsed.system_prompt_extra.as_deref(), Some("be terse"), "{out}");
+        assert!(!parsed.capabilities.need, "{out}");
+        // context_policy.
+        let out = edit_profile_text(
+            base,
+            &ProfileChanges {
+                context_policy: Some(Some(ContextPolicy::Full)),
+                ..ProfileChanges::default()
+            },
+        );
+        let parsed = parse_profile("x", &out)
+            .unwrap_or_else(|e| panic!("policy append broke the profile: {e:?}\n{out}"));
+        assert_eq!(parsed.context_policy, Some(ContextPolicy::Full), "{out}");
+        assert!(!parsed.capabilities.need, "{out}");
+        // Through the transaction as well: the file
+        // on disk parses and carries both fields.
+        let dir = std::env::temp_dir().join(format!("gev-c2x-scalar-{}", std::process::id()));
+        let pdir = dir.join("profiles");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("r.toml"), "[capabilities]\nneed = false\n").unwrap();
+        let updated = update_profile(
+            &pdir,
+            "r",
+            &ProfileChanges {
+                provider: Some(Some("Alpha".to_string())),
+                model: Some(Some("a-9".to_string())),
+                ..ProfileChanges::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("transactional scalar append refused: {e:?}"));
+        assert_eq!(updated.provider.as_deref(), Some("Alpha"));
+        assert_eq!(updated.model.as_deref(), Some("a-9"));
+        assert!(!updated.capabilities.need);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // §5 item 2: `record_model_pick` under a standing
+    // `[capabilities]` section keeps the C1
+    // association guarantees: omitted provider ⇒
+    // provider+model written together; omitted model
+    // ⇒ model written alone at the top level; a
+    // different named provider ⇒ nothing written.
+    #[test]
+    fn c2x_record_model_pick_with_capabilities_section() {
+        let dir = std::env::temp_dir().join(format!("gev-c2x-pick-{}", std::process::id()));
+        let pdir = dir.join("profiles");
+        std::fs::create_dir_all(&pdir).unwrap();
+        // Omits provider and model.
+        std::fs::write(pdir.join("a.toml"), "[capabilities]\nneed = false\n").unwrap();
+        let outcome = record_model_pick(&pdir, "a", "Alpha", "a-2")
+            .unwrap_or_else(|e| panic!("pick under omitted provider refused: {e:?}"));
+        assert_eq!(outcome, ModelPick::ProviderAndModel);
+        let loaded = load_profile(&pdir, "a").unwrap();
+        assert_eq!(loaded.provider.as_deref(), Some("Alpha"));
+        assert_eq!(loaded.model.as_deref(), Some("a-2"));
+        assert!(!loaded.capabilities.need, "the capability survives the pick");
+        // Names the provider, omits the model.
+        std::fs::write(
+            pdir.join("b.toml"),
+            "provider = \"Alpha\"\n\n[capabilities]\nneed = false\n",
+        )
+        .unwrap();
+        let outcome = record_model_pick(&pdir, "b", "Alpha", "a-3")
+            .unwrap_or_else(|e| panic!("pick under omitted model refused: {e:?}"));
+        assert_eq!(outcome, ModelPick::ModelOnly);
+        let loaded = load_profile(&pdir, "b").unwrap();
+        assert_eq!(loaded.model.as_deref(), Some("a-3"));
+        assert!(!loaded.capabilities.need);
+        // Names a DIFFERENT provider: run-only, the
+        // file is byte-identical afterwards.
+        let before = "provider = \"Beta\"\n\n[capabilities]\nneed = false\n";
+        std::fs::write(pdir.join("c.toml"), before).unwrap();
+        let outcome = record_model_pick(&pdir, "c", "Alpha", "a-2").unwrap();
+        assert_eq!(
+            outcome,
+            ModelPick::DifferentProvider {
+                named: "Beta".to_string()
+            }
+        );
+        assert_eq!(std::fs::read_to_string(pdir.join("c.toml")).unwrap(), before);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // §5 item 3: the parser and the span editor agree
+    // on every valid TOML representation of the
+    // capability: quoted and escaped table headers,
+    // dotted keys and inline tables all parse, and a
+    // scoped set/clear through the editor re-parses
+    // to the intended value.
+    #[test]
+    fn c2x_capability_representations_parse_and_edit_in_agreement() {
+        let representations = [
+            "[\"capabilities\"]\nneed = false\n",
+            "['capabilities']\nneed = false\n",
+            "[\"capabilit\\u0069es\"]\nneed = false\n",
+            "capabilities.need = false\n",
+            "capabilities = { need = false }\n",
+        ];
+        for text in representations {
+            let parsed = parse_profile("x", text)
+                .unwrap_or_else(|e| panic!("representation must parse: {e:?}\n{text}"));
+            assert!(!parsed.capabilities.need, "{text}");
+            // Set (to the other value) through the
+            // editor: the result must re-parse to it.
+            let out = edit_profile_text(
+                text,
+                &ProfileChanges {
+                    need: Some(Some(true)),
+                    ..ProfileChanges::default()
+                },
+            );
+            let parsed = parse_profile("x", &out).unwrap_or_else(|e| {
+                panic!("set through the editor broke the representation: {e:?}\n{out}")
+            });
+            assert!(parsed.capabilities.need, "set must take effect:\n{out}");
+            // Clear: back to the intrinsic default.
+            let out = edit_profile_text(
+                text,
+                &ProfileChanges {
+                    need: Some(None),
+                    ..ProfileChanges::default()
+                },
+            );
+            let parsed = parse_profile("x", &out).unwrap_or_else(|e| {
+                panic!("clear through the editor broke the representation: {e:?}\n{out}")
+            });
+            assert!(parsed.capabilities.need, "clear must take effect:\n{out}");
+        }
+        // An inline table without `need` yet: setting
+        // inserts the key inside the braces.
+        let out = edit_profile_text(
+            "capabilities = {}\n",
+            &ProfileChanges {
+                need: Some(Some(false)),
+                ..ProfileChanges::default()
+            },
+        );
+        let parsed = parse_profile("x", &out)
+            .unwrap_or_else(|e| panic!("inline insert broke the profile: {e:?}\n{out}"));
+        assert!(!parsed.capabilities.need, "{out}");
+        // A representation the schema rejects (unknown
+        // capability) refuses in the parser regardless
+        // of spelling — the editor never gets to write
+        // it through `update_profile` (which parses
+        // before editing).
+        assert!(parse_profile("x", "[\"capabilities\"]\nbogus = true\n").is_err());
+        assert!(parse_profile("x", "capabilities.bogus = true\n").is_err());
+        assert!(parse_profile("x", "capabilities = { bogus = true }\n").is_err());
+    }
+
+    // §5 item 4: clearing the capability preserves
+    // unrelated comments — including a comment on the
+    // `[capabilities]` header line itself, which the
+    // header-removal path must not take with it.
+    #[test]
+    fn c2x_clearing_capability_preserves_header_comment() {
+        let text = "provider = \"Alpha\"\n[capabilities] # why this profile is quiet\nneed = false\n";
+        let out = edit_profile_text(
+            text,
+            &ProfileChanges {
+                need: Some(None),
+                ..ProfileChanges::default()
+            },
+        );
+        let parsed = parse_profile("x", &out).unwrap();
+        assert!(parsed.capabilities.need, "cleared ⇒ default enabled: {out}");
+        assert!(
+            out.contains("# why this profile is quiet"),
+            "the header comment survives the clear:\n{out}"
+        );
+        assert!(!out.contains("[capabilities]"), "no dangling header: {out}");
+        // Both comments at once: the header's and the
+        // need line's trailing comment both survive.
+        let text = "[capabilities] # header note\nneed = false # line note\n";
+        let out = edit_profile_text(
+            text,
+            &ProfileChanges {
+                need: Some(None),
+                ..ProfileChanges::default()
+            },
+        );
+        assert!(out.contains("# header note"), "{out}");
+        assert!(out.contains("# line note"), "{out}");
+        assert!(parse_profile("x", &out).unwrap().capabilities.need);
+    }
+
     #[test]
     fn closed_regime_ignores_legacy_state() {
         let mut slice = AiSlice::default();
