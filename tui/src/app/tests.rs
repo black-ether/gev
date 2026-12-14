@@ -9802,6 +9802,101 @@ fn e2_pending_pick_that_became_invalid_refuses_at_the_gate() {
 }
 
 #[test]
+fn e3_n1_standin_recovers_by_still_open_send_after_reset() {
+    // E3 residual 1 (§15.2): the panel opened while
+    // the assigned profile was MISSING — the
+    // profile-error stand-in stands installed (its
+    // profile_name is `default`, as blocked_config
+    // writes). The assignment is repaired to
+    // `other`, the conversation reset, and a send
+    // attempted in the STILL-OPEN panel: the fresh
+    // binding must be taken before any check
+    // against the discarded conversation's blocked
+    // configuration, and the send must dispatch
+    // under `other`.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["recovered"])]);
+    let toml = format!(
+        "[[providers]]\nname = \"Alpha\"\nbase_url = \"{url}\"\nmodel = \"a/1\"\napi_key_env = \"\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"{url}\"\nmodel = \"b/1\"\napi_key_env = \"\"\n"
+    );
+    let (home, mut m, state_path) =
+        a7f2_panel("e3-n1-standin", &toml, "profile_editor = \"ghost\"\n");
+    let profiles = home.config_dir().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("other.toml"),
+        "provider = \"Beta\"\nsystem_prompt_extra = \"other prompt\"\n",
+    )
+    .unwrap();
+    let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
+    m.open_ai_panel();
+    let cfg = m.ai.session.config().expect("a config is installed").clone();
+    assert!(
+        cfg.selection_block.is_some(),
+        "the missing assigned profile installs the stand-in: {cfg:?}"
+    );
+    // Repair the assignment, reset the conversation,
+    // and send without reopening the panel.
+    std::fs::write(&state_path, "profile_editor = \"other\"\n").unwrap();
+    m.reset_ai_conversation();
+    a8d_send(&mut m);
+    ai_wait_idle(&mut m);
+    let seen = lock_unpoisoned(&bodies);
+    assert_eq!(seen.len(), 1, "the still-open send dispatched under the repaired assignment");
+    let body = String::from_utf8_lossy(&seen[0]).to_string();
+    assert!(body.contains("b/1"), "Beta's model on the wire: {body}");
+    assert!(body.contains("other prompt"), "the new profile's prompt on the wire: {body}");
+    assert_eq!(
+        m.ai.bound_profile.as_deref(),
+        Some("other"),
+        "the fresh binding was taken"
+    );
+    drop(m);
+    drop(home);
+}
+
+#[test]
+fn e3_n1_selection_replacement_of_an_empty_conversation_rebinds() {
+    // E3 residual 2 (§15.2): the panel opened under
+    // `research` but no turn was ever sent (empty
+    // conversation); the assignment moves to
+    // `other`; a DIFFERENT selection reopens the
+    // panel — a selection-triggered replacement is
+    // a conversation boundary whether or not
+    // history is non-empty, so the new conversation
+    // resolves the current assignment. (A plain
+    // reopen with no selection keeps the binding —
+    // the E1 guarantee, covered elsewhere.)
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let url = ai_stub(vec![ai_sse(&["unused"])]);
+    let (home, mut m, state_path) = e2_n1_fixture("e3-n1-empty-replacement", &url);
+    let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
+    set_viewport(&mut m, 80, 24, 0);
+    m.expanded.insert(vec![0]);
+    m.rebuild();
+    drag_rows(&mut m, 2, 3);
+    press(&mut m, KeyCode::Char('a'));
+    assert!(m.ai.open);
+    assert!(m.ai.session.history().is_empty(), "no turn was sent");
+    let cfg = m.ai.session.config().expect("a config is installed").clone();
+    assert_eq!(cfg.profile_name, "research");
+    std::fs::write(&state_path, "profile_editor = \"other\"\n").unwrap();
+    press(&mut m, KeyCode::Esc);
+    drag_rows(&mut m, 5, 5);
+    press(&mut m, KeyCode::Char('a'));
+    assert!(m.ai.open);
+    let cfg = m.ai.session.config().expect("a config is installed").clone();
+    assert_eq!(
+        cfg.profile_name, "other",
+        "the replacement of an empty conversation still rebinds: {cfg:?}"
+    );
+    assert_eq!(cfg.provider_name, "Beta");
+    assert_eq!(cfg.system_prompt_extra, "other prompt");
+    drop(m);
+    drop(home);
+}
+
+#[test]
 fn e2_n1_reset_releases_the_profile_binding() {
     // E2/N1: the binding is conversation-lifetime.
     // A plain reopen preserves it (the E1 guarantee);

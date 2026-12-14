@@ -1427,16 +1427,22 @@ impl Model {
             // fresh conversation must be resolved
             // under the current assignment, not the
             // replaced conversation's binding.
-            if !self.ai.session.history_is_empty() {
-                let same = match &self.ai.target {
-                    Some(old) if old.selection => {
-                        old.ranges() == new_target.ranges()
-                    }
-                    _ => false,
-                };
-                if !same {
-                    self.clear_ai_conversation();
-                }
+            // E3: the boundary does not depend on
+            // history being non-empty — a
+            // different-selection open replaces an
+            // EMPTY conversation too, and the released
+            // binding must not govern a conversation
+            // it was never part of. Conversation
+            // identity is the boundary itself, not a
+            // proxy like turns already sent. (A plain
+            // open with no selection never lands here
+            // and preserves the binding, as before.)
+            let same = match &self.ai.target {
+                Some(old) if old.selection => old.ranges() == new_target.ranges(),
+                _ => false,
+            };
+            if !same {
+                self.clear_ai_conversation();
             }
         }
         // A fresh load on every open: an ai.toml edit
@@ -2126,6 +2132,22 @@ impl Model {
         self.ai.bound_profile = None;
         self.ai.pending_override = None;
         self.ai.resolved_cfg = None;
+        // E3: the discarded conversation's error
+        // state goes with it — a profile load error
+        // and an armed removal block describe the
+        // conversation that was just dropped, and
+        // the next conversation re-derives both from
+        // the current assignment at its first
+        // resolution. (The installed session config
+        // itself cannot be uninstalled — the engine
+        // has no such operation — but the freshness
+        // gate's bind path now runs before any check
+        // against it, so it can no longer govern a
+        // conversation it was installed for another
+        // binding.)
+        self.ai.profile_error = None;
+        self.ai.selection_block = None;
+        self.ai.profile = gev_ai::profile::Profile::builtin_default();
     }
 
     /// Reset the AI conversation (a reload adopted a
@@ -3160,7 +3182,21 @@ impl Model {
         // recreated since the stand-in was installed
         // recovers at this boundary, exactly as a
         // daemon session does (E1).
-        if installed.selection_block.is_some()
+        // E3: the shortcut applies only while a
+        // binding STANDS for the current
+        // conversation. After a genuine reset the
+        // binding is released and the installed
+        // config belongs to the DISCARDED
+        // conversation — checking it first pre-empts
+        // the bind path below, so a stand-in carried
+        // across the reset (its profile_name is
+        // `default`, as blocked_config writes) would
+        // govern a conversation it was never
+        // installed for. Conversation identity is
+        // the binding, not the previous
+        // configuration's validity.
+        if self.ai.bound_profile.is_some()
+            && installed.selection_block.is_some()
             && installed.profile_name == gev_ai::profile::DEFAULT_PROFILE
         {
             return true;
