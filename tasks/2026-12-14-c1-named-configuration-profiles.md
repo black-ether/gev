@@ -1211,6 +1211,7 @@ BIOS interface, no additional capabilities, no merge into main.
 
 Agent: Ether
 Started: 2026-12-14T21:06:08+08:00
+Completed: 2026-12-14T21:54:29+08:00
 
 ### 12.0 Jojo's prompt (verbatim)
 
@@ -1286,3 +1287,161 @@ Started: 2026-12-14T21:06:08+08:00
 - Stage D — B6 diagnostics and the documented upgrade procedure (no cross-version shutdown).
 - Stage E — effective logging: configured vs applied user prompt.
 - Verification: reproduction-first regression tests per blocker; full untruncated suites at the exact committed revision; real-binary v7/v8 re-verification incl. busy-stop refusal and disposal counts; one CI run; stop at awaiting-evaluation.
+
+### 12.2 Implementation record
+
+Every blocker was reproduced before it was corrected; the reproduction
+tests are retained as permanent regression tests.
+
+- **Stage A — `489de89` (gev-ai, `ai/src/profile.rs`).** B4: the
+  line-shaped `scalar_span` was replaced by a TOML tokenizer
+  (`string_end`, `value_end`, `parse_key`, `find_assignment`) handling
+  basic/literal/multiline string forms with escapes, quoted keys and
+  trailing comments (only the value span is replaced; comments and
+  unrelated text survive byte-for-byte). Semantic mutation is pinned:
+  a provider switch changes the real provider, clears the previous
+  provider's model, and leaves a literal-multiline prompt containing a
+  `provider = "Gamma"` line untouched. B5 (C1.3 amended): symlinks are
+  never followed — a symlinked or non-directory `profiles/` dir and
+  symlinked or non-regular profile files are refused for reads,
+  enumeration, creation, updates, copies and deletion, anchored at the
+  canonical profiles dir; removal may unlink a symlink entry itself
+  (its target is never touched) under the persistence lock. The module
+  doc states the race limits honestly: lstat-at-use defends against
+  accidental escape, not a hostile co-tenant of the config root.
+  Enumeration now surfaces every `*.toml` stem — `default.toml` as
+  malformed ("cannot shadow the built-in"), invalid/reserved names as
+  malformed with the reason — instead of silently skipping them.
+  Explicit names: `active_profile_name` validates an invocation name
+  exactly (no trim, no empty fall-through to the assignment).
+  Atomicity: `record_selection` decides provider-change/model-clearing
+  from the file's contents inside one `persist::transact`;
+  `remove_profile` holds the lock across check-and-unlink.
+- **Stage B — `a277add` (editor, `tui/src/app/ai_panel.rs`).** The
+  panel's resolution path was reworked as a whole. The session binds
+  its profile at first load for the process lifetime (the binding is
+  set even on load error) and always re-reads the BOUND profile;
+  assignment changes and reopen/reconciliation paths therefore never
+  switch an existing session (B1's legacy "moved-on" install and B2's
+  index-driven rebuild are deleted under the profile regime —
+  `ai_apply_provider` installs exactly the shared resolver's result,
+  and the resolver's error stand-in carries the profile's own
+  prompt/policy, never legacy merged values). B3: the freshness gate
+  re-resolves the bound profile at each turn boundary and ADOPTS the
+  fresh behavioral configuration (provider/model/prompt/policy) for
+  the turn; it refuses only on a resolution error, a fresh block, or a
+  definition-level endpoint/auth/credential change to the same
+  provider. Active turns and NEED redispatches keep their installed
+  snapshot. A session-only pick of another provider becomes a pending
+  override the gate applies to exactly the next turn and consumes.
+  Scoped select/pick refresh through the one resolution path; the
+  block lift is computed inside the state transaction; an
+  omitted-provider profile pick writes provider+model into the
+  profile (§9.2). Four regression tests reproduce B1, B2, B3 and the
+  assignment-change binding before the fix (all failed, exit 101) and
+  pass after.
+- **Stage C — `725f6a1` (CLI + management).** `profile copy default`
+  is the contracted capture (§9.6) instead of a refusal; `--from`
+  captures the source profile's EFFECTIVE resolution (all four fields
+  explicit, header naming the source and the freeze) — never
+  `provider = ""` under a frozen-snapshot claim — and refuses when the
+  source cannot resolve. `gev model list` reflects the selected
+  profile (its provider marked current, its model shown, definition
+  models elsewhere; the legacy pick/overrides are not presented).
+  Provider-add: new `manage::add_provider_for_profile` lands the
+  definition identically but performs NO global activation — no
+  remembered-pick write, and only the added provider's own removal
+  block lifts, computed inside the transaction; both hosts then record
+  the selection into the active profile, so "added and selected" is
+  true of the profile. The editor's pending-select retry stays scoped
+  under the profile regime. The embedded pre-dispatch freshness
+  refusal now names the actual resolution error instead of blaming a
+  vanished provider (§11.4: a deleted profile was misreported as
+  "the provider '' … is no longer configured"). Ask-level regression
+  tests at the real binary pin the rulings: empty/padded explicit
+  names refuse with zero provider requests; an undefined profile
+  provider refuses despite a valid `--provider` override; an override
+  to a valid unblocked provider bypasses a blocked profile provider,
+  and an override TO the blocked provider never bypasses its own
+  block; `model list` shows the profile's model over a legacy override.
+- **Stage D — `dfa0651`, corrected in `7c5c068` (B6, diagnostics
+  only).** No cross-version shutdown was introduced. The supported
+  procedure — stop the daemon with the gev version that started it,
+  upgrade, restart — is now what the diagnostics say: the admission
+  refusal (ask and close-session), `daemon status`, `daemon start`
+  and `daemon stop` all name the matching-version requirement; the
+  "stop its process directly" instruction is deleted; the pre-PG6 stop
+  text states plainly that no gev version can stop that daemon over
+  the endpoint. The daemon module doc records the procedure. The
+  `incompatible AI daemon protocol version` classification prefix is
+  unchanged, and the stop refusal keeps the PG6 "protocol-incompatible"
+  wording its cli_pipes pin asserts (that assertion's behavior —
+  exit 1, daemon reported incompatible, never stopped — is preserved
+  unweakened).
+- **Stage E — `ba1dca1` (effective logging).** `turn_start`'s
+  effective record gains `user_prompt_applied`, computed by the
+  session from the same composition rule the dispatcher applies (with
+  a host prompt: named profile only, never for `gev -c`; with no host
+  prompt, the `system_content` composition always includes layer 1).
+  The configured fingerprint (SHA-256 + chars) remains, so a
+  configured-but-pinned-out prompt no longer reads as effective.
+
+Not reproduced / not changed: the daemon host-prompt-kind inference
+from prompt emptiness (§11.4) is latent — no path in the current code
+sets an explicit Protocol host prompt, and Jojo gave no ruling; left
+as-is and noted here rather than redesigned.
+
+### 12.3 Verification (exact revision `7c5c068`, untruncated outputs, cargo's own exit codes)
+
+- gev-ai (`cargo test` in `ai/`): exit 0 — lib 315 passed; integration
+  suites 12 + 5 + 2 + 9 + 3 + 1 passed, 0 failed.
+- gev-cli bin (`cargo test --bin gev`, TMPDIR on the workspace disk —
+  with TMPDIR on this VM's 512 MiB `/tmp` tmpfs the two
+  `component_update` tests fail with ENOSPC while staging archives of
+  the ~150 MB test binary; that failure is environmental, reproduced
+  and then shown green with the disk-backed TMPDIR): exit 0 — 162
+  passed, 2 ignored, 0 failed.
+- gev-cli integration (`cargo test --test cli_pipes`): exit 0 — 64
+  passed (60 prior + 4 new E1 ruling tests), 0 failed.
+- gev-editor (`cargo test` in `tui/`): exit 0 — lib 608 passed;
+  integration suites 7 + 5 + 2 + 9 + 2 passed, 0 failed.
+- rrg root (`cargo test`): exit 0 — 195 lib + 46 + 9 + 3 + 4 + 2
+  integration passed, 0 failed.
+- Real-binary v7/v8 (v7 built from `582fb39`, protocol 7; v8 from
+  `7c5c068`, protocol 8; Python counting stub, isolated homes):
+  24/24 checks passed — incompatible asks refuse in both directions
+  with zero provider requests; the ask/status/stop diagnostics name
+  the matching-version requirement and contain no process-termination
+  instruction; cross-version stops refuse and the daemon survives;
+  matching-version stops succeed in both generations; a stop during
+  an in-flight daemon turn refuses and the retained session survives
+  and resumes; the idle stop reports "discarded 1 retained
+  session(s)".
+- CI: the run for the implementation revision `7c5c068` is
+  49300349261 (queued at the time of recording; the record commits
+  around it change no code). Submitted, not polled.
+
+### 12.4 Report
+
+- Outcome: done — the E1 corrective round is complete and stops at
+  awaiting-evaluation for Hana's E2.
+- What changed: B1–B3 editor resolution reworked on the shared
+  resolver with lifetime session binding and turn-boundary adoption;
+  B4 syntax-aware profile editing with pinned semantic mutation; B5
+  no-symlink containment anchored at the canonical profiles dir; B6
+  diagnostics corrected to the matching-version upgrade procedure
+  (no cross-version shutdown), verified with real v7/v8 binaries;
+  the additional rulings (strict explicit names, undefined-provider
+  refusal despite override, blocked-provider override rules,
+  `profile copy default`, honest `--from` capture, profile-reflecting
+  model list, scoped provider-add, configured-vs-applied logging)
+  implemented and pinned by regression tests.
+- How: five stage commits (`489de89`, `a277add`, `725f6a1`,
+  `dfa0651` + correction `7c5c068`, `ba1dca1`) on `cli-daemon-g1`;
+  reproduction-first tests for every blocker; full untruncated
+  suites and the 24-check real-binary harness at `7c5c068`.
+- Left over: CI run 49300349261 for `7c5c068` pending (not polled).
+  The latent host-prompt-kind inference (§11.4) was not reproduced
+  and is unchanged, noted in §12.2. No C2, BIOS interface, new
+  capabilities, PG7–PG10 or merge into main.
+- Binary size: not applicable (no new dependency or large feature).
