@@ -1445,3 +1445,284 @@ as-is and noted here rather than redesigned.
   and is unchanged, noted in §12.2. No C2, BIOS interface, new
   capabilities, PG7–PG10 or merge into main.
 - Binary size: not applicable (no new dependency or large feature).
+
+## 13. Independent E2 evaluation (2026-12-14) — not-yet
+
+Agent: Hana (independent evaluator)
+Started: 2026-12-14T22:02:57+08:00
+Completed: 2026-12-14T22:21:00+08:00
+
+### 13.0 Jo's prompt (verbatim)
+
+> Perform independent C1 E2 evaluation at record revision `0c5ccba`, implementation revision `7c5c068`, on `cli-daemon-g1`.
+>
+> Review §11 E1, the corrective rulings and §12 implementation record.
+>
+> Re-run the original B1–B6 reproductions and independently verify the additional corrections. Focus on whether the architectural guarantees now hold, not merely whether the new regression tests pass.
+>
+> Additional evaluation priorities:
+>
+> 1. Editor session lifetime: distinguish conversation/session lifetime from application-process lifetime. Assignment changes must not affect an existing conversation, but a genuinely new session should resolve the current assignment. Inspect and exercise clear/reset/reopen paths.
+>
+> 2. Editor freshness: verify legitimate profile edits are adopted between turns without weakening endpoint/auth/credential freshness protection or allowing changes during active execution.
+>
+> 3. TOML editing: exercise valid multiline basic/literal strings, escaped delimiters, quoted keys, trailing comments and unusual valid formatting. Confirm actual semantic mutations and unrelated text preservation.
+>
+> 4. Containment: verify directory and file symlinks across all management operations. Assess Windows junction/reparse-point handling explicitly; distinguish native verification from source-based conclusions.
+>
+> 5. Concurrency: examine the revised locked selection, removal and block-lifting operations. Verify provider-add and model-pick behavior cannot mutate unrelated legacy state or violate provider/model association.
+>
+> 6. Upgrade: independently verify matching-version shutdown diagnostics, busy-stop refusal, retained-session disposal reporting and zero provider requests on incompatible asks.
+>
+> 7. Logging: verify user_prompt_applied against actual request bodies, including default CLI, named CLI, editor and command generation.
+>
+> Check CI run 49300349261 at `7c5c068`. Preserve all previously established C1 and PG1–PG6 guarantees.
+>
+> Targeted E2 evaluation. Distinguish reproduced defects, source-inspection concerns and unverified platform behavior.
+>
+> No production changes, no C2, no BIOS interface, no PG7–PG10, no merge into main. Record the independent verdict through Flowork.
+
+**Verdict: not-yet.** B1–B6 are each resolved as reproduced in E1
+(editor refusal instead of fallback/substitution, turn-boundary
+adoption with endpoint/auth freshness intact, syntax-aware scoped
+writes, no-symlink containment across management operations, and
+matching-version upgrade diagnostics verified with real v7/v8
+binaries), and the additional rulings hold where probed. But three
+reproduced defects remain against the guarantees Jo named for E2:
+the editor binding is process-lifetime, so a genuinely new
+conversation after reset still resolves the old assignment (N1);
+the CLI model-pick flow for a profile that omits its provider
+neither saves the pick into the profile nor sends (N2); and a valid
+profile whose quoted key uses a TOML unicode escape is
+unmanageable by scoped writes, failing with a misleading duplicate
+key error (N3).
+
+Evaluated: record tip `0c5ccba` (record-only over implementation),
+implementation `7c5c068`, branch `cli-daemon-g1`; remote tip at
+start verified `0c5ccba`. No production changes; temporary editor
+probe tests were appended in the evaluation worktree, run, and
+reverted. No C2, no BIOS interface, no PG7–PG10, no merge.
+
+### 13.1 Method and evidence classes
+
+- [independent execution] Black-box probes against a freshly built
+  `7c5c068` binary and the E1 pre-C1 (protocol v7) binary, counting
+  stub providers, semantic TOML parse before/after: CLI/management/
+  TOML/containment/logging/concurrency probe 77 checks, 75 passed,
+  2 failures (N3 and the removed-line comment below); daemon/
+  upgrade/logging/NEED probe 38/38; PTY probe (model pick,
+  provider-add) 6 checks, 5 passed, 1 failure (N2); editor probe
+  tests 4 run, 3 passed, 1 failed (N1), cargo exit 101.
+- [source inspection] Editor binding/freshness, tokenizer,
+  containment (incl. Rust std Windows file-type semantics),
+  locked selection/removal/block-lift, provider-add/model-pick.
+- [CI evidence] Run 49300349261 at exact `7c5c068` (below).
+- [executor-reported] §12.3 counts/24-check harness treated as
+  claims until reproduced; local suites re-run below.
+
+### 13.2 B1–B6 re-runs
+
+- **B1/B2 resolved [execution].** Editor probe tests plus the
+  retained regression tests: missing assigned profile with a state
+  pick installs the blocked stand-in (model is not the legacy
+  override); undefined profile provider installs the stand-in, no
+  providers[0] substitution, profile's own prompt/policy carried.
+  CLI undefined/blocked refusals zero provider requests.
+- **B3 resolved [execution].** Two real editor sends: prompt
+  v1/policy view, edit between turns, second wire body carries v2
+  and full. Endpoint repoint and auth change to the same provider
+  between turns each refuse that send with zero requests to old or
+  new endpoint; the next send adopts the fresh endpoint+prompt.
+  Mid-turn profile edit (provider/model/prompt) is invisible to the
+  NEED redispatch (same model/prompt on both requests) and applies
+  at the next invocation.
+- **B4 resolved for the E1 reproduction [execution], with N3
+  below.** Literal-multiline prompt containing a `provider =
+  "Gamma"` line, basic-multiline with escaped quotes, literal
+  multiline with quote runs, quoted keys, tabs/no-trailing-newline,
+  CRLF, multiline provider value, comment-with-quotes, `#`/`=` in
+  prompt: scoped switch semantically changes provider Alpha→Beta,
+  clears model, preserves prompt value and trailing comments on
+  replaced lines (semantic parse before/after, not just reparse).
+- **B5 resolved [execution + source].** File symlink (inside and
+  outside targets) and directory symlink (inside and outside):
+  ask/show/use/copy-from/scoped-write refuse with zero provider
+  requests and targets untouched; list does not follow (malformed
+  entry / directory problem named, built-in only for dir link);
+  create through a dir link refuses and writes nothing outside;
+  copy-to/create-over a symlinked name refuses, victim intact;
+  removing a symlinked profile file unlinks the link only;
+  removing through a dir link refuses. Windows [source, not
+  native]: `guard_profiles_dir`/`resolve_profile_path` rely on
+  `symlink_metadata().file_type().is_symlink()`, which in Rust std
+  on Windows is true for symlink and mount-point (junction)
+  reparse tags; other reparse tags present as neither dir nor
+  regular file and are refused by the `is_dir`/`is_file` checks.
+  The retained symlink tests early-return on non-Unix, so CI's
+  Windows legs do not natively exercise junction handling — that
+  leg is unverified platform behavior, with a sound source basis.
+- **B6 resolved [execution, real v7/v8 binaries].** Both
+  directions: incompatible ask refuses with zero provider
+  requests; v8 ask/status/stop/start diagnostics name the
+  matching-version requirement and contain no process-termination
+  instruction; cross-version stop/start refuse and the daemon
+  survives (matching status still answers); matching-version stop
+  succeeds and reports "discarded 1 retained session(s), 0
+  uncollected execution record(s)". Busy stop refuses while a
+  gated turn is active; the turn completes, the session resumes,
+  and the idle stop counts the disposal. (The v7 binary's own
+  diagnostics still carry the old wording — expected; the
+  correction is in the new binary's texts, and the supported
+  procedure is documented in the daemon module doc.)
+
+### 13.3 New blockers (reproduced)
+
+**N1 — Editor profile binding is process-lifetime, not
+conversation-lifetime (D5/C1.5; E2 priority 1).**
+[execution] Panel bound to `research`; assignment changed to
+`other`; reopen keeps `research` (correct for the existing
+session); then `reset_ai_conversation()` (the reload/new-
+conversation path) and reopen: installed config is still
+`research` (Alpha, "research prompt"), not the current assignment
+`other`. [inspection] `bound_profile` is set at first load and
+never cleared — `clear_ai_conversation`/`reset_ai_conversation`
+drop history/target/proposal but not the binding, and
+`open_ai_panel` re-resolves before the selection-triggered clear,
+so a fresh conversation in the same editor process can never pick
+up a changed assignment; only a new process binds afresh (§12.2
+states this as the design). That conflates conversation lifetime
+with process lifetime: an assignment change is silently ignored
+for every later conversation until the editor restarts, and a
+bound profile that is deleted leaves every new conversation
+refusing even after reassignment.
+
+**N2 — CLI model pick under an omitted-provider profile neither
+saves nor sends (§9.2, C1.1; E2 priority 5).**
+[execution, PTY] Profile omits `provider` (resolves to first
+defined Alpha, whose definition model is empty); `gev` asks for a
+model, the user types `picked-model`: output says the pick is
+"for this run only — it is not the provider of profile
+'research', so nothing was saved", then the freshness recheck
+refuses ("the model for 'Alpha' changed from picked-model to
+<empty> — nothing was sent"). The profile file is unchanged; the
+next run repeats the loop, so this profile shape cannot ask at
+all through the CLI pick flow. Control: the same fixture with
+`provider = "Alpha"` explicit saves `model = "picked-model"` into
+the profile and sends. [inspection] `ensure_model` saves only
+when `profile.provider == cfg.provider_name`; the omitted case
+(editor's Stage B fix writes provider+model together) has no CLI
+counterpart, and the unsaved pick then trips the dispatch
+freshness comparison against the still-empty resolution.
+
+**N3 — Valid quoted key with a TOML unicode escape is
+unmanageable by scoped writes (B4 ruling: quoted keys; E2
+priority 3).**
+[execution] Profile `"provid\u0065r" = "Alpha"` + `model = "m1"`
+is valid TOML and resolves as provider Alpha, but
+`gev model use Beta` fails: the tokenizer's `parse_key`
+unescapes only `\"` and `\\` ("best-effort"), does not recognize
+the key, appends a duplicate `provider = "Beta"`, and
+revalidation refuses with a misleading "duplicate key" malformed
+error. It fails closed (file unchanged, no corruption — B4's
+safety property holds), but a valid hand-written profile cannot
+be managed and the diagnostic blames the file. Same class:
+`\U00000065` and any escape decoding to an identifier character.
+
+### 13.4 Additional rulings and priorities verified
+
+- Explicit names: `""`, `" research "`, `" "`, uppercase and
+  path-like names refuse with zero provider requests; no trim, no
+  fall-through to the assignment.
+- Undefined profile provider refuses despite a valid `--provider`
+  override (zero requests); override to a valid unblocked provider
+  bypasses a blocked profile provider (definition model, profile
+  prompt on the wire); override TO the blocked provider refuses,
+  zero requests.
+- `profile copy default` captures the active regime's effective
+  resolution with all fields explicit; `create --from <empty>`
+  captures effective provider/model (never `provider = ""`);
+  `--from` an unresolvable profile refuses and creates no file.
+- `model list` marks the profile's provider/model and shows
+  definition models elsewhere; legacy overrides are not presented.
+- Provider-add under a named profile [PTY execution]: definition
+  lands, selection recorded into the profile (previous model
+  cleared), legacy pick and legacy model override untouched, only
+  the added provider's own removal block lifts, another provider's
+  block stands.
+- Concurrency [execution]: 16 parallel scoped `model use` writes
+  all exit 0 with a consistent final provider/model pair; 20
+  rm-vs-update races never corrupt and a successful rm is never
+  resurrected; 12 parallel block-lifting selections lift both
+  blocks with no resurrection and the legacy pick untouched.
+  [inspection] `record_selection` decides inside its transaction,
+  `remove_profile` holds the lock across check-and-unlink, block
+  lifts are computed from the fresh slice inside the state
+  transaction in CLI, editor and provider-add paths.
+- Logging [execution, wire-compared]: `user_prompt_applied` is
+  false for default CLI (wire system `""` despite configured
+  legacy prompt, fingerprint still recorded), true for named CLI
+  (wire = profile prompt verbatim), false for `gev -c` under both
+  regimes (wire = command prompt alone), true for named daemon
+  and false for default daemon, matching the actual request
+  bodies. Editor: no host prompt, so layer 1 always joins
+  `system_content` and the record says applied [source: same rule
+  as dispatch, `layer1_applied` mirrors `dispatch_with` exactly].
+
+### 13.5 Non-blocking findings and residuals
+
+- [execution] Clearing the model on a provider switch deletes the
+  model line's trailing comment with the line (replacement
+  preserves comments; removal does not). §2.4's span rule is
+  otherwise met.
+- [inspection, not reproduced] Model-pick association is checked
+  outside the profile transaction in both hosts (CLI
+  `load_profile` then `update_profile` model-only; editor checks
+  panel state then model-only update): a concurrent provider
+  switch between check and write could bind the picked model to
+  the new provider. The locked write itself is atomic; the
+  association decision is not inside it.
+- [inspection] Block lift precedes `record_selection` in CLI
+  `model use`, editor scoped select and provider-add: if the
+  profile write then fails (e.g. profile deleted in between), the
+  removal block has already lifted although the selection did not
+  land.
+- [inspection] A pending session-only editor pick whose provider
+  has since become blocked/undefined is silently consumed at the
+  freshness gate and the turn sends under the profile resolution
+  instead of refusing or naming the dropped pick.
+- [inspection] Editor pending-select retry under a profile-error
+  regime calls scoped select with the built-in name and drops the
+  pending selection after a notice; no retry budget applies.
+- Latent host-prompt-kind inference from prompt emptiness
+  (§11.4, §12.2) unchanged and still not reproduced; no current
+  path sets an explicit Protocol host prompt.
+- `user_prompt_applied` is true for an empty configured prompt in
+  the editor composition (the layer joins, contributing nothing);
+  accurate as a composition fact, worth knowing when reading logs.
+
+### 13.6 CI and local suites
+
+- [CI evidence] Run 49300349261 at exact head `7c5c068`, attempt
+  1: at recording time 11 of 12 jobs completed success
+  (test/installer/lifecycle on ubuntu, windows and macos-15-intel,
+  plus installer/lifecycle on macos-15); `test (macos-15)` was
+  still queued and the run had no conclusion. No failures in any
+  completed job. The Windows test job passing does not natively
+  verify junction handling (B5 above: the symlink tests
+  early-return on non-Unix). §12.3's "submitted, not polled" is
+  therefore still partly open on that one leg; it does not affect
+  the verdict, which rests on reproduced defects.
+- [independent execution] Local suites at `7c5c068`, full output
+  to files, cargo's own exit codes: gev-ai exit 0 (lib 315;
+  integration 12+5+2+9+3+1, TMPDIR unset per the nobody-test
+  quirk); gev-cli bin exit 0 (162 passed, 2 ignored, disk-backed
+  TMPDIR); cli_pipes exit 0 (64 passed); gev-editor exit 0 (lib
+  608; integration 7+5+2+9+2); rrg root exit 0 (195+46+9+3+4+2).
+  Counts match §12.3 exactly.
+
+### 13.7 Status
+
+Status: **awaiting Jo's acceptance** (independent verdict:
+not-yet; blockers N1–N3 above; B1–B6 resolved). No production
+changes, no C2, no BIOS interface, no PG7–PG10, no merge into
+main.
