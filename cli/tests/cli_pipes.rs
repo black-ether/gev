@@ -3514,27 +3514,56 @@ fn daemon_cmd_env(
         let _ = err_tx.send(buf);
     });
     const DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+    // PG6 native-Windows correction: the command's captured output
+    // must reach EOF on its own after it exits. `daemon start`
+    // spawns the daemon detached, and on Windows a child inherits
+    // every inheritable handle of the process that created it —
+    // including the write ends of these capture pipes — unless
+    // production clears them first (L2'). When that regressed, the
+    // command exited normally and only the pipe stayed open, so the
+    // deadline above never fired and the run stalled for as long as
+    // the daemon lived: the E1 B4 CI symptom exactly (tests
+    // "running for over 60 seconds", the stage log's last RUN line
+    // with no DONE). This bound turns that silent stall into an
+    // immediate failure naming the inherited pipe.
+    const DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+    let diagnostics = || {
+        let stages = std::fs::read_to_string(&stage_path).unwrap_or_default();
+        let daemon_log =
+            std::fs::read_to_string(daemon_config_dir(home).join("daemon.log"))
+                .unwrap_or_else(|_| "(no daemon.log)".into());
+        format!("stage log:\n{stages}\ndaemon.log:\n{daemon_log}")
+    };
     let status = loop {
         match child.try_wait().expect("the child polls") {
             Some(status) => break status,
             None if started.elapsed() > DEADLINE => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let stages = std::fs::read_to_string(&stage_path).unwrap_or_default();
-                let daemon_log = std::fs::read_to_string(
-                    daemon_config_dir(home).join("daemon.log"),
-                )
-                .unwrap_or_else(|_| "(no daemon.log)".into());
                 panic!(
-                    "lifecycle command gev {args:?} exceeded the {}s test deadline and was killed\nstage log:\n{stages}\ndaemon.log:\n{daemon_log}",
-                    DEADLINE.as_secs()
+                    "lifecycle command gev {args:?} exceeded the {}s test deadline and was killed\n{}",
+                    DEADLINE.as_secs(),
+                    diagnostics()
                 );
             }
             None => std::thread::sleep(std::time::Duration::from_millis(20)),
         }
     };
-    let stdout = out_rx.recv().unwrap_or_default();
-    let stderr = err_rx.recv().unwrap_or_default();
+    let mut drain = |rx: std::sync::mpsc::Receiver<Vec<u8>>, stream: &str| {
+        match rx.recv_timeout(DRAIN_DEADLINE) {
+            Ok(bytes) => bytes,
+            Err(_) => panic!(
+                "lifecycle command gev {args:?} exited ({:?}) but its captured {stream} \
+                 never reached EOF within {}s: a detached child inherited the write end \
+                 of this capture pipe (Windows handle inheritance, L2' / E1 B4)\n{}",
+                status.code(),
+                DRAIN_DEADLINE.as_secs(),
+                diagnostics()
+            ),
+        }
+    };
+    let stdout = drain(out_rx, "stdout");
+    let stderr = drain(err_rx, "stderr");
     let _ = out_thread.join();
     let _ = err_thread.join();
     log_stage(format!(
