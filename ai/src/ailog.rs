@@ -679,7 +679,17 @@ impl AiLogger {
 
     /// Record a user turn's start: the question
     /// verbatim and the target it was asked about.
-    pub fn turn_start(&self, turn_id: u64, question: &str, target: &TargetInfo) {
+    /// `effective` is the C1 per-turn effective
+    /// resolution record (see `turn_effective_record`);
+    /// a Null value writes no `effective` field, which
+    /// keeps pre-C1-shaped records byte-identical.
+    pub fn turn_start(
+        &self,
+        turn_id: u64,
+        question: &str,
+        target: &TargetInfo,
+        effective: serde_json::Value,
+    ) {
         let mut inner = self.inner.lock().unwrap();
         inner.turns.insert(
             turn_id,
@@ -693,19 +703,23 @@ impl AiLogger {
             .iter()
             .map(|(a, b)| serde_json::json!([a, b]))
             .collect();
+        let mut fields = serde_json::json!({
+            "turn_id": turn_id,
+            "question": question,
+            "target": {
+                "kind": target.kind,
+                "ranges": ranges,
+                "breadcrumb": target.breadcrumb,
+            },
+        });
+        if !effective.is_null() {
+            fields["effective"] = effective;
+        }
         Self::write_event(
             &mut inner,
             &self.session_id,
             "turn_start",
-            serde_json::json!({
-                "turn_id": turn_id,
-                "question": question,
-                "target": {
-                    "kind": target.kind,
-                    "ranges": ranges,
-                    "breadcrumb": target.breadcrumb,
-                },
-            }),
+            fields,
         );
     }
 
@@ -978,6 +992,33 @@ pub fn standard_request_params() -> serde_json::Value {
     })
 }
 
+/// The C1 per-turn effective-resolution record
+/// (§9.6): everything needed to reproduce which
+/// configuration a turn ran under, without duplicating
+/// prompt text — the layer-1 prompt is fingerprinted
+/// (SHA-256 + char count), never copied. Written on
+/// every `turn_start`, so a profile edit between turns
+/// shows up as a changed record on the next turn.
+pub fn turn_effective_record(
+    cfg: &crate::client::AiConfig,
+    host_prompt_kind: crate::context::HostPromptKind,
+) -> serde_json::Value {
+    serde_json::json!({
+        "profile": cfg.profile_name,
+        "profile_source": if cfg.profile_name == crate::profile::DEFAULT_PROFILE {
+            "builtin"
+        } else {
+            "file"
+        },
+        "provider": cfg.provider_name,
+        "model": cfg.model,
+        "context_policy": cfg.context_policy.as_str(),
+        "system_prompt_extra_sha256": sha256_hex(cfg.system_prompt_extra.as_bytes()),
+        "system_prompt_extra_chars": cfg.system_prompt_extra.chars().count(),
+        "host_prompt_kind": host_prompt_kind.as_str(),
+    })
+}
+
 /// Assemble the `session_start` record both hosts
 /// write: the shared fields, in the hosts' shared
 /// shape, with the host's own fields (`host` for the
@@ -1002,6 +1043,15 @@ pub fn session_start_record(
         "system_prompt_extra": cfg.system_prompt_extra,
         "system_prompt_extra_chars": cfg.system_prompt_extra.chars().count(),
         "context_policy": cfg.context_policy.as_str(),
+        // C1 (§9.6): the profile identity is additive
+        // on session_start; the per-turn record below
+        // carries the full effective resolution.
+        "profile": cfg.profile_name,
+        "profile_source": if cfg.profile_name == crate::profile::DEFAULT_PROFILE {
+            "builtin"
+        } else {
+            "file"
+        },
         "request_params": standard_request_params(),
         "soft_cap_tokens": crate::session::SOFT_CAP_TOKENS,
         "max_fetch_rounds": crate::session::MAX_FETCH_ROUNDS,
@@ -1102,6 +1152,50 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn c1_turn_start_carries_the_effective_record_without_prompt_text() {
+        // §9.6: the per-turn record names the profile,
+        // provider, model and policy in force and
+        // fingerprints the layer-1 prompt — the prompt
+        // text itself is never duplicated into
+        // turn_start.
+        let (logger, dir) = temp_logger(None);
+        let mut cfg = crate::client::AiConfig::default();
+        cfg.profile_name = "research".to_string();
+        cfg.provider_name = "Alpha".to_string();
+        cfg.model = "alpha/one".to_string();
+        cfg.system_prompt_extra = "secret sauce instructions".to_string();
+        let effective = turn_effective_record(&cfg, crate::context::HostPromptKind::Cli);
+        let target = TargetInfo {
+            kind: "document",
+            ranges: vec![],
+            breadcrumb: String::new(),
+        };
+        logger.turn_start(1, "q?", &target, effective);
+        logger.session_end();
+        let events = read_events(&dir);
+        let start = events
+            .iter()
+            .find(|e| e["kind"] == "turn_start")
+            .expect("a turn_start record");
+        let eff = &start["effective"];
+        assert_eq!(eff["profile"], "research");
+        assert_eq!(eff["profile_source"], "file");
+        assert_eq!(eff["provider"], "Alpha");
+        assert_eq!(eff["model"], "alpha/one");
+        assert_eq!(eff["host_prompt_kind"], "cli");
+        assert_eq!(eff["system_prompt_extra_chars"], 25);
+        assert_eq!(
+            eff["system_prompt_extra_sha256"],
+            sha256_hex(b"secret sauce instructions")
+        );
+        assert!(
+            !start.to_string().contains("secret sauce"),
+            "the prompt text is not duplicated: {start}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn bootstrap_logger_writes_session_start_and_scrubs_secrets() {
         let base = std::env::temp_dir().join(format!(
             "gev-bootstrap-test-{}",
@@ -1255,7 +1349,7 @@ mod tests {
         };
         // The secret appears in the question and the
         // request body: it must reach neither file.
-        logger.turn_start(1, &format!("what about {secret}?"), &target);
+        logger.turn_start(1, &format!("what about {secret}?"), &target, serde_json::Value::Null);
         let body = format!(r#"{{"model":"m","note":"{secret}"}}"#);
         logger.request_start(1, 1, body.as_bytes(), "stub", "m", "http://x/v1");
         let claimed = logger.request_end(RequestEnd {
@@ -1336,7 +1430,7 @@ mod tests {
             ranges: vec![(5, 9)],
             breadcrumb: "x.rs".into(),
         };
-        logger.turn_start(1, "q?", &target);
+        logger.turn_start(1, "q?", &target, serde_json::Value::Null);
         logger.request_start(1, 1, b"{}", "stub", "m", "http://x/v1");
         assert!(logger.request_end(RequestEnd {
             turn_id: 1,
@@ -1379,7 +1473,7 @@ mod tests {
         };
         // The secret in the question marks the
         // turn_start line itself.
-        logger.turn_start(1, &format!("what about {secret}?"), &target);
+        logger.turn_start(1, &format!("what about {secret}?"), &target, serde_json::Value::Null);
         // The secret in the request body alters the
         // sidecar request_start references.
         let body = format!(r#"{{"model":"m","note":"{secret}"}}"#);
@@ -1464,7 +1558,7 @@ mod tests {
             breadcrumb: "x.rs › fn a".into(),
         };
         logger.session_start(serde_json::json!({"provider": "stub"}));
-        logger.turn_start(1, "a clean question?", &target);
+        logger.turn_start(1, "a clean question?", &target, serde_json::Value::Null);
         logger.request_start(1, 1, br#"{"model":"m"}"#, "stub", "m", "http://x/v1");
         assert!(logger.request_end(RequestEnd {
             turn_id: 1,
@@ -1502,7 +1596,7 @@ mod tests {
             ranges: vec![(1, 3)],
             breadcrumb: "x.rs › fn a".into(),
         };
-        logger.turn_start(1, "q?", &target);
+        logger.turn_start(1, "q?", &target, serde_json::Value::Null);
         logger.request_start(1, 1, b"{}", "stub", "m", "http://x/v1");
         assert!(logger.request_end(RequestEnd {
             turn_id: 1,
@@ -1578,7 +1672,7 @@ mod tests {
             ranges: vec![(1, 3)],
             breadcrumb: "x.rs › fn a".into(),
         };
-        logger.turn_start(1, "q?", &target);
+        logger.turn_start(1, "q?", &target, serde_json::Value::Null);
         logger.request_start(1, 1, b"{}", "stub", "m", "http://x/v1");
         assert!(logger.request_end(RequestEnd {
             turn_id: 1,

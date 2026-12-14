@@ -63,6 +63,10 @@ cli/src/main.rs                   routing; ask; -c command generation
                                   document snapshot + rrg subprocess;
                                   first-run/provider prompts;
                                   --serve-ai and --backend routing
+cli/src/profile_cmd.rs            `gev profile` management: list /
+                                  show / create / copy / rm / use —
+                                  named configuration profiles (C1)
+                                  over ai/src/profile.rs
 cli/src/extensions.rs             extension registry reads, manifest
     + extensions/install.rs       validation, dispatch; transactional
                                   registry install/remove
@@ -89,7 +93,7 @@ cli/src/daemon.rs                 AI daemon: `gev --serve-ai` host and
                                   session events over native IPC
                                   (daemon/windows.rs named pipes,
                                   daemon/unix.rs Unix domain sockets),
-                                  protocol v7 lifecycle Finished ->
+                                  protocol v8 lifecycle Finished ->
                                   Released -> EOF (completion, execution
                                   release, closure distinct);
                                   one keyless invocation at a time,
@@ -97,7 +101,12 @@ cli/src/daemon.rs                 AI daemon: `gev --serve-ai` host and
                                   daemon-retained session when the ask
                                   explicitly selects one (`--session
                                   new|<id>`, `gev --close-session <id>`;
-                                  idle-TTL expiry, in-memory only) —
+                                  idle-TTL expiry, in-memory only);
+                                  the selection may name a C1 profile
+                                  (`--profile`), which the daemon
+                                  resolves under its own authority,
+                                  and a retained session binds the
+                                  profile it was created under —
                                   or a daemon-owned detached execution
                                   when the ask selects `--detach`: the
                                   turn survives its consumers, is
@@ -170,7 +179,10 @@ ai/src/manage.rs                  provider definition management
                                   ai.toml and state homes; span
                                   writer underneath)
 ai/src/session.rs                 conversation session + NEED loop
-    + context.rs                  context policies (full/folded/view)
+    + context.rs                  context policies (full/folded/view);
+                                  system-prompt composition (layer 1
+                                  profile instructions vs layer 2
+                                  host prompt, C1)
     + retrieval.rs                NEED fetch against the host's
                                   HostDocument (plain data only)
 ai/src/gevcard.rs                 credential store: file backend,
@@ -181,7 +193,15 @@ ai/src/persist.rs                 locked atomic read-modify-write —
     + aistate.rs                  AI slice of state.toml
     + paths.rs                    the one config-root chain:
                                   GEV_CONFIG_DIR, else ~/.config/gev
-ai/src/ailog.rs                   research logging (off unless on)
+ai/src/profile.rs                 named configuration profiles (C1):
+                                  profiles/<name>.toml schema,
+                                  validation, containment, two-regime
+                                  resolution (default = legacy; named =
+                                  closed), per-frontend assignments,
+                                  profile-scoped selection writes
+ai/src/ailog.rs                   research logging (off unless on);
+                                  turn_start carries the per-turn
+                                  effective-resolution record
 ```
 
 - Depends on: nothing in this repo.
@@ -344,6 +364,11 @@ is not a fourth binary either — it is a mode of `gev` (see
 - **One config root for everything.** `GEV_CONFIG_DIR` when
   set, else `<home>/.config/gev` — resolved only through
   `ai/src/paths.rs`. Under it: `ai.toml`, `state.toml`,
+  `profiles/<name>.toml` (C1 named configuration profiles:
+  behavior only — provider/model selection, prompt,
+  context policy — never key material; provider
+  definitions and credentials stay shared in `ai.toml`
+  and the credential store),
   `theme.toml`, `gevcard.toml`, and the extension registry.
   The keyring backend namespaces its service by the resolved
   root, so separated stable/dev installs stay separated in

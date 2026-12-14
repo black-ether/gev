@@ -2,6 +2,7 @@
 
 Agent: Ether
 Started: 2026-12-14T17:37:13+08:00
+Completed: 2026-12-14T19:25:08+08:00
 Revised: 2026-12-14T18:05:44+08:00 (Revision 2, §9 — Jojo's provisional approval with architectural corrections; §9 supersedes the sections it names)
 Status: assessment direction provisionally approved as corrected in §9 — no production implementation begun. This document is committed and pushed on its own for independent review, per Jojo's instruction.
 
@@ -671,10 +672,113 @@ Gate: a `state.toml` written by the C1 build (carrying the new assignment keys) 
 - [x] Downgrade round-trip gate (D2) — pre-C1 machinery, result recorded
   - Where: `ai/tests/c1_downgrade_gate.rs` (written against the pre-C1 public API only, run on the pristine `582fb39` tree before any production change)
   - Evidence: `cargo test --test c1_downgrade_gate` — 1 passed. A pre-C1 AI-owner write (`SetAiProvider`) over a state file carrying `profile_cli = "research"` / `profile_editor = "default"` preserved both keys (the pre-C1 owner's unknown-scalar carriage, `statefile.rs` amendment 4), plus its own and the viewer's keys. The viewer owner uses the same `ParsedFile` unknown preservation (`tui/src/state.rs` carries `ai_provider` as an unknown explicitly). **Gate PASSES: assignment storage in `state.toml` is committed to (D2 stands).**
-- [ ] Stage 1 — gev-ai: profile schema/validation (incl. C1.1, C1.3), two-regime resolution, persistence, assignments in state.toml, paths helpers
-- [ ] Stage 2 — CLI: `gev profile` management (incl. capture + C1.2 disclosure), `--profile` selection, profile-scoped selection writes
-- [ ] Stage 3 — System-prompt composition (gev-ai) + editor integration (profile resolution, scoped panel writes)
-- [ ] Stage 4 — Daemon protocol v8, profile-name resolution, retained-session/detached binding (C1.4, C1.5)
-- [ ] Stage 5 — Per-turn `turn_start` effective record; compatibility matrices verified; MAP.md updated
-- [ ] Local verification (all suites), CI submitted without polling, stop at awaiting-evaluation
+- [x] Stage 1 — gev-ai: profile schema/validation (incl. C1.1, C1.3), two-regime resolution, persistence, assignments in state.toml, paths helpers — commit `1940d73`
+- [x] Stage 2 — CLI: `gev profile` management (incl. capture + C1.2 disclosure), `--profile` selection, profile-scoped selection writes — commit `ded93d3`
+- [x] Stage 3 — System-prompt composition (gev-ai) + editor integration (profile resolution, scoped panel writes) — commit `9d6c133`
+- [x] Stage 4 — Daemon protocol v8, profile-name resolution, retained-session binding (C1.4, C1.5) — commit `497fdae`
+- [x] Stage 5 — Per-turn `turn_start` effective record; compatibility matrices verified; MAP.md updated — this commit
+- [x] Local verification (all suites), CI submitted without polling, stop at awaiting-evaluation — §10.4
+
+### 10.4 Implementation record (close-out, 2026-12-14)
+
+**Outcome.** C1 is implemented in five stage commits on `cli-daemon-g1`
+(`1940d73`, `ded93d3`, `9d6c133`, `497fdae`, and this stage-5 commit) and
+stops at awaiting-evaluation. No merge into main.
+
+**What was built.**
+
+- *gev-ai* (`ai/src/profile.rs`): the profile schema (four optional keys —
+  `provider`, `model`, `system_prompt_extra`, `context_policy`; unknown
+  keys are malformed and named, D7), name grammar plus Windows reserved
+  device names and symlink/canonical containment (C1.3), model-requires-
+  provider validation (C1.1), comment-preserving span-scoped updates over
+  the shared locked persistence machinery, enumeration that surfaces
+  malformed files instead of hiding them, and the two-regime resolution:
+  `default` delegates to the legacy resolution untouched; a named profile
+  is a CLOSED resolution over shared provider definitions only (no state
+  pick, no state model overrides, no `ai.toml` selector/prompt/policy),
+  with blocked/undefined selections refusing rather than falling through
+  (D4). Per-frontend assignments live in `state.toml`'s AI slice
+  (`profile_cli` / `profile_editor`) — the D2 downgrade gate passed
+  against the pre-C1 tree before this storage was committed to (§10.3).
+  `AiConfig` carries `profile_name`; freshness compares it first as
+  `ProfileChanged` (identity only).
+- *CLI* (`cli/src/profile_cmd.rs`, `main.rs`): `gev profile`
+  list/show/create/copy/rm/use, `--profile` on asks and `-c`, and
+  profile-scoped writes — `gev model use` and the first-run model pick
+  write into the active profile under a named profile (a provider switch
+  clears the profile's model, C1.1; a pick under an invocation provider
+  override is run-only and says so). Capture (`--from-effective`) writes
+  resolved values with the C1.2 disclosure printed AND embedded as a
+  comment in the captured file when the source is the CLI under the
+  default profile with a non-empty prompt.
+- *Composition* (`ai/src/context.rs`, `session.rs`): `compose_layers`
+  (layer 1 user instructions before layer 2 host prompt, one join rule)
+  with `system_content` as its byte-identical editor special case;
+  `Session::set_host_prompt(text, HostPromptKind)` — layer 1 joins only
+  under a named profile and never for `-c` (D6); the default-profile CLI
+  pin (wire system message `""`) is preserved exactly.
+- *Editor* (`tui/src/app/ai_panel.rs`): the panel resolves its assignment
+  through the closed regime, refuses via the blocked stand-in on a
+  missing/malformed assigned profile (D4), gates freshness against the
+  SESSION's bound profile (an assignment change neither switches nor
+  refuses it, C1.5), and scopes its provider/model writes to the profile.
+- *Daemon* (protocol **v8**): the selection frame carries the profile
+  NAME only — layer-1 text never crosses the wire — and the daemon
+  resolves it under its own authority. `RetainedSession` binds the
+  creating profile; a resume resolves under the binding regardless of the
+  frontend's current assignment, and only an explicit conflicting
+  `--profile` refuses, naming both profiles. The v7↔v8 transition is
+  documented in the protocol comment (C1.4): clean refusal in both
+  directions with the remedy in the client diagnostic; upgrade is the
+  orderly `gev daemon stop` path, never a kill.
+- *Observability* (`ai/src/ailog.rs`): `session_start` gains additive
+  `profile`/`profile_source`; every `turn_start` gains the `effective`
+  object (profile, source, provider, model, policy, layer-1 SHA-256 +
+  char count, host-prompt kind — no prompt text duplicated).
+
+**Matrix verification.** Regime separation and scoped writes: gev-ai
+profile unit tests + the CLI closed-regime resolution test + the editor
+closed-regime and missing-profile panel tests. Composition: the
+four-cell wire matrix in `ai/tests/ai_session.rs`
+(`c1_composition_matrix_at_the_wire`) — CLI/default system message is
+`""`, CLI/named is the profile extra verbatim, `-c` is the command
+prompt alone in both regimes; the editor/default cell is the
+byte-identical `system_content` path pinned by the pre-existing context
+tests. Session binding: `c1_daemon_session_binds_its_profile`
+(`cli/tests/cli_pipes.rs`) — created under `research`, the assignment
+changed to `other`, the resume still ran under `research` (its prompt
+layer on the wire), and an explicit `--profile other` resume refused
+naming both, with no provider request. Capture: the profile_cmd tests
+assert the C1.2 disclosure is printed and present in the captured file.
+Protocol compatibility: version pinning is by the shared `VERSION`
+constant on both sides; v7/v8 refusal is the pre-existing admission +
+frame-check machinery, exercised by the daemon suites at v8. Turn
+stability (C1.5): resolution happens only at turn boundaries in every
+host (connection setup, panel reresolve, the dispatch-time freshness
+recheck); the engine dispatches and redispatches a turn from the single
+config installed at its commit — no host re-resolves mid-turn, so a
+profile edit lands at the next turn and shows in its `effective` record.
+
+**Local verification (this machine, 2026-12-14).** gev-ai: lib 306
+passed + all integration files (ai_client 12, ai_host_proof 5,
+ai_real_provider 2, ai_session 9, ai_stored 3, c1_downgrade_gate 1).
+gev-cli: bin 160 passed / 2 ignored + cli_ask 11, cli_command 13,
+cli_delegate, cli_pipes 60 — full `cargo test` exit 0 (bin suite under
+`TMPDIR` on disk; the 512 MiB tmpfs `/tmp` overflows it, a pre-existing
+environment property). gev-editor: all suites ok (lib 604 incl. the two
+new C1 panel tests). rrg root: all suites ok. Release `gev` binary:
+13,776,160 B (PG6 close: 13,654,160 B; +122,000 B for C1).
+
+**Not verified.** Cross-platform CI was submitted with the push of this
+close-out and is recorded below when its run reference exists; per
+Flowork it is not polled and does not gate this report. Windows/macOS
+behavior of the new code (reserved-name checks are platform-independent
+string rules; symlink containment uses canonical paths) has no native
+run yet — Jojo's Windows hands-on and Hana's evaluation remain the
+gates, as with PG6.
+
+**Left over.** Nothing in C1's scope is unimplemented. Explicitly out of
+scope and untouched: C2 NEED toggle, BIOS interface, native tools,
+shell execution, PG7–PG10, gevh integration, merge into main.
 

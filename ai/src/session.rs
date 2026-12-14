@@ -39,13 +39,13 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::ailog::{AiLogger, RequestEnd, RequestTrace, ResponseData, TargetInfo};
+use super::ailog::{self, AiLogger, RequestEnd, RequestTrace, ResponseData, TargetInfo};
 use super::client::{
     parse_need, request_body_bytes, resolve_key_live, spawn_request_traced_with_facts, AiConfig,
     AiEvent, RequestFacts,
     AuthMethod, ChatMessage, CredentialStore, KeyResolution, Need, Usage,
 };
-use super::context::{est_messages_tokens, system_content};
+use super::context::{est_messages_tokens, system_content, HostPromptKind};
 use super::retrieval::{fetch, HostDocument};
 
 /// The whole-request soft cap, in estimated tokens: a
@@ -821,7 +821,14 @@ impl Session {
             self.log_ret_seq = 0;
             self.log_turn_error = false;
             self.log_turn_cap = false;
-            log.turn_start(tid, question, target);
+            // C1 (§9.6): every turn records the
+            // effective resolution it commits under —
+            // the config in force at THIS turn commit,
+            // so a profile edit between turns is
+            // visible as a changed record, never as a
+            // silent mid-session drift.
+            let effective = ailog::turn_effective_record(&cfg, self.host_prompt_kind());
+            log.turn_start(tid, question, target, effective);
         }
         if let Some(last) = messages.into_iter().last() {
             self.history.push(last);

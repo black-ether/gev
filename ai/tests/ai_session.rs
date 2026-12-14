@@ -1202,3 +1202,66 @@ fn reserved_turn_numbers_are_never_reissued() {
     let _ = drive(&mut session, &doc);
     assert_eq!(session.next_turn_id(), "reserve-session/5");
 }
+
+#[test]
+fn c1_composition_matrix_at_the_wire() {
+    // §9.4's matrix, at the wire: the system message of
+    // the first request, per host kind and regime. The
+    // config carries a layer-1 extra in EVERY cell —
+    // what differs is whether the regime and host kind
+    // let it onto the wire.
+    let cells: [(&str, &str, Option<(&str, gev_ai::context::HostPromptKind)>, &str); 4] = [
+        // CLI ask, default profile: the legacy pin —
+        // the host prompt ("") replaces, the extra is
+        // ignored exactly as before C1.
+        ("default", "legacy layer", Some(("", gev_ai::context::HostPromptKind::Cli)), ""),
+        // CLI ask, named profile: the profile's layer 1
+        // IS the system message.
+        (
+            "research",
+            "profile layer",
+            Some(("", gev_ai::context::HostPromptKind::Cli)),
+            "profile layer",
+        ),
+        // Command generation: no layer 1 in either
+        // regime (D6).
+        (
+            "research",
+            "profile layer",
+            Some(("CMD PROMPT", gev_ai::context::HostPromptKind::CliCommand)),
+            "CMD PROMPT",
+        ),
+        (
+            "default",
+            "legacy layer",
+            Some(("CMD PROMPT", gev_ai::context::HostPromptKind::CliCommand)),
+            "CMD PROMPT",
+        ),
+    ];
+    for (i, (profile, extra, host, expected)) in cells.iter().enumerate() {
+        let tmp = TempDir::new(&format!("c1-comp-{i}"));
+        let stub = start_stub(vec![reply(&["Done."], (9, 2))]);
+        let mut cfg = load_stub_config(&tmp, &stub.base_url);
+        cfg.profile_name = profile.to_string();
+        cfg.system_prompt_extra = extra.to_string();
+        let mut session = Session::new();
+        session.set_config(cfg.clone());
+        if let Some((text, kind)) = host {
+            session.set_host_prompt(text.to_string(), *kind);
+        }
+        let doc = fixture_doc();
+        let question = "What does alpha do?";
+        let outcome = session.send(question, pending(&session, &cfg, question), &document_target());
+        assert_eq!(outcome, SendOutcome::Dispatched, "cell {i}");
+        let _ = drive(&mut session, &doc);
+        let bodies = lock_unpoisoned(&stub.bodies);
+        assert_eq!(bodies.len(), 1, "cell {i}: one request");
+        let body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"],
+            serde_json::json!(expected),
+            "cell {i} ({profile}, {host:?}): the wire system message"
+        );
+
+    }
+}
