@@ -786,3 +786,83 @@ shell execution, PG7–PG10, gevh integration, merge into main.
 **49275305417** (queued at close-out; not polled, per Flowork). The
 stage commits each submitted their own runs (stage 3: 49272736304,
 stage 4: 49273077338). This addendum commit changes no code.
+
+### 10.5 Verification correction (2026-12-14, Jojo's direction)
+
+CI run 49275305417 at implementation head `1dc7923` failed all four
+platform test jobs. This section corrects §10.4's verification claims;
+the implementation itself (stages 1–4) is unchanged by this correction
+— every failure was in test fixtures and harnesses, not in production
+behavior, and no PG1–PG6 behavioral assertion was weakened.
+
+**What failed (all four job logs inspected).** Ubuntu, macOS-15 and
+macOS-15-intel each failed the same 10 `cli_pipes` tests; Windows
+failed 1 (`daemon_lifecycle_start_status_restart_stop`). Single cause:
+current-protocol fixtures still spoke/expected protocol **v7** after
+the v8 bump — raw admission assertions (`{"Ready": {"version": 7}}`),
+raw request/control frames (`"version": 7`), the lifecycle status
+assertion (`protocol: 7`), the daemon metadata assertion
+(`metadata["version"] == 7`), and `scripts/verify-pg6-windows.py`'s
+raw control frames. The daemon answered v8 correctly in every case;
+the fixtures were stale.
+
+**Reconciliation of the §10.4 "local exit 0" claim (item 6).** The
+claim was wrong. Reproduced at the committed tree (`15ce997` =
+`1dc7923` + the CI-reference addendum, no code difference):
+`cargo test --test cli_pipes` exits **101** with 49 passed / 11 failed
+(the CI 10, plus `daemon_concurrent_starts_report_success_once`, a
+load-sensitive race that passed on all four CI platforms and passes
+in the corrected run below). The stage-5 verification command piped
+cargo through `grep | head -30`: the pipeline's exit code was
+`head`'s (0), and the truncation cut the output before the cli_pipes
+section, so the failure was never displayed. No local-only changes
+explain the discrepancy — the working tree was clean; the evidence
+was simply never seen. §10.4's suite counts stand for gev-ai,
+gev-editor and rrg (each was run with its own visible result), and
+for the gev-cli bin suite (160 passed, visible in the same output);
+the cli_pipes count claimed there (60) was the total, not a pass
+count — the corrected figure is in the re-verification below.
+
+**Corrections applied.**
+- `cli/tests/cli_pipes.rs`: all current-version literals (6 admission
+  assertions, 14 raw frames, the `protocol:` status assertion, the
+  metadata assertion, the identity test's admission/frame pair) now
+  use one consolidated constant, `PROTOCOL_VERSION` (= 8), documented
+  as the single mirror of the daemon's `VERSION` — a future bump
+  touches exactly two places. Deliberate stale fixtures are preserved
+  untouched: the version-3 request frame, the version-3 fake daemon,
+  and the version-5 stale control frame still pin the refusal paths.
+- `scripts/verify-pg6-windows.py`: the four raw control frames and
+  the status version check use a module-level `PROTOCOL_VERSION = 8`
+  constant with the same mirror note. No other maintained harness
+  carried a protocol pin (checked: `measure-cli-daemon.py`, the
+  extension verifiers, the CI workflows).
+
+**v7/v8 interoperability, verified with real binaries** (v7 built
+from `582fb39`, v8 from the corrected tree; shared config root,
+counting stub provider):
+- v7 daemon + v8 client ask → exit 1, "incompatible AI daemon
+  protocol version — the running daemon speaks a different protocol
+  than this gev. Restart it to upgrade…", **0 provider requests**.
+- v8 daemon + v7 client ask → exit 1, the v7-era diagnostic
+  "incompatible AI daemon protocol version", **0 provider requests**.
+- v8 `daemon status` against the v7 daemon → reports it running and
+  incompatible (exit 1); v8 `daemon stop` → refuses over the endpoint
+  ("cannot be shut down over this endpoint; stop its process
+  directly"), daemon untouched; the v7 binary's own `daemon stop`
+  then stops it orderly, counts named (0 retained sessions, 0
+  uncollected executions). The v8 daemon stops orderly with the v8
+  binary the same way.
+
+**Re-verification at the corrected revision** (full output captured
+to files, cargo's own exit codes, no display pipelines): gev-ai
+exit 0 — lib 306, ai_client 12, ai_host_proof 5, ai_real_provider 2,
+ai_session 9, ai_stored 3, c1_downgrade_gate 1. gev-cli exit 0 — bin
+160 passed / 2 ignored, cli_ask 11, cli_command 13, cli_delegate 27,
+cli_pipes **60 passed / 0 failed** (the previously failing 10 all
+pass; `daemon_concurrent_starts_report_success_once` passed too),
+plus the small suites (4, 1, 3). gev-editor exit 0 — lib 604 and all
+integration files. rrg root exit 0 — 195 + 46 + 9 + 3 + 4 + 2. The
+correction commit is the revision these numbers describe; its CI run
+is recorded in §10.6 when submitted.
+

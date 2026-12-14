@@ -35,6 +35,11 @@ Exit status is 0 only when every check passes.
 """
 
 import argparse
+
+# The daemon protocol version this harness speaks: the single mirror
+# of `VERSION` in cli/src/daemon.rs (v8 since C1). A protocol bump
+# touches exactly two places — the daemon's constant and this one.
+PROTOCOL_VERSION = 8
 import ctypes
 import hashlib
 import json
@@ -268,12 +273,12 @@ def v1(probes):
         len(pipes) == 2,
         f"pipes={sorted(pipes)}",
     )
-    reply, error = raw_control(cfg, {"version": 7, "daemon_status": True})
+    reply, error = raw_control(cfg, {"version": PROTOCOL_VERSION, "daemon_status": True})
     status = (reply or {}).get("status", {})
     check(
         "V1 a raw named-pipe status frame answers",
         error is None
-        and status.get("version") == 7
+        and status.get("version") == PROTOCOL_VERSION
         and status.get("config_root") == canonical
         and status.get("busy") is False
         and isinstance(status.get("pid"), int)
@@ -298,7 +303,7 @@ def v2(probes):
     check("V2 start", rc == 0, f"rc={rc} {err.strip()}")
     pid = daemon_pid(cfg)
     _, _, ctl = endpoint_keys(cfg)
-    reply, error = raw_control(cfg, {"version": 7, "daemon_shutdown": True})
+    reply, error = raw_control(cfg, {"version": PROTOCOL_VERSION, "daemon_shutdown": True})
     accepted = reply is not None and reply.get("daemon_shutdown") == "accepted"
     gone = wait_until(lambda: not process_running(pid), 10)
     check(
@@ -334,7 +339,7 @@ def v3(probes):
         f"pid_a={pid_a} pid_b={pid_b}",
     )
     rc = probes.gev_run(b_env, b_root, ["daemon", "stop"])[0]
-    reply, error = raw_control(a_cfg, {"version": 7, "daemon_status": True})
+    reply, error = raw_control(a_cfg, {"version": PROTOCOL_VERSION, "daemon_status": True})
     check(
         "V3 stopping root B leaves root A answering",
         rc == 0 and reply is not None and reply["status"]["pid"] == pid_a,
@@ -350,7 +355,7 @@ def v4(probes):
     pid = daemon_pid(cfg)
     time.sleep(5)
     rc2 = probes.gev_run(env, root, ["daemon", "status"])[0]
-    reply, error = raw_control(cfg, {"version": 7, "daemon_status": True})
+    reply, error = raw_control(cfg, {"version": PROTOCOL_VERSION, "daemon_status": True})
     uptime = (reply or {}).get("status", {}).get("uptime_secs")
     check(
         "V4 the daemon outlives its launcher and keeps serving status",

@@ -375,6 +375,17 @@ fn stderr(output: &Output) -> String {
 const SECRET: &str = "<redacted>";
 const REPLY: &str = "Alpha answers from the CLI.";
 
+/// The daemon protocol version these fixtures speak
+/// when they mean the CURRENT protocol: the single
+/// mirror of `VERSION` in `cli/src/daemon.rs`. Raw
+/// frames and admission assertions use this constant,
+/// never a literal, so a protocol bump touches exactly
+/// two places (the daemon's constant and this one).
+/// Fixtures that deliberately speak a STALE version
+/// (3, 5) keep their literals — they pin the refusal
+/// of old protocols, not the current one.
+const PROTOCOL_VERSION: u64 = 8;
+
 /// A home whose one Stored provider points at the
 /// stub, credential stored under the file backend.
 fn stored_home(tag: &str, stub: &Stub) -> TempHome {
@@ -1439,9 +1450,9 @@ fn daemon_events_and_log_share_one_session_identity() {
         serde_json::from_slice(&bytes).unwrap()
     };
     let admission = read_value(&mut stream);
-    assert_eq!(admission["Ready"]["version"], 7, "admission: {admission}");
+    assert_eq!(admission["Ready"]["version"], PROTOCOL_VERSION, "admission: {admission}");
     let request = serde_json::json!({
-        "version": 7,
+        "version": PROTOCOL_VERSION,
         "selection": {"provider": null, "model": null},
         "system_prompt": "",
         "question": "what does this do?",
@@ -2110,11 +2121,11 @@ fn daemon_attach_replays_events_after_the_named_sequence() {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let admission = read_json_frame(&mut stream);
-    assert_eq!(admission, serde_json::json!({"Ready": {"version": 7}}));
+    assert_eq!(admission, serde_json::json!({"Ready": {"version": PROTOCOL_VERSION}}));
     write_json_frame(
         &mut stream,
         &serde_json::json!({
-            "version": 7,
+            "version": PROTOCOL_VERSION,
             "selection": {"provider": null, "model": null},
             "system_prompt": "",
             "question": "replay question",
@@ -2245,11 +2256,11 @@ fn daemon_attach_refuses_while_a_consumer_is_attached() {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let admission = read_json_frame(&mut dispatcher);
-    assert_eq!(admission, serde_json::json!({"Ready": {"version": 7}}));
+    assert_eq!(admission, serde_json::json!({"Ready": {"version": PROTOCOL_VERSION}}));
     write_json_frame(
         &mut dispatcher,
         &serde_json::json!({
-            "version": 7,
+            "version": PROTOCOL_VERSION,
             "selection": {"provider": null, "model": null},
             "system_prompt": "",
             "question": "refusal question",
@@ -2277,7 +2288,7 @@ fn daemon_attach_refuses_while_a_consumer_is_attached() {
     write_json_frame(
         &mut control,
         &serde_json::json!({
-            "version": 7,
+            "version": PROTOCOL_VERSION,
             "attach": {"turn_id": turn_id, "after_sequence": 0},
         }),
     );
@@ -2302,7 +2313,7 @@ fn daemon_attach_refuses_while_a_consumer_is_attached() {
     frames.extend(read_frames_until(&mut stream, "Released"));
     write_json_frame(
         &mut stream,
-        &serde_json::json!({"version": 7, "collect": turn_id}),
+        &serde_json::json!({"version": PROTOCOL_VERSION, "collect": turn_id}),
     );
     drop(stream);
     assert_eq!(stub.dropped(), 0);
@@ -2327,7 +2338,7 @@ fn raw_attach_retry(
         write_json_frame(
             &mut stream,
             &serde_json::json!({
-                "version": 7,
+                "version": PROTOCOL_VERSION,
                 "attach": {"turn_id": turn_id, "after_sequence": after},
             }),
         );
@@ -2453,7 +2464,7 @@ fn daemon_unacknowledged_attach_never_collects_the_record() {
     write_json_frame(
         &mut control,
         &serde_json::json!({
-            "version": 7,
+            "version": PROTOCOL_VERSION,
             "attach": {"turn_id": turn_id, "after_sequence": 999_999},
         }),
     );
@@ -2498,7 +2509,7 @@ fn daemon_unacknowledged_attach_never_collects_the_record() {
     );
     write_json_frame(
         &mut stream,
-        &serde_json::json!({"version": 7, "collect": turn_id}),
+        &serde_json::json!({"version": PROTOCOL_VERSION, "collect": turn_id}),
     );
     drop(stream);
     // Collected at last: a further attach refuses.
@@ -2546,11 +2557,11 @@ fn daemon_precommit_refusal_burns_its_turn_identity() {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let admission = read_json_frame(&mut stream);
-    assert_eq!(admission, serde_json::json!({"Ready": {"version": 7}}));
+    assert_eq!(admission, serde_json::json!({"Ready": {"version": PROTOCOL_VERSION}}));
     write_json_frame(
         &mut stream,
         &serde_json::json!({
-            "version": 7,
+            "version": PROTOCOL_VERSION,
             "selection": {"provider": null, "model": ""},
             "system_prompt": "",
             "question": "second question",
@@ -2652,7 +2663,7 @@ fn daemon_preset_cancel_emits_a_cancelled_outcome() {
                         .unwrap();
                     write_json_frame(
                         &mut stream,
-                        &serde_json::json!({"version": 7, "cancel_turn": predicted}),
+                        &serde_json::json!({"version": PROTOCOL_VERSION, "cancel_turn": predicted}),
                     );
                     let _ = read_json_frame(&mut stream);
                 }
@@ -3031,7 +3042,7 @@ fn daemon_refuses_a_version_3_request_frame_cleanly() {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let admission = read_json_frame(&mut stream);
-    assert_eq!(admission, serde_json::json!({"Ready": {"version": 7}}));
+    assert_eq!(admission, serde_json::json!({"Ready": {"version": PROTOCOL_VERSION}}));
     write_json_frame(
         &mut stream,
         &serde_json::json!({
@@ -3121,7 +3132,7 @@ fn daemon_executes_the_request_system_prompt() {
     write_json_frame(
         &mut stream,
         &serde_json::json!({
-            "version": 7,
+            "version": PROTOCOL_VERSION,
             "selection": {"provider": null, "model": null},
             "system_prompt": "HOST PROMPT PIN",
             "question": "ordinary question",
@@ -3475,11 +3486,11 @@ fn daemon_in_band_cancel_orders_finished_released_eof() {
         .set_read_timeout(Some(Duration::from_secs(15)))
         .unwrap();
     let admission = read_json_frame(&mut stream);
-    assert_eq!(admission, serde_json::json!({"Ready": {"version": 7}}));
+    assert_eq!(admission, serde_json::json!({"Ready": {"version": PROTOCOL_VERSION}}));
     write_json_frame(
         &mut stream,
         &serde_json::json!({
-            "version": 7,
+            "version": PROTOCOL_VERSION,
             "selection": {"provider": null, "model": null},
             "system_prompt": "",
             "question": "what is this?",
@@ -3567,7 +3578,7 @@ fn daemon_in_band_cancel_orders_finished_released_eof() {
     let admission = read_json_frame(&mut probe);
     assert_eq!(
         admission,
-        serde_json::json!({"Ready": {"version": 7}}),
+        serde_json::json!({"Ready": {"version": PROTOCOL_VERSION}}),
         "follow-up admitted immediately after Released"
     );
     drop(probe);
@@ -3775,7 +3786,7 @@ fn daemon_lifecycle_start_status_restart_stop() {
     assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
     let out = stdout(&status);
     assert!(out.contains("running"), "{out}");
-    assert!(out.contains("protocol: 7"), "{out}");
+    assert!(out.contains(&format!("protocol: {PROTOCOL_VERSION}")), "{out}");
     assert!(out.contains("execution: idle"), "{out}");
     assert!(
         out.contains(&format!("config root: {}", cfg.canonicalize().unwrap().display())),
@@ -3785,7 +3796,7 @@ fn daemon_lifecycle_start_status_restart_stop() {
     let metadata: serde_json::Value =
         serde_json::from_slice(&std::fs::read(cfg.join("daemon.json")).unwrap()).unwrap();
     assert_eq!(metadata["pid"], pid, "metadata: {metadata}");
-    assert_eq!(metadata["version"], 7, "metadata: {metadata}");
+    assert_eq!(metadata["version"], PROTOCOL_VERSION, "metadata: {metadata}");
     assert!(
         metadata["instance"].as_str().is_some_and(|s| s.len() == 16),
         "metadata carries an instance id: {metadata}"
@@ -3869,7 +3880,7 @@ fn daemon_stale_metadata_is_reported_and_removed() {
             "pid": 2147483647u32,
             "instance": "0123456789abcdef",
             "started_unix": 1,
-            "version": 7,
+            "version": PROTOCOL_VERSION,
             "config_root": cfg.canonicalize().unwrap().to_string_lossy(),
         })
         .to_string(),
@@ -4154,7 +4165,7 @@ fn daemon_metadata_mismatch_is_flagged_and_endpoint_wins() {
         "pid": 999_999,
         "instance": "forged-instance",
         "started_unix": 1,
-        "version": 7,
+        "version": PROTOCOL_VERSION,
         "config_root": cfg.to_string_lossy(),
     });
     std::fs::write(
