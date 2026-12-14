@@ -2102,23 +2102,35 @@ fn daemon_attach_replays_events_after_the_named_sequence() {
     // arrive contiguous, in order, ending with
     // Finished then Released, and reconstruct the
     // same answer.
-    let mut control =
-        std::os::unix::net::UnixStream::connect(daemon_control_socket_path(&home)).unwrap();
-    control
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    write_json_frame(
-        &mut control,
-        &serde_json::json!({
-            "version": 7,
-            "attach": {"turn_id": turn_id, "after_sequence": 2},
-        }),
-    );
+    //
+    // The previous consumer's release is asynchronous:
+    // the daemon learns of the closed connection from
+    // its own read, so an attach that arrives first is
+    // refused by contract ("attaching while one is
+    // attached is refused", PG5) — that refusal is
+    // correct service, not a lost event. Wait for the
+    // observable transition with the bounded retry
+    // instead of assuming the detach has already
+    // landed: CI run 49131814338 lost exactly this
+    // race on macOS ARM with an unguarded single
+    // attach, and the bare sequence unwrap made it
+    // read like a daemon defect. The retry is not an
+    // arbitrary sleep: it is gated on the specific
+    // refusal and bounded by a deadline.
+    let (mut control, first) = raw_attach_retry(&home, &turn_id, 2);
     let mut sequences = Vec::new();
     let mut kinds = Vec::new();
+    let mut pending = Some(first);
     loop {
-        let frame = read_json_frame(&mut control);
-        sequences.push(frame["sequence"].as_u64().unwrap());
+        let frame = pending
+            .take()
+            .unwrap_or_else(|| read_json_frame(&mut control));
+        let Some(sequence) = frame["sequence"].as_u64() else {
+            // A refusal carries no sequence: fail naming
+            // the frame, never with a bare unwrap.
+            panic!("the attach reply is not an event frame: {frame}");
+        };
+        sequences.push(sequence);
         let kind = match &frame["event"] {
             serde_json::Value::String(name) => name.clone(),
             other => other
@@ -2142,6 +2154,97 @@ fn daemon_attach_replays_events_after_the_named_sequence() {
     assert_eq!(stub.dropped(), 0);
 }
 
+/// The consumer slot is released asynchronously (PG5):
+/// while a consumer is still attached an `attach` is
+/// refused by contract, and once that consumer's
+/// connection is closed the slot frees and the same
+/// attach succeeds.
+///
+/// This is the contract the attach-replay test relies
+/// on. CI run 49131814338 failed there on macOS ARM
+/// because a single unguarded attach read the
+/// transient refusal as if it were the first replayed
+/// event. The refusal half here is deterministic (the
+/// first consumer is provably still open, so the
+/// daemon has read no EOF for it); the release half
+/// waits with the bounded retry rather than a fixed
+/// sleep.
+#[cfg(unix)]
+#[test]
+fn daemon_attach_refuses_while_a_consumer_is_attached() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-attach-refusal", &stub, "auth = \"none\"");
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    // Dispatch a detached turn: this connection is its
+    // first consumer, and it stays attached.
+    let mut dispatcher =
+        std::os::unix::net::UnixStream::connect(daemon_socket_path(&home)).unwrap();
+    dispatcher
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let admission = read_json_frame(&mut dispatcher);
+    assert_eq!(admission, serde_json::json!({"Ready": {"version": 7}}));
+    write_json_frame(
+        &mut dispatcher,
+        &serde_json::json!({
+            "version": 7,
+            "selection": {"provider": null, "model": null},
+            "system_prompt": "",
+            "question": "refusal question",
+            "ranges": [],
+            "breadcrumb": "",
+            "document": {"lines": [], "sections": []},
+            "assembly": null,
+            "logging": "Off",
+            "session": null,
+            "detach": true,
+        }),
+    );
+    let first = read_json_frame(&mut dispatcher);
+    let turn_id = first["turn_id"]
+        .as_str()
+        .expect("the first event names the turn")
+        .to_string();
+    // A second attach is refused: the consumer above is
+    // open, so the daemon holds the slot.
+    let mut control =
+        std::os::unix::net::UnixStream::connect(daemon_control_socket_path(&home)).unwrap();
+    control
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write_json_frame(
+        &mut control,
+        &serde_json::json!({
+            "version": 7,
+            "attach": {"turn_id": turn_id, "after_sequence": 0},
+        }),
+    );
+    let refusal = read_json_frame(&mut control);
+    assert!(
+        refusal["error"].as_str().is_some_and(|text| {
+            text.contains("already has an attached consumer")
+        }),
+        "the attach is refused while a consumer is attached: {refusal}"
+    );
+    drop(control);
+    // Closing the first consumer frees the slot once
+    // the daemon observes the closed connection.
+    drop(dispatcher);
+    let (mut stream, first) = raw_attach_retry(&home, &turn_id, 0);
+    assert_eq!(
+        first["sequence"].as_u64(),
+        Some(1),
+        "the re-attached consumer replays from the start: {first}"
+    );
+    let mut frames = vec![first];
+    frames.extend(read_frames_until(&mut stream, "Released"));
+    write_json_frame(
+        &mut stream,
+        &serde_json::json!({"version": 7, "collect": turn_id}),
+    );
+    drop(stream);
+    assert_eq!(stub.dropped(), 0);
+}
 /// Attach to a detached execution on the raw control
 /// endpoint, retrying while a previous consumer's
 /// detach is still being processed, and return the

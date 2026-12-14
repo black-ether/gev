@@ -1279,6 +1279,10 @@ Jojo's decisions, addressed:
 
 ### Remaining Windows verification requirements (for Codex's native run)
 
+_(Answered natively by Hermes on 2026-12-14 — see the native Windows
+round section at the end of this file and
+`tasks/2026-12-14-pg6-windows-native.md`.)_
+
 Per Jojo's decision 6, remote CI is submitted ONCE
 for this head and not repeated blindly; the Windows
 determination is a native one. What it must settle:
@@ -1416,3 +1420,46 @@ recorded rather than fixed. Long-uptime behaviour, pid reuse and the
 fixture-harness equivalence were not re-run on Windows.
 
 Status: **awaiting evaluation**.
+
+## Cross-platform integration and the macOS attach-replay failure (2026-12-14)
+
+Agent: Hermes (DeepSeek-V4.1-flash)
+Started: 2026-12-14T12:22:00+08:00
+Completed: 2026-12-14T13:05:00+08:00
+Record: `tasks/2026-12-14-pg6-integration-macos.md`.
+
+The four native-Windows commits (`3d2e8d3` compile fix, `de81a74` runner
+bound, `15462d0` record + verification harness, `cc2d60c` MAP entry) sit
+directly on the PG6 base `332799a`, which is also `origin/cli-daemon-g1`;
+integration is a pure fast-forward with no merge commit.
+
+**E1's remaining macOS failure, resolved as a test assumption.** CI run
+49131814338's `test (macos-15)` job failed only
+`daemon_attach_replays_events_after_the_named_sequence` (panic at
+`cli_pipes.rs:2121:51`, `Option::unwrap()` on a non-event frame; 56 passed,
+1 failed). Of the three replies `attach_consumer` can send there, 'collected'
+and 'beyond the end' are excluded by construction (no `collect` frame was
+ever sent by that consumer; the cursor sat inside a buffer that never
+shrinks). The reachable reply is the consumer-slot refusal, which PG5's
+contract deliberately allows: the daemon learns of a closed consumer from
+its own read, and the repo already ships `raw_attach_retry` for exactly
+this ('retrying while a previous consumer's detach is still being
+processed'), used by the four other attach tests. The failing test was the
+only one attaching once, unguarded, right after `drop()`. Reproduced on
+Linux x86-64 under CPU saturation (10 of 40 runs failed with the identical
+panic; 20/20 on an idle machine), so it is a load-sensitive race in the
+test, not a release-synchronization defect and not macOS-specific.
+
+Correction: that test now uses the bounded, refusal-gated retry and reports
+the offending frame on failure; a new deterministic test
+`daemon_attach_refuses_while_a_consumer_is_attached` pins the refusal (with
+the first consumer provably still open) and the release after it closes;
+the protocol text records the refusal as a transient admission answer that
+a client retries. Post-fix soak: 40/40 replay and 30/30 contract tests under
+the same load that failed 10/40 before; Linux `cli_pipes` 59/59.
+
+Windows state is unchanged by this round (both attach tests are
+`#[cfg(unix)]`): `cargo test --all` green, harness 27/27, release
+`--locked` build clean.
+
+Status: **awaiting evaluation** (Hana's E2).

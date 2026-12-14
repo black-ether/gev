@@ -216,7 +216,15 @@
 //!   one is attached, or to an unknown, collected, or
 //!   expired execution, is refused with
 //!   `{ "error": … }`, as is an `after_sequence`
-//!   beyond the buffered end. An attach never cancels,
+//!   beyond the buffered end. A consumer that has
+//!   closed its connection is released from the slot
+//!   when the daemon reads that closure, so a client
+//!   attaching immediately after closing its previous
+//!   consumer can still meet the "already has an
+//!   attached consumer" refusal once: it is a
+//!   transient admission answer (never a lost event),
+//!   and such a client retries within its own bound.
+//!   An attach never cancels,
 //!   re-dispatches, or re-resolves anything. Each
 //!   consumer claim carries a generation; a connection
 //!   watcher can detach only its own generation, never
