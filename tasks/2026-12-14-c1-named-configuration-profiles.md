@@ -871,3 +871,338 @@ is recorded in §10.6 when submitted.
 The corrected revision `d3bbe5a` was submitted as CI run
 **49282238328** (queued at this writing; not polled, per Flowork).
 This addendum changes no code. Status returns to awaiting-evaluation.
+
+## 11. Independent evaluation (2026-12-14) — not-yet
+
+Agent: Hana (independent evaluator)
+Started: 2026-12-14T20:13:00+08:00
+Completed: 2026-12-14T20:38:50+08:00
+
+### 11.0 Jo's prompt (verbatim)
+
+> Perform independent C1 evaluation on `cli-daemon-g1` at `ae36309`, with implementation revision `d3bbe5a`.
+>
+> Read `tasks/2026-12-14-c1-named-configuration-profiles.md`, including Revision 2, approved decisions D1–D7, clarifications C1.1–C1.5 and the verification corrective round.
+>
+> Concentrate on the architectural guarantees.
+>
+> ### Evaluation requirements
+>
+> 1. **Profile isolation:** construct deliberately conflicting legacy settings and named profiles. Verify that named profiles neither inherit nor modify mutable legacy behavioral state. Verify intentional sharing when two frontends select the same profile.
+>
+> 2. **Provider/model association:** verify provider switches, invocation-local overrides, explicit model overrides, removed providers, blocked selections and state-added provider definitions. No unintended endpoint or model substitution.
+>
+> 3. **Prompt composition:** inspect actual provider request bodies across default/named profiles, embedded/daemon execution, editor and `gev -c`. Confirm the user and host layers compose exactly as contracted.
+>
+> 4. **Session binding and turn stability:** change frontend assignments, edit profile contents between turns, delete a bound profile, and supply conflicting explicit profile selections. Test edits during active execution and NEED redispatches. Confirm no mid-turn configuration drift.
+>
+> 5. **Profile management:** verify create/copy/capture/list/show/use/rm, comment preservation, scoped writes, malformed profiles, unknown keys, reserved names, symlink containment and concurrent modifications.
+>
+> 6. **Downgrade and legacy compatibility:** independently verify assignment preservation using pre-C1 binaries or machinery. Compare actual legacy provider requests and normalized logs, distinguishing intentional additive logging fields from behavioral regressions.
+>
+> 7. **Observability:** verify per-turn effective profile records against actual request payloads, especially after profile edits and provider/model changes. Confirm accurate provenance and no additional credential exposure.
+>
+> 8. **Daemon compatibility:** verify actual v7/v8 binaries in both directions, zero provider requests on incompatible asks, safe orderly upgrade and PG6 lifecycle preservation.
+>
+> 9. **Verification integrity:** inspect CI run 49282238328 at `d3bbe5a`. Confirm that the corrected tests preserve their original behavioral assertions and that the protocol-version consolidation did not weaken compatibility coverage.
+>
+> Pay particular attention to failure paths and cross-component consistency. Distinguish independent execution evidence, source inspection, CI evidence and executor-reported results.
+>
+> Capture full test output and actual process exit codes. No output pipelines that obscure failures.
+>
+> Record the independent verdict through Flowork.
+>
+> No production changes, no C2, no BIOS interface, no additional capabilities, no merge into main.
+
+**Verdict: not-yet.** The closed-resolution core is sound where it
+is reached — CLI and daemon isolation, provider/model association,
+prompt composition on the wire, daemon session binding, downgrade
+preservation and per-turn observability all verified independently
+below, and CI at the corrected revision is green with its test
+corrections proven assertion-preserving. But four architectural
+guarantees fail at the edges the brief asked to concentrate on:
+the editor falls back and substitutes instead of refusing (D4),
+editor profile edits do not land at the next turn boundary (D5),
+a scoped write can corrupt a valid hand-written profile while
+reporting success (§2.4/§9.3), profile containment is escapable
+through a symlinked `profiles/` directory (C1.3), and the v7→v8
+orderly upgrade path the diagnostic prescribes cannot be executed
+with the new binary (C1.4). Each blocker below was reproduced by
+independent execution, not inferred from source alone.
+
+Evaluated: branch tip `ae36309` (record-only), implementation
+`d3bbe5a`, pre-C1 base `ad7f5f2`. No production changes were made;
+temporary editor probe tests were appended in the evaluation clone,
+run, and reverted (`git status` clean before this record). No C2,
+no BIOS interface, no merge into main.
+
+### 11.1 Method and evidence classes
+
+- **[independent execution]** Black-box probes against freshly
+  built C1 binaries (`d3bbe5a`) and a pre-C1 binary (`ad7f5f2`),
+  with counting stub providers on distinct localhost endpoints and
+  deliberately conflicting legacy state (selector/pick Beta, legacy
+  prompt, policy `full`, per-provider model overrides) against a
+  named profile (Alpha, profile model, profile prompt, `folded`).
+  CLI/management probe: 60 checks, 50 passed, 10 findings recorded
+  (probe exit 0 by design; failures are findings, listed below).
+  Daemon/session/logging/NEED/v7–v8/downgrade/legacy probe: 40
+  checks, 36 passed (one check miscounted a shared stub; the
+  underlying models/prompts were correct), 4 failures = the C1.4
+  stop refusals in both directions. Editor: three temporary probe
+  tests asserting the contract, cargo exit 101, 0 passed / 3
+  failed, each failure showing the installed config or wire body.
+- **[source inspection]** Read-only traces of profile management,
+  prompt/session/daemon paths, used to explain reproduced defects
+  and to flag latent issues explicitly marked as such.
+- **[CI evidence]** Run 49282238328 inspected via `gh` (below).
+- **[executor-reported]** §10.4–10.6 claims were treated as claims
+  until reproduced; where this evaluation did not reproduce one it
+  says so.
+
+### 11.2 Blockers
+
+**B1 — Editor: missing assigned profile falls back to legacy
+behavior when a state pick exists (D4, §3.4).**
+[execution] Editor assigned profile `ghost` (no file), state pick
+Alpha with a legacy model override. The panel installed a sendable
+config: provider Alpha, model `legacy/override`, prompt `""`,
+policy `view`, `profile_name: "default"`, no selection block.
+D4 requires refusal before dispatch in every host with no fallback.
+[inspection] `ai_load_profile` substitutes the builtin default on
+load error; `ai_apply_provider` then takes the legacy branch and
+its moved-on rule clears the block because the state pick names a
+listed provider. The executor's missing-profile test sets no state
+pick, which is why this was invisible.
+
+**B2 — Editor: named profile naming an undefined provider
+substitutes providers[0] with legacy prompt/policy (D4, §9.2).**
+[execution] Profile `research` names `Ghost`, with its own prompt;
+legacy prompt/policy `full`, state pick Beta. Installed config:
+provider Alpha (first defined), Alpha endpoint/model, **legacy**
+prompt, **legacy** policy `full`, `profile_name: "research"`, no
+block. §9.2: an undefined provider name is a resolution error,
+never a fallthrough; D4 includes this case explicitly. The CLI
+refuses correctly (verified, zero requests); the editor installs a
+sendable config for an endpoint the profile never named, under the
+profile's name. [inspection] Only a blocked-but-listed provider
+reliably refuses in the panel; absent, blocked-absent and
+auth-rejected names take the substitution path.
+
+**B3 — Editor: profile prompt/policy edits never apply at the
+next send (D5, §3.5).**
+[execution] Two real sends through the panel against a recording
+stub: profile prompt v1/policy `view`, then the profile file
+edited to prompt v2/policy `full` between turns. The second wire
+body still carried prompt v1 and the `view` protocol text.
+[inspection] The freshness gate re-reads the bound profile but
+`freshness_change` ignores prompt/policy and the fresh config is
+never adopted on a no-security-change result, so the edit is
+invisible on every subsequent send until reopen. CLI and daemon
+re-resolve correctly (verified); the editor does not. D5: contents
+re-resolve at each turn boundary, in all hosts.
+
+**B4 — Scoped write corrupts a valid profile and reports success
+(§2.4, §9.3).**
+[execution] Hand-written profile with a TOML literal multiline
+prompt containing a `provider = "Gamma"` line, real
+`provider = "Alpha"`, `model = "m1"`. `gev model use Beta`
+reported success; the file afterwards had the **prompt text**
+rewritten to `provider = "Beta"`, the real provider still Alpha,
+and the model line removed. User data corrupted, provider not
+switched, success claimed. [inspection] `scalar_span` tracks only
+`"""` strings, naively; `'''` literal strings are not tracked.
+Related, lesser: quoted keys (`"provider" = …`, valid TOML) make
+scoped writes append a duplicate key and refuse after
+revalidation (fails closed, but a valid profile is unmanageable),
+and a trailing comment on the edited line is deleted, against
+§2.4's only-that-field's-span rule.
+
+**B5 — `profiles/` directory symlink escapes the config root
+(C1.3(b)).**
+[execution] `profiles` symlinked to a directory outside the
+config root: `--profile ext` read the external profile and sent
+with its prompt; `profile create newone` wrote outside the config
+root. [inspection] The canonical-directory check is tautological
+when the directory itself is the symlink, and
+`create_profile_file` has no containment check. C1.3(b) as written
+is partly tautological for the directory case, but the
+clarification's stated intent — symlink/filesystem containment —
+is not met for reads or writes. (A single escaping profile *file*
+symlink is refused correctly; verified.)
+
+**B6 — v7→v8 orderly upgrade cannot be executed with the new
+binary (C1.4).**
+[execution, real binaries both directions] v7 daemon + v8 client:
+ask refuses with zero provider requests and prescribes
+``gev daemon stop``; `gev daemon stop` (v8) then refuses —
+"cannot be shut down over this endpoint; stop its process
+directly" — and the daemon keeps running with its retained
+session. Mirror image for v8 daemon + v7 client. The only orderly
+stop is the *old* binary, which the diagnostic never mentions;
+following the diagnostic literally means killing the process and
+discarding retained sessions/uncollected executions uncounted —
+exactly what C1.4 forbids ("an upgrade must use that path… never
+a kill"). §10.5 recorded this same behavior but framed it as the
+verified transition; against C1.4's text it is not. Corrective
+shape is Jo's call (cross-version stop, or a diagnostic that
+names the old-binary stop), but as contracted it fails.
+
+### 11.3 What passed (independent execution unless noted)
+
+- **Isolation (§9.2):** assigned named profile resolved Alpha/
+  profile model/profile prompt against conflicting legacy state,
+  Beta endpoint zero requests, `ai.toml`/`state.toml` byte-unchanged
+  by asks; empty named profile used intrinsic defaults (first
+  provider, its definition model, empty prompt) with no legacy
+  inheritance; default profile preserved legacy pick/override and
+  the CLI `""` wire pin. Same profile assigned to both frontends;
+  scoped CLI write visible as the profile's change.
+- **Provider/model association (C1.1):** `--provider Beta` under
+  the profile used Beta's definition model, never the profile or
+  legacy model; explicit `--model` won and persisted nothing;
+  `--model` alone bound to the profile provider; state-added
+  provider definition resolved under a named profile; unknown
+  override, undefined profile provider, blocked profile provider,
+  auth-rejected and blocked-absent providers all refused with zero
+  requests (CLI); `--provider` rescued a *blocked* profile
+  provider. Provider switch via scoped write cleared the previous
+  model; state bytes unchanged; comments elsewhere preserved.
+- **Prompt composition (§9.4):** wire bodies inspected — CLI/named
+  profile prompt verbatim, CLI/default `""`, `gev -c` command
+  prompt alone under both regimes, daemon byte-identical to
+  embedded for named profile (name-only on the wire by
+  construction [inspection]), editor composition engine-side
+  [inspection] with the B3 freshness defect on edits.
+- **Session binding/turn stability (D5, C1.1–C1.5):** daemon
+  session bound to `research`; assignment changed to `other` and
+  profile edited between turns — resume stayed bound, new
+  model/prompt applied next turn; explicit same `--profile` ok;
+  conflicting `--profile` refused naming both, zero requests;
+  bound profile deleted → refuse, zero requests, no fallback;
+  recreated → resumes with new contents. Detach under named
+  profile worked. Mid-turn edit during a gated NEED turn:
+  redispatch kept old provider/model/prompt; edit applied next
+  invocation. Plain daemon ask used daemon-side assignment.
+- **Management:** list/create/copy/show/use/rm basics; create
+  existing/`default`/reserved refusals; capture `--from-effective`
+  wrote resolved values with the C1.2 disclosure and stayed frozen
+  after later legacy edits; copy preserved comments; removing an
+  assigned profile warned, next ask refused with no silent
+  reassignment; list surfaced a malformed file; invalid names
+  (`con`, `COM1`, `../x`, `a/b`, `Upper`, `-lead`, 65 chars)
+  refused; malformed profiles (unknown key, model-without-provider,
+  wrong type, bad policy, bad TOML, credential-shaped key) refused
+  zero requests; 12 parallel scoped writes all exited 0 with a
+  consistent final provider/model pair.
+- **Downgrade/legacy (D2):** C1 wrote assignments; pre-C1 binary
+  asked with legacy behavior, its `model use` write preserved
+  `profile_cli`/`profile_editor`, and C1 afterwards resolved the
+  assignment intact. Pre-C1 vs C1 embedded request bodies identical
+  with no profiles; normalized logs equal modulo the additive
+  `profile`/`profile_source`/`effective` fields and variable
+  ids/timestamps — additive logging, no behavioral regression.
+- **Observability (§9.5):** `turn_start.effective` present per
+  turn; layer-1 SHA-256 tracked profile edits v1→v2→v3 exactly;
+  no prompt text in `turn_start`; `session_start` carried
+  `profile`/`profile_source`; no credential material in events.
+  (`session_start` still carries the pre-existing
+  `system_prompt_extra` text — legacy behavior, not new exposure.)
+- **Daemon lifecycle:** v8 start/status/stop orderly, stop counted
+  discarded retained session; incompatible asks zero provider
+  requests both directions; status diagnosed incompatibility.
+  Same-version PG6 lifecycle untouched [inspection + execution].
+- **CI / verification integrity [CI evidence + inspection]:** run
+  49282238328 at exact head `d3bbe5a`, attempt 1, completed
+  success, 12/12 jobs (test/installer/lifecycle ×
+  ubuntu/windows/macos-15/macos-15-intel), no failures or job
+  skips. `ae36309` differs only in task-file lines, so the run
+  covers the evaluated code. The correction diff touches no
+  production code; assertion preservation proven, not sampled
+  (tests 60→60, `assert!` 170→170, `assert_eq!` 268→268, harness
+  `check(` 28→28; substituting the constant back reproduces the
+  pre-correction test file byte-for-byte). Deliberate stale v3/v5
+  fixtures untouched with zero-request assertions intact; the
+  protocol-version consolidation did not weaken coverage (there
+  was never an in-tree v7 pin). Caveat: real-binary v7↔v8
+  interoperability is not CI-covered — §11.2/B6 is this
+  evaluation's own execution evidence for it. §10.5's site
+  enumeration is slightly off (raw-frame count, two
+  metadata-fixture sites omitted); stale protocol comments remain.
+  Neither is behavioral.
+- **Local suites** (full output to files, cargo's own exit codes,
+  no display pipelines): gev-ai exit 0 — lib 306, ai_client 12,
+  ai_host_proof 5, ai_real_provider 2, ai_session 9, ai_stored 3,
+  c1_downgrade_gate 1. gev-cli exit 0 — bin 160 passed / 2 ignored,
+  cli_ask 11, cli_command 13, cli_delegate 27, cli_pipes 60, plus
+  4/1/3. gev-editor exit 0 — lib 604 plus integration 7/5/2/9/2.
+  rrg root exit 0 — 195 + 46 + 9 + 3 + 4 + 2. Counts match
+  §10.5's corrected numbers. One environment note: with TMPDIR
+  under the home directory the gev-ai suite fails exactly one
+  pre-existing test
+  (`gevcard::tests::foreign_owner_and_denied_directory_as_nobody`,
+  `setpriv: Permission denied` — `nobody` cannot traverse the
+  home directory); with the default TMPDIR the suite is fully
+  green. That failure is environmental, not C1.
+
+### 11.4 Non-blocking findings and residuals
+
+- `--profile ""` silently falls through to the assignment and
+  sends; `--profile " research "` is trimmed and accepted.
+  §2.2: no trimming beyond rejecting surrounding whitespace.
+  Explicit selection silently ignored (uses the assigned profile,
+  so impact is bounded).
+- `--provider` does not rescue a profile naming an *undefined*
+  provider (base resolution errors first), though it rescues a
+  blocked one. D4 vs §3.3 override-supremacy wording is ambiguous;
+  recorded for Jo's ruling, not counted a blocker.
+- `profile copy default <new>` refuses, though §9.6 specifies copy
+  from the pseudo-source `default` as capture. `create --from
+  default` and `--from-effective` provide the function.
+- `create --from <empty-profile>` writes `provider = ""` /
+  `model = ""` under a header claiming a frozen snapshot; the
+  result still resolves dynamically to the first defined provider.
+  Capture honesty (C1.2) gap for the `--from` path.
+- `gev model list` marks the legacy pick and legacy override even
+  when a named profile is assigned — cross-component
+  observability inconsistency; `profile show` itself is accurate
+  for the cases probed.
+- Escaping-symlink profile is listed malformed and refused, but
+  `profile rm` also refuses it, leaving no management route to
+  remove it. `con.toml`/`default.toml` files are silently unlisted
+  rather than surfaced as malformed (§3.4 enumeration).
+- [inspection, not reproduced] Provider-add activation writes the
+  global legacy selection (`SetAiProvider`) and clears all removal
+  blocks even under a named profile; neither CLI nor editor add
+  scopes activation to the profile, so "added and selected" is
+  false for the next named ask and legacy state moves (§9.3).
+  Interactive-only surface; classify with B1–B3's corrective round.
+- [inspection] Block-lift on selection is non-atomic (whole-list
+  write from a stale slice before the profile write); model-pick
+  association decisions are made from a load outside the profile
+  lock; `remove_profile` takes no lock, so a concurrent update can
+  resurrect a removed profile. The 12-way parallel probe did not
+  hit these windows; they are race-shaped, not observed.
+- [inspection] Omitted-provider profiles: the model-pick flow does
+  not persist the pick into the profile (§9.2 promises it writes
+  the pick), and explicit `--profile` disables the pick flow.
+- [inspection] Editor bound panel session can be switched by an
+  assignment change on reopen/re-resolve paths (C1.5), and
+  session-only panel selections announce a switch the next send's
+  gate then refuses and reverts. Not independently reproduced;
+  B1–B3 already fail the editor contract.
+- [inspection] Latent: daemon host-prompt kind is inferred from
+  prompt emptiness, so a future non-empty CLI ask prompt would
+  silently drop layer 1 in daemon mode only and mislabel log
+  provenance; turn stability is host discipline (NEED dispatch
+  re-clones `self.config`), verified behaviorally above but not
+  structural; embedded-CLI freshness errors can misattribute a
+  profile deletion as a provider-gone error; `turn_start` hashes
+  layer 1 even where it is not applied (default CLI, `-c`), which
+  overclaims "effective" though host kind makes it inferable.
+
+### 11.5 Status
+
+Status: **awaiting Jo's acceptance** (independent verdict:
+not-yet; blockers B1–B6 above). No production changes, no C2, no
+BIOS interface, no additional capabilities, no merge into main.
