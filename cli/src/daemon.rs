@@ -1600,7 +1600,7 @@ fn daemon_stop() -> i32 {
         }
         DaemonQuery::Incompatible => {
             eprintln!(
-                "gev: daemon stop: the running daemon speaks a different protocol, and this gev cannot shut it down. Stop it with the gev version that started it (that version's `gev daemon stop` matches the running protocol), then run this gev; nothing was stopped"
+                "gev: daemon stop: the running daemon is protocol-incompatible with this gev and cannot be shut down by it. Stop it with the gev version that started it (that version's `gev daemon stop` matches the running protocol), then run this gev; nothing was stopped"
             );
             return 1;
         }
