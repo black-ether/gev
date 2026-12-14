@@ -381,6 +381,13 @@ pub struct AiConfig {
     /// The initial-context policy (see `ContextPolicy`):
     /// resolved from `ai.toml`'s `context_policy` key.
     pub context_policy: ContextPolicy,
+    /// The profile this config was resolved under
+    /// (C1): `default` for the built-in legacy regime,
+    /// or the named profile's name. Carried for session
+    /// binding, the freshness gate's identity check and
+    /// the research log — it is an identity, not a
+    /// security field.
+    pub profile_name: String,
     /// Set when this config is the blocked stand-in
     /// for a rejected selected provider (see
     /// `SelectionBlock`): the endpoint fields are
@@ -400,6 +407,7 @@ impl Default for AiConfig {
             credential: DEFAULT_CREDENTIAL.to_string(),
             system_prompt_extra: String::new(),
             context_policy: ContextPolicy::default(),
+            profile_name: "default".to_string(),
             selection_block: None,
         }
     }
@@ -1023,6 +1031,7 @@ pub fn config_for(
         credential: provider.credential.clone(),
         system_prompt_extra: system_prompt_extra.to_string(),
         context_policy,
+        profile_name: "default".to_string(),
         selection_block: None,
     }
 }
@@ -1050,6 +1059,7 @@ pub fn blocked_config(
         credential: String::new(),
         system_prompt_extra: system_prompt_extra.to_string(),
         context_policy,
+        profile_name: "default".to_string(),
         selection_block: Some(block.clone()),
     }
 }
@@ -1064,6 +1074,15 @@ pub fn blocked_config(
 /// under the stale ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FreshnessChange {
+    /// The profile identity the config was resolved
+    /// under changed (C1): the assignment or binding
+    /// moved to a different profile between resolution
+    /// and dispatch. Identity only — a profile's
+    /// *contents* changing is caught by the fields
+    /// below when it moves anything security-relevant,
+    /// and prompt/policy contents are deliberately not
+    /// compared, as before.
+    ProfileChanged,
     /// A removal block now covers the selected
     /// provider (it was removed by another process,
     /// or its definition is now rejected): the fresh
@@ -1120,6 +1139,9 @@ pub enum FreshnessChange {
 /// for the NEXT turn — never adopted silently for
 /// the turn that detected them.
 pub fn freshness_change(installed: &AiConfig, fresh: &AiConfig) -> Option<FreshnessChange> {
+    if fresh.profile_name != installed.profile_name {
+        return Some(FreshnessChange::ProfileChanged);
+    }
     if fresh.selection_block != installed.selection_block {
         return Some(if fresh.selection_block.is_some() {
             FreshnessChange::ProviderBlocked
@@ -5610,6 +5632,7 @@ credential = "cred-c"
             credential: "alpha-main".to_string(),
             system_prompt_extra: String::new(),
             context_policy: ContextPolicy::Full,
+            profile_name: "default".to_string(),
             selection_block: None,
         };
         assert_eq!(freshness_change(&installed, &installed.clone()), None);

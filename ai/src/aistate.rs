@@ -157,6 +157,12 @@ pub struct AiSlice {
     /// Selection blocks set by provider removals
     /// (A6f-3): see [`BlockedSelection`].
     pub blocked: Vec<BlockedSelection>,
+    /// The CLI frontend's remembered profile
+    /// assignment (C1, D2): a profile NAME only.
+    pub profile_cli: Option<String>,
+    /// The editor frontend's remembered profile
+    /// assignment (C1, D2): a profile NAME only.
+    pub profile_editor: Option<String>,
 }
 
 impl AiSlice {
@@ -167,6 +173,8 @@ impl AiSlice {
             && self.models.is_empty()
             && self.providers.is_empty()
             && self.blocked.is_empty()
+            && self.profile_cli.is_none()
+            && self.profile_editor.is_none()
     }
 
     /// The remembered model override for a provider.
@@ -266,16 +274,20 @@ pub fn parse_ai(text: &str) -> AiSlice {
 /// load composes this owner's read over the
 /// document it parsed (A7d).
 pub fn parse_ai_value(doc: &toml::Value) -> AiSlice {
-    AiSlice {
-        provider: doc
-            .get("ai_provider")
+    let name_field = |key: &str| {
+        doc.get(key)
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string),
+            .map(str::to_string)
+    };
+    AiSlice {
+        provider: name_field("ai_provider"),
         models: parse_ai_models(doc.get("ai_models")),
         providers: parse_ai_providers(doc.get("ai_providers")),
         blocked: parse_ai_blocked(doc.get("ai_blocked")),
+        profile_cli: name_field("profile_cli"),
+        profile_editor: name_field("profile_editor"),
     }
 }
 
@@ -428,6 +440,16 @@ pub enum AiStateOp {
     /// it changes what a *name* may send to,
     /// never what a provider is.
     SetAiBlocked(Vec<BlockedSelection>),
+    /// Set (or, with `None`, clear) one frontend's
+    /// remembered profile assignment (C1, D2). A
+    /// routing record, not a behavioral selection:
+    /// it names which profile a frontend resolves
+    /// under, and changes no existing session's
+    /// binding.
+    SetProfileAssignment {
+        frontend: crate::profile::Frontend,
+        name: Option<String>,
+    },
 }
 
 impl AiStateOp {
@@ -440,6 +462,10 @@ impl AiStateOp {
             }
             AiStateOp::SetAiProviders(providers) => ai.providers = providers.clone(),
             AiStateOp::SetAiBlocked(blocked) => ai.blocked = blocked.clone(),
+            AiStateOp::SetProfileAssignment { frontend, name } => match frontend {
+                crate::profile::Frontend::Cli => ai.profile_cli = name.clone(),
+                crate::profile::Frontend::Editor => ai.profile_editor = name.clone(),
+            },
         }
     }
 
@@ -483,8 +509,14 @@ fn render_entry_table_fragment(key: &str, value: &toml::Value) -> String {
 }
 
 impl StateContents for AiSlice {
-    const KNOWN_KEYS: &'static [&'static str] =
-        &["ai_provider", "ai_models", "ai_providers", "ai_blocked"];
+    const KNOWN_KEYS: &'static [&'static str] = &[
+        "ai_provider",
+        "ai_models",
+        "ai_providers",
+        "ai_blocked",
+        "profile_cli",
+        "profile_editor",
+    ];
 
     fn parse_doc(doc: &toml::Value) -> Self {
         parse_ai_value(doc)
@@ -514,6 +546,18 @@ impl StateContents for AiSlice {
             text.push_str(&format!(
                 "ai_provider = {}\n",
                 statefile::basic_string(provider)
+            ));
+        }
+        if let Some(name) = &ai.profile_cli {
+            text.push_str(&format!(
+                "profile_cli = {}\n",
+                statefile::basic_string(name)
+            ));
+        }
+        if let Some(name) = &ai.profile_editor {
+            text.push_str(&format!(
+                "profile_editor = {}\n",
+                statefile::basic_string(name)
             ));
         }
         text.push_str(&statefile::render_fragment(

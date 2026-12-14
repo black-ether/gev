@@ -315,6 +315,12 @@ impl Model {
                 AiStateOp::SetAiBlocked(blocked) => {
                     known.blocked = blocked.clone()
                 }
+                AiStateOp::SetProfileAssignment { frontend, name } => match frontend {
+                    gev_ai::profile::Frontend::Cli => known.profile_cli = name.clone(),
+                    gev_ai::profile::Frontend::Editor => {
+                        known.profile_editor = name.clone()
+                    }
+                },
             }
         }
         self.state_ai_known = Some(known);

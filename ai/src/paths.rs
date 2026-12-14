@@ -128,6 +128,24 @@ pub fn state_path_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf
 /// `<home>/.config/gev/gevcard.toml` — beside
 /// the other configuration files, under the
 /// same home resolution (A6e-E1).
+/// The profiles directory under a given environment
+/// lookup (C1): `<config root>/profiles` — one TOML
+/// file per named profile.
+pub fn profiles_dir_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    config_dir_with(get).map(|dir| dir.join("profiles"))
+}
+
+/// One profile file's path under a given environment
+/// lookup. The name is NOT validated here — validation
+/// and containment live in `crate::profile`, which
+/// every caller loading a profile goes through.
+pub fn profile_path_with(
+    get: &dyn Fn(&str) -> Option<OsString>,
+    name: &str,
+) -> Option<PathBuf> {
+    profiles_dir_with(get).map(|dir| dir.join(format!("{name}.toml")))
+}
+
 pub fn gevcard_path_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     config_file_path_with(get, "gevcard.toml")
 }

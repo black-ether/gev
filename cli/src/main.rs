@@ -5045,6 +5045,10 @@ fn freshness_change_text(
 ) -> String {
     use gev_ai::client::FreshnessChange;
     match change {
+        FreshnessChange::ProfileChanged => format!(
+            "the active profile changed (now '{}'); nothing was sent",
+            fresh.profile_name
+        ),
         FreshnessChange::ProviderBlocked => format!(
             "the selected provider '{}' was removed or is now blocked",
             installed.provider_name

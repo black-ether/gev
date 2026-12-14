@@ -4098,6 +4098,7 @@ fn ai_test_config(base_url: &str) -> ai::AiConfig {
         credential: String::new(),
         system_prompt_extra: String::new(),
         context_policy: ai::ContextPolicy::Full,
+        profile_name: "default".to_string(),
         selection_block: None,
     }
 }

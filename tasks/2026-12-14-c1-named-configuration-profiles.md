@@ -615,3 +615,66 @@ Protocol v8 and daemon-authoritative resolution of the profile name are **approv
 - How: re-inspection of `ai/src/session.rs` (`dispatch_with`, host-prompt replacement semantics), `cli/src/session_driver.rs`, `cli/src/main.rs` (CLI/`-c` prompts), `tui/src/app/ai_panel.rs` (no host prompt — `set_config` only), and `ai/src/ailog.rs` (`turn_start`'s current fields)
 - Left over: D6 and D7 are decided by Ether and flagged for Jojo's review in §9.7; production implementation awaits Jojo's go after independent review of this document
 - Binary size: n/a (no code changed)
+
+---
+
+## 10. Implementation — approval and contract clarifications
+
+Implementation started: 2026-12-14T18:48:54+08:00 (Ether)
+
+### 10.0 Jojo's approval prompt (verbatim, appended per Flowork)
+
+> Revision 2 at `582fb39` is approved. D1–D7 and protocol v8 are accepted. Proceed with C1 implementation through Flowork.
+>
+> The two-regime model, profile-scoped writes, system-prompt composition, per-turn effective configuration logging and retained-session identity binding are approved.
+>
+> Before production changes, record these additional contract clarifications:
+>
+> 1. Provider/model association: require an explicit provider when a named profile specifies a model. Switching providers, including invocation-local --provider overrides, must not accidentally carry the previous provider's model into the new selection. Preserve explicit --model override behavior.
+> 2. Effective capture: distinguish resolved configuration values from actual wire behavior. The legacy CLI ignores system_prompt_extra, whereas named profiles apply it. Capture operations must preserve the source host's effective user-prompt contribution or explicitly disclose the behavioral difference. Do not overclaim equivalence.
+> 3. Profile containment: account for symlinks, filesystem containment and Windows reserved device names in addition to the existing filename grammar.
+> 4. Protocol upgrade: verify and document safe v7-to-v8 daemon transition, including incompatible-daemon diagnostics and orderly shutdown without silent state loss.
+> 5. Session binding: once bound, an existing session must not be switched or refused merely because a frontend's default assignment changed. Explicit conflicting profile selection remains a refusal. Profile content is stable throughout an active turn, including NEED redispatches.
+>
+> Execute the downgrade round-trip test before committing to assignment storage in state.toml. If it fails, stop that portion and record the revised storage decision.
+>
+> Implement C1 in reviewable stages:
+>
+> - Shared profile schema, validation, resolution and persistence.
+> - Profile management and CLI selection.
+> - System-prompt composition and editor integration.
+> - Daemon v8 integration and retained-session binding.
+> - Per-turn observability and compatibility verification.
+>
+> Commit each major implementation stage separately.
+>
+> Preserve existing behavior when no named profile is selected. Verify the regime-separation, scoped-write, composition, session-binding, capture and protocol-compatibility matrices in the assessment.
+>
+> Run local verification, submit cross-platform CI without polling, and stop at awaiting-evaluation.
+>
+> No C2 NEED toggle, BIOS interface, native tools, shell execution, PG7–PG10, gevh integration or merge into main.
+
+### 10.1 Clarifications recorded as contracts (C1.1–C1.5)
+
+- **C1.1 Provider/model association** (supersedes §9.2's "model alone is valid" note): a named profile that sets `model` MUST set `provider`; `model` without `provider` is a validation error naming the rule. The profile's `model` is bound to the profile's `provider` only: any provider switch — a scoped selection write, or an invocation-local `--provider` naming a different provider — resolves the new provider's model from *its own definition default* (Regime B) and never from the profile's model or the previous provider's model. An explicit `--model` always wins for that invocation and persists nothing. Under Regime A, existing A8f semantics are preserved unchanged (a `--provider` override applies that provider's remembered state override, as today).
+- **C1.2 Capture honesty**: capture (`--from-effective`) records *resolved configuration values*. Resolved values are not wire behavior: under Regime A the CLI's wire user-prompt contribution is empty (the legacy pin, §9.4) even when `ai.toml` carries a `system_prompt_extra`, while a named profile applies its captured value in both hosts. Capture therefore (a) writes the resolved `system_prompt_extra` value, and (b) when that value is non-empty and the capture source is the CLI under Regime A, prints an explicit disclosure that the named profile will apply this prompt in the CLI where the default profile does not, and writes the same note as a comment in the generated profile file. No capture output may claim the captured profile behaves identically to its source.
+- **C1.3 Containment, extended**: in addition to the §2.2 grammar — (a) Windows reserved device names are invalid profile names, case-insensitively: `con`, `prn`, `aux`, `nul`, `com1`–`com9`, `lpt1`–`lpt9` (the grammar admits these spellings, so they need an explicit check); (b) symlink containment: a profile file (or the `profiles/` directory itself) that is a symlink is followed only if its canonical target remains inside the canonical profiles directory; a target escaping it makes the profile unreachable-by-name and excluded from enumeration, reported as malformed if explicitly named; (c) the joined-path parent check from §2.2 remains.
+- **C1.4 v7→v8 transition**: documented in §10.4 and in `cli/src/daemon.rs`'s protocol notes. A running v7 daemon and a v8 client refuse each other cleanly (admission version check and request-frame check, zero provider requests); diagnostics must name the incompatibility and the remedy (restart the daemon). Orderly shutdown is the PG6 path: `gev daemon stop` refuses while an execution is active and otherwise discards retained sessions/uncollected executions *explicitly, by count* — an upgrade must use that path (stop, then start with the new binary), never a kill, so no retained state is lost silently; state that cannot survive a daemon restart (in-memory retained sessions) is exactly the state the stop output counts.
+- **C1.5 Session binding, strengthened**: a bound session is never switched *and never refused* merely because a frontend's assignment changed after binding — the binding, not the current assignment, governs every resume. Only an explicit per-invocation profile selection conflicting with the binding refuses (D5). Profile contents are stable for the whole of an active turn: the turn's resolved config snapshot is the one installed at turn start, and NEED/cap redispatches inside the turn dispatch from that same snapshot (the engine's existing `Session` discipline — `dispatch`/`dispatch_with` clone `self.config` — verified, not assumed, by a test in stage 4).
+
+### 10.2 Downgrade round-trip gate (D2) — executed before assignment storage
+
+Gate: a `state.toml` written by the C1 build (carrying the new assignment keys) must survive being read and rewritten by the **pre-C1** machinery without losing them. Executed against the pristine pre-C1 tree (`582fb39`) before any production change, using only the pre-C1 public API: a state file containing `profile_cli`/`profile_editor` scalar keys is loaded and rewritten through the pre-C1 `aistate::transact_state` (an AI-owner write) — the pre-C1 AI owner does not own those keys, so this exercises exactly the unknown-scalar preservation a downgrade depends on. Result recorded in §10.3 as the gate runs; if it fails, assignment storage stops and the revised decision is recorded here instead.
+
+### 10.3 Implementation checklist
+
+- [x] Downgrade round-trip gate (D2) — pre-C1 machinery, result recorded
+  - Where: `ai/tests/c1_downgrade_gate.rs` (written against the pre-C1 public API only, run on the pristine `582fb39` tree before any production change)
+  - Evidence: `cargo test --test c1_downgrade_gate` — 1 passed. A pre-C1 AI-owner write (`SetAiProvider`) over a state file carrying `profile_cli = "research"` / `profile_editor = "default"` preserved both keys (the pre-C1 owner's unknown-scalar carriage, `statefile.rs` amendment 4), plus its own and the viewer's keys. The viewer owner uses the same `ParsedFile` unknown preservation (`tui/src/state.rs` carries `ai_provider` as an unknown explicitly). **Gate PASSES: assignment storage in `state.toml` is committed to (D2 stands).**
+- [ ] Stage 1 — gev-ai: profile schema/validation (incl. C1.1, C1.3), two-regime resolution, persistence, assignments in state.toml, paths helpers
+- [ ] Stage 2 — CLI: `gev profile` management (incl. capture + C1.2 disclosure), `--profile` selection, profile-scoped selection writes
+- [ ] Stage 3 — System-prompt composition (gev-ai) + editor integration (profile resolution, scoped panel writes)
+- [ ] Stage 4 — Daemon protocol v8, profile-name resolution, retained-session/detached binding (C1.4, C1.5)
+- [ ] Stage 5 — Per-turn `turn_start` effective record; compatibility matrices verified; MAP.md updated
+- [ ] Local verification (all suites), CI submitted without polling, stop at awaiting-evaluation
+

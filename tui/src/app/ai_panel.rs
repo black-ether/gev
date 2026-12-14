@@ -1681,7 +1681,8 @@ impl Model {
                 // truth for both.
                 AiStateOp::SetAiBlocked(_)
                 | AiStateOp::RemoveAiModel { .. }
-                | AiStateOp::SetAiProviders(_) => {}
+                | AiStateOp::SetAiProviders(_)
+                | AiStateOp::SetProfileAssignment { .. } => {}
             }
         }
         // Step 3: adopt fresh as known and working.
@@ -2980,6 +2981,10 @@ impl Model {
             return true;
         };
         let what = match change {
+            ai::FreshnessChange::ProfileChanged => format!(
+                "The active profile changed (now '{}'). Nothing was sent; ask again to use the new profile.",
+                fresh_cfg.profile_name
+            ),
             ai::FreshnessChange::ProviderBlocked => format!(
                 "the selected provider \"{}\" was removed or is now blocked",
                 installed.provider_name

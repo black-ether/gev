@@ -277,7 +277,14 @@ impl<S> ParsedFile<S> {
 /// rewrite by either owner keeps the file's head
 /// in the same shape (the historical writer's
 /// order, unchanged).
-pub const SCALAR_ORDER: [&str; 4] = ["preset", "compact", "comments", "ai_provider"];
+pub const SCALAR_ORDER: [&str; 6] = [
+    "preset",
+    "compact",
+    "comments",
+    "ai_provider",
+    "profile_cli",
+    "profile_editor",
+];
 
 /// Parse state text for a transaction, in the
 /// view of the owner whose contents type is `S`.
