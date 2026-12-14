@@ -1615,6 +1615,68 @@ fn daemon_persistent_session_resumes_with_history_and_closes() {
     assert_eq!(stub.dropped(), 0);
 }
 
+/// C1 (D5/C1.5): a retained session binds the profile
+/// it was created under. Changing the frontend's
+/// assignment afterwards neither switches nor refuses
+/// the session — the resumed turn still resolves under
+/// the bound profile (its prompt layer is on the
+/// wire) — while an explicit conflicting --profile on
+/// the resume refuses, naming both, with no provider
+/// request.
+#[test]
+fn c1_daemon_session_binds_its_profile() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("c1-daemon-binding", &stub, "auth = \"none\"");
+    let profiles = home.home.join(".config").join("gev").join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("research.toml"),
+        "provider = \"Fixture\"\nsystem_prompt_extra = \"research layer\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        profiles.join("other.toml"),
+        "provider = \"Fixture\"\nsystem_prompt_extra = \"other layer\"\n",
+    )
+    .unwrap();
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let created = home.run(&["--session", "new", "--profile", "research", "first question"]);
+    assert_eq!(created.status.code(), Some(0), "{}", stderr(&created));
+    let id = stderr(&created)
+        .lines()
+        .find_map(|line| line.strip_prefix("gev: session "))
+        .expect("the daemon-issued session id is printed to stderr")
+        .trim()
+        .to_string();
+    let bodies = stub.bodies();
+    assert!(
+        bodies[0].contains("research layer"),
+        "the creating turn ran under the profile: {}",
+        bodies[0]
+    );
+    // The frontend's assignment changes after creation.
+    std::fs::write(home.state(), "profile_cli = \"other\"\n").unwrap();
+    let resumed = home.run(&["--session", &id, "second question"]);
+    assert_eq!(resumed.status.code(), Some(0), "{}", stderr(&resumed));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(
+        bodies[1].contains("research layer") && !bodies[1].contains("other layer"),
+        "the resumed turn stayed bound to its creation profile: {}",
+        bodies[1]
+    );
+    // An explicit conflicting selection refuses.
+    let conflict = home.run(&["--session", &id, "--profile", "other", "third question"]);
+    assert_eq!(conflict.status.code(), Some(1), "{}", stderr(&conflict));
+    let err = stderr(&conflict);
+    assert!(
+        err.contains("bound to profile 'research'") && err.contains("'other'"),
+        "the refusal names both profiles: {err}"
+    );
+    assert_eq!(stub.bodies().len(), 2, "no provider request for the refused resume");
+    assert_eq!(stub.dropped(), 0);
+}
+
 /// PG4: retained sessions are isolated — a resume
 /// observes only its own session's history.
 #[test]

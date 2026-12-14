@@ -189,7 +189,7 @@
 //!   ending (EOF, write error, client death) merely
 //!   detaches that consumer; the turn runs to
 //!   completion. Cancellation happens only through the
-//!   explicit operation: a `{ "version": 7,
+//!   explicit operation: a `{ "version": 8,
 //!   "cancel_turn": "<turn_id>" }` frame on the
 //!   control endpoint (below), answered
 //!   `{ "cancel_requested": "<turn_id>" }`, which sets
@@ -204,7 +204,7 @@
 //!   observed mid-drive does.
 //! - **Reattachment and replay.** A detached
 //!   execution's events are sequenced per execution
-//!   and buffered in order. A `{ "version": 7,
+//!   and buffered in order. A `{ "version": 8,
 //!   "attach": { "turn_id": …, "after_sequence": n } }`
 //!   frame on the control endpoint attaches a new
 //!   consumer: buffered events after `n` replay in
@@ -231,7 +231,7 @@
 //!   a subsequent consumer.
 //! - **Collection and expiry.** A completed record is
 //!   collected only on an explicit collection
-//!   acknowledgement — a `{ "version": 7,
+//!   acknowledgement — a `{ "version": 8,
 //!   "collect": "<turn_id>" }` frame the consumer sends
 //!   on its own connection after receiving `Released`
 //!   and deciding the outcome from `Finished` — never
@@ -291,14 +291,14 @@
 //!   daemon already answering for the root is a
 //!   duplicate refusal, and a child that exits first
 //!   is a startup failure reported with the log tail.
-//! - **Status.** A `{ "version": 7, "daemon_status":
+//! - **Status.** A `{ "version": 8, "daemon_status":
 //!   true }` control frame, answered with pid,
 //!   instance, uptime (daemon-measured), protocol
 //!   version, config root and whether the execution
 //!   permit is occupied — served on the never-Busy
 //!   control endpoint, so status works during an
 //!   execution. No session/execution listings.
-//! - **Shutdown.** A `{ "version": 7,
+//! - **Shutdown.** A `{ "version": 8,
 //!   "daemon_shutdown": true }` control frame. While
 //!   an execution holds the permit it REFUSES —
 //!   an active execution is never terminated by a
@@ -367,7 +367,28 @@ use crate::{Selection, Turn};
 /// the request's `detach` field and the control
 /// endpoint's attach / cancel-turn frames (PG5
 /// detached execution), with the same refusal story.
-const VERSION: u16 = 7;
+/// 7 was PG6's daemon lifecycle (no frame changes).
+/// 8 adds the request selection's optional `profile`
+/// name (C1): the daemon resolves the named profile
+/// under its own configuration authority — the name
+/// is all that crosses the wire; a profile's layer-1
+/// prompt text never does — and a retained session
+/// binds the profile identity it was created under.
+///
+/// v7-to-v8 transition (C1.4): a v7 daemon and a v8
+/// client refuse each other at admission and at the
+/// request-frame check, with zero provider requests;
+/// the refusal names the incompatibility. Upgrading
+/// is orderly shutdown, never a kill: `gev daemon
+/// stop` refuses while an execution is active and
+/// otherwise discards retained sessions and
+/// uncollected executions explicitly, by count, so
+/// nothing is lost silently — in-memory retained
+/// sessions and uncollected executions are exactly
+/// what the stop output counts, and by design they
+/// do not survive a restart. Stop the old daemon,
+/// then the new binary starts its own.
+const VERSION: u16 = 8;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSY: &str = "the AI daemon is busy with another session";
@@ -450,6 +471,13 @@ impl SessionSel {
 struct RetainedSession {
     session: Session,
     last_used: Instant,
+    /// The C1 profile identity this session is bound
+    /// to (D5/C1.5): fixed at creation from the
+    /// resolved config. A resume resolves under this
+    /// profile whatever the frontend's current
+    /// assignment says; only an explicit conflicting
+    /// per-invocation profile selection refuses.
+    profile_name: String,
 }
 
 impl RetainedSession {
@@ -1694,7 +1722,13 @@ fn ask_over_ipc(
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     match read_frame(&mut stream)? {
         Admission::Ready { version: VERSION } => {}
-        Admission::Ready { .. } => return Err(invalid("incompatible AI daemon protocol version")),
+        Admission::Ready { .. } => {
+            return Err(invalid(
+                "incompatible AI daemon protocol version — the running daemon speaks a \
+                 different protocol than this gev. Restart it to upgrade: `gev daemon stop`, \
+                 then ask again (a stop counts and names any retained sessions it discards)",
+            ))
+        }
         Admission::Busy => return Err(io::Error::new(io::ErrorKind::WouldBlock, BUSY)),
     }
     let logging = LogSetting::resolve(log, log_dir).unwrap_or_else(|error| {
@@ -1855,7 +1889,13 @@ fn close_session_over_ipc(id: &str) -> io::Result<()> {
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     match read_frame(&mut stream)? {
         Admission::Ready { version: VERSION } => {}
-        Admission::Ready { .. } => return Err(invalid("incompatible AI daemon protocol version")),
+        Admission::Ready { .. } => {
+            return Err(invalid(
+                "incompatible AI daemon protocol version — the running daemon speaks a \
+                 different protocol than this gev. Restart it to upgrade: `gev daemon stop`, \
+                 then ask again (a stop counts and names any retained sessions it discards)",
+            ))
+        }
         Admission::Busy => return Err(io::Error::new(io::ErrorKind::WouldBlock, BUSY)),
     }
     write_frame(
@@ -2858,11 +2898,16 @@ fn serve_detached(
                 _ => {
                     let session = driver.into_session();
                     let key = session.id().to_string();
+                    let profile_name = session
+                        .config()
+                        .map(|c| c.profile_name.clone())
+                        .unwrap_or_else(|| gev_ai::profile::DEFAULT_PROFILE.to_string());
                     store.lock().unwrap().insert(
                         key,
                         RetainedSession {
                             session,
                             last_used: Instant::now(),
+                            profile_name,
                         },
                     );
                 }
@@ -2919,7 +2964,7 @@ fn serve_client(
     if let Some(id) = value.get("close_session") {
         return close_retained(&mut stream, store, ttl, id, permit);
     }
-    let request: Request = match serde_json::from_value(value) {
+    let mut request: Request = match serde_json::from_value(value) {
         Ok(request) => request,
         Err(error) => {
             return refuse_before_dispatch(
@@ -3022,6 +3067,31 @@ fn serve_client(
                 permit,
                 "invalid session selection".into(),
             );
+        }
+    }
+    // C1 session binding (D5/C1.5): a taken session
+    // resolves under ITS bound profile. The frontend's
+    // current assignment is irrelevant here — it
+    // neither switches nor refuses the session. Only
+    // an explicit per-invocation profile selection
+    // naming a DIFFERENT profile refuses, naming both.
+    if let Some(retained) = &taken {
+        match &request.selection.profile {
+            Some(want) if *want != retained.profile_name => {
+                let reason = format!(
+                    "session '{}' is bound to profile '{}'; the invocation named profile '{want}'.                      Nothing was sent. Omit --profile to continue under '{}', or close the session                      and start a new one under '{want}'.",
+                    retained.session.id(),
+                    retained.profile_name,
+                    retained.profile_name
+                );
+                let key = retained.session.id().to_string();
+                let retained = taken.take().unwrap();
+                store.lock().unwrap().insert(key, retained);
+                return refuse_before_dispatch(&mut stream, &mut events, permit, reason);
+            }
+            _ => {
+                request.selection.profile = Some(retained.profile_name.clone());
+            }
         }
     }
     let cfg = match resolve(root, &request) {
@@ -3233,11 +3303,16 @@ fn serve_client(
                 } else {
                     taken_last_used.unwrap_or_else(Instant::now)
                 };
+                let profile_name = session
+                    .config()
+                    .map(|c| c.profile_name.clone())
+                    .unwrap_or_else(|| gev_ai::profile::DEFAULT_PROFILE.to_string());
                 store.lock().unwrap().insert(
                     key,
                     RetainedSession {
                         session,
                         last_used,
+                        profile_name,
                     },
                 );
             }
@@ -3566,10 +3641,12 @@ mod tests {
         let old = RetainedSession {
             session: Session::with_id("sess-old".into()),
             last_used: Instant::now() - Duration::from_secs(120),
+            profile_name: "default".to_string(),
         };
         let fresh = RetainedSession {
             session: Session::with_id("sess-fresh".into()),
             last_used: Instant::now(),
+            profile_name: "default".to_string(),
         };
         assert!(old.expired(Duration::from_secs(60)));
         assert!(!fresh.expired(Duration::from_secs(60)));
