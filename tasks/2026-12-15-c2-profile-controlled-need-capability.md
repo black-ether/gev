@@ -1,0 +1,178 @@
+# C2 — Profile-controlled NEED capability
+
+- Outcome: (filled at close, § report)
+- What changed:
+- How:
+- Left over:
+- Binary size: not applicable — no new dependency; a small feature in existing crates (release sizes recorded at close if measured)
+
+Agent: Ether
+Started: 2026-12-15T01:43:25+08:00
+Completed: (at close)
+Status: in progress — awaiting-evaluation target for Hana; not merged to main.
+
+Repository baseline: `cli-daemon-g1` @ `79466f1` (C1 accepted and archived), clean working tree.
+
+## User prompt (verbatim)
+
+# C2 — Profile-controlled NEED capability
+
+C1 is accepted and archived at `79466f1`. Begin C2 on `cli-daemon-g1`.
+
+## Objective
+
+Make the existing NEED retrieval protocol independently configurable through named profiles.
+
+This is the first capability toggle in gev's configurable behavior architecture. It must control execution, not merely prompt wording.
+
+## C2.1 — Configuration contract
+
+Extend the named profile schema with a capabilities section containing one implemented boolean setting:
+
+```toml
+[capabilities]
+need = false
+```
+
+Use a typed capability configuration shared through gev-ai.
+
+- Built-in default profile: NEED enabled, preserving legacy behavior.
+- Named profile with omitted capabilities or omitted need: enabled.
+- Explicit need=true: enabled.
+- Explicit need=false: disabled.
+- Unknown capability keys and invalid value types refuse through the existing strict profile-validation contract.
+- No placeholder capabilities or speculative extension framework.
+
+Update profile creation, capture, copying, display and management consistently. Preserve comments, unrelated fields, strict validation, containment and scoped-write guarantees established in C1.
+
+## C2.2 — Execution enforcement
+
+The shared Session engine must enforce the resolved capability.
+
+When NEED is disabled:
+
+- Model output matching NEED syntax is ordinary response text.
+- No NEED-triggered document retrieval.
+- No NEED-triggered redispatch.
+- No fetch-budget consumption or fetch-cap follow-up instruction.
+- No NEED-specific discarded-answer disposition.
+- Preserve the actual response in conversation history.
+
+Do not rely on the system prompt to prevent retrieval.
+
+When enabled, preserve existing retrieval, cap, history, error and cancellation behavior.
+
+## C2.3 — Prompt composition
+
+Inspect the current context.rs protocol core and separate NEED-specific instructions from ordinary document/context instructions.
+
+When disabled, omit built-in instructions that request NEED-based retrieval or promise that additional source can be fetched. Retain relevant document descriptions, user instructions and ordinary answer guidance.
+
+Do not rewrite or sanitize user-authored system prompts.
+
+Preserve enabled-mode prompt bytes wherever possible, including the legacy CLI empty-system-prompt pin and gev -c's specialized prompt.
+
+Context policy and NEED capability are independent. Initial context assembly must not change merely because NEED is disabled.
+
+## C2.4 — Shared enforcement and turn stability
+
+Apply the capability through the shared resolved configuration across:
+
+- Embedded CLI.
+- Daemon CLI.
+- Retained and detached sessions.
+- gev-editor.
+
+Do not create independent frontend-specific NEED switches.
+
+The daemon continues resolving named profiles under its own authority.
+
+Capability settings are part of the active turn's configuration snapshot. Edits between turns apply at the next turn boundary. Mid-turn edits do not alter active execution or redispatches.
+
+Existing conversation history is preserved when a capability changes between turns.
+
+Avoid a daemon protocol bump unless the actual wire schema requires one. The daemon already receives the profile identity and resolves its contents.
+
+## C2.5 — Observability
+
+Inspect both Session's NEED interpretation and client.rs request-end classification.
+
+The existing logger must record the effective NEED capability per turn.
+
+Disabled-mode output containing NEED syntax must not be falsely recorded as an executed retrieval or discarded retrieval request.
+
+If retaining a distinction between syntactically recognizable NEED text and actual capability execution, name that distinction explicitly.
+
+No new logging system.
+
+## C2.6 — Verification
+
+Use deterministic recording providers to verify:
+
+1. Enabled behavior remains equivalent to the accepted C1 baseline.
+2. Disabled NEED lines, section and find responses produce exactly one model request, zero retrievals and ordinary final-answer history.
+3. Disabled-mode output containing NEED syntax is accurately classified in research logs.
+4. Both capability states work across all three context policies.
+5. Embedded CLI, daemon and editor enforce the same capability contract.
+6. Retained sessions adopt between-turn capability edits.
+7. An active NEED turn remains stable when the profile changes mid-turn.
+8. Malformed and unknown capability settings refuse before provider dispatch.
+9. Profile capture/copy/update preserve capability values and unrelated configuration.
+10. Existing C1 isolation, session binding and PG1–PG6 guarantees remain intact.
+
+Use complete test output and actual process exit codes at the exact committed revision.
+
+## Scope exclusions
+
+- No BIOS interface.
+- No native tool calling.
+- No shell execution.
+- No additional capability toggles.
+- No gevh integration.
+- No PG7–PG10.
+- No unrelated C1 maintenance.
+- No merge into main.
+
+## Procedure
+
+Perform a brief source inspection and record the implementation contracts before changing production code.
+
+Unlike C1, no separate assessment-approval round is required unless a material architectural conflict is discovered.
+
+Implement through Flowork in reviewable commits. Run local verification, submit cross-platform CI without polling, and stop at awaiting-evaluation for Hana.
+
+Keep C2 narrowly focused on making the existing NEED capability configurable and consistently enforced.
+
+## §1 Source inspection — implementation contracts (recorded before production changes)
+
+Inspected 2026-12-15: `ai/src/profile.rs`, `ai/src/session.rs`, `ai/src/context.rs`, `ai/src/client.rs` (AiConfig, `parse_need`, `run_request` request-end classification), `ai/src/ailog.rs` (`turn_effective_record`, `ResponseData.need_line`, `retrieval`), `cli/src/profile_cmd.rs`, `cli/src/session_driver.rs`, `cli/src/main.rs` (`resolve_selection`, freshness gate), `cli/src/daemon.rs`, `tui/src/app/ai_panel.rs` (resolution, freshness gate, prompt assembly at send).
+
+Contracts:
+
+1. **Typed capability config (C2.1).** A `Capabilities` struct with exactly one field, `need: bool`, lives in `ai/src/client.rs` beside `AiConfig` (the lowest shared type; `profile.rs` already imports from `client.rs`, so no cycle and no new module). `Default` is `need = true`. `AiConfig` gains `capabilities: Capabilities` (default enabled), so the built-in default profile and every legacy resolution path keep NEED enabled with no code change at their call sites. `Profile` gains `capabilities: Capabilities` (default enabled). No placeholder fields.
+2. **Profile schema (C2.1).** `parse_profile` additionally admits the top-level key `capabilities`, whose value must be a TOML table containing only the key `need` with a boolean value. Unknown capability keys, a non-table `capabilities`, or a non-boolean `need` are `ProfileError::Malformed` — the existing strict-validation refusal. Omitted section or omitted `need` ⇒ enabled. The span editor (`find_assignment`) stops at the first table header, so scoped writes of the four scalar fields never reach into `[capabilities]`; capability writes need section-aware handling (contract 3).
+3. **Scoped capability writes (C2.1).** `ProfileChanges` gains `need: Option<Option<bool>>` — `Some(Some(b))` sets it, `Some(None)` clears it (removing the `need` line; an emptied `[capabilities]` header is also removed so no dangling empty section remains). Setting appends a `[capabilities]` section when none stands, or replaces the `need` value span inside the existing section, preserving comments and unrelated bytes exactly as the scalar editor does. `update_profile` revalidates through `parse_profile` inside the transaction, as today. Raw file copy (`gev profile copy`) copies bytes verbatim, so it preserves capabilities by construction.
+4. **Rendering / capture (C2.1).** `render_fields` writes `[capabilities]\nneed = <bool>` when the profile carries an explicit value in capture mode, and in plain render mode when `need` is disabled (enabled is the intrinsic default; omitting it in a plain create keeps files minimal, matching how other defaulted fields render). Captures (`render_capture`, and both CLI capture paths in `profile_cmd.rs`) write the resolved capability explicitly, so a frozen snapshot cannot drift. The commented template gains a commented `[capabilities]` / `# need = true` pair. `gev profile show` displays the effective NEED state (profile value and resolved value); `list` is unchanged apart from profiles remaining valid.
+5. **Resolution (C2.1/C2.4).** `resolve_profile_config` sets `cfg.capabilities = profile.capabilities` on every exit path (normal, blocked stand-in, auth-rejection stand-in). `apply_profile_overrides` preserves the base config's capabilities when only provider/model change, and sets them from the profile on the re-resolution paths. The default regime (`resolve_for_use` / `config_for` / `blocked_config`) leaves the `AiConfig::default()` value — enabled. The editor's session-only model-pick path (`ai_panel.rs`, the `config_for` rebuild for a run-only pick) copies the profile's capabilities onto the rebuilt config, as it already copies `profile_name`. No other frontend builds a profile-regime config except through `resolve_profile_config`, so no frontend-specific switch exists.
+6. **Session enforcement (C2.2).** `Session::send` snapshots the turn's capability into a session field (`turn_capabilities`) at commit, beside the existing loop counters; `finish_done` consults the snapshot, never the live config: when NEED is disabled it skips `parse_need` interpretation entirely — no fetch, no `fetch_rounds` increment, no must-answer injection, no `DiscardedNeed`/`RetainedNeed` disposition; the reply completes as `Final` and its exact text (already pushed to history as the assistant message) stands. When enabled, the existing code path is untouched. Mid-turn profile edits and even a mid-turn `set_config` cannot alter the snapshot (C2.4 turn stability); the next `send` re-snapshots from the then-installed config, and hosts install the freshly resolved config at each turn boundary as they already do (editor freshness gate adoption for named profiles, daemon `Driver::from_session`, CLI one-shot resolution). History is never touched by a capability change.
+7. **Prompt composition (C2.3).** In `context.rs`, the shared tail of the protocol core is split at a named boundary: the answer instruction ("Answer the user's question about the target. Use the outline to locate anything else you need.") is ordinary guidance and stays in both modes; the NEED block (from "If the provided context is not enough…" through "…say what you could not verify.") is the NEED-specific part. Two phrases inside the per-policy context paragraphs promise fetchability — folded: "so fetch it before answering about it", view: "so fetch anything you need before answering about it", plus "Code gev fetched for you later is labeled…" in all three paragraphs. Disabled-mode variants: enabled-mode bytes are produced by the exact existing construction (`protocol_core` unchanged); disabled mode derives from the enabled text by (a) dropping the NEED block, (b) replacing the fetch-promising sentences with neutral wording that keeps the document description ("its source is not attached" / "the question concerns the document as a whole"), and (c) dropping the "[gev fetched: …]" label sentence-fragment. `system_content(cfg)` dispatches on `cfg.capabilities.need`; enabled ⇒ byte-identical to today (pinned by existing tests). Host prompts are never rewritten: the CLI's empty host prompt and `gev -c`'s command prompt pass through `dispatch_with`'s composition exactly as today — but the editor path (no host prompt) is where the protocol core lives, and a session with a host prompt under a named profile composes layer 1 + host prompt only, so NEED wording there is the host's own and untouched (the CLI ask's host prompt is empty; there is no built-in NEED text to omit). Initial context assembly (`context_message` / `folded_context_message` / `view_context_message`) is not touched at all: context policy and capability are independent.
+8. **Observability (C2.5).** The distinction is named: **syntactic NEED text** vs **executed NEED**. `ResponseData.need_line` records syntactic recognition only; its meaning is fixed by the turn's effective capability. Changes: (a) `turn_effective_record` gains `"capabilities": {"need": <bool>}` from the turn's config — the per-turn effective NEED record; (b) the client worker (`run_request`) receives the turn's capability through `RequestTrace` (new field `need_enabled: bool`, set by `Session::dispatch_with` from the turn snapshot; the non-session `spawn_request` path defaults it to enabled, preserving legacy classification) and only classifies `need_line` when NEED is enabled — in disabled mode a reply containing NEED syntax records `need_line: None` (it was ordinary answer text, not a discarded or executed retrieval request), while the full response text remains in the sidecar as the final answer; (c) `Session::cancel`'s claim already records `need_line: None`. No `retrieval` event can occur in disabled mode because no fetch runs (contract 6). Turn aggregates (`need_rounds`) therefore stay 0 in disabled mode.
+9. **Freshness (C2.4).** `freshness_change` deliberately does not compare capabilities — like `system_prompt_extra` and `context_policy`, a capability is behavioral profile content, adopted at the turn boundary (named-profile gate adoption / daemon re-resolution), not a security field whose change refuses a turn. This matches C1's D5 contents-at-the-boundary rule.
+10. **No protocol bump (C2.4).** The daemon wire schema carries profile identity and resolved-config-independent payloads only; the daemon resolves the profile file itself. `AiConfig` is never serialized onto the wire. No bump.
+
+No material architectural conflict was found; the design above follows the existing C1 shapes throughout.
+
+## §2 Checklist
+
+- [ ] C2.1 Typed `Capabilities` in gev-ai; profile schema `[capabilities] need`; strict refusal of unknown keys / wrong types; defaults enabled (built-in, omitted section, omitted key)
+- [ ] C2.1 Profile create/capture/copy/show/update preserve capabilities, comments and unrelated fields; scoped capability writes
+- [ ] C2.2 Session enforces the resolved capability from the turn snapshot; disabled ⇒ ordinary final answer, zero retrieval/redispatch/budget use; enabled unchanged
+- [ ] C2.3 context.rs NEED instructions separated; disabled prompt omits NEED requests/fetch promises, retains document description and answer guidance; enabled bytes unchanged; user prompts untouched
+- [ ] C2.4 Shared enforcement across embedded CLI, daemon, retained/detached sessions, editor; no frontend switches; no protocol bump
+- [ ] C2.5 Logger records effective NEED per turn; disabled NEED-syntax output classified as syntactic text, not executed/discarded retrieval
+- [ ] C2.6 Verification items 1–10 with deterministic recording providers; full untruncated test output with real exit codes at the committed revision
+- [ ] CI submitted on `cli-daemon-g1` without polling; stop at awaiting-evaluation
+
+## §3 Implementation log
+
+(filled per stage, with the commit wording of each stage)
