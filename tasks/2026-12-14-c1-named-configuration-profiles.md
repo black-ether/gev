@@ -866,3 +866,8 @@ integration files. rrg root exit 0 — 195 + 46 + 9 + 3 + 4 + 2. The
 correction commit is the revision these numbers describe; its CI run
 is recorded in §10.6 when submitted.
 
+### 10.6 Correction CI
+
+The corrected revision `d3bbe5a` was submitted as CI run
+**49282238328** (queued at this writing; not polled, per Flowork).
+This addendum changes no code. Status returns to awaiting-evaluation.
