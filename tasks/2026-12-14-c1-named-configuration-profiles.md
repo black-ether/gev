@@ -1726,3 +1726,35 @@ Status: **awaiting Jo's acceptance** (independent verdict:
 not-yet; blockers N1–N3 above; B1–B6 resolved). No production
 changes, no C2, no BIOS interface, no PG7–PG10, no merge into
 main.
+
+## 14. Targeted corrective round (2026-12-14) — against E2 `cdaac3d`
+
+Agent: Ether
+Started: 2026-12-14T22:41:17+08:00
+
+### 14.0 Jojo's prompt (verbatim)
+
+> C1 E2 not-yet verdict accepted. B1–B6 are resolved. Perform a targeted corrective round for N1–N3.
+>
+> **N1 — Session lifetime:** Bind profiles to conversation lifetime, not application-process lifetime. Ordinary panel reopening preserves the existing binding. A genuine conversation reset releases it, and the next conversation resolves the current assignment. Verify selection-triggered conversation replacement and recovery after deletion of a previously bound profile.
+>
+> **N2 — Model selection:** Fix omitted-provider CLI model picking. Establish a shared model-selection persistence operation used by both CLI and editor. Provider association must be validated inside the locked transaction, not through a stale read before a model-only update. Persist provider and model together when required.
+>
+> **N3 — TOML editing:** Address escaped quoted keys using standards-compliant TOML decoding. Assess an established syntax-aware editing mechanism before further expanding the handwritten tokenizer. Preserve unrelated text, including trailing comments when clearing a model.
+>
+> Additionally:
+> - Investigate partial block-lifting mutations when profile writes fail.
+> - Invalid pending editor provider selections must refuse or explicitly report the problem, never silently dispatch through another provider.
+> - Verify Windows junction containment natively where available.
+>
+> Keep the existing architecture. Reproduce each defect, retain regression tests, verify the exact committed revision, submit CI and stop for Hana's targeted E3.
+>
+> No C2, BIOS interface, unrelated refactoring or merge into main.
+
+### 14.1 Plan
+
+- Stage A — N3 assessment first (it decides the mutation mechanism N2 builds on): spike `toml_edit` (the toml-rs project's format-preserving editor) against the pinned B4 behaviors; adopt it for profile mutation if it preserves them, otherwise implement spec-complete key decoding in the tokenizer and record why. Pin the escaped-quoted-key reproduction either way, and preserve a cleared model line's trailing comment.
+- Stage B — N2: a shared gev-ai model-selection persistence operation that validates the provider association from the file's contents inside the locked transaction and writes provider+model together when the profile omits the provider; CLI `ensure_model` and the editor pick both use it.
+- Stage C — N1: release the panel's profile binding on genuine conversation reset (not on panel reopen); the next conversation resolves the current assignment. Verify selection-triggered conversation replacement and recovery after deletion of a previously bound profile.
+- Stage D — additional items: block-lift ordering (no lift when the paired profile write fails); pending session-only pick validated at the gate (refuse/report, never silently send through another provider); a Windows-native junction containment test for the CI Windows leg (the Unix symlink tests early-return off-Unix, §13.6).
+- Verification: reproduction-first regression tests per defect; full untruncated suites at the exact committed revision; one CI run, not polled; stop at awaiting-evaluation for Hana's E3.
