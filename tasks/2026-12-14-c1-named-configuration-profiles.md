@@ -2185,3 +2185,34 @@ not-yet; N2, N3 and items 4–5 closed, Windows junction natively
 verified, N1 core closed with the two residuals in §15.2; B1–B6
 corrections preserved). No production changes, no C2, no BIOS
 interface, no merge into main.
+
+## 16. N1 residual round (2026-12-15) — against E3 `32ddb18`
+
+Agent: Ether
+Started: 2026-12-15T00:13:52+08:00
+
+### 16.0 Jojo's prompt (verbatim)
+
+> E3 not-yet verdict accepted. N2, N3, block-lift ordering, invalid pending selection and native Windows junction verification are closed.
+>
+> Only address the two N1 residuals in §15.2.
+>
+> 1. After a genuine reset, the fresh profile-binding path must execute before any checks against the previous conversation's blocked configuration. Clear stale resolved configuration and error state belonging to the discarded conversation.
+>
+> 2. Selection-triggered conversation replacement must release the previous binding regardless of whether message history is empty. Ordinary reopening must continue preserving the existing binding.
+>
+> Treat conversation boundaries explicitly. Do not use non-empty history or the previous configuration's validity as proxies for conversation identity.
+>
+> Retain regression tests covering both reproduced cases, alongside existing reset, replacement, reopening, deletion recovery and assignment-change tests.
+>
+> No changes to the profile resolver, TOML tokenizer, model-selection persistence, daemon, protocol or logging.
+>
+> Run targeted editor verification and the complete editor suite. Submit CI and stop for Hana's narrow E4 confirmation of N1 only.
+>
+> Defer the CRLF comment-line fidelity nit and other non-reproduced maintenance concerns. No C2 or unrelated refactoring.
+
+### 16.1 Plan
+
+- Residual 1: in the freshness gate, run the unbound (post-reset) bind path BEFORE the blocked-stand-in shortcut — the shortcut may only apply when a binding stands for the current conversation. In `clear_ai_conversation`, additionally clear the discarded conversation's error state (`profile_error`, the armed `selection_block`) and reset the loaded profile to the built-in, alongside the already-cleared binding/pending override/resolved config.
+- Residual 2: in `open_ai_panel`, drop the non-empty-history condition on the selection-triggered replacement: a different-selection open replaces the conversation (and releases its binding) whether or not any turn was sent; a plain reopen with no selection still preserves the binding.
+- Regression tests for both reproduced cases; targeted editor tests plus the complete editor suite; one CI run, not polled; stop at awaiting-evaluation for Hana's E4 (N1 only).
