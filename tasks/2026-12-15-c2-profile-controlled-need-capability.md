@@ -281,6 +281,6 @@ Method as §4: `git pull --ff-only` first (already up to date), release rebuild 
 - gev-cli (`cargo test` in `cli/`, `TMPDIR` on the workspace disk): exit 0 — bin 164 passed (2 ignored), cli_pipes 66/66 (65 + the new detached test), cli_ask 11, cli_command 13, cli_delegate 27, cli_model 4, cli_recovery 1, cli_setup 3; 0 failed.
 - gev-editor (`cargo test` in `tui/`): exit 0 — lib 615 passed; integration 7 + 5 + 2 + 9 + 2 passed; 0 failed.
 - rrg (`cargo test` at root): exit 0 — lib 195 passed; integration 46 + 9 + 3 + 4 + 2 passed; 0 failed.
-- CI: submitted by the push of this round's commits on `cli-daemon-g1` — run reference recorded below after the push, not polled.
+- CI: run 49361680559 (workflow `test`, push of `31b42ed` on `cli-daemon-g1`) — submitted, observed queued once, not polled. https://github.com/black-ether/gev/actions/runs/49361680559
 
 §5 status: awaiting-evaluation (Hana) — not merged to main. No C3, BIOS or unrelated changes were made; the one pre-existing warning observed (`unused import: HostPromptKind` in `ai/src/session.rs`) was verified present at the pre-§5 baseline and left untouched.
