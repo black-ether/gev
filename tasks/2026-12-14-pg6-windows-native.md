@@ -26,7 +26,10 @@ Branch: `pg6-windows`
   six probe families then verified the lifecycle on Windows, including a
   real console closure.
 - Left over: nothing unverified in the Windows lifecycle path that this
-  machine can exercise. CI was not submitted (per the brief); macOS's
+  machine can exercise. CI was not submitted in this round (per the
+  brief); the next round integrated these commits and submitted run
+  49214536521 at `9c22713` — see
+  `tasks/2026-12-14-pg6-integration-macos.md`. macOS's
   `ps`-based zombie check still has no native execution; a handle leak
   beyond stdio would need a `STARTUPINFOEX` handle list (recorded, not
   needed by the evidence); the release-size before/after comparison was
@@ -389,6 +392,7 @@ test-only code, which AGENTS.md's size rule exempts (new dependency
 or large feature); the only newly linked symbols are two console
 API imports.
 
-Not submitted to CI, per the brief. Not started: PG7, capability
-profiles, gevh integration.
+Not submitted to CI in this round, per the brief; the integration round
+that followed submitted run 49214536521 at `9c22713`. Not started:
+PG7, capability profiles, gevh integration.
 

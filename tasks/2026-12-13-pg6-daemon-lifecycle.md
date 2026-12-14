@@ -1459,7 +1459,18 @@ a client retries. Post-fix soak: 40/40 replay and 30/30 contract tests under
 the same load that failed 10/40 before; Linux `cli_pipes` 59/59.
 
 Windows state is unchanged by this round (both attach tests are
-`#[cfg(unix)]`): `cargo test --all` green, harness 27/27, release
-`--locked` build clean.
+`#[cfg(unix)]`): `cargo test --all` green (51 s), harness 27/27,
+release `--locked` build clean; Linux `cargo test --all` green
+(bin 155 + 2 ignored, `cli_pipes` 59).
+
+**CI.** The four Windows commits plus this correction were pushed to
+`cli-daemon-g1` as a fast-forward (`332799a..9c22713`; the remote ref
+was read back through the API and matches). Final cross-platform run:
+**49214536521**, https://github.com/black-ether/gev/actions/runs/49214536521
+— submitted at close-out and left queued, not polled (AGENTS.md). It is
+the first execution of the macOS `ps`-based zombie check, of the
+Windows release/installer jobs at this head, and of the corrected
+attach-replay test; until it reports, those remain CI-pending rather
+than verified.
 
 Status: **awaiting evaluation** (Hana's E2).
