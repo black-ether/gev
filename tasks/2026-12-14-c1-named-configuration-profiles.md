@@ -2190,6 +2190,7 @@ interface, no merge into main.
 
 Agent: Ether
 Started: 2026-12-15T00:13:52+08:00
+Completed: 2026-12-15T00:16:47+08:00
 
 ### 16.0 Jojo's prompt (verbatim)
 
@@ -2216,3 +2217,94 @@ Started: 2026-12-15T00:13:52+08:00
 - Residual 1: in the freshness gate, run the unbound (post-reset) bind path BEFORE the blocked-stand-in shortcut — the shortcut may only apply when a binding stands for the current conversation. In `clear_ai_conversation`, additionally clear the discarded conversation's error state (`profile_error`, the armed `selection_block`) and reset the loaded profile to the built-in, alongside the already-cleared binding/pending override/resolved config.
 - Residual 2: in `open_ai_panel`, drop the non-empty-history condition on the selection-triggered replacement: a different-selection open replaces the conversation (and releases its binding) whether or not any turn was sent; a plain reopen with no selection still preserves the binding.
 - Regression tests for both reproduced cases; targeted editor tests plus the complete editor suite; one CI run, not polled; stop at awaiting-evaluation for Hana's E4 (N1 only).
+
+### 16.2 Implementation record (`7c534c3`, editor only)
+
+Both cases were reproduced first (both new tests failed at
+`32ddb18`, exit 101) and pass after the correction.
+
+- **Residual 1 — bind path before stale-config checks.**
+  The freshness gate's blocked-stand-in shortcut
+  (`selection_block` present and `profile_name == default` →
+  the engine's refusal stands) now applies only while
+  `bound_profile` stands for the current conversation. After
+  a genuine reset the binding is released, so the shortcut
+  is skipped, the fresh slice is read, and the bind path
+  binds and adopts the current assignment — a missing-profile
+  stand-in carried across reassignment + reset no longer
+  governs the new conversation. While a binding stands, the
+  shortcut is unchanged (the stand-in belongs to the current
+  conversation and still sends nothing). Additionally,
+  `clear_ai_conversation` now clears the discarded
+  conversation's error state alongside the binding, pending
+  override and resolved config: `profile_error` is dropped,
+  the armed `selection_block` is dropped, and the loaded
+  profile is reset to the built-in — the next conversation
+  re-derives all three from the current assignment at its
+  first resolution. (The installed session config itself
+  still cannot be uninstalled — the engine has no such
+  operation — but with the bind path running first it can no
+  longer govern a conversation it was not installed for.)
+  Pinned by `e3_n1_standin_recovers_by_still_open_send_after_reset`:
+  panel opened under a missing assigned profile (stand-in
+  installed), assignment repaired to `other`, reset, still-open
+  send dispatches under `other`/Beta with its prompt on the
+  wire and the binding taken.
+- **Residual 2 — replacement is a boundary regardless of
+  history.** `open_ai_panel`'s selection-triggered
+  replacement no longer sits inside the non-empty-history
+  condition: the same/different-selection comparison runs on
+  every selection-triggered open, and a different selection
+  clears (releasing the binding) whether or not any turn was
+  sent. A plain open with no selection never reaches the
+  comparison and continues to preserve the binding (the E1
+  session guarantee, covered by the retained tests). Pinned
+  by `e3_n1_selection_replacement_of_an_empty_conversation_rebinds`:
+  panel opened under `research` with no send, assignment
+  moved to `other`, a different selection reopens — the
+  installed config is `other`/Beta with its prompt.
+- Nothing else changed: no resolver, tokenizer,
+  model-selection, daemon, protocol or logging changes. The
+  CRLF comment-line nit and the other §15.4 items were left
+  alone, as directed.
+
+### 16.3 Verification (exact revision `7c534c3`)
+
+- Targeted: `cargo test --lib e3_n1` — both residual tests
+  failed before the correction (exit 101) and pass after
+  (2 passed).
+- Complete editor suite (`cargo test` in `tui/`, untruncated
+  output, cargo's own exit code): exit 0 — lib 614 passed
+  (612 + the two new tests), 0 failed; integration suites
+  7 + 5 + 2 + 9 + 2 passed, 0 failed. The retained N1 tests
+  (reset release, selection-triggered rebind, deletion
+  recovery, reopening preservation) all pass within it.
+- Other crates were not re-run: this round changes only
+  `tui/` sources, and Jojo's direction specified editor
+  verification. CI run 49332631220 for `7c534c3` covers the
+  full matrix; submitted, not polled.
+
+### 16.4 Report
+
+- Outcome: done — the two N1 residuals are corrected and the
+  round stops at awaiting-evaluation for Hana's narrow E4
+  confirmation of N1 only.
+- What changed: the gate's stand-in shortcut is gated on a
+  standing binding, so post-reset binding precedes any check
+  against the discarded conversation's blocked configuration;
+  conversation clears now also drop the discarded
+  conversation's error state; selection-triggered
+  replacement releases the binding regardless of history
+  emptiness, while ordinary reopening still preserves it.
+  Conversation boundaries are now the binding and the
+  replacement event themselves — no history-emptiness or
+  config-validity proxies remain in either path.
+- How: one editor commit (`7c534c3`); reproduction-first
+  regression tests for both cases; targeted tests plus the
+  complete editor suite green at that revision.
+- Left over: CI run 49332631220 pending (not polled). The
+  CRLF nit and other non-reproduced §15.4 items remain
+  deferred, as directed. No C2 or unrelated refactoring;
+  not merged to main.
+- Binary size: not applicable (no new dependency, no large
+  feature).
