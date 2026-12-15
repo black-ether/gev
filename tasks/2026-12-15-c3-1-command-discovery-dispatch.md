@@ -9,7 +9,7 @@
 Agent: Ether (implementation); Hana (independent E1 evaluation)
 Started: 2026-12-15T10:48:00+08:00
 Completed: 2026-12-15T10:57:29+08:00 (implementation); E1 evaluation 2026-12-15; E1 corrective round 2026-12-15T12:43:28+08:00
-Status: awaiting-evaluation — E2 corrective round complete (the constrained-size feedback blocker: front-loaded pinned wording, second-Ctrl+T dispatch gate judged at the current size, dropdown parity, compact refusals), submitted to CI; Hana's narrow E3 verification of that blocker is the gate. Not merged to main.
+Status: awaiting-evaluation — E3 corrective round complete (presentation-based confirmation authorization: the draw itself records that the complete essential disclosure was rendered, for the Ctrl+T test arm in all three contexts and for the managed-provider remove arm; the predictive fit-gate is removed; refusal mirrors name the real Esc-then-Enter and two-Esc sequences), submitted to CI; Hana's narrow E4 verification of this blocker is the gate. Not merged to main.
 
 Verification record (at `35bf779`, after `git pull --ff-only` — already up to date):
 - `cargo test --manifest-path tui/Cargo.toml` — exit 0, full output captured to a file: lib 631 passed / 0 failed (615 baseline + 9 registry + 7 panel), bin 7, ai_a7a 5, golden 2, highlight 9, state_cli 2, doc-tests 0.
@@ -1135,16 +1135,105 @@ Stop for narrow E4. No C3.2, new commands, unrelated maintenance or merge.
     mirrors missing the real key sequences. The 2 passes are the
     guard tests pinning behavior E3 verified and this round must
     preserve (scrolling exemption, disarm-after-presentation)
-- [ ] Presentation-based authorization for the Ctrl+T test arm in
+- [x] Presentation-based authorization for the Ctrl+T test arm in
   all three contexts; predictive gate removed
-- [ ] Same authorization for the managed-provider remove arm,
+  - Where: `tui/src/app/ai_panel.rs` — `AiPanel::test_arm_shown`
+    / `remove_arm_shown` (`Option<(String, u16, u16)>`: target
+    name + the presenting draw's terminal size);
+    `Model::note_disclosure_presentations`, called from all
+    three `render_ai_panel` transcript branches (dropdown,
+    suggestions, plain) with the rect just rendered, reads the
+    rendered rows back from the frame buffer
+    (`rendered_area_text`) and records a presentation only when
+    the COMPLETE essential disclosure is in them (pinned
+    `test_arm_essential` in suggestions/dropdown; the whole arm
+    notice in the plain transcript). `ai_test_connection`'s
+    second press requires `presentation_authorizes` for the
+    armed target at the current `term_size`; a blocked press
+    keeps the arm and the existing local notice. The E2
+    predictive gate (`test_disclosure_fits`,
+    `ai_disclosure_area`) is deleted — no second geometry
+    calculation remains. The wholly-unknown-size legacy path is
+    kept (harness-only, per E3)
+  - Evidence: `c31_e3_suggestions_no_blind_dispatch_at_real_viewport_heights`
+    (40×10/80×9/40×9 blocked, zero requests; 80×24 control
+    dispatches exactly GET+POST),
+    `c31_e3_dropdown_no_blind_dispatch_at_real_viewport_height`
+    (80×10 blocked; 80×24 control),
+    `c31_e3_plain_panel_no_blind_dispatch_at_real_viewport_height`
+    (80×10 blocked; 80×24 control),
+    `c31_e3_width_cases_dispatch_exactly_when_the_disclosure_is_drawn`
+    (the 20×18 and arm+refusal 20×24 invariants)
+- [x] Same authorization for the managed-provider remove arm,
   with file + provider-count assertions
-- [ ] Invalidation: resize (incl. confirm-before-redraw), target
+  - Where: `ai_remove_provider` — the second Delete requires a
+    `remove_arm_shown` presentation of
+    `press Del again to remove {name} — this cannot be undone`
+    for that provider at the current size; a blocked press
+    keeps the arm and the dropdown and notices locally
+  - Evidence: `c31_e3_remove_arm_requires_the_presented_disclosure`
+    — at 40×10 (real viewport) the second Delete leaves Beta in
+    ai.toml and the provider count at 2; after an 80×24
+    presenting draw it removes Beta (file rewritten, count 1,
+    Alpha standing)
+- [x] Invalidation: resize (incl. confirm-before-redraw), target
   change, confirmation replacement, existing disarming events;
   scrolling exemption preserved
-- [ ] Wording: unknown / streaming mirrors name the real key
+  - Where: presentations are cleared wherever the arm is armed
+    (both arming branches), replaced (the dropdown's Delete /
+    Ctrl+T handlers clear the sibling arm + its presentation)
+    or disarmed (the dropdown disarm block, `ai_dropdown_click`,
+    and both `handle_ai_key` disarm sites — the E1/B2 lifecycle
+    included); a resize invalidates through the size recorded
+    on the presentation (execution compares it with the current
+    `term_size`, so a confirm press after a resize but before
+    any draw at the new size finds no valid presentation); the
+    draw only records presentations, never clears them, so
+    scrolling after presentation cannot revoke one
+  - Evidence: `c31_e3_resize_then_confirm_before_any_redraw_executes_nothing`
+    (shrink and grow directions, incl. the 80×9 no-transcript-row
+    draw and re-presentation on growing back),
+    `c31_e3_target_change_requires_its_own_presentation`
+    (Beta executes only after Beta's own disclosure is drawn),
+    `c31_e3_scrolling_after_presentation_keeps_the_authorization`,
+    `c31_e3_disarm_after_presentation_still_disarms`
+- [x] Wording: unknown / streaming mirrors name the real key
   sequences
-- [ ] Complete gev-editor suite, full output captured, cargo's
+  - Where: `ai_panel.rs` — unknown mirror
+    `unknown command · Esc, then Enter to send literally`;
+    no-match body line `Esc, then Enter to send literally`;
+    streaming mirror `Esc twice to cancel stream · commands
+    unavailable while streaming` (tail shortened so the whole
+    mirror fits one row at the common 78-cell inner width).
+    The E1/E2 test assertions that pinned the old mirror text
+    were updated to the mandated wording (recorded here, not
+    silent)
+  - Evidence: `c31_e3_refusal_mirrors_name_the_real_key_sequences`
+    (both drawn at the real 80×24 viewport); the updated E1/E2
+    refusal tests pass in the full suite
+- [x] Complete gev-editor suite, full output captured, cargo's
   own exit code, after `git pull --ff-only`
-- [ ] Push `cli-daemon-g1` to submit CI; record the run; do not
+  - Evidence: `cargo test --manifest-path tui/Cargo.toml` at
+    the fix revision, full output `/tmp/c31e3-full.log`,
+    **exit 0** — lib 653 passed (643 baseline + 10 new E3),
+    bin 7, ai_a7a 5, golden 2, highlight 9, state_cli 2,
+    doc-tests 0. Targeted `-- c31_`: exit 0, 28 passed. Editor
+    only was touched. Two judgment calls on the way: the E3
+    resize test's first draft assumed the suggestions context
+    presents nothing at 80×10 — the real draw DOES present the
+    one-row essential there (E3's own geometry), so the
+    no-presentation shrink leg uses 80×9 (no transcript row),
+    as E3 reproduced; and the streaming mirror's supplementary
+    tail was shortened (`while streaming`) so the mirror fits
+    one rendered row at 78 cells instead of wrapping mid-phrase
+- [x] Push `cli-daemon-g1` to submit CI; record the run; do not
   poll; stop at awaiting-evaluation for Hana's narrow E4
+  - Evidence: push `a3a1622..513d90e` exit 0; CI run 49482866407
+    (workflow `test`, head `513d90e`) recorded from one
+    `gh run list` check as queued; not polled; not merged to main
+
+E3 corrective round completed: 2026-12-15T14:51:27+08:00.
+Status: awaiting-evaluation — Hana's narrow E4 verification of
+the confirmation-presentation blocker only. Commits:
+reproduction `537623d`, fix `513d90e` (CI-tested head), this
+close-out record.
