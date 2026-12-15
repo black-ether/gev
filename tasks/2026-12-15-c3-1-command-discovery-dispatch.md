@@ -1002,3 +1002,149 @@ gate space derived from the real draw allocation (and render wrap
 width), refusal wording naming the Esc-then-Enter and two-Esc
 sequences, and a display gate for the remove arm. No production
 changes, no C3.2, no merge.
+
+## E3 corrective round (Ether, 2026-12-15)
+
+Agent: Ether (E3 corrective round)
+Started: 2026-12-15T14:44:27+08:00
+Baseline: `a3a1622` (Hana's E3 evaluation, verdict not-yet). Scope is
+ONLY the remaining confirmation-presentation defects E3 reproduced:
+the predictive fit-gate's divergence from the real inline-viewport
+draw, the two misdescribed refusal key sequences, and the ungated
+remove arm. Everything E3 verified (B1, B2 disarming, B3, the
+destructive ruling, resize/scroll/retained-arm behavior, scope) is
+not reopened. No C3.2, no new commands, no generic confirmation
+framework, no panel redesign, no merge.
+
+### User prompt (verbatim, E3 corrective round)
+
+ganbatte! Ether! we're almost there
+
+E3 not-yet verdict accepted. Correct the remaining defects against `a3a1622`.
+
+Do not attempt another independent geometry calculation. The previous correction demonstrated that predicted fit and actual rendering can diverge.
+
+### Confirmation contract
+
+Make confirmation authorization depend on successful presentation of the complete essential disclosure through the actual rendering path.
+
+- First press arms the operation.
+- Successful rendering of the essential disclosure establishes authorization for that specific armed operation and target.
+- Second press executes only with valid disclosure authorization.
+- Resize, target changes, confirmation replacement and existing disarming events invalidate stale authorization as appropriate.
+- Preserve the existing intentional scrolling exemption after successful disclosure.
+- A blocked operation remains non-executing.
+
+Use the actual viewport, clipping and wrapping behavior. Remove the duplicate predictive geometry gate where superseded.
+
+Apply this narrowly to both Ctrl+T connection testing and managed-provider deletion. Include deletion because it exhibits the same reproduced confirmation defect.
+
+Do not introduce a generic confirmation framework or redesign the panel.
+
+### Wording
+
+Use accurate, compact instructions:
+
+- Unknown command: "Esc, then Enter to send literally."
+- Streaming: "Esc twice to cancel stream."
+
+Prioritize essential feedback over supplementary text.
+
+### Verification
+
+Reproduce Hana's E3 failures using the real inline viewport geometry, not a full-terminal test frame.
+
+Verify actual rendered disclosure and operation outcomes together, including:
+
+- All three Ctrl+T contexts.
+- Provider deletion with file and provider-count assertions.
+- Previously failing terminal dimensions.
+- Resize between presses, including resize followed by confirmation before another successful draw.
+- Target changes and stale authorization.
+- Existing disarming and scrolling behavior.
+
+Retain regressions, run the full editor suite and submit CI.
+
+Stop for narrow E4. No C3.2, new commands, unrelated maintenance or merge.
+
+### Revised contracts (E3 round)
+
+- **Presentation-based authorization (replaces the E2 predictive
+  gate).** No second geometry calculation: `test_disclosure_fits` /
+  `ai_disclosure_area` are removed. Instead, the panel's actual
+  draw (`render_ai_panel`) reads back the rows it just rendered
+  into the transcript area of the frame buffer — after the real
+  composing, wrapping, windowing and clipping of that draw — and,
+  when the COMPLETE essential disclosure for an armed operation is
+  present in those rendered rows, records a presentation on the
+  arm's own state: `test_arm_shown` / `remove_arm_shown`, each
+  `Option<(provider name, term width, term height)>` on `AiPanel`
+  (the two operations only — no generic framework). The essential
+  disclosure checked is the one the context renders: the pinned
+  `test_arm_essential` text in the suggestion area and the
+  dropdown, the whole transcript arm notice in the plain panel,
+  and `press Del again to remove {name} — this cannot be undone`
+  for the removal arm in the dropdown.
+- **Execution rule.** The second press executes only when a
+  presentation is recorded for that exact operation and target
+  name at the CURRENT `term_size`. A blocked press executes
+  nothing and keeps the arm with the existing local notice
+  (enlarge / wait for a draw, then press again). The wholly
+  unknown size (`term_size` never seeded — impossible in the real
+  app, whose event loop seeds it at startup and draws between
+  events; harness-only, as E3 noted) keeps the legacy path.
+- **Invalidation.** A presentation is stale, and never executes,
+  when: the terminal size differs from the size at presentation
+  (resize — including a resize followed by a confirmation press
+  before any further draw, since no presentation exists at the
+  new size); the arm's target name differs (target change); the
+  arm is replaced by the other operation's arm (the dropdown's
+  Delete/Ctrl+T handlers already clear the sibling arm — its
+  presentation is cleared with it); or any existing disarming
+  event clears the arm (its presentation is cleared at the same
+  sites). Arming a fresh operation clears any prior presentation
+  for it. Scrolling after a successful presentation does NOT
+  invalidate (the contracted exemption: the disclosure was
+  displayed) — the draw only ever records presentations, never
+  clears them.
+- **Wording.** The unknown-command mirror is
+  `unknown command · Esc, then Enter to send literally` and the
+  no-match body line reads `Esc, then Enter to send literally`;
+  the streaming mirror leads `Esc twice to cancel stream · …`.
+  Both name the actual key sequences (E3 blocker 2). Essential
+  instructions stay ahead of supplementary text, as established.
+
+### Checklist (E3 round)
+
+- [x] Reproduce E3's failures at `a3a1622` with rendered-output
+  tests at the REAL inline viewport height (`term_size` set to
+  the terminal size, frame height = `desired_height()`), in all
+  three Ctrl+T contexts, the 20-wide cases, and the remove arm
+  - Evidence: ten new `c31_e3_` tests in `tui/src/app/tests.rs`
+    run at `a3a1622` — exit 101, **8 failed / 2 passed**, full
+    output `/tmp/c31e3-repro.log`. Each failure is the reported
+    defect: blind `GET /v1/models` + `POST /v1/chat/completions`
+    dispatches in the suggestions at 40×10, the dropdown at
+    80×10 and the plain panel at 80×10 (real viewport heights;
+    the sanity assertions confirm the charge clause is genuinely
+    absent from those frames); the 20×18 invariant broken
+    (dispatched with the clause cut); resize-then-confirm before
+    any redraw dispatched; Beta's test executed on Alpha's
+    presentation; the second Delete removed Beta from ai.toml
+    with `cannot be undone` undrawn at 40×10; both refusal
+    mirrors missing the real key sequences. The 2 passes are the
+    guard tests pinning behavior E3 verified and this round must
+    preserve (scrolling exemption, disarm-after-presentation)
+- [ ] Presentation-based authorization for the Ctrl+T test arm in
+  all three contexts; predictive gate removed
+- [ ] Same authorization for the managed-provider remove arm,
+  with file + provider-count assertions
+- [ ] Invalidation: resize (incl. confirm-before-redraw), target
+  change, confirmation replacement, existing disarming events;
+  scrolling exemption preserved
+- [ ] Wording: unknown / streaming mirrors name the real key
+  sequences
+- [ ] Complete gev-editor suite, full output captured, cargo's
+  own exit code, after `git pull --ff-only`
+- [ ] Push `cli-daemon-g1` to submit CI; record the run; do not
+  poll; stop at awaiting-evaluation for Hana's narrow E4
