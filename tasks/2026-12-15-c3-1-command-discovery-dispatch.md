@@ -1,0 +1,203 @@
+# C3.1 — Command discovery and dispatch
+
+- Outcome: (filled at close)
+- What changed:
+- How:
+- Left over:
+- Binary size:
+
+Agent: Ether
+Started: 2026-12-15T10:48:00+08:00
+Status: in progress
+
+Repository baseline: `cli-daemon-g1` @ `7b481a2` (C2 closure; C1 and C2 accepted and archived), clean working tree, verified at start.
+
+## User prompt (verbatim)
+
+# C3.1 — Command discovery and dispatch
+
+Baseline: `cli-daemon-g1` at `7b481a2`, C1 and C2 accepted and archived.
+
+## Objective
+
+Introduce a lightweight, searchable slash-command interface in gev-editor's existing AI chat input.
+
+This replaces the previously proposed BIOS-style configuration interface as the foundation for C3.
+
+C3.1 establishes command discovery, completion and dispatch. It does not implement new configuration functionality.
+
+## 1. Architecture
+
+Create a small, UI-independent command module containing:
+
+- Static command registry.
+- Typed command identifiers.
+- Canonical command paths and descriptions.
+- Optional explicit aliases.
+- Search and ranking.
+- Exact command resolution.
+
+Keep this module independent of Ratatui, editor state, provider transport and configuration persistence.
+
+The editor integration owns rendering, input handling and dispatch into existing application operations.
+
+Design the module for eventual reuse by gevh, but do not introduce a separate crate or integrate another frontend during C3.1.
+
+Do not put command-palette UI machinery into gev-ai.
+
+## 2. Discovery and matching
+
+Typing `/` at the beginning of a single-line chat input opens command suggestions.
+
+Filter suggestions immediately as the user types.
+
+Support nested canonical paths, such as `/settings/ai/need`, so typing `/need` can discover a deeply nested command without navigating its hierarchy.
+
+Use deterministic, case-insensitive search with the following ranking:
+
+1. Exact canonical or alias match.
+2. Canonical or alias prefix match.
+3. Nested path-segment match.
+4. Other substring matches, including descriptions.
+
+Use stable ordering within each rank.
+
+No fuzzy matching dependency or probabilistic ranking.
+
+Search is permissive; execution is strict. Only a selected suggestion, an exact canonical command or an exact registered alias may execute. A partial search query must never silently execute an arbitrary match.
+
+## 3. Interaction
+
+- `/` opens suggestions.
+- Up/Down moves the highlighted suggestion.
+- Tab completes the highlighted canonical command.
+- Enter executes the highlighted suggestion or exact command.
+- Esc dismisses suggestions without executing or clearing the conversation.
+- Editing the input refreshes the suggestions.
+- No-match states are displayed clearly.
+- Suggestions are scrollable or bounded by available terminal space.
+
+Reuse existing input and dropdown mechanisms where appropriate. Avoid building a generic widget framework.
+
+Normal chat input must remain unchanged.
+
+A recognized local command never enters conversation history, triggers provider dispatch, consumes tokens or produces an AI turn record.
+
+Unknown slash commands must not silently become provider requests. Provide a clear local notice and an explicit way to dismiss command mode and send the text literally.
+
+Multiline text and ordinary messages containing slash characters must retain their existing behavior.
+
+## 4. Initial commands
+
+Inspect existing editor operations and register a minimal working set.
+
+Candidate commands:
+
+- `/help` — display available local commands.
+- `/model` — open the existing model selector.
+- `/provider` — open the existing provider selector.
+- `/clear` — invoke the existing conversation-reset operation.
+
+Use the existing handlers rather than duplicating their logic.
+
+Preserve established conversation-lifetime profile binding and active-turn restrictions.
+
+Do not register nonfunctional placeholder commands. Nested path support can be verified through registry tests until the settings commands are implemented in C3.2.
+
+## 5. Verification
+
+Retain deterministic tests covering:
+
+- Exact command and alias resolution.
+- Prefix, substring and nested-path discovery.
+- Stable ranking and case-insensitive search.
+- Empty queries and no-match behavior.
+- Keyboard navigation, completion and dismissal.
+- Local execution of each registered command.
+- Zero provider requests for local commands.
+- No local commands inserted into AI history.
+- Normal chat input, multiline input and literal slash text.
+- Existing dropdown and keyboard behavior.
+- Conversation reset and profile-binding preservation.
+- Small terminal dimensions and selection clamping.
+
+Run the targeted tests and complete editor suite, capturing full output and Cargo's actual exit codes.
+
+Submit cross-platform CI and stop at awaiting-evaluation for Hana.
+
+## 6. Scope exclusions
+
+- No settings panel — C3.2.
+- No new configuration fields or persistence system.
+- No keyboard rebinding — C3.3.
+- No new appearance customization.
+- No BIOS interface.
+- No gev CLI slash-command mode.
+- No gevh integration.
+- No new crate or dependency unless justified by an actual requirement.
+- No unrelated maintenance or refactoring.
+- No merge into main.
+
+Record a brief source assessment and implementation contracts before modifying production code. Proceed without a separate approval round unless a material architectural conflict is discovered.
+
+Implement through Flowork and update MAP.md where appropriate.
+
+## Source assessment (recorded before production changes)
+
+- The AI chat input lives in `tui/src/app/ai_panel.rs` (`AiPanel::input`, one logical line; bracketed paste enters via `Model::handle_paste` in `tui/src/app.rs`, which converts newlines to spaces — the input never contains a newline). Keys route `Model::handle_key` → `AiPanel::handle_ai_key` when the panel is open; the switcher dropdown (`AiDropdown`/`DropMode`/`DropItem`), credential form, model-entry form and provider form each own keys while open, checked first in `handle_ai_key`.
+- Existing operations to dispatch into, all in `ai_panel.rs`:
+  - Model selector: `ai_toggle_model_dropdown()` (chip model segment twin; guards: refuses while streaming with the established status wording, notices when no provider is set up).
+  - Provider selector: `ai_toggle_dropdown()` (Ctrl+P twin; refuses while streaming the same way). Both toggle, but at command dispatch the switcher dropdown is necessarily closed (it owns keys while open), so toggling opens.
+  - Conversation reset: `clear_ai_conversation()` — drops session history (via `Session::reset`, cancelling any in-flight request), transcript, target, proposal, AND releases the conversation-lifetime profile binding (`bound_profile`, C1 E2/N1), `pending_override`, `resolved_cfg`, profile error and selection block. `/clear` dispatches into exactly this.
+  - Help: no existing handler; rendered as a panel `AiEntry::Notice` built from the registry itself, so the listing cannot drift from the registry.
+- Rendering: `render_ai_panel` draws transcript / preview / input; while the switcher dropdown is open it replaces the transcript area and windows its rows around the selection using `last_visible`. Command suggestions reuse that exact pattern (same area, same windowing), no new widget machinery.
+- `AiPanel` is `#[derive(Default)]`; two new plain fields (`cmd_selected: usize`, `cmd_dismissed: bool`) need no construction changes.
+- Tests: panel tests live in `tui/src/app/tests.rs` (15,230 lines) with a blocking recording HTTP stub (`ai_stub_recording` — dropped connections/requests are captured, "zero requests" is an assertion over the record), staged config homes (`a7f2_panel`, `ConfigHome`, `HOME_LOCK`), key simulation via `press(m, code)` → `Model::handle_key`, and `draw_text` over a ratatui `TestBackend` for small-terminal rendering. Registry tests can live in the new module itself.
+- No material architectural conflict found: the brief's module fits as a new UI-independent file in the editor crate (`tui/src/commands.rs`), outside gev-ai, with no new dependency.
+
+## Implementation contracts
+
+1. **Module**: `tui/src/commands.rs` — no Ratatui, no editor state, no transport, no persistence. Contents:
+   - `CommandId` (typed enum: `Help`, `Model`, `Provider`, `Clear`).
+   - `CommandSpec { id, path, aliases, description }` — `path` is the canonical path WITH leading slash (`/help`); aliases are full tokens with leading slash.
+   - `REGISTRY: &[CommandSpec]` — exactly the four production commands, in display order `/help`, `/model`, `/provider`, `/clear`. No aliases are registered in production (the mechanism exists and is test-covered; no alias was requested).
+   - `search_in(specs, query) -> Vec<&CommandSpec>` and `resolve_in(specs, token) -> Option<CommandId>`, with `search`/`resolve` wrappers over `REGISTRY`. Taking the spec slice as a parameter lets tests exercise nested paths and aliases against a test-only registry without registering placeholders in production.
+2. **Matching** (query = the input text after the leading `/`; all comparisons case-insensitive via lowercase):
+   - Rank 1 exact: query equals a canonical path (sans slash) or an alias (sans slash).
+   - Rank 2 prefix: canonical path or alias starts with the query. The empty query (input exactly `/`) prefix-matches everything, so `/` lists all commands in registry order.
+   - Rank 3 nested path-segment: a proper suffix of the canonical path starting at a segment boundary starts with the query (covers both a single later segment, e.g. `need` in `settings/ai/need`, and a trailing multi-segment form, e.g. `ai/need`).
+   - Rank 4 substring: canonical path, an alias, or the description contains the query.
+   - Within a rank, registry order (stable). A spec appears once, at its best rank.
+3. **Execution strictness**: `resolve` requires the WHOLE input token to equal a canonical path or alias (case-insensitively). A partial query never resolves.
+4. **Command-mode shape**: command mode is active iff the input is a single whitespace-free token beginning with `/`. Anything else — empty input, text not starting with `/`, text containing whitespace (including pasted multiline text, whose newlines already became spaces), a `/` elsewhere — is ordinary chat input with unchanged behavior.
+5. **Panel state**: `cmd_selected` (highlight index into the current suggestions) and `cmd_dismissed` (Esc pressed for the current input text). Suggestion visibility is derived: command-shaped input AND not dismissed. Any input edit (`ai_insert`/`ai_delete`, which also serve paste) resets `cmd_selected` to 0 and clears `cmd_dismissed` — editing refreshes/re-arms; cursor-only movement does neither.
+6. **Keys while suggestions are visible** (handled in `handle_ai_key` after the switcher/form overlays, which keep precedence):
+   - Up/Down move the highlight, clamped at both ends (consumed even with no matches, so the transcript does not scroll behind the no-match display).
+   - Tab replaces the input with the highlighted suggestion's canonical path (cursor at end). With no matches, Tab does nothing.
+   - Enter executes the highlighted suggestion; with no highlight available it falls back to exact resolution of the input.
+   - Esc sets `cmd_dismissed`: suggestions hide, input and conversation untouched, nothing executes. A second Esc (suggestions already hidden) keeps its existing meaning (cancel stream / close panel).
+7. **Enter while command-shaped** (not dismissed), regardless of suggestion visibility details:
+   - A highlighted suggestion or an exact resolution executes.
+   - No match / no resolution: a local notice — `unknown command "/xyz" — Esc dismisses command mode; with it dismissed, Enter sends the text as an ordinary message` — and nothing is sent. Input is preserved.
+   - With `cmd_dismissed` set, Enter takes the ordinary send path: the literal text goes through `ai_send` unchanged. That is the explicit literal-send route.
+8. **Dispatch** (`ai_execute_command`): the input is consumed (cleared, cursor 0) before dispatch. While a request is streaming, no command executes: a local notice names the restriction (mirroring the switcher dropdown's streaming refusal) and the input is kept. Otherwise:
+   - `Help` → one `AiEntry::Notice` listing every registered command as `/path — description`, built from `REGISTRY`.
+   - `Model` → `ai_toggle_model_dropdown()` (existing guards apply: no-provider notice, streaming status).
+   - `Provider` → `ai_toggle_dropdown()` (existing guards apply).
+   - `Clear` → `clear_ai_conversation()` (existing operation: history, transcript, target, binding all released), followed by a `conversation cleared` notice so the reset is visible in the fresh transcript.
+9. **Locality**: dispatch never calls `ai_send`/`Session::send`; a recognized command adds no `AiEntry::Question`, no history entry, no turn record, and no provider request. `/help`'s listing and the unknown-command notice are `AiEntry::Notice` (panel-local display, not conversation history — the same class as the existing setup/freshness notices).
+10. **Rendering**: while suggestions are visible, the transcript area shows a header line (` commands · ↑↓ select · Tab complete · Enter run · Esc dismiss`), one row per suggestion (` /path — description`, highlight style identical to the dropdown's selected row), windowed around the selection bounded by the transcript height exactly as `ai_dropdown_lines_and_hits` windows. No-match shows one muted line: ` no commands match "/xyz" — Esc dismisses command mode; Enter then sends the text literally`. No mouse hits are registered for suggestion rows (keyboard-only, per the brief).
+11. **MAP.md**: add `tui/src/commands.rs` to the gev-editor section in the same commit as the module.
+
+## Checklist
+
+- [ ] Task file with source assessment + contracts recorded and committed before production code
+- [ ] `tui/src/commands.rs`: registry, typed ids, search/ranking, exact resolution (UI-independent, no new dependency)
+- [ ] Registry unit tests: exact/alias resolution, prefix/substring/nested discovery, stable ranking, case-insensitivity, empty query, no-match
+- [ ] Panel integration: derived suggestion state, Up/Down/Tab/Enter/Esc handling, dismissal + literal-send route, unknown-command notice, streaming gate
+- [ ] Dispatch into existing handlers: `/help` notice, `/model` → model dropdown, `/provider` → provider dropdown, `/clear` → `clear_ai_conversation`
+- [ ] Suggestion rendering bounded/windowed by terminal space, no-match line, small-terminal safety
+- [ ] Panel tests: keyboard navigation/completion/dismissal, local execution of each command, zero provider requests, no history entries, normal/multiline/literal slash behavior, conversation reset + profile-binding preservation, small dimensions + selection clamping
+- [ ] Full gev-editor suite with full output captured and cargo's own exit code; other suites untouched (editor only)
+- [ ] MAP.md updated in the module's commit
+- [ ] Push `cli-daemon-g1` to submit cross-platform CI; record run reference; do not poll; stop at awaiting-evaluation
