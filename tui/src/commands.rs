@@ -36,6 +36,30 @@ pub enum CommandId {
     /// Reset the conversation (the existing
     /// conversation-reset operation).
     Clear,
+    /// Open the inline settings view (C3.2).
+    Settings,
+    /// Settings: the editor's profile assignment.
+    SettingsProfile,
+    /// Settings: provider (opens the existing
+    /// provider selector, focused from settings).
+    SettingsProvider,
+    /// Settings: model (opens the existing model
+    /// selector, focused from settings).
+    SettingsModel,
+    /// Settings: the bound profile's context policy.
+    SettingsContext,
+    /// Settings: the bound profile's NEED capability.
+    SettingsNeed,
+    /// Settings: the bound profile's system prompt
+    /// extra.
+    SettingsPrompt,
+    /// Settings: the editor theme preset.
+    SettingsTheme,
+    /// Settings: compact mode.
+    SettingsCompact,
+    /// Settings: the read-only keyboard shortcut
+    /// reference.
+    SettingsKeyboard,
 }
 
 /// One registered command: its canonical path
@@ -60,11 +84,10 @@ pub struct CommandSpec {
 }
 
 /// The production registry, in display order.
-/// Exactly the commands whose operations exist
-/// today — no placeholders for C3.2's settings
-/// commands; nested-path support is exercised
-/// against test-only registries (see this
-/// module's tests) until those land.
+/// Exactly the commands whose operations exist —
+/// every settings command below opens the inline
+/// settings view (C3.2) focused on a functional
+/// setting; no placeholders.
 pub static REGISTRY: &[CommandSpec] = &[
     CommandSpec {
         id: CommandId::Help,
@@ -94,7 +117,105 @@ pub static REGISTRY: &[CommandSpec] = &[
         description: "reset the conversation (history, target and profile binding)",
         destructive: true,
     },
+    CommandSpec {
+        id: CommandId::Settings,
+        path: "/settings",
+        aliases: &[],
+        description: "open the inline settings view",
+        destructive: false,
+    },
+    CommandSpec {
+        id: CommandId::SettingsProfile,
+        path: "/settings/ai/profile",
+        aliases: &[],
+        description: "settings: the profile assigned to the editor (next conversation)",
+        destructive: false,
+    },
+    CommandSpec {
+        id: CommandId::SettingsProvider,
+        path: "/settings/ai/provider",
+        aliases: &[],
+        description: "settings: choose the provider (opens the provider selector)",
+        destructive: false,
+    },
+    CommandSpec {
+        id: CommandId::SettingsModel,
+        path: "/settings/ai/model",
+        aliases: &[],
+        description: "settings: choose the model (opens the model selector)",
+        destructive: false,
+    },
+    CommandSpec {
+        id: CommandId::SettingsContext,
+        path: "/settings/ai/context",
+        aliases: &[],
+        description: "settings: the profile's context policy (view / folded / full)",
+        destructive: false,
+    },
+    CommandSpec {
+        id: CommandId::SettingsNeed,
+        path: "/settings/ai/need",
+        aliases: &[],
+        description: "settings: the profile's NEED retrieval capability",
+        destructive: false,
+    },
+    CommandSpec {
+        id: CommandId::SettingsPrompt,
+        path: "/settings/ai/prompt",
+        aliases: &[],
+        description: "settings: the profile's extra system prompt",
+        destructive: false,
+    },
+    CommandSpec {
+        id: CommandId::SettingsTheme,
+        path: "/settings/ui/theme",
+        aliases: &[],
+        description: "settings: the editor theme preset",
+        destructive: false,
+    },
+    CommandSpec {
+        id: CommandId::SettingsCompact,
+        path: "/settings/ui/compact",
+        aliases: &[],
+        description: "settings: compact mode on/off",
+        destructive: false,
+    },
+    CommandSpec {
+        id: CommandId::SettingsKeyboard,
+        path: "/settings/keyboard",
+        aliases: &[],
+        description: "settings: keyboard shortcut reference (read-only)",
+        destructive: false,
+    },
 ];
+
+/// Validate a registry: every matchable name
+/// (canonical paths and aliases, case-insensitive)
+/// must belong to exactly one command — a name
+/// claimed twice would make `resolve` silently
+/// shadow one command behind the other (C3.2,
+/// C3.1's deferred registry-growth concern).
+/// Returns one problem string per collision; an
+/// empty result means the registry is sound. The
+/// production registry is pinned collision-free
+/// by this module's tests.
+pub fn registry_problems(specs: &[CommandSpec]) -> Vec<String> {
+    let mut seen: Vec<(String, &str)> = Vec::new();
+    let mut problems = Vec::new();
+    for spec in specs {
+        for name in names(spec) {
+            if let Some((_, owner)) = seen.iter().find(|(n, _)| *n == name) {
+                problems.push(format!(
+                    "'/{name}' is claimed by both {owner} and {}",
+                    spec.path
+                ));
+            } else {
+                seen.push((name, spec.path));
+            }
+        }
+    }
+    problems
+}
 
 /// A spec's matchable names, canonical path first,
 /// each without its single leading slash and
@@ -158,6 +279,15 @@ fn rank(spec: &CommandSpec, query: &str) -> Option<u8> {
 /// stable and the ranking total, so the same
 /// query always yields the same list.
 pub fn search_in<'a>(specs: &'a [CommandSpec], query: &str) -> Vec<&'a CommandSpec> {
+    // A malformed query never discovers anything
+    // (C3.2): a leading slash (the caller strips
+    // exactly one) or an empty interior segment
+    // (`//`) is not a path prefix, a segment or a
+    // substring of any registered name, and must
+    // not substring-match its way to a command.
+    if query.starts_with('/') || query.contains("//") {
+        return Vec::new();
+    }
     let q = query.to_lowercase();
     let mut hits: Vec<(u8, &CommandSpec)> = specs
         .iter()
@@ -186,6 +316,19 @@ pub fn search(query: &str) -> Vec<&'static CommandSpec> {
 pub fn resolve_in(specs: &[CommandSpec], token: &str) -> Option<CommandId> {
     let rest = token.strip_prefix('/')?;
     if rest.starts_with('/') {
+        return None;
+    }
+    // Malformed nested paths refuse (C3.2): an
+    // empty segment (`//`, a trailing slash), or a
+    // `.` / `..` segment, is not a command path —
+    // it must not resolve here even if a future
+    // registry entry could be read as matching it,
+    // so discovery and execution stay in agreement.
+    if rest.is_empty()
+        || rest
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
         return None;
     }
     let t = rest.to_lowercase();
@@ -290,7 +433,97 @@ mod tests {
         assert_eq!(resolve("/provider"), Some(CommandId::Provider));
         assert_eq!(resolve("/clear"), Some(CommandId::Clear));
         assert_eq!(resolve("/mod"), None);
-        assert_eq!(resolve("/settings/ai/need"), None);
+    }
+
+    #[test]
+    fn production_registry_resolves_the_settings_hierarchy() {
+        assert_eq!(resolve("/settings"), Some(CommandId::Settings));
+        assert_eq!(
+            resolve("/settings/ai/profile"),
+            Some(CommandId::SettingsProfile)
+        );
+        assert_eq!(
+            resolve("/settings/ai/provider"),
+            Some(CommandId::SettingsProvider)
+        );
+        assert_eq!(
+            resolve("/settings/ai/model"),
+            Some(CommandId::SettingsModel)
+        );
+        assert_eq!(
+            resolve("/settings/ai/context"),
+            Some(CommandId::SettingsContext)
+        );
+        assert_eq!(resolve("/settings/ai/need"), Some(CommandId::SettingsNeed));
+        assert_eq!(
+            resolve("/settings/ai/prompt"),
+            Some(CommandId::SettingsPrompt)
+        );
+        assert_eq!(resolve("/settings/ui/theme"), Some(CommandId::SettingsTheme));
+        assert_eq!(
+            resolve("/settings/ui/compact"),
+            Some(CommandId::SettingsCompact)
+        );
+        assert_eq!(
+            resolve("/settings/keyboard"),
+            Some(CommandId::SettingsKeyboard)
+        );
+        // Prefixes of registered paths are not
+        // commands: strict execution only.
+        assert_eq!(resolve("/settings/ai"), None);
+        assert_eq!(resolve("/settings/ui"), None);
+        assert_eq!(resolve("/settings/ai/need/extra"), None);
+    }
+
+    #[test]
+    fn malformed_nested_paths_do_not_resolve_or_discover() {
+        // Empty segments, trailing slashes and dot
+        // segments refuse execution (C3.2).
+        for token in [
+            "/settings//ai/need",
+            "/settings/ai//need",
+            "/settings/ai/need/",
+            "/settings/",
+            "/settings/./ai/need",
+            "/settings/ai/../ai/need",
+            "//settings/ai/need",
+        ] {
+            assert_eq!(resolve(token), None, "{token}");
+        }
+        // And they discover nothing: search sees the
+        // text after the one leading slash, so a
+        // doubled slash is a malformed query.
+        assert!(search("/settings/ai/need").is_empty());
+        assert!(search("settings//ai").is_empty());
+        assert!(search("//need").is_empty());
+    }
+
+    #[test]
+    fn production_registry_has_no_colliding_names() {
+        assert_eq!(registry_problems(REGISTRY), Vec::<String>::new());
+        assert_eq!(registry_problems(TEST_REGISTRY), Vec::<String>::new());
+    }
+
+    #[test]
+    fn registry_problems_names_collisions() {
+        static COLLIDING: &[CommandSpec] = &[
+            CommandSpec {
+                id: CommandId::Help,
+                path: "/help",
+                aliases: &["/settings"],
+                description: "one",
+                destructive: false,
+            },
+            CommandSpec {
+                id: CommandId::Settings,
+                path: "/settings",
+                aliases: &["/HELP"],
+                description: "two",
+                destructive: false,
+            },
+        ];
+        let problems = registry_problems(COLLIDING);
+        assert_eq!(problems.len(), 2, "{problems:?}");
     }
 
     #[test]
@@ -301,7 +534,22 @@ mod tests {
         );
         assert_eq!(
             paths(search("")),
-            vec!["/help", "/model", "/provider", "/clear"]
+            vec![
+                "/help",
+                "/model",
+                "/provider",
+                "/clear",
+                "/settings",
+                "/settings/ai/profile",
+                "/settings/ai/provider",
+                "/settings/ai/model",
+                "/settings/ai/context",
+                "/settings/ai/need",
+                "/settings/ai/prompt",
+                "/settings/ui/theme",
+                "/settings/ui/compact",
+                "/settings/keyboard"
+            ]
         );
     }
 
@@ -385,28 +633,60 @@ mod tests {
             paths(search_in(TEST_REGISTRY, "e")),
             vec!["/help", "/settings/ai/model", "/settings/ai/provider", "/settings/ai/need"]
         );
-        // A prefix match outranks a substring match
-        // on an earlier registry entry: with the
-        // production registry, "m" prefix-matches
-        // /model (rank 2) and substring-matches
-        // /help's description ("commands", rank 4) —
-        // /model wins despite /help's earlier
-        // registry position.
-        assert_eq!(paths(search("mo")), vec!["/model"]);
-        assert_eq!(paths(search("m")), vec!["/model", "/help"]);
+        // A prefix match outranks a segment match,
+        // which outranks a substring match: with the
+        // production registry, "mo" prefix-matches
+        // /model (rank 2), segment-matches
+        // /settings/ai/model (rank 3), and
+        // substring-matches /settings/ui/compact's
+        // description ("mode", rank 4) — in that
+        // order, regardless of registry position.
+        assert_eq!(
+            paths(search("mo")),
+            vec!["/model", "/settings/ai/model", "/settings/ui/compact"]
+        );
+        assert_eq!(
+            paths(search("m")),
+            vec![
+                "/model",
+                "/settings/ai/model",
+                "/help",
+                "/settings/ai/prompt",
+                "/settings/ui/theme",
+                "/settings/ui/compact"
+            ]
+        );
     }
 
     #[test]
     fn search_is_case_insensitive() {
         assert_eq!(paths(search_in(TEST_REGISTRY, "NEED")), vec!["/settings/ai/need"]);
         assert_eq!(paths(search_in(TEST_REGISTRY, "HeLp")), vec!["/help"]);
-        assert_eq!(paths(search("MODEL")), vec!["/model"]);
+        assert_eq!(
+            paths(search("MODEL")),
+            vec!["/model", "/settings/ai/model"]
+        );
     }
 
     #[test]
     fn no_match_is_empty() {
         assert!(search_in(TEST_REGISTRY, "zzzz").is_empty());
-        assert!(search("settings").is_empty());
-        assert!(search("need").is_empty(), "no nested settings commands exist yet");
+        assert!(search("zzzz").is_empty());
+    }
+
+    #[test]
+    fn settings_discovery_by_segment_and_prefix() {
+        // Nested segment discovery lands on the
+        // settings commands directly (C3.2).
+        assert_eq!(paths(search("need")), vec!["/settings/ai/need"]);
+        assert_eq!(paths(search("ai/need")), vec!["/settings/ai/need"]);
+        assert_eq!(paths(search("theme")), vec!["/settings/ui/theme"]);
+        assert_eq!(paths(search("keyboard")), vec!["/settings/keyboard"]);
+        // The bare prefix discovers the whole
+        // hierarchy: /settings itself at the prefix
+        // rank, then its children in registry order.
+        let hits = paths(search("settings"));
+        assert_eq!(hits.first(), Some(&"/settings"));
+        assert_eq!(hits.len(), 10, "{hits:?}");
     }
 }

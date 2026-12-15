@@ -317,6 +317,82 @@ settings action deletes or charges anything.
 limitations above are documented limitations, not new regimes:
 no ai.toml editing mechanism is added to the editor.
 
+### Checkpoints C–F — registry, inline settings, ownership, invariants (implemented)
+
+**C (registry).** `tui/src/commands.rs`: ten new `CommandId`s and
+registry entries (`/settings`, `/settings/ai/{profile,provider,
+model,context,need,prompt}`, `/settings/ui/{theme,compact}`,
+`/settings/keyboard`); no aliases registered (none needed — canonical
+paths only, so nothing can shadow). Deferred concerns addressed:
+(1) `resolve_in` now explicitly refuses malformed nested paths —
+empty segments (`//`, trailing slash) and `.`/`..` segments — and
+`search_in` refuses malformed queries (leading `/`, `//`) so
+discovery and execution agree; (2) `registry_problems()` validates
+that every canonical path/alias name is claimed by exactly one
+command, pinned collision-free for the production registry by test;
+(3) the highlight-vs-exact fix lives in `ai_command_enter`
+(ai_panel.rs): when the user explicitly navigated (↑/↓) and the
+highlighted suggestion names a different command than the exact
+textual token, the highlighted route decides (through the existing
+destructive gate); otherwise the exact route stands. Deterministic
+search unchanged; no new dependency. Existing C3.1 tests updated only
+where the registry legitimately grew (suggestion counts/rank lists in
+`commands.rs` tests and `c31_navigation_completion_and_dismissal`).
+
+**D (interface).** A settings mode of the existing AI panel
+(`tui/src/app/ai_panel.rs`): `SettingsState` on `AiPanel` (selection,
+feedback notice, keyboard sub-view, prompt-edit state — no config
+shadow). `/settings` and the nested commands open it focused;
+Up/Down select, Left/Right change enum/bool rows, Enter opens the
+existing selector or editor, Esc returns to chat (Esc in the keyboard
+sub-view returns to the rows first). Rendering replaces the
+transcript area exactly like the dropdown/suggestions branches, with
+the feedback notice pinned first; every row shows the current
+effective value (read live from the bound profile / session config /
+editor state) and its configuration scope.
+
+**E (ownership).** All AI mutations go through the existing shared
+gev-ai operations: assignment via `AiStateOp::SetProfileAssignment`
++ `aistate::transact_state` + `note_ai_commit` (new thin editor-side
+caller in `prefs.rs`, `set_editor_profile_assignment` — the same op
+the CLI uses; the working slice moves only on a committed write, so a
+failed persistence is disclosed as failed, never shown saved);
+provider/model via the existing selectors (which already route
+named → `record_selection`/`record_model_pick`, default → state
+picks); context/NEED/prompt-extra for a named profile via
+`update_profile`, followed by `ai_load_profile` so the next turn
+resolves the committed file. The assignment names the next
+conversation only — `bound_profile` is never touched, so a live
+conversation keeps its binding by construction. Default-profile
+limitations (documented in the B inventory) are surfaced in the view
+itself: context and prompt-extra rows show "ai.toml · no editor
+operation", NEED shows "always on (C2)", and cycling them explains
+instead of writing anything. Appearance: theme via a new
+`set_theme_preset` in `prefs.rs` (the `cycle_theme` operation with a
+named target: `ThemeSet::try_set_active` + sync + rebuild +
+`persist_state`); compact via the existing `toggle_compact`. No
+editor-side TOML editing was added anywhere. **Prompt decision:**
+`/settings/ai/prompt` IS registered — for a named profile it is
+functional through the panel's existing chat input (Enter on the row
+takes the input over prefilled with the current extra; Enter commits
+via `update_profile`, Esc cancels and restores the prior input; a
+failed commit keeps the edit open with the text intact and the
+failure disclosed). Under the default profile the row is display-only
+with the ai.toml limitation shown.
+
+**F (invariants).** One input owner: while settings is open,
+`handle_ai_key` routes every key to the settings handler after the
+dropdown/form branches (selectors and forms open OVER settings and
+hand keys back); `cmd_suggestions` is gated off while settings is
+open so command mode cannot shadow the view. The Ctrl+T arm is
+disarmed on entering settings and on every settings key (the view
+does not render the arm disclosure, so no presentation could
+authorize it — fail closed, consistent with the standing
+presentation-based requirement); the settings render branch still
+calls `note_disclosure_presentations` like the other replacing
+branches. No new consequential operation was added, no confirmation
+path was duplicated, and no other C3.1 contract was touched.
+
 ### Checkpoint A — warning cleanup (done)
 
 Inspected each site before editing:

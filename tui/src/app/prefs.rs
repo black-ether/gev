@@ -554,6 +554,62 @@ impl Model {
         self.persist_state();
     }
 
+    /// Set a specific theme preset (C3.2 settings):
+    /// the `cycle_theme` operation with the target
+    /// named instead of advanced to. Returns false
+    /// when the preset is unusable (a `Custom` with
+    /// no theme file this run) — nothing changes and
+    /// nothing persists in that case.
+    pub(super) fn set_theme_preset(&mut self, preset: PresetId) -> bool {
+        if !self.theme_set.try_set_active(preset) {
+            return false;
+        }
+        self.status = Some(format!("theme: {}", preset.name()));
+        self.sync_theme_from_set();
+        self.rebuild();
+        self.ensure_selected_visible();
+        self.persist_state();
+        true
+    }
+
+    /// Record the editor's profile assignment (C3.2
+    /// settings) through the ONE existing shared
+    /// operation — `AiStateOp::SetProfileAssignment`
+    /// over `gev_ai::aistate::transact_state`, the
+    /// same write the CLI's `gev profile use` makes —
+    /// folded back through `note_ai_commit` like any
+    /// AI-owner commit. The working slice moves only
+    /// on a committed write: a failed persistence
+    /// leaves the assignment as it was and returns
+    /// the failure for the caller to disclose (a
+    /// change that did not save is never shown as
+    /// saved). On success the returned `Ok` carries
+    /// any commit disclosure (recovery / uncertain
+    /// durability). The assignment names the NEXT
+    /// conversation's profile; no live conversation's
+    /// binding is touched here or by the op.
+    pub(super) fn set_editor_profile_assignment(
+        &mut self,
+        name: Option<String>,
+    ) -> Result<Option<String>, String> {
+        let Some(path) = self.state_path.clone() else {
+            return Err("no state file is attached to this run".to_string());
+        };
+        let ops = [AiStateOp::SetProfileAssignment {
+            frontend: gev_ai::profile::Frontend::Editor,
+            name: name.clone(),
+        }];
+        let opts = TransactOpts::new(PREF_DEADLINE);
+        match gev_ai::aistate::transact_state(&path, &opts, &ops) {
+            Ok(commit) => {
+                let disclosure = self.note_ai_commit(&commit, &ops);
+                self.state_ai.profile_editor = name;
+                Ok(disclosure)
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     /// One live-reload poll of the theme file (called by
     /// the event loop on each poll timeout): stat the
     /// file, and when its signature moved, re-resolve it

@@ -90,6 +90,120 @@ pub(super) struct AiProposal {
     lines: Vec<String>,
 }
 
+/// One row of the inline settings view (C3.2):
+/// a setting with an existing supported operation
+/// behind it (see the task file's Checkpoint B
+/// inventory — no row exists without one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SettingId {
+    Profile,
+    Provider,
+    Model,
+    Context,
+    Need,
+    Prompt,
+    Theme,
+    Compact,
+    Keyboard,
+}
+
+/// The settings rows in display order, grouped:
+/// AI profile, then Appearance, then Keyboard.
+pub(super) const SETTING_ROWS: &[SettingId] = &[
+    SettingId::Profile,
+    SettingId::Provider,
+    SettingId::Model,
+    SettingId::Context,
+    SettingId::Need,
+    SettingId::Prompt,
+    SettingId::Theme,
+    SettingId::Compact,
+    SettingId::Keyboard,
+];
+
+/// The inline settings view's state (C3.2), held
+/// on the panel while the view is open. The view
+/// is a mode of the existing AI panel: it replaces
+/// the transcript area, owns the keys while open,
+/// and every change routes through the existing
+/// shared operations — this state is only
+/// selection, view and feedback, never a shadow
+/// copy of any configuration.
+#[derive(Default)]
+pub(super) struct SettingsState {
+    /// The selected row: an index into
+    /// [`SETTING_ROWS`].
+    pub selected: usize,
+    /// The latest settings feedback (a saved
+    /// change, or a persistence failure that was
+    /// NOT saved), pinned at the top of the view
+    /// so it renders in the active interface.
+    pub notice: Option<String>,
+    /// The keyboard shortcut reference is showing
+    /// instead of the settings rows.
+    pub keyboard_view: bool,
+    /// The shortcut reference's search text.
+    pub kb_filter: String,
+    /// The shortcut reference's first visible row.
+    pub kb_scroll: usize,
+    /// The chat input is editing the bound named
+    /// profile's system prompt extra: Enter commits
+    /// through `update_profile`, Esc cancels and
+    /// restores `saved_input`.
+    pub prompt_edit: bool,
+    /// The chat input's text before prompt editing
+    /// took it over, restored on commit or cancel.
+    pub saved_input: Option<String>,
+}
+
+/// One row of the read-only keyboard shortcut
+/// reference (C3.2): the keys, what they do, and
+/// the interaction context they belong to. The
+/// table mirrors the actual key handlers
+/// (`Model::handle_key`, `handle_ai_key`,
+/// `handle_edit_key`); a test pins its contexts
+/// and a sample of its entries.
+pub(super) struct Shortcut {
+    pub keys: &'static str,
+    pub action: &'static str,
+    pub context: &'static str,
+}
+
+pub(super) const SHORTCUTS: &[Shortcut] = &[
+    Shortcut { keys: "q / Esc", action: "quit the viewer", context: "code view" },
+    Shortcut { keys: "↑ / ↓", action: "move the selection", context: "code view" },
+    Shortcut { keys: "PgUp / PgDn", action: "page up / down", context: "code view" },
+    Shortcut { keys: "g / G", action: "first / last section", context: "code view" },
+    Shortcut { keys: "← / →", action: "collapse / expand the selected section", context: "code view" },
+    Shortcut { keys: "Enter", action: "edit the selected section", context: "code view" },
+    Shortcut { keys: "c", action: "toggle compact mode", context: "code view" },
+    Shortcut { keys: "m", action: "toggle the comments view", context: "code view" },
+    Shortcut { keys: "t", action: "cycle the theme preset", context: "code view" },
+    Shortcut { keys: "a", action: "open the ask panel", context: "code view" },
+    Shortcut { keys: "/ or Ctrl+F", action: "open find", context: "code view" },
+    Shortcut { keys: "n / N", action: "next / previous find match", context: "code view" },
+    Shortcut { keys: "Ctrl+A", action: "select all rows", context: "code view" },
+    Shortcut { keys: "Shift+↑ / ↓", action: "extend the selection", context: "code view" },
+    Shortcut { keys: "Enter", action: "send the message", context: "ask panel" },
+    Shortcut { keys: "Esc", action: "cancel the stream, or close the panel", context: "ask panel" },
+    Shortcut { keys: "Ctrl+P", action: "open the provider selector", context: "ask panel" },
+    Shortcut { keys: "Ctrl+T", action: "test the connection (press twice to confirm)", context: "ask panel" },
+    Shortcut { keys: "↑ / ↓", action: "scroll the transcript; navigate command suggestions", context: "ask panel" },
+    Shortcut { keys: "Tab", action: "complete the highlighted command", context: "ask panel, command mode" },
+    Shortcut { keys: "/", action: "start a local command (try /help, /settings)", context: "ask panel" },
+    Shortcut { keys: "Ctrl+S", action: "save", context: "section editor" },
+    Shortcut { keys: "Ctrl+Z", action: "undo", context: "section editor" },
+    Shortcut { keys: "Ctrl+Shift+Z / Ctrl+Y", action: "redo", context: "section editor" },
+    Shortcut { keys: "Ctrl+C / Ctrl+X", action: "copy / cut the selection", context: "section editor" },
+    Shortcut { keys: "Ctrl+A", action: "select all text", context: "section editor" },
+    Shortcut { keys: "Ctrl+F", action: "open find", context: "section editor" },
+    Shortcut { keys: "Esc", action: "leave the editor (asks about unsaved changes)", context: "section editor" },
+    Shortcut { keys: "↑ / ↓", action: "select a setting", context: "settings" },
+    Shortcut { keys: "← / →", action: "change the selected setting", context: "settings" },
+    Shortcut { keys: "Enter", action: "open the setting's selector or editor", context: "settings" },
+    Shortcut { keys: "Esc", action: "return to chat", context: "settings" },
+];
+
 /// The AI ask panel's state (Phase 1, explain only).
 /// Per-file and in-memory only: nothing here is ever
 /// persisted, and a reload from disk resets the
@@ -310,6 +424,10 @@ pub struct AiPanel {
     /// destructive-command ruling's completion
     /// route). Reset by any input edit.
     pub(super) cmd_completed: bool,
+    /// The inline settings view (C3.2), while open:
+    /// it replaces the transcript area and owns the
+    /// panel's keys (see `SettingsState`).
+    pub(super) settings: Option<SettingsState>,
     /// The in-flight `GET /models` receiver, and the
     /// provider name it was fetched for.
     models_rx: Option<Receiver<Result<Vec<ai::ModelInfo>, String>>>,
@@ -7406,6 +7524,12 @@ impl Model {
     /// result is the visible no-match state, not
     /// hidden suggestions.
     pub(super) fn cmd_suggestions(&self) -> Option<Vec<&'static commands::CommandSpec>> {
+        // The settings view (C3.2) replaces the
+        // suggestion area while open, and its prompt
+        // edit owns the input: no command mode then.
+        if self.ai.settings.is_some() {
+            return None;
+        }
         if !self.cmd_shaped() || self.ai.cmd_dismissed {
             return None;
         }
@@ -7487,7 +7611,682 @@ impl Model {
                 self.clear_ai_conversation();
                 self.ai_notice("conversation cleared".to_string());
             }
+            CommandId::Settings => self.open_settings(None),
+            CommandId::SettingsProfile => self.open_settings(Some(SettingId::Profile)),
+            CommandId::SettingsProvider => {
+                self.open_settings(Some(SettingId::Provider));
+                self.ai_toggle_dropdown();
+            }
+            CommandId::SettingsModel => {
+                self.open_settings(Some(SettingId::Model));
+                self.ai_toggle_model_dropdown();
+            }
+            CommandId::SettingsContext => self.open_settings(Some(SettingId::Context)),
+            CommandId::SettingsNeed => self.open_settings(Some(SettingId::Need)),
+            CommandId::SettingsPrompt => self.open_settings(Some(SettingId::Prompt)),
+            CommandId::SettingsTheme => self.open_settings(Some(SettingId::Theme)),
+            CommandId::SettingsCompact => self.open_settings(Some(SettingId::Compact)),
+            CommandId::SettingsKeyboard => {
+                self.open_settings(Some(SettingId::Keyboard));
+                if let Some(s) = &mut self.ai.settings {
+                    s.keyboard_view = true;
+                }
+            }
         }
+    }
+
+    /// Open the inline settings view (C3.2),
+    /// optionally focused on one setting (the direct
+    /// nested commands). Any pending connection-test
+    /// arm is disarmed: the settings view does not
+    /// render the arm's disclosure, so no
+    /// presentation could authorize it while the
+    /// view is up (the standing fail-closed rule).
+    pub(super) fn open_settings(&mut self, focus: Option<SettingId>) {
+        self.ai.test_arm = None;
+        self.ai.test_arm_shown = None;
+        let selected = focus
+            .and_then(|f| SETTING_ROWS.iter().position(|r| *r == f))
+            .unwrap_or(0);
+        self.ai.settings = Some(SettingsState {
+            selected,
+            ..SettingsState::default()
+        });
+    }
+
+    /// The settings row's current effective value
+    /// and configuration scope, as the view displays
+    /// them: `(label, value, scope)`. Values are
+    /// read from the live sources — the bound
+    /// profile, the resolved session config, the
+    /// editor's own state — never from a settings
+    /// shadow copy.
+    fn setting_row(&self, id: SettingId) -> (String, String, String) {
+        let named = self.ai_named_profile();
+        let profile_name = if self.ai.profile.name.is_empty() {
+            gev_ai::profile::DEFAULT_PROFILE.to_string()
+        } else {
+            self.ai.profile.name.clone()
+        };
+        let profile_scope = if named {
+            format!("profile '{profile_name}' file · applies from the next turn")
+        } else {
+            "built-in default profile".to_string()
+        };
+        match id {
+            SettingId::Profile => {
+                let assigned = gev_ai::profile::assignment(
+                    &self.state_ai,
+                    gev_ai::profile::Frontend::Editor,
+                )
+                .unwrap_or(gev_ai::profile::DEFAULT_PROFILE)
+                .to_string();
+                let bound = self
+                    .ai
+                    .bound_profile
+                    .clone()
+                    .unwrap_or_else(|| assigned.clone());
+                let value = if bound == assigned {
+                    assigned
+                } else {
+                    format!("{assigned} (this conversation stays on {bound})")
+                };
+                (
+                    "profile (editor assignment)".to_string(),
+                    value,
+                    "state.toml · applies to the next conversation".to_string(),
+                )
+            }
+            SettingId::Provider => {
+                let value = self
+                    .ai
+                    .session
+                    .config()
+                    .map(|c| c.provider_name.clone())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| "(none)".to_string());
+                let scope = if named {
+                    profile_scope
+                } else {
+                    "state.toml selection · definitions shared in ai.toml".to_string()
+                };
+                ("provider".to_string(), value, scope)
+            }
+            SettingId::Model => {
+                let value = self
+                    .ai
+                    .session
+                    .config()
+                    .map(|c| c.model.clone())
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| "(no model)".to_string());
+                let scope = if named {
+                    profile_scope
+                } else {
+                    "state.toml selection".to_string()
+                };
+                ("model".to_string(), value, scope)
+            }
+            SettingId::Context => {
+                if named {
+                    (
+                        "context policy".to_string(),
+                        self.ai
+                            .profile
+                            .context_policy
+                            .unwrap_or_default()
+                            .as_str()
+                            .to_string(),
+                        profile_scope,
+                    )
+                } else {
+                    (
+                        "context policy".to_string(),
+                        self.ai.context_policy.as_str().to_string(),
+                        "ai.toml · no editor operation — edit ai.toml to change".to_string(),
+                    )
+                }
+            }
+            SettingId::Need => {
+                if named {
+                    (
+                        "NEED retrieval".to_string(),
+                        if self.ai.profile.capabilities.need {
+                            "on".to_string()
+                        } else {
+                            "off".to_string()
+                        },
+                        profile_scope,
+                    )
+                } else {
+                    (
+                        "NEED retrieval".to_string(),
+                        "on".to_string(),
+                        "built-in default profile · always on (C2)".to_string(),
+                    )
+                }
+            }
+            SettingId::Prompt => {
+                let extra = if named {
+                    self.ai
+                        .profile
+                        .system_prompt_extra
+                        .clone()
+                        .unwrap_or_default()
+                } else {
+                    self.ai.system_extra.clone()
+                };
+                let value = if extra.trim().is_empty() {
+                    "(none)".to_string()
+                } else {
+                    let one_line = extra.replace('\n', " ");
+                    let shown: String = one_line.chars().take(48).collect();
+                    if one_line.chars().count() > 48 {
+                        format!("{shown}…")
+                    } else {
+                        shown
+                    }
+                };
+                let scope = if named {
+                    format!("{profile_scope} · Enter edits")
+                } else {
+                    "ai.toml · no editor operation — edit ai.toml to change".to_string()
+                };
+                ("system prompt extra".to_string(), value, scope)
+            }
+            SettingId::Theme => (
+                "theme".to_string(),
+                self.theme_set.active().name().to_string(),
+                "editor preference · state.toml".to_string(),
+            ),
+            SettingId::Compact => (
+                "compact mode".to_string(),
+                if self.compact { "on" } else { "off" }.to_string(),
+                "editor preference · state.toml".to_string(),
+            ),
+            SettingId::Keyboard => (
+                "keyboard shortcuts".to_string(),
+                "view reference".to_string(),
+                "read-only · rebinding arrives in C3.3".to_string(),
+            ),
+        }
+    }
+
+    /// Set the settings view's feedback line (also
+    /// mirrored to the transcript, so the outcome
+    /// survives leaving the view).
+    fn settings_notice(&mut self, text: String) {
+        if let Some(s) = &mut self.ai.settings {
+            s.notice = Some(text.clone());
+        }
+        self.ai_notice(text);
+    }
+
+    /// Persist a behavioral edit to the bound NAMED
+    /// profile through the shared `update_profile`
+    /// operation, then reload the bound profile so
+    /// the view (and the next turn's resolution)
+    /// reads the committed contents. A failure is
+    /// disclosed as a failure: the working profile
+    /// is left exactly as it was.
+    fn settings_update_profile(
+        &mut self,
+        changes: gev_ai::profile::ProfileChanges,
+        success: String,
+    ) {
+        let Some(dir) = Self::profiles_dir() else {
+            self.settings_notice("no profiles directory is available".to_string());
+            return;
+        };
+        let name = self.ai.profile.name.clone();
+        match gev_ai::profile::update_profile(&dir, &name, &changes) {
+            Ok(_) => {
+                self.ai_load_profile();
+                self.settings_notice(success);
+            }
+            Err(e) => {
+                self.settings_notice(format!("could not save: {e}"));
+            }
+        }
+    }
+
+    /// Left/Right on a settings row (dir = -1/+1):
+    /// change a simple enum or boolean in place.
+    /// Rows whose operation is a selector (provider,
+    /// model) or a sub-view (keyboard) name that on
+    /// Enter instead.
+    fn settings_cycle(&mut self, dir: i32) {
+        let Some(s) = &self.ai.settings else { return };
+        let id = SETTING_ROWS[s.selected.min(SETTING_ROWS.len() - 1)];
+        match id {
+            SettingId::Profile => {
+                // Cycle the editor's assignment over
+                // the built-in plus the loadable named
+                // profiles (malformed entries are not
+                // assignable from here).
+                let Some(profiles_dir) = Self::profiles_dir() else {
+                    self.settings_notice("no profiles directory is available".to_string());
+                    return;
+                };
+                let mut names: Vec<String> =
+                    vec![gev_ai::profile::DEFAULT_PROFILE.to_string()];
+                for entry in gev_ai::profile::list_profiles(&profiles_dir) {
+                    if let gev_ai::profile::ProfileEntry::Valid(p) = entry {
+                        names.push(p.name.clone());
+                    }
+                }
+                let current = gev_ai::profile::assignment(
+                    &self.state_ai,
+                    gev_ai::profile::Frontend::Editor,
+                )
+                .unwrap_or(gev_ai::profile::DEFAULT_PROFILE)
+                .to_string();
+                let at = names.iter().position(|n| *n == current).unwrap_or(0);
+                let next = (at as i32 + dir).rem_euclid(names.len() as i32) as usize;
+                let name = names[next].clone();
+                let assignment = if name == gev_ai::profile::DEFAULT_PROFILE {
+                    None
+                } else {
+                    Some(name.clone())
+                };
+                match self.set_editor_profile_assignment(assignment) {
+                    Ok(disclosure) => {
+                        let mut text = format!(
+                            "editor profile assignment: {name} — applies to the next conversation"
+                        );
+                        if let Some(d) = disclosure {
+                            text = format!("{text} · {d}");
+                        }
+                        self.settings_notice(text);
+                    }
+                    Err(e) => {
+                        self.settings_notice(format!(
+                            "profile assignment could not be saved: {e}"
+                        ));
+                    }
+                }
+            }
+            SettingId::Context => {
+                if !self.ai_named_profile() {
+                    self.settings_notice(
+                        "the default profile's context policy lives in ai.toml — no editor operation changes it"
+                            .to_string(),
+                    );
+                    return;
+                }
+                let order = [
+                    ai::ContextPolicy::View,
+                    ai::ContextPolicy::Folded,
+                    ai::ContextPolicy::Full,
+                ];
+                let current = self.ai.profile.context_policy.unwrap_or_default();
+                let at = order.iter().position(|p| *p == current).unwrap_or(0);
+                let next = order[(at as i32 + dir).rem_euclid(3) as usize];
+                self.settings_update_profile(
+                    gev_ai::profile::ProfileChanges {
+                        context_policy: Some(Some(next)),
+                        ..Default::default()
+                    },
+                    format!(
+                        "context policy: {} — applies from the next turn",
+                        next.as_str()
+                    ),
+                );
+            }
+            SettingId::Need => {
+                if !self.ai_named_profile() {
+                    self.settings_notice(
+                        "NEED is always on for the built-in default profile (C2)".to_string(),
+                    );
+                    return;
+                }
+                let next = !self.ai.profile.capabilities.need;
+                self.settings_update_profile(
+                    gev_ai::profile::ProfileChanges {
+                        need: Some(Some(next)),
+                        ..Default::default()
+                    },
+                    format!(
+                        "NEED retrieval: {} — applies from the next turn",
+                        if next { "on" } else { "off" }
+                    ),
+                );
+            }
+            SettingId::Prompt => {
+                self.settings_notice(
+                    "press Enter to edit the system prompt extra".to_string(),
+                );
+            }
+            SettingId::Theme => {
+                let order = crate::theme::PresetId::ORDER;
+                let at = order
+                    .iter()
+                    .position(|p| *p == self.theme_set.active())
+                    .unwrap_or(0);
+                let next = order[(at as i32 + dir).rem_euclid(order.len() as i32) as usize];
+                if self.set_theme_preset(next) {
+                    self.settings_notice(format!("theme: {}", next.name()));
+                } else {
+                    self.settings_notice(format!(
+                        "theme {} is unavailable (no theme file this run)",
+                        next.name()
+                    ));
+                }
+            }
+            SettingId::Compact => {
+                self.toggle_compact();
+                self.settings_notice(format!(
+                    "compact: {}",
+                    if self.compact { "on" } else { "off" }
+                ));
+            }
+            SettingId::Provider | SettingId::Model => {
+                self.settings_notice(
+                    "press Enter to open the selector".to_string(),
+                );
+            }
+            SettingId::Keyboard => {
+                self.settings_notice(
+                    "press Enter to view the shortcut reference".to_string(),
+                );
+            }
+        }
+    }
+
+    /// Enter on a settings row: open the existing
+    /// selector or the appropriate editor.
+    fn settings_open_row(&mut self) {
+        let Some(s) = &self.ai.settings else { return };
+        let id = SETTING_ROWS[s.selected.min(SETTING_ROWS.len() - 1)];
+        match id {
+            SettingId::Provider => self.ai_toggle_dropdown(),
+            SettingId::Model => self.ai_toggle_model_dropdown(),
+            SettingId::Profile | SettingId::Context | SettingId::Need => {
+                self.settings_cycle(1)
+            }
+            SettingId::Theme | SettingId::Compact => self.settings_cycle(1),
+            SettingId::Prompt => {
+                if !self.ai_named_profile() {
+                    self.settings_notice(
+                        "the default profile's system prompt extra lives in ai.toml — no editor operation changes it"
+                            .to_string(),
+                    );
+                    return;
+                }
+                // Edit through the panel's existing
+                // chat input: it holds the extra while
+                // `prompt_edit` is set; Enter commits,
+                // Esc cancels (see `handle_ai_key`).
+                let extra = self
+                    .ai
+                    .profile
+                    .system_prompt_extra
+                    .clone()
+                    .unwrap_or_default();
+                if let Some(s) = &mut self.ai.settings {
+                    s.saved_input = Some(std::mem::take(&mut self.ai.input));
+                    s.prompt_edit = true;
+                    s.notice = Some(
+                        "editing the profile's system prompt extra — Enter saves, Esc cancels"
+                            .to_string(),
+                    );
+                }
+                self.ai.input_cursor = extra.chars().count();
+                self.ai.input = extra;
+                self.ai.cmd_dismissed = true;
+            }
+            SettingId::Keyboard => {
+                if let Some(s) = &mut self.ai.settings {
+                    s.keyboard_view = true;
+                    s.kb_scroll = 0;
+                }
+            }
+        }
+    }
+
+    /// Commit the prompt edit in the chat input
+    /// through `update_profile` (an emptied input
+    /// clears the field). On failure the edit stays
+    /// open with the text intact and the failure
+    /// disclosed — never shown as saved.
+    fn settings_commit_prompt_edit(&mut self) {
+        let text = self.ai.input.clone();
+        let changes = gev_ai::profile::ProfileChanges {
+            system_prompt_extra: Some(if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            }),
+            ..Default::default()
+        };
+        let Some(dir) = Self::profiles_dir() else {
+            self.settings_notice("no profiles directory is available".to_string());
+            return;
+        };
+        let name = self.ai.profile.name.clone();
+        match gev_ai::profile::update_profile(&dir, &name, &changes) {
+            Ok(_) => {
+                self.ai_load_profile();
+                let saved = if let Some(s) = &mut self.ai.settings {
+                    s.prompt_edit = false;
+                    s.saved_input.take()
+                } else {
+                    None
+                };
+                self.ai.input = saved.unwrap_or_default();
+                self.ai.input_cursor = self.ai.input.chars().count();
+                self.settings_notice(
+                    "system prompt extra saved — applies from the next turn".to_string(),
+                );
+            }
+            Err(e) => {
+                self.settings_notice(format!("could not save the prompt extra: {e}"));
+            }
+        }
+    }
+
+    /// Cancel the prompt edit: restore the chat
+    /// input as it was, change nothing.
+    fn settings_cancel_prompt_edit(&mut self) {
+        let saved = if let Some(s) = &mut self.ai.settings {
+            s.prompt_edit = false;
+            s.saved_input.take()
+        } else {
+            None
+        };
+        self.ai.input = saved.unwrap_or_default();
+        self.ai.input_cursor = self.ai.input.chars().count();
+        if let Some(s) = &mut self.ai.settings {
+            s.notice = Some("prompt edit cancelled — nothing was saved".to_string());
+        }
+    }
+
+    /// The shortcut rows matching the reference's
+    /// current filter (case-insensitive substring
+    /// over keys, action and context).
+    fn settings_shortcut_hits(&self) -> Vec<&'static Shortcut> {
+        let filter = self
+            .ai
+            .settings
+            .as_ref()
+            .map(|s| s.kb_filter.to_lowercase())
+            .unwrap_or_default();
+        SHORTCUTS
+            .iter()
+            .filter(|s| {
+                filter.is_empty()
+                    || s.keys.to_lowercase().contains(&filter)
+                    || s.action.to_lowercase().contains(&filter)
+                    || s.context.to_lowercase().contains(&filter)
+            })
+            .collect()
+    }
+
+    /// The settings view owns the panel's keys
+    /// while open (C3.2): one active input owner.
+    /// Returns after handling every key — chat
+    /// input, sends and command mode are all inert
+    /// behind the view.
+    fn handle_settings_key(&mut self, key: KeyEvent) {
+        // No settings key may leave a connection-test
+        // arm live behind the view (see
+        // `open_settings`).
+        self.ai.test_arm = None;
+        self.ai.test_arm_shown = None;
+        let in_keyboard = self
+            .ai
+            .settings
+            .as_ref()
+            .map(|s| s.keyboard_view)
+            .unwrap_or(false);
+        if in_keyboard {
+            match key.code {
+                KeyCode::Esc => {
+                    if let Some(s) = &mut self.ai.settings {
+                        s.keyboard_view = false;
+                        s.kb_filter.clear();
+                        s.kb_scroll = 0;
+                    }
+                }
+                KeyCode::Up => {
+                    if let Some(s) = &mut self.ai.settings {
+                        s.kb_scroll = s.kb_scroll.saturating_sub(1);
+                    }
+                }
+                KeyCode::Down => {
+                    let len = self.settings_shortcut_hits().len();
+                    if let Some(s) = &mut self.ai.settings {
+                        s.kb_scroll = (s.kb_scroll + 1).min(len.saturating_sub(1));
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(s) = &mut self.ai.settings {
+                        s.kb_filter.pop();
+                        s.kb_scroll = 0;
+                    }
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(s) = &mut self.ai.settings {
+                        s.kb_filter.push(c);
+                        s.kb_scroll = 0;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.ai.settings = None;
+            }
+            KeyCode::Up => {
+                if let Some(s) = &mut self.ai.settings {
+                    s.selected = s.selected.saturating_sub(1);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(s) = &mut self.ai.settings {
+                    s.selected = (s.selected + 1).min(SETTING_ROWS.len() - 1);
+                }
+            }
+            KeyCode::Left => self.settings_cycle(-1),
+            KeyCode::Right => self.settings_cycle(1),
+            KeyCode::Enter => self.settings_open_row(),
+            _ => {}
+        }
+    }
+
+    /// The settings view's lines (C3.2), rendered
+    /// into the transcript area the way the command
+    /// suggestions are: the feedback row is pinned
+    /// first, group headers and rows follow, the
+    /// selected row highlighted, every line wrapped
+    /// at the panel width so no feedback is cut
+    /// mid-instruction.
+    pub(super) fn ai_settings_lines(
+        &self,
+        ui: &crate::theme::UiTheme,
+        width: usize,
+    ) -> Vec<Line<'static>> {
+        let muted = Style::default().fg(Color::DarkGray);
+        let notice_style = Style::default()
+            .fg(ui.accent)
+            .add_modifier(Modifier::BOLD);
+        let selected_style = Style::default().fg(Color::Black).bg(ui.accent);
+        fn wrapped(rows: &mut Vec<Line<'static>>, text: &str, style: Style, width: usize) {
+            for seg in render::wrap_text(text, width.max(1)) {
+                rows.push(Line::from(Span::styled(seg, style)));
+            }
+        }
+        let mut rows: Vec<Line<'static>> = Vec::new();
+        let Some(settings) = &self.ai.settings else {
+            return rows;
+        };
+        if settings.keyboard_view {
+            wrapped(
+                &mut rows,
+                "keyboard shortcuts — read-only · type to search · ↑↓ scroll · Esc back",
+                notice_style,
+                width,
+            );
+            if !settings.kb_filter.is_empty() {
+                wrapped(
+                    &mut rows,
+                    &format!("search: {}", settings.kb_filter),
+                    muted,
+                    width,
+                );
+            }
+            let hits = self.settings_shortcut_hits();
+            if hits.is_empty() {
+                wrapped(&mut rows, "no shortcuts match", muted, width);
+            }
+            for sc in hits.iter().skip(settings.kb_scroll) {
+                wrapped(
+                    &mut rows,
+                    &format!("{} — {} ({})", sc.keys, sc.action, sc.context),
+                    Style::default(),
+                    width,
+                );
+            }
+            return rows;
+        }
+        wrapped(
+            &mut rows,
+            "settings · ↑↓ select · ←/→ change · Enter open · Esc back to chat",
+            notice_style,
+            width,
+        );
+        if let Some(notice) = &settings.notice {
+            let notice = notice.clone();
+            wrapped(&mut rows, &notice, notice_style, width);
+        }
+        let groups: [(&str, &[SettingId]); 3] = [
+            ("AI profile", &SETTING_ROWS[0..6]),
+            ("Appearance", &SETTING_ROWS[6..8]),
+            ("Keyboard", &SETTING_ROWS[8..9]),
+        ];
+        for (title, group) in groups {
+            wrapped(&mut rows, title, muted, width);
+            for id in group {
+                let index = SETTING_ROWS.iter().position(|r| r == id).unwrap_or(0);
+                let (label, value, scope) = self.setting_row(*id);
+                let marker = if index == settings.selected { "▸" } else { " " };
+                let style = if index == settings.selected {
+                    selected_style
+                } else {
+                    Style::default()
+                };
+                wrapped(
+                    &mut rows,
+                    &format!("{marker} {label}: {value}"),
+                    style,
+                    width,
+                );
+                wrapped(&mut rows, &format!("    {scope}"), muted, width);
+            }
+        }
+        rows
     }
 
     /// Enter on a command-shaped input (C3.1):
@@ -7510,11 +8309,24 @@ impl Model {
     /// suggestion area immediately (E1/B4).
     fn ai_command_enter(&mut self) {
         // Route (a): an exact whole-token match
-        // always executes (B1-strict resolution:
-        // malformed tokens never reach this branch).
-        if let Some(id) = commands::resolve(&self.ai.input) {
-            self.ai_execute_command(id);
-            return;
+        // executes (B1-strict resolution: malformed
+        // tokens never reach this branch) — with one
+        // exception (C3.2, C3.1's deferred concern):
+        // an EXPLICITLY highlighted suggestion, one
+        // the user navigated to with ↑/↓, must not
+        // lose to a different exact textual match.
+        // When the user navigated and the highlight
+        // names a different command than the exact
+        // token, the highlighted route below decides
+        // (including its destructive gate).
+        let exact = commands::resolve(&self.ai.input);
+        let highlight_wins = self.ai.cmd_navigated
+            && matches!(self.cmd_highlighted(), Some(spec) if Some(spec.id) != exact);
+        if !highlight_wins {
+            if let Some(id) = exact {
+                self.ai_execute_command(id);
+                return;
+            }
         }
         match self.cmd_highlighted() {
             Some(spec)
@@ -7575,6 +8387,41 @@ impl Model {
         }
         if self.ai.form.is_some() {
             return self.handle_form_key(key);
+        }
+        // The inline settings view (C3.2) owns the
+        // keys while open — after the dropdown and
+        // the forms, which open OVER it (Enter on
+        // the provider/model rows) and hand the keys
+        // back when they close. One active input
+        // owner at a time.
+        if self.ai.settings.is_some() {
+            let prompt_edit = self
+                .ai
+                .settings
+                .as_ref()
+                .map(|s| s.prompt_edit)
+                .unwrap_or(false);
+            if !prompt_edit {
+                self.handle_settings_key(key);
+                return false;
+            }
+            // Prompt editing: the chat input is the
+            // editor. Enter commits and Esc cancels
+            // here; every other key falls through to
+            // the ordinary text-editing path below
+            // (command mode is gated off while the
+            // edit is active — see `cmd_suggestions`).
+            match key.code {
+                KeyCode::Enter => {
+                    self.settings_commit_prompt_edit();
+                    return false;
+                }
+                KeyCode::Esc => {
+                    self.settings_cancel_prompt_edit();
+                    return false;
+                }
+                _ => {}
+            }
         }
         // The Ctrl+T charge-confirmation lifecycle
         // is handled BEFORE any command-specific
@@ -8750,6 +9597,44 @@ impl Model {
             self.ai.thinking_hits.clear();
             self.ai.form_hits.clear();
             let lines = self.ai_command_lines(&ui, width);
+            frame.render_widget(
+                Paragraph::new(lines),
+                Rect::new(inner.x, inner.y, inner.width, transcript_h),
+            );
+            self.note_disclosure_presentations(
+                frame,
+                Rect::new(inner.x, inner.y, inner.width, transcript_h),
+            );
+            let preview = self.ai_preview();
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    preview,
+                    Style::default().fg(Color::DarkGray),
+                ))),
+                Rect::new(inner.x, inner.y + transcript_h, inner.width, 1),
+            );
+            frame.render_widget(
+                Paragraph::new(input_lines),
+                Rect::new(inner.x, inner.y + transcript_h + 1, inner.width, input_h),
+            );
+            let cx = inner.x.saturating_add(cursor_col as u16);
+            let cy = inner.y + transcript_h + 1 + cursor_line as u16;
+            return if cx < inner.x + inner.width && cy < inner.y + inner.height {
+                Some((cx, cy))
+            } else {
+                None
+            };
+        }
+        // The inline settings view (C3.2) replaces
+        // the transcript area while open, the same
+        // way the dropdown and the suggestions do
+        // (the preview and input lines below stay
+        // live — the input is the prompt editor
+        // while a prompt edit is active).
+        if self.ai.settings.is_some() {
+            self.ai.thinking_hits.clear();
+            self.ai.form_hits.clear();
+            let lines = self.ai_settings_lines(&ui, width);
             frame.render_widget(
                 Paragraph::new(lines),
                 Rect::new(inner.x, inner.y, inner.width, transcript_h),

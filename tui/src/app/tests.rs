@@ -15388,7 +15388,7 @@ fn c31_navigation_completion_and_dismissal() {
     open_ai_view(&mut m, &url);
     type_text(&mut m, "/");
     let hits = m.cmd_suggestions().expect("typing / opens the suggestions");
-    assert_eq!(hits.len(), 4, "all four commands listed: {hits:?}");
+    assert_eq!(hits.len(), 14, "all fourteen commands listed: {hits:?}");
     assert_eq!(m.ai.cmd_selected, 0);
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Down);
@@ -15396,23 +15396,31 @@ fn c31_navigation_completion_and_dismissal() {
     press(&mut m, KeyCode::Up);
     assert_eq!(m.ai.cmd_selected, 1);
     // The selection clamps at both ends.
-    for _ in 0..10 {
+    for _ in 0..20 {
         press(&mut m, KeyCode::Down);
     }
-    assert_eq!(m.ai.cmd_selected, 3);
-    for _ in 0..10 {
+    assert_eq!(m.ai.cmd_selected, 13);
+    for _ in 0..20 {
         press(&mut m, KeyCode::Up);
     }
     assert_eq!(m.ai.cmd_selected, 0);
     // Editing refreshes the suggestions: "/m"
-    // narrows to /model (prefix rank) and /help
-    // (description substring rank), selection back
-    // at the top.
+    // narrows by rank — /model (prefix),
+    // /settings/ai/model (nested segment), then the
+    // description-substring hits in registry order —
+    // selection back at the top.
     type_text(&mut m, "m");
     let hits = m.cmd_suggestions().expect("still in command mode");
     assert_eq!(
         hits.iter().map(|s| s.path).collect::<Vec<_>>(),
-        vec!["/model", "/help"]
+        vec![
+            "/model",
+            "/settings/ai/model",
+            "/help",
+            "/settings/ai/prompt",
+            "/settings/ui/theme",
+            "/settings/ui/compact"
+        ]
     );
     assert_eq!(m.ai.cmd_selected, 0);
     // Tab completes the highlighted canonical path.
