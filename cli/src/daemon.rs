@@ -415,6 +415,10 @@ const BUSY: &str = "the AI daemon is busy with another session";
 /// surfaced the generic file-lock text).
 pub(crate) const ALREADY_RUNNING: &str =
     "another gev AI daemon is already running for this config root";
+/// The daemon boundary carries no credential material: clients send
+/// selection names, never keys, so the daemon can only execute
+/// providers that need no key (`auth = "none"`). A keyed selection is
+/// refused at resolution, before anything is dispatched.
 pub(crate) const KEYLESS_ONLY: &str = "the AI daemon supports only providers with auth = \"none\"";
 
 #[derive(Clone, Copy, PartialEq, Eq)]

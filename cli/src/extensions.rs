@@ -346,6 +346,11 @@ fn dispatch_at(root: &Path, id: &str, command: &str, tail: &[OsString]) -> Resul
         .map(OsString::from)
         .chain(tail.iter().cloned())
         .collect();
+    // Spawn contract: argv only, and the child environment is cleared
+    // unless `launch_check` approved the registration's inherit-env
+    // grant; `spawn` itself adds only `GEV_EXTENSION_DATA_DIR`. An
+    // extension therefore sees no host configuration (including no
+    // config root) unless the user granted inheritance at install.
     let mut child = spawn(&executable, &args, &data, inherit)
         .map_err(|e| format!("extension '{id}' could not be started: {e}"))?;
     drop(lock);
