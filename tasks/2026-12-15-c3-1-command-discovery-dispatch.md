@@ -860,3 +860,145 @@ E2 corrective round completed: 2026-12-15T14:09:00+08:00.
 Status: awaiting-evaluation — Hana's narrow E3 verification of the
 constrained-size feedback blocker only. Commits: reproduction
 `67f649e`, fix `a2511de` (CI-tested head), this close-out record.
+
+## Independent E3 evaluation (Hana, 2026-12-15)
+
+Agent: Hana (independent narrow E3 evaluation; Ether implemented)
+Evaluated: implementation `a2511de`, record `154de76`, E2 baseline
+`c6704d1`, branch `cli-daemon-g1`. Scope: only the remaining E2
+constrained-size feedback blocker — previously failing dimensions
+with rendered output and counted requests, disclosure/dispatch
+gating in suggestions, dropdowns and the plain panel, shrink/grow
+between presses, retained arms, transcript scrolling,
+displayed-vs-fits, compact refusal wording accuracy, and CI run
+49476690953. E1/E2 evidence reused for all closed contracts; the
+full command-discovery evaluation was not repeated. No production
+changes, no C3.2, no merge. Evidence in Hana's folder
+`2026-12-15-muse-evaluation-c3-1-e3-slash-commands/` (25 independent
+probe tests across three legs — real key paths, counting stubs,
+drawn TestBackend output including frames at the real app's
+inline-viewport height; executor tests re-run only as a second
+layer).
+
+**Verdict: not-yet.** The front-loaded wording and gate work at
+ordinary sizes and in the executor's full-frame geometry, and
+resize/scroll/retained-arm behavior holds — but the gate's fit-math
+does not match the real draw geometry, so blind dispatch remains
+reproducible, and the compact refusal mirrors misdescribe the two
+key sequences Jo's E3 brief named.
+
+### Blockers (reproduced)
+
+**1. Gate geometry ≠ real draw geometry (heights 8–11, plus a width
+off-by-one).** `ai_disclosure_area` derives transcript rows from the
+full terminal height (`th − framed − footer − search` through
+`visible_panel_rows`), but the real app draws into an inline
+viewport of `desired_height()` rows capped at ~80% of `th`
+(`terminal.rs` `adapt_height`, `app.rs` cap). At terminal heights
+8–11 (default theme) the gate overcounts: th=8 gate 1 vs drawn 0
+transcript rows, th=9 2 vs 0, th=10/11 2 vs 1; equal from th=12.
+Drawn at real viewport height (`term_size=(w,h)`, frame height
+`desired_height()`), armed via real Ctrl+T, the second press
+dispatched `GET /v1/models` + `POST /v1/chat/completions` with the
+charge clause cut or absent in all three contexts: suggestions
+40×10/40×11 (only `press Ctrl+T again to test stub —` drawn),
+80×9/40×9/80×8 (no transcript row at all); dropdown 80×10/80×11
+(header row only, arm line below the fold), 80×9; plain 80×10/80×11
+(notice tail only), 60×10, 64×10 with long transcript/scrollbar,
+80×9. The executor's `c31_e2_draw` draws at frame height = terminal
+height, which the real app never does at these sizes, so its
+40×10/80×10 "visible + dispatch" evidence overstates the transcript
+by one row and its six tests pass while missing these cells.
+Separately, a width off-by-one: the gate wraps the essential text
+at `tw − framed` (18 at 20-wide) while the render wraps at 17
+(scrollbar column), so at **20×18** and **arm+refusal 20×24** the
+drawn pinned rows end `…can incur / a provider` (charge word cut)
+yet the second Ctrl+T dispatched — even in full-frame geometry.
+Fix shape: derive the gate's space from the same allocation the
+draw uses (`desired_height()`/cap content rows and the render wrap
+width), or gate on last-drawn visibility; regression draws must use
+real viewport height.
+
+**2. Compact refusal wording misdescribes the actual key
+sequences.** Verified by pressing the keys: the unknown-command
+mirror `Enter sends literally · unknown command · Esc dismisses`
+states Enter as sufficient — Enter alone does not send (input kept,
+zero requests, refusal repeats); literal sending requires **Esc
+then Enter** (verified: exactly 1 POST). At 40×10 the mirror is the
+only instruction drawn, so a user following it literally presses
+Enter and nothing sends. The streaming mirror `Esc cancels the
+stream · …` likewise omits that while suggestions are active the
+first Esc only dismisses them (still streaming) and a **second Esc**
+cancels. The destructive mirror is accurate and all three routes
+(type fully / ↑↓-select / Tab-complete, then Enter) were verified.
+Fix is wording-only and front-loadable, e.g. `Esc, then Enter sends
+literally` and `Esc Esc cancels the stream`.
+
+**3. Remove-arm second Del is ungated.** The dropdown removal arm
+line is wrapped/pinned by this round, but `ai_remove_provider` has
+no fit/display gate and the undo clause ends the line. With a
+managed provider (real `ai.toml`), the second Del removed the
+provider (2→1, file rewritten) with `cannot be undone` not drawn at
+40×10, 16×10, 80×8 (full frame) and 80×10, 40×10 (real geometry);
+visible at 80×24. Same confirmation-without-displayed-disclosure
+class as the test arm; the E2 dropdown-parity contract gated the
+test arm explicitly, so this is recorded as a blocker in that class
+for Jo to scope.
+
+### Secondary feedback gaps (no dispatch)
+
+- The blocked-press mirror (`test blocked…enlarge terminal`) is
+  never drawn at the blocked sizes 16×10/20×10/24×15 — the arm's
+  essential rows fill the pinned area and the mirror is appended
+  past the cap; the transcript notice is behind the suggestions.
+- Arm + refusal at 40×10: charge clause drawn and dispatch
+  permitted, but the refusal's literal-send route is absent
+  (executor tested this pair only at 80×10).
+- Residual refusal truncations at 30×10/24×15: no-match route cut
+  after `Enter then sends the text`, destructive cut after
+  `↑↓-select or`, unknown cut after `· Esc`.
+- Plain-panel whole-notice over-block (30×15/24×20/20×24 charge +
+  action drawn but blocked) is fail-closed and by contract; noted
+  only.
+
+### Verified
+
+- Full-frame geometry / heights ≥12: dispatch exactly when the
+  essential disclosure is fully drawn — suggestions matrix 41/42
+  cells (the 20×18 failure above), dropdown and plain matrices with
+  no blind dispatch; E2's 20×24/16×24 cells now draw and dispatch
+  correctly; blocked cells dispatch zero with the arm retained
+  (grow + redraw + press then dispatches); long provider names
+  (30/45/58 chars) fail-closed, no blind dispatch; long input,
+  search-bar-open and form contexts cannot reach the gate armed.
+- Resize between presses, all contexts, with redraw as the real app
+  does: arm large → shrink → blocked (zero requests, arm retained)
+  → grow → dispatch; arm small → grow → dispatch; shrink to
+  degenerate → blocked; shrink-still-fits → dispatch.
+- Scrolling: arming while scrolled up snaps follow and shows the
+  disclosure before dispatch; scrolling away after display and then
+  confirming is the contracted exemption (disclosure was
+  displayed); a blocked arm plus scrolling stays blocked.
+- Retained arms / context switches: paste plain↔suggestions, Tab
+  Providers↔Models (Ctrl+T in Models only notices, zero dispatch),
+  dropdown navigation over 13 providers keeps the disclosure
+  pinned, blocked arm then typing/Esc/scroll/paste/Ctrl+P all zero
+  dispatch, dropdown Esc disarms. No-draw resize and unknown-size
+  legacy dispatch are harness-only: the real event loop draws
+  between events and seeds `term_size` at startup.
+- CI run 49476690953 completed **12/12 success** at exact
+  `a2511de` (test/lifecycle/installer ×
+  ubuntu/windows/macos-15/macos-15-intel); no run at `154de76`
+  (`[skip ci]`). Editor suite reproduced exit 0 — lib 643 (637+6),
+  bin 7, ai_a7a 5, golden 2, highlight 9, state_cli 2, doc 0;
+  executor `c31_e2_*` 6/6 by name (geometry caveat above). Scope
+  `c6704d1..a2511de` is 3 files (task file, `ai_panel.rs`,
+  `tests.rs`); `a2511de..154de76` task-file-only; no
+  Cargo/commands.rs/ai/cli/daemon/config/gevh changes, no C3.2
+  surface, not merged into main.
+
+Status: awaiting Jo's acceptance and a narrow corrective round —
+gate space derived from the real draw allocation (and render wrap
+width), refusal wording naming the Esc-then-Enter and two-Esc
+sequences, and a display gate for the remove arm. No production
+changes, no C3.2, no merge.
