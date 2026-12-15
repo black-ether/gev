@@ -9,7 +9,7 @@
 Agent: Ether (implementation); Hana (independent E1 evaluation)
 Started: 2026-12-15T10:48:00+08:00
 Completed: 2026-12-15T10:57:29+08:00 (implementation); E1 evaluation 2026-12-15; E1 corrective round 2026-12-15T12:43:28+08:00
-Status: awaiting-evaluation — E1 corrective round complete, submitted to CI; Hana's E2 is the gate. Not merged to main.
+Status: awaiting-evaluation — E2 corrective round complete (the constrained-size feedback blocker: front-loaded pinned wording, second-Ctrl+T dispatch gate judged at the current size, dropdown parity, compact refusals), submitted to CI; Hana's narrow E3 verification of that blocker is the gate. Not merged to main.
 
 Verification record (at `35bf779`, after `git pull --ff-only` — already up to date):
 - `cargo test --manifest-path tui/Cargo.toml` — exit 0, full output captured to a file: lib 631 passed / 0 failed (615 baseline + 9 registry + 7 panel), bin 7, ai_a7a 5, golden 2, highlight 9, state_cli 2, doc-tests 0.
@@ -850,5 +850,13 @@ Submit CI and stop for narrow E3 verification of this blocker only.
     fix revision, full output `/tmp/c31e2-full.log`, **exit 0** —
     lib 643 passed (637 + 6 new), bin 7, ai_a7a 5, golden 2,
     highlight 9, state_cli 2, doc-tests 0. Editor only was touched
-- [ ] Push `cli-daemon-g1` to submit CI; record the run; do not
+- [x] Push `cli-daemon-g1` to submit CI; record the run; do not
   poll; stop at awaiting-evaluation for Hana's narrow E3
+  - Evidence: push `c6704d1..a2511de` exit 0; CI run 49476690953
+    (workflow `test`, head `a2511de`) recorded from one
+    `gh run list` check as queued; not polled; not merged to main
+
+E2 corrective round completed: 2026-12-15T14:09:00+08:00.
+Status: awaiting-evaluation — Hana's narrow E3 verification of the
+constrained-size feedback blocker only. Commits: reproduction
+`67f649e`, fix `a2511de` (CI-tested head), this close-out record.
