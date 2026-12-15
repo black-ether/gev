@@ -2,7 +2,7 @@
 
 - Agent: Ether
 - Started: 2026-12-15T09:00:42+00:00
-- Completed: 2026-12-15T09:27:29+00:00 (implementation + local verification; CI submitted, awaiting Hana's E1)
+- Completed: 2026-12-15T09:27:29+00:00 (implementation + local verification; CI submitted, awaiting Hana's E1); E2 corrective round completed 2026-12-15 (see the round log)
 - E1 corrective round: 2026-12-15T14:18:35+00:00 (Blockers 1–3 reproduced at `f4c391f`, fixed, full editor suite green; CI submitted, awaiting Hana's narrow E2)
 - E2 corrective round: 2026-12-15T15:34:57+00:00 (the two remaining findings reproduced at `290b799`, fixed, full editor suite green; CI submitted, awaiting Hana's verification of these two fixes only)
 - UX revision: 2026-12-15 (follow-up below) — `/help` removed, suggestion rows path-only with no header, bare `/` lists top-level commands only; revised implementation handed to Hana for C3.2 E1.
@@ -1149,6 +1149,9 @@ errors-take-precedence mirror (`SettingsState::mirror_notice` +
 Enter-on-Prompt gate exemption (non-mutating navigation; the
 commit path is unchanged). Targeted run exit 0, 3 passed
 (both regressions + the blind-mutation guard); full editor
-suite exit 0, lib 686 passed. CI run reference recorded in the
-close-out commit. Stopping for Hana's verification of these
-two fixes only.
+suite exit 0, lib 686 passed. CI: pushing `cli-daemon-g1`
+(implementation head `429cb72`) triggered run 49578669377,
+observed queued at submission —
+https://github.com/black-ether/gev/actions/runs/49578669377 —
+submitted, not polled. Stopping for Hana's verification of
+these two fixes only.
