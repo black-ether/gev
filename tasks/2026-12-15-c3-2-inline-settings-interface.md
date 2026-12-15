@@ -912,3 +912,143 @@ observed queued at submission —
 https://github.com/black-ether/gev/actions/runs/49561282667 —
 submitted, not polled. Stopping for Hana's narrow E2
 verification of Blockers 1–3.
+
+## Independent E2 evaluation (Hana, 2026-12-15)
+
+Narrow evaluation of the three E1 blockers at record `a2d18b0` / implementation `7988d80` (corrective base `f4c391f`, reproduction `35c11ec`); E1 evidence reused elsewhere; keyboard reference incompleteness remains non-blocking for C3.3. Original E1 reproductions re-run plus targeted probes, legacy-test assertion comparison, CI reconciliation. No production changes.
+
+
+## Verdict: not-yet — Blocker 3 not fully closed, one small corrective regression
+
+Blocker 1 is closed. Blocker 2's E1 cells are closed and the
+blind-mutation gate holds, with one narrow fail-closed regression
+below. Blocker 3 remains open in the original E1 configuration.
+
+### Remaining blocker 1 (E1 Blocker 3) — key-setup hint overwrites selector failure feedback
+
+Reproduced in the original E1 cell: corrupted bound profile,
+`/settings/ai/provider` → pick Beta, with the provider's env key
+not set. The notice sequence ends "the selection of Beta for
+profile 'work' could not be saved: …" followed by "Beta: key not
+set — set GEV_A6A_ALPHA_KEY …"; because the `ai_notice` mirror is
+a single slot, the hint posted after the failed scoped select
+clobbers the failure in the settings view. The rendered 80x24
+frame shows the hint and `provider: Alpha`, with no failure text.
+Profile byte-unchanged, previous effective value shown, no
+misleading saved claim — but the failure is not immediately
+visible on return, which is exactly what B3 requires. This is a
+realistic configuration (env-key provider without the key set),
+not a fixture artifact; the executor's regression test avoids it
+by setting the env key in its fixture. Fix shape: the failure
+must not be clobbered by the subsequent hint (priority, append,
+or suppress the hint after a failed save), and the regression
+test should drop the env-key setup so it pins the E1 cell.
+
+Verified around it: provider failure with the env key set is
+visible in settings with recovery succeeding and no stale notice;
+named model-pick failure renders "the model choice could not be
+saved to profile 'work': …" with profile byte-unchanged and old
+model shown; default provider failure (unwritable state) renders
+in settings with ai.toml byte-unchanged; success semantics
+unchanged (named pick writes profile only, default model pick
+persists to state). At constrained sizes the failure feedback is
+partial at 60x16 (first line only, "saved" cut) and absent at
+40x10 (single transcript row) — recorded under observations.
+
+### Remaining blocker 2 (corrective regression, Blocker 2 gate) — long wide-character value displayed but never presented at 80x24
+
+A named profile with a long wide-character system-prompt extra
+(60 CJK chars, shown value first 48 + `…`) is fully displayed at
+80x24 — label, wrapped value and scope all in frame — but
+presentation never records, so Enter is blocked with "not fully
+visible at this terminal size — enlarge the terminal". It works
+at 120x24. Controls present fine at 80x24: short wide extra,
+long ASCII with spaces, long ASCII token. Root cause:
+`note_settings_presentation` substring-matches `label: value`
+against row-joined frame text; the row-join space lands inside
+the unspaced wrapped wide value, so it never matches. The same
+shape hits any unspaced value long enough to wrap (e.g. a very
+long model name). Fail-closed with a remedy, but a
+corrective-introduced regression at the standard size for a
+realistic value, in the same family as C3.1 E4's wide-character
+blocker; the gate's contract is to prevent blind mutation when
+the setting cannot be displayed, not to refuse a displayed one.
+Fix shape: whitespace/wrap-join-tolerant comparison in the
+readback match.
+
+## Closed / verified
+
+- **Blocker 1 closed.** Original reproduction re-run (live
+  conversation, counting stub): `/settings/`, `/settings/ai/`,
+  `/settings/ui/`, `/ai/`, `/ui/`, `/SETTINGS/` discover nothing,
+  Enter takes the unknown-command route, input preserved,
+  settings/selector not opened, history intact, request count
+  unchanged. A >500-query agreement sweep: every empty/dot-segment
+  shape discovers nothing and refuses resolution; valid partials
+  still discover without resolving. Bare `/`, ranking lists,
+  highlight-beats-exact, Tab completion (incl. `/nee` →
+  `/settings/ai/need`), deliberate navigation selection, exact
+  `/settings`, and destructive protection all preserved.
+- **Blocker 2 E1 cells closed; gate holds.** 80x24 default
+  context/NEED show label+value+limitation scope; all 9 rows,
+  default and named, show label+value+essential scope at 80x24,
+  and label+scope at 60x16/40x24. 60x16 with notice renders
+  selection+scope+feedback (header dropped). Feedback renders at
+  80x24/60x16/40x24. Blind mutation blocked on every mutating
+  row with no presenting draw, after navigation to an unpresented
+  row, after resize smaller, and at zero/tiny sizes — state and
+  profile byte-identical, no selector/prompt-edit/reference
+  opened; a presenting draw re-enables exactly the intended
+  change; Up/Down/Esc ungated. Presentation is genuine
+  frame-buffer readback (label+value and full scope, wide-char
+  continuation skipped), no predictive geometry; historical
+  transcript text cannot falsely present. Normal 80x24 use clean,
+  no leaked state. (Remaining blocker 2 above is the one
+  false-negative class.)
+- **Six legacy tests retain original assertions.** The six tests
+  gained only `c32_e1_present` real-draw calls (10 sites) before
+  mutating keys; every original behavioral assertion retained
+  verbatim. The seventh change replaces the masking 40x10
+  "header survives" assertion with the stronger selected-row
+  assertion. The six regression tests verified failing at
+  `35c11ec` (0/6, exit 101, blocker reasons) and passing at
+  `7988d80`.
+- **CI/counts/scope.** Run 49561282667 head `7988d80`: 11/12 jobs
+  success; only `lifecycle (macos-15)` cancelled queued with 0
+  steps (conclusion failure from cancellation); all Windows jobs
+  success. Local full editor suite exact: lib 685 (679 + 6
+  regression) + 7/5/2/9/2/0, exit 0; `commands::` 16, `c32_e1_`
+  5. Diff `f4c391f..a2d18b0` is 4 files, tui + task only.
+
+## Observations (non-blocking)
+
+- Feedback (including refusal) invisible at ≤2 transcript rows
+  (40x10/12/14/16, 80x12/14, 60x12): selected block renders,
+  notice persists and appears on enlarge. Label+value+scope+
+  feedback physically cannot fit 1–2 rows; block-first is the
+  corrective's priority choice. This includes the 40x10 selector
+  failure feedback absence and 60x16 partial first line.
+- Stale presentation record is harness-only: a second press or
+  resize round-trip without redraw executes on the old record;
+  unreachable in the real app, whose event loop draws before each
+  event. Same shape as C3.1 arm records.
+- Failed provider pick leaves the active-provider index on the
+  failed target, so re-picking it is a no-op; recovery required
+  picking the previous provider first.
+- The B3 notice mirror now renders the Ctrl+T charge disclosure
+  in settings feedback, so a confirming press after a presenting
+  draw dispatches — presentation authorization working as
+  designed; arm+confirm with no draw still dispatches nothing.
+  This closes E1's hidden-arm-notice observation for that path.
+- Long failure notices truncate mid-detail at 80x24/60x16;
+  essential "could not save" remains visible (env-key cell aside).
+
+## Classification and status
+
+Reproduced contract violations: the two remaining blockers above.
+Environmental: CI lifecycle (macos-15) cancelled queued, 0 steps —
+the only unverified surface. Everything else in E2 scope closed
+or verified; E1 evidence stands for the rest.
+
+Status: **not-yet, awaiting Jo's acceptance of this evaluation.**
+No production changes, no unrelated expansion, no C3.3, no merge.
