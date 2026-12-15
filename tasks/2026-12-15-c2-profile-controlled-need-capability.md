@@ -284,3 +284,270 @@ Method as §4: `git pull --ff-only` first (already up to date), release rebuild 
 - CI: run 49361680559 (workflow `test`, push of `31b42ed` on `cli-daemon-g1`) — submitted, observed queued once, not polled. https://github.com/black-ether/gev/actions/runs/49361680559
 
 §5 status: awaiting-evaluation (Hana) — not merged to main. No C3, BIOS or unrelated changes were made; the one pre-existing warning observed (`unused import: HostPromptKind` in `ai/src/session.rs`) was verified present at the pre-§5 baseline and left untouched.
+
+## §6 Independent E1 evaluation (2026-12-15) — accept
+
+Agent: Hana (independent evaluator)
+Started: 2026-12-15T09:58:23+08:00
+Completed: 2026-12-15T10:26+08:00
+
+### 6.0 Jo's prompt (verbatim)
+
+> Perform independent C2 E1 evaluation on `cli-daemon-g1`, record
+> revision `0540e13`, tested revision `4ca9ab1`.
+>
+> Read the C2 task contracts, implementation record and §5
+> corrective round.
+>
+> Focus on the following guarantees:
+>
+> 1. **Execution:** disabled NEED lines, section and find responses
+> remain ordinary final answers, with exact history, one provider
+> request, zero retrievals and no fetch-cap behavior.
+>
+> 2. **Compatibility:** enabled and omitted-capability
+> configurations preserve C1 behavior, including legacy CLI prompts
+> and command generation.
+>
+> 3. **Prompt composition:** disabled built-in NEED instructions
+> and fetch promises are absent across all context policies.
+> Initial context and user-authored instructions remain unchanged.
+>
+> 4. **Host consistency:** independently verify embedded CLI,
+> daemon, retained sessions, detached sessions and editor. Include
+> editor session-only provider/model selections to verify
+> capability preservation.
+>
+> 5. **Turn stability:** verify between-turn capability changes
+> apply and mid-turn changes in either direction cannot affect the
+> active turn or its redispatches.
+>
+> 6. **Observability:** compare actual request bodies, final
+> responses, effective capability records, NEED classifications
+> and retrieval events. Disabled NEED-shaped output must not be
+> classified as executed retrieval.
+>
+> 7. **Persistence:** independently reproduce the four
+> pre-correction failures and verify their fixes. Exercise valid
+> quoted/escaped headers, dotted keys, inline tables, missing
+> top-level fields, model picks, capture/copy and comment
+> preservation. Verify semantic changes and unrelated text
+> preservation.
+>
+> 8. **Strict validation:** malformed capability values and
+> unknown keys refuse before provider dispatch.
+>
+> Check CI run 49361680559 and reconcile the reported
+> verification counts.
+>
+> Reuse established C1 and PG1–PG6 evidence where the relevant
+> code is unchanged. Concentrate on C2 and its persistence changes
+> rather than repeating the entire C1 evaluation.
+>
+> Distinguish reproduced defects from source-inspection concerns
+> and maintenance recommendations.
+>
+> Record the independent verdict through Flowork.
+>
+> No production changes, no C3, no BIOS or slash-command
+> interface, no unrelated refactoring, no merge into main.
+
+**Verdict: accept.** All eight guarantee areas hold under
+independent probing; no defect was reproduced at the tested
+revision. The four §5 pre-correction failures reproduce at
+`fea1ace` and are fixed at `4ca9ab1` under the same probe shapes.
+This is a recommendation to accept, not acceptance itself and not
+a merge. Status remains awaiting Jo's acceptance.
+
+Evaluated: record tip `0540e13` (remote tip verified exactly at
+start; `4ca9ab1..0540e13` is task-file only), tested revision
+`4ca9ab1`, branch `cli-daemon-g1`, baseline `79466f1` (C1
+accepted). Jo was warned the fetched content had failed an
+execution-risk check and explicitly approved building, testing,
+running and recording before the persistence leg proceeded. No
+production changes; temporary probe tests were appended in
+evaluation worktrees, run, reverted, and every worktree verified
+clean afterwards.
+
+### 6.1 Method and evidence classes
+
+[execution] = independently run here; [inspection] = source read;
+[CI evidence] = run 49361680559 job record; [carried forward] =
+C1 E1–E4 / PG1–PG6 evidence reused where the C2 diff does not
+reach. Independent probes: 11 execution/host tests (6 engine, 4
+CLI binary, 1 editor), a 10-test persistence suite run identically
+at `fea1ace` and `0540e13` plus round-2 edges and a binary
+counting-stub test, and full-suite reruns of all four packages.
+Executor tests were rerun as one layer, never as the only layer.
+The diff `79466f1..4ca9ab1` is 14 files, +2192/−70, all
+C2-mapped; no Cargo.toml/lock change, `cli/src/daemon.rs`
+untouched, protocol `VERSION = 8` at both ends — no protocol
+bump, as claimed. MAP.md's C2 annotations spot-verified against
+the code.
+
+### 6.2 Execution, compatibility, prompt (guarantees 1–3)
+
+[execution] Six consecutive disabled turns (NEED line, section
+form, find form, prose-embedded NEED) produced exactly 6 provider
+requests, the document was consulted 0 times, every reply
+completed `Final` with exact 12-entry history, and no cap,
+must-answer or fetched text ever appeared — no fetch-cap
+accumulation past `MAX_FETCH_ROUNDS = 4`.
+
+[execution] Compatibility: an omitted-capability configuration
+given 5 NEED replies made 6 requests with 4 fetches, 4
+`DiscardedNeed`, 1 `RetainedNeed` and the must-answer instruction
+on the 6th body — cap behavior intact. CLI default, omitted and
+`need = true` profiles each fetch and redispatch (2 requests);
+the legacy empty system message
+`{"content":"","role":"system"}` is byte-exact. `gev -c` under a
+`need = false` profile sends a wire body byte-identical to the
+default profile's, and a NEED-shaped `-c` reply prints verbatim
+with 1 request.
+
+[execution] Prompt composition on the wire, all three context
+policies × both states: the user-authored NEED/fetch layer passes
+verbatim in both states; the disabled built-in core contains no
+"NEED" and no "fetch", keeps the answer guidance and document
+description; the initial context message (real full/folded/view
+assembly) is identical enabled vs disabled.
+
+### 6.3 Hosts, turn stability, observability (guarantees 4–6)
+
+[execution] Disabled NEED is enforced in embedded CLI, daemon,
+retained session, detached session (executor's §5 test rerun
+green, plus the shared Driver/Session path) and editor. Editor
+session-only selection: a pick to Beta under `need = false` still
+ends `Final` with 1 request and Beta's model on the wire; under
+`need = true` the same pick fetches and redispatches. Caveat: the
+pick was driven through the gate-reapply path that decides the
+sent config; the pick-construction rebuild line itself is
+[inspection] only (private method unreachable from tests) and
+reads correct.
+
+[execution] Turn stability: between-turn edits apply at the next
+turn in both directions at engine, retained-session
+(profile-file edits) and editor level, history preserved.
+Mid-turn flips cannot affect the active turn: enabled→disabled
+during a redispatch still fetched twice with the redispatch
+prompt composed from the snapshot; disabled→enabled during the
+first reply stayed `Final` at 1 request; a daemon retained
+profile-file edit false→true mid-turn left the active turn
+untouched and applied to the next; a daemon one-shot true→false
+mid-turn still fetched.
+
+[execution] Observability against actual bodies and logs: enabled
+turn records effective `capabilities.need = true`, 1 retrieval
+event, `need_rounds = 1`, sidecar `need = "NEED: lines 1-2"`;
+disabled find-form turn records `need = false`, 0 retrieval
+events, `need_rounds = 0`, sidecar carrying the full content
+with `need = null`. Disabled NEED-shaped output is syntactic
+text, never classified as executed retrieval.
+
+### 6.4 Persistence and strict validation (guarantees 7–8)
+
+[execution] One independent 10-test probe suite (public
+`gev_ai::profile` API) run identically at both revisions: at
+`fea1ace` exit 101, 2/10 pass (the 2 passes are strict
+validation and capture/render, not §5 defects); at `0540e13`
+exit 0, 10/10. All four §5 failures reproduce pre-fix and are
+fixed post-fix under the same shapes:
+
+1. Scalar append: pre, `provider` landed inside
+   `[capabilities]` and re-parse failed Malformed ("unknown
+   capability 'provider'"); post, all four scalars land above
+   the header, values correct, `need = false` preserved,
+   transactional all-at-once update succeeds.
+2. Model pick with omitted provider: pre,
+   `Err(Malformed "unknown capability 'model'")`, nothing
+   written; post, `ProviderAndModel`, `ModelOnly` (omitted
+   model), same-provider replace, and `DifferentProvider` with
+   the file byte-identical.
+3. Representations: pre, quoted-header and empty-inline set
+   appended a duplicate `[capabilities]` (invalid TOML); post,
+   12 representations × set/clear/re-set agree with the parser
+   (quoted basic/literal, escaped header, dotted, dotted-quoted,
+   dotted-spaces, inline, inline-tight, header-spaces,
+   quoted/literal/escaped `need` key), plus empty-inline
+   insert, inline clear-leaving-empty with comment rescue, and
+   transactional set/clear on dotted/inline/quoted forms.
+4. Header comment: pre, lost on clear; post, header, need-line
+   and unrelated comments all survive set and clear.
+
+[execution] Wider exercise, all pass: CRLF, no trailing newline,
+empty/comment-only files, clear-when-absent byte-identical,
+comment-only section, scalar clear/replace, a fake
+`[capabilities]` inside a multiline prompt untouched
+byte-for-byte. Parser-accepted TOML 1.1 inline forms (trailing
+comma, in-table comment, multi-line inline) are edited in
+agreement — no parser/editor disagreement. Duplicates,
+`[[capabilities]]`, `[capabilities.need]` and unknown tables
+refuse. Capture freezes the capability explicitly in both
+states; plain render omits it only when enabled; the template
+parses enabled. Unrelated text is byte-preserved in every edit
+probed.
+
+[execution] Strict validation: 13 malformed/unknown shapes
+refuse at parse; at binary level, 8 profiles (need as
+string/int/array/table across section/dotted/inline spellings,
+unknown key in all three spellings, `capabilities = false`) all
+exit 1 with naming errors and **0 provider requests** at the
+counting stub.
+
+### 6.5 CI and counts
+
+[CI evidence] Run 49361680559 completed at head `31b42ed`
+(task-file-only over `4ca9ab1`, so CI ran exactly the tested
+tree): **10/12 success, 2 cancelled, 0 failed**; overall
+conclusion "failure" is the cancellations, not a failed job.
+Cancelled: `test (macos-15)` and `lifecycle (macos-15)`, both
+with zero steps — cancelled while queued, never executed, the
+same macOS-ARM runner pattern as C1. Those two legs are
+CI-unverified, not failures. Windows test/lifecycle/installer
+all executed and passed; macos-15-intel all three passed;
+macos-15 installer executed and passed; ubuntu all three
+passed. The record's "submitted, not polled" was accurate as
+written.
+
+[execution] Full suites rerun at `0540e13` (per-suite TMPDIR:
+default for ai/tui/root, workspace-disk for cli), all exit 0,
+0 failed, counts **exactly matching §5.3**: ai lib 328,
+integration 12+5+2+13+3+1; cli bin 164 (2 ignored), cli_pipes
+66, cli_ask 11, cli_command 13, cli_delegate 27, cli_model 4,
+cli_recovery 1, cli_setup 3; editor lib 615, integration
+7+5+2+9+2; rrg lib 195, integration 46+9+3+4+2. Executor C2
+tests rerun green as a second layer (ai `c2_` 4/4, cli `c2_`
+2/2 including the §5 detached test, editor `c2_editor` 1/1,
+`c2x_*` 4/4, capture/copy 1/1).
+
+### 6.6 Concerns and recommendations (not defects)
+
+Source-inspection only; none reproduced, none blocking:
+
+- The disabled prompt core is derived by string replacement over
+  the enabled core. It is guarded by the executor's
+  no-NEED/no-fetch test across policies, so drift would fail
+  loudly; maintenance note only.
+- Editor blocked stand-in configs carry the default enabled
+  capabilities. Sends refuse under them, so no turn can execute
+  or log under the wrong capability; copying the profile's
+  capabilities onto the stand-in would be safer symmetry.
+- The non-session trace default `need_enabled = true` has no
+  production caller outside Session; legacy classification is
+  preserved by construction.
+- CRLF profile files get `\n` on inserted/rescued lines;
+  unrelated bytes are untouched. The accepted grammar is
+  TOML 1.1-wide but editor-consistent.
+- Warnings in the suite logs (including the record's
+  `HostPromptKind`) blame-date to ≤2026-12-14, pre-C2.
+
+Unverified: the two cancelled macos-15 CI legs (test and
+lifecycle) never executed; everything else in the brief was
+exercised. C1 isolation/binding and PG1–PG6 guarantees are
+[carried forward] — the C2 diff does not reach daemon, protocol
+or lifecycle code, and the full suites above include their
+retained tests green.
+
+**Accept.** No production changes, no C3, no BIOS or
+slash-command interface, no merge into main. Awaiting Jo's
+acceptance.
