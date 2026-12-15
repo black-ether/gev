@@ -1523,3 +1523,56 @@ E4 corrective round completed: 2026-12-15T15:36:47+08:00.
 Status: awaiting-evaluation — Hana's targeted E5 verification
 of these two fixes only. Commits: reproduction `c1c584a`,
 fix `0661fdc` (CI-tested head), this close-out record.
+
+## Independent E5 evaluation (Hana, 2026-12-15)
+
+Verdict: **accept**. Targeted verification of the two E4 blockers
+only at implementation `0661fdc` (record `34d432b`); E1–E4
+evidence reused for closed contracts, non-blocking observations
+not pursued.
+
+**1. Unknown-size bypass removed.** `presentation_authorizes` is
+now exactly a name+size match with no `(0,0)` exception, and both
+execution sites (connection test, provider removal) go through it.
+Independent probes: Ctrl+T arm+confirm at `(0,0)` with no
+presentation dispatched zero requests in suggestions, dropdown
+and plain contexts; partial zeros `(0,24)`/`(80,0)` zero;
+presented at 80×24 then `term_size=(0,0)` confirm zero, arm
+retained. Deletion second Delete at `(0,0)`, `(0,24)`, `(80,0)`
+and stale-to-`(0,0)`: provider count stays 2 and `ai.toml`
+byte-identical in every case. Recovery intact: arm at `(0,0)`,
+then real size + presenting draw + confirm dispatches exactly
+GET+POST in all three contexts; the retained deletion arm removes
+exactly Beta after a presenting draw.
+
+**2. Wide-character reconstruction correct.** Provider names
+`Alpha`, `模型服务商甲`, `Alpha模型Beta`, `模型 Mix 甲`, `🚀模型`
+and `Cafe`+combining-acute+`模型` all loaded exactly. Displayed
+disclosure (80×24 and constrained 40×24) confirms exactly
+GET+POST for every name; undisplayed (dropdown 80×10) zero
+requests, arm retained. Non-ASCII deletion: 40×10 undrawn blocked
+(count 2, file byte-identical), 80×24 presented removes exactly
+the target with Alpha standing. Fragment cells at 20×18, 24×15,
+30×10, 16×24 and 20×24 dispatch iff the complete disclosure is
+drawn — continuation-cell skipping assembles no authorization
+from truncated fragments. Source audit: per-row continuation
+counter from each symbol's unicode-width, width-0 symbols eat no
+following cell, counter resets per row.
+
+**3. Five legacy tests intact.** The whole `tests.rs` diff
+`4256d82..0661fdc` has zero deleted lines; each legacy change is a
+pure insertion (an 80×24 presenting draw plus one new assertion
+that the drawn text contains the disclosure) before the confirming
+press, and deleting the added block yields byte-identical
+pre-round functions (assert counts 7/7, 5/5, 3/3, 4/4, 6/6).
+Nothing weakened, removed or reordered. The five legacy tests and
+five `c31_e4_*` regressions pass by name (10 passed, exit 0).
+
+CI run 49489489112 completed 12/12 success at exact `0661fdc`; no
+run at record `34d432b`. Editor suite reproduced exit 0, lib 658
+(653+5). Scope `4256d82..0661fdc` is 3 files (+400/−12), record
+task-file-only; no Cargo/ai/cli/daemon/config/gevh changes, no
+C3.2 surface, not merged into `main`.
+
+Status: awaiting Jo's acceptance. No production changes, no
+C3.2, no merge.
