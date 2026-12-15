@@ -15904,12 +15904,14 @@ fn c31_e1_refusal_notices_are_visible_while_command_mode_is_active() {
         "the refusal notice renders while command mode is active:\n{drawn}"
     );
     // At a narrow width the literal-send
-    // instruction stays readable as a whole line,
-    // not truncated mid-route.
+    // instruction stays readable as a whole,
+    // not truncated mid-route (E3 wording: the
+    // mirror names the real Esc-then-Enter
+    // sequence).
     let _ = draw_text(&mut m, 40, 10);
     let lines = draw_text(&mut m, 40, 10);
     assert!(
-        lines.iter().any(|l| l.contains("sends literally")),
+        c31_e2_squash(&lines).contains("Esc, then Enter to send literally"),
         "the literal-send route renders whole at 40 wide: {lines:?}"
     );
 
@@ -15927,7 +15929,7 @@ fn c31_e1_refusal_notices_are_visible_while_command_mode_is_active() {
     let _ = draw_text(&mut m, 80, 24);
     let drawn = draw_text(&mut m, 80, 24).join("\n");
     assert!(
-        drawn.contains("unavailable while a request is streaming"),
+        drawn.contains("Esc twice to cancel stream"),
         "the streaming refusal renders while command mode is active:\n{drawn}"
     );
     ai_wait_idle(&mut m);
@@ -16238,7 +16240,7 @@ fn c31_e2_refusal_routes_stay_readable_at_constrained_sizes() {
     for (w, h) in [(80u16, 10u16), (40, 10)] {
         let drawn = c31_e2_draw(&mut m, w, h);
         assert!(
-            c31_e2_squash(&drawn).contains("sends the text literally"),
+            c31_e2_squash(&drawn).contains("Esc, then Enter to send literally"),
             "at {w}x{h} the no-match literal-send route is drawn:\n{}",
             drawn.join("\n")
         );
@@ -16253,7 +16255,7 @@ fn c31_e2_refusal_routes_stay_readable_at_constrained_sizes() {
     press(&mut m, KeyCode::Enter);
     let drawn = c31_e2_draw(&mut m, 30, 10);
     assert!(
-        c31_e2_squash(&drawn).contains("sends literally"),
+        c31_e2_squash(&drawn).contains("Esc, then Enter to send literally"),
         "at 30x10 the unknown-command route is drawn:\n{}",
         drawn.join("\n")
     );
@@ -16275,8 +16277,8 @@ fn c31_e2_refusal_routes_stay_readable_at_constrained_sizes() {
     );
 
     // Streaming refusal at 30x10: the essential
-    // action — Esc cancels the stream — leads and
-    // is drawn whole.
+    // action — Esc twice to cancel the stream
+    // (E3 wording) — leads and is drawn whole.
     let (url, bodies) = ai_stub_recording(vec![ai_sse(&["answer"])]);
     let mut m = two_root_model();
     open_ai_view(&mut m, &url);
@@ -16287,7 +16289,7 @@ fn c31_e2_refusal_routes_stay_readable_at_constrained_sizes() {
     press(&mut m, KeyCode::Enter);
     let drawn = c31_e2_draw(&mut m, 30, 10);
     assert!(
-        c31_e2_squash(&drawn).contains("Esc cancels"),
+        c31_e2_squash(&drawn).contains("Esc twice to cancel stream"),
         "at 30x10 the streaming refusal's route is drawn:\n{}",
         drawn.join("\n")
     );
@@ -16311,7 +16313,7 @@ fn c31_e2_refusal_routes_stay_readable_at_constrained_sizes() {
         drawn.join("\n")
     );
     assert!(
-        squashed.contains("sends literally"),
+        squashed.contains("Esc, then Enter to send literally"),
         "at 80x10 the refusal route survives alongside the arm:\n{}",
         drawn.join("\n")
     );
@@ -16688,16 +16690,17 @@ fn c31_e3_resize_then_confirm_before_any_redraw_executes_nothing() {
         "resize-then-confirm before a redraw dispatched: {:?}",
         lock_unpoisoned(&requests)
     );
-    // A draw at the shrunken size does not present
-    // the disclosure either (E3 geometry), so the
-    // arm still cannot execute; growing back and
-    // drawing re-presents it, and the press runs.
-    let _ = c31_e3_draw(&mut m, 80, 10);
+    // A draw at a size with no transcript row at
+    // all (80x9, E3 geometry) presents nothing
+    // either, so the arm still cannot execute;
+    // growing back and drawing re-presents it,
+    // and the press runs.
+    let _ = c31_e3_draw(&mut m, 80, 9);
     press_ctrl(&mut m, KeyCode::Char('t'));
     c31_e1_pump(&mut m);
     assert!(
         lock_unpoisoned(&requests).is_empty(),
-        "at 80x10 (real viewport) the arm still dispatched unseen: {:?}",
+        "at 80x9 (real viewport) the arm still dispatched unseen: {:?}",
         lock_unpoisoned(&requests)
     );
     let drawn = c31_e3_draw(&mut m, 80, 24);

@@ -356,6 +356,23 @@ pub struct AiPanel {
     /// provider runs the test. Any other dropdown
     /// key disarms.
     test_arm: Option<String>,
+    /// The remove arm's disclosure presentation
+    /// (C3.1 E3): (provider name, terminal width,
+    /// terminal height) of the draw that rendered
+    /// the complete essential removal disclosure,
+    /// recorded by the draw itself
+    /// (`note_disclosure_presentations`). Only a
+    /// presentation for the armed target at the
+    /// current size authorizes the second Delete.
+    /// Cleared wherever `remove_arm` is armed,
+    /// replaced or cleared.
+    remove_arm_shown: Option<(String, u16, u16)>,
+    /// The test arm's disclosure presentation:
+    /// the same record for the connection test's
+    /// charge disclosure, authorizing the second
+    /// Ctrl+T. Cleared wherever `test_arm` is
+    /// armed, replaced or cleared.
+    test_arm_shown: Option<(String, u16, u16)>,
     /// The key-setup notice has been shown for the
     /// current panel open (it is a notice inside the
     /// panel now, once per open — the panel itself
@@ -767,6 +784,58 @@ enum StoreAttempt {
 
 /// Whether a definition IS a preset provider
 /// (follow-up 4): its name or its endpoint
+/// Collapse runs of whitespace to single spaces:
+/// a phrase wrapped across rendered rows reads
+/// as the phrase a user scanning the wrapped
+/// text sees.
+fn squash_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The text the frame buffer actually holds over
+/// `area`, whitespace-squashed (C3.1 E3): the
+/// buffer is the ground truth of what the draw
+/// put on screen — composed, wrapped, windowed
+/// and clipped — so a disclosure found here was
+/// genuinely presented, and one not found was
+/// not, whatever any geometry prediction says.
+fn rendered_area_text(frame: &mut Frame, area: Rect) -> String {
+    let buf = frame.buffer_mut();
+    let mut out = String::new();
+    for y in area.y..area.y.saturating_add(area.height) {
+        for x in area.x..area.x.saturating_add(area.width) {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push(' ');
+    }
+    squash_ws(&out)
+}
+
+/// Whether a recorded disclosure presentation
+/// authorizes confirming the operation on
+/// `name` NOW (C3.1 E3): the presentation must
+/// name this target and the terminal size
+/// currently in effect — a resize since the
+/// presenting draw (including one not yet
+/// followed by any draw) leaves the recorded
+/// size stale and authorizes nothing. When the
+/// size is wholly unknown (`term_size` never
+/// seeded) the legacy path is kept: impossible
+/// in the real app, which seeds `term_size` at
+/// startup and draws between events, so a
+/// presentation always exists to check there;
+/// harness-only, as E3 noted.
+fn presentation_authorizes(
+    shown: &Option<(String, u16, u16)>,
+    name: &str,
+    term_size: (u16, u16),
+) -> bool {
+    if term_size == (0, 0) {
+        return true;
+    }
+    matches!(shown, Some((n, w, h)) if n == name && (*w, *h) == term_size)
+}
+
 /// The ESSENTIAL part of the connection-test
 /// arm line as the suggestion area and the
 /// switcher dropdown pin it (C3.1 E2 blocker):
@@ -775,9 +844,11 @@ enum StoreAttempt {
 /// (`test_arm_pinned`) comes after, so wrapping
 /// and row-capping can only ever cut the
 /// explanation, never the action or the charge
-/// wording. The second-Ctrl+T dispatch gate
-/// (`test_disclosure_fits`) measures exactly
-/// this text.
+/// wording. This is exactly the text a draw
+/// must present, whole, to authorize the
+/// second Ctrl+T (C3.1 E3: presentation-based
+/// authorization, recorded by
+/// `note_disclosure_presentations`).
 fn test_arm_essential(name: &str) -> String {
     format!(" press Ctrl+T again to test {name} — can incur a provider charge")
 }
@@ -4467,6 +4538,7 @@ impl Model {
         match key.code {
             KeyCode::Delete => {
                 self.ai.test_arm = None;
+                self.ai.test_arm_shown = None;
                 if mode != DropMode::Providers {
                     self.ai_notice(
                         "provider operations live in the provider list — Tab switches lists"
@@ -4485,6 +4557,7 @@ impl Model {
             }
             KeyCode::Char('t' | 'T') if ctrl => {
                 self.ai.remove_arm = None;
+                self.ai.remove_arm_shown = None;
                 if mode != DropMode::Providers {
                     self.ai_notice(
                         "provider operations live in the provider list — Tab switches lists"
@@ -4521,7 +4594,9 @@ impl Model {
             KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right
         ) {
             self.ai.remove_arm = None;
+            self.ai.remove_arm_shown = None;
             self.ai.test_arm = None;
+            self.ai.test_arm_shown = None;
         }
         match key.code {
             KeyCode::Esc => {
@@ -4870,7 +4945,9 @@ impl Model {
     /// keypress in the dropdown disarms them.
     pub(super) fn ai_dropdown_click(&mut self, item: DropItem) {
         self.ai.remove_arm = None;
+        self.ai.remove_arm_shown = None;
         self.ai.test_arm = None;
+        self.ai.test_arm_shown = None;
         // Land the dropdown's selection on the
         // clicked row, as if the user had arrowed
         // to it before pressing Enter.
@@ -6448,19 +6525,40 @@ impl Model {
     /// the selection half, a block the removal
     /// set, and the credential's fate are separate
     /// facts and are announced separately.
+    ///
+    /// The second press is GATED on the removal
+    /// disclosure having actually been PRESENTED
+    /// by a draw (C3.1 E3: the same
+    /// confirmation-without-displayed-disclosure
+    /// defect as the test arm — at constrained
+    /// sizes the second Delete removed a provider
+    /// whose `cannot be undone` clause was never
+    /// drawn). A blocked press keeps the arm and
+    /// the dropdown — enlarge the terminal and
+    /// press Delete again.
     fn ai_remove_provider(&mut self, idx: usize) {
         let Some(provider) = self.ai.providers.get(idx).cloned() else {
             return;
         };
         if self.ai.remove_arm.as_deref() != Some(provider.name.as_str()) {
             self.ai.remove_arm = Some(provider.name.clone());
+            self.ai.remove_arm_shown = None;
             self.ai_notice(format!(
                 "press Delete again to remove {} — its definition is deleted from its config; this cannot be undone from here",
                 provider.name
             ));
             return;
         }
+        if !presentation_authorizes(&self.ai.remove_arm_shown, &provider.name, self.term_size)
+        {
+            self.ai_notice(format!(
+                "cannot remove {} yet: the removal warning does not fit this terminal size — enlarge the terminal, then press Delete again",
+                provider.name
+            ));
+            return;
+        }
         self.ai.remove_arm = None;
+        self.ai.remove_arm_shown = None;
         self.ai.dropdown = None;
         let name = provider.name.clone();
         let Some((ai_path, state_path)) = self.manage_paths() else {
@@ -6580,21 +6678,6 @@ impl Model {
         }
     }
 
-    /// The (transcript rows, panel inner width)
-    /// the panel renders into at the CURRENT
-    /// terminal size (C3.1 E2 blocker). Derived
-    /// from `term_size` — which the resize handler
-    /// updates before the next key is handled —
-    /// through the same panel-height functions the
-    /// draw uses, so a resize between the two
-    /// Ctrl+T presses is judged at the size in
-    /// effect for the second press. `None` only
-    /// when the size is wholly unknown
-    /// (`term_size` never initialized and no draw
-    /// yet) — impossible in the real app, which
-    /// seeds `term_size` from the terminal at
-    /// startup; the legacy drawn geometry is the
-    /// fallback then.
     /// The panel's inner width at the current
     /// terminal size, or the last drawn width when
     /// the size was never initialized; `None` when
@@ -6612,62 +6695,61 @@ impl Model {
         }
     }
 
-    fn ai_disclosure_area(&self) -> Option<(usize, usize)> {
+    /// Record, on each armed operation, that this
+    /// draw actually PRESENTED its complete
+    /// essential disclosure (C3.1 E3 corrective
+    /// round). Called from `render_ai_panel` with
+    /// the transcript area just rendered; the text
+    /// is read back from the frame buffer itself —
+    /// after the real composing, wrapping, windowing
+    /// and clipping of that draw — so no geometry
+    /// is predicted or recomputed here (the E2
+    /// predictive gate, whose fit-math diverged
+    /// from the inline-viewport draw at heights
+    /// 8–11 and at 20 wide, is removed). A
+    /// presentation names the operation's target
+    /// and the terminal size in effect for this
+    /// draw; it is the ONLY thing that authorizes
+    /// the confirming press (see
+    /// `presentation_authorizes`). This records
+    /// presentations only — it never clears one:
+    /// scrolling away after a successful
+    /// presentation keeps the authorization (the
+    /// contracted exemption), and every
+    /// invalidation (resize via the size recorded
+    /// here, target change via the name, arm
+    /// replacement and the existing disarming
+    /// events) is applied where the arm itself is
+    /// armed, replaced or cleared.
+    fn note_disclosure_presentations(&mut self, frame: &mut Frame, area: Rect) {
+        if self.ai.test_arm.is_none() && self.ai.remove_arm.is_none() {
+            return;
+        }
+        let text = rendered_area_text(frame, area);
         let (tw, th) = self.term_size;
-        if tw > 0 && th > 0 {
-            let framed = if self.framed() { 2 } else { 0 };
-            let width = self.ai_panel_width()?;
-            let available = (th as usize)
-                .saturating_sub(framed)
-                .saturating_sub(usize::from(self.has_footer_row()))
-                .saturating_sub(usize::from(self.search.bar_open));
-            let panel_h = self.visible_panel_rows(available);
-            let input_h = self.ai_input_render(width).0.len();
-            // Panel inner height is the panel height
-            // minus its top border; the transcript
-            // gets what the preview and input lines
-            // leave — the draw's own arithmetic.
-            let rows = panel_h
-                .saturating_sub(1)
-                .saturating_sub(1 + input_h);
-            Some((rows, width))
-        } else {
-            self.ai
-                .rect
-                .map(|rect| (self.ai.last_visible, rect.width as usize))
+        if let Some(name) = self.ai.test_arm.clone() {
+            // The essential disclosure is the one
+            // this context renders: the pinned
+            // front-loaded text in the suggestions
+            // and the dropdown, the whole arm
+            // notice in the plain transcript.
+            let essential = if self.ai.dropdown.is_some() || self.cmd_suggestions().is_some() {
+                test_arm_essential(&name)
+            } else {
+                format!(
+                    "testing {name} sends one minimal chat request, which can incur a provider charge — press Ctrl+T again to run it"
+                )
+            };
+            if text.contains(&squash_ws(&essential)) {
+                self.ai.test_arm_shown = Some((name, tw, th));
+            }
         }
-    }
-
-    /// Whether the essential charge disclosure —
-    /// the required action and the charge clause,
-    /// front-loaded in `test_arm_essential` — fits
-    /// the rendering space in effect right now
-    /// (C3.1 E2 blocker), in whichever context
-    /// would render it: pinned first in the
-    /// command suggestions, pinned under the
-    /// header in the provider/model dropdown, or
-    /// as the transcript's arm notice (whose whole
-    /// text must fit the follow window). When the
-    /// size is wholly unknown the legacy behavior
-    /// is kept (see `ai_disclosure_area`).
-    fn test_disclosure_fits(&self, name: &str) -> bool {
-        let Some((rows, width)) = self.ai_disclosure_area() else {
-            return true;
-        };
-        if rows == 0 || width == 0 {
-            return false;
-        }
-        if self.ai.dropdown.is_some() {
-            // The header row renders above the
-            // pinned disclosure in the dropdown.
-            1 + render::wrap_text(&test_arm_essential(name), width).len() <= rows
-        } else if self.cmd_suggestions().is_some() {
-            render::wrap_text(&test_arm_essential(name), width).len() <= rows
-        } else {
-            let notice = format!(
-                "testing {name} sends one minimal chat request, which can incur a provider charge — press Ctrl+T again to run it"
-            );
-            render::wrap_text(&notice, width.saturating_sub(2).max(1)).len() <= rows
+        if let Some(name) = self.ai.remove_arm.clone() {
+            let essential =
+                format!("press Del again to remove {name} — this cannot be undone");
+            if text.contains(&squash_ws(&essential)) {
+                self.ai.remove_arm_shown = Some((name, tw, th));
+            }
         }
     }
 
@@ -6682,24 +6764,28 @@ impl Model {
     /// the operation reports them.
     ///
     /// The second press is GATED on the charge
-    /// disclosure actually fitting the terminal
-    /// (C3.1 E2 blocker): a confirmation the user
-    /// could not read must not dispatch. A blocked
-    /// press keeps the arm — enlarge the terminal
-    /// and press Ctrl+T again.
+    /// disclosure having actually been PRESENTED
+    /// by a draw (C3.1 E3: presentation-based
+    /// authorization replaces the E2 predictive
+    /// fit-gate, whose geometry diverged from the
+    /// real inline-viewport draw): a confirmation
+    /// the user could not read must not dispatch.
+    /// A blocked press keeps the arm — enlarge
+    /// the terminal and press Ctrl+T again.
     fn ai_test_connection(&mut self, idx: usize) {
         let Some(provider) = self.ai.providers.get(idx).cloned() else {
             return;
         };
         if self.ai.test_arm.as_deref() != Some(provider.name.as_str()) {
             self.ai.test_arm = Some(provider.name.clone());
+            self.ai.test_arm_shown = None;
             self.ai_notice(format!(
                 "testing {} sends one minimal chat request, which can incur a provider charge — press Ctrl+T again to run it",
                 provider.name
             ));
             return;
         }
-        if !self.test_disclosure_fits(&provider.name) {
+        if !presentation_authorizes(&self.ai.test_arm_shown, &provider.name, self.term_size) {
             if self.cmd_suggestions().is_some() {
                 self.ai.cmd_notice = Some(
                     "test blocked: charge warning does not fit · enlarge terminal, then Ctrl+T again"
@@ -6713,6 +6799,7 @@ impl Model {
             return;
         }
         self.ai.test_arm = None;
+        self.ai.test_arm_shown = None;
         if self.ai.test_rx.is_some() {
             self.ai_notice("a connection test is already running".to_string());
             return;
@@ -7350,8 +7437,7 @@ impl Model {
             // rows at constrained sizes; the
             // transcript keeps the full wording.
             self.ai.cmd_notice = Some(
-                "Esc cancels the stream · commands unavailable while a request is streaming"
-                    .to_string(),
+                "Esc twice to cancel stream · commands unavailable while streaming".to_string(),
             );
             self.ai_notice(text);
             return;
@@ -7444,7 +7530,7 @@ impl Model {
                     self.ai.input
                 );
                 self.ai.cmd_notice = Some(
-                    "Enter sends literally · unknown command · Esc dismisses".to_string(),
+                    "unknown command · Esc, then Enter to send literally".to_string(),
                 );
                 self.ai_notice(text);
             }
@@ -7493,6 +7579,7 @@ impl Model {
             )
         {
             self.ai.test_arm = None;
+            self.ai.test_arm_shown = None;
         }
         // Local slash commands (C3.1): while the
         // suggestions are visible they own the
@@ -7582,6 +7669,7 @@ impl Model {
             KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
         ) {
             self.ai.test_arm = None;
+            self.ai.test_arm_shown = None;
         }
         match key.code {
             KeyCode::Char('p' | 'P') if ctrl => self.ai_toggle_dropdown(),
@@ -7915,7 +8003,7 @@ impl Model {
             // must survive.
             wrapped(
                 &mut body,
-                " Enter then sends the text literally",
+                " Esc, then Enter to send literally",
                 muted,
                 width,
             );
@@ -8609,6 +8697,10 @@ impl Model {
                 Paragraph::new(lines),
                 Rect::new(inner.x, inner.y, inner.width, transcript_h),
             );
+            self.note_disclosure_presentations(
+                frame,
+                Rect::new(inner.x, inner.y, inner.width, transcript_h),
+            );
             let preview = self.ai_preview();
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
@@ -8639,6 +8731,10 @@ impl Model {
             let lines = self.ai_command_lines(&ui, width);
             frame.render_widget(
                 Paragraph::new(lines),
+                Rect::new(inner.x, inner.y, inner.width, transcript_h),
+            );
+            self.note_disclosure_presentations(
+                frame,
                 Rect::new(inner.x, inner.y, inner.width, transcript_h),
             );
             let preview = self.ai_preview();
@@ -8680,6 +8776,15 @@ impl Model {
         self.ai.thinking_hits = hits;
         frame.render_widget(
             Paragraph::new(rendered),
+            Rect::new(
+                inner.x,
+                inner.y,
+                inner.width - u16::from(transcript_bar),
+                transcript_h,
+            ),
+        );
+        self.note_disclosure_presentations(
+            frame,
             Rect::new(
                 inner.x,
                 inner.y,
