@@ -15989,3 +15989,371 @@ fn c31_e1_clear_needs_exact_navigation_or_completion_not_auto_highlight() {
         "only the two control sends went out"
     );
 }
+
+
+// ---- C3.1 E2 corrective round -----
+//
+// The one remaining E2 blocker: at constrained
+// terminal sizes the pinned charge disclosure and
+// refusal routes were cut while a second Ctrl+T
+// still dispatched (GET+POST) with the charge
+// wording never shown. These tests draw with
+// `term_size` explicitly initialized to the draw
+// size (as the real app has it, seeded from the
+// terminal at startup), assert the ACTUAL RENDERED
+// TEXT, and count the connection test's requests
+// by method+endpoint through the counting stub.
+
+/// Draw at (w, h) with `term_size` explicitly set
+/// to the same size, twice: the first draw settles
+/// the geometry the second renders with.
+fn c31_e2_draw(m: &mut Model, w: u16, h: u16) -> Vec<String> {
+    m.term_size = (w, h);
+    let _ = draw_text(m, w, h);
+    draw_text(m, w, h)
+}
+
+/// The drawn rows joined with spaces and runs of
+/// whitespace collapsed: a phrase that wraps across
+/// rows reads as the phrase a user scanning the
+/// wrapped text sees.
+fn c31_e2_squash(lines: &[String]) -> String {
+    lines
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Arm the connection test in command mode (input
+/// `/he`, suggestions visible) at size (w, h) and
+/// return the drawn frame.
+fn c31_e2_arm_in_command_mode(m: &mut Model, w: u16, h: u16) -> Vec<String> {
+    type_text(m, "/he");
+    press_ctrl(m, KeyCode::Char('t'));
+    assert!(
+        ai_notices(m)
+            .iter()
+            .any(|n| n.contains("can incur a provider charge")),
+        "the first Ctrl+T arms with its disclosure notice"
+    );
+    c31_e2_draw(m, w, h)
+}
+
+#[test]
+fn c31_e2_disclosure_visible_and_dispatch_permitted_at_sufficient_sizes() {
+    // At these sizes the essential disclosure
+    // (action + charge clause, front-loaded) fits
+    // the suggestion area, so it must be VISIBLE in
+    // the drawn frame and the second Ctrl+T must
+    // dispatch exactly the test's GET+POST.
+    for (w, h) in [(80u16, 24u16), (80, 10), (40, 10), (40, 24), (20, 24)] {
+        let (url, requests) = ai_stub_counting();
+        let mut m = two_root_model();
+        open_ai_view(&mut m, &url);
+        let drawn = c31_e2_arm_in_command_mode(&mut m, w, h);
+        let squashed = c31_e2_squash(&drawn);
+        assert!(
+            squashed.contains("can incur a provider charge"),
+            "at {w}x{h} the charge disclosure is visible:\n{}",
+            drawn.join("\n")
+        );
+        press_ctrl(&mut m, KeyCode::Char('t'));
+        c31_e1_pump(&mut m);
+        assert_eq!(
+            lock_unpoisoned(&requests).as_slice(),
+            ["GET /v1/models", "POST /v1/chat/completions"],
+            "at {w}x{h} the permitted second Ctrl+T dispatches the test"
+        );
+    }
+}
+
+#[test]
+fn c31_e2_second_ctrl_t_cannot_dispatch_when_the_disclosure_cannot_fit() {
+    // At these sizes the essential disclosure
+    // cannot fit the suggestion area's rows: the
+    // charge wording is not fully shown, and the
+    // second Ctrl+T must dispatch NOTHING. The arm
+    // survives the blocked press, so enlarging the
+    // terminal and pressing Ctrl+T again runs the
+    // test (see the resize test).
+    for (w, h) in [(16u16, 10u16), (20, 10), (24, 15)] {
+        let (url, requests) = ai_stub_counting();
+        let mut m = two_root_model();
+        open_ai_view(&mut m, &url);
+        let _drawn = c31_e2_arm_in_command_mode(&mut m, w, h);
+        press_ctrl(&mut m, KeyCode::Char('t'));
+        c31_e1_pump(&mut m);
+        assert!(
+            lock_unpoisoned(&requests).is_empty(),
+            "at {w}x{h} the second Ctrl+T dispatched with the disclosure unshown: {:?}",
+            lock_unpoisoned(&requests)
+        );
+        assert!(
+            ai_notices(&m)
+                .iter()
+                .any(|n| n.contains("does not fit")),
+            "at {w}x{h} the blocked press says why, locally: {:?}",
+            ai_notices(&m)
+        );
+    }
+    // The invariant at 16x24, whichever way the
+    // wrap falls: requests went out only if the
+    // charge disclosure was fully on screen.
+    let (url, requests) = ai_stub_counting();
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    let drawn = c31_e2_arm_in_command_mode(&mut m, 16, 24);
+    let visible = c31_e2_squash(&drawn).contains("can incur a provider charge");
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    c31_e1_pump(&mut m);
+    let dispatched = !lock_unpoisoned(&requests).is_empty();
+    assert_eq!(
+        dispatched, visible,
+        "at 16x24 dispatch happened exactly when the disclosure was visible \
+         (visible={visible}, requests={:?})",
+        lock_unpoisoned(&requests)
+    );
+    if dispatched {
+        assert_eq!(
+            lock_unpoisoned(&requests).as_slice(),
+            ["GET /v1/models", "POST /v1/chat/completions"]
+        );
+    }
+}
+
+#[test]
+fn c31_e2_resize_between_presses_is_judged_at_the_second_press() {
+    let (url, requests) = ai_stub_counting();
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    // Arm large: the disclosure is on screen.
+    let drawn = c31_e2_arm_in_command_mode(&mut m, 80, 24);
+    assert!(c31_e2_squash(&drawn).contains("can incur a provider charge"));
+    // Shrink before confirming: the press is judged
+    // at the NEW size — no dispatch.
+    let _ = c31_e2_draw(&mut m, 16, 10);
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    c31_e1_pump(&mut m);
+    assert!(
+        lock_unpoisoned(&requests).is_empty(),
+        "shrunk between presses, the second Ctrl+T still dispatched: {:?}",
+        lock_unpoisoned(&requests)
+    );
+    // Grow back: the arm survived, and now the
+    // disclosure fits again — the next Ctrl+T runs
+    // the test.
+    let drawn = c31_e2_draw(&mut m, 80, 24);
+    assert!(c31_e2_squash(&drawn).contains("can incur a provider charge"));
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    c31_e1_pump(&mut m);
+    assert_eq!(
+        lock_unpoisoned(&requests).as_slice(),
+        ["GET /v1/models", "POST /v1/chat/completions"],
+        "enlarged again, the kept arm dispatches on the next Ctrl+T"
+    );
+
+    // The reverse direction on a fresh panel: arm
+    // small (disclosure cannot fit), grow, and the
+    // second press dispatches.
+    let (url, requests) = ai_stub_counting();
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    let _ = c31_e2_arm_in_command_mode(&mut m, 16, 10);
+    let _ = c31_e2_draw(&mut m, 80, 24);
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    c31_e1_pump(&mut m);
+    assert_eq!(
+        lock_unpoisoned(&requests).as_slice(),
+        ["GET /v1/models", "POST /v1/chat/completions"],
+        "armed small but enlarged before confirming: the test runs"
+    );
+}
+
+#[test]
+fn c31_e2_dropdown_arm_line_is_wrapped_and_gated_the_same_way() {
+    // The provider dropdown's arm line: at 80x24 the
+    // charge wording must be fully drawn (the old
+    // single unwrapped row was cut even there), and
+    // the second Ctrl+T dispatches.
+    let (url, requests) = ai_stub_counting();
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    assert!(m.ai.dropdown.is_some(), "the provider dropdown is open");
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    assert!(
+        ai_notices(&m)
+            .iter()
+            .any(|n| n.contains("can incur a provider charge")),
+        "the first Ctrl+T arms"
+    );
+    let drawn = c31_e2_draw(&mut m, 80, 24);
+    assert!(
+        c31_e2_squash(&drawn).contains("can incur a provider charge"),
+        "the dropdown shows the whole charge disclosure at 80x24:\n{}",
+        drawn.join("\n")
+    );
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    c31_e1_pump(&mut m);
+    assert_eq!(
+        lock_unpoisoned(&requests).as_slice(),
+        ["GET /v1/models", "POST /v1/chat/completions"],
+        "the dropdown's second Ctrl+T dispatches when the disclosure fits"
+    );
+
+    // At 40x10 the dropdown's pinned rows (header +
+    // disclosure) cannot fit: no dispatch.
+    let (url, requests) = ai_stub_counting();
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    assert!(
+        ai_notices(&m)
+            .iter()
+            .any(|n| n.contains("can incur a provider charge")),
+        "the first Ctrl+T arms"
+    );
+    let _ = c31_e2_draw(&mut m, 40, 10);
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    c31_e1_pump(&mut m);
+    assert!(
+        lock_unpoisoned(&requests).is_empty(),
+        "at 40x10 the dropdown's second Ctrl+T dispatched unseen: {:?}",
+        lock_unpoisoned(&requests)
+    );
+}
+
+#[test]
+fn c31_e2_refusal_routes_stay_readable_at_constrained_sizes() {
+    // The no-match state (before any Enter): the
+    // literal-send route is a body row the area
+    // shows at 80x10 and 40x10, not the cut row 3.
+    let url = ai_stub(vec![ai_sse(&["unused"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    type_text(&mut m, "/zzz");
+    for (w, h) in [(80u16, 10u16), (40, 10)] {
+        let drawn = c31_e2_draw(&mut m, w, h);
+        assert!(
+            c31_e2_squash(&drawn).contains("sends the text literally"),
+            "at {w}x{h} the no-match literal-send route is drawn:\n{}",
+            drawn.join("\n")
+        );
+    }
+
+    // Unknown command, refused: the mirror names the
+    // literal-send route within the rows a 30x10
+    // panel has.
+    type_text(&mut m, "");
+    m.ai.input = "/zzz".to_string();
+    m.ai.input_cursor = 4;
+    press(&mut m, KeyCode::Enter);
+    let drawn = c31_e2_draw(&mut m, 30, 10);
+    assert!(
+        c31_e2_squash(&drawn).contains("sends literally"),
+        "at 30x10 the unknown-command route is drawn:\n{}",
+        drawn.join("\n")
+    );
+
+    // Destructive refusal at 40x10: the routes
+    // (Tab-complete, then Enter) survive in the
+    // area's rows.
+    let (url, _bodies) = ai_stub_recording(vec![ai_sse(&["answer"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    type_text(&mut m, "/c");
+    press(&mut m, KeyCode::Enter);
+    let drawn = c31_e2_draw(&mut m, 40, 10);
+    let squashed = c31_e2_squash(&drawn);
+    assert!(
+        squashed.contains("Tab-complete") && squashed.contains("then Enter"),
+        "at 40x10 the destructive refusal's routes are drawn:\n{}",
+        drawn.join("\n")
+    );
+
+    // Streaming refusal at 30x10: the essential
+    // action — Esc cancels the stream — leads and
+    // is drawn whole.
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["answer"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    type_text(&mut m, "hello");
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.streaming(), "the send dispatched");
+    type_text(&mut m, "/clear");
+    press(&mut m, KeyCode::Enter);
+    let drawn = c31_e2_draw(&mut m, 30, 10);
+    assert!(
+        c31_e2_squash(&drawn).contains("Esc cancels"),
+        "at 30x10 the streaming refusal's route is drawn:\n{}",
+        drawn.join("\n")
+    );
+    ai_wait_idle(&mut m);
+    assert_eq!(lock_unpoisoned(&bodies).len(), 1);
+
+    // Arm + refusal together at 80x10: both pinned
+    // texts fit the area's rows — neither pushes
+    // the other out.
+    let (url, _bodies) = ai_stub_recording(vec![ai_sse(&["answer"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    type_text(&mut m, "/bogus");
+    press(&mut m, KeyCode::Enter);
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    let drawn = c31_e2_draw(&mut m, 80, 10);
+    let squashed = c31_e2_squash(&drawn);
+    assert!(
+        squashed.contains("can incur a provider charge"),
+        "at 80x10 the arm disclosure survives alongside the refusal:\n{}",
+        drawn.join("\n")
+    );
+    assert!(
+        squashed.contains("sends literally"),
+        "at 80x10 the refusal route survives alongside the arm:\n{}",
+        drawn.join("\n")
+    );
+}
+
+
+#[test]
+fn c31_e2_plain_panel_arm_is_gated_by_the_same_disclosure_rule() {
+    // No dropdown, no command mode: Ctrl+T arms on
+    // the active provider and the disclosure is the
+    // transcript notice. At 20x10 that notice cannot
+    // fit the transcript window, so the second
+    // press must not dispatch; at 80x24 it fits and
+    // the test runs.
+    let (url, requests) = ai_stub_counting();
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    assert!(
+        ai_notices(&m)
+            .iter()
+            .any(|n| n.contains("can incur a provider charge")),
+        "the first Ctrl+T arms"
+    );
+    let _ = c31_e2_draw(&mut m, 20, 10);
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    c31_e1_pump(&mut m);
+    assert!(
+        lock_unpoisoned(&requests).is_empty(),
+        "at 20x10 the plain panel's second Ctrl+T dispatched unseen: {:?}",
+        lock_unpoisoned(&requests)
+    );
+
+    let (url, requests) = ai_stub_counting();
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    let _ = c31_e2_draw(&mut m, 80, 24);
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    c31_e1_pump(&mut m);
+    assert_eq!(
+        lock_unpoisoned(&requests).as_slice(),
+        ["GET /v1/models", "POST /v1/chat/completions"],
+        "at 80x24 the plain panel's second Ctrl+T dispatches"
+    );
+}

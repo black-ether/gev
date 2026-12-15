@@ -695,3 +695,99 @@ Status: awaiting Jo's acceptance of this verdict and a narrow
 corrective round for the constrained-size feedback blocker. No
 production changes, no C3.2/C3.3, no gevh integration, no merge into
 main.
+
+## E2 corrective round (Ether, 2026-12-15)
+
+Agent: Ether (E2 corrective round)
+Started: 2026-12-15T14:02:03+08:00
+Baseline: `c6704d1` (Hana's E2 evaluation, verdict not-yet). Scope is
+ONLY the remaining constrained-size feedback blocker. B1, B2's
+disarming lifecycle, B3's revised network contract and the
+destructive-command ruling are verified closed by E2 and are not
+reopened. The exact-first and nested-path non-blocking findings in
+E2 are **deferred to C3.2 by Jojo's ruling** (when the registry
+actually grows) — not acted on in this round.
+
+### User prompt (verbatim, E2 corrective round)
+
+E2 not-yet verdict accepted. Address only the remaining constrained-size feedback blocker in the evaluation at `c6704d1`.
+
+1. Shorten and front-load essential feedback. Charge disclosure and required user actions must appear before supplementary explanation.
+2. If available rendering space cannot display the essential charge disclosure, do not permit the second Ctrl+T to dispatch. Handle terminal resizing between confirmation presses.
+3. Apply the same charge-disclosure guarantee to the existing provider/model dropdown.
+4. Keep unknown-command, streaming and destructive-command refusal instructions compact and readable.
+5. Verify actual rendered output with term_size explicitly initialized, covering Hana's failing terminal dimensions. Assert both visible disclosure and counted network requests.
+6. Retain regression tests and run the complete editor suite.
+
+Do not redesign the panel, introduce another notification system or expand the command registry.
+
+Defer the exact-first and nested-path concerns to C3.2, when the registry actually grows.
+
+Submit CI and stop for narrow E3 verification of this blocker only.
+
+### Revised contracts (E2 round)
+
+- **Front-loaded pinned wording.** The suggestion-area and dropdown
+  arm line for a connection test reads, in order: the required
+  action (`press Ctrl+T again to test {name}`), the essential charge
+  clause (`can incur a provider charge`), then the supplementary
+  explanation (`it sends one minimal chat request`). Wrapping may
+  cut the supplementary tail; it must not be able to cut the action
+  or the charge clause at any size where dispatch is permitted (see
+  the gate). The transcript arm notice keeps its existing wording.
+- **Dispatch gate.** The second Ctrl+T dispatches only if the
+  essential charge disclosure (action + charge clause) fits the
+  rendering space in effect at that press: the wrapped essential
+  rows must fit the pinned rows available in the active rendering
+  context (command suggestions: pinned first in the transcript
+  rows; provider/model dropdown: pinned under its header row;
+  plain transcript: the whole arm notice must fit the transcript
+  window). Space is derived from `term_size` — which the resize
+  handler updates before the next key is handled — through the same
+  panel-height functions the draw uses, so a resize between the two
+  presses is judged at the second press's size, in both directions.
+  When the size is wholly unknown (`term_size` never initialized —
+  impossible in the real app, which seeds it from the terminal at
+  startup) the legacy path is kept. A blocked press does NOT
+  dispatch, does NOT consume the arm (enlarge and press Ctrl+T
+  again), and says so locally (transcript notice + `cmd_notice`
+  mirror in command mode).
+- **Dropdown parity.** The switcher dropdown's arm lines (test and
+  removal) are wrapped at the panel width and pinned with the
+  header above the windowed list rows, so the same front-loaded
+  wording and the same gate apply there.
+- **Compact refusals.** The suggestion-area refusal mirrors put the
+  required action first: unknown command names the literal-send
+  route first; streaming refusal leads with `Esc cancels the
+  stream`; destructive refusal already leads with the command and
+  its routes and is unchanged in substance. The no-match body lists
+  the literal-send line before the Esc line. Transcript wordings
+  are unchanged.
+
+### Checklist (E2 round)
+
+- [x] Reproduce the blocker at `c6704d1` with rendered-output tests
+  at Hana's failing dimensions (`term_size` explicitly set)
+  - Evidence: six new `c31_e2_` tests in `tui/src/app/tests.rs` run
+    at `c6704d1` — exit 101, **0 passed / 6 failed**, each failure
+    the reported defect: charge disclosure cut at 40×10 (drawn text
+    ends before the charge clause); dropdown arm line cut at 80×24;
+    no-match literal-send route cut at 80×10; second Ctrl+T
+    dispatched `GET /v1/models` + `POST /v1/chat/completions` with
+    the disclosure unshown at 16×10, after a shrink between presses
+    (80×24 → 16×10), and in the plain panel at 20×10. Full output
+    `/tmp/c31e2-repro.log`
+- [ ] Front-loaded, shortened pinned arm wording (command area +
+  dropdown), transcript wording unchanged
+- [ ] Second-Ctrl+T dispatch gate, evaluated at the second press's
+  current size (resize between presses, both directions), in
+  command mode, the provider/model dropdown, and the plain panel
+- [ ] Dropdown arm lines wrapped and pinned with the header
+- [ ] Compact, front-loaded refusal mirrors; no-match body order
+- [ ] Regression tests: rendered disclosure + counted requests at
+  40×10, 80×10, 20×24, 16×24 (and the other E2 dims), blocked =
+  zero requests, permitted = exactly the test's GET+POST
+- [ ] Complete gev-editor suite, full output captured, cargo's own
+  exit code, after `git pull --ff-only`
+- [ ] Push `cli-daemon-g1` to submit CI; record the run; do not
+  poll; stop at awaiting-evaluation for Hana's narrow E3
