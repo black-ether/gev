@@ -568,3 +568,188 @@ captured to files, cargo's own exit codes): `cargo build --release`
 for each package manifest — ai exit 0, cli exit 0, tui exit 0, zero
 `warning` lines in all three logs (`/tmp/c32-a-{ai,cli,tui}.log`).
 Native Windows release diagnostics are delegated to CI (Checkpoint G).
+
+## Independent E1 evaluation (Hana, 2026-12-15)
+
+Evaluated pinned at record `fd172f9` / implementation `b26a8a0`
+(baseline `62bab71`); the branch tip had since advanced to
+`7bf3180` (documentation cleanup, no C3.2 task/settings changes),
+and this verdict is recorded on top of it. Method: three
+independent legs with probe tests on the existing harness
+(rendered-frame readback at real inline-viewport height,
+counting/recording/delayed stubs, file byte comparisons), full
+suite reruns, CI reconciliation. No production changes.
+
+**Verdict: not-yet — three reproduced blockers.**
+
+Everything else in the brief verified, including the primary
+ownership/persistence focus. The blockers are small and localised;
+none is a configuration-ownership or confirmation-safety failure.
+
+### Blocker 1 — malformed trailing-slash intermediate paths execute through discovery
+
+Checkpoint C: "Malformed nested paths must not resolve or
+accidentally execute through discovery." `resolve` refuses them, but
+`search_in` rejects only a leading slash or `//`, so a trailing
+slash after an intermediate segment prefix-matches the children and
+Enter executes the auto-highlighted first child. Reproduced with a
+live conversation and counting stub: `/settings/`, `/settings/ai/`,
+`/settings/ui/`, `/ai/`, `/ui/`, `/SETTINGS/` each discovered their
+children, opened settings focused on the first child, and consumed
+the input — no unknown-command refusal, no input preservation.
+Non-destructive and fail-visible (highlighted row shown, no extra
+requests, conversation intact), but a direct violation of the
+accepted contract; the executor's malformed tests miss this class
+(they cover `//`, leaf trailing slash, dot segments — all refuse).
+Fix shape: `search_in` rejects empty/`.`/`..` segments, mirroring
+`resolve_in`.
+
+### Blocker 2 — settings rendering hides selection/feedback at constrained sizes; selected scope cut at 80x24
+
+Checkpoint D (display effective value and scope; immediate
+feedback) and F (feedback visible in the active interface).
+Real inline-viewport frames: at 40x10 only the first wrapped header
+segment renders — no selected row, value, or scope, and after a
+NEED toggle the feedback text is absent entirely, so navigation and
+changes are blind and unconfirmed. At 60x16 with a notice, header +
+notice consume all visible rows and the selected row is absent. At
+80x24 the selected label+value render but the window puts the label
+on the last body row, cutting its scope line for middle rows:
+`/settings/ai/context` shows `▸ context policy: view` without
+`ai.toml · no editor operation…`, `/settings/ai/need` shows
+`▸ NEED retrieval: on` without `always on (C2)` — exactly where
+default-profile limitations must be explicit. Cause:
+`ai_settings_lines` pins header before notice and windows to the
+selected label line only. The executor's 40x10 test asserts only
+that the header survives, masking this.
+
+### Blocker 3 — selector-originated persistence-failure feedback invisible in settings
+
+Checkpoint D/F immediate feedback on persistence failures, visible
+in the active interface. Reproduced: bound profile file corrupted,
+`/settings/ai/provider` → Down → Enter (Beta); `record_selection`
+fails, the transcript notice "could not be saved" is recorded, the
+profile file is unchanged and the row still shows Alpha (no
+misleading saved claim) — but the rendered settings view contains
+no failure feedback at all; it appears only after exiting to the
+transcript. The same `ai_notice`-only path serves model-pick
+failures (success is visible via the row value; failure is not).
+Fix direction: mirror `ai_notice` into the settings notice while
+settings is open.
+
+## Verified
+
+- **Discovery (§1):** bare `/` lists exactly `/model`, `/provider`,
+  `/clear`, `/settings`, rendered path-only with no descriptions or
+  header at 80x24 and 40x10, window following selection, zero
+  requests from discovery. Nested queries (`/need`, `/theme`,
+  `/settings/ui`, segment/description/case variants) discover
+  directly with deterministic ranking, no duplicates. `/help`
+  removed and follows the unknown-command route (input preserved,
+  zero dispatch); 18 other malformed tokens refuse with history
+  intact and request count unchanged; missing-slash resolution
+  refuses. Explicit navigation beats conflicting exact matches
+  (incl. Tab-completed and destructive routes); Down-then-Up and
+  edit-after-navigation restore exact/auto-highlight. Destructive
+  protection intact: auto-highlighted partials/aliases refuse,
+  exact/navigation/Tab authorize, editing invalidates. Registry
+  collision validation catches planted canonical/alias collisions;
+  production registry has no aliases. Changed C3.1 tests inspected —
+  no weakened assertions, all track the UX revision/registry growth.
+- **Settings interaction (§2):** all 10 commands focus the correct
+  row/view; Esc order selector/sub-view → settings → chat with no
+  leaked state (typing and command mode work after); Up/Down clamp;
+  Left/Right on every row, named and default, with rendered feedback
+  at 80x24 (Blocker 2 sizes aside); existing provider/model
+  selectors, edit form and manual model entry reused over settings
+  and return correctly; prompt edit prefill/cancel-restore/commit/
+  failed-save-keeps-edit/recovery/clear; streaming refuses
+  `/settings` with rendered refusal, stream untouched.
+- **Ownership/persistence (§3, primary):** assignment change
+  persists `profile_editor` via the shared op, `profile_cli`
+  untouched, current conversation not rebound (next turn still old
+  profile/model/extra), next conversation after `/clear` binds the
+  new assignment — 3 counted requests. Named context/NEED/prompt
+  edits persist to the intended profile only (comments and unrelated
+  lines preserved; other profile/ai.toml/state byte-identical) and
+  affect the next turn's actual prompt/NEED behaviour; re-enabling
+  NEED restores the fetch loop. Provider/model preserve C1
+  semantics (named → profile file, default → state picks, no
+  implicit `profiles/default.toml`, shared definitions untouched).
+  Active turn retains captured config when NEED is changed mid-turn;
+  next turn adopts. Failed assignment/profile/prompt writes are
+  disclosed without saved-state claims and recover; corrupt state
+  backs up and discloses. Default-profile prompt/context
+  display-only and NEED fixed enabled, attempts explain and write
+  nothing. Theme/compact persist via existing editor state, survive
+  reload, and leave ai.toml/profiles byte-identical.
+- **Regression (§4):** presentation-based confirmation preserved in
+  settings paths — entering settings/settings keys disarm Ctrl+T,
+  suggestions gated while settings or prompt edit is open, prompt-edit
+  Ctrl+T arms but cannot dispatch undisplayed (0 requests), presented
+  confirmation still dispatches. No settings path authorizes an
+  undisplayed removal. C3.1 evidence reused for unchanged paths.
+- **Warning cleanup (§5):** all five Checkpoint A sites addressed in
+  separate commit `c6cb3d1`, no `allow`/suppression/flags added in
+  the C3.2 diff, behavior-preserving by inspection (dead
+  import/mut/init, dead method, `#[cfg(test)]` scoping). Local
+  release builds ai/cli/tui exit 0, zero warnings; native Windows
+  release diagnostics in CI zero Rust warnings.
+- **CI/counts:** run 49512405747 at head `b26a8a0`, 12/12 jobs
+  success (Windows tui lib 679, ai lib 326 cfg, cli bin 163+2
+  ignored). Local reruns exact: tui lib 679 (+7/5/2/9/2), ai lib
+  328 (+12/5/2/13/3/1, default TMPDIR), cli bin 164+2 ignored and
+  11/13/27/4/66/1/3 (disk-backed TMPDIR), filters commands:: 15 /
+  c31_ 33 / c32 16 — all exit 0. The temporary-filesystem exhaustion
+  account is plausible (/tmp is 512MiB tmpfs, update tests stage
+  test-exe copies under `temp_dir()`, no update code in the diff)
+  and the disk-backed rerun passes including `component_update_*`.
+  Earlier run 49507921401 (9 success, 3 macos-15 cancelled) is
+  superseded. Scope: 10 files as claimed, no Cargo/CI/dependency
+  changes, MAP.md accurate.
+
+## Non-blocking observations
+
+- Theme cycling traps at unavailable Custom (Left from Default,
+  Right/Enter from Matrix stay put; existing `cycle_next` skips and
+  wraps, settings cycling does not; opposite direction works).
+- Paste leaks past settings/keyboard-reference key ownership into
+  the chat input (typing keys are correctly owned; dropdown/form
+  paste leak pre-exists).
+- Prompt-edit Ctrl+P/Ctrl+T fall through to panel operations;
+  Ctrl+T charge warning not rendered there, but the second press is
+  blocked fail-closed — invariant holds, feedback invisible (same
+  family as Blocker 3).
+- Selector/form/manual-model success feedback is transcript-only;
+  the settings notice can stay stale beside the updated value row.
+- Keyboard reference: 32 rows, every listed core binding real, `/`
+  row no longer mentions `/help`, no rebinding/capture/persistence —
+  but incomplete (find bar, selector/form/manual-model/prompt-edit/
+  reference-search keys, Alt+PgUp/PgDn missing; some contexts
+  simplified). Brief §3 asks the reference to accurately reflect
+  existing shortcuts; incompleteness is recorded as an observation
+  for Jo's ruling rather than a fourth blocker, since no row is
+  false about a binding it lists.
+- Enter on profile/context/need/theme/compact cycles +1 rather than
+  opening a selector/editor (no profile selector exists).
+- Description-rank discovery hits are unexplained under path-only
+  rows (e.g. `/profile` → `/clear` second); description search is
+  deliberate.
+- Assignment/state writes drop state.toml comments and reorder
+  unknown scalars (canonical re-render by the shared state
+  transaction, pre-existing for CLI assignment/theme/picks;
+  unrelated keys/values preserved; profile/ai.toml comments kept).
+- Registry collision validation is test-pinned only, and a malformed
+  alias name is not flagged — strict resolution still refuses it and
+  production has no aliases.
+
+## Classification and status
+
+Reproduced contract violations: Blockers 1–3. Source-inspection
+concerns: none beyond the blockers' root causes. Environmental
+limits: Linux probes via TestBackend at real inline-viewport height;
+Windows covered by CI. Optional UX: observations above.
+
+Status: **not-yet, awaiting Jo's acceptance of this evaluation.**
+No production changes, no C3.3, no keyboard rebinding, no gevh
+integration, no merge into main.
