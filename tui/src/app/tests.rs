@@ -6208,6 +6208,17 @@ fn a6g_remove_arms_then_removes_through_the_management_layer() {
             .any(|n| n.contains("press Delete again to remove Beta")),
         "the arm is announced: {notices:?}"
     );
+    // C3.1 E4: the confirming Delete needs a
+    // PRESENTED disclosure — a real draw at a real
+    // size renders the dropdown's arm line (the
+    // unknown-size bypass that used to let this
+    // test confirm with no draw is removed).
+    let drawn = c31_e3_draw(&mut m, 80, 24);
+    assert!(
+        c31_e2_squash(&drawn).contains("cannot be undone"),
+        "the removal disclosure is presented:\n{}",
+        drawn.join("\n")
+    );
     press(&mut m, KeyCode::Delete);
     let text = std::fs::read_to_string(home.ai_toml_path()).unwrap();
     assert!(!text.contains("\"Beta\""), "the removal landed: {text}");
@@ -6251,6 +6262,14 @@ fn a6g_remove_of_the_selected_provider_blocks_the_session() {
     press_ctrl(&mut m, KeyCode::Char('p'));
     // The dropdown reopens on the active row (Alpha).
     press(&mut m, KeyCode::Delete);
+    // C3.1 E4: present the removal disclosure with
+    // a real draw before confirming (no bypass).
+    let drawn = c31_e3_draw(&mut m, 80, 24);
+    assert!(
+        c31_e2_squash(&drawn).contains("cannot be undone"),
+        "the removal disclosure is presented:\n{}",
+        drawn.join("\n")
+    );
     press(&mut m, KeyCode::Delete);
     let state = crate::state::load_from_path(&home.config_dir().join("state.toml"));
     assert_eq!(state.ai.blocked.len(), 1, "the removal set the block");
@@ -6303,6 +6322,14 @@ fn a6g_connection_test_discloses_then_reports_both_steps() {
             .iter()
             .any(|n| n.contains("can incur a provider charge")),
         "the billing disclosure precedes any request: {notices:?}"
+    );
+    // C3.1 E4: present the charge disclosure with
+    // a real draw before confirming (no bypass).
+    let drawn = c31_e3_draw(&mut m, 80, 24);
+    assert!(
+        c31_e2_squash(&drawn).contains("can incur a provider charge"),
+        "the charge disclosure is presented:\n{}",
+        drawn.join("\n")
     );
     press_ctrl(&mut m, KeyCode::Char('t'));
     // The test runs on a thread; poll until its
@@ -7433,6 +7460,17 @@ fn a6gc_delete_arm_shows_in_the_dropdown_and_navigation_keeps_it() {
         text.contains("press Del again to remove Beta"),
         "navigation did not disarm: {text}"
     );
+    // C3.1 E4: present the removal disclosure with
+    // a real draw before the confirming Delete
+    // (the unknown-size bypass is removed; the arm
+    // and its target survived the wander, and the
+    // draw now renders the arm line for real).
+    let drawn = c31_e3_draw(&mut m, 80, 24);
+    assert!(
+        c31_e2_squash(&drawn).contains("press Del again to remove Beta"),
+        "the removal disclosure is presented:\n{}",
+        drawn.join("\n")
+    );
     press(&mut m, KeyCode::Delete);
     let text = std::fs::read_to_string(home.ai_toml_path()).unwrap();
     assert!(!text.contains("\"Beta\""), "the second Del removed Beta: {text}");
@@ -7499,6 +7537,14 @@ fn a6gc_ctrl_t_without_the_dropdown_tests_the_active_provider() {
     assert!(
         !notices.iter().any(|n| n.contains("testing Alpha's connection")),
         "and runs nothing yet: {notices:?}"
+    );
+    // C3.1 E4: present the charge disclosure with
+    // a real draw before confirming (no bypass).
+    let drawn = c31_e3_draw(&mut m, 80, 24);
+    assert!(
+        c31_e2_squash(&drawn).contains("can incur a provider charge"),
+        "the charge disclosure is presented:\n{}",
+        drawn.join("\n")
     );
     press_ctrl(&mut m, KeyCode::Char('t'));
     assert!(

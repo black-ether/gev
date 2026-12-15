@@ -20,7 +20,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use rrg::model::Section;
 
@@ -799,12 +799,28 @@ fn squash_ws(text: &str) -> String {
 /// and clipped — so a disclosure found here was
 /// genuinely presented, and one not found was
 /// not, whatever any geometry prediction says.
+/// Wide graphemes are reconstructed from their
+/// leading cell only (C3.1 E4): ratatui resets
+/// the cells a wide grapheme covers, and a reset
+/// cell's symbol is a space, so concatenating
+/// every cell spaced the glyphs apart
+/// (`模 型 …`) and a wide-character name never
+/// matched its own disclosure. The cells a
+/// symbol's display width covers after its own
+/// are its continuation cells and are skipped.
 fn rendered_area_text(frame: &mut Frame, area: Rect) -> String {
     let buf = frame.buffer_mut();
     let mut out = String::new();
     for y in area.y..area.y.saturating_add(area.height) {
+        let mut continuation = 0usize;
         for x in area.x..area.x.saturating_add(area.width) {
-            out.push_str(buf[(x, y)].symbol());
+            if continuation > 0 {
+                continuation -= 1;
+                continue;
+            }
+            let symbol = buf[(x, y)].symbol();
+            out.push_str(symbol);
+            continuation = UnicodeWidthStr::width(symbol).saturating_sub(1);
         }
         out.push(' ');
     }
@@ -818,21 +834,22 @@ fn rendered_area_text(frame: &mut Frame, area: Rect) -> String {
 /// currently in effect — a resize since the
 /// presenting draw (including one not yet
 /// followed by any draw) leaves the recorded
-/// size stale and authorizes nothing. When the
-/// size is wholly unknown (`term_size` never
-/// seeded) the legacy path is kept: impossible
-/// in the real app, which seeds `term_size` at
-/// startup and draws between events, so a
-/// presentation always exists to check there;
-/// harness-only, as E3 noted.
+/// size stale and authorizes nothing. There is
+/// NO unknown-size exception (C3.1 E4 removed
+/// it): a wholly unknown size (`term_size`
+/// never seeded — reachable in production
+/// through a 0x0-winsize pty) has no presentation
+/// to check, so it fails closed like every other
+/// unpresented state. Tests that confirm an
+/// armed operation establish a real presentation
+/// (seed the size, draw) instead of relying on
+/// a production bypass kept for their
+/// convenience.
 fn presentation_authorizes(
     shown: &Option<(String, u16, u16)>,
     name: &str,
     term_size: (u16, u16),
 ) -> bool {
-    if term_size == (0, 0) {
-        return true;
-    }
     matches!(shown, Some((n, w, h)) if n == name && (*w, *h) == term_size)
 }
 
