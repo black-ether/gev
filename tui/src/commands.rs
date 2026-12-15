@@ -514,6 +514,47 @@ mod tests {
     }
 
     #[test]
+    fn trailing_slash_queries_discover_nothing() {
+        // E1 corrective: a trailing slash after an
+        // intermediate segment used to prefix-match
+        // the children in discovery (and Enter then
+        // executed the auto-highlighted first child),
+        // while strict resolution refused the token.
+        // Discovery now mirrors resolution: any empty
+        // or dot segment — trailing slash, partial
+        // nested path, any case — discovers nothing.
+        for query in [
+            "settings/",
+            "settings/ai/",
+            "settings/ui/",
+            "ai/",
+            "ui/",
+            "SETTINGS/",
+            "Settings/Ai/",
+            "settings/ai/need/",
+            "settings/./",
+            "ai/../",
+        ] {
+            assert!(
+                search(query).is_empty(),
+                "{query} discovered: {:?}",
+                paths(search(query))
+            );
+            assert!(
+                search_in(TEST_REGISTRY, query).is_empty(),
+                "{query} discovered in the test registry"
+            );
+        }
+        // Valid nested discovery is retained.
+        assert_eq!(
+            paths(search("settings/ui")),
+            vec!["/settings/ui/theme", "/settings/ui/compact"]
+        );
+        assert_eq!(paths(search("need")), vec!["/settings/ai/need"]);
+        assert_eq!(paths(search("settings/ai/need")), vec!["/settings/ai/need"]);
+    }
+
+    #[test]
     fn production_registry_has_no_colliding_names() {
         assert_eq!(registry_problems(REGISTRY), Vec::<String>::new());
         assert_eq!(registry_problems(TEST_REGISTRY), Vec::<String>::new());

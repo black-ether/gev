@@ -753,3 +753,95 @@ Windows covered by CI. Optional UX: observations above.
 Status: **not-yet, awaiting Jo's acceptance of this evaluation.**
 No production changes, no C3.3, no keyboard rebinding, no gevh
 integration, no merge into main.
+
+## Follow-up prompt (verbatim, 2026-12-15 — E1 corrective round)
+
+C3.2 E1 not-yet verdict accepted. Perform a targeted corrective round against `f4c391f`.
+
+### B1 — Malformed command discovery
+
+Reject trailing-slash paths consistently in discovery and execution, including partial nested paths and case variants.
+
+Malformed input must not execute an automatically highlighted child.
+
+Retain valid nested discovery, ranking and explicit selection behavior.
+
+### B2 — Settings rendering priorities
+
+Prioritize the selected setting, effective value, essential scope information and current feedback over decorative headers and surrounding rows.
+
+Use compact rendering when space is constrained. Do not let wrapped headers consume the entire settings viewport.
+
+Keep default-profile limitations visible when the corresponding setting is selected.
+
+If the selected setting and its value cannot be displayed, prevent blind mutations.
+
+Use actual inline viewport geometry in regression tests. Do not introduce duplicate predictive geometry or a new UI framework.
+
+### B3 — Selector failure feedback
+
+Provider/model selector persistence failures must be immediately visible within the settings interface after returning from the selector.
+
+Reuse existing notice handling where practical. Preserve the correct old effective value and existing persistence semantics.
+
+### Scope
+
+The incomplete keyboard reference is non-blocking, provided documented shortcuts are accurate and the reference does not claim exhaustiveness. Preserve the observation for C3.3.
+
+Do not pursue the theme Custom trap or unrelated historical UI defects.
+
+Reproduce the three blockers first, retain regression tests, run the full editor suite and submit CI.
+
+Stop for narrow E2 verification. Reuse all accepted E1 evidence concerning configuration ownership, persistence, runtime behavior and warning cleanup.
+
+No C3.3, rebinding, gevh integration, CLI help redesign or merge into main.
+
+### E1 corrective round — checklist
+
+- [ ] B1: trailing-slash paths rejected in discovery and execution (incl. partial nested paths and case variants); no auto-highlighted child executes; valid nested discovery/ranking/explicit selection retained
+  - Where:
+  - Evidence:
+- [ ] B2: settings rendering prioritizes selected row + effective value + essential scope + feedback over headers/surrounding rows; compact rendering under constraint; default-profile limitations visible when selected; blind mutations prevented via presentation recorded from the actual draw (frame-buffer readback, fail closed, no predictive geometry)
+  - Where:
+  - Evidence:
+- [ ] B3: selector persistence failures visible in the settings view after returning from the selector; old effective value preserved; persistence semantics unchanged
+  - Where:
+  - Evidence:
+- [ ] Scope: keyboard-reference incompleteness preserved as a C3.3 observation (no expansion; the reference claims no exhaustiveness — checked); no theme Custom trap or unrelated defects pursued
+  - Where:
+  - Evidence:
+- [ ] Verification: full editor suite + commands module tests, full output captured, cargo's own exit codes; CI submitted, not polled; stop for narrow E2
+  - Where:
+  - Evidence:
+
+### E1 corrective round — log
+
+Reproduction first (tests written against `f4c391f`, before any
+fix): six new regression tests, all failing for the blockers'
+reasons (full logs `/tmp/c32e1-repro-cmd.log`,
+`/tmp/c32e1-repro-panel.log`, `/tmp/c32e1-repro-b3.log`; cargo's
+own exit codes 101/101/101):
+
+- `commands::tests::trailing_slash_queries_discover_nothing`
+  (B1): `settings/` discovered all nine children.
+- `c32_e1_trailing_slash_paths_never_discover_or_execute` (B1):
+  `/settings/` discovered its children in the panel.
+- `c32_e1_settings_scope_visible_at_80x24` (B2): the selected
+  context row's scope line (`no editor operation…`) is cut at
+  80x24, as E1 reported.
+- `c32_e1_settings_selection_and_feedback_visible_when_constrained`
+  (B2): at 40x10 only the wrapped header renders — no selected
+  row; the 60x16 notice leg is behind it.
+- `c32_e1_blind_mutation_blocked_when_selection_not_presented`
+  (B2): at 40x10 the header occupies the single transcript row;
+  nothing stops a blind mutation.
+- `c32_e1_selector_failure_feedback_visible_in_settings` (B3):
+  the pick fails (`record_selection` on a corrupted bound
+  profile), the transcript notice is recorded, but the settings
+  view's feedback is empty — the failure is invisible in the
+  active interface.
+
+Probe geometry (measured, real inline viewport via
+`c31_e3_draw`): transcript height is 1 row at 40x10, 3 rows at
+60x16, 7 rows at 80x24 — the budget the B2 rendering priorities
+and the presentation gate are built against.

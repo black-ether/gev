@@ -17770,3 +17770,239 @@ fn c32_settings_render_in_the_real_inline_viewport() {
     let flat = c31_e2_squash(&drawn);
     assert!(flat.contains("settings"), "the pinned header survives at 40x10:\n{}", drawn.join("\n"));
 }
+
+// ---- C3.2 E1 corrective round: B1/B2/B3 regression tests -----
+
+#[test]
+fn c32_e1_trailing_slash_paths_never_discover_or_execute() {
+    // E1 Blocker 1: a trailing slash after an
+    // intermediate segment prefix-matched the
+    // children in discovery, and Enter executed the
+    // auto-highlighted first child — while strict
+    // resolution refused the same tokens. Malformed
+    // input must take the unknown-command route:
+    // no suggestions, no execution, input preserved.
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["answer"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    for bad in [
+        "/settings/",
+        "/settings/ai/",
+        "/settings/ui/",
+        "/ai/",
+        "/ui/",
+        "/SETTINGS/",
+    ] {
+        type_text(&mut m, bad);
+        let hits = m.cmd_suggestions().expect("command mode is active");
+        assert!(
+            hits.is_empty(),
+            "{bad} discovered suggestions: {}",
+            hits.iter().map(|s| s.path).collect::<Vec<_>>().join(", ")
+        );
+        press(&mut m, KeyCode::Enter);
+        assert!(m.ai.settings.is_none(), "{bad} executed a command");
+        assert_eq!(m.ai.input, bad, "{bad}: the refused input is preserved");
+        assert!(
+            ai_notices(&m).iter().any(|n| n.contains("unknown command")),
+            "{bad} was refused as an unknown command"
+        );
+        m.ai.input.clear();
+        m.ai.input_cursor = 0;
+    }
+    assert!(
+        lock_unpoisoned(&bodies).is_empty(),
+        "no malformed path dispatched a chat request"
+    );
+    // Valid nested discovery is retained.
+    type_text(&mut m, "/settings/ui");
+    let hits = m.cmd_suggestions().expect("command mode is active");
+    assert_eq!(
+        hits.iter().map(|s| s.path).collect::<Vec<_>>(),
+        vec!["/settings/ui/theme", "/settings/ui/compact"],
+        "valid nested discovery still surfaces the children"
+    );
+}
+
+#[test]
+fn c32_e1_settings_scope_visible_at_80x24() {
+    // E1 Blocker 2 (80x24 leg): the selected row's
+    // scope line was cut by the window, so the
+    // default profile's context/NEED limitations —
+    // essential scope information — were not shown
+    // for the selected setting.
+    let url = ai_stub(vec![ai_sse(&["unused"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    c31_run(&mut m, "/settings/ai/context");
+    let drawn = c31_e3_draw(&mut m, 80, 24);
+    let flat = c31_e2_squash(&drawn);
+    assert!(
+        flat.contains("context policy:"),
+        "the selected row renders:\n{}",
+        drawn.join("\n")
+    );
+    assert!(
+        flat.contains("no editor operation"),
+        "the default context limitation (its scope line) renders:\n{}",
+        drawn.join("\n")
+    );
+    press(&mut m, KeyCode::Esc);
+    c31_run(&mut m, "/settings/ai/need");
+    let drawn = c31_e3_draw(&mut m, 80, 24);
+    let flat = c31_e2_squash(&drawn);
+    assert!(
+        flat.contains("NEED retrieval: on"),
+        "the selected NEED row renders:\n{}",
+        drawn.join("\n")
+    );
+    assert!(
+        flat.contains("always on (C2)"),
+        "the default NEED limitation (its scope line) renders:\n{}",
+        drawn.join("\n")
+    );
+}
+
+#[test]
+fn c32_e1_settings_selection_and_feedback_visible_when_constrained() {
+    // E1 Blocker 2 (constrained legs): at 40x10 only
+    // the wrapped header rendered — no selected row
+    // at all; at 60x16 header + notice consumed every
+    // row and hid the selection. The selected row,
+    // its value and the current feedback outrank the
+    // decorative header and surrounding rows.
+    let url = ai_stub(vec![ai_sse(&["unused"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    c31_run(&mut m, "/settings");
+    let drawn = c31_e3_draw(&mut m, 40, 10);
+    let flat = c31_e2_squash(&drawn);
+    assert!(
+        flat.contains("profile (editor assignment):"),
+        "at 40x10 the selected row and its value render, not just the header:\n{}",
+        drawn.join("\n")
+    );
+    // Feedback present, at 60x16: the selected row
+    // and the feedback must BOTH render.
+    press(&mut m, KeyCode::Esc);
+    c31_run(&mut m, "/settings/ai/need");
+    let _ = c31_e3_draw(&mut m, 80, 24);
+    press(&mut m, KeyCode::Right);
+    let notice = c32_settings(&m).notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("always on for the built-in default profile"),
+        "the explaining notice was produced: {notice}"
+    );
+    let drawn = c31_e3_draw(&mut m, 60, 16);
+    let flat = c31_e2_squash(&drawn);
+    assert!(
+        flat.contains("NEED retrieval: on"),
+        "at 60x16 the selected row renders beside the feedback:\n{}",
+        drawn.join("\n")
+    );
+    assert!(
+        flat.contains("NEED is always on for the built-in default profile"),
+        "at 60x16 the feedback renders too:\n{}",
+        drawn.join("\n")
+    );
+}
+
+#[test]
+fn c32_e1_blind_mutation_blocked_when_selection_not_presented() {
+    // E1 Blocker 2 (blind-mutation leg): if the
+    // selected setting and its value/scope cannot be
+    // displayed through the actual draw, a mutation
+    // key must not execute — fail closed, state
+    // untouched — and enlarging + a presenting draw
+    // re-enables the change (the arm-retry shape).
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m, state_path) = a7f2_panel("c32-e1-blind", A6A_TWO_PROVIDERS, "");
+    m.open_ai_panel();
+    c31_run(&mut m, "/settings/ui/compact");
+    assert_eq!(SETTING_ROWS[c32_settings(&m).selected], SettingId::Compact);
+    assert!(!m.compact);
+    // At 40x10 the transcript area holds one row:
+    // the label fits, its scope line cannot — no
+    // complete presentation of the selected setting.
+    let drawn = c31_e3_draw(&mut m, 40, 10);
+    let flat = c31_e2_squash(&drawn);
+    assert!(
+        flat.contains("compact mode: off"),
+        "repro geometry: the label line renders at 40x10:\n{}",
+        drawn.join("\n")
+    );
+    assert!(
+        !flat.contains("editor preference"),
+        "repro geometry: the scope line does not fit at 40x10:\n{}",
+        drawn.join("\n")
+    );
+    press(&mut m, KeyCode::Right);
+    assert!(!m.compact, "a blind Right must not toggle compact");
+    let notice = c32_settings(&m).notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("not fully visible"),
+        "the blocked press explains itself in the view: {notice}"
+    );
+    let text = std::fs::read_to_string(&state_path).unwrap();
+    assert!(
+        !text.contains("compact = true"),
+        "the state file is untouched by the blocked press:\n{text}"
+    );
+    // Enlarge: a presenting draw records the
+    // presentation and the same key now works.
+    let _ = c31_e3_draw(&mut m, 80, 24);
+    press(&mut m, KeyCode::Right);
+    assert!(m.compact, "after a presenting draw the change executes");
+}
+
+#[test]
+fn c32_e1_selector_failure_feedback_visible_in_settings() {
+    // E1 Blocker 3: a provider pick made through the
+    // selector opened from settings fails to persist
+    // (the bound profile file is corrupt); the
+    // failure must be visible IN the settings view
+    // after returning from the selector, with the
+    // old effective value still shown.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (_home, mut m, _state_path, profile_path) = c32_named_panel("c32-e1-selfail");
+    let before = std::fs::read_to_string(&profile_path).unwrap();
+    std::fs::write(&profile_path, "provider = [\n").unwrap();
+    c31_run(&mut m, "/settings/ai/provider");
+    assert!(m.ai.dropdown.is_some(), "the provider selector opened over settings");
+    assert!(m.ai.settings.is_some(), "settings is open beneath it");
+    // Pick Beta (the second provider row). The
+    // pick may move the switcher to Beta's model
+    // list; Esc returns from the selector either way.
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    if m.ai.dropdown.is_some() {
+        press(&mut m, KeyCode::Esc);
+    }
+    assert!(m.ai.dropdown.is_none(), "the selector closed after the pick");
+    assert!(m.ai.settings.is_some(), "settings is still open");
+    let notice = c32_settings(&m).notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("could not be saved"),
+        "the failure is the settings view's feedback: {notice}"
+    );
+    // The rendered settings view shows the failure
+    // and the OLD effective value.
+    let drawn = c31_e3_draw(&mut m, 80, 24);
+    let flat = c31_e2_squash(&drawn);
+    assert!(
+        flat.contains("could not be saved"),
+        "the failure renders in the settings view:\n{}",
+        drawn.join("\n")
+    );
+    assert!(
+        flat.contains("provider: Alpha"),
+        "the old effective value is still shown:\n{}",
+        drawn.join("\n")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&profile_path).unwrap(),
+        "provider = [\n",
+        "nothing was written by the failed pick"
+    );
+    assert_ne!(before, "provider = [\n", "the fixture started valid");
+}
