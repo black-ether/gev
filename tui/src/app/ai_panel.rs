@@ -139,6 +139,21 @@ pub(super) struct SettingsState {
     /// NOT saved), pinned at the top of the view
     /// so it renders in the active interface.
     pub notice: Option<String>,
+    /// The current `notice` is a persistence
+    /// failure (C3.2 E2, errors take precedence):
+    /// while set, an informational notice does not
+    /// displace it in this slot — one operation can
+    /// post its save failure and then an unrelated
+    /// hint (a provider pick that fails to persist
+    /// is followed by the key-setup hint), and the
+    /// failure is the feedback the user must see on
+    /// return. The flag clears when the user acts
+    /// in the view (selection change, a settings
+    /// operation, a prompt-edit commit), so a later
+    /// outcome replaces the error normally. The
+    /// transcript is never affected — precedence is
+    /// only about this one feedback slot.
+    pub notice_error: bool,
     /// The keyboard shortcut reference is showing
     /// instead of the settings rows.
     pub keyboard_view: bool,
@@ -171,6 +186,26 @@ pub(super) struct SettingsState {
     /// The chat input's text before prompt editing
     /// took it over, restored on commit or cancel.
     pub saved_input: Option<String>,
+}
+
+impl SettingsState {
+    /// Post `text` to the feedback slot under the
+    /// errors-take-precedence rule (C3.2 E2): a
+    /// persistence failure (the codebase's failure
+    /// notices all read "could not be saved" /
+    /// "could not save …") replaces anything and
+    /// then holds the slot against informational
+    /// notices until `notice_error` is cleared by a
+    /// user action; any other notice replaces a
+    /// non-error slot normally.
+    fn mirror_notice(&mut self, text: &str) {
+        let error = text.contains("could not be saved") || text.contains("could not save");
+        if self.notice_error && !error {
+            return;
+        }
+        self.notice = Some(text.to_string());
+        self.notice_error = error;
+    }
 }
 
 /// One row of the read-only keyboard shortcut
@@ -2389,7 +2424,7 @@ impl Model {
     /// the (unchanged) old effective value.
     fn ai_notice(&mut self, text: String) {
         if let Some(s) = &mut self.ai.settings {
-            s.notice = Some(text.clone());
+            s.mirror_notice(&text);
         }
         self.ai.entries.push(AiEntry::Notice(text));
         self.ai.follow = true;
@@ -7830,11 +7865,10 @@ impl Model {
 
     /// Set the settings view's feedback line (also
     /// mirrored to the transcript, so the outcome
-    /// survives leaving the view).
+    /// survives leaving the view). The slot itself
+    /// is written by `ai_notice`'s mirror, under
+    /// the errors-take-precedence rule.
     fn settings_notice(&mut self, text: String) {
-        if let Some(s) = &mut self.ai.settings {
-            s.notice = Some(text.clone());
-        }
         self.ai_notice(text);
     }
 
@@ -8046,6 +8080,7 @@ impl Model {
                         "editing the profile's system prompt extra — Enter saves, Esc cancels"
                             .to_string(),
                     );
+                    s.notice_error = false;
                 }
                 self.ai.input_cursor = extra.chars().count();
                 self.ai.input = extra;
@@ -8066,6 +8101,13 @@ impl Model {
     /// open with the text intact and the failure
     /// disclosed — never shown as saved.
     fn settings_commit_prompt_edit(&mut self) {
+        // A commit attempt is a user action: it
+        // ends any held error precedence, so this
+        // commit's own outcome (success or failure)
+        // becomes the feedback.
+        if let Some(s) = &mut self.ai.settings {
+            s.notice_error = false;
+        }
         let text = self.ai.input.clone();
         let changes = gev_ai::profile::ProfileChanges {
             system_prompt_extra: Some(if text.trim().is_empty() {
@@ -8114,6 +8156,7 @@ impl Model {
         self.ai.input_cursor = self.ai.input.chars().count();
         if let Some(s) = &mut self.ai.settings {
             s.notice = Some("prompt edit cancelled — nothing was saved".to_string());
+            s.notice_error = false;
         }
     }
 
@@ -8229,6 +8272,25 @@ impl Model {
             }
             return;
         }
+        // A user action in the view ends the
+        // feedback slot's error precedence (C3.2
+        // E2): the held failure stays on screen
+        // until a new notice replaces it, but it no
+        // longer blocks informational notices — the
+        // outcome of THIS action (or a later one)
+        // reports normally. This runs on the key
+        // press, before the action's own operation,
+        // so a failure posted BY the operation still
+        // holds against hints the same operation
+        // posts afterwards.
+        if matches!(
+            key.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right | KeyCode::Enter
+        ) {
+            if let Some(s) = &mut self.ai.settings {
+                s.notice_error = false;
+            }
+        }
         match key.code {
             KeyCode::Esc => {
                 self.ai.settings = None;
@@ -8244,6 +8306,31 @@ impl Model {
                 }
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Enter => {
+                // Exemption (C3.2 E2, Jojo's ruling):
+                // Enter on the prompt row is a
+                // NON-MUTATING NAVIGATION action — it
+                // only opens the editor (the editor
+                // itself displays the value in the
+                // chat input; writing happens later,
+                // at the commit, through
+                // `update_profile` with its own
+                // failure feedback). It does not
+                // require presentation of the entire
+                // existing value: a long unspaced
+                // value can be fully displayed yet
+                // never record presentation (the
+                // readback row-join lands inside the
+                // wrapped value), and gating a
+                // navigation on that record blocked a
+                // displayed setting. Every other
+                // change/open key stays gated below.
+                let selected_id = self.ai.settings.as_ref().map(|s| {
+                    SETTING_ROWS[s.selected.min(SETTING_ROWS.len() - 1)]
+                });
+                if key.code == KeyCode::Enter && selected_id == Some(SettingId::Prompt) {
+                    self.settings_open_row();
+                    return;
+                }
                 // Blind-mutation prevention (C3.2
                 // E1/B2): a change/open key executes
                 // only when a draw has PRESENTED the

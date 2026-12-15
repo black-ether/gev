@@ -4,12 +4,13 @@
 - Started: 2026-12-15T09:00:42+00:00
 - Completed: 2026-12-15T09:27:29+00:00 (implementation + local verification; CI submitted, awaiting Hana's E1)
 - E1 corrective round: 2026-12-15T14:18:35+00:00 (Blockers 1–3 reproduced at `f4c391f`, fixed, full editor suite green; CI submitted, awaiting Hana's narrow E2)
+- E2 corrective round: 2026-12-15T15:34:57+00:00 (the two remaining findings reproduced at `290b799`, fixed, full editor suite green; CI submitted, awaiting Hana's verification of these two fixes only)
 - UX revision: 2026-12-15 (follow-up below) — `/help` removed, suggestion rows path-only with no header, bare `/` lists top-level commands only; revised implementation handed to Hana for C3.2 E1.
 - Baseline: `cli-daemon-g1` at `62bab71` (C3.1 closure). C1, C2, C3.1 accepted and archived.
 
 ## Outcome
 
-- Outcome: done — E1 corrective round complete; stopped for Hana's narrow E2 verification of Blockers 1–3. Not merged to main.
+- Outcome: done — E2 corrective round complete (the two remaining findings only); stopped for Hana's verification of these two fixes. Not merged to main. Finding 1: the settings feedback slot now gives errors precedence — a persistence failure holds it against the informational key-setup hint the same pick posts afterwards (regression reworked to the env-key-unset cell). Finding 2: Enter on the prompt row is exempt from the presentation gate as a non-mutating navigation action, so the long CJK prompt displayed at 80×24 opens its editor; all actual mutations and consequential confirmations remain gated. Reproduction `d7fa2ba` (both tests failing at `290b799`, exit 101); full editor suite exit 0, lib 686 passed.
 - What changed: B1 — discovery now rejects trailing-slash/empty/dot-segment queries exactly as execution does, so malformed input discovers nothing and cannot execute an auto-highlighted child. B2 — settings rendering composes by priority (selected block incl. its scope line, then feedback, then surroundings; header dropped when constrained) and ←/→/Enter mutations are gated on a presentation recorded from the actual draw (frame-buffer readback of the selected row's label+value and scope), failing closed when unpresented. B3 — panel notices mirror into the settings view's feedback while it is open, so selector persistence failures are visible on return, beside the unchanged old value.
 - How: six regression tests reproduced all three blockers at `f4c391f` (exit 101, committed first), then fixes in `tui/src/commands.rs` and `tui/src/app/ai_panel.rs`; legacy c32 tests updated only to establish real presentation before mutating, assertions unchanged.
 - Left over: Hana's narrow E2; CI submitted, not polled (run reference in the E1 corrective log). Keyboard-reference incompleteness preserved as a non-blocking observation for C3.3; theme Custom trap and other E1 observations not pursued, per scope.
@@ -1080,9 +1081,22 @@ only; everything E2 verified stays closed.
     `290b799`: the settings feedback is "Beta: key not set — set
     GEV_A6A_ALPHA_KEY in your shell, …", no failure text
     (`/tmp/c32e2-repro.log`, exit 101, 0 passed / 2 failed).
-- [ ] Finding 1 fixed: errors take precedence in the settings
+- [x] Finding 1 fixed: errors take precedence in the settings
   feedback mirror — an informational notice from the same
   operation does not displace a persistence-failure error.
+  - Where: `tui/src/app/ai_panel.rs` — `SettingsState::mirror_notice`
+    (a "could not be saved"/"could not save" notice replaces
+    anything and sets `notice_error`; a non-error notice does
+    not displace a held error), `ai_notice` mirrors through it,
+    `settings_notice` delegates to `ai_notice` (single mirror
+    point); `notice_error` clears on a user action in the view
+    (selection change / settings key in `handle_settings_key`,
+    prompt-edit commit), so later outcomes report normally.
+    The transcript is unaffected.
+  - Evidence: the reworked regression passes — failure text is
+    the settings feedback and renders in the view, provider row
+    still Alpha, profile byte-unchanged, with the key-setup hint
+    emitted by the same pick (`/tmp/c32e2-targeted.log`, exit 0).
 - [x] Finding 2 reproduced at `290b799`: a long CJK prompt extra
   fully displayed at 80×24 never records presentation, so Enter
   on the prompt row is blocked.
@@ -1090,12 +1104,51 @@ only; everything E2 verified stays closed.
     (60 CJK chars, real inline viewport draw at 80×24) fails at
     `290b799`: "Enter opened the prompt editor for the displayed
     long CJK value" (`/tmp/c32e2-repro.log`, exit 101).
-- [ ] Finding 2 fixed: Enter on the prompt row (a non-mutating
+- [x] Finding 2 fixed: Enter on the prompt row (a non-mutating
   navigation action — it only opens the editor) is exempt from
   the presentation gate; actual mutations (←/→, other rows'
   gated actions) and consequential confirmations stay gated.
-- [ ] Guard retained: a genuinely unpresented mutation is still
+  - Where: `tui/src/app/ai_panel.rs`, `handle_settings_key` —
+    Enter with the Prompt row selected calls
+    `settings_open_row` before the gate; no readback or
+    reconstruction machinery added. Committing the edit remains
+    the existing `update_profile` path with its own failure
+    feedback.
+  - Evidence: `c32_e2_long_cjk_prompt_opens_the_editor_at_80x24`
+    passes — Enter opens the editor with the full 60-char extra
+    loaded, the profile file is byte-unchanged after opening,
+    Esc cancels cleanly (`/tmp/c32e2-targeted.log`, exit 0).
+- [x] Guard retained: a genuinely unpresented mutation is still
   blocked (existing blind-mutation regression).
-- [ ] Verification: targeted regressions + full editor suite,
+  - Evidence: `c32_e1_blind_mutation_blocked_when_selection_not_presented`
+    passes in the same targeted run (Compact → at 40x10 still a
+    byte-identical no-op; a presenting draw re-enables).
+- [x] Verification: targeted regressions + full editor suite,
   full output captured, cargo's own exit codes; CI submitted,
   not polled; stop for verification of these two fixes only.
+  - Evidence: targeted run exit 0, 3 passed
+    (`/tmp/c32e2-targeted.log`); full editor suite
+    (`cargo test` in `tui/`) exit 0 — lib 686 passed / 0 failed
+    (685 at `7988d80` + 1 new), other targets 7 + 5 + 2 + 9 + 2
+    + 0 (`/tmp/c32e2-full.log`); no new warnings (only the two
+    pre-existing test-code warnings). No code outside `tui/`
+    touched. CI run reference in the round log below.
+
+### E2 corrective round log
+
+Reproduction (commit `d7fa2ba`, at `290b799`, exit 101,
+0 passed / 2 failed, `/tmp/c32e2-repro.log`): the B3 regression
+reworked to Hana's original cell (env key unset — the fixture's
+`GEV_A6A_ALPHA_KEY` setup removed and the var pinned unset)
+failed with the settings feedback reading "Beta: key not set —
+set GEV_A6A_ALPHA_KEY in your shell, …" and no failure text;
+the new CJK regression failed with Enter blocked on the prompt
+row. Fixes in `tui/src/app/ai_panel.rs` only: the
+errors-take-precedence mirror (`SettingsState::mirror_notice` +
+`notice_error`, cleared by user action in the view) and the
+Enter-on-Prompt gate exemption (non-mutating navigation; the
+commit path is unchanged). Targeted run exit 0, 3 passed
+(both regressions + the blind-mutation guard); full editor
+suite exit 0, lib 686 passed. CI run reference recorded in the
+close-out commit. Stopping for Hana's verification of these
+two fixes only.
