@@ -1364,3 +1364,98 @@ against cell symbols).
 
 Status: awaiting Jo's acceptance and a narrow corrective round for
 these two blockers only. No production changes, no C3.2, no merge.
+
+## E4 corrective round (Ether, 2026-12-15)
+
+Agent: Ether (E4 corrective round)
+Started: 2026-12-15T15:31:36+08:00
+Baseline: `4256d82` (Hana's E4 evaluation, verdict not-yet).
+Scope is ONLY the two blockers E4 reproduced: the unknown-size
+authorization bypass and wide-character provider names that can
+never confirm. Everything E4 verified closed (the E3 blind-
+dispatch cells in all three contexts, deletion gating with
+persistence, resize/target/sibling/disarm invalidation, the
+scrolling exemption, historical-text provenance, refusal
+wording, CI 49482866407 12/12, lib 653) is not reopened, E4's
+non-blocking observations are not pursued, and there is no
+general UI hardening, no C3.2, no new commands, no registry
+changes, no new dependency and no merge.
+
+### User prompt (verbatim, E4 corrective round)
+
+E4 not-yet verdict accepted.
+
+Address only the two reproduced blockers at `4256d82`.
+
+1. Remove the unknown-size authorization bypass. Confirmation must fail closed without valid presentation evidence. Update legacy tests to establish valid authorization rather than preserve a production exception for their convenience.
+2. Correct frame-buffer text reconstruction for wide-character continuation cells. Verify ASCII, Chinese and mixed-character provider names for both connection testing and provider deletion.
+
+Retain regression tests, run the full editor suite and submit CI.
+
+Stop for targeted verification of these two fixes only. Do not reopen previously verified contracts, pursue non-blocking observations or expand scope into general UI hardening.
+
+No C3.2 or merge.
+
+### Revised contracts (E4 round)
+
+- **Fail closed at unknown size.** `presentation_authorizes`
+  loses its `term_size == (0, 0)` legacy bypass: with no
+  recorded presentation for the armed operation and target at
+  the current size, the confirming press executes nothing —
+  for the Ctrl+T connection test and for managed-provider
+  deletion alike. A 0×0-winsize pty (E4's production trace)
+  therefore behaves like every other unpresented state: arm,
+  notice, no execution. There is no production exception for
+  test harnesses. The legacy a6g/a6gc tests that armed and
+  confirmed with no draw (and so silently relied on the
+  bypass) are updated to establish valid authorization the
+  real way — seed `term_size` and make a real draw that
+  presents the disclosure — with their original assertions
+  intact and unweakened. Test convenience is not a reason for
+  a production bypass.
+- **Readback skips continuation cells.** ratatui's
+  `Buffer::set_stringn` resets the cells a wide grapheme
+  covers, and a reset cell's symbol is a space — so
+  concatenating every cell's symbol spaced wide glyphs apart
+  (`模 型 服 务 商 甲`) and the essential-disclosure substring
+  never matched. `rendered_area_text` now tracks the display
+  width of the symbol it just emitted (via the already-imported
+  `unicode_width`) and skips that many following cells — the
+  continuation cells — reconstructing the text from actual
+  grapheme symbols only. No new dependency; no change to what
+  is rendered, only to how the rendered buffer is read back.
+
+### Checklist (E4 round)
+
+- [x] Reproduce both blockers at `4256d82` with failing
+  regression tests (unknown size: arm + confirm at
+  `term_size (0,0)` with no draw dispatches / removes;
+  wide-char: Chinese and mixed names at 80×24 never confirm)
+  - Evidence: five new `c31_e4_` tests in
+    `tui/src/app/tests.rs` run at `4256d82` — exit 101,
+    **4 failed / 1 passed**, full output
+    `/tmp/c31e4-repro.log`. Unknown size: the second Ctrl+T
+    dispatched `GET /v1/models` + `POST /v1/chat/completions`
+    with no draw, and the second Delete removed Beta from
+    ai.toml. Wide-char: the ASCII iteration (Alpha/Beta)
+    passed inside both matrix tests; `模型服务商甲` then failed
+    each — zero requests at 80×24 despite the drawn charge
+    clause, and the removal never landed. The 1 pass is the
+    guard pinning that a wide-char name at an undrawn size
+    (80×10 test / 40×10 removal) stays fail-closed
+- [ ] Blocker 1: remove the unknown-size bypass from
+  `presentation_authorizes`; both operations fail closed
+  without presentation evidence
+- [ ] Blocker 1: update the legacy no-draw arm tests to
+  establish valid authorization via a real presenting draw,
+  original assertions intact
+- [ ] Blocker 2: fix `rendered_area_text` to skip
+  wide-character continuation cells; verify ASCII, Chinese
+  and mixed-character names for connection testing and
+  provider deletion, plus a constrained-size wide-char case
+  still failing closed
+- [ ] Complete gev-editor suite, full output captured,
+  cargo's own exit code, after `git pull --ff-only`
+- [ ] Push `cli-daemon-g1` to submit CI; record the run; do
+  not poll; stop at awaiting-evaluation for Hana's targeted
+  E5 verification of these two fixes only

@@ -15936,6 +15936,236 @@ fn c31_e1_refusal_notices_are_visible_while_command_mode_is_active() {
     assert_eq!(lock_unpoisoned(&bodies).len(), 1);
 }
 
+// ---- C3.1 E4 corrective round -----
+//
+// Two blockers remain after E3. (1) The unknown-
+// size legacy bypass: `presentation_authorizes`
+// returns true when `term_size == (0,0)`, which
+// E4 showed is reachable in production through a
+// 0x0-winsize pty — arm + confirm dispatched with
+// no draw at all. Confirmation must fail closed
+// without presentation evidence, and the legacy
+// no-draw tests must establish authorization
+// instead of the production code keeping an
+// exception for them. (2) Wide-character provider
+// names can never confirm: ratatui resets the
+// cells a wide grapheme covers and a reset cell's
+// symbol is a space, so the frame-buffer readback
+// spaced the glyphs apart (`模 型 服 务 商 甲`) and
+// the essential-disclosure substring never
+// matched — successful rendering established no
+// authorization.
+
+#[test]
+fn c31_e4_unknown_size_never_authorizes_the_connection_test() {
+    // Blocker 1, connection test: `term_size` is
+    // never seeded ((0,0), the 0x0-winsize case)
+    // and NO draw happens between the presses —
+    // the second Ctrl+T must dispatch nothing.
+    let (url, requests) = ai_stub_counting();
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    assert_eq!(m.term_size, (0, 0), "the size is wholly unknown");
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    assert!(
+        ai_notices(&m)
+            .iter()
+            .any(|n| n.contains("can incur a provider charge")),
+        "the first Ctrl+T arms with its disclosure notice"
+    );
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    c31_e1_pump(&mut m);
+    assert!(
+        lock_unpoisoned(&requests).is_empty(),
+        "at unknown size the second Ctrl+T dispatched with no presentation: {:?}",
+        lock_unpoisoned(&requests)
+    );
+    assert!(
+        ai_notices(&m)
+            .iter()
+            .any(|n| n.contains("cannot test")),
+        "the blocked press says why, locally: {:?}",
+        ai_notices(&m)
+    );
+}
+
+#[test]
+fn c31_e4_unknown_size_never_authorizes_provider_removal() {
+    // Blocker 1, provider deletion: same unknown
+    // size, no draw — the second Delete must
+    // remove nothing.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (home, mut m) = a6g_ops_home(
+        "c31e4-unknown-remove",
+        "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"a/1\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"b/1\"\n",
+    );
+    assert_eq!(m.term_size, (0, 0), "the size is wholly unknown");
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down); // Beta's row
+    press(&mut m, KeyCode::Delete);
+    assert!(
+        ai_notices(&m)
+            .iter()
+            .any(|n| n.contains("press Delete again to remove Beta")),
+        "the first Delete arms: {:?}",
+        ai_notices(&m)
+    );
+    press(&mut m, KeyCode::Delete);
+    let text = std::fs::read_to_string(home.ai_toml_path()).unwrap();
+    assert!(
+        text.contains("\"Beta\""),
+        "at unknown size the second Delete removed Beta with no presentation: {text}"
+    );
+    assert_eq!(m.ai.providers.len(), 2, "both providers stand");
+    assert!(
+        ai_notices(&m)
+            .iter()
+            .any(|n| n.contains("cannot remove Beta yet")),
+        "the blocked press says why, locally: {:?}",
+        ai_notices(&m)
+    );
+}
+
+#[test]
+fn c31_e4_wide_character_names_confirm_after_presentation() {
+    // Blocker 2, connection test: ASCII, Chinese
+    // (Hana's E4 name) and mixed-character provider
+    // names — arm in the dropdown, a real 80x24
+    // draw presents the disclosure with the name
+    // intact, and the second Ctrl+T dispatches
+    // exactly the test's GET+POST.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    for (i, name) in ["Alpha", "模型服务商甲", "模型Mix甲"].iter().enumerate() {
+        let (url, requests) = ai_stub_counting();
+        let (_home, mut m) = a6g_ops_home(
+            &format!("c31e4-wide-test-{i}"),
+            &format!(
+                "[[providers]]\nname = \"{name}\"\nbase_url = \"{url}\"\napi_key_env = \"\"\nmodel = \"a/1\"\n"
+            ),
+        );
+        press_ctrl(&mut m, KeyCode::Char('p'));
+        press_ctrl(&mut m, KeyCode::Char('t'));
+        assert!(
+            ai_notices(&m)
+                .iter()
+                .any(|n| n.contains("can incur a provider charge")),
+            "the first Ctrl+T arms for {name}"
+        );
+        let drawn = c31_e3_draw(&mut m, 80, 24);
+        assert!(
+            c31_e2_squash(&drawn).contains("can incur a provider charge"),
+            "at 80x24 the charge disclosure is drawn for {name}:\n{}",
+            drawn.join("\n")
+        );
+        press_ctrl(&mut m, KeyCode::Char('t'));
+        c31_e1_pump(&mut m);
+        assert_eq!(
+            lock_unpoisoned(&requests).as_slice(),
+            ["GET /v1/models", "POST /v1/chat/completions"],
+            "the presented disclosure authorizes the test for {name}"
+        );
+    }
+}
+
+#[test]
+fn c31_e4_wide_character_names_remove_after_presentation() {
+    // Blocker 2, provider deletion: the same three
+    // names as the removable target — arm, real
+    // 80x24 draw presents the removal disclosure,
+    // second Delete removes exactly that provider
+    // (file rewritten, count drops, Alpha stands).
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    for (i, name) in ["Beta", "模型服务商甲", "模型Mix甲"].iter().enumerate() {
+        let (home, mut m) = a6g_ops_home(
+            &format!("c31e4-wide-remove-{i}"),
+            &format!(
+                "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"a/1\"\n\n[[providers]]\nname = \"{name}\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"b/1\"\n"
+            ),
+        );
+        press_ctrl(&mut m, KeyCode::Char('p'));
+        press(&mut m, KeyCode::Down); // the target's row
+        press(&mut m, KeyCode::Delete);
+        assert!(
+            ai_notices(&m)
+                .iter()
+                .any(|n| n.contains(&format!("press Delete again to remove {name}"))),
+            "the first Delete arms for {name}: {:?}",
+            ai_notices(&m)
+        );
+        let drawn = c31_e3_draw(&mut m, 80, 24);
+        assert!(
+            c31_e2_squash(&drawn).contains("cannot be undone"),
+            "at 80x24 the removal disclosure is drawn for {name}:\n{}",
+            drawn.join("\n")
+        );
+        press(&mut m, KeyCode::Delete);
+        let text = std::fs::read_to_string(home.ai_toml_path()).unwrap();
+        assert!(
+            !text.contains(&format!("\"{name}\"")),
+            "the removal landed for {name}: {text}"
+        );
+        assert!(text.contains("\"Alpha\""), "the other provider stands: {text}");
+        assert_eq!(m.ai.providers.len(), 1);
+        assert_eq!(m.ai.providers[0].name, "Alpha");
+    }
+}
+
+#[test]
+fn c31_e4_wide_character_name_still_fails_closed_when_undrawn() {
+    // Guard (passes before and after the fix): a
+    // wide-character name at a size where the
+    // disclosure is NOT drawn still cannot confirm
+    // — the readback fix must not widen into
+    // authorization without presentation.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    // Connection test, dropdown at 80x10 (real
+    // viewport: header row only, arm line undrawn).
+    let (url, requests) = ai_stub_counting();
+    let (_home, mut m) = a6g_ops_home(
+        "c31e4-wide-blocked-test",
+        &format!(
+            "[[providers]]\nname = \"模型服务商甲\"\nbase_url = \"{url}\"\napi_key_env = \"\"\nmodel = \"a/1\"\n"
+        ),
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    let drawn = c31_e3_draw(&mut m, 80, 10);
+    assert!(
+        !c31_e2_squash(&drawn).contains("can incur a provider charge"),
+        "repro geometry: at 80x10 the charge clause is not drawn:\n{}",
+        drawn.join("\n")
+    );
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    c31_e1_pump(&mut m);
+    assert!(
+        lock_unpoisoned(&requests).is_empty(),
+        "the undrawn wide-char test dispatched: {:?}",
+        lock_unpoisoned(&requests)
+    );
+    // Deletion at 40x10 (real viewport: the undo
+    // clause is undrawn, as in the E3 ASCII case).
+    let (home, mut m) = a6g_ops_home(
+        "c31e4-wide-blocked-remove",
+        "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"a/1\"\n\n[[providers]]\nname = \"模型服务商甲\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"b/1\"\n",
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down); // the wide-char provider's row
+    press(&mut m, KeyCode::Delete);
+    let drawn = c31_e3_draw(&mut m, 40, 10);
+    assert!(
+        !c31_e2_squash(&drawn).contains("cannot be undone"),
+        "repro geometry: at 40x10 the undo clause is not drawn:\n{}",
+        drawn.join("\n")
+    );
+    press(&mut m, KeyCode::Delete);
+    let text = std::fs::read_to_string(home.ai_toml_path()).unwrap();
+    assert!(
+        text.contains("\"模型服务商甲\""),
+        "the undrawn wide-char removal landed: {text}"
+    );
+    assert_eq!(m.ai.providers.len(), 2, "both providers stand");
+}
+
 #[test]
 fn c31_e1_clear_needs_exact_navigation_or_completion_not_auto_highlight() {
     let (url, bodies) = ai_stub_recording(vec![ai_sse(&["one"]), ai_sse(&["two"])]);
