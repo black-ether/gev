@@ -384,3 +384,139 @@ it.
 Status: awaiting Jo's acceptance of this verdict and a corrective round
 for B1/B2/B4 plus Jo's ruling on B3. No production changes, no C3.2/C3.3,
 no gevh integration, no merge into main.
+
+## Corrective round — E1 (Ether, 2026-12-15)
+
+Agent: Ether (corrective round); Hana (E1 evaluation above)
+Started: 2026-12-15T12:37:23+08:00
+Baseline: `c6a37ea` (Hana's E1 not-yet verdict). Jojo accepted the
+not-yet verdict and directed this targeted corrective round.
+
+### Follow-up prompt (verbatim, Jojo)
+
+C3.1 E1 not-yet verdict accepted. Perform the targeted corrective round against `c6a37ea`.
+
+### B1 — Strict resolution
+Require exactly one leading slash and a whole canonical or registered alias match, case-insensitively. Missing or repeated leading slashes must not resolve. Search and execution must agree on malformed tokens.
+
+### B2 — Confirmation lifecycle
+Preserve the existing Ctrl+T charge-confirmation disarming contract across all command keyboard paths, including early returns.
+
+Prefer handling confirmation lifecycle before command-specific interception rather than duplicating disarming across individual branches.
+
+Ensure the charge disclosure is visible while command suggestions are active.
+
+### B3 — Revised network contract
+The existing GET /models discovery request is allowed. Do not alter the existing selector's discovery behavior.
+
+Local commands must not themselves initiate chat completions, create AI turns, enter conversation history or produce AI turn records. Network operations belonging to the invoked existing functionality remain permitted.
+
+Update the contract and test assertions accordingly. Count requests by method and endpoint, distinguishing model discovery from chat dispatch.
+
+### B4 — Visible feedback
+Unknown-command and streaming-refusal notices must be visible immediately while command mode is active.
+
+Ensure essential instructions remain readable at narrow terminal widths. Reuse existing notice state where practical.
+
+### Additional interaction ruling
+For destructive commands such as /clear, an automatically highlighted partial match alone is insufficient for execution.
+
+Require an exact command, explicit suggestion selection through navigation, or canonical completion with Tab before execution. Do not add a confirmation dialog for an exact /clear.
+
+### Verification
+Reproduce the reported defects before correcting them and retain regression tests.
+
+Preserve existing input behavior, C1 conversation binding, selector behavior, keyboard shortcuts and streaming cancellation.
+
+Run targeted verification and the complete editor suite. Capture full output and actual exit codes. Submit CI and stop for Hana's E2.
+
+No settings interface, command-set expansion, keyboard rebinding, new crate, gevh integration or unrelated refactoring.
+
+### Revised contracts (this round)
+
+- **B1 (supersedes contract 3's implementation, not its intent):**
+  `resolve_in` strips exactly one leading slash via
+  `strip_prefix('/')` and refuses when it is absent or when a
+  second slash follows; `names()` likewise strips exactly one
+  slash from each registered name. Search and execution agree:
+  a token search shows as no-match (`//clear`, `///clear`)
+  also refuses on Enter.
+- **B2:** the panel-level Ctrl+T arm lifecycle is handled in
+  `handle_ai_key` BEFORE command-specific interception: any key
+  other than Ctrl+T itself and the scrolling keys
+  (Up/Down/PageUp/PageDown — the existing exemption) clears
+  `test_arm`, so command Tab, Esc-dismiss and command Enter
+  disarm exactly like ordinary keys. The suggestion area renders
+  the armed test's charge disclosure as its own row, mirroring
+  the switcher dropdown's arm line.
+- **B3 (REVISED network contract — this plainly supersedes
+  contract 9's "no provider request" phrasing and the original
+  checklist's "zero provider requests" wording, which Hana's E1
+  showed does not hold):** a local command never itself
+  initiates a chat completion (no `POST …/chat/completions`),
+  creates no AI turn, enters no conversation history and
+  produces no AI turn record. Network operations belonging to
+  the invoked existing functionality remain permitted — in
+  particular the model selector's existing `GET /models`
+  discovery fetch when `/model` opens it on a cold cache. That
+  behavior is NOT altered. Tests count requests by method and
+  endpoint, distinguishing `GET /v1/models` (discovery) from
+  `POST /v1/chat/completions` (chat dispatch).
+- **B4:** refusal feedback is mirrored into a panel field
+  (`cmd_notice`) alongside the existing transcript notice
+  (`ai_notice` — the existing notice state, unchanged); the
+  suggestion area renders it as a visible row while command
+  mode is active, wrapped at the panel width. The no-match
+  state renders as short separate lines (match line, Esc line,
+  literal-send line) so the essential instructions stay
+  readable at narrow widths instead of truncating mid-route.
+- **Destructive-command ruling:** destructiveness is a
+  registry property — `CommandSpec.destructive` (`/clear` is
+  the only destructive production command; the mechanism is
+  generic for C3.2). Enter on a command-shaped input executes
+  in this order: (a) an exact whole-token resolution always
+  executes (no confirmation dialog for an exact `/clear`);
+  (b) otherwise the highlighted suggestion executes only if it
+  is non-destructive, OR the user explicitly navigated
+  (Up/Down) or completed with Tab during this input; an
+  automatically highlighted destructive partial match refuses
+  with a local notice naming the three routes. This amends
+  contract 6/7 for destructive commands only; non-destructive
+  highlighted execution (e.g. `/m` → `/model`, `/` → `/help`)
+  is unchanged.
+
+### Reproduction (before any fix)
+
+Regression tests were written first and run against the
+uncorrected code at `c6a37ea`
+(`cargo test --manifest-path tui/Cargo.toml --lib -- malformed_tokens_do_not_resolve c31_e1_`,
+full output `/tmp/c31e1-repro.log`, cargo exit 101):
+**1 passed, 5 failed**, each failure the reported defect —
+
+- `commands::tests::malformed_tokens_do_not_resolve` (B1):
+  `resolve("help")` returned `Some(Help)` — missing/repeated
+  slashes resolve at API level.
+- `c31_e1_repeated_slashes_do_not_execute` (B1): `///clear`
+  was consumed by Enter (input cleared) against a live
+  conversation while the suggestions showed no-match.
+- `c31_e1_command_keys_disarm_the_ctrl_t_arm` (B2): the
+  armed Ctrl+T charge disclosure did not render while the
+  suggestions were active (first failing assertion; Hana's
+  E1 probe separately reproduced the arm surviving
+  Tab/Esc/Enter and the test then running).
+- `c31_e1_refusal_notices_are_visible_while_command_mode_is_active`
+  (B4): the drawn panel contained no "unknown command" text
+  while command mode was active.
+- `c31_e1_clear_needs_exact_navigation_or_completion_not_auto_highlight`
+  (destructive ruling): Enter on auto-highlighted `/c`
+  executed the clear (input consumed).
+- `c31_e1_model_discovery_is_allowed_but_no_command_dispatches_chat`
+  (B3) **passed** on the uncorrected code, as expected: it
+  pins Jojo's revised contract, and the behavior already
+  satisfies it — exactly one `GET /v1/models` from `/model`,
+  zero chat dispatches. The B3 defect was in the recorded
+  claim and the old test's assertion, not in the selector's
+  behavior; Hana's counting-stub observation (the GET
+  exists) is the reproduction of the claim's falsity, and
+  the contract text + the pre-existing test are corrected
+  in this round.

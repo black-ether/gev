@@ -15229,6 +15229,94 @@ fn e1_log_ensure_failure_adds_no_credential_resolutions() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A counting stub for the C3.1 E1 revised
+/// network contract: it records every request as
+/// "METHOD path" (method + endpoint, so model
+/// discovery is distinguishable from chat
+/// dispatch), answers `GET …/models` with a model
+/// list and anything else with an SSE answer, and
+/// serves until the test process ends. A
+/// connection that drops before a complete head
+/// is recorded as DROPPED, never swallowed.
+fn ai_stub_counting() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    scrub_proxy_env();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || loop {
+        let (mut stream, _) = match listener.accept() {
+            Ok(pair) => pair,
+            Err(_) => continue,
+        };
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut head_at = None;
+        while head_at.is_none() {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        head_at = Some(p + 4);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let Some(at) = head_at else {
+            lock_unpoisoned(&record).push("DROPPED".to_string());
+            continue;
+        };
+        let head = String::from_utf8_lossy(&buf[..at]).to_string();
+        let request_line = head.lines().next().unwrap_or("").to_string();
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("?").to_string();
+        let path = parts.next().unwrap_or("?").to_string();
+        let len: usize = head
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse().ok())
+            })
+            .unwrap_or(0);
+        while buf.len() < at + len {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        lock_unpoisoned(&record).push(format!("{method} {path}"));
+        let resp = if method == "GET" {
+            let body = "{\"data\":[{\"id\":\"stub/model\"}]}";
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        } else {
+            ai_sse(&["answer"])
+        };
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    });
+    (format!("http://{addr}/v1"), seen)
+}
+
+/// Pump the panel's poll paths (models, connection
+/// test, session) for about a second, so any
+/// background request a keypress set off has time
+/// to reach the counting stub.
+fn c31_e1_pump(m: &mut Model) {
+    for _ in 0..100 {
+        m.poll_ai_events();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 // ---- C3.1: local slash commands -----
 //
 // Command discovery and dispatch in the AI chat
@@ -15612,3 +15700,284 @@ fn c31_suggestions_render_bounded_at_small_terminal_sizes() {
     );
 }
 
+
+// ---- C3.1 E1 corrective round -----
+//
+// Regression tests for Hana's E1 blockers, written
+// before the fixes: B1 repeated-slash execution,
+// B2 Ctrl+T arm survival + hidden disclosure,
+// B3 the revised network contract (discovery GET
+// allowed, chat dispatch never), B4 invisible
+// refusal notices, and Jojo's destructive-command
+// ruling for /clear.
+
+#[test]
+fn c31_e1_repeated_slashes_do_not_execute() {
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["answer"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    // A live conversation first: the E1 probe's
+    // `///clear` destroyed exactly this.
+    type_text(&mut m, "hello");
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    assert!(!m.ai.session.history_is_empty());
+    type_text(&mut m, "///clear");
+    let hits = m.cmd_suggestions().expect("command mode is active");
+    assert!(hits.is_empty(), "the UI shows no-match: {hits:?}");
+    press(&mut m, KeyCode::Enter);
+    assert_eq!(m.ai.input, "///clear", "the malformed token is kept");
+    assert!(
+        !m.ai.session.history_is_empty(),
+        "execution must agree with the no-match display: ///clear must not clear"
+    );
+    assert!(
+        ai_notices(&m)
+            .iter()
+            .any(|n| n.contains("unknown command")),
+        "the refusal is a local notice: {:?}",
+        ai_notices(&m)
+    );
+    assert_eq!(
+        lock_unpoisoned(&bodies).len(),
+        1,
+        "only the control send went out"
+    );
+    // A doubled slash on a harmless command refuses
+    // the same way (no help listing appears).
+    m.ai.input = "//help".to_string();
+    m.ai.input_cursor = 6;
+    m.ai.cmd_dismissed = false;
+    m.ai.cmd_selected = 0;
+    press(&mut m, KeyCode::Enter);
+    assert!(
+        !ai_notices(&m).iter().any(|n| n.contains("local commands:")),
+        "//help must not execute"
+    );
+    assert_eq!(m.ai.input, "//help");
+}
+
+#[test]
+fn c31_e1_command_keys_disarm_the_ctrl_t_arm() {
+    let (url, requests) = ai_stub_counting();
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    // Arm while the suggestions are visible: the
+    // charge disclosure must render IN the
+    // suggestion area, not hide behind it.
+    type_text(&mut m, "/he");
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    let _ = draw_text(&mut m, 80, 24);
+    let drawn = draw_text(&mut m, 80, 24).join("\n");
+    assert!(
+        drawn.contains("can incur a provider charge"),
+        "the armed disclosure is visible while suggestions are active:\n{drawn}"
+    );
+    // Tab (command completion) disarms: the next
+    // Ctrl+T re-arms instead of running the
+    // charge-incurring test.
+    press(&mut m, KeyCode::Tab);
+    assert_eq!(m.ai.input, "/help");
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    c31_e1_pump(&mut m);
+    assert!(
+        lock_unpoisoned(&requests).is_empty(),
+        "Tab left the arm live and the second Ctrl+T ran the test: {:?}",
+        lock_unpoisoned(&requests)
+    );
+    // Esc (command dismissal) disarms the arm that
+    // Ctrl+T just re-set.
+    press(&mut m, KeyCode::Esc);
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    c31_e1_pump(&mut m);
+    assert!(
+        lock_unpoisoned(&requests).is_empty(),
+        "Esc left the arm live and the second Ctrl+T ran the test: {:?}",
+        lock_unpoisoned(&requests)
+    );
+    // Enter on a command-shaped input disarms too:
+    // arm over an unknown command, refuse it with
+    // Enter, and Ctrl+T must only re-arm.
+    m.ai.input = "/bogus".to_string();
+    m.ai.input_cursor = 6;
+    m.ai.cmd_dismissed = false;
+    m.ai.cmd_selected = 0;
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    press(&mut m, KeyCode::Enter);
+    press_ctrl(&mut m, KeyCode::Char('t'));
+    c31_e1_pump(&mut m);
+    assert!(
+        lock_unpoisoned(&requests).is_empty(),
+        "command Enter left the arm live and the second Ctrl+T ran the test: {:?}",
+        lock_unpoisoned(&requests)
+    );
+}
+
+#[test]
+fn c31_e1_model_discovery_is_allowed_but_no_command_dispatches_chat() {
+    let (url, requests) = ai_stub_counting();
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    // /help, /provider and /clear make no request
+    // of any kind.
+    c31_run(&mut m, "/help");
+    c31_run(&mut m, "/provider");
+    assert_eq!(
+        m.ai.dropdown.as_ref().map(|d| d.mode),
+        Some(crate::app::ai_panel::DropMode::Providers),
+        "the provider dropdown opened"
+    );
+    press(&mut m, KeyCode::Esc);
+    c31_run(&mut m, "/clear");
+    c31_e1_pump(&mut m);
+    assert!(
+        lock_unpoisoned(&requests).is_empty(),
+        "help/provider/clear requested nothing: {:?}",
+        lock_unpoisoned(&requests)
+    );
+    assert!(m.ai.session.history_is_empty(), "no command entered history");
+    assert!(
+        !m.ai.entries
+            .iter()
+            .any(|e| matches!(e, AiEntry::Question(_))),
+        "no command became a question entry"
+    );
+    // /model opens the existing selector; the
+    // selector's own discovery fetch is permitted
+    // by the revised contract — and it is the ONLY
+    // request: a GET on the models endpoint, never
+    // a chat completion.
+    c31_run(&mut m, "/model");
+    assert_eq!(
+        m.ai.dropdown.as_ref().map(|d| d.mode),
+        Some(crate::app::ai_panel::DropMode::Models),
+        "the model dropdown opened"
+    );
+    c31_e1_pump(&mut m);
+    assert_eq!(
+        lock_unpoisoned(&requests).as_slice(),
+        ["GET /v1/models"],
+        "exactly the selector's discovery fetch, no chat dispatch"
+    );
+    assert!(m.ai.session.history_is_empty(), "still no history");
+    assert!(
+        !m.ai.entries
+            .iter()
+            .any(|e| matches!(e, AiEntry::Question(_))),
+        "still no question entry"
+    );
+    press(&mut m, KeyCode::Esc);
+    // A second open is a cache hit: no further
+    // discovery fetch, still no chat dispatch.
+    c31_run(&mut m, "/model");
+    c31_e1_pump(&mut m);
+    assert_eq!(
+        lock_unpoisoned(&requests).as_slice(),
+        ["GET /v1/models"],
+        "the cached list is reused; nothing else was requested"
+    );
+    press(&mut m, KeyCode::Esc);
+}
+
+#[test]
+fn c31_e1_refusal_notices_are_visible_while_command_mode_is_active() {
+    let (url, _bodies) = ai_stub_recording(vec![ai_sse(&["answer"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    type_text(&mut m, "/bogus");
+    press(&mut m, KeyCode::Enter);
+    // The unknown-command notice is visible
+    // immediately, in the area the suggestions
+    // occupy — not only after dismissing them.
+    let _ = draw_text(&mut m, 80, 24);
+    let drawn = draw_text(&mut m, 80, 24).join("\n");
+    assert!(
+        drawn.contains("unknown command"),
+        "the refusal notice renders while command mode is active:\n{drawn}"
+    );
+    // At a narrow width the literal-send
+    // instruction stays readable as a whole line,
+    // not truncated mid-route.
+    let _ = draw_text(&mut m, 40, 10);
+    let lines = draw_text(&mut m, 40, 10);
+    assert!(
+        lines.iter().any(|l| l.contains("sends the text literally")),
+        "the literal-send line renders whole at 40 wide: {lines:?}"
+    );
+
+    // The streaming refusal is visible the same
+    // way: with a request in flight, Enter on
+    // /clear draws its refusal, not silence.
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["answer"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    type_text(&mut m, "hello");
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.streaming(), "the send dispatched");
+    type_text(&mut m, "/clear");
+    press(&mut m, KeyCode::Enter);
+    let _ = draw_text(&mut m, 80, 24);
+    let drawn = draw_text(&mut m, 80, 24).join("\n");
+    assert!(
+        drawn.contains("unavailable while a request is streaming"),
+        "the streaming refusal renders while command mode is active:\n{drawn}"
+    );
+    ai_wait_idle(&mut m);
+    assert_eq!(lock_unpoisoned(&bodies).len(), 1);
+}
+
+#[test]
+fn c31_e1_clear_needs_exact_navigation_or_completion_not_auto_highlight() {
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["one"]), ai_sse(&["two"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    type_text(&mut m, "hello");
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    assert!(!m.ai.session.history_is_empty());
+    // An automatically highlighted partial match is
+    // not enough for the destructive command.
+    type_text(&mut m, "/c");
+    press(&mut m, KeyCode::Enter);
+    assert_eq!(m.ai.input, "/c", "the refused partial is kept");
+    assert!(
+        !m.ai.session.history_is_empty(),
+        "auto-highlighted /c must not clear the conversation"
+    );
+    assert!(
+        ai_notices(&m).iter().any(|n| n.contains("destructive")),
+        "the refusal names the destructive-command rule: {:?}",
+        ai_notices(&m)
+    );
+    assert_eq!(lock_unpoisoned(&bodies).len(), 1, "no dispatch");
+    // Canonical completion with Tab makes the
+    // input exact; Enter then executes, with no
+    // confirmation dialog.
+    press(&mut m, KeyCode::Tab);
+    assert_eq!(m.ai.input, "/clear");
+    press(&mut m, KeyCode::Enter);
+    assert!(
+        m.ai.session.history_is_empty(),
+        "the completed /clear executed"
+    );
+    assert_eq!(lock_unpoisoned(&bodies).len(), 1, "still no dispatch");
+    // Explicit selection through navigation is
+    // also enough: seed again, type a partial,
+    // press a navigation key, then Enter.
+    type_text(&mut m, "hello again");
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    assert!(!m.ai.session.history_is_empty());
+    type_text(&mut m, "/cl");
+    press(&mut m, KeyCode::Up);
+    press(&mut m, KeyCode::Enter);
+    assert!(
+        m.ai.session.history_is_empty(),
+        "the navigated /cl executed /clear"
+    );
+    assert_eq!(
+        lock_unpoisoned(&bodies).len(),
+        2,
+        "only the two control sends went out"
+    );
+}

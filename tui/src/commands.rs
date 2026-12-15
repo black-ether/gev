@@ -235,6 +235,25 @@ mod tests {
     }
 
     #[test]
+    fn malformed_tokens_do_not_resolve() {
+        // Exactly one leading slash is required
+        // (E1/B1): a missing slash and repeated
+        // slashes refuse, so search (which shows
+        // `//clear` as no-match) and execution
+        // agree on malformed tokens.
+        assert_eq!(resolve_in(TEST_REGISTRY, "help"), None);
+        assert_eq!(resolve_in(TEST_REGISTRY, "//help"), None);
+        assert_eq!(resolve_in(TEST_REGISTRY, "///help"), None);
+        assert_eq!(resolve_in(TEST_REGISTRY, "//h"), None);
+        assert_eq!(resolve_in(TEST_REGISTRY, "////settings/ai/need"), None);
+        assert_eq!(resolve_in(TEST_REGISTRY, "/"), None);
+        assert_eq!(resolve("/clear"), Some(CommandId::Clear));
+        assert_eq!(resolve("//clear"), None);
+        assert_eq!(resolve("///clear"), None);
+        assert_eq!(resolve("clear"), None);
+    }
+
+    #[test]
     fn production_registry_resolves_its_four_commands() {
         assert_eq!(resolve("/help"), Some(CommandId::Help));
         assert_eq!(resolve("/model"), Some(CommandId::Model));
