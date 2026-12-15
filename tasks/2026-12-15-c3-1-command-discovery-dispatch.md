@@ -9,7 +9,7 @@
 Agent: Ether (implementation); Hana (independent E1 evaluation)
 Started: 2026-12-15T10:48:00+08:00
 Completed: 2026-12-15T10:57:29+08:00 (implementation); E1 evaluation 2026-12-15; E1 corrective round 2026-12-15T12:43:28+08:00
-Status: awaiting-evaluation — E3 corrective round complete (presentation-based confirmation authorization: the draw itself records that the complete essential disclosure was rendered, for the Ctrl+T test arm in all three contexts and for the managed-provider remove arm; the predictive fit-gate is removed; refusal mirrors name the real Esc-then-Enter and two-Esc sequences), submitted to CI; Hana's narrow E4 verification of this blocker is the gate. Not merged to main.
+Status: awaiting-evaluation — E4 corrective round complete (the unknown-size (0,0) authorization bypass is removed — confirmation fails closed without a recorded presentation, and the five legacy no-draw arm tests now establish authorization with a real presenting draw; the frame-buffer readback skips wide-character continuation cells, so ASCII, Chinese and mixed-character provider names can confirm both the connection test and provider removal), submitted to CI; Hana's targeted E5 verification of these two fixes only is the gate. Not merged to main.
 
 Verification record (at `35bf779`, after `git pull --ff-only` — already up to date):
 - `cargo test --manifest-path tui/Cargo.toml` — exit 0, full output captured to a file: lib 631 passed / 0 failed (615 baseline + 9 registry + 7 panel), bin 7, ai_a7a 5, golden 2, highlight 9, state_cli 2, doc-tests 0.
@@ -1443,19 +1443,83 @@ No C3.2 or merge.
     clause, and the removal never landed. The 1 pass is the
     guard pinning that a wide-char name at an undrawn size
     (80×10 test / 40×10 removal) stays fail-closed
-- [ ] Blocker 1: remove the unknown-size bypass from
+- [x] Blocker 1: remove the unknown-size bypass from
   `presentation_authorizes`; both operations fail closed
   without presentation evidence
-- [ ] Blocker 1: update the legacy no-draw arm tests to
+  - Where: `tui/src/app/ai_panel.rs` —
+    `presentation_authorizes` is now exactly the recorded-
+    presentation match (target name + current `term_size`);
+    the `term_size == (0, 0)` early-true and its "impossible
+    in the real app / harness-only" comment are deleted and
+    the doc comment records the fail-closed rule and E4's
+    0x0-winsize reachability. Both call sites
+    (`ai_test_connection`, `ai_remove_provider`) inherit it
+    unchanged — one gate, no per-operation exception
+  - Evidence: `c31_e4_unknown_size_never_authorizes_the_connection_test`
+    and `c31_e4_unknown_size_never_authorizes_provider_removal`
+    (arm + confirm at (0,0) with no draw: zero requests, Beta
+    still in ai.toml, count 2, blocked notice posted)
+- [x] Blocker 1: update the legacy no-draw arm tests to
   establish valid authorization via a real presenting draw,
   original assertions intact
-- [ ] Blocker 2: fix `rendered_area_text` to skip
+  - Where: `tui/src/app/tests.rs` — with the bypass removed,
+    the full suite failed in exactly the five tests that had
+    armed and confirmed with no draw, and no others
+    (653 passed / 5 failed at that point). Each now inserts
+    `c31_e3_draw(80, 24)` — seed `term_size`, draw at the
+    real inline viewport height — plus an assertion that
+    the drawn frame contains the disclosure, between arming
+    and confirming: `a6g_remove_arms_then_removes_through_the_management_layer`,
+    `a6g_remove_of_the_selected_provider_blocks_the_session`,
+    `a6g_connection_test_discloses_then_reports_both_steps`,
+    `a6gc_delete_arm_shows_in_the_dropdown_and_navigation_keeps_it`
+    (draw placed after the wander, arm and target intact),
+    `a6gc_ctrl_t_without_the_dropdown_tests_the_active_provider`.
+    Every original assertion in the five is unchanged; the
+    only additions are the draw and the presentation
+    assertion
+  - Evidence: the five pass in the complete suite below
+- [x] Blocker 2: fix `rendered_area_text` to skip
   wide-character continuation cells; verify ASCII, Chinese
   and mixed-character names for connection testing and
   provider deletion, plus a constrained-size wide-char case
   still failing closed
-- [ ] Complete gev-editor suite, full output captured,
+  - Where: `tui/src/app/ai_panel.rs` —
+    `rendered_area_text` tracks the display width of each
+    emitted symbol (`UnicodeWidthStr::width`, already a
+    dependency and already imported into the module) and
+    skips that many following cells, so the readback is the
+    concatenation of actual grapheme symbols only. Nothing
+    about rendering changes; only the readback. No new
+    dependency
+  - Evidence: `c31_e4_wide_character_names_confirm_after_presentation`
+    (Alpha / `模型服务商甲` / `模型Mix甲`: arm in the dropdown,
+    80×24 draw, second Ctrl+T dispatches exactly
+    `GET /v1/models` + `POST /v1/chat/completions` for each)
+    and `c31_e4_wide_character_names_remove_after_presentation`
+    (Beta / `模型服务商甲` / `模型Mix甲`: arm, 80×24 draw,
+    second Delete removes exactly that provider — file
+    rewritten, count 1, Alpha standing);
+    `c31_e4_wide_character_name_still_fails_closed_when_undrawn`
+    (Chinese name, test at 80×10 and removal at 40×10 real
+    viewport: zero requests, nothing removed)
+- [x] Complete gev-editor suite, full output captured,
   cargo's own exit code, after `git pull --ff-only`
-- [ ] Push `cli-daemon-g1` to submit CI; record the run; do
+  - Evidence: `cargo test --manifest-path tui/Cargo.toml`
+    at the fix revision, full output `/tmp/c31e4-full.log`,
+    **exit 0** — lib 658 passed (653 baseline + 5 new E4),
+    bin 7, ai_a7a 5, golden 2, highlight 9, state_cli 2,
+    doc-tests 0. Targeted `-- c31_e4_`: exit 0, 5 passed.
+    Editor only was touched
+- [x] Push `cli-daemon-g1` to submit CI; record the run; do
   not poll; stop at awaiting-evaluation for Hana's targeted
   E5 verification of these two fixes only
+  - Evidence: push `4256d82..0661fdc` exit 0; CI run
+    49489489112 (workflow `test`, head `0661fdc`) recorded
+    from one `gh run list` check as queued; not polled;
+    not merged to main
+
+E4 corrective round completed: 2026-12-15T15:36:47+08:00.
+Status: awaiting-evaluation — Hana's targeted E5 verification
+of these two fixes only. Commits: reproduction `c1c584a`,
+fix `0661fdc` (CI-tested head), this close-out record.
