@@ -17,6 +17,7 @@ pub mod ai;
 pub use gev_ai::ailog;
 pub mod app;
 pub mod clipboard;
+pub mod commands;
 pub mod comments;
 pub mod edit;
 pub mod fallback;

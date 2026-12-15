@@ -248,6 +248,14 @@ tui/src/highlight.rs              tree-sitter highlighting;
 tui/src/ai.rs                     editor's shim over gev-ai:
                                   re-exports plus outline builders
                                   that speak rrg's Section tree
+tui/src/commands.rs               UI-independent local
+                                  slash-command registry for the
+                                  AI chat input: typed ids,
+                                  canonical paths + aliases,
+                                  deterministic ranked search,
+                                  strict exact resolution; the
+                                  panel owns rendering, keys
+                                  and dispatch
 ```
 
 - Depends on: rrg (lib) and gev-ai — the only package linking

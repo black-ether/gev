@@ -191,13 +191,21 @@ Implement through Flowork and update MAP.md where appropriate.
 
 ## Checklist
 
-- [ ] Task file with source assessment + contracts recorded and committed before production code
-- [ ] `tui/src/commands.rs`: registry, typed ids, search/ranking, exact resolution (UI-independent, no new dependency)
-- [ ] Registry unit tests: exact/alias resolution, prefix/substring/nested discovery, stable ranking, case-insensitivity, empty query, no-match
+- [x] Task file with source assessment + contracts recorded and committed before production code
+  - Where: `tasks/2026-12-15-c3-1-command-discovery-dispatch.md`, commit `683ab1d`
+  - Evidence: committed before any production file was modified (git log order)
+- [x] `tui/src/commands.rs`: registry, typed ids, search/ranking, exact resolution (UI-independent, no new dependency)
+  - Where: `tui/src/commands.rs` (`CommandId`, `CommandSpec`, `REGISTRY`, `search_in`/`search`, `resolve_in`/`resolve`); `pub mod commands` in `tui/src/lib.rs`
+  - Evidence: module compiles with no Ratatui/editor/transport imports; no Cargo.toml change
+- [x] Registry unit tests: exact/alias resolution, prefix/substring/nested discovery, stable ranking, case-insensitivity, empty query, no-match
+  - Where: `tui/src/commands.rs` `#[cfg(test)]` (test-only registry with nested `/settings/ai/need` + aliases `/h`, `/backend`)
+  - Evidence: `cargo test --lib commands::` exit 0, 9 passed (full output `/tmp/c31-commands-test.log` during the run)
 - [ ] Panel integration: derived suggestion state, Up/Down/Tab/Enter/Esc handling, dismissal + literal-send route, unknown-command notice, streaming gate
 - [ ] Dispatch into existing handlers: `/help` notice, `/model` → model dropdown, `/provider` → provider dropdown, `/clear` → `clear_ai_conversation`
 - [ ] Suggestion rendering bounded/windowed by terminal space, no-match line, small-terminal safety
 - [ ] Panel tests: keyboard navigation/completion/dismissal, local execution of each command, zero provider requests, no history entries, normal/multiline/literal slash behavior, conversation reset + profile-binding preservation, small dimensions + selection clamping
 - [ ] Full gev-editor suite with full output captured and cargo's own exit code; other suites untouched (editor only)
-- [ ] MAP.md updated in the module's commit
+- [x] MAP.md updated in the module's commit
+  - Where: `MAP.md` gev-editor section, `tui/src/commands.rs` entry added alongside the module
+  - Evidence: same commit as the module (below)
 - [ ] Push `cli-daemon-g1` to submit cross-platform CI; record run reference; do not poll; stop at awaiting-evaluation
