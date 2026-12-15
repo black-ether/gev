@@ -200,7 +200,9 @@ Use Flowork. Keep checkpoint commits coherent and independently reviewable. Proc
 - [x] A: warning cleanup, separate commit, release diagnostics for gev-cli + gev-editor
   - Where: the five sites listed in the Log (Checkpoint A)
   - Evidence: release builds ai/cli/tui all exit 0, zero warnings (full logs captured); Windows delegated to CI
-- [ ] B: source assessment recorded (contracts + settings inventory) before production changes
+- [x] B: source assessment recorded (contracts + settings inventory) before production changes
+  - Where: this file, Log → Checkpoint B (recorded before any production change beyond A)
+  - Evidence: source inspection of commands.rs, ai_panel.rs dispatch/selectors, ai/src/profile.rs, ai/src/aistate.rs, prefs.rs, theme.rs, app.rs key handlers, archived C3.1 task
 - [ ] C: command hierarchy + deferred registry concerns (highlight-vs-exact, malformed nested, collisions)
 - [ ] D: inline settings view in AI panel (3 groups, Up/Down, Left/Right, Enter, Esc, direct nested focus, effective value + scope, feedback)
 - [ ] E: configuration ownership (shared gev-ai ops only; C1/C2 contracts; appearance editor-owned; keyboard read-only)
@@ -208,6 +210,112 @@ Use Flowork. Keep checkpoint commits coherent and independently reviewable. Proc
 - [ ] G: tests (new behavior prioritized), full editor suite + ai/cli tests, CI submitted, stop at awaiting Hana E1
 
 ## Log
+
+### Checkpoint B — source assessment (done, before production changes)
+
+**Command registry / dispatch (C3.1).** `tui/src/commands.rs`:
+static `REGISTRY` of `CommandSpec { id, path, aliases, description,
+destructive }`; `search` ranks exact(1) < prefix(2) < nested
+segment(3) < substring/description(4), stable registry order within a
+rank; `resolve` is strict whole-token exact (canonical or alias,
+case-insensitive, exactly one leading slash). Dispatch:
+`Model::ai_execute_command` / `ai_command_enter` in
+`tui/src/app/ai_panel.rs`; suggestions own Up/Down/Tab/Esc while
+visible; a local command never dispatches a chat completion (the
+invoked operation's own network, e.g. the model selector's
+`GET /models`, is that operation's). Deferred flaw confirmed in
+`ai_command_enter`: route (a) resolves the exact textual token BEFORE
+the highlighted suggestion, so an explicitly navigated highlight can
+lose to a different exact match. `resolve_in` also accepts tokens
+with empty interior segments only by accident of exact matching (no
+registered name matches them) — there is no explicit malformed-path
+rejection, and no registry collision validation exists.
+
+**Selectors.** Provider switcher: `ai_toggle_dropdown` (Ctrl+P);
+model selector: `ai_toggle_model_dropdown`; both render through
+`ai_dropdown_lines_and_hits` and own keys via `handle_dropdown_key`
+while open. Picks route by regime (see below).
+
+**C1 profiles.** `ai/src/profile.rs`: `Profile { provider, model,
+system_prompt_extra, context_policy, capabilities }`, files in
+`profiles/` beside `ai.toml`. Shared ops: `load_profile`,
+`list_profiles` (Builtin first, malformed entries reported, never
+omitted), `update_profile(dir, name, &ProfileChanges)` (locked atomic
+transaction, span edits, re-validated; refuses `default` via
+`resolve_profile_path` → `ReservedName`), `record_selection`
+(provider+model into a named profile), `record_model_pick` (the one
+model-pick op both hosts use). Resolution: `resolve_profile_config`
+(default = legacy `AiProviders::resolve_for_use`; named = closed
+regime, blocked stand-in, no fallthrough). Assignment:
+`AiSlice.profile_editor` / `profile_cli` in the state file, written
+only via `AiStateOp::SetProfileAssignment` +
+`gev_ai::aistate::transact_state`; the CLI originates it
+(`cli/src/profile_cmd.rs`), the editor only folds it
+(`note_ai_commit` in `tui/src/app/prefs.rs`) — the editor's
+`state_ops()` diff does NOT cover assignment fields, so the editor
+currently has no originating assignment write; C3.2 uses the same
+existing shared op + transact + fold, not a new mechanism.
+Conversation binding: `AiPanel.bound_profile` is set at the first
+profile load and released only by the conversation reset (`/clear`);
+`ai_load_profile` reloads the BOUND profile's current contents;
+assignment changes therefore cannot rebind a live conversation by
+construction.
+
+**C2 capabilities.** `Capabilities { need: bool }` typed on
+`Profile` and `AiConfig` (`ai/src/client.rs`), intrinsic default
+enabled; named-profile mutation only via
+`update_profile(ProfileChanges::need)`. The built-in default profile
+has no file and its NEED is always enabled. The Session snapshots
+capabilities/config at turn commit; the panel re-resolves fresh
+config at every send, so profile-file behavioral edits adopt on the
+next turn and never touch an active turn.
+
+**Appearance.** Editor-owned, persisted in the state file's viewer
+slice through `crate::state` transactions driven by
+`Model::state_ops()`/`persist_state()` (`tui/src/app/prefs.rs`):
+theme = `PresetId` (Default, Midnight, Contrast, Bare, Matrix,
+Custom) via `ThemeSet::cycle_next` / `try_set_active` +
+`Model::cycle_theme` (SetPreset op); compact = `Model::toggle_compact`
+(SetCompact op). The comments view (SetComments) is a per-file view
+mode gated on language support and comment counts, not a plain
+preference — excluded from the settings inventory on that basis.
+
+**Keyboard.** Viewer keys in `Model::handle_key` (`tui/src/app.rs`:
+q/Esc quit, c compact, m comments, t theme, a ask, / or Ctrl+F find,
+n/N matches, arrows/PgUp/PgDn, g/G, Enter edit, Left/Right
+fold/expand); panel keys in `handle_ai_key` (Enter send, Esc
+cancel/close, Ctrl+P provider, Ctrl+T connection test, command-mode
+keys from C3.1); dropdown/form handlers own keys while open. No
+keybinding store exists; C3.3 territory. The settings reference table
+mirrors these handlers.
+
+**Presentation-based confirmation (standing, C3.1 E3/E4, archived
+task §§E3–E4).** Authorization for the Ctrl+T charge and the
+provider-removal arm derives only from rendered rows read back from
+the frame buffer (`note_disclosure_presentations` /
+`presentation_authorizes`), fails closed with no unknown-size bypass,
+and is invalidated by resize, target change, replacement and disarm.
+C3.2 adds no new consequential operation of that class: provider and
+model changes reuse the existing selector paths untouched, and no
+settings action deletes or charges anything.
+
+**Settings inventory (only settings with existing supported ops):**
+
+| Setting | Mutation op (shared layer) | Scope / persistence |
+|---|---|---|
+| Editor profile assignment | `AiStateOp::SetProfileAssignment{Frontend::Editor}` via `aistate::transact_state` | state file; next conversation only |
+| Provider | existing selector; named → `record_selection`, default → state provider pick | named: profile file; default: state file. Definitions/credentials shared, untouched |
+| Model | existing selector; named → `record_model_pick`, default → `SetAiModel` state op | as provider |
+| Context policy | named → `update_profile(context_policy)`; default → **no existing op** (ai.toml key) | named: profile file; default: display-only, limitation shown |
+| NEED | named → `update_profile(need)`; default → fixed enabled (C2) | named: profile file; default: display-only |
+| System prompt extra | named → `update_profile(system_prompt_extra)`; default → **no existing op** (ai.toml key) | named: profile file, edited through the panel's existing chat input; default: display-only, limitation shown |
+| Theme | `ThemeSet::try_set_active` + `persist_state` (SetPreset) | editor state file |
+| Compact | `Model::toggle_compact` + `persist_state` (SetCompact) | editor state file |
+| Keyboard shortcuts | none (read-only reference) | — |
+
+**Material conflicts with C1/C2:** none. The two default-profile
+limitations above are documented limitations, not new regimes:
+no ai.toml editing mechanism is added to the editor.
 
 ### Checkpoint A — warning cleanup (done)
 
