@@ -1,15 +1,15 @@
 # C3.1 — Command discovery and dispatch
 
-- Outcome: not-yet — implemented and locally verified, but Hana's independent E1 evaluation (end of this file) reproduced four blockers (B1 repeated-slash execution, B2 Ctrl+T arm survival/hidden disclosure, B3 `/model` discovery GET vs the zero-provider-requests claim, B4 invisible refusal notices); awaiting Jo's acceptance of the verdict, a corrective round and Jo's ruling on B3. Not merged to main.
+- Outcome: done (corrective round) — Hana's E1 not-yet verdict was accepted by Jojo; the targeted corrective round against `c6a37ea` fixed B1 (strict single-slash resolution), B2 (Ctrl+T arm lifecycle before command interception + disclosure pinned in the suggestion area), B3 (revised network contract recorded and asserted by method+endpoint — discovery GET allowed, chat dispatch never), B4 (refusal notices pinned/wrapped in the suggestion area, short-line no-match state), and Jojo's destructive-command ruling (`/clear` needs an exact token, explicit navigation, or Tab completion). Stopped at awaiting-evaluation for Hana's E2. Not merged to main.
 - What changed: gev-editor's AI chat input gained local slash commands — a UI-independent registry module (`tui/src/commands.rs`: typed `CommandId`, canonical paths + optional aliases, deterministic case-insensitive ranked search, strict whole-token resolution) and panel integration (suggestions on a leading `/` in a single-token input, Up/Down/Tab/Enter/Esc, Esc dismissal with a literal-send route, unknown-command local notice, streaming gate) dispatching `/help`, `/model`, `/provider`, `/clear` into the existing operations. No new dependency, no gev-ai/daemon/config changes.
 - How: three commits on `cli-daemon-g1` — contracts record (`683ab1d`), registry module + MAP.md (`65cb903`), panel integration + tests (`35bf779`); full untruncated gev-editor suite at `35bf779` with cargo's own exit code (below).
-- Left over: CI run 49451038368 submitted, not polled (queued at the single post-push check); Hana's evaluation is the gate; not merged to main. One behavior note: at terminal heights where the panel has no transcript row (e.g. 30×6) suggestions render nowhere — the pre-existing degenerate case the switcher dropdown shares. No production aliases are registered (mechanism + tests only), per the brief's "optional".
+- Left over: E1-round CI run 49451038368 completed 11/12 (Hana's E1 record; one macOS installer job cancelled unexecuted). Corrective-round CI submitted on push of the fix commit, not polled (run reference in the corrective checklist below); Hana's E2 evaluation is the gate; not merged to main. One behavior note: at terminal heights where the panel has no transcript row (e.g. 30×6) suggestions render nowhere — the pre-existing degenerate case the switcher dropdown shares. No production aliases are registered (mechanism + tests only), per the brief's "optional".
 - Binary size: gev-editor 56,304,312 → 56,316,272 bytes (release builds on this VM, before the first edit vs at `35bf779`; +11,960 bytes, no new dependency)
 
 Agent: Ether (implementation); Hana (independent E1 evaluation)
 Started: 2026-12-15T10:48:00+08:00
-Completed: 2026-12-15T10:57:29+08:00 (implementation); E1 evaluation 2026-12-15
-Status: not-yet — awaiting Jo's acceptance of the E1 verdict / corrective round. Not merged to main.
+Completed: 2026-12-15T10:57:29+08:00 (implementation); E1 evaluation 2026-12-15; E1 corrective round 2026-12-15T12:43:28+08:00
+Status: awaiting-evaluation — E1 corrective round complete, submitted to CI; Hana's E2 is the gate. Not merged to main.
 
 Verification record (at `35bf779`, after `git pull --ff-only` — already up to date):
 - `cargo test --manifest-path tui/Cargo.toml` — exit 0, full output captured to a file: lib 631 passed / 0 failed (615 baseline + 9 registry + 7 panel), bin 7, ai_a7a 5, golden 2, highlight 9, state_cli 2, doc-tests 0.
@@ -191,7 +191,7 @@ Implement through Flowork and update MAP.md where appropriate.
    - `Model` → `ai_toggle_model_dropdown()` (existing guards apply: no-provider notice, streaming status).
    - `Provider` → `ai_toggle_dropdown()` (existing guards apply).
    - `Clear` → `clear_ai_conversation()` (existing operation: history, transcript, target, binding all released), followed by a `conversation cleared` notice so the reset is visible in the fresh transcript.
-9. **Locality**: dispatch never calls `ai_send`/`Session::send`; a recognized command adds no `AiEntry::Question`, no history entry, no turn record, and no provider request. `/help`'s listing and the unknown-command notice are `AiEntry::Notice` (panel-local display, not conversation history — the same class as the existing setup/freshness notices).
+9. **Locality**: dispatch never calls `ai_send`/`Session::send`; a recognized command adds no `AiEntry::Question`, no history entry, no turn record, and no provider request. **[Corrected in the E1 corrective round: the "no provider request" clause does not hold for `/model` — the existing selector's `GET /models` discovery fetch is a provider request. The revised network contract (corrective round, B3) supersedes this clause: no chat dispatch, no turn/history/record from the command itself; the invoked operation's own network behavior is permitted and unaltered.]** `/help`'s listing and the unknown-command notice are `AiEntry::Notice` (panel-local display, not conversation history — the same class as the existing setup/freshness notices).
 10. **Rendering**: while suggestions are visible, the transcript area shows a header line (` commands · ↑↓ select · Tab complete · Enter run · Esc dismiss`), one row per suggestion (` /path — description`, highlight style identical to the dropdown's selected row), windowed around the selection bounded by the transcript height exactly as `ai_dropdown_lines_and_hits` windows. No-match shows one muted line: ` no commands match "/xyz" — Esc dismisses command mode; Enter then sends the text literally`. No mouse hits are registered for suggestion rows (keyboard-only, per the brief).
 11. **MAP.md**: add `tui/src/commands.rs` to the gev-editor section in the same commit as the module.
 
@@ -520,3 +520,35 @@ full output `/tmp/c31e1-repro.log`, cargo exit 101):
   exists) is the reproduction of the claim's falsity, and
   the contract text + the pre-existing test are corrected
   in this round.
+
+### Corrective-round checklist
+
+- [x] Reproduce the E1 blockers before correcting them; retain the regression tests
+  - Where: `tui/src/commands.rs` (`malformed_tokens_do_not_resolve`), `tui/src/app/tests.rs` (five `c31_e1_*` tests + the `ai_stub_counting` method+endpoint stub), commit `3d0ac33`
+  - Evidence: pre-fix run exit 101, 5 failed / 1 passed, failures itemized in the Reproduction section above; the tests stay in the suite permanently
+- [x] B1 — strict resolution: exactly one leading slash, whole canonical/alias match, case-insensitive; search and execution agree on malformed tokens
+  - Where: `tui/src/commands.rs` — `resolve_in` (`strip_prefix('/')`, second slash refuses), `names()` (single-slash strip)
+  - Evidence: `malformed_tokens_do_not_resolve` + `c31_e1_repeated_slashes_do_not_execute` pass; `///clear` against a live conversation now refuses with the unknown-command notice and preserves history and input
+- [x] B2 — Ctrl+T arm lifecycle before command interception; charge disclosure visible while suggestions are active
+  - Where: `tui/src/app/ai_panel.rs` — `handle_ai_key` disarms `test_arm` before the command block (any key except Ctrl+T itself and the scrolling keys, the existing exemption); `ai_command_lines` pins the arm disclosure row, mirroring the dropdown's arm line
+  - Evidence: `c31_e1_command_keys_disarm_the_ctrl_t_arm` — disclosure drawn with suggestions up; Tab, Esc-dismiss and command Enter each disarm (a following Ctrl+T only re-arms; the counting stub records zero requests across all three scenarios)
+- [x] B3 — revised network contract recorded and asserted; selector discovery behavior unaltered
+  - Where: this file (revised contract above + the correction note on contract 9); `tui/src/app/tests.rs` — `ai_stub_counting` counts by method+endpoint; pre-existing test renamed `c31_local_commands_make_no_chat_dispatches` with its assertions reworded to the revised contract
+  - Evidence: `c31_e1_model_discovery_is_allowed_but_no_command_dispatches_chat` — `/help`+`/provider`+`/clear` record zero requests of any kind; `/model` on a cold cache records exactly `["GET /v1/models"]`, no `POST /v1/chat/completions`, no history/Question entries; second open is a cache hit with no further request
+- [x] B4 — refusal notices visible immediately while command mode is active; essential instructions readable at narrow widths
+  - Where: `tui/src/app/ai_panel.rs` — `cmd_notice` mirror set by the unknown-command, streaming-refusal and destructive-refusal paths; `ai_command_lines` pins feedback rows (arm, then notice) above the suggestion body, wraps every line at the panel width, and renders the no-match state as short separate lines
+  - Evidence: `c31_e1_refusal_notices_are_visible_while_command_mode_is_active` — unknown-command and streaming refusals drawn at 80×24 in the same frame; the literal-send route renders whole at 40 wide. One design note: during testing the pinned rows initially scrolled away under the suggestion windowing (transcript height 2 in the test draws) — pinning, not just prepending, is what makes the feedback survive; the mirrored notice texts are worded compactly so their essential route fits the area's few rows at narrow widths, while the transcript notices keep the full wording
+- [x] Destructive-command ruling: `/clear` requires an exact token, explicit navigation, or Tab completion; no confirmation dialog for an exact `/clear`
+  - Where: `tui/src/commands.rs` — `CommandSpec.destructive` (generic registry property; `/clear` is the only destructive production command); `tui/src/app/ai_panel.rs` — `cmd_navigated`/`cmd_completed` panel state (set by Up/Down and Tab, reset by any edit), `ai_command_enter` resolves exact first, then applies the guard to highlighted destructive partials
+  - Evidence: `c31_e1_clear_needs_exact_navigation_or_completion_not_auto_highlight` — auto-highlighted `/c` refuses (input and conversation kept, destructive notice); Tab-completed `/clear` and navigated `/cl` execute; exact `/clear` execution is covered by the pre-existing tests, unchanged
+- [x] Preservation: existing input behavior, C1 conversation binding, selector behavior, keyboard shortcuts, streaming cancellation
+  - Evidence: the full editor suite (below) passes with all pre-existing tests unmodified in behavior — the only pre-existing test touched is the B3 rename/rewording above, whose assertions (chat-body counts, history, dropdown modes) are unchanged in substance; `c31_clear_releases_the_conversation_profile_binding`, the dropdown/keyboard and streaming tests all pass
+- [x] Full gev-editor suite with full output captured and cargo's own exit code, after `git pull --ff-only` (already up to date)
+  - Evidence: `cargo test --manifest-path tui/Cargo.toml` at `4e639fb`, full output `/tmp/c31e1-full.log`, **exit 0** — lib 637 passed (631 + 6 new: 1 registry + 5 panel), bin 7, ai_a7a 5, golden 2, highlight 9, state_cli 2, doc-tests 0; targeted run (`-- c31_ malformed_tokens`) exit 0, 13 passed. Editor only was touched, so no other suite was run
+- [x] Push `cli-daemon-g1` to submit cross-platform CI; record the run; do not poll; stop at awaiting-evaluation for Hana's E2
+  - Evidence: push `c6a37ea..4e639fb` exit 0; CI run 49465322807 (workflow `test`, head `4e639fb`) recorded from one `gh run list` check as queued; not polled; not merged to main
+
+Decisions made without guidance (corrective round):
+- Destructiveness is a generic `CommandSpec.destructive` registry flag rather than a Clear special case in the panel (the brief allowed either; recorded here and in the revised contracts).
+- The suggestion-area refusal mirror (`cmd_notice`) is worded compactly, separately from the full transcript notice, so the essential route fits the suggestion area's few rows at narrow widths; the transcript wording is unchanged.
+- One test-side correction during the round: the B2 test's Enter scenario initially ran the connection test with its own first Ctrl+T because the previous scenario's re-arm was still live — a cursor-key disarm was added between scenarios; the production behavior under test was not involved.
