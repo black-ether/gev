@@ -1,15 +1,15 @@
 # C3.1 — Command discovery and dispatch
 
-- Outcome: done (corrective round) — Hana's E1 not-yet verdict was accepted by Jojo; the targeted corrective round against `c6a37ea` fixed B1 (strict single-slash resolution), B2 (Ctrl+T arm lifecycle before command interception + disclosure pinned in the suggestion area), B3 (revised network contract recorded and asserted by method+endpoint — discovery GET allowed, chat dispatch never), B4 (refusal notices pinned/wrapped in the suggestion area, short-line no-match state), and Jojo's destructive-command ruling (`/clear` needs an exact token, explicit navigation, or Tab completion). Stopped at awaiting-evaluation for Hana's E2. Not merged to main.
+- Outcome: done — implemented and taken through five independent evaluation rounds (E1–E4 not-yet, each closed by a targeted corrective round; E5 accept); **ACCEPTED by Jojo 2026-12-15 at implementation revision `0661fdc` following Hana's E5 accept (at `5cb44b2`); closed and archived (Closure section at the end of this file)**. Not merged to main.
 - What changed: gev-editor's AI chat input gained local slash commands — a UI-independent registry module (`tui/src/commands.rs`: typed `CommandId`, canonical paths + optional aliases, deterministic case-insensitive ranked search, strict whole-token resolution) and panel integration (suggestions on a leading `/` in a single-token input, Up/Down/Tab/Enter/Esc, Esc dismissal with a literal-send route, unknown-command local notice, streaming gate) dispatching `/help`, `/model`, `/provider`, `/clear` into the existing operations. No new dependency, no gev-ai/daemon/config changes.
 - How: three commits on `cli-daemon-g1` — contracts record (`683ab1d`), registry module + MAP.md (`65cb903`), panel integration + tests (`35bf779`); full untruncated gev-editor suite at `35bf779` with cargo's own exit code (below).
-- Left over: E1-round CI run 49451038368 completed 11/12 (Hana's E1 record; one macOS installer job cancelled unexecuted). Corrective-round CI submitted on push of the fix commit, not polled (run reference in the corrective checklist below); Hana's E2 evaluation is the gate; not merged to main. One behavior note: at terminal heights where the panel has no transcript row (e.g. 30×6) suggestions render nowhere — the pre-existing degenerate case the switcher dropdown shares. No production aliases are registered (mechanism + tests only), per the brief's "optional".
+- Left over: nothing open. CI run 49489489112 at `0661fdc` completed **12/12 successful** (Hana's E5 record). Deferred observations from E1–E4 are preserved unbegun in the Closure section (including the exact-first and nested-path concerns, deferred to C3.2). One behavior note stands: at terminal heights where the panel has no transcript row (e.g. 30×6) suggestions render nowhere — the pre-existing degenerate case the switcher dropdown shares. No production aliases are registered (mechanism + tests only), per the brief's "optional". Not merged to main; C3.2 not begun.
 - Binary size: gev-editor 56,304,312 → 56,316,272 bytes (release builds on this VM, before the first edit vs at `35bf779`; +11,960 bytes, no new dependency)
 
-Agent: Ether (implementation); Hana (independent E1 evaluation)
+Agent: Ether (implementation, E1–E4 corrective rounds, closure); Hana (independent E1–E5 evaluations)
 Started: 2026-12-15T10:48:00+08:00
-Completed: 2026-12-15T10:57:29+08:00 (implementation); E1 evaluation 2026-12-15; E1 corrective round 2026-12-15T12:43:28+08:00
-Status: awaiting-evaluation — E4 corrective round complete (the unknown-size (0,0) authorization bypass is removed — confirmation fails closed without a recorded presentation, and the five legacy no-draw arm tests now establish authorization with a real presenting draw; the frame-buffer readback skips wide-character continuation cells, so ASCII, Chinese and mixed-character provider names can confirm both the connection test and provider removal), submitted to CI; Hana's targeted E5 verification of these two fixes only is the gate. Not merged to main.
+Completed: 2026-12-15T10:57:29+08:00 (implementation); E1 evaluation 2026-12-15; E1 corrective round 2026-12-15T12:43:28+08:00; E2–E4 evaluations and corrective rounds 2026-12-15; E5 accept 2026-12-15; closure 2026-12-15T16:00:23+08:00
+Status: done — accepted by Jojo 2026-12-15, closed and archived (Closure section at the end of this file). Not merged to main.
 
 Verification record (at `35bf779`, after `git pull --ff-only` — already up to date):
 - `cargo test --manifest-path tui/Cargo.toml` — exit 0, full output captured to a file: lib 631 passed / 0 failed (615 baseline + 9 registry + 7 panel), bin 7, ai_a7a 5, golden 2, highlight 9, state_cli 2, doc-tests 0.
@@ -1576,3 +1576,159 @@ C3.2 surface, not merged into `main`.
 
 Status: awaiting Jo's acceptance. No production changes, no
 C3.2, no merge.
+
+## Closure (2026-12-15)
+
+Agent: Ether
+Closed: 2026-12-15T16:00:23+08:00
+
+### Jojo's direction (verbatim)
+
+> C3.1 is accepted at implementation revision `0661fdc`,
+> following Hana's E5 accept verdict at `5cb44b2`.
+>
+> Close and archive C3.1 through Flowork.
+>
+> Preserve all implementation contracts, revised network
+> contract, five evaluation rounds, corrective records,
+> regression evidence and deferred observations.
+>
+> Record CI 49489489112: 12/12 successful. Complete editor
+> library suite: 658 passed, baseline 615.
+>
+> Preserve the presentation-based confirmation invariant as
+> an engineering requirement for future interactive controls.
+>
+> No additional fixes, polishing, C3.2 implementation or
+> merge into main. Stop after closure.
+
+### Acceptance record
+
+- **C3.1 — command discovery and dispatch — is ACCEPTED by
+  Jojo (2026-12-15)** at implementation revision `0661fdc` on
+  `cli-daemon-g1`, following Hana's independent E5 accept
+  verdict (E5 section above, at `5cb44b2`).
+- The full record is preserved in this file: the source
+  assessment and implementation contracts (recorded before
+  production changes), the checklist, and all five evaluation
+  rounds with their corrective rounds —
+  E1 (B1 strict single-slash resolution, B2 Ctrl+T
+  confirmation lifecycle, B3 revised network contract, B4
+  visible feedback, and Jojo's destructive-command ruling for
+  `/clear`) and its corrective round;
+  E2 (the constrained-size feedback blocker) and its
+  corrective round (front-loaded essential wording and the
+  predictive dispatch gate);
+  E3 (the predictive gate's divergence from real
+  inline-viewport geometry, the refusal-mirror wording, and
+  the ungated remove-arm) and its corrective round
+  (presentation-based authorization replacing the predictive
+  gate, remove-arm parity, real-sequence wording);
+  E4 (the reachable unknown-size (0,0) bypass and
+  wide-character names unable to confirm) and its corrective
+  round (bypass removed, fail-closed; frame-buffer readback
+  skipping wide-character continuation cells; the five legacy
+  no-draw arm tests updated to establish real authorization
+  with their original assertions intact);
+  E5 (targeted accept of the two E4 fixes).
+  Each corrective round reproduced its blockers with failing
+  regression tests before fixing them; those tests are
+  retained in the suite.
+- **Revised network contract (B3), as accepted:** the
+  existing model selector's GET /models discovery request is
+  allowed and its behavior unaltered; local commands must
+  not themselves initiate chat completions, create AI turns,
+  enter conversation history, or produce AI turn records.
+  Requests are counted by method and endpoint, distinguishing
+  model discovery (GET) from chat dispatch (POST). The
+  original implementation's "zero provider requests" claim
+  stands corrected in the E1 corrective record, not silently
+  edited.
+- **CI record:** run 49489489112 at exact `0661fdc`
+  completed **12/12 successful** (Hana's E5 record). No run
+  exists at the E4 record commit `34d432b` or at these
+  closure commits (`[skip ci]`).
+- **Suite record:** complete editor library suite at
+  `0661fdc` — **658 passed**, against the pre-C3.1 baseline
+  of **615** (+43 across the implementation and the four
+  corrective rounds: 631 → 637 → 643 → 653 → 658); full
+  editor suite exit 0 at each stage, recorded in the rounds
+  above.
+
+### Deferred observations — preserved, not begun
+
+As recorded in the E1–E4 sections; none is acted on here and
+none blocks acceptance:
+
+- **Deferred to C3.2 (Jojo's ruling, E2 round):** the
+  exact-first Enter concern (a latent trap once the registry
+  grows prefix-sharing nested paths or aliases — highlighted-
+  first-when-navigated recommended at that point, with a
+  guard test) and the nested-path concerns (repeated-slash
+  discovery vs strict resolution; malformed-spec
+  normalization in `names()`), unreachable in the production
+  registry.
+- E1 non-blocking findings: PageUp/PageDown (and likely
+  wheel) scroll the transcript behind the suggestions; the
+  proposal-preview wording is wrong while command mode owns
+  Enter/Esc; the registry has no duplicate/shadowing
+  validation (a guard is worth adding before C3.2 grows the
+  table); case handling is `to_lowercase`, not full case
+  folding; multi-word description search is API-only; the
+  suggestions branch does not clear `dropdown_hits` (stale
+  hits are inert).
+- E2 non-blocking findings: limitations of the keyless stub
+  (stored-auth discovery GET not probed; permitted either way
+  under the revised contract) and TestBackend rendering
+  rather than a real terminal.
+- E3 secondary feedback gaps (no dispatch): residual refusal
+  truncations and mirror placement at the smallest sizes, as
+  recorded in the E3 section; the plain-panel whole-notice
+  over-block was noted as fail-closed and by contract.
+- Degenerate-size note from the implementation: at terminal
+  heights where the panel has no transcript row (e.g. 30×6)
+  suggestions render nowhere — the pre-existing case the
+  switcher dropdown shares.
+- Binary-size delta for the implementation (+11,960 bytes)
+  was verified arithmetically in E1, not rebuilt.
+
+### Standing engineering requirement — presentation-based confirmation
+
+Recorded by Jojo's direction at this closure as a
+requirement for future interactive controls, not only a
+summary of C3.1:
+
+- **Confirmation authorization must derive from successful
+  presentation of the complete essential disclosure through
+  the actual rendering path.** A first press arms an
+  operation; only a draw that actually renders the complete
+  essential disclosure (charge, irreversibility, or the
+  equivalent essential consequence) for that specific
+  operation and target authorizes the confirming press.
+- **Never from predicted geometry.** No independent
+  fit/size calculation may stand in for presentation — the
+  E2 predictive gate demonstrably diverged from the real
+  inline-viewport draw, twice.
+- **Never with an unknown-state bypass.** Confirmation fails
+  closed without presentation evidence; an unknown size or
+  any other unknown state is not an authorization, and no
+  production exception may be kept for test convenience —
+  tests establish real authorization instead.
+- Resize, target change, confirmation replacement, and the
+  established disarming events invalidate stale
+  authorization, as implemented and verified in the E3/E4
+  rounds (with the intentional scrolling exemption after
+  successful disclosure preserved).
+
+### What follows
+
+- `cli-daemon-g1` is **NOT merged into main**.
+- C3.2 (settings panel) is not begun; it awaits Jojo's own
+  task brief. The exact-first and nested-path concerns above
+  are deferred to C3.2, when the registry actually grows.
+- No additional fixes or polishing were made in this
+  closure; production code is untouched by the closure
+  commits.
+
+Status: **done — accepted by Jojo 2026-12-15, closed and
+archived.**
