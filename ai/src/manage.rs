@@ -3593,7 +3593,7 @@ fn file_remove_definition_tx(
             }
         },
     );
-    let mut take_step = |produced: &std::rc::Rc<
+    let take_step = |produced: &std::rc::Rc<
         std::cell::RefCell<Option<(Vec<Provider>, Option<String>, FileRemoveStep)>>,
     >| produced.borrow_mut().take().map(|(_, _, step)| step);
     match result {

@@ -8079,6 +8079,10 @@ impl Model {
     /// provider rows, the add row, a models status line
     /// when the list is loading / failed / filtered
     /// empty, then the model rows.
+    /// Test-only convenience wrapper (production
+    /// rendering uses `ai_dropdown_lines_and_hits`
+    /// directly, for the click hits).
+    #[cfg(test)]
     pub(super) fn ai_dropdown_lines(&self, ui: &crate::theme::UiTheme) -> Vec<Line<'static>> {
         self.ai_dropdown_lines_and_hits(ui).0
     }

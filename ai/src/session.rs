@@ -45,7 +45,7 @@ use super::client::{
     AiEvent, Capabilities, RequestFacts,
     AuthMethod, ChatMessage, CredentialStore, KeyResolution, Need, Usage,
 };
-use super::context::{est_messages_tokens, system_content_with, HostPromptKind};
+use super::context::{est_messages_tokens, system_content_with};
 use super::retrieval::{fetch, HostDocument};
 
 /// The whole-request soft cap, in estimated tokens: a

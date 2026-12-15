@@ -3229,7 +3229,10 @@ fn serve_client(
                 }
             }
         });
-        let mut send_error = None;
+        // Assigned on every `recheck` path below before
+        // any read (the Ok arm from the diagnostic write,
+        // the Err arm from the refusal write).
+        let mut send_error;
         let mut timed_out = false;
         let mut refused = false;
         let mut drove = false;

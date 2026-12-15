@@ -129,11 +129,6 @@ impl Driver {
         self.session.turn_seq()
     }
 
-    /// The executing session's identity.
-    pub(crate) fn session_id(&self) -> &str {
-        self.session.id()
-    }
-
     /// The executing session's active turn identity, or
     /// the identity its next turn will carry before one
     /// is committed.
