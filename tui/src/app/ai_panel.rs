@@ -146,6 +146,23 @@ pub(super) struct SettingsState {
     pub kb_filter: String,
     /// The shortcut reference's first visible row.
     pub kb_scroll: usize,
+    /// The selected setting's presentation record
+    /// (C3.2 E1/B2, the standing presentation-based
+    /// rule applied to settings): `(setting,
+    /// terminal width, terminal height)` of the
+    /// draw that actually rendered the selected
+    /// row's label+value AND its scope line, read
+    /// back from the frame buffer by
+    /// `note_settings_presentation`. A mutation key
+    /// (←/→/Enter) executes only when this record
+    /// names the CURRENT selection at the CURRENT
+    /// terminal size — a selection or size the draw
+    /// never presented authorizes nothing (fail
+    /// closed, no predictive geometry, no test
+    /// bypass). Recorded by draws only; it is never
+    /// cleared by a draw, and stale records fail
+    /// the identity/size match at the gate.
+    pub presented: Option<(SettingId, u16, u16)>,
     /// The chat input is editing the bound named
     /// profile's system prompt extra: Enter commits
     /// through `update_profile`, Esc cancels and
@@ -2360,8 +2377,20 @@ impl Model {
     }
 
     /// Push a panel-level notice and stick the
-    /// transcript to its bottom.
+    /// transcript to its bottom. While the settings
+    /// view is open it is the active interface, so
+    /// the notice is ALSO mirrored into its pinned
+    /// feedback (C3.2 E1/B3): a selector opened from
+    /// settings reports its persistence failure
+    /// through this path, and a transcript-only
+    /// notice is invisible until the user leaves
+    /// the view — the failure must be visible in
+    /// the interface the user is looking at, beside
+    /// the (unchanged) old effective value.
     fn ai_notice(&mut self, text: String) {
+        if let Some(s) = &mut self.ai.settings {
+            s.notice = Some(text.clone());
+        }
         self.ai.entries.push(AiEntry::Notice(text));
         self.ai.follow = true;
     }
@@ -8109,6 +8138,44 @@ impl Model {
             .collect()
     }
 
+    /// Record, on the settings state, that this
+    /// draw actually PRESENTED the selected setting
+    /// (C3.2 E1/B2): the selected row's label+value
+    /// AND its scope line are read back from the
+    /// frame buffer over the transcript area just
+    /// rendered — after the real composing, wrapping,
+    /// windowing and clipping of that draw — so no
+    /// geometry is predicted or recomputed here
+    /// (the same ground truth as
+    /// `note_disclosure_presentations`). The record
+    /// names the setting and the terminal size in
+    /// effect for this draw; it is the ONLY thing
+    /// that authorizes a mutation key on that
+    /// setting (see `handle_settings_key`). This
+    /// records presentations only — it never clears
+    /// one: invalidation is the gate's identity/size
+    /// match failing (selection moved, terminal
+    /// resized), exactly as with the disclosure arms.
+    fn note_settings_presentation(&mut self, frame: &mut Frame, area: Rect) {
+        let Some(settings) = &self.ai.settings else {
+            return;
+        };
+        if settings.keyboard_view || settings.prompt_edit {
+            return;
+        }
+        let id = SETTING_ROWS[settings.selected.min(SETTING_ROWS.len() - 1)];
+        let (label, value, scope) = self.setting_row(id);
+        let text = rendered_area_text(frame, area);
+        if text.contains(&squash_ws(&format!("{label}: {value}")))
+            && text.contains(&squash_ws(&scope))
+        {
+            let (tw, th) = self.term_size;
+            if let Some(s) = &mut self.ai.settings {
+                s.presented = Some((id, tw, th));
+            }
+        }
+    }
+
     /// The settings view owns the panel's keys
     /// while open (C3.2): one active input owner.
     /// Returns after handling every key — chat
@@ -8176,20 +8243,57 @@ impl Model {
                     s.selected = (s.selected + 1).min(SETTING_ROWS.len() - 1);
                 }
             }
-            KeyCode::Left => self.settings_cycle(-1),
-            KeyCode::Right => self.settings_cycle(1),
-            KeyCode::Enter => self.settings_open_row(),
+            KeyCode::Left | KeyCode::Right | KeyCode::Enter => {
+                // Blind-mutation prevention (C3.2
+                // E1/B2): a change/open key executes
+                // only when a draw has PRESENTED the
+                // selected setting — label+value and
+                // scope read back from the frame
+                // buffer — at the current terminal
+                // size. No presentation (never drawn,
+                // selection moved since, resized
+                // since, or too small to show the
+                // scope) fails closed: nothing is
+                // written, and the view explains why
+                // (the retry shape is the arm's:
+                // enlarge the terminal, let it draw,
+                // press again).
+                let presented = match &self.ai.settings {
+                    Some(s) => {
+                        let id =
+                            SETTING_ROWS[s.selected.min(SETTING_ROWS.len() - 1)];
+                        matches!(s.presented, Some((pid, w, h)) if pid == id && (w, h) == self.term_size)
+                    }
+                    None => false,
+                };
+                if !presented {
+                    self.settings_notice(
+                        "the selected setting is not fully visible at this terminal size — enlarge the terminal, then try again"
+                            .to_string(),
+                    );
+                    return;
+                }
+                match key.code {
+                    KeyCode::Left => self.settings_cycle(-1),
+                    KeyCode::Right => self.settings_cycle(1),
+                    _ => self.settings_open_row(),
+                }
+            }
             _ => {}
         }
     }
 
     /// The settings view's lines (C3.2), rendered
     /// into the transcript area the way the command
-    /// suggestions are: the feedback row is pinned
-    /// first, group headers and rows follow, the
-    /// selected row highlighted, every line wrapped
-    /// at the panel width so no feedback is cut
-    /// mid-instruction.
+    /// suggestions are: group headers and rows with
+    /// the selected row highlighted, every line
+    /// wrapped at the panel width so no feedback is
+    /// cut mid-instruction. Composition follows the
+    /// E1/B2 priorities (see the body of this
+    /// function): the selected row's label+value and
+    /// scope line and the current feedback outrank
+    /// the header and the surrounding rows, and the
+    /// header is dropped in the compact layout.
     pub(super) fn ai_settings_lines(
         &self,
         ui: &crate::theme::UiTheme,
@@ -8238,26 +8342,44 @@ impl Model {
             }
             return rows;
         }
-        // The header and the feedback notice are
-        // PINNED (the C3.1 suggestion area's rule):
-        // they render first and are never windowed
-        // away. The rows below window so the
-        // SELECTED row is always in the window —
-        // a selection the user cannot see is a
-        // selection they cannot verify.
-        let mut pinned: Vec<Line<'static>> = Vec::new();
+        // Rendering priorities (C3.2 E1/B2): the
+        // SELECTED row — its label+effective value
+        // and its scope line, which carries the
+        // default profile's limitations — and the
+        // current feedback outrank the decorative
+        // header and the surrounding rows. The first
+        // implementation pinned the header before the
+        // notice and windowed to the selected LABEL
+        // line only: at 40x10 the wrapped header ate
+        // the whole viewport, at 60x16 header+notice
+        // hid the selection, and at 80x24 the window
+        // cut the selected row's scope line. Now:
+        // when header + feedback + the selected
+        // block fit, the layout is header, feedback,
+        // and a body window that contains the WHOLE
+        // selected block (label and scope); when
+        // they do not fit, the view goes compact —
+        // the header is dropped and the selected
+        // block renders first, then the feedback,
+        // then as many surrounding rows as fit.
+        // This composition only chooses what to
+        // render; whether a mutation may execute is
+        // decided separately, from what a draw
+        // actually presented (see `presented`).
+        let mut header: Vec<Line<'static>> = Vec::new();
         wrapped(
-            &mut pinned,
+            &mut header,
             "settings · ↑↓ select · ←/→ change · Enter open · Esc back to chat",
             notice_style,
             width,
         );
+        let mut notice_lines: Vec<Line<'static>> = Vec::new();
         if let Some(notice) = &settings.notice {
             let notice = notice.clone();
-            wrapped(&mut pinned, &notice, notice_style, width);
+            wrapped(&mut notice_lines, &notice, notice_style, width);
         }
         let mut body: Vec<Line<'static>> = Vec::new();
-        let mut selected_line = 0usize;
+        let mut block = (0usize, 0usize);
         let groups: [(&str, &[SettingId]); 3] = [
             ("AI profile", &SETTING_ROWS[0..6]),
             ("Appearance", &SETTING_ROWS[6..8]),
@@ -8267,12 +8389,13 @@ impl Model {
             wrapped(&mut body, title, muted, width);
             for id in group {
                 let index = SETTING_ROWS.iter().position(|r| r == id).unwrap_or(0);
-                if index == settings.selected {
-                    selected_line = body.len();
+                let selected = index == settings.selected;
+                if selected {
+                    block.0 = body.len();
                 }
                 let (label, value, scope) = self.setting_row(*id);
-                let marker = if index == settings.selected { "▸" } else { " " };
-                let style = if index == settings.selected {
+                let marker = if selected { "▸" } else { " " };
+                let style = if selected {
                     selected_style
                 } else {
                     Style::default()
@@ -8284,17 +8407,38 @@ impl Model {
                     width,
                 );
                 wrapped(&mut body, &format!("    {scope}"), muted, width);
+                if selected {
+                    block.1 = body.len();
+                }
             }
         }
         let visible = self.ai.last_visible.max(1);
-        let pinned_shown = pinned.len().min(visible);
-        rows.extend(pinned.into_iter().take(pinned_shown));
-        let body_visible = visible - pinned_shown;
-        if body_visible > 0 && !body.is_empty() {
-            let start = selected_line
-                .saturating_sub(body_visible - 1)
+        let block_len = block.1 - block.0;
+        let body_visible = visible
+            .saturating_sub(header.len())
+            .saturating_sub(notice_lines.len());
+        if body_visible >= block_len && block_len > 0 {
+            // Room for everything essential: header,
+            // feedback, and a body window containing
+            // the whole selected block.
+            rows.extend(header);
+            rows.extend(notice_lines);
+            let start = block
+                .0
+                .min(block.1.saturating_sub(body_visible))
                 .min(body.len().saturating_sub(body_visible));
             rows.extend(body.into_iter().skip(start).take(body_visible));
+        } else {
+            // Compact: the selected block first, the
+            // feedback next, then the surrounding
+            // rows in order; the header is dropped.
+            let mut rest: Vec<Line<'static>> = Vec::new();
+            rest.extend(body[..block.0].iter().cloned());
+            rest.extend(body[block.1..].iter().cloned());
+            rows.extend(body[block.0..block.1].iter().cloned());
+            rows.extend(notice_lines);
+            rows.extend(rest);
+            rows.truncate(visible);
         }
         rows
     }
@@ -9641,6 +9785,10 @@ impl Model {
                 Rect::new(inner.x, inner.y, inner.width, transcript_h),
             );
             self.note_disclosure_presentations(
+                frame,
+                Rect::new(inner.x, inner.y, inner.width, transcript_h),
+            );
+            self.note_settings_presentation(
                 frame,
                 Rect::new(inner.x, inner.y, inner.width, transcript_h),
             );

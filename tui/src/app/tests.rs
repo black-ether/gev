@@ -17227,6 +17227,18 @@ fn c32_settings(m: &Model) -> &SettingsState {
     m.ai.settings.as_ref().expect("the settings view is open")
 }
 
+/// Draw at a presenting size (80x24, real inline
+/// viewport) so the draw records the selected
+/// setting's presentation (C3.2 E1/B2): mutation
+/// keys (←/→/Enter) execute only on a setting a
+/// draw has actually presented — tests that change
+/// a setting establish that presentation here,
+/// the way the C3.1 E4 round taught the arm tests
+/// to draw before confirming.
+fn c32_e1_present(m: &mut Model) {
+    let _ = c31_e3_draw(m, 80, 24);
+}
+
 #[test]
 fn c32_settings_opens_navigates_and_dismisses() {
     let (url, bodies) = ai_stub_recording(vec![ai_sse(&["answer"])]);
@@ -17468,6 +17480,7 @@ fn c32_named_profile_context_and_need_edits_persist() {
     );
     c31_run(&mut m, "/settings/ai/need");
     assert_eq!(SETTING_ROWS[c32_settings(&m).selected], SettingId::Need);
+    c32_e1_present(&mut m);
     press(&mut m, KeyCode::Left);
     let text = std::fs::read_to_string(&profile_path).unwrap();
     assert!(
@@ -17496,6 +17509,7 @@ fn c32_named_profile_context_and_need_edits_persist() {
     // Context: one row up, Right cycles view -> folded.
     press(&mut m, KeyCode::Up);
     assert_eq!(SETTING_ROWS[c32_settings(&m).selected], SettingId::Context);
+    c32_e1_present(&mut m);
     press(&mut m, KeyCode::Right);
     let text = std::fs::read_to_string(&profile_path).unwrap();
     assert!(
@@ -17524,6 +17538,7 @@ fn c32_assignment_change_applies_to_the_next_conversation_only() {
     c31_run(&mut m, "/settings");
     assert_eq!(SETTING_ROWS[c32_settings(&m).selected], SettingId::Profile);
     // [default, other, work]: Left from work -> other.
+    c32_e1_present(&mut m);
     press(&mut m, KeyCode::Left);
     assert_eq!(m.state_ai.profile_editor.as_deref(), Some("other"));
     let text = std::fs::read_to_string(&state_path).unwrap();
@@ -17561,6 +17576,7 @@ fn c32_assignment_without_a_state_file_is_disclosed_not_saved() {
     let mut m = two_root_model();
     open_ai_view(&mut m, &url);
     c31_run(&mut m, "/settings");
+    c32_e1_present(&mut m);
     press(&mut m, KeyCode::Right);
     let notice = c32_settings(&m).notice.clone().unwrap_or_default();
     assert!(
@@ -17581,6 +17597,7 @@ fn c32_default_profile_rows_are_display_only() {
     m.open_ai_panel();
     assert!(m.ai.profile.is_default(), "the built-in default profile is bound");
     c31_run(&mut m, "/settings/ai/need");
+    c32_e1_present(&mut m);
     press(&mut m, KeyCode::Right);
     let notice = c32_settings(&m).notice.clone().unwrap_or_default();
     assert!(
@@ -17589,6 +17606,7 @@ fn c32_default_profile_rows_are_display_only() {
     );
     press(&mut m, KeyCode::Up);
     assert_eq!(SETTING_ROWS[c32_settings(&m).selected], SettingId::Context);
+    c32_e1_present(&mut m);
     press(&mut m, KeyCode::Right);
     let notice = c32_settings(&m).notice.clone().unwrap_or_default();
     assert!(
@@ -17615,11 +17633,13 @@ fn c32_theme_and_compact_are_editor_preferences() {
     m.open_ai_panel();
     c31_run(&mut m, "/settings/ui/theme");
     assert_eq!(m.theme_set.active(), crate::theme::PresetId::Default);
+    c32_e1_present(&mut m);
     press(&mut m, KeyCode::Right);
     assert_eq!(m.theme_set.active(), crate::theme::PresetId::Midnight);
     press(&mut m, KeyCode::Down);
     assert_eq!(SETTING_ROWS[c32_settings(&m).selected], SettingId::Compact);
     assert!(!m.compact);
+    c32_e1_present(&mut m);
     press(&mut m, KeyCode::Right);
     assert!(m.compact, "compact toggled through the existing operation");
     let text = std::fs::read_to_string(&state_path).unwrap();
@@ -17638,6 +17658,7 @@ fn c32_prompt_edit_saves_and_failure_is_disclosed() {
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let (_home, mut m, _state_path, profile_path) = c32_named_panel("c32-prompt");
     c31_run(&mut m, "/settings/ai/prompt");
+    c32_e1_present(&mut m);
     press(&mut m, KeyCode::Enter);
     assert!(c32_settings(&m).prompt_edit, "Enter opened the prompt edit");
     assert_eq!(m.ai.input, "be terse", "the input holds the current extra");
@@ -17660,6 +17681,7 @@ fn c32_prompt_edit_saves_and_failure_is_disclosed() {
     // before it is edited), the edit stays open
     // with its text, and the failure is disclosed.
     std::fs::write(&profile_path, "provider = [\n").unwrap();
+    c32_e1_present(&mut m);
     press(&mut m, KeyCode::Enter);
     assert!(c32_settings(&m).prompt_edit, "the prompt edit reopened");
     type_text(&mut m, "x");
@@ -17760,15 +17782,23 @@ fn c32_settings_render_in_the_real_inline_viewport() {
     let drawn = c31_e3_draw(&mut m, 80, 24);
     let flat = c31_e2_squash(&drawn);
     assert!(flat.contains("keyboard shortcuts"), "the last row is visible:\n{}", drawn.join("\n"));
-    // A constrained viewport still shows the
-    // pinned header (the transcript area at 40x10
-    // fits nothing more — the C3.1 pinned-feedback
-    // rule), without panic.
+    // A constrained viewport prioritizes the
+    // SELECTED row over the decorative header
+    // (C3.2 E1/B2): at 40x10 the transcript area
+    // holds a single row, and it shows the selected
+    // setting and its value — not the wrapped
+    // header that used to consume it (the old
+    // assertion here, that the header survives,
+    // masked exactly that blocker).
     press(&mut m, KeyCode::Esc);
     c31_run(&mut m, "/settings");
     let drawn = c31_e3_draw(&mut m, 40, 10);
     let flat = c31_e2_squash(&drawn);
-    assert!(flat.contains("settings"), "the pinned header survives at 40x10:\n{}", drawn.join("\n"));
+    assert!(
+        flat.contains("profile (editor assignment):"),
+        "the selected row survives at 40x10:\n{}",
+        drawn.join("\n")
+    );
 }
 
 // ---- C3.2 E1 corrective round: B1/B2/B3 regression tests -----
@@ -17964,6 +17994,13 @@ fn c32_e1_selector_failure_feedback_visible_in_settings() {
     // after returning from the selector, with the
     // old effective value still shown.
     let _guard = lock_unpoisoned(&HOME_LOCK);
+    // Alpha's key is set for this test so the
+    // unrelated key-setup hint (which the panel
+    // posts whenever the active env-key provider
+    // has no key in the environment) does not
+    // overwrite the feedback under test; the
+    // selector failure is the only notice in play.
+    std::env::set_var("GEV_A6A_ALPHA_KEY", "test-key");
     let (_home, mut m, _state_path, profile_path) = c32_named_panel("c32-e1-selfail");
     let before = std::fs::read_to_string(&profile_path).unwrap();
     std::fs::write(&profile_path, "provider = [\n").unwrap();
@@ -18005,4 +18042,5 @@ fn c32_e1_selector_failure_feedback_visible_in_settings() {
         "nothing was written by the failed pick"
     );
     assert_ne!(before, "provider = [\n", "the fixture started valid");
+    std::env::remove_var("GEV_A6A_ALPHA_KEY");
 }

@@ -294,10 +294,21 @@ pub fn search_in<'a>(specs: &'a [CommandSpec], query: &str) -> Vec<&'a CommandSp
     // (`//`) is not a path prefix, a segment or a
     // substring of any registered name, and must
     // not substring-match its way to a command.
-    if query.starts_with('/') || query.contains("//") {
+    // The E1 corrective round extends this to EVERY
+    // empty or dot segment, mirroring `resolve_in`
+    // exactly: a trailing slash (`settings/`,
+    // `ai/`, `SETTINGS/`) used to prefix-match the
+    // children of the intermediate path in discovery
+    // while strict resolution refused the token, so
+    // Enter executed the auto-highlighted first
+    // child of a malformed input. Discovery and
+    // execution now reject the same segment shapes.
+    let q = query.to_lowercase();
+    if q.split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
         return Vec::new();
     }
-    let q = query.to_lowercase();
     let mut hits: Vec<(u8, &CommandSpec)> = specs
         .iter()
         .filter_map(|s| rank(s, &q).map(|r| (r, s)))

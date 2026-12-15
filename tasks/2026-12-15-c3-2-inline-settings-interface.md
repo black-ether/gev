@@ -3,12 +3,17 @@
 - Agent: Ether
 - Started: 2026-12-15T09:00:42+00:00
 - Completed: 2026-12-15T09:27:29+00:00 (implementation + local verification; CI submitted, awaiting Hana's E1)
+- E1 corrective round: 2026-12-15T14:18:35+00:00 (Blockers 1–3 reproduced at `f4c391f`, fixed, full editor suite green; CI submitted, awaiting Hana's narrow E2)
 - UX revision: 2026-12-15 (follow-up below) — `/help` removed, suggestion rows path-only with no header, bare `/` lists top-level commands only; revised implementation handed to Hana for C3.2 E1.
 - Baseline: `cli-daemon-g1` at `62bab71` (C3.1 closure). C1, C2, C3.1 accepted and archived.
 
 ## Outcome
 
-- Outcome: done — C3.2 implemented, verified locally, CI submitted; awaiting Hana's E1 evaluation. Not merged to main. A focused UX-revision follow-up (Jojo's manual testing of `7ddca61`) then removed `/help`, made suggestion rows canonical-path-only with no navigation header, and made bare `/` list only top-level commands (nested commands surface under non-empty queries); settings interface and configuration behavior unchanged — the revised implementation is what goes to Hana's C3.2 E1.
+- Outcome: done — E1 corrective round complete; stopped for Hana's narrow E2 verification of Blockers 1–3. Not merged to main.
+- What changed: B1 — discovery now rejects trailing-slash/empty/dot-segment queries exactly as execution does, so malformed input discovers nothing and cannot execute an auto-highlighted child. B2 — settings rendering composes by priority (selected block incl. its scope line, then feedback, then surroundings; header dropped when constrained) and ←/→/Enter mutations are gated on a presentation recorded from the actual draw (frame-buffer readback of the selected row's label+value and scope), failing closed when unpresented. B3 — panel notices mirror into the settings view's feedback while it is open, so selector persistence failures are visible on return, beside the unchanged old value.
+- How: six regression tests reproduced all three blockers at `f4c391f` (exit 101, committed first), then fixes in `tui/src/commands.rs` and `tui/src/app/ai_panel.rs`; legacy c32 tests updated only to establish real presentation before mutating, assertions unchanged.
+- Left over: Hana's narrow E2; CI submitted, not polled (run reference in the E1 corrective log). Keyboard-reference incompleteness preserved as a non-blocking observation for C3.3; theme Custom trap and other E1 observations not pursued, per scope.
+- Earlier status: C3.2 implemented, verified locally, CI submitted; awaiting Hana's E1 evaluation. Not merged to main. A focused UX-revision follow-up (Jojo's manual testing of `7ddca61`) then removed `/help`, made suggestion rows canonical-path-only with no navigation header, and made bare `/` list only top-level commands (nested commands surface under non-empty queries); settings interface and configuration behavior unchanged — the revised implementation is what goes to Hana's C3.2 E1.
 - What changed: the five Windows release warnings cleaned (separate commit); the slash-command registry grew the `/settings` hierarchy with malformed-path refusal, collision validation and the highlight-beats-exact fix; the AI panel gained an inline settings view (AI profile / Appearance / Keyboard groups) whose changes all route through the existing shared gev-ai profile/state operations and the existing selectors; the keyboard group is a searchable read-only shortcut reference.
 - How: Checkpoint A commit `c6cb3d1`; Checkpoint B assessment commit `1f8dc1e` (recorded before production changes); Checkpoints C–F commit `46deffc`; Checkpoint G (tests + MAP.md) in the close-out commit. Full cargo output captured to files throughout; every reported exit code is cargo's own.
 - Left over: cross-platform CI submitted, not polled (run reference in the G log). Native Windows release diagnostics ride that CI. Documented limitations, by design: under the built-in default profile, context policy and system-prompt extra are display-only (they live in ai.toml, which has no editor mutation operation) and NEED is fixed enabled (C2); the editor assignment write originates the existing shared `SetProfileAssignment` op from the editor for the first time (same op/transact/fold the CLI uses — no new store or mechanism).
@@ -798,21 +803,21 @@ No C3.3, rebinding, gevh integration, CLI help redesign or merge into main.
 
 ### E1 corrective round — checklist
 
-- [ ] B1: trailing-slash paths rejected in discovery and execution (incl. partial nested paths and case variants); no auto-highlighted child executes; valid nested discovery/ranking/explicit selection retained
-  - Where:
-  - Evidence:
-- [ ] B2: settings rendering prioritizes selected row + effective value + essential scope + feedback over headers/surrounding rows; compact rendering under constraint; default-profile limitations visible when selected; blind mutations prevented via presentation recorded from the actual draw (frame-buffer readback, fail closed, no predictive geometry)
-  - Where:
-  - Evidence:
-- [ ] B3: selector persistence failures visible in the settings view after returning from the selector; old effective value preserved; persistence semantics unchanged
-  - Where:
-  - Evidence:
-- [ ] Scope: keyboard-reference incompleteness preserved as a C3.3 observation (no expansion; the reference claims no exhaustiveness — checked); no theme Custom trap or unrelated defects pursued
-  - Where:
-  - Evidence:
-- [ ] Verification: full editor suite + commands module tests, full output captured, cargo's own exit codes; CI submitted, not polled; stop for narrow E2
-  - Where:
-  - Evidence:
+- [x] B1: trailing-slash paths rejected in discovery and execution (incl. partial nested paths and case variants); no auto-highlighted child executes; valid nested discovery/ranking/explicit selection retained
+  - Where: `tui/src/commands.rs` (`search_in` segment validation mirroring `resolve_in`); panel execution follows from discovery (no highlighted child → the existing unknown-command route)
+  - Evidence: reproduction at `f4c391f` — `trailing_slash_queries_discover_nothing` + `c32_e1_trailing_slash_paths_never_discover_or_execute` failed (exit 101); after the fix both pass; valid `/settings/ui`, `/need`, `/theme` discovery pinned in the same tests
+- [x] B2: settings rendering prioritizes selected row + effective value + essential scope + feedback over headers/surrounding rows; compact rendering under constraint; default-profile limitations visible when selected; blind mutations prevented via presentation recorded from the actual draw (frame-buffer readback, fail closed, no predictive geometry)
+  - Where: `tui/src/app/ai_panel.rs` — `ai_settings_lines` priority composition (whole selected block in the window; compact layout drops the header, selected block → feedback → surrounding rows), `SettingsState::presented` + `note_settings_presentation` (frame-buffer readback in the settings render branch), the ←/→/Enter gate in `handle_settings_key`
+  - Evidence: reproduction — `c32_e1_settings_scope_visible_at_80x24`, `c32_e1_settings_selection_and_feedback_visible_when_constrained`, `c32_e1_blind_mutation_blocked_when_selection_not_presented` failed at `f4c391f` (exit 101), pass after; the blind test asserts the state file is byte-untouched by the blocked press and that an enlarging presenting draw re-enables the change; six legacy c32 tests updated to establish presentation through a real 80x24 draw before mutating (no assertion weakened — the presentation-based rule, as in the C3.1 E4 round), and the old 40x10 "header survives" assertion in `c32_settings_render_in_the_real_inline_viewport` replaced with the selected-row assertion (the old one masked this blocker, per E1)
+- [x] B3: selector persistence failures visible in the settings view after returning from the selector; old effective value preserved; persistence semantics unchanged
+  - Where: `tui/src/app/ai_panel.rs` — `ai_notice` mirrors into the settings view's pinned feedback while settings is open (Hana's fix direction; `settings_notice` already did the reverse mirror)
+  - Evidence: reproduction — `c32_e1_selector_failure_feedback_visible_in_settings` failed at `f4c391f` (settings feedback empty), passes after: rendered settings view contains "could not be saved", the provider row still shows Alpha, the corrupted profile file is byte-unchanged; no persistence code touched
+- [x] Scope: keyboard-reference incompleteness preserved as a C3.3 observation (no expansion; the reference claims no exhaustiveness — checked); no theme Custom trap or unrelated defects pursued
+  - Where: this file (E1 non-blocking observations above stand, incl. the keyboard-reference incompleteness, for C3.3); the reference's own wording claims no exhaustiveness (header: "read-only · type to search"; row scope: "view reference") — no wording change needed
+  - Evidence: no keyboard-reference, theme-cycling or other unrelated code in the corrective diff
+- [x] Verification: full editor suite + commands module tests, full output captured, cargo's own exit codes; CI submitted, not polled; stop for narrow E2
+  - Where: this file, E1 corrective log below
+  - Evidence: full editor suite exit 0 (lib 685 passed; other targets 7+5+2+9+2+0); `commands::` exit 0, 16 passed; tui release build exit 0, zero warnings (only the two pre-existing test-code warnings in the test build, as before); CI run recorded below as submitted, not polled
 
 ### E1 corrective round — log
 
@@ -845,3 +850,62 @@ Probe geometry (measured, real inline viewport via
 `c31_e3_draw`): transcript height is 1 row at 40x10, 3 rows at
 60x16, 7 rows at 80x24 — the budget the B2 rendering priorities
 and the presentation gate are built against.
+
+Fixes (on top of the reproduction commit):
+
+- **B1** — `search_in` now lowercases the query and rejects any
+  empty/`.`/`..` segment, mirroring `resolve_in` exactly, so a
+  trailing slash (`settings/`, `settings/ai/`, `ai/`, `ui/`,
+  `SETTINGS/`) discovers nothing; with no highlighted child,
+  Enter takes the existing unknown-command route (refused
+  locally, input preserved). Valid nested discovery, ranking
+  and explicit selection are untouched and pinned by the same
+  tests.
+- **B2 rendering** — `ai_settings_lines` composes by priority:
+  when header + feedback + the whole selected block (label line
+  AND scope line) fit, the layout is header, feedback, and a
+  body window anchored to contain the whole block (the old
+  window anchored the label only and cut its scope); when they
+  do not fit, the compact layout drops the header and renders
+  the selected block first, then the feedback, then the
+  surrounding rows in order, truncated to the viewport.
+- **B2 gate** — `SettingsState::presented` records
+  `(SettingId, width, height)` from `note_settings_presentation`,
+  called in the settings render branch: it reads the transcript
+  area back from the frame buffer (`rendered_area_text`) and
+  records only when the selected row's `{label}: {value}` and
+  its full scope text are both present in what was drawn. In
+  `handle_settings_key`, ←/→/Enter execute only when the record
+  names the current selection at the current `term_size`;
+  otherwise nothing is written and the view notices "not fully
+  visible at this terminal size — enlarge the terminal, then
+  try again". No predictive geometry, no new framework, no
+  test bypass: the six legacy c32 tests that mutated without
+  drawing now establish presentation through a real presenting
+  draw first (`c32_e1_present`), assertions unchanged.
+- **B3** — `ai_notice` mirrors its text into the settings
+  view's pinned feedback while settings is open (the reverse
+  mirror already existed in `settings_notice`). Selector
+  persistence failures — which report through `ai_notice` —
+  are therefore visible in the active interface on return
+  from the selector, beside the unchanged old effective
+  value. No persistence semantics touched. (In the B3 test
+  fixture, Alpha's env key is set so the unrelated key-setup
+  hint does not overwrite the feedback under test; the
+  failure is then the only notice in play, as in E1's repro.)
+
+Verification (full output captured to files, cargo's own exit
+codes): reproduction runs exit 101/101/101 at `f4c391f` (above);
+after the fixes — `commands::` exit 0, 16 passed
+(`/tmp/c32e1-cmd2.log`); `c32_e1_` panel tests exit 0, 5 passed;
+full editor suite (`cargo test` in `tui/`) exit 0 — lib 685
+passed / 0 failed (679 before this round + 6 new), other
+targets 7 + 5 + 2 + 9 + 2 + 0 passed (`/tmp/c32e1-full2.log`);
+tui release build exit 0, zero warnings
+(`/tmp/c32e1-rel-tui.log`). No code outside `tui/` was touched,
+so no other crate's suite was re-run (E1 verified ai/cli at
+this baseline; the diff cannot affect them).
+
+CI: submitted on push (run reference appended below) — not
+polled. Stopping for Hana's narrow E2 verification of
+Blockers 1–3.
