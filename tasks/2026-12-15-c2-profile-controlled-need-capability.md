@@ -1,6 +1,6 @@
 # C2 — Profile-controlled NEED capability
 
-- Outcome: done — implemented, locally verified, CI submitted; §5 pre-evaluation corrective round also done (all four profile-persistence suspicions reproduced and corrected, detached-session test added); awaiting Hana's evaluation
+- Outcome: done — implemented, locally verified, CI submitted; §5 pre-evaluation corrective round also done (all four profile-persistence suspicions reproduced and corrected, detached-session test added); **ACCEPTED by Jojo 2026-12-15 at tested revision `4ca9ab1` following Hana's E1 accept (§6, at `618ac2e`); closed and archived (§7)**
 - What changed: named profiles gained a typed `[capabilities] need` toggle (default enabled); the shared Session enforces it from the turn snapshot, the protocol core omits NEED instructions when disabled, and the research log records the effective capability per turn and classifies disabled NEED-shaped text as syntactic, never executed. §5: scalar appends now land in the top-level space, capabilities headers are decoded, dotted-key/inline-table capability forms edit in place, and clearing rescues the header comment
 - How: five reviewable stage commits on `cli-daemon-g1` (contracts record, schema, prompt, enforcement/observability, tests, map + close-out), plus three §5 commits (reproduction record, fixes, detached test); full untruncated suites at the final revisions with cargo's own exit codes (§4, §5.3)
 - Left over: CI runs submitted, not polled (recorded in §4 and §5.3); Hana's evaluation is the gate; not merged to main; no C2 item left unverified locally
@@ -9,7 +9,7 @@
 Agent: Ether
 Started: 2026-12-15T01:43:25+08:00
 Completed: 2026-12-15T02:06:14+08:00
-Status: awaiting-evaluation (Hana) — not merged to main.
+Status: done — accepted by Jojo 2026-12-15, closed and archived (§7). Not merged to main.
 
 Repository baseline: `cli-daemon-g1` @ `79466f1` (C1 accepted and archived), clean working tree.
 
@@ -551,3 +551,103 @@ retained tests green.
 **Accept.** No production changes, no C3, no BIOS or
 slash-command interface, no merge into main. Awaiting Jo's
 acceptance.
+
+## 7. Closure (2026-12-15)
+
+Agent: Ether
+Closed: 2026-12-15T10:30:40+08:00
+
+### 7.0 Jojo's direction (verbatim)
+
+> C2 is accepted at tested revision `4ca9ab1`, following Hana's independent E1 accept verdict at `618ac2e`.
+>
+> Close and archive C2 through Flowork using the same closure convention as C1.
+>
+> Preserve the implementation contracts, corrective round, independent evaluation and regression evidence.
+>
+> Record CI run 49361680559 accurately: 10/12 successful, two macOS ARM jobs cancelled without execution due to runner availability, zero completed job failures. Accepted with that verification limitation.
+>
+> Preserve the non-blocking findings and evidence limitations without beginning maintenance work.
+>
+> Update the roadmap to reflect the revised C3 direction: lightweight inline `/settings` and local slash-command handling in gev-editor, replacing the previously proposed BIOS-style settings interface.
+>
+> Do not implement C3 yet. No merge into main. Stop after closure.
+
+### 7.1 Acceptance record
+
+- **C2 — profile-controlled NEED capability — is ACCEPTED by
+  Jojo (2026-12-15)** at tested revision `4ca9ab1` on
+  `cli-daemon-g1`, following Hana's independent E1 accept
+  verdict (§6, at `618ac2e`).
+- The full record is preserved in this file: the source
+  inspection and implementation contracts (§1), the
+  checklist (§2), the five-stage implementation A–E (§3),
+  the final verification (§4), the §5 pre-evaluation
+  corrective round — all four profile-persistence suspicions
+  reproduced at `fea1ace` before any production change
+  (§5.1), corrected (§5.2) and verified at the exact
+  committed revision `4ca9ab1` (§5.3), including the added
+  detached-session NEED-disabled test — and Hana's
+  independent E1 evaluation (§6), which re-exercised the
+  guarantees and reproduced the §5.3 counts exactly.
+- **CI record, stated accurately:** run 49361680559 at
+  `31b42ed` (task-file-only over the tested tree `4ca9ab1`)
+  completed **10/12 successful**; the two macOS ARM jobs
+  (`test (macos-15)` and `lifecycle (macos-15)`) were
+  **cancelled without execution** — cancelled while queued,
+  zero steps run — due to runner availability; **zero
+  completed job failures** (the run's overall "failure"
+  conclusion is the cancellations, not a failed job). C2 is
+  accepted with that verification limitation: the macos-15
+  test/lifecycle legs are unexecuted, not passed and not
+  failed, and are not counted as verified surface.
+
+### 7.2 Non-blocking findings and evidence limitations — preserved, not begun
+
+From Hana's E1 §6.6 (source-inspection only; none
+reproduced, none blocking) and §6.5:
+
+- The disabled prompt core is derived by string replacement
+  over the enabled core. It is guarded by the executor's
+  no-NEED/no-fetch test across policies, so drift would fail
+  loudly; maintenance note only.
+- Editor blocked stand-in configs carry the default enabled
+  capabilities. Sends refuse under them, so no turn can
+  execute or log under the wrong capability; copying the
+  profile's capabilities onto the stand-in would be safer
+  symmetry.
+- The non-session trace default `need_enabled = true` has no
+  production caller outside Session; legacy classification
+  is preserved by construction.
+- CRLF profile files get `\n` on inserted/rescued lines;
+  unrelated bytes are untouched. The accepted grammar is
+  TOML 1.1-wide but editor-consistent.
+- Warnings in the suite logs (including the record's
+  `HostPromptKind`) blame-date to ≤2026-12-14, pre-C2.
+- Evidence limitation: the two cancelled macos-15 CI legs
+  (test and lifecycle) never executed; everything else in
+  the brief was exercised. C1 isolation/binding and
+  PG1–PG6 guarantees are carried forward — the C2 diff does
+  not reach daemon, protocol or lifecycle code, and the
+  full suites include their retained tests green.
+- These stand as recorded in §6. None is begun, and none
+  blocks C2's acceptance.
+
+### 7.3 What follows
+
+- `cli-daemon-g1` is **NOT merged into main**.
+- **Roadmap — revised C3 direction (Jojo, 2026-12-15):**
+  C3 is a **lightweight inline `/settings` and local
+  slash-command handling in gev-editor**, replacing the
+  previously proposed BIOS-style settings interface. The
+  BIOS-style interface is superseded and will not be built.
+  No C3 task file is created and no C3 work is begun here;
+  C3 awaits its own task brief from Jojo. (This closure
+  section is the live roadmap record for C3: no separate
+  roadmap document in the repo carries the C-series
+  direction.)
+- PG7–PG10 remain in the daemon roadmap, none begun;
+  gevh integration remains deferred until gevh is ready.
+
+Status: **done — accepted by Jojo 2026-12-15, closed and
+archived.**
