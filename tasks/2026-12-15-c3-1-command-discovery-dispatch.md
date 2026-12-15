@@ -1,14 +1,20 @@
 # C3.1 — Command discovery and dispatch
 
-- Outcome: (filled at close)
-- What changed:
-- How:
-- Left over:
-- Binary size:
+- Outcome: done — implemented, locally verified, CI submitted; awaiting Hana's evaluation. Not merged to main.
+- What changed: gev-editor's AI chat input gained local slash commands — a UI-independent registry module (`tui/src/commands.rs`: typed `CommandId`, canonical paths + optional aliases, deterministic case-insensitive ranked search, strict whole-token resolution) and panel integration (suggestions on a leading `/` in a single-token input, Up/Down/Tab/Enter/Esc, Esc dismissal with a literal-send route, unknown-command local notice, streaming gate) dispatching `/help`, `/model`, `/provider`, `/clear` into the existing operations. No new dependency, no gev-ai/daemon/config changes.
+- How: three commits on `cli-daemon-g1` — contracts record (`683ab1d`), registry module + MAP.md (`65cb903`), panel integration + tests (`35bf779`); full untruncated gev-editor suite at `35bf779` with cargo's own exit code (below).
+- Left over: CI run 49451038368 submitted, not polled (queued at the single post-push check); Hana's evaluation is the gate; not merged to main. One behavior note: at terminal heights where the panel has no transcript row (e.g. 30×6) suggestions render nowhere — the pre-existing degenerate case the switcher dropdown shares. No production aliases are registered (mechanism + tests only), per the brief's "optional".
+- Binary size: gev-editor 56,304,312 → 56,316,272 bytes (release builds on this VM, before the first edit vs at `35bf779`; +11,960 bytes, no new dependency)
 
 Agent: Ether
 Started: 2026-12-15T10:48:00+08:00
-Status: in progress
+Completed: 2026-12-15T10:57:29+08:00
+Status: done — awaiting evaluation (Hana). Not merged to main.
+
+Verification record (at `35bf779`, after `git pull --ff-only` — already up to date):
+- `cargo test --manifest-path tui/Cargo.toml` — exit 0, full output captured to a file: lib 631 passed / 0 failed (615 baseline + 9 registry + 7 panel), bin 7, ai_a7a 5, golden 2, highlight 9, state_cli 2, doc-tests 0.
+- Targeted runs on the way: `cargo test --lib commands::` exit 0 (9 passed); `cargo test --lib c31_` exit 0 (7 passed).
+- CI: run 49451038368 (workflow `test`, branch `cli-daemon-g1`, head `35bf779`) — submitted by the push, recorded from one `gh run list` check as queued; not polled.
 
 Repository baseline: `cli-daemon-g1` @ `7b481a2` (C2 closure; C1 and C2 accepted and archived), clean working tree, verified at start.
 
@@ -218,4 +224,5 @@ Implement through Flowork and update MAP.md where appropriate.
 - [x] MAP.md updated in the module's commit
   - Where: `MAP.md` gev-editor section, `tui/src/commands.rs` entry added alongside the module
   - Evidence: same commit as the module (below)
-- [ ] Push `cli-daemon-g1` to submit cross-platform CI; record run reference; do not poll; stop at awaiting-evaluation
+- [x] Push `cli-daemon-g1` to submit cross-platform CI; record run reference; do not poll; stop at awaiting-evaluation
+  - Evidence: push `7b481a2..35bf779` exit 0; CI run 49451038368 recorded from one `gh run list` check (queued); not polled; stopped at awaiting-evaluation
