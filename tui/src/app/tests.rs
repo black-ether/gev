@@ -17994,13 +17994,14 @@ fn c32_e1_selector_failure_feedback_visible_in_settings() {
     // after returning from the selector, with the
     // old effective value still shown.
     let _guard = lock_unpoisoned(&HOME_LOCK);
-    // Alpha's key is set for this test so the
-    // unrelated key-setup hint (which the panel
-    // posts whenever the active env-key provider
-    // has no key in the environment) does not
-    // overwrite the feedback under test; the
-    // selector failure is the only notice in play.
-    std::env::set_var("GEV_A6A_ALPHA_KEY", "test-key");
+    // E2 regression cell (Hana's original E1
+    // configuration): Alpha's env key is NOT set, so
+    // the same pick that fails to persist also emits
+    // the informational key-setup hint afterwards.
+    // Errors take precedence: the hint must not
+    // displace the save failure in the settings
+    // view's feedback.
+    std::env::remove_var("GEV_A6A_ALPHA_KEY");
     let (_home, mut m, _state_path, profile_path) = c32_named_panel("c32-e1-selfail");
     let before = std::fs::read_to_string(&profile_path).unwrap();
     std::fs::write(&profile_path, "provider = [\n").unwrap();
@@ -18042,5 +18043,83 @@ fn c32_e1_selector_failure_feedback_visible_in_settings() {
         "nothing was written by the failed pick"
     );
     assert_ne!(before, "provider = [\n", "the fixture started valid");
-    std::env::remove_var("GEV_A6A_ALPHA_KEY");
+}
+
+#[test]
+fn c32_e2_long_cjk_prompt_opens_the_editor_at_80x24() {
+    // E2 corrective regression (Blocker 2 gate): a
+    // named profile whose system-prompt extra is a
+    // long wide-character value (60 CJK chars, shown
+    // truncated to 48 + …) is fully displayed at
+    // 80x24 — label, wrapped value and scope all in
+    // frame — yet presentation never records,
+    // because the readback row-join inserts a space
+    // inside the wrapped unspaced value. Opening the
+    // prompt editor is a NON-MUTATING NAVIGATION
+    // action (Jojo's E2 ruling): Enter on the prompt
+    // row must open it without presentation of the
+    // entire existing value. The opening itself
+    // writes nothing; committing stays the existing
+    // gated-by-feedback update_profile path.
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let extra = "設".repeat(60);
+    let (home, mut m, _state_path) = a7f2_panel(
+        "c32-e2-cjk-prompt",
+        A6A_TWO_PROVIDERS,
+        "profile_editor = \"work\"\n",
+    );
+    let profiles = home.config_dir().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    let profile_path = profiles.join("work.toml");
+    std::fs::write(
+        &profile_path,
+        format!(
+            "provider = \"Alpha\"\nmodel = \"profile/m\"\nsystem_prompt_extra = \"{extra}\"\n"
+        ),
+    )
+    .unwrap();
+    let before = std::fs::read_to_string(&profile_path).unwrap();
+    m.open_ai_panel();
+    assert_eq!(m.ai.bound_profile.as_deref(), Some("work"));
+    c31_run(&mut m, "/settings/ai/prompt");
+    assert_eq!(
+        SETTING_ROWS[c32_settings(&m).selected],
+        SettingId::Prompt,
+        "the prompt row is selected"
+    );
+    // The real inline viewport at 80x24: the row IS
+    // displayed (label and the truncated value are
+    // in frame) — this is Hana's reported cell.
+    let drawn = c31_e3_draw(&mut m, 80, 24);
+    let flat = c31_e2_squash(&drawn);
+    assert!(
+        flat.contains("system prompt extra"),
+        "repro geometry: the prompt row renders at 80x24:\n{}",
+        drawn.join("\n")
+    );
+    // Enter opens the editor with the full existing
+    // value loaded — no presentation of the entire
+    // value required, and the opening writes
+    // nothing.
+    press(&mut m, KeyCode::Enter);
+    assert!(
+        c32_settings(&m).prompt_edit,
+        "Enter opened the prompt editor for the displayed long CJK value"
+    );
+    assert_eq!(m.ai.input, extra, "the editor holds the full existing extra");
+    assert_eq!(
+        std::fs::read_to_string(&profile_path).unwrap(),
+        before,
+        "opening the editor wrote nothing"
+    );
+    // Esc cancels cleanly: edit closed, input
+    // restored, file still byte-unchanged.
+    press(&mut m, KeyCode::Esc);
+    assert!(!c32_settings(&m).prompt_edit, "Esc cancelled the edit");
+    assert!(m.ai.input.is_empty(), "the chat input was restored");
+    assert_eq!(
+        std::fs::read_to_string(&profile_path).unwrap(),
+        before,
+        "the cancelled opening changed nothing"
+    );
 }

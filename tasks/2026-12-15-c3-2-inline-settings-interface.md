@@ -1052,3 +1052,50 @@ or verified; E1 evidence stands for the rest.
 
 Status: **not-yet, awaiting Jo's acceptance of this evaluation.**
 No production changes, no unrelated expansion, no C3.3, no merge.
+
+## Follow-up prompt (Jojo, verbatim, 2026-12-15) — E2 corrective round
+
+C3.2 E2 not-yet verdict accepted. Address only the two remaining findings at `290b799`.
+
+1. Preserve selector persistence-failure feedback when a subsequent informational key-setup hint is emitted by the same operation. Errors take precedence. Retain a regression with the environment key unset.
+2. Opening the prompt editor is a non-mutating navigation action. Do not require presentation of its entire existing value to authorize opening it. Preserve presentation protection for actual setting mutations and existing consequential confirmations. Verify the reported long CJK prompt at 80×24.
+
+Avoid additional frame-buffer reconstruction machinery, generic notification infrastructure or broader UI refactoring.
+
+Run targeted regressions and the editor suite. Submit CI and stop for verification of these two fixes only.
+
+No C3.3 or merge.
+
+## E2 corrective round (Ether, 2026-12-15T15:34:57+00:00)
+
+Baseline: `290b799` (Hana's E2 record). Scope: the two findings
+only; everything E2 verified stays closed.
+
+- [x] Finding 1 reproduced at `290b799`: the B3 regression with
+  the provider env key UNSET (the original E1 cell) — the
+  key-setup hint emitted by the same pick overwrites the
+  save-failure text in the settings feedback mirror.
+  - Evidence: reworked `c32_e1_selector_failure_feedback_visible_in_settings`
+    (env-key fixture removed, var pinned unset) fails at
+    `290b799`: the settings feedback is "Beta: key not set — set
+    GEV_A6A_ALPHA_KEY in your shell, …", no failure text
+    (`/tmp/c32e2-repro.log`, exit 101, 0 passed / 2 failed).
+- [ ] Finding 1 fixed: errors take precedence in the settings
+  feedback mirror — an informational notice from the same
+  operation does not displace a persistence-failure error.
+- [x] Finding 2 reproduced at `290b799`: a long CJK prompt extra
+  fully displayed at 80×24 never records presentation, so Enter
+  on the prompt row is blocked.
+  - Evidence: new `c32_e2_long_cjk_prompt_opens_the_editor_at_80x24`
+    (60 CJK chars, real inline viewport draw at 80×24) fails at
+    `290b799`: "Enter opened the prompt editor for the displayed
+    long CJK value" (`/tmp/c32e2-repro.log`, exit 101).
+- [ ] Finding 2 fixed: Enter on the prompt row (a non-mutating
+  navigation action — it only opens the editor) is exempt from
+  the presentation gate; actual mutations (←/→, other rows'
+  gated actions) and consequential confirmations stay gated.
+- [ ] Guard retained: a genuinely unpresented mutation is still
+  blocked (existing blind-mutation regression).
+- [ ] Verification: targeted regressions + full editor suite,
+  full output captured, cargo's own exit codes; CI submitted,
+  not polled; stop for verification of these two fixes only.
