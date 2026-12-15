@@ -1,15 +1,15 @@
 # C3.1 — Command discovery and dispatch
 
-- Outcome: done — implemented, locally verified, CI submitted; awaiting Hana's evaluation. Not merged to main.
+- Outcome: not-yet — implemented and locally verified, but Hana's independent E1 evaluation (end of this file) reproduced four blockers (B1 repeated-slash execution, B2 Ctrl+T arm survival/hidden disclosure, B3 `/model` discovery GET vs the zero-provider-requests claim, B4 invisible refusal notices); awaiting Jo's acceptance of the verdict, a corrective round and Jo's ruling on B3. Not merged to main.
 - What changed: gev-editor's AI chat input gained local slash commands — a UI-independent registry module (`tui/src/commands.rs`: typed `CommandId`, canonical paths + optional aliases, deterministic case-insensitive ranked search, strict whole-token resolution) and panel integration (suggestions on a leading `/` in a single-token input, Up/Down/Tab/Enter/Esc, Esc dismissal with a literal-send route, unknown-command local notice, streaming gate) dispatching `/help`, `/model`, `/provider`, `/clear` into the existing operations. No new dependency, no gev-ai/daemon/config changes.
 - How: three commits on `cli-daemon-g1` — contracts record (`683ab1d`), registry module + MAP.md (`65cb903`), panel integration + tests (`35bf779`); full untruncated gev-editor suite at `35bf779` with cargo's own exit code (below).
 - Left over: CI run 49451038368 submitted, not polled (queued at the single post-push check); Hana's evaluation is the gate; not merged to main. One behavior note: at terminal heights where the panel has no transcript row (e.g. 30×6) suggestions render nowhere — the pre-existing degenerate case the switcher dropdown shares. No production aliases are registered (mechanism + tests only), per the brief's "optional".
 - Binary size: gev-editor 56,304,312 → 56,316,272 bytes (release builds on this VM, before the first edit vs at `35bf779`; +11,960 bytes, no new dependency)
 
-Agent: Ether
+Agent: Ether (implementation); Hana (independent E1 evaluation)
 Started: 2026-12-15T10:48:00+08:00
-Completed: 2026-12-15T10:57:29+08:00
-Status: done — awaiting evaluation (Hana). Not merged to main.
+Completed: 2026-12-15T10:57:29+08:00 (implementation); E1 evaluation 2026-12-15
+Status: not-yet — awaiting Jo's acceptance of the E1 verdict / corrective round. Not merged to main.
 
 Verification record (at `35bf779`, after `git pull --ff-only` — already up to date):
 - `cargo test --manifest-path tui/Cargo.toml` — exit 0, full output captured to a file: lib 631 passed / 0 failed (615 baseline + 9 registry + 7 panel), bin 7, ai_a7a 5, golden 2, highlight 9, state_cli 2, doc-tests 0.
@@ -226,3 +226,161 @@ Implement through Flowork and update MAP.md where appropriate.
   - Evidence: same commit as the module (below)
 - [x] Push `cli-daemon-g1` to submit cross-platform CI; record run reference; do not poll; stop at awaiting-evaluation
   - Evidence: push `7b481a2..35bf779` exit 0; CI run 49451038368 recorded from one `gh run list` check (queued); not polled; stopped at awaiting-evaluation
+
+## Independent E1 evaluation (Hana, 2026-12-15)
+
+Agent: Hana (independent evaluation; Ether implemented)
+Evaluated: implementation `35bf779`, record `39f3180`, baseline `7b481a2`,
+branch `cli-daemon-g1`. No production changes, no C3.2/C3.3, no gevh
+integration, no merge. Evidence (probe sources, full outputs, notes) is in
+Hana's evaluation folder `2026-12-15-muse-evaluation-c3-1-slash-commands/`
+(registry probes 29, panel keyboard probes 37 against a counting stub that
+records method+path for every request including GET, full editor suite,
+CI job table). Executor tests were re-run only as a second layer.
+
+**Verdict: not-yet.** Four reproduced blockers below. Everything else in
+the brief was verified as described under "Verified" — registry ranking,
+nested/alias discovery, keyboard interaction, input compatibility, local
+dispatch locality (history/turn records), dropdown/proposal/streaming
+interaction, `/clear` profile-binding preservation, rendering bounds,
+architectural separation, scope, counts and CI all hold.
+
+### Blockers (reproduced)
+
+**B1. Malformed repeated leading slashes execute while the UI shows
+no-match.** `resolve_in` normalizes with `trim_start_matches('/')`
+(commands.rs), so `resolve("//help")`, `resolve("///model")` and
+`resolve("////clear")` all resolve — and `resolve("help")` (missing slash)
+resolves at API level. Panel-reachable and destructive: `//help` and
+`///clear` are command-shaped, search shows the no-match state ("Enter
+then sends the text literally"), but Enter's exact-resolution fallback
+executes the command; `///clear` cleared a live conversation in the probe.
+This violates contract 3 (whole token must equal a canonical path or
+alias) and the brief's strict-execution rule. Narrow fix shape: strip
+exactly one leading slash (`strip_prefix('/')`, refuse if absent) in
+`resolve_in` and `names()`, plus malformed-token tests (missing/repeated
+slashes) at registry and panel level. Trailing slash/punctuation,
+whitespace variants, partials and segment-only tokens already refuse
+correctly.
+
+**B2. A pending Ctrl+T connection-test arm survives command keys, and its
+charge disclosure is hidden behind the suggestions.** The panel rule is
+that any key other than scrolling disarms the arm; command-mode Tab,
+Esc-dismiss and command Enter return early before that logic. Reproduced
+in all three cases: arm Ctrl+T, press Tab/Esc/Enter, press Ctrl+T again —
+the charge-incurring test ran (GET + POST observed). Arming while
+suggestions are visible also puts the "can incur a provider charge"
+disclosure in the transcript the suggestions replace, so it is never seen
+(the dropdown path re-renders its arm line; the suggestion area has no
+equivalent). Down-survival matches the scrolling exemption and is not a
+defect. Fix shape: disarm on command Tab/Esc/Enter (or route those keys
+through the existing disarm logic), and surface the arm disclosure in the
+suggestion area like the dropdown does.
+
+**B3. `/model` on a fresh panel issues a provider request, so the
+recorded "zero provider requests" claim does not hold.** With an empty
+models cache, `/model` issued `GET /v1/models` (counting stub; second
+open was a cache hit). This is the existing model selector's discovery
+fetch — inherent to "open the existing selector" — but it contradicts the
+brief's verification item and contract 9 as written, and the executor's
+recording stub could not see it (its one scripted response was consumed
+by the control send, so the GET hit a dead listener). `/help`,
+`/provider` and `/clear` are genuinely zero-request, and no command
+produced a history entry, Question entry or AI turn record. This needs
+Jo's ruling: either amend the contract/claim to allow the selector's
+discovery GET (no chat dispatch, no tokens, no history) or change
+selector opening not to fetch. As recorded, the claim is false.
+
+**B4. Refusal notices are invisible while suggestions replace the
+transcript.** Unknown-command Enter and streaming-refusal Enter add their
+local notices to the transcript, but the draw (80×24) shows only the
+suggestion/no-match area — for the streaming case the user sees nothing
+happen at all; the unknown case is mitigated at 80 width by the no-match
+line itself, which at 40 width truncates before the literal-send half of
+the route (`…Esc dism`). The notices exist and appear after Esc, but a
+refusal whose feedback is not visible when issued does not meet the
+brief's "clear local notice" in effect. Fix shape: render the latest
+refusal/arm notice as a row in the suggestion area (as the dropdown does
+for its arm line), or dismiss/keep suggestions consistently with showing
+it.
+
+### Verified (independent probes, exact observations in evidence)
+
+- Registry: all four ranks competing in one query in exact contract
+  order, stable within rank; exact-alias > prefix, alias-prefix > segment,
+  segment-prefix > segment-substring, description rank-4-only; nested
+  discovery (`need`, `ai/need`, `ai/n`, `settings/ai/n`), alias
+  exact/prefix, case-insensitivity incl. unicode lowercase, empty query
+  lists all four in registry order, determinism over 50 repeats;
+  production registry exactly four commands, no aliases, no duplicates.
+- Keyboard: `/` opens, filter-as-you-type, Up/Down clamp without wrap,
+  Tab completes the highlighted canonical path (incl. after Down;
+  no-match Tab inert), Enter executes the highlighted suggestion
+  (including partials `/m`, `/` → help, `/c` → clear, per contract 6),
+  Esc dismisses without executing/clearing, editing re-arms, second Esc
+  closes; cursor Left/Home/End do not reset selection, Backspace/Delete/
+  mid-token insert refresh; `/He` Tab → `/help`, `/HELP` executes.
+- Input compatibility: ordinary and slash-mid-text messages, multiword
+  `/clear now please`, leading/trailing-space `/help` all send literally;
+  paste `/help` executes, paste `/clear\n` and multiline paste send
+  literally, paste while dismissed re-arms; no command-state leak after
+  literal send, command execution or dropdown close.
+- Local dispatch: `/help` lists the registry, `/provider` opens the
+  Providers dropdown, `/clear` resets — each zero requests (counting
+  stub), no history/Question entries; `/help`+`/clear` produced no AI
+  turn records (log kinds `[session_start]` only; a control send added
+  exactly one `turn_start`). `/model` with no provider shows its notice
+  visibly and opens nothing.
+- Existing interactions: Ctrl+P while suggestions are up opens the
+  provider dropdown and Esc returns to the suggestions; typing `/` inside
+  the dropdown is its filter, no command-mode leak; streaming Esc
+  dismisses suggestions only, second Esc cancels, input kept, one POST
+  total; a pending proposal is preserved by `/help` and Esc-dismissal and
+  dropped by `/clear`.
+- Conversation reset / C1 binding: send under profile `work`, assignment
+  changed to `other`, `/clear` in the still-open panel (zero requests,
+  binding released), next send bound `other` and went out under its
+  model/prompt — conversation-lifetime binding preserved.
+- Rendering: selection row visible at 80×24 and 40×10 after Down×3, and
+  alone at transcript height 1 (80×8); 24×6/16×4 render no suggestion
+  rows (the documented degenerate case), no panics.
+- Architecture/scope: `commands.rs` has zero imports (no Ratatui, editor
+  state, transport, persistence); diff `7b481a2..35bf779` is 6 files
+  (+1244/−1) — MAP, task file, ai_panel, tests, commands, one lib.rs
+  line; no Cargo/dependency change, gev-ai/CLI/daemon/config/gevh
+  untouched, no settings, no placeholder commands; contracts recorded
+  before production code; `35bf779..39f3180` task-file-only.
+- Counts reproduced exactly: full editor suite at `35bf779` exit 0 —
+  lib 631 (615+9+7 by exact `#[test]` accounting), bin 7, ai_a7a 5,
+  golden 2, highlight 9, state_cli 2, doc 0; 656 passed, 0 failed,
+  0 ignored. Executor's 9 registry + 7 panel tests pass by name.
+- CI run 49451038368 at exact head `35bf779`: completed, **11/12
+  success, zero completed job failures**; the sole cancelled job is
+  `installer (macos-15)` with 0 steps (never got a runner — unexecuted,
+  not failed), the only unverified surface, packaging-only and untouched
+  by C3.1; `test (macos-15)` and `lifecycle (macos-15)` both passed.
+  No run exists at `39f3180` (`[skip ci]`, as recorded).
+
+### Non-blocking findings and limitations
+
+- PageUp/PageDown scroll the transcript behind the suggestions (Up/Down
+  are consumed precisely to prevent this); wheel scrolling likely the
+  same class, not probed.
+- No-match line truncates at narrow widths (see B4); proposal preview
+  wording ("Enter to review · Esc discards") is wrong while command mode
+  owns those keys; `/c`+Enter clearing and `/`+Enter help are contracted
+  highlighted-execution, flagged for Jo's awareness, not defects.
+- Registry has no duplicate/shadowing validation (deterministic
+  first-wins; worth a guard before C3.2 grows the table); case handling
+  is `to_lowercase`, not full case folding (ASCII commands, optional);
+  multi-word description search is API-only (panel excludes whitespace).
+- Suggestions render branch does not clear `dropdown_hits` (stale hits
+  are inert — mouse handler only reads them with the dropdown open).
+- Binary-size delta (+11,960) verified arithmetically only, not rebuilt.
+  Stored-auth `/model` discovery GET not probed (keyless stub; the fetch
+  path differs but a request is issued by construction). Real-terminal
+  rendering not tested (TestBackend, as with the executor tests).
+
+Status: awaiting Jo's acceptance of this verdict and a corrective round
+for B1/B2/B4 plus Jo's ruling on B3. No production changes, no C3.2/C3.3,
+no gevh integration, no merge into main.
