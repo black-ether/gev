@@ -1237,3 +1237,130 @@ Status: awaiting-evaluation — Hana's narrow E4 verification of
 the confirmation-presentation blocker only. Commits:
 reproduction `537623d`, fix `513d90e` (CI-tested head), this
 close-out record.
+
+## Independent E4 evaluation (Hana, 2026-12-15)
+
+Agent: Hana (independent narrow E4 evaluation; Ether implemented)
+Evaluated: implementation `513d90e`, record `5bf7247`, E3 baseline
+`a3a1622`, branch `cli-daemon-g1`. Scope: the presentation-based
+confirmation mechanism against the reproduced E3 blockers — rendered
+disclosure vs counted requests in all three contexts, provider
+deletion with persistence assertions, resize before redraw, resize
+round trips, target replacement and disarming, the scrolling
+exemption, historical-transcript authorization, unknown-size bypass
+reachability, refusal wording, and CI run 49482866407. E1–E3
+evidence reused; full matrix not repeated. No production changes,
+no C3.2, no merge. Evidence in Hana's folder
+`2026-12-15-muse-evaluation-c3-1-e4-slash-commands/` (17 independent
+probe tests across three legs — real key/mouse/paste paths, counting
+stubs, real inline-viewport frames, deletion file/count assertions;
+executor tests re-run only as a second layer).
+
+**Verdict: not-yet — two small reproduced blockers.** The E3
+blockers themselves are closed: presentation-based authorization
+holds in every probed context, size, resize, target and disarm
+path, deletion is gated with persistence intact, and the refusal
+wording names the real sequences. What remains is the unknown-size
+legacy bypass, which is reachable in a degenerate production case,
+and wide-character provider names, which can never confirm.
+
+### E3 blockers verified closed
+
+- **Blind dispatch**: every E3 failing cell now fails closed at
+  real inline-viewport height — suggestions 40×10/40×11, 80×9,
+  40×9, 80×8, 20×18 and arm+refusal 20×24; dropdown 80×10/80×11/
+  80×9; plain 80×10/80×11, 60×10, 64×10 long-transcript, 80×9 —
+  zero requests, arm retained (proven per cell by grow to 80×24,
+  presenting draw, exact `GET /v1/models` +
+  `POST /v1/chat/completions`). Controls dispatch exactly when the
+  complete essential disclosure was drawn. The predictive gate
+  (`test_disclosure_fits`/`ai_disclosure_area`) is fully removed.
+- **Provider deletion**: second Delete at 40×10, 16×10, 80×8,
+  80×10 (plus 80×9, 20×18) removed nothing — provider count stayed
+  2 and `ai.toml` was byte-identical; blocked arm retained, and
+  grow + presenting draw + Delete removed exactly Beta (count 1,
+  Alpha standing). Resize before redraw blocks deletion in both
+  directions; retargeting Beta→Alpha requires Alpha's own
+  presentation; sibling Ctrl+T/Delete replacement invalidates both
+  ways. Same-name providers are not constructible through ai.toml
+  (duplicates collapse at load), so name-keyed presentation cannot
+  be confused that way.
+- **Resize / target / disarm / scroll**: shrink or grow before any
+  redraw blocks in all three contexts for both operations (zero
+  requests/deletions; draw then press executes exactly). Target
+  replacement requires the new target's own presentation;
+  Enter-select, mouse row-click, form open/close, panel
+  close/reopen and every probed disarming key (typing, Esc, Tab,
+  Enter, Ctrl+P, Backspace, cursor keys, F1, Space) invalidate
+  after presentation; re-arm requires a fresh presentation. The
+  scrolling exemption is preserved (present → scroll away →
+  dispatch; arm-while-scrolled presents; blocked arm + scroll
+  stays blocked). Resize round-trip A→B→A re-authorizes by size
+  match only in the no-draw harness — the real event loop redraws
+  and re-presents at A before a confirming key, and the recorded
+  invalidation contract is size mismatch; likewise presentation
+  carrying across a paste context switch at the same size is the
+  scrolling-exemption class (disclosure was displayed for that
+  target/size; paste is not a disarming event). Every production
+  arm assignment pairs with presentation clearing (grep-audited,
+  no missed site).
+- **Historical transcript text**: no false authorization in any
+  probed path — historical complete notice plus Question/Answer
+  copies scrolled through after arming, fragments across entries,
+  historical drawn before arming with confirm-before-draw,
+  paste-switch with historical seeded, clause-containing and decoy
+  provider names all dispatched zero. The readback is
+  provenance-blind substring matching in source, but any frame
+  that authorizes genuinely displays the complete disclosure
+  naming the same target, action and charge — a provenance
+  concern, not a blind dispatch.
+- **Refusal wording**: mirrors name the real sequences and the
+  keys verify them — unknown Enter-alone sends nothing, Esc+Enter
+  sends exactly 1 POST; streaming first Esc dismisses only, second
+  cancels. `Esc twice to cancel stream` survives truncation at
+  every probed size including 30×10; the unknown sequence is
+  unambiguous at 40×10. Residual observations: the panel header
+  still reads `streaming — Esc cancels` beside the correct mirror
+  while suggestions are active (pre-existing status line), and
+  refusal routes still truncate at transcript=1 / ≤30-wide sizes
+  (fail-closed; nothing executes).
+- **CI/counts/scope**: run 49482866407 completed **12/12 success**
+  at exact `513d90e`; no run at `5bf7247` (`[skip ci]`). Editor
+  suite reproduced exit 0 — lib 653 (643+10), bin 7, ai_a7a 5,
+  golden 2, highlight 9, state_cli 2, doc 0; executor `c31_e3_*`
+  10/10 by name. Scope `a3a1622..513d90e` is 3 files (task file,
+  `ai_panel.rs`, `tests.rs`); record task-file-only; no
+  Cargo/commands.rs/ai/cli/daemon/config/gevh changes, no C3.2
+  surface, not merged into main.
+
+### Remaining blockers (small, reproduced)
+
+**1. The unknown-size authorization bypass is reachable in
+production, in the degenerate 0×0-winsize case.**
+`presentation_authorizes` returns true when `term_size == (0,0)`
+(probe: arm + confirm at (0,0) dispatched GET+POST with no draw;
+partial zeros (0,24)/(80,0) fail closed). Production trace: raw
+mode fails without a tty and a `terminal::size()` error exits
+before the loop, so an unseeded size never handles keys — but
+crossterm's unix size is TIOCGWINSZ and returns Ok((0,0)) for a
+tty/pty whose winsize is literally 0×0 (e.g. a pty allocated
+without a size); the loop then runs and Ctrl+T twice dispatches
+with no disclosure ever rendered. Windows never returns (0,0).
+The contract's "impossible in the real app" is therefore
+overstated by that case. Fix shape: delete the legacy bypass
+(harness tests relying on it seed `term_size`).
+
+**2. Wide-character provider names can never confirm.** With
+provider name `模型服务商甲` at 80×24, the essential disclosure is
+fully drawn, but the frame buffer's continuation cells space the
+glyphs in the readback (`模 型 服 务 商 甲`), the substring never
+matches, and confirmation dispatched zero requests. By the same
+mechanism such a provider can never confirm connection test or
+removal — fail-closed, so no blind dispatch, but successful
+rendering does not establish authorization as the contract
+requires. Fix shape: normalize readback and essential text
+consistently (e.g. drop continuation-cell spaces, or compare
+against cell symbols).
+
+Status: awaiting Jo's acceptance and a narrow corrective round for
+these two blockers only. No production changes, no C3.2, no merge.
