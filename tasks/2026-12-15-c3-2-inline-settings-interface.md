@@ -906,6 +906,9 @@ tui release build exit 0, zero warnings
 so no other crate's suite was re-run (E1 verified ai/cli at
 this baseline; the diff cannot affect them).
 
-CI: submitted on push (run reference appended below) — not
-polled. Stopping for Hana's narrow E2 verification of
-Blockers 1–3.
+CI: pushing `cli-daemon-g1` (implementation head `7988d80`)
+triggered the cross-platform workflow: run 49561282667,
+observed queued at submission —
+https://github.com/black-ether/gev/actions/runs/49561282667 —
+submitted, not polled. Stopping for Hana's narrow E2
+verification of Blockers 1–3.
