@@ -2,16 +2,15 @@
 
 - Agent: Ether
 - Started: 2026-12-15T09:00:42+00:00
+- Completed: 2026-12-15T09:27:29+00:00 (implementation + local verification; CI submitted, awaiting Hana's E1)
 - Baseline: `cli-daemon-g1` at `62bab71` (C3.1 closure). C1, C2, C3.1 accepted and archived.
 
 ## Outcome
 
-(to be filled at close)
-
-- Outcome:
-- What changed:
-- How:
-- Left over:
+- Outcome: done — C3.2 implemented, verified locally, CI submitted; awaiting Hana's E1 evaluation. Not merged to main.
+- What changed: the five Windows release warnings cleaned (separate commit); the slash-command registry grew the `/settings` hierarchy with malformed-path refusal, collision validation and the highlight-beats-exact fix; the AI panel gained an inline settings view (AI profile / Appearance / Keyboard groups) whose changes all route through the existing shared gev-ai profile/state operations and the existing selectors; the keyboard group is a searchable read-only shortcut reference.
+- How: Checkpoint A commit `c6cb3d1`; Checkpoint B assessment commit `1f8dc1e` (recorded before production changes); Checkpoints C–F commit `46deffc`; Checkpoint G (tests + MAP.md) in the close-out commit. Full cargo output captured to files throughout; every reported exit code is cargo's own.
+- Left over: cross-platform CI submitted, not polled (run reference in the G log). Native Windows release diagnostics ride that CI. Documented limitations, by design: under the built-in default profile, context policy and system-prompt extra are display-only (they live in ai.toml, which has no editor mutation operation) and NEED is fixed enabled (C2); the editor assignment write originates the existing shared `SetProfileAssignment` op from the editor for the first time (same op/transact/fold the CLI uses — no new store or mechanism).
 
 ## Prompt (verbatim)
 
@@ -203,13 +202,73 @@ Use Flowork. Keep checkpoint commits coherent and independently reviewable. Proc
 - [x] B: source assessment recorded (contracts + settings inventory) before production changes
   - Where: this file, Log → Checkpoint B (recorded before any production change beyond A)
   - Evidence: source inspection of commands.rs, ai_panel.rs dispatch/selectors, ai/src/profile.rs, ai/src/aistate.rs, prefs.rs, theme.rs, app.rs key handlers, archived C3.1 task
-- [ ] C: command hierarchy + deferred registry concerns (highlight-vs-exact, malformed nested, collisions)
-- [ ] D: inline settings view in AI panel (3 groups, Up/Down, Left/Right, Enter, Esc, direct nested focus, effective value + scope, feedback)
-- [ ] E: configuration ownership (shared gev-ai ops only; C1/C2 contracts; appearance editor-owned; keyboard read-only)
-- [ ] F: interaction invariants (presentation-based confirmation preserved, one input owner)
-- [ ] G: tests (new behavior prioritized), full editor suite + ai/cli tests, CI submitted, stop at awaiting Hana E1
+- [x] C: command hierarchy + deferred registry concerns (highlight-vs-exact, malformed nested, collisions)
+  - Where: `tui/src/commands.rs` (registry, `resolve_in`/`search_in` hardening, `registry_problems`), `ai_command_enter` in `tui/src/app/ai_panel.rs`
+  - Evidence: `cargo test --lib commands::` exit 0, 15 passed (full log `/tmp/c32-c-cmd4.log`)
+- [x] D: inline settings view in AI panel (3 groups, Up/Down, Left/Right, Enter, Esc, direct nested focus, effective value + scope, feedback)
+  - Where: `tui/src/app/ai_panel.rs` (`SettingsState`, `open_settings`, `handle_settings_key`, `setting_row`, `ai_settings_lines`, render branch)
+  - Evidence: c32 panel tests below (navigation/dismissal, nested focus, real-viewport rendering incl. selection-following window)
+- [x] E: configuration ownership (shared gev-ai ops only; C1/C2 contracts; appearance editor-owned; keyboard read-only)
+  - Where: `settings_update_profile` / `settings_commit_prompt_edit` (`update_profile`), `set_editor_profile_assignment` + `set_theme_preset` in `tui/src/app/prefs.rs`, existing selectors and `toggle_compact`
+  - Evidence: c32 tests — named context/NEED persistence + captured-config retention, assignment-vs-binding, default display-only rows, prompt save/failure, theme/compact state-file persistence with no profile state created
+- [x] F: interaction invariants (presentation-based confirmation preserved, one input owner)
+  - Where: `handle_ai_key` settings branch after dropdown/form branches, `cmd_suggestions` gate, Ctrl+T disarm on settings entry and keys, `note_disclosure_presentations` in the settings render branch
+  - Evidence: c32 selector-reuse test (dropdown over settings, Esc order), settings-owns-keys assertions; no C3.1 test regressed (full editor suite green)
+- [x] G: tests (new behavior prioritized), full editor suite + ai/cli tests, CI submitted, stop at awaiting Hana E1
+  - Where: 13 new `c32_*` tests in `tui/src/app/tests.rs` + 5 new/updated `commands.rs` tests; MAP.md updated in this commit
+  - Evidence: see the G log below for per-target counts and real exit codes; CI run recorded there as submitted, not polled
 
 ## Log
+
+### Checkpoint G — verification (done; CI submitted, not polled)
+
+New tests first: 13 `c32_*` panel tests in `tui/src/app/tests.rs`
+(settings open/navigate/dismiss + ordinary chat afterwards; nested
+command focus; highlighted-suggestion-beats-exact regression;
+malformed nested paths refused locally with zero dispatches; named
+context/NEED edits persisting to the profile file with the captured
+conversation config retaining its snapshot; assignment change
+persisting through the shared state op while the live conversation
+keeps its binding, the next conversation binding the new assignment;
+assignment failure without a state file disclosed, not saved; default
+profile rows display-only with no implicit default file; theme +
+compact persisting as editor preferences creating no profile state;
+prompt edit save through `update_profile` and a refused save keeping
+the edit open with the failure disclosed; searchable keyboard
+reference pinned to real bindings/contexts; provider selector reuse
+over settings with Esc order; real inline-viewport rendering at
+80x24 and 40x10 with the window following the selection) and the
+`commands.rs` registry tests (settings hierarchy resolution,
+malformed nested refusal/discovery, collision validation, updated
+ranking expectations for the grown registry). One existing C3.1 test
+(`c31_navigation_completion_and_dismissal`) was updated only where
+the registry legitimately grew.
+
+Full runs, full output captured to files, cargo's own exit codes:
+
+- Editor (tui, `cargo test`): exit 0 — lib 676 passed / 0 failed;
+  other targets 7 + 5 + 2 + 9 + 2 passed, 0 failed
+  (`/tmp/c32-g-tui.log`). Lib count was 663 before C3.2's tests
+  (incl. the grown `commands` module tests).
+- gev-ai (`cargo test`): exit 0 — lib 328 passed / 0 failed; other
+  targets 12 + 5 + 2 + 13 + 3 + 1 passed (`/tmp/c32-g-ai.log`).
+- gev-cli: the first full run exited 101 with exactly 2 failures —
+  `update::tests::component_update_*` failing with "No space left on
+  device (os error 28)": this VM's `/tmp` is a 512 MiB tmpfs and the
+  update tests stage release archives under the temp dir; unrelated
+  to C3.2 (no update code touched). Re-run with `TMPDIR` on disk:
+  `cargo test --tests --no-fail-fast` exit 0 — bin 164 passed / 0
+  failed (the 2 included), cli_ask 11, cli_command 13, cli_delegate
+  27, cli_model 4, cli_pipes 66, cli_recovery 1, cli_setup 3
+  (`/tmp/c32-g-cli2.log`).
+- Release builds after all changes: ai, cli, tui each exit 0 with
+  zero warnings (`/tmp/c32-g-rel-*.log`) — the Checkpoint A result
+  holds for the final tree, on Linux; native Windows diagnostics
+  ride CI.
+
+CI: pushing `cli-daemon-g1` triggers `.github/workflows/test.yml`
+(the cross-platform matrix) — run reference recorded below after the
+push, status submitted / not polled. Stopping at awaiting Hana's E1.
 
 ### Checkpoint B — source assessment (done, before production changes)
 

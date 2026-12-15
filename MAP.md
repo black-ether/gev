@@ -223,7 +223,11 @@ Lib + bin.
 ```text
 tui/src/app/ai_panel.rs           editor AI panel: transcript,
                                   provider switcher, add-provider
-                                  form/presets, span-write proposals
+                                  form/presets, span-write proposals;
+                                  the inline settings view (C3.2)
+                                  is a mode of this panel, its
+                                  changes routed through gev-ai's
+                                  profile/state operations
 tui/src/app.rs                    app state / event loop (inline
     + app/ (rest)                 rendering, no alternate screen);
                                   wheel routed by the drawn pane
@@ -253,9 +257,11 @@ tui/src/commands.rs               UI-independent local
                                   AI chat input: typed ids,
                                   canonical paths + aliases,
                                   deterministic ranked search,
-                                  strict exact resolution; the
-                                  panel owns rendering, keys
-                                  and dispatch
+                                  strict exact resolution
+                                  (malformed nested paths refuse;
+                                  registry name collisions are
+                                  validated); the panel owns
+                                  rendering, keys and dispatch
 ```
 
 - Depends on: rrg (lib) and gev-ai — the only package linking

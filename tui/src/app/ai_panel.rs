@@ -8104,7 +8104,7 @@ impl Model {
     /// The shortcut rows matching the reference's
     /// current filter (case-insensitive substring
     /// over keys, action and context).
-    fn settings_shortcut_hits(&self) -> Vec<&'static Shortcut> {
+    pub(super) fn settings_shortcut_hits(&self) -> Vec<&'static Shortcut> {
         let filter = self
             .ai
             .settings
@@ -8251,25 +8251,38 @@ impl Model {
             }
             return rows;
         }
+        // The header and the feedback notice are
+        // PINNED (the C3.1 suggestion area's rule):
+        // they render first and are never windowed
+        // away. The rows below window so the
+        // SELECTED row is always in the window —
+        // a selection the user cannot see is a
+        // selection they cannot verify.
+        let mut pinned: Vec<Line<'static>> = Vec::new();
         wrapped(
-            &mut rows,
+            &mut pinned,
             "settings · ↑↓ select · ←/→ change · Enter open · Esc back to chat",
             notice_style,
             width,
         );
         if let Some(notice) = &settings.notice {
             let notice = notice.clone();
-            wrapped(&mut rows, &notice, notice_style, width);
+            wrapped(&mut pinned, &notice, notice_style, width);
         }
+        let mut body: Vec<Line<'static>> = Vec::new();
+        let mut selected_line = 0usize;
         let groups: [(&str, &[SettingId]); 3] = [
             ("AI profile", &SETTING_ROWS[0..6]),
             ("Appearance", &SETTING_ROWS[6..8]),
             ("Keyboard", &SETTING_ROWS[8..9]),
         ];
         for (title, group) in groups {
-            wrapped(&mut rows, title, muted, width);
+            wrapped(&mut body, title, muted, width);
             for id in group {
                 let index = SETTING_ROWS.iter().position(|r| r == id).unwrap_or(0);
+                if index == settings.selected {
+                    selected_line = body.len();
+                }
                 let (label, value, scope) = self.setting_row(*id);
                 let marker = if index == settings.selected { "▸" } else { " " };
                 let style = if index == settings.selected {
@@ -8278,13 +8291,23 @@ impl Model {
                     Style::default()
                 };
                 wrapped(
-                    &mut rows,
+                    &mut body,
                     &format!("{marker} {label}: {value}"),
                     style,
                     width,
                 );
-                wrapped(&mut rows, &format!("    {scope}"), muted, width);
+                wrapped(&mut body, &format!("    {scope}"), muted, width);
             }
+        }
+        let visible = self.ai.last_visible.max(1);
+        let pinned_shown = pinned.len().min(visible);
+        rows.extend(pinned.into_iter().take(pinned_shown));
+        let body_visible = visible - pinned_shown;
+        if body_visible > 0 && !body.is_empty() {
+            let start = selected_line
+                .saturating_sub(body_visible - 1)
+                .min(body.len().saturating_sub(body_visible));
+            rows.extend(body.into_iter().skip(start).take(body_visible));
         }
         rows
     }
