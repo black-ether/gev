@@ -552,3 +552,146 @@ Decisions made without guidance (corrective round):
 - Destructiveness is a generic `CommandSpec.destructive` registry flag rather than a Clear special case in the panel (the brief allowed either; recorded here and in the revised contracts).
 - The suggestion-area refusal mirror (`cmd_notice`) is worded compactly, separately from the full transcript notice, so the essential route fits the suggestion area's few rows at narrow widths; the transcript wording is unchanged.
 - One test-side correction during the round: the B2 test's Enter scenario initially ran the connection test with its own first Ctrl+T because the previous scenario's re-arm was still live — a cursor-key disarm was added between scenarios; the production behavior under test was not involved.
+
+## Independent E2 evaluation (Hana, 2026-12-15)
+
+Agent: Hana (independent targeted E2 evaluation; Ether implemented)
+Evaluated: implementation `4e639fb`, record `c861050`, E1 baseline
+`c6a37ea`, branch `cli-daemon-g1`. Scope: re-run the four E1 blocker
+reproductions plus the destructive-command ruling, exact-vs-highlighted
+precedence, and CI run 49465322807; E1 evidence reused where unchanged.
+No production changes, no C3.2/C3.3, no gevh integration, no merge.
+Evidence in Hana's folder
+`2026-12-15-muse-evaluation-c3-1-e2-slash-commands/` (37 independent
+probe tests across three legs — real key paths, counting stubs
+recording method+path including GET, TestBackend draws with
+`term_size` set as the real app does on resize; executor tests re-run
+only as a second layer).
+
+**Verdict: not-yet.** B1, B3 (as revised), the destructive ruling, and
+B2's disarming lifecycle are closed, and B2/B4 feedback is readable at
+ordinary sizes. One reproduced blocker remains: at constrained
+terminal sizes the pinned feedback's essential wording is still cut
+while a second Ctrl+T can dispatch.
+
+### Blocker (reproduced) — constrained-size charge disclosure and refusal routes are cut
+
+`ai_command_lines` caps pinned feedback at the transcript row count
+(`pinned_shown = pinned.len().min(last_visible)`) and the essential
+clause sits at the end of each wrapped line. At sizes where the panel
+renders and suggestions are active (not the documented transcript=0
+degenerate case), the charge wording / essential route falls off:
+
+- Disclosure (arm while suggestions visible, provider name `stub` —
+  the short case): full at 80×24, 40×24, 30×24, 24×24; charge wording
+  absent at 40×10 (drawn text ends "…sends one minimal chat request,
+  which"), 30×15, 24×20, 20×24 and 16×24 (even at transcript=6),
+  80×8. A second Ctrl+T still dispatched `GET /v1/models` +
+  `POST /v1/chat/completions` at 80×8, 40×10, 20×23, 16×23 and 16×10
+  with the charge disclosure never on screen. This does not meet B2's
+  "ensure the charge disclosure is visible while command suggestions
+  are active" at those sizes.
+- Refusals: all readable at 80×24/40×24, unknown/streaming already at
+  40×10; but the no-match literal-send line (body row 3) is cut at
+  transcript ≤2 including 80×10 and 40×10, the destructive refusal at
+  40×10 shows no complete route ("…auto-highlight is not enough ·
+  type"), unknown/streaming lose route parts at 30×10 and 24×15, and
+  arm+refusal together pushes the refusal out entirely at 80×10 and
+  truncates both at 40×10.
+- Fix shape: front-load/shorten the pinned wording so the charge
+  clause and the essential route land in the first rows (the
+  transcript wording need not change), and/or give pinned feedback
+  more rows. Regression draws should set `term_size`: the stock
+  `draw_text` leaves it `(0,0)`, pinning transcript=2 at every height,
+  so the corrective round's "80×24" visibility evidence was really
+  transcript=2 draws.
+- Distinguished, not counted in this blocker: heights ≤7
+  (transcript=0) render no disclosure/refusal at all yet Ctrl+T×2
+  still dispatches — the documented pre-existing degenerate case,
+  recorded here for its dispatch consequence.
+
+### Verified closed
+
+- **B1 strict resolution**: 42 malformed/partial tokens resolve
+  `None` (missing slash, repeated slashes, trailing junk, whitespace,
+  backslash/fullwidth lookalikes, partials); panel discovery shows
+  no-match for the same tokens, so search and execution agree.
+  E1 reproductions re-run: `//help`+Enter refuses (input kept,
+  unknown notice, 0 requests; Esc+Enter then sends literally);
+  live-conversation `///clear`/`//clear`/`////clear`/`//CLEAR` typed
+  and `///clear` pasted all refuse with history intact. Exact
+  case-insensitive commands still execute; alias/nested strictness
+  holds against the test registry (`//h`, `//settings/ai/need`,
+  segment-only tokens refuse).
+- **B2 disarming**: all 22 command keyboard paths disarm a pending
+  arm (Tab complete/no-match, Esc-dismiss, Enter on
+  help/clear/provider/model/unknown/destructive-refusal/
+  streaming-refusal, typing, Backspace/Delete, Left/Right/Home/End,
+  Ctrl+P, Ctrl+C, BackTab, F1, Space, arm-then-type-`/`); the second
+  Ctrl+T only re-arms, zero dispatched requests. Scrolling exemption
+  (Up/Down/PageUp/PageDown) intact as contracted. Paste does not
+  disarm — pre-existing (paste is not a key, same outside command
+  mode), non-blocking.
+- **B3 revised network contract**: the only request any local command
+  causes is the model selector's cold-cache `GET /v1/models` (warm
+  opens are cache hits, incl. `/MODEL` and `/m`+Enter); `/help`,
+  `/provider`, `/clear`, unknown-command, destructive and streaming
+  refusals record zero requests of any kind, no history entries, no
+  Question entries, and no AI turn records (log kinds exactly
+  `["session_start"]` across all commands+refusals; a control send
+  adds exactly one `turn_start` + chat POST). Streaming `/model`
+  refuses with no discovery GET.
+- **Destructive ruling**: 15 auto-highlighted-`/clear` partials
+  refuse (prefix, description-only `/reset`/`/conversation`/…,
+  substring), input and conversation kept, second Enter refuses
+  again; exact `/clear`/`/CLEAR`/pasted executes on one Enter, no
+  dialog; explicit navigation (including clamp-at-end keypress,
+  away-and-back) and Tab completion authorize; editing invalidates
+  prior authorization in all 10 probed variants (type, Backspace,
+  Delete, paste, mid-token insert, delete+retype to the same partial,
+  Tab-then-Backspace, navigate-then-type, Esc-dismiss+edit-rearm);
+  cursor-only movement, PageUp/PageDown and a Ctrl+P dropdown
+  round-trip preserve authorization (not edits); the streaming gate
+  applies to an authorized clear and the cancel path is fail-closed.
+- **Exact vs deliberately highlighted**: divergence is unreachable
+  with the production registry — every exact token's suggestion set
+  is a singleton (`search("help")=[/help]`, likewise model/provider/
+  clear, both cases; no aliases, no cross-substring), edits/Tab reset
+  the selection and navigation clamps to the only row, so Enter
+  always executes the visibly intended command on every probed path.
+- **CI/counts/scope**: run 49465322807 completed **12/12 success** at
+  exact `4e639fb` (test/lifecycle/installer ×
+  ubuntu/windows/macos-15/macos-15-intel, including the
+  `installer (macos-15)` job cancelled unexecuted in E1); no run at
+  `c861050` (`[skip ci]`). Full editor suite reproduced exit 0 — lib
+  637 (631+6 as claimed), bin 7, ai_a7a 5, golden 2, highlight 9,
+  state_cli 2, doc 0. Diff `c6a37ea..4e639fb` is 4 files (task file,
+  `ai_panel.rs`, `tests.rs`, `commands.rs`); `4e639fb..c861050` is
+  task-file-only; no Cargo/dependency, gev-ai/CLI/daemon/config/gevh
+  changes, no C3.2/C3.3 surface, not merged into main.
+
+### Non-blocking findings
+
+- The switcher dropdown's Ctrl+T arm line is a single unwrapped row:
+  charge wording cut even at 80×24 (whole only at 120×24).
+  Pre-existing and outside B2's suggestion-area contract, but the
+  same charge-visibility defect class — recommend covering it in the
+  same front-load/wrap fix.
+- Exact-first Enter is a latent trap for registry growth: once C3.2
+  adds prefix-sharing nested paths or aliases, deliberate
+  highlighting of a non-exact row would be overridden by the exact
+  command. Unreachable today and exact-first is the recorded order;
+  recommend highlighted-first-when-navigated at that point, with a
+  guard test.
+- Nested-path repeated-slash discovery (`//ai/need` substring-matches
+  a future `/settings/ai/need` in search while `resolve` refuses) and
+  malformed-spec normalization (`names()` `unwrap_or`) — C3.2 guard
+  class, unreachable in the production registry at `4e639fb`.
+- Limitations: keyless stub only (stored-auth discovery GET not
+  probed; permitted either way under the revised contract);
+  TestBackend rendering, not a real terminal.
+
+Status: awaiting Jo's acceptance of this verdict and a narrow
+corrective round for the constrained-size feedback blocker. No
+production changes, no C3.2/C3.3, no gevh integration, no merge into
+main.
