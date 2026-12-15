@@ -3,11 +3,12 @@
 - Agent: Ether
 - Started: 2026-12-15T09:00:42+00:00
 - Completed: 2026-12-15T09:27:29+00:00 (implementation + local verification; CI submitted, awaiting Hana's E1)
+- UX revision: 2026-12-15 (follow-up below) — `/help` removed, suggestion rows path-only with no header, bare `/` lists top-level commands only; revised implementation handed to Hana for C3.2 E1.
 - Baseline: `cli-daemon-g1` at `62bab71` (C3.1 closure). C1, C2, C3.1 accepted and archived.
 
 ## Outcome
 
-- Outcome: done — C3.2 implemented, verified locally, CI submitted; awaiting Hana's E1 evaluation. Not merged to main.
+- Outcome: done — C3.2 implemented, verified locally, CI submitted; awaiting Hana's E1 evaluation. Not merged to main. A focused UX-revision follow-up (Jojo's manual testing of `7ddca61`) then removed `/help`, made suggestion rows canonical-path-only with no navigation header, and made bare `/` list only top-level commands (nested commands surface under non-empty queries); settings interface and configuration behavior unchanged — the revised implementation is what goes to Hana's C3.2 E1.
 - What changed: the five Windows release warnings cleaned (separate commit); the slash-command registry grew the `/settings` hierarchy with malformed-path refusal, collision validation and the highlight-beats-exact fix; the AI panel gained an inline settings view (AI profile / Appearance / Keyboard groups) whose changes all route through the existing shared gev-ai profile/state operations and the existing selectors; the keyboard group is a searchable read-only shortcut reference.
 - How: Checkpoint A commit `c6cb3d1`; Checkpoint B assessment commit `1f8dc1e` (recorded before production changes); Checkpoints C–F commit `46deffc`; Checkpoint G (tests + MAP.md) in the close-out commit. Full cargo output captured to files throughout; every reported exit code is cargo's own.
 - Left over: cross-platform CI submitted, not polled (run reference in the G log). Native Windows release diagnostics ride that CI. Documented limitations, by design: under the built-in default profile, context policy and system-prompt extra are display-only (they live in ai.toml, which has no editor mutation operation) and NEED is fixed enabled (C2); the editor assignment write originates the existing shared `SetProfileAssignment` op from the editor for the first time (same op/transact/fold the CLI uses — no new store or mechanism).
@@ -194,6 +195,57 @@ Submit cross-platform CI and stop at awaiting Hana's E1 evaluation.
 
 Use Flowork. Keep checkpoint commits coherent and independently reviewable. Proceed without an additional planning approval round unless the source assessment reveals a material conflict with the accepted configuration contracts.
 
+## Follow-up prompt (verbatim, 2026-12-15 — UX revision)
+
+Before Hana's C3.2 E1, make the following UX adjustments based on my manual testing of `7ddca61`:
+
+- Remove `/help` from the registry and dispatch. The searchable command list itself serves as command discovery.
+- Display canonical command paths only. Remove descriptions from suggestion rows. Retain descriptions internally for search if useful.
+- Remove the navigation-instruction header from the suggestion list.
+- Typing `/` alone displays only top-level commands.
+- Nested commands appear only when the user types a relevant search query. Preserve direct discovery through queries such as `/need`, `/theme`, and `/settings/ui`.
+- Preserve ranking, navigation, completion, strict execution and destructive-command protection.
+- Update the affected tests and task contracts to reflect this deliberate UX revision.
+
+Keep the existing settings interface and configuration behavior unchanged.
+
+Commit this as a focused UX adjustment, verify the affected tests and editor suite, and hand the revised implementation to Hana for C3.2 E1.
+
+### UX revision — the rule implemented
+
+This follow-up is a deliberate UX revision: where it conflicts, it
+supersedes the C3.1-era contracts that `/help` exists and that
+suggestion rows show descriptions under a navigation header (the
+original prompt's Checkpoint C line "Preserve existing `/help`…"
+is superseded for `/help` only; `/model`, `/provider` and `/clear`
+are preserved unchanged). The settings interface and all
+configuration behavior are unchanged.
+
+- `/help` is removed entirely: no `CommandId::Help`, no registry
+  entry, no dispatch arm, no help notice. The token now takes the
+  normal unknown-command route (refused locally, input preserved).
+  The keyboard reference's `/` row no longer mentions it.
+- Suggestion rows render the canonical path only; the header line
+  is gone. `CommandSpec.description` is retained as an internal
+  search field only (rank-4 substring matching unchanged).
+- Bare-slash vs query rule, implemented in
+  `commands::search_in`: an EMPTY query (typing `/` alone) returns
+  only the top-level commands — canonical paths with a single
+  segment (`/model`, `/provider`, `/clear`, `/settings`) in
+  registry order. ANY non-empty query searches the full registry
+  with the existing ranking (exact → prefix → segment →
+  substring/description), so `/need` surfaces
+  `/settings/ai/need`, `/theme` surfaces `/settings/ui/theme`, and
+  `/settings/ui` (not itself a command) surfaces its children
+  `/settings/ui/theme` + `/settings/ui/compact` by prefix match.
+  Typing `/settings` exactly still resolves/executes `/settings`
+  itself (strict whole-token resolution unchanged); as a search
+  query it also lists its children below it, as before.
+- Preserved untouched: ranking beyond the bare-slash rule,
+  navigation, Tab completion, strict execution, malformed-path
+  refusal, destructive-command protection for `/clear`,
+  highlight-beats-exact, presentation-based confirmation.
+
 ## Checklist
 
 - [x] A: warning cleanup, separate commit, release diagnostics for gev-cli + gev-editor
@@ -218,7 +270,41 @@ Use Flowork. Keep checkpoint commits coherent and independently reviewable. Proc
   - Where: 13 new `c32_*` tests in `tui/src/app/tests.rs` + 5 new/updated `commands.rs` tests; MAP.md updated in this commit
   - Evidence: see the G log below for per-target counts and real exit codes; CI run recorded there as submitted, not polled
 
+- [x] UX revision (follow-up, 2026-12-15): `/help` removed; suggestion rows path-only, no header; bare `/` top-level only, nested commands surface under non-empty queries
+  - Where: `tui/src/commands.rs` (`CommandId::Help` + registry entry removed, bare-slash rule in `search_in`), `tui/src/app/ai_panel.rs` (Help dispatch arm removed, `ai_command_lines` header + descriptions removed, keyboard-reference `/` row)
+  - Evidence: `commands::` tests 15 passed; `c31_` panel tests 33 passed; `c32` filter 16 passed (13 c32 + 3 new `c32ux_*`: `/help` unknown-command route, bare-slash/query discovery, rendered paths-only rows at 80x24); full editor suite exit 0, lib 679 passed; editor release build exit 0, zero warnings (full logs `/tmp/c32ux-*.log`). Settings interface and configuration behavior untouched.
+
 ## Log
+
+### UX revision — focused follow-up (done; CI submitted, not polled)
+
+Implemented per the follow-up prompt above, on top of `7ddca61`,
+settings interface and configuration behavior unchanged. Tests
+updated where the revision deliberately changed behavior:
+`c31_navigation_completion_and_dismissal` (bare `/` now lists the
+4 top-level commands, clamp index 3, `/m` ranking list without
+`/help`), `c31_local_commands_make_no_chat_dispatches` (the `/help`
+block removed — the pin moved to `c32ux_help_is_an_unknown_command`),
+`c31_suggestions_render_bounded_at_small_terminal_sizes` (asserts
+NO header and NO description text; window follows selection to
+`/settings`), `c31_e1_command_keys_disarm_the_ctrl_t_arm` and
+`c31_e3_disarm_after_presentation_still_disarms` (Tab now completes
+`/mod`-style queries to `/model` instead of `/help`),
+`c31_e1_model_discovery_is_allowed_but_no_command_dispatches_chat`
+(`/help` run removed), and the `commands.rs` module tests
+(bare-slash rule replaces `empty_query_lists_everything…`,
+`/help` resolution now `None`, `/settings/ui` child discovery,
+ranking list without `/help`). No assertion was weakened: each
+changed expectation is the revised behavior the follow-up directs.
+The only warnings in the full-suite log are the two pre-existing
+test-code warnings (`tests.rs:6505` unused `home`,
+`tests.rs:7696` unneeded `mut`) that pre-date C3.2; the production
+release build is warning-free.
+
+CI: pushing `cli-daemon-g1` triggered the cross-platform workflow;
+run reference recorded at the head of this file once submitted —
+submitted, not polled. Stopping at awaiting Hana's C3.2 E1 on the
+revised implementation.
 
 ### Checkpoint G — verification (done; CI submitted, not polled)
 

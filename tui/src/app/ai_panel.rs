@@ -190,7 +190,7 @@ pub(super) const SHORTCUTS: &[Shortcut] = &[
     Shortcut { keys: "Ctrl+T", action: "test the connection (press twice to confirm)", context: "ask panel" },
     Shortcut { keys: "↑ / ↓", action: "scroll the transcript; navigate command suggestions", context: "ask panel" },
     Shortcut { keys: "Tab", action: "complete the highlighted command", context: "ask panel, command mode" },
-    Shortcut { keys: "/", action: "start a local command (try /help, /settings)", context: "ask panel" },
+    Shortcut { keys: "/", action: "start a local command (try /settings)", context: "ask panel" },
     Shortcut { keys: "Ctrl+S", action: "save", context: "section editor" },
     Shortcut { keys: "Ctrl+Z", action: "undo", context: "section editor" },
     Shortcut { keys: "Ctrl+Shift+Z / Ctrl+Y", action: "redo", context: "section editor" },
@@ -7592,19 +7592,6 @@ impl Model {
         self.ai.cmd_navigated = false;
         self.ai.cmd_completed = false;
         match id {
-            CommandId::Help => {
-                // Built from the registry itself, so
-                // the listing cannot drift from what
-                // search and resolution know.
-                let mut text = "local commands:".to_string();
-                for spec in commands::REGISTRY {
-                    text.push_str(&format!("\n{} — {}", spec.path, spec.description));
-                }
-                text.push_str(
-                    "\nstart a message with / to search them; Esc dismisses the suggestions",
-                );
-                self.ai_notice(text);
-            }
             CommandId::Model => self.ai_toggle_model_dropdown(),
             CommandId::Provider => self.ai_toggle_dropdown(),
             CommandId::Clear => {
@@ -8797,9 +8784,11 @@ impl Model {
     }
 
     /// The command suggestions' display lines
-    /// (C3.1): a header, then one row per suggestion
-    /// (` /path — description`, the highlighted row
-    /// in the dropdown's selected style), windowed
+    /// (C3.1): one row per suggestion showing the
+    /// canonical path only (C3.2 UX revision — no
+    /// header, no descriptions; descriptions stay
+    /// internal to search), the highlighted row
+    /// in the dropdown's selected style, windowed
     /// around the highlighted row and bounded by
     /// the transcript height exactly as the switcher
     /// dropdown's lines are. The no-match state is
@@ -8899,12 +8888,6 @@ impl Model {
             return rows;
         }
         let mut body: Vec<Line<'static>> = Vec::new();
-        wrapped(
-            &mut body,
-            " commands · ↑↓ select · Tab complete · Enter run · Esc dismiss",
-            muted,
-            width,
-        );
         let selected = self.ai.cmd_selected.min(hits.len() - 1);
         let mut sel_row = body.len();
         for (i, spec) in hits.iter().enumerate() {
@@ -8916,12 +8899,7 @@ impl Model {
             if i == selected {
                 sel_row = body.len();
             }
-            wrapped(
-                &mut body,
-                &format!(" {} — {}", spec.path, spec.description),
-                style,
-                width,
-            );
+            wrapped(&mut body, &format!(" {}", spec.path), style, width);
         }
         // Window the body around the selected row,
         // bounded by the rows the pinned feedback

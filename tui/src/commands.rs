@@ -27,8 +27,6 @@
 /// editor matches on this, never on the typed text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandId {
-    /// List the registered local commands.
-    Help,
     /// Open the existing model selector.
     Model,
     /// Open the existing provider selector.
@@ -65,9 +63,13 @@ pub enum CommandId {
 /// One registered command: its canonical path
 /// (with leading slash; nested paths allowed, e.g.
 /// `/settings/ai/need`), any explicit aliases
-/// (also full tokens with leading slash), and the
-/// one-line description discovery searches and
-/// the suggestion list shows.
+/// (also full tokens with leading slash), and a
+/// one-line description. The description is
+/// internal: discovery searches it, but suggestion
+/// rows display the canonical path only (C3.2 UX
+/// revision — there is no `/help` command; the
+/// searchable suggestion list itself is the
+/// command discovery surface).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandSpec {
     pub id: CommandId,
@@ -89,13 +91,6 @@ pub struct CommandSpec {
 /// settings view (C3.2) focused on a functional
 /// setting; no placeholders.
 pub static REGISTRY: &[CommandSpec] = &[
-    CommandSpec {
-        id: CommandId::Help,
-        path: "/help",
-        aliases: &[],
-        description: "list the local commands",
-        destructive: false,
-    },
     CommandSpec {
         id: CommandId::Model,
         path: "/model",
@@ -239,9 +234,7 @@ fn names(spec: &CommandSpec) -> Vec<String> {
 /// after the leading slash), or `None`:
 ///
 /// 1. exact canonical or alias match;
-/// 2. canonical or alias prefix match (the empty
-///    query prefix-matches everything, so `/`
-///    alone lists the whole registry);
+/// 2. canonical or alias prefix match;
 /// 3. nested path-segment match — a proper suffix
 ///    of the canonical path starting at a segment
 ///    boundary starts with the query (`need` and
@@ -278,7 +271,23 @@ fn rank(spec: &CommandSpec, query: &str) -> Option<u8> {
 /// a rank they keep registry order — the sort is
 /// stable and the ranking total, so the same
 /// query always yields the same list.
+///
+/// The bare-slash rule (C3.2 UX revision): an
+/// EMPTY query lists only the top-level commands
+/// (canonical paths with a single segment, e.g.
+/// `/settings`, `/model`). Nested commands surface
+/// only under a non-empty query — a final-segment
+/// query (`need`), a description keyword, or a
+/// partial canonical-path prefix (`settings/ui`)
+/// all search the full registry with the usual
+/// ranking.
 pub fn search_in<'a>(specs: &'a [CommandSpec], query: &str) -> Vec<&'a CommandSpec> {
+    if query.is_empty() {
+        return specs
+            .iter()
+            .filter(|s| !s.path[1..].contains('/'))
+            .collect();
+    }
     // A malformed query never discovers anything
     // (C3.2): a leading slash (the caller strips
     // exactly one) or an empty interior segment
@@ -348,12 +357,14 @@ mod tests {
     use super::*;
 
     /// A test-only registry with a nested path and
-    /// aliases: production registers neither until
-    /// C3.2, but the matching contract must cover
-    /// both now.
+    /// aliases: production registers neither, but
+    /// the matching contract must cover both. The
+    /// ids below are placeholders — the paths,
+    /// aliases and descriptions are what the
+    /// matching tests exercise.
     static TEST_REGISTRY: &[CommandSpec] = &[
         CommandSpec {
-            id: CommandId::Help,
+            id: CommandId::Settings,
             path: "/help",
             aliases: &["/h"],
             description: "list the local commands",
@@ -388,8 +399,8 @@ mod tests {
 
     #[test]
     fn exact_canonical_and_alias_resolution() {
-        assert_eq!(resolve_in(TEST_REGISTRY, "/help"), Some(CommandId::Help));
-        assert_eq!(resolve_in(TEST_REGISTRY, "/h"), Some(CommandId::Help));
+        assert_eq!(resolve_in(TEST_REGISTRY, "/help"), Some(CommandId::Settings));
+        assert_eq!(resolve_in(TEST_REGISTRY, "/h"), Some(CommandId::Settings));
         assert_eq!(
             resolve_in(TEST_REGISTRY, "/settings/ai/need"),
             Some(CommandId::Clear)
@@ -399,7 +410,7 @@ mod tests {
             Some(CommandId::Provider)
         );
         // Case-insensitive, but the whole token only.
-        assert_eq!(resolve_in(TEST_REGISTRY, "/HELP"), Some(CommandId::Help));
+        assert_eq!(resolve_in(TEST_REGISTRY, "/HELP"), Some(CommandId::Settings));
         assert_eq!(resolve_in(TEST_REGISTRY, "/hel"), None);
         assert_eq!(resolve_in(TEST_REGISTRY, "/need"), None);
         assert_eq!(resolve_in(TEST_REGISTRY, "/settings"), None);
@@ -427,8 +438,12 @@ mod tests {
     }
 
     #[test]
-    fn production_registry_resolves_its_four_commands() {
-        assert_eq!(resolve("/help"), Some(CommandId::Help));
+    fn production_registry_resolves_its_top_level_commands() {
+        // `/help` is NOT a command (C3.2 UX
+        // revision): the searchable suggestion list
+        // itself is the discovery surface, so the
+        // token falls to the unknown-command route.
+        assert_eq!(resolve("/help"), None);
         assert_eq!(resolve("/model"), Some(CommandId::Model));
         assert_eq!(resolve("/provider"), Some(CommandId::Provider));
         assert_eq!(resolve("/clear"), Some(CommandId::Clear));
@@ -508,7 +523,7 @@ mod tests {
     fn registry_problems_names_collisions() {
         static COLLIDING: &[CommandSpec] = &[
             CommandSpec {
-                id: CommandId::Help,
+                id: CommandId::Model,
                 path: "/help",
                 aliases: &["/settings"],
                 description: "one",
@@ -527,29 +542,15 @@ mod tests {
     }
 
     #[test]
-    fn empty_query_lists_everything_in_registry_order() {
-        assert_eq!(
-            paths(search_in(TEST_REGISTRY, "")),
-            vec!["/help", "/settings/ai/model", "/settings/ai/provider", "/settings/ai/need"]
-        );
+    fn bare_slash_lists_only_top_level_commands() {
+        // The bare-slash rule (C3.2 UX revision):
+        // `/` alone shows the depth-1 commands in
+        // registry order — nested commands surface
+        // only under a non-empty query.
+        assert_eq!(paths(search_in(TEST_REGISTRY, "")), vec!["/help"]);
         assert_eq!(
             paths(search("")),
-            vec![
-                "/help",
-                "/model",
-                "/provider",
-                "/clear",
-                "/settings",
-                "/settings/ai/profile",
-                "/settings/ai/provider",
-                "/settings/ai/model",
-                "/settings/ai/context",
-                "/settings/ai/need",
-                "/settings/ai/prompt",
-                "/settings/ui/theme",
-                "/settings/ui/compact",
-                "/settings/keyboard"
-            ]
+            vec!["/model", "/provider", "/clear", "/settings"]
         );
     }
 
@@ -650,7 +651,6 @@ mod tests {
             vec![
                 "/model",
                 "/settings/ai/model",
-                "/help",
                 "/settings/ai/prompt",
                 "/settings/ui/theme",
                 "/settings/ui/compact"
@@ -682,6 +682,15 @@ mod tests {
         assert_eq!(paths(search("ai/need")), vec!["/settings/ai/need"]);
         assert_eq!(paths(search("theme")), vec!["/settings/ui/theme"]);
         assert_eq!(paths(search("keyboard")), vec!["/settings/keyboard"]);
+        // A partial canonical-path prefix surfaces
+        // the nested children under it (C3.2 UX
+        // revision): `/settings/ui` is not itself a
+        // command, but typing it discovers theme
+        // and compact.
+        assert_eq!(
+            paths(search("settings/ui")),
+            vec!["/settings/ui/theme", "/settings/ui/compact"]
+        );
         // The bare prefix discovers the whole
         // hierarchy: /settings itself at the prefix
         // rank, then its children in registry order.

@@ -15388,7 +15388,11 @@ fn c31_navigation_completion_and_dismissal() {
     open_ai_view(&mut m, &url);
     type_text(&mut m, "/");
     let hits = m.cmd_suggestions().expect("typing / opens the suggestions");
-    assert_eq!(hits.len(), 14, "all fourteen commands listed: {hits:?}");
+    assert_eq!(
+        hits.len(),
+        4,
+        "bare / lists only the four top-level commands (C3.2 UX revision): {hits:?}"
+    );
     assert_eq!(m.ai.cmd_selected, 0);
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Down);
@@ -15399,7 +15403,7 @@ fn c31_navigation_completion_and_dismissal() {
     for _ in 0..20 {
         press(&mut m, KeyCode::Down);
     }
-    assert_eq!(m.ai.cmd_selected, 13);
+    assert_eq!(m.ai.cmd_selected, 3);
     for _ in 0..20 {
         press(&mut m, KeyCode::Up);
     }
@@ -15416,7 +15420,6 @@ fn c31_navigation_completion_and_dismissal() {
         vec![
             "/model",
             "/settings/ai/model",
-            "/help",
             "/settings/ai/prompt",
             "/settings/ui/theme",
             "/settings/ui/compact"
@@ -15464,17 +15467,6 @@ fn c31_local_commands_make_no_chat_dispatches() {
     let history_len = m.ai.session.history().len();
     assert!(history_len > 0);
 
-    // /help lists the registry, locally.
-    c31_run(&mut m, "/help");
-    assert!(m.ai.input.is_empty(), "the command consumed the input");
-    let notices = ai_notices(&m);
-    let help = notices
-        .iter()
-        .find(|n| n.contains("local commands:"))
-        .expect("the help notice");
-    for path in ["/help", "/model", "/provider", "/clear"] {
-        assert!(help.contains(path), "help lists {path}: {help}");
-    }
     assert_eq!(m.ai.session.history().len(), history_len, "no history entry");
     assert_eq!(lock_unpoisoned(&bodies).len(), 1, "no chat-completion request (the revised B3 contract: a command itself never dispatches chat)");
 
@@ -15718,8 +15710,15 @@ fn c31_suggestions_render_bounded_at_small_terminal_sizes() {
     let _ = draw_text(&mut m, 80, 24);
     let lines = draw_text(&mut m, 80, 24);
     let joined = lines.join("\n");
-    assert!(joined.contains("commands ·"), "the header is drawn:\n{joined}");
-    assert!(joined.contains("/help —"), "the first row is drawn:\n{joined}");
+    assert!(
+        !joined.contains("commands ·"),
+        "no navigation-instruction header is drawn (C3.2 UX revision):\n{joined}"
+    );
+    assert!(joined.contains("/model"), "the first row is drawn:\n{joined}");
+    assert!(
+        !joined.contains("choose the model"),
+        "rows show canonical paths only, no descriptions:\n{joined}"
+    );
     // The panel is short, so the window is bounded
     // by the transcript height and follows the
     // selection: highlighting the last command
@@ -15730,8 +15729,8 @@ fn c31_suggestions_render_bounded_at_small_terminal_sizes() {
     let lines = draw_text(&mut m, 80, 24);
     let joined = lines.join("\n");
     assert!(
-        joined.contains("/clear —"),
-        "the window followed the selection:\n{joined}"
+        joined.contains("/settings"),
+        "the window followed the selection to the last top-level row:\n{joined}"
     );
     press(&mut m, KeyCode::Up);
     press(&mut m, KeyCode::Up);
@@ -15802,7 +15801,7 @@ fn c31_e1_repeated_slashes_do_not_execute() {
         "only the control send went out"
     );
     // A doubled slash on a harmless command refuses
-    // the same way (no help listing appears).
+    // the same way (nothing executes).
     m.ai.input = "//help".to_string();
     m.ai.input_cursor = 6;
     m.ai.cmd_dismissed = false;
@@ -15810,7 +15809,7 @@ fn c31_e1_repeated_slashes_do_not_execute() {
     press(&mut m, KeyCode::Enter);
     assert!(
         !ai_notices(&m).iter().any(|n| n.contains("local commands:")),
-        "//help must not execute"
+        "//help must not execute (and /help itself is no longer a command)"
     );
     assert_eq!(m.ai.input, "//help");
 }
@@ -15823,7 +15822,7 @@ fn c31_e1_command_keys_disarm_the_ctrl_t_arm() {
     // Arm while the suggestions are visible: the
     // charge disclosure must render IN the
     // suggestion area, not hide behind it.
-    type_text(&mut m, "/he");
+    type_text(&mut m, "/mod");
     press_ctrl(&mut m, KeyCode::Char('t'));
     let _ = draw_text(&mut m, 80, 24);
     let drawn = draw_text(&mut m, 80, 24).join("\n");
@@ -15835,7 +15834,7 @@ fn c31_e1_command_keys_disarm_the_ctrl_t_arm() {
     // Ctrl+T re-arms instead of running the
     // charge-incurring test.
     press(&mut m, KeyCode::Tab);
-    assert_eq!(m.ai.input, "/help");
+    assert_eq!(m.ai.input, "/model");
     press_ctrl(&mut m, KeyCode::Char('t'));
     c31_e1_pump(&mut m);
     assert!(
@@ -15880,9 +15879,8 @@ fn c31_e1_model_discovery_is_allowed_but_no_command_dispatches_chat() {
     let (url, requests) = ai_stub_counting();
     let mut m = two_root_model();
     open_ai_view(&mut m, &url);
-    // /help, /provider and /clear make no request
-    // of any kind.
-    c31_run(&mut m, "/help");
+    // /provider and /clear make no request of any
+    // kind.
     c31_run(&mut m, "/provider");
     assert_eq!(
         m.ai.dropdown.as_ref().map(|d| d.mode),
@@ -15894,7 +15892,7 @@ fn c31_e1_model_discovery_is_allowed_but_no_command_dispatches_chat() {
     c31_e1_pump(&mut m);
     assert!(
         lock_unpoisoned(&requests).is_empty(),
-        "help/provider/clear requested nothing: {:?}",
+        "provider/clear requested nothing: {:?}",
         lock_unpoisoned(&requests)
     );
     assert!(m.ai.session.history_is_empty(), "no command entered history");
@@ -17132,7 +17130,7 @@ fn c31_e3_disarm_after_presentation_still_disarms() {
     let drawn = c31_e3_arm_in_command_mode(&mut m, 80, 24);
     assert!(c31_e2_squash(&drawn).contains("can incur a provider charge"));
     press(&mut m, KeyCode::Tab);
-    assert_eq!(m.ai.input, "/help");
+    assert_eq!(m.ai.input, "/model");
     press_ctrl(&mut m, KeyCode::Char('t'));
     c31_e1_pump(&mut m);
     assert!(
@@ -17342,6 +17340,119 @@ fn c32_malformed_nested_paths_never_execute() {
     assert!(
         lock_unpoisoned(&bodies).is_empty(),
         "no malformed path dispatched a chat request"
+    );
+}
+
+#[test]
+fn c32ux_help_is_an_unknown_command() {
+    // C3.2 UX revision: /help was removed from the
+    // registry and dispatch — the searchable
+    // suggestion list itself is command discovery.
+    // The token now takes the normal
+    // unknown-command route: refused locally, input
+    // preserved, nothing dispatched.
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["answer"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    type_text(&mut m, "/help");
+    let hits = m.cmd_suggestions().expect("command mode is active");
+    assert!(hits.is_empty(), "/help matches nothing now: {hits:?}");
+    press(&mut m, KeyCode::Enter);
+    assert_eq!(m.ai.input, "/help", "the refused input is preserved");
+    assert!(
+        ai_notices(&m).iter().any(|n| n.contains("unknown command")),
+        "/help was refused as an unknown command: {:?}",
+        ai_notices(&m)
+    );
+    assert!(
+        !ai_notices(&m).iter().any(|n| n.contains("local commands:")),
+        "no help listing is produced"
+    );
+    assert!(lock_unpoisoned(&bodies).is_empty(), "no chat dispatch");
+}
+
+#[test]
+fn c32ux_bare_slash_top_level_and_queries_surface_nested() {
+    // C3.2 UX revision: `/` alone lists only the
+    // top-level commands; nested commands surface
+    // only under a relevant non-empty query — a
+    // final segment, or a partial canonical path.
+    let url = ai_stub(vec![ai_sse(&["unused"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    let query = |m: &mut Model, text: &str| {
+        m.ai.input = text.to_string();
+        m.ai.input_cursor = text.chars().count();
+        m.ai.cmd_dismissed = false;
+        m.ai.cmd_selected = 0;
+        m.cmd_suggestions()
+            .expect("command mode")
+            .iter()
+            .map(|s| s.path)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        query(&mut m, "/"),
+        vec!["/model", "/provider", "/clear", "/settings"]
+    );
+    assert_eq!(query(&mut m, "/need"), vec!["/settings/ai/need"]);
+    assert_eq!(query(&mut m, "/theme"), vec!["/settings/ui/theme"]);
+    assert_eq!(
+        query(&mut m, "/settings/ui"),
+        vec!["/settings/ui/theme", "/settings/ui/compact"]
+    );
+    // Descriptions remain searchable internally:
+    // "retrieval" appears only in the NEED
+    // command's (undisplayed) description.
+    assert_eq!(query(&mut m, "/retrieval"), vec!["/settings/ai/need"]);
+}
+
+#[test]
+fn c32ux_suggestion_rows_show_paths_only_without_a_header() {
+    // Rendered at a real inline viewport (80x24):
+    // suggestion rows are canonical paths only —
+    // no navigation-instruction header, no
+    // description text.
+    let url = ai_stub(vec![ai_sse(&["unused"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    type_text(&mut m, "/");
+    let _ = draw_text(&mut m, 80, 24);
+    let joined = draw_text(&mut m, 80, 24).join("\n");
+    assert!(joined.contains("/model"), "a top-level row is drawn:\n{joined}");
+    assert!(
+        !joined.contains("commands ·"),
+        "no navigation header row:\n{joined}"
+    );
+    assert!(
+        !joined.contains("choose the model") && !joined.contains("open the inline settings view"),
+        "no description text in the rows:\n{joined}"
+    );
+    // The window follows the selection to the last
+    // top-level row.
+    for _ in 0..3 {
+        press(&mut m, KeyCode::Down);
+    }
+    let _ = draw_text(&mut m, 80, 24);
+    let joined = draw_text(&mut m, 80, 24).join("\n");
+    assert!(
+        joined.contains("/settings"),
+        "the selected /settings row is drawn:\n{joined}"
+    );
+    // A nested query renders the nested path only.
+    m.ai.input = "/need".to_string();
+    m.ai.input_cursor = 5;
+    m.ai.cmd_dismissed = false;
+    m.ai.cmd_selected = 0;
+    let _ = draw_text(&mut m, 80, 24);
+    let joined = draw_text(&mut m, 80, 24).join("\n");
+    assert!(
+        joined.contains("/settings/ai/need"),
+        "the nested row is drawn:\n{joined}"
+    );
+    assert!(
+        !joined.contains("NEED retrieval capability"),
+        "its description is not drawn:\n{joined}"
     );
 }
 
