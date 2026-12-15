@@ -2,7 +2,8 @@
 
 - Agent: Ether
 - Started: 2026-12-15T09:00:42+00:00
-- Completed: 2026-12-15T09:27:29+00:00 (implementation + local verification; CI submitted, awaiting Hana's E1); E2 corrective round completed 2026-12-15 (see the round log)
+- Completed: 2026-12-15T09:27:29+00:00 (implementation + local verification; CI submitted, awaiting Hana's E1); E2 corrective round completed 2026-12-15 (see the round log); closure 2026-12-16 (see the Closure section at the end of this file)
+- Status: done — accepted by Jojo 2026-12-16, closed and archived (Closure section at the end of this file). Not merged to main.
 - E1 corrective round: 2026-12-15T14:18:35+00:00 (Blockers 1–3 reproduced at `f4c391f`, fixed, full editor suite green; CI submitted, awaiting Hana's narrow E2)
 - E2 corrective round: 2026-12-15T15:34:57+00:00 (the two remaining findings reproduced at `290b799`, fixed, full editor suite green; CI submitted, awaiting Hana's verification of these two fixes only)
 - UX revision: 2026-12-15 (follow-up below) — `/help` removed, suggestion rows path-only with no header, bare `/` lists top-level commands only; revised implementation handed to Hana for C3.2 E1.
@@ -10,7 +11,8 @@
 
 ## Outcome
 
-- Outcome: done — E2 corrective round complete (the two remaining findings only); stopped for Hana's verification of these two fixes. Not merged to main. Finding 1: the settings feedback slot now gives errors precedence — a persistence failure holds it against the informational key-setup hint the same pick posts afterwards (regression reworked to the env-key-unset cell). Finding 2: Enter on the prompt row is exempt from the presentation gate as a non-mutating navigation action, so the long CJK prompt displayed at 80×24 opens its editor; all actual mutations and consequential confirmations remain gated. Reproduction `d7fa2ba` (both tests failing at `290b799`, exit 101); full editor suite exit 0, lib 686 passed.
+- Outcome: done — implemented, UX-revised at Jojo's direction, and taken through three independent evaluation rounds (E1 and E2 not-yet, each closed by a targeted corrective round; E3 accept); **ACCEPTED by Jojo 2026-12-16 at implementation revision `429cb72` following Hana's E3 accept (at `99fa5e6`); closed and archived (Closure section at the end of this file)**. Not merged to main.
+- Earlier outcome (E2 corrective round): done — E2 corrective round complete (the two remaining findings only); stopped for Hana's verification of these two fixes. Not merged to main. Finding 1: the settings feedback slot now gives errors precedence — a persistence failure holds it against the informational key-setup hint the same pick posts afterwards (regression reworked to the env-key-unset cell). Finding 2: Enter on the prompt row is exempt from the presentation gate as a non-mutating navigation action, so the long CJK prompt displayed at 80×24 opens its editor; all actual mutations and consequential confirmations remain gated. Reproduction `d7fa2ba` (both tests failing at `290b799`, exit 101); full editor suite exit 0, lib 686 passed.
 - What changed: B1 — discovery now rejects trailing-slash/empty/dot-segment queries exactly as execution does, so malformed input discovers nothing and cannot execute an auto-highlighted child. B2 — settings rendering composes by priority (selected block incl. its scope line, then feedback, then surroundings; header dropped when constrained) and ←/→/Enter mutations are gated on a presentation recorded from the actual draw (frame-buffer readback of the selected row's label+value and scope), failing closed when unpresented. B3 — panel notices mirror into the settings view's feedback while it is open, so selector persistence failures are visible on return, beside the unchanged old value.
 - How: six regression tests reproduced all three blockers at `f4c391f` (exit 101, committed first), then fixes in `tui/src/commands.rs` and `tui/src/app/ai_panel.rs`; legacy c32 tests updated only to establish real presentation before mutating, assertions unchanged.
 - Left over: Hana's narrow E2; CI submitted, not polled (run reference in the E1 corrective log). Keyboard-reference incompleteness preserved as a non-blocking observation for C3.3; theme Custom trap and other E1 observations not pursued, per scope.
@@ -1237,3 +1239,207 @@ tui + task only.
 
 **Accept, awaiting Jo's acceptance.** No production changes, no
 C3.3, no merge into main.
+
+## Closure (2026-12-16)
+
+Agent: Ether
+Closed: 2026-12-16T00:40:40+08:00
+
+### Jojo's direction (verbatim)
+
+> C3.2 is accepted at implementation revision `429cb72`,
+> following Hana's E3 accept verdict at `99fa5e6`.
+>
+> Close and archive C3.2 through Flowork.
+>
+> Preserve the implementation contracts, warning cleanup,
+> user-directed command-discovery UX revision, all three
+> evaluation rounds, corrective evidence and deferred
+> observations.
+>
+> Accept the prompt-edit classification: opening is
+> non-mutating navigation; deliberate editing followed by
+> Enter is sufficient authorization to save. No additional
+> full-value presentation gate is required.
+>
+> Record the final available CI status accurately,
+> distinguishing completed, pending and cancelled jobs.
+> Editor library suite: 686 passed.
+>
+> No further fixes, polishing, C3.3 implementation or merge
+> into main. Stop after closure.
+
+### Acceptance record
+
+- **C3.2 — inline settings interface — is ACCEPTED by Jojo
+  (2026-12-16)** at implementation revision `429cb72` on
+  `cli-daemon-g1`, following Hana's independent E3 accept
+  verdict (E3 section above, at `99fa5e6`).
+- The full record is preserved in this file: the Checkpoint B
+  source assessment and implementation contracts (recorded
+  before production changes), the checklist, the UX revision,
+  and all three evaluation rounds with their corrective
+  rounds —
+  E1 (at `f4c391f`, not-yet: B1 trailing-slash intermediate
+  paths discovering and executing an auto-highlighted child,
+  B2 settings rendering priorities and blind mutations, B3
+  selector persistence-failure feedback invisible in the
+  settings view) and its corrective round (reproduction
+  `35c11ec`, six regression tests failing at `f4c391f`; fix
+  `7988d80`);
+  E2 (at `290b799`, not-yet: B1 closed, B2's E1 cells closed,
+  with two remaining findings — the save-failure feedback
+  overwritten by the key-setup hint in the env-key-unset cell,
+  and the long CJK prompt never recording presentation so
+  Enter stayed blocked) and its corrective round
+  (reproduction `d7fa2ba`, both tests failing at `290b799`;
+  fix `429cb72`);
+  E3 (at `99fa5e6`, accept: both remaining findings closed).
+  Each corrective round reproduced its blockers with failing
+  regression tests before fixing them; those tests are
+  retained in the suite.
+- **Implementation contracts, as accepted:** settings is a
+  mode of the existing AI panel (AI profile / Appearance /
+  Keyboard groups) with the current effective value and
+  configuration scope per row; all mutations route through
+  the existing shared gev-ai operations (`update_profile`,
+  the existing provider/model selectors,
+  `AiStateOp::SetProfileAssignment`, `toggle_compact`, theme
+  preset) — no new configuration store, TOML mechanism or
+  settings framework. C1/C2 ownership holds: named-profile
+  edits affect only that profile; shared provider definitions
+  and credentials stay shared; CLI and editor assignments
+  remain independent; existing conversations retain their
+  bound profile (`bound_profile` never moves) and assignment
+  changes take effect for the next conversation; behavioral
+  edits take effect on the next turn and active turns retain
+  their captured configuration; failed persistence is never
+  represented as a saved change. Default-profile limitations
+  stand as documented: under the built-in default profile,
+  prompt and context are display-only (ai.toml, no editor op)
+  and NEED remains fixed enabled per C2. Appearance changes
+  never modify AI profiles. The keyboard group is a
+  searchable read-only reference; no rebinding (C3.3).
+- **Prompt-edit classification, accepted by Jojo as a
+  standing contract:** opening the prompt editor is
+  non-mutating navigation; deliberate editing followed by
+  Enter is sufficient authorization to save; no additional
+  full-value presentation gate is required. Hana's E3
+  classification note is preserved with it, not blocking:
+  opening the editor blind (no draw, tiny size, or after
+  resize) and then deliberately typing + Enter does persist
+  the edit, because the commit path has no presentation gate
+  — the opening exemption also removed the indirect
+  protection the commit previously had. At degenerate sizes,
+  overwriting requires the deliberate open/type/Enter
+  sequence. All row mutations and consequential confirmations
+  retain their presentation protection.
+- **Checkpoint A warning cleanup (separate commit `c6cb3d1`),
+  as accepted:** the five native-Windows release warnings
+  fixed by inspection — `HostPromptKind` unused import
+  removed, `take_step` unnecessary `mut` dropped, `send_error`
+  deferred declaration, `session_driver::session_id` deleted
+  (zero callers), `ai_dropdown_lines` scoped `#[cfg(test)]`.
+  No `allow` attributes or compiler flags; behavior preserved;
+  release builds ai/cli/tui exit 0 with zero warnings.
+- **User-directed command-discovery UX revision (`b26a8a0`),
+  as accepted:** from Jojo's manual testing of `7ddca61` —
+  `/help` removed from the registry and dispatch (the
+  searchable command list itself is the discovery surface,
+  superseding C3.1's `/help` contract); suggestion rows show
+  canonical paths only, no descriptions and no
+  navigation-instruction header (descriptions retained
+  internally for search); bare `/` lists only top-level
+  commands, and nested commands surface only under a
+  non-empty query with the existing ranking. Ranking,
+  navigation, completion, strict execution, malformed-path
+  refusal, destructive-command protection and
+  highlight-beats-exact are preserved.
+- **Presentation-based confirmation:** the standing C3.1
+  requirement was applied, not reopened — settings mutations
+  (Left/Right and gated Enter actions) execute only on a
+  presentation recorded from the actual draw (frame-buffer
+  readback of the selected row and scope), fail closed, with
+  no predictive geometry and no production test bypass; the
+  prompt-editor opening exemption above is the single
+  classified exception, and it is navigation, not a mutation.
+- **CI record:** run 49578669377 at exact `429cb72` —
+  **final status at closure (checked via `gh`): the run
+  completed; 10 of 12 jobs successful (all Windows, ubuntu
+  and macos-15-intel jobs across test/installer/lifecycle);
+  2 jobs cancelled — `test (macos-15)` and
+  `lifecycle (macos-15)`, the macOS ARM runner-availability
+  pattern; 0 jobs failed, 0 pending. The run's overall
+  conclusion field reads "failure" solely because of those
+  cancellations.** This is not 12/12 and is not recorded as
+  green without the cancellation qualification. It
+  supersedes Hana's at-recording E3 snapshot of the same run
+  (9/12 successful, `installer (macos-15)` in progress,
+  `test`/`lifecycle (macos-15)` queued) — both are recorded;
+  this paragraph is the final status. Accepted with that
+  verification limitation (the two cancelled macOS ARM jobs
+  never executed).
+- **Suite record:** complete editor library suite at
+  `429cb72` — **686 passed** (663 pre-C3.2 baseline → 676 at
+  implementation → 679 after the UX revision → 685 after the
+  E1 corrective round → 686 after the E2 corrective round);
+  full editor suite exit 0 at each stage, recorded in the
+  rounds above.
+
+### Deferred observations — preserved, not begun
+
+As recorded in the E1–E3 sections; none is acted on here and
+none blocks acceptance:
+
+- **Keyboard-reference incompleteness → C3.3 (Jojo's ruling,
+  E1 round):** the reference is non-blocking provided the
+  documented shortcuts are accurate and it does not claim
+  exhaustiveness (verified: it does not); find bar,
+  selector/form/manual-model/prompt-edit/reference-search
+  keys and Alt+PgUp/PgDn are among the missing rows.
+- **Theme Custom trap not pursued (Jojo's ruling, E1
+  round):** theme cycling traps at unavailable Custom (Left
+  from Default, Right/Enter from Matrix stay put; the
+  opposite direction works) — a pre-existing behavior of the
+  existing cycle operations, not introduced by C3.2.
+- E1 non-blocking observations, preserved: paste leaks past
+  settings/keyboard-reference key ownership into the chat
+  input (pre-existing for dropdown/form); prompt-edit
+  Ctrl+P/Ctrl+T fall through to panel operations with the
+  Ctrl+T charge warning not rendered there (second press
+  blocked fail-closed — invariant holds, feedback invisible);
+  selector/form/manual-model success feedback is
+  transcript-only and the settings notice can stay stale
+  beside the updated value row; Enter on
+  profile/context/need/theme/compact cycles +1 rather than
+  opening a selector/editor; description-rank discovery hits
+  are unexplained under path-only rows (description search is
+  deliberate); assignment/state writes drop state.toml
+  comments and reorder unknown scalars (pre-existing shared
+  state-transaction behavior; keys/values preserved);
+  registry collision validation is test-pinned only and a
+  malformed alias name is not flagged (strict resolution
+  still refuses it; production has no aliases).
+- E2 non-blocking observations, preserved: feedback
+  (including refusal) invisible at ≤2 transcript rows — the
+  selected block renders and the notice appears on enlarge;
+  the stale-presentation record is harness-only (unreachable
+  in the real app, whose event loop draws before each event);
+  a failed provider pick leaves the active-provider index on
+  the failed target, so re-picking it is a no-op; long failure
+  notices truncate mid-detail at small sizes with the
+  essential "could not save" visible.
+- Documented default-profile limitations (above) stand as
+  limitations, not new configuration regimes.
+
+### What follows
+
+- `cli-daemon-g1` is **NOT merged into main**.
+- C3.3 (keyboard customization) is not begun; it awaits
+  Jojo's own task brief. The keyboard-reference observation
+  above is preserved for it.
+- No further fixes or polishing were made in this closure;
+  production code is untouched by the closure commits.
+
+Status: **done — accepted by Jojo 2026-12-16, closed and
+archived.**
