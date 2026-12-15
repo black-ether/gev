@@ -777,17 +777,78 @@ Submit CI and stop for narrow E3 verification of this blocker only.
     the disclosure unshown at 16×10, after a shrink between presses
     (80×24 → 16×10), and in the plain panel at 20×10. Full output
     `/tmp/c31e2-repro.log`
-- [ ] Front-loaded, shortened pinned arm wording (command area +
+- [x] Front-loaded, shortened pinned arm wording (command area +
   dropdown), transcript wording unchanged
-- [ ] Second-Ctrl+T dispatch gate, evaluated at the second press's
+  - Where: `tui/src/app/ai_panel.rs` — `test_arm_essential` /
+    `test_arm_pinned` (action, then charge clause, then the
+    supplementary explanation); used by `ai_command_lines` and the
+    dropdown arm line. The transcript arm notice keeps its A6g
+    wording
+- [x] Second-Ctrl+T dispatch gate, evaluated at the second press's
   current size (resize between presses, both directions), in
   command mode, the provider/model dropdown, and the plain panel
-- [ ] Dropdown arm lines wrapped and pinned with the header
-- [ ] Compact, front-loaded refusal mirrors; no-match body order
-- [ ] Regression tests: rendered disclosure + counted requests at
+  - Where: `ai_test_connection` (the single funnel both Ctrl+T key
+    paths reach) refuses to dispatch when
+    `test_disclosure_fits` fails; the arm is KEPT and a local
+    notice says why (`does not fit this terminal size — enlarge
+    the terminal, then press Ctrl+T again`), mirrored into
+    `cmd_notice` in command mode. `test_disclosure_fits` measures
+    the essential text's wrapped rows against the active context's
+    pinned rows (suggestions: pinned first; dropdown: header +
+    pinned; plain transcript: the whole arm notice against the
+    follow window), with space from `ai_disclosure_area` —
+    derived from the current `term_size` through the draw's own
+    panel-height functions, so a resize between presses (the
+    resize handler updates `term_size` before the next key) is
+    judged at the second press's size in both directions. Wholly
+    unknown size (never initialized, no draw) keeps the legacy
+    path — impossible in the real app
+  - Evidence: `c31_e2_second_ctrl_t_cannot_dispatch_when_the_disclosure_cannot_fit`
+    (16×10, 20×10, 24×15 blocked with zero requests; the 16×24
+    invariant — dispatch exactly when the disclosure was fully
+    drawn), `c31_e2_resize_between_presses_is_judged_at_the_second_press`
+    (arm 80×24 → shrink 16×10 → blocked → regrow → dispatch; and
+    arm small → grow → dispatch),
+    `c31_e2_plain_panel_arm_is_gated_by_the_same_disclosure_rule`
+- [x] Dropdown arm lines wrapped and pinned with the header
+  - Where: `ai_dropdown_lines_and_hits` — arm lines (test and
+    removal) wrapped at `ai_panel_width` when a width is known
+    (whole single line before any draw, as before), header + arm
+    rows pinned above the windowed list rows; hit offsets are
+    computed over the final assembled rows as before
+  - Evidence: `c31_e2_dropdown_arm_line_is_wrapped_and_gated_the_same_way`
+    (whole charge clause drawn at 80×24; 40×10 blocked, zero
+    requests); the pre-existing `a6gc_delete_arm_shows_in_the_dropdown…`
+    and dropdown suites pass unmodified
+- [x] Compact, front-loaded refusal mirrors; no-match body order
+  - Where: `ai_panel.rs` — unknown mirror `Enter sends literally ·
+    unknown command · Esc dismisses`; streaming mirror `Esc
+    cancels the stream · commands unavailable while a request is
+    streaming`; destructive mirror `{path} is destructive · type
+    fully, ↑↓-select or Tab-complete, then Enter`; no-match body
+    lists the literal-send line before the Esc line; when an arm
+    and a refusal compete for the pinned rows, the arm's
+    supplementary tail yields before the refusal does.
+    Transcript wordings unchanged
+  - Evidence: `c31_e2_refusal_routes_stay_readable_at_constrained_sizes`
+    (no-match route at 80×10/40×10, unknown route at 30×10,
+    destructive routes at 40×10, streaming route at 30×10, arm +
+    refusal both drawn at 80×10)
+- [x] Regression tests: rendered disclosure + counted requests at
   40×10, 80×10, 20×24, 16×24 (and the other E2 dims), blocked =
   zero requests, permitted = exactly the test's GET+POST
-- [ ] Complete gev-editor suite, full output captured, cargo's own
+  - Evidence: the six `c31_e2_` tests draw with `term_size`
+    explicitly set to the draw size and assert the actual rendered
+    text (whitespace-squashed across wrapped rows) plus the
+    counting stub's method+endpoint record: permitted sizes
+    (80×24, 80×10, 40×10, 40×24, 20×24) record exactly
+    `["GET /v1/models", "POST /v1/chat/completions"]`; blocked
+    sizes record zero. Targeted run (`-- c31_`): exit 0, 18 passed
+- [x] Complete gev-editor suite, full output captured, cargo's own
   exit code, after `git pull --ff-only`
+  - Evidence: `cargo test --manifest-path tui/Cargo.toml` at the
+    fix revision, full output `/tmp/c31e2-full.log`, **exit 0** —
+    lib 643 passed (637 + 6 new), bin 7, ai_a7a 5, golden 2,
+    highlight 9, state_cli 2, doc-tests 0. Editor only was touched
 - [ ] Push `cli-daemon-g1` to submit CI; record the run; do not
   poll; stop at awaiting-evaluation for Hana's narrow E3

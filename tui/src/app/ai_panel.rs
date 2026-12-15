@@ -767,6 +767,31 @@ enum StoreAttempt {
 
 /// Whether a definition IS a preset provider
 /// (follow-up 4): its name or its endpoint
+/// The ESSENTIAL part of the connection-test
+/// arm line as the suggestion area and the
+/// switcher dropdown pin it (C3.1 E2 blocker):
+/// the required action first, then the charge
+/// clause — the supplementary explanation
+/// (`test_arm_pinned`) comes after, so wrapping
+/// and row-capping can only ever cut the
+/// explanation, never the action or the charge
+/// wording. The second-Ctrl+T dispatch gate
+/// (`test_disclosure_fits`) measures exactly
+/// this text.
+fn test_arm_essential(name: &str) -> String {
+    format!(" press Ctrl+T again to test {name} — can incur a provider charge")
+}
+
+/// The pinned connection-test arm line in full:
+/// the essential action + charge clause, then
+/// the supplementary explanation.
+fn test_arm_pinned(name: &str) -> String {
+    format!(
+        "{}: it sends one minimal chat request",
+        test_arm_essential(name)
+    )
+}
+
 /// matches a real preset (the Custom entry,
 /// whose endpoint is empty, never matches).
 /// Preset providers get the preset menu's
@@ -6555,6 +6580,97 @@ impl Model {
         }
     }
 
+    /// The (transcript rows, panel inner width)
+    /// the panel renders into at the CURRENT
+    /// terminal size (C3.1 E2 blocker). Derived
+    /// from `term_size` — which the resize handler
+    /// updates before the next key is handled —
+    /// through the same panel-height functions the
+    /// draw uses, so a resize between the two
+    /// Ctrl+T presses is judged at the size in
+    /// effect for the second press. `None` only
+    /// when the size is wholly unknown
+    /// (`term_size` never initialized and no draw
+    /// yet) — impossible in the real app, which
+    /// seeds `term_size` from the terminal at
+    /// startup; the legacy drawn geometry is the
+    /// fallback then.
+    /// The panel's inner width at the current
+    /// terminal size, or the last drawn width when
+    /// the size was never initialized; `None` when
+    /// neither is known (before any draw in a test
+    /// harness — the real app seeds `term_size` at
+    /// startup).
+    fn ai_panel_width(&self) -> Option<usize> {
+        if self.term_size.0 > 0 {
+            Some(
+                (self.term_size.0 as usize)
+                    .saturating_sub(if self.framed() { 2 } else { 0 }),
+            )
+        } else {
+            self.ai.rect.map(|rect| rect.width as usize)
+        }
+    }
+
+    fn ai_disclosure_area(&self) -> Option<(usize, usize)> {
+        let (tw, th) = self.term_size;
+        if tw > 0 && th > 0 {
+            let framed = if self.framed() { 2 } else { 0 };
+            let width = self.ai_panel_width()?;
+            let available = (th as usize)
+                .saturating_sub(framed)
+                .saturating_sub(usize::from(self.has_footer_row()))
+                .saturating_sub(usize::from(self.search.bar_open));
+            let panel_h = self.visible_panel_rows(available);
+            let input_h = self.ai_input_render(width).0.len();
+            // Panel inner height is the panel height
+            // minus its top border; the transcript
+            // gets what the preview and input lines
+            // leave — the draw's own arithmetic.
+            let rows = panel_h
+                .saturating_sub(1)
+                .saturating_sub(1 + input_h);
+            Some((rows, width))
+        } else {
+            self.ai
+                .rect
+                .map(|rect| (self.ai.last_visible, rect.width as usize))
+        }
+    }
+
+    /// Whether the essential charge disclosure —
+    /// the required action and the charge clause,
+    /// front-loaded in `test_arm_essential` — fits
+    /// the rendering space in effect right now
+    /// (C3.1 E2 blocker), in whichever context
+    /// would render it: pinned first in the
+    /// command suggestions, pinned under the
+    /// header in the provider/model dropdown, or
+    /// as the transcript's arm notice (whose whole
+    /// text must fit the follow window). When the
+    /// size is wholly unknown the legacy behavior
+    /// is kept (see `ai_disclosure_area`).
+    fn test_disclosure_fits(&self, name: &str) -> bool {
+        let Some((rows, width)) = self.ai_disclosure_area() else {
+            return true;
+        };
+        if rows == 0 || width == 0 {
+            return false;
+        }
+        if self.ai.dropdown.is_some() {
+            // The header row renders above the
+            // pinned disclosure in the dropdown.
+            1 + render::wrap_text(&test_arm_essential(name), width).len() <= rows
+        } else if self.cmd_suggestions().is_some() {
+            render::wrap_text(&test_arm_essential(name), width).len() <= rows
+        } else {
+            let notice = format!(
+                "testing {name} sends one minimal chat request, which can incur a provider charge — press Ctrl+T again to run it"
+            );
+            render::wrap_text(&notice, width.saturating_sub(2).max(1)).len() <= rows
+        }
+    }
+
     /// Test a provider's connection through the
     /// engine's `test_connection` (A6g step 4).
     /// The first Ctrl+T press discloses the
@@ -6564,6 +6680,13 @@ impl Model {
     /// and the report lands through the poll path
     /// — the two steps reported separately, as
     /// the operation reports them.
+    ///
+    /// The second press is GATED on the charge
+    /// disclosure actually fitting the terminal
+    /// (C3.1 E2 blocker): a confirmation the user
+    /// could not read must not dispatch. A blocked
+    /// press keeps the arm — enlarge the terminal
+    /// and press Ctrl+T again.
     fn ai_test_connection(&mut self, idx: usize) {
         let Some(provider) = self.ai.providers.get(idx).cloned() else {
             return;
@@ -6572,6 +6695,19 @@ impl Model {
             self.ai.test_arm = Some(provider.name.clone());
             self.ai_notice(format!(
                 "testing {} sends one minimal chat request, which can incur a provider charge — press Ctrl+T again to run it",
+                provider.name
+            ));
+            return;
+        }
+        if !self.test_disclosure_fits(&provider.name) {
+            if self.cmd_suggestions().is_some() {
+                self.ai.cmd_notice = Some(
+                    "test blocked: charge warning does not fit · enlarge terminal, then Ctrl+T again"
+                        .to_string(),
+                );
+            }
+            self.ai_notice(format!(
+                "cannot test {} yet: the charge warning does not fit this terminal size — enlarge the terminal, then press Ctrl+T again to run it",
                 provider.name
             ));
             return;
@@ -7208,7 +7344,15 @@ impl Model {
             let text =
                 "local commands are unavailable while a request is streaming — Esc cancels the stream first"
                     .to_string();
-            self.ai.cmd_notice = Some(text.clone());
+            // The suggestion-area mirror leads with
+            // the essential action (E2 blocker), so
+            // the route survives in the area's first
+            // rows at constrained sizes; the
+            // transcript keeps the full wording.
+            self.ai.cmd_notice = Some(
+                "Esc cancels the stream · commands unavailable while a request is streaming"
+                    .to_string(),
+            );
             self.ai_notice(text);
             return;
         }
@@ -7289,7 +7433,7 @@ impl Model {
                 // must survive wrapping in the few
                 // rows the area has.
                 self.ai.cmd_notice = Some(format!(
-                    "{} is destructive — auto-highlight is not enough · type it fully, select it with ↑↓, or Tab-complete it, then Enter",
+                    "{} is destructive · type fully, ↑↓-select or Tab-complete, then Enter",
                     spec.path
                 ));
                 self.ai_notice(text);
@@ -7299,10 +7443,9 @@ impl Model {
                     "unknown command {:?} — Esc dismisses command mode; with it dismissed, Enter sends the text as an ordinary message",
                     self.ai.input
                 );
-                self.ai.cmd_notice = Some(format!(
-                    "unknown command {:?} · Esc dismisses · Enter sends literally",
-                    self.ai.input
-                ));
+                self.ai.cmd_notice = Some(
+                    "Enter sends literally · unknown command · Esc dismisses".to_string(),
+                );
                 self.ai_notice(text);
             }
         }
@@ -7721,23 +7864,30 @@ impl Model {
         // dropdown's arm line does: the transcript
         // notice sits behind the suggestion area
         // that replaces it.
+        let visible = self.ai.last_visible.max(1);
+        let mut arm_essential_rows = 0;
         if let Some(name) = &self.ai.test_arm {
-            wrapped(
-                &mut pinned,
-                &format!(
-                    " press Ctrl+T again to test {name} — it sends one minimal chat request, which can incur a provider charge"
-                ),
-                arm_style,
-                width,
-            );
+            arm_essential_rows =
+                render::wrap_text(&test_arm_essential(name), width.max(1)).len();
+            wrapped(&mut pinned, &test_arm_pinned(name), arm_style, width);
         }
         // The latest refusal notice, visible
         // immediately while command mode is active.
         if let Some(notice) = &self.ai.cmd_notice {
             let notice = notice.clone();
-            wrapped(&mut pinned, &notice, arm_style, width);
+            let mut notice_rows: Vec<Line<'static>> = Vec::new();
+            wrapped(&mut notice_rows, &notice, arm_style, width);
+            // When the rows run out, the arm's
+            // supplementary tail yields before the
+            // refusal does (E2 blocker): the arm
+            // keeps its essential rows, its
+            // explanation tail is dropped, and the
+            // refusal renders after it.
+            if pinned.len() + notice_rows.len() > visible && pinned.len() > arm_essential_rows {
+                pinned.truncate(arm_essential_rows);
+            }
+            pinned.extend(notice_rows);
         }
-        let visible = self.ai.last_visible.max(1);
         let pinned_shown = pinned.len().min(visible);
         let body_visible = visible - pinned_shown;
         let mut rows: Vec<Line<'static>> =
@@ -7758,13 +7908,18 @@ impl Model {
                 muted,
                 width,
             );
-            wrapped(&mut body, " Esc dismisses command mode", muted, width);
+            // The literal-send route comes before
+            // the Esc line (E2 blocker): at heights
+            // where only the first body rows render,
+            // the essential way out is the one that
+            // must survive.
             wrapped(
                 &mut body,
                 " Enter then sends the text literally",
                 muted,
                 width,
             );
+            wrapped(&mut body, " Esc dismisses command mode", muted, width);
             rows.extend(body.into_iter().take(body_visible));
             return rows;
         }
@@ -7870,25 +8025,34 @@ impl Model {
         let arm_style = Style::default()
             .fg(ui.accent)
             .add_modifier(Modifier::BOLD);
+        // The arm lines are wrapped at the panel
+        // width (E2 blocker): a single unwrapped
+        // row truncates mid-clause at any ordinary
+        // width, the charge wording included. With
+        // no known width (a direct call before any
+        // draw) the line stays whole, as before.
+        let arm_width = self.ai_panel_width();
+        let push_arm = |rows: &mut Vec<(Option<usize>, Line<'static>)>, text: String| {
+            match arm_width {
+                Some(w) => {
+                    for seg in render::wrap_text(&text, w.max(1)) {
+                        rows.push((None, Line::from(Span::styled(seg, arm_style))));
+                    }
+                }
+                None => rows.push((None, Line::from(Span::styled(text, arm_style)))),
+            }
+        };
         if let Some(name) = &self.ai.remove_arm {
-            rows.push((
-                None,
-                Line::from(Span::styled(
-                    format!(" press Del again to remove {name} — this cannot be undone"),
-                    arm_style,
-                )),
-            ));
+            push_arm(
+                &mut rows,
+                format!(" press Del again to remove {name} — this cannot be undone"),
+            );
         } else if let Some(name) = &self.ai.test_arm {
-            rows.push((
-                None,
-                Line::from(Span::styled(
-                    format!(
-                        " press Ctrl+T again to test {name} — it sends one minimal chat request, which can incur a provider charge"
-                    ),
-                    arm_style,
-                )),
-            ));
+            push_arm(&mut rows, test_arm_pinned(name));
         }
+        // Header + arm lines are pinned above the
+        // windowed list rows below (E2 blocker).
+        let pinned_rows = rows.len();
         let mut status_shown = false;
         for (item_idx, item) in items.iter().enumerate() {
             if matches!(
@@ -7980,22 +8144,36 @@ impl Model {
                 ));
             }
         }
-        // Window around the selected row.
-        let total = rows.len();
+        // Window the list rows around the selected
+        // row, with the header and any arm lines
+        // PINNED above the window (E2 blocker):
+        // feedback the windowing scrolls past is
+        // feedback the user never sees, and a
+        // two-press operation's disclosure must
+        // survive navigation exactly as it does in
+        // the command suggestions.
         let visible = self.ai.last_visible.max(1);
-        let start = if total <= visible {
-            0
-        } else {
-            let sel_row = rows
-                .iter()
-                .position(|(idx, _)| *idx == Some(selected))
-                .unwrap_or(0);
-            sel_row
-                .saturating_sub(visible - 1)
-                .min(total.saturating_sub(visible))
-        };
-        let windowed: Vec<(Option<usize>, Line<'static>)> =
-            rows.into_iter().skip(start).take(visible).collect();
+        let pinned_shown = pinned_rows.min(visible);
+        let body_visible = visible - pinned_shown;
+        let split = pinned_rows.min(rows.len());
+        let (pinned, body) = rows.split_at(split);
+        let mut windowed: Vec<(Option<usize>, Line<'static>)> =
+            pinned.iter().take(pinned_shown).cloned().collect();
+        if body_visible > 0 {
+            let total = body.len();
+            let start = if total <= body_visible {
+                0
+            } else {
+                let sel_row = body
+                    .iter()
+                    .position(|(idx, _)| *idx == Some(selected))
+                    .unwrap_or(0);
+                sel_row
+                    .saturating_sub(body_visible - 1)
+                    .min(total.saturating_sub(body_visible))
+            };
+            windowed.extend(body.iter().skip(start).take(body_visible).cloned());
+        }
         let hits: Vec<(usize, DropItem)> = windowed
             .iter()
             .enumerate()

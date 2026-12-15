@@ -16020,6 +16020,7 @@ fn c31_e2_draw(m: &mut Model, w: u16, h: u16) -> Vec<String> {
 fn c31_e2_squash(lines: &[String]) -> String {
     lines
         .join(" ")
+        .replace(['│', '█', '─', '╭', '╮', '╰', '╯'], " ")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
