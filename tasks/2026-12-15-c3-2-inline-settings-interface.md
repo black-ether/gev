@@ -301,8 +301,9 @@ test-code warnings (`tests.rs:6505` unused `home`,
 `tests.rs:7696` unneeded `mut`) that pre-date C3.2; the production
 release build is warning-free.
 
-CI: pushing `cli-daemon-g1` triggered the cross-platform workflow;
-run reference recorded at the head of this file once submitted —
+CI: pushing `cli-daemon-g1` (head `b26a8a0`) triggered the
+cross-platform workflow: run 49512405747, observed queued at
+submission — https://github.com/black-ether/gev/actions/runs/49512405747 —
 submitted, not polled. Stopping at awaiting Hana's C3.2 E1 on the
 revised implementation.
 
