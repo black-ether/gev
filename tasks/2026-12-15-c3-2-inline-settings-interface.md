@@ -266,9 +266,11 @@ Full runs, full output captured to files, cargo's own exit codes:
   holds for the final tree, on Linux; native Windows diagnostics
   ride CI.
 
-CI: pushing `cli-daemon-g1` triggers `.github/workflows/test.yml`
-(the cross-platform matrix) — run reference recorded below after the
-push, status submitted / not polled. Stopping at awaiting Hana's E1.
+CI: pushing `cli-daemon-g1` (head `10da793`) triggered
+`.github/workflows/test.yml` (the cross-platform matrix): run
+49507921401, observed queued at submission —
+https://github.com/black-ether/gev/actions/runs/49507921401 —
+submitted, not polled. Stopping at awaiting Hana's E1.
 
 ### Checkpoint B — source assessment (done, before production changes)
 
