@@ -15324,7 +15324,7 @@ fn c31_e1_pump(m: &mut Model) {
 // matching tests live in `crate::commands`; these
 // tests cover the panel side: keyboard navigation,
 // completion, dismissal, local execution of each
-// registered command, zero provider requests, and
+// registered command, no chat dispatches (the revised E1/B3 network contract), and
 // the preservation of ordinary chat behavior
 // around slashes.
 
@@ -15392,13 +15392,17 @@ fn c31_navigation_completion_and_dismissal() {
 }
 
 #[test]
-fn c31_local_commands_make_zero_provider_requests() {
+fn c31_local_commands_make_no_chat_dispatches() {
     let (url, bodies) = ai_stub_recording(vec![ai_sse(&["answer"])]);
     let mut m = two_root_model();
     open_ai_view(&mut m, &url);
     // Control: one real send, so the recording
     // stub's silence afterwards is evidence, not
-    // absence of it.
+    // absence of it. The stub records chat-request
+    // bodies; the model selector's discovery GET
+    // (permitted under the revised E1/B3 network
+    // contract) is counted by method and endpoint
+    // in c31_e1_model_discovery_is_allowed_but_no_command_dispatches_chat.
     type_text(&mut m, "hello");
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
@@ -15418,7 +15422,7 @@ fn c31_local_commands_make_zero_provider_requests() {
         assert!(help.contains(path), "help lists {path}: {help}");
     }
     assert_eq!(m.ai.session.history().len(), history_len, "no history entry");
-    assert_eq!(lock_unpoisoned(&bodies).len(), 1, "no provider request");
+    assert_eq!(lock_unpoisoned(&bodies).len(), 1, "no chat-completion request (the revised B3 contract: a command itself never dispatches chat)");
 
     // /model opens the existing model selector.
     c31_run(&mut m, "/model");
@@ -15460,7 +15464,7 @@ fn c31_local_commands_make_zero_provider_requests() {
     assert_eq!(
         lock_unpoisoned(&bodies).len(),
         1,
-        "/clear made no provider request"
+        "/clear made no chat-completion request"
     );
     // No command ever entered the transcript as a
     // question.
@@ -15797,7 +15801,11 @@ fn c31_e1_command_keys_disarm_the_ctrl_t_arm() {
     );
     // Enter on a command-shaped input disarms too:
     // arm over an unknown command, refuse it with
-    // Enter, and Ctrl+T must only re-arm.
+    // Enter, and Ctrl+T must only re-arm. (A cursor
+    // key first clears the arm the Esc scenario's
+    // last Ctrl+T re-set, so the Ctrl+T below is a
+    // first press again.)
+    press(&mut m, KeyCode::Left);
     m.ai.input = "/bogus".to_string();
     m.ai.input_cursor = 6;
     m.ai.cmd_dismissed = false;
@@ -15901,8 +15909,8 @@ fn c31_e1_refusal_notices_are_visible_while_command_mode_is_active() {
     let _ = draw_text(&mut m, 40, 10);
     let lines = draw_text(&mut m, 40, 10);
     assert!(
-        lines.iter().any(|l| l.contains("sends the text literally")),
-        "the literal-send line renders whole at 40 wide: {lines:?}"
+        lines.iter().any(|l| l.contains("sends literally")),
+        "the literal-send route renders whole at 40 wide: {lines:?}"
     );
 
     // The streaming refusal is visible the same

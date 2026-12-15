@@ -50,6 +50,13 @@ pub struct CommandSpec {
     pub path: &'static str,
     pub aliases: &'static [&'static str],
     pub description: &'static str,
+    /// Whether executing the command destroys
+    /// state (E1 corrective round, Jojo's ruling):
+    /// a destructive command may not run from an
+    /// automatically highlighted partial match —
+    /// the panel requires an exact token, explicit
+    /// navigation, or Tab completion first.
+    pub destructive: bool,
 }
 
 /// The production registry, in display order.
@@ -64,34 +71,44 @@ pub static REGISTRY: &[CommandSpec] = &[
         path: "/help",
         aliases: &[],
         description: "list the local commands",
+        destructive: false,
     },
     CommandSpec {
         id: CommandId::Model,
         path: "/model",
         aliases: &[],
         description: "choose the model (opens the model selector)",
+        destructive: false,
     },
     CommandSpec {
         id: CommandId::Provider,
         path: "/provider",
         aliases: &[],
         description: "choose the provider (opens the provider selector)",
+        destructive: false,
     },
     CommandSpec {
         id: CommandId::Clear,
         path: "/clear",
         aliases: &[],
         description: "reset the conversation (history, target and profile binding)",
+        destructive: true,
     },
 ];
 
 /// A spec's matchable names, canonical path first,
-/// each without its leading slash and lowercased.
+/// each without its single leading slash and
+/// lowercased.
 fn names(spec: &CommandSpec) -> Vec<String> {
     let mut out = Vec::with_capacity(spec.aliases.len() + 1);
-    out.push(spec.path.trim_start_matches('/').to_lowercase());
+    out.push(
+        spec.path
+            .strip_prefix('/')
+            .unwrap_or(spec.path)
+            .to_lowercase(),
+    );
     for a in spec.aliases {
-        out.push(a.trim_start_matches('/').to_lowercase());
+        out.push(a.strip_prefix('/').unwrap_or(a).to_lowercase());
     }
     out
 }
@@ -160,9 +177,18 @@ pub fn search(query: &str) -> Vec<&'static CommandSpec> {
 /// path or an exact registered alias resolves
 /// (case-insensitively). A partial query never
 /// resolves — search ranks it, execution refuses
-/// it.
+/// it. Exactly one leading slash is required
+/// (E1/B1): a missing slash, or a second slash
+/// after the first, refuses — so a token search
+/// shows as no-match (`//clear`) also refuses
+/// here, and search and execution agree on
+/// malformed tokens.
 pub fn resolve_in(specs: &[CommandSpec], token: &str) -> Option<CommandId> {
-    let t = token.trim_start_matches('/').to_lowercase();
+    let rest = token.strip_prefix('/')?;
+    if rest.starts_with('/') {
+        return None;
+    }
+    let t = rest.to_lowercase();
     specs
         .iter()
         .find(|s| names(s).iter().any(|n| *n == t))
@@ -188,24 +214,28 @@ mod tests {
             path: "/help",
             aliases: &["/h"],
             description: "list the local commands",
+            destructive: false,
         },
         CommandSpec {
             id: CommandId::Model,
             path: "/settings/ai/model",
             aliases: &[],
             description: "choose the model",
+            destructive: false,
         },
         CommandSpec {
             id: CommandId::Provider,
             path: "/settings/ai/provider",
             aliases: &["/backend"],
             description: "choose the provider",
+            destructive: false,
         },
         CommandSpec {
             id: CommandId::Clear,
             path: "/settings/ai/need",
             aliases: &[],
             description: "toggle NEED retrieval",
+            destructive: false,
         },
     ];
 

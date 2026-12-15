@@ -285,6 +285,31 @@ pub struct AiPanel {
     /// edit clears it — editing re-arms command
     /// mode.
     pub(super) cmd_dismissed: bool,
+    /// The latest command-mode refusal notice
+    /// (C3.1 E1/B4): a compact mirror of the
+    /// notice `ai_notice` put in the transcript,
+    /// held here so the suggestion area — which
+    /// replaces the transcript while command mode
+    /// is active — can render it immediately
+    /// instead of the refusal landing invisibly
+    /// behind the suggestions. Cleared by any input edit, by
+    /// Tab completion, by Esc dismissal (the
+    /// transcript takes over) and by a successful
+    /// execution.
+    pub(super) cmd_notice: Option<String>,
+    /// The user explicitly navigated the command
+    /// suggestions (Up/Down) for the current input
+    /// (C3.1 E1, Jojo's destructive-command
+    /// ruling): one of the three routes that may
+    /// execute a destructive command, alongside an
+    /// exact token and Tab completion
+    /// (`cmd_completed`). Reset by any input edit.
+    pub(super) cmd_navigated: bool,
+    /// The current input was completed with Tab
+    /// for the current text (C3.1 E1, the
+    /// destructive-command ruling's completion
+    /// route). Reset by any input edit.
+    pub(super) cmd_completed: bool,
     /// The in-flight `GET /models` receiver, and the
     /// provider name it was fetched for.
     models_rx: Option<Receiver<Result<Vec<ai::ModelInfo>, String>>>,
@@ -7084,6 +7109,9 @@ impl Model {
         // and re-arms a dismissed command mode (C3.1).
         self.ai.cmd_selected = 0;
         self.ai.cmd_dismissed = false;
+        self.ai.cmd_notice = None;
+        self.ai.cmd_navigated = false;
+        self.ai.cmd_completed = false;
         self.ai.session.note_input_edited();
     }
 
@@ -7112,6 +7140,9 @@ impl Model {
         // mode (C3.1).
         self.ai.cmd_selected = 0;
         self.ai.cmd_dismissed = false;
+        self.ai.cmd_notice = None;
+        self.ai.cmd_navigated = false;
+        self.ai.cmd_completed = false;
         self.ai.session.note_input_edited();
         true
     }
@@ -7157,18 +7188,28 @@ impl Model {
     /// a highlighted suggestion or a whole-token
     /// resolution; a partial query never reaches
     /// here. Dispatch goes through the existing
-    /// operations, and a local command never reaches
-    /// the provider: no send, no history entry, no
-    /// AI turn record. While a request is streaming
+    /// operations, and a local command never itself
+    /// dispatches a chat completion: no send, no
+    /// history entry, no AI turn record (the
+    /// revised network contract, E1/B3 — network
+    /// operations belonging to the invoked
+    /// operation itself, like the model selector's
+    /// `GET /models` discovery fetch, remain that
+    /// operation's own). While a request is streaming
     /// no command executes (the input is kept) — the
     /// panel's active-turn restriction, worded as
     /// the switcher dropdown's streaming refusal is.
     fn ai_execute_command(&mut self, id: CommandId) {
         if self.ai.streaming() {
-            self.ai_notice(
+            // The refusal is mirrored into
+            // `cmd_notice` (E1/B4): the transcript
+            // notice alone would land behind the
+            // suggestion area that replaces it.
+            let text =
                 "local commands are unavailable while a request is streaming — Esc cancels the stream first"
-                    .to_string(),
-            );
+                    .to_string();
+            self.ai.cmd_notice = Some(text.clone());
+            self.ai_notice(text);
             return;
         }
         // The command consumes the input.
@@ -7176,6 +7217,9 @@ impl Model {
         self.ai.input_cursor = 0;
         self.ai.cmd_selected = 0;
         self.ai.cmd_dismissed = false;
+        self.ai.cmd_notice = None;
+        self.ai.cmd_navigated = false;
+        self.ai.cmd_completed = false;
         match id {
             CommandId::Help => {
                 // Built from the registry itself, so
@@ -7200,24 +7244,66 @@ impl Model {
     }
 
     /// Enter on a command-shaped input (C3.1):
-    /// execute the highlighted suggestion, or the
-    /// exact command the whole input names. An
+    /// execute the exact command the whole input
+    /// names, or the highlighted suggestion. An
     /// unmatched command-shaped input is refused
     /// locally with the literal-send route named —
     /// it never silently becomes a provider request,
     /// and the input is preserved.
+    ///
+    /// Destructive commands (E1 corrective round,
+    /// Jojo's ruling) execute from a partial input
+    /// only when the user explicitly navigated the
+    /// suggestions or completed with Tab: an
+    /// automatically highlighted partial match
+    /// alone is not enough. An exact destructive
+    /// command executes directly — no confirmation
+    /// dialog. Refusals are mirrored into
+    /// `cmd_notice` so they render in the
+    /// suggestion area immediately (E1/B4).
     fn ai_command_enter(&mut self) {
-        let id = self
-            .cmd_highlighted()
-            .map(|s| s.id)
-            .or_else(|| commands::resolve(&self.ai.input));
-        match id {
-            Some(id) => self.ai_execute_command(id),
+        // Route (a): an exact whole-token match
+        // always executes (B1-strict resolution:
+        // malformed tokens never reach this branch).
+        if let Some(id) = commands::resolve(&self.ai.input) {
+            self.ai_execute_command(id);
+            return;
+        }
+        match self.cmd_highlighted() {
+            Some(spec)
+                if !spec.destructive
+                    || self.ai.cmd_navigated
+                    || self.ai.cmd_completed =>
+            {
+                let id = spec.id;
+                self.ai_execute_command(id);
+            }
+            Some(spec) => {
+                let text = format!(
+                    "{} is destructive — an automatically highlighted match is not enough: type the full {}, select it with ↑↓, or complete it with Tab, then press Enter",
+                    spec.path, spec.path
+                );
+                // The suggestion-area mirror is
+                // worded compactly (E1/B4): at
+                // narrow widths its essential route
+                // must survive wrapping in the few
+                // rows the area has.
+                self.ai.cmd_notice = Some(format!(
+                    "{} is destructive — auto-highlight is not enough · type it fully, select it with ↑↓, or Tab-complete it, then Enter",
+                    spec.path
+                ));
+                self.ai_notice(text);
+            }
             None => {
-                self.ai_notice(format!(
+                let text = format!(
                     "unknown command {:?} — Esc dismisses command mode; with it dismissed, Enter sends the text as an ordinary message",
                     self.ai.input
+                );
+                self.ai.cmd_notice = Some(format!(
+                    "unknown command {:?} · Esc dismisses · Enter sends literally",
+                    self.ai.input
                 ));
+                self.ai_notice(text);
             }
         }
     }
@@ -7244,6 +7330,27 @@ impl Model {
         if self.ai.form.is_some() {
             return self.handle_form_key(key);
         }
+        // The Ctrl+T charge-confirmation lifecycle
+        // is handled BEFORE any command-specific
+        // interception (C3.1 E1/B2): a pending
+        // connection-test arm is disarmed by any
+        // key other than Ctrl+T itself and the
+        // scrolling keys (the panel's existing
+        // exemption, the keys a user presses to
+        // read the disclosure) — so the command
+        // paths below, several of which return
+        // early, cannot leave an arm live behind
+        // them, and no branch has to duplicate the
+        // disarm.
+        let ctrl_t = ctrl && matches!(key.code, KeyCode::Char('t' | 'T'));
+        if !ctrl_t
+            && !matches!(
+                key.code,
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+            )
+        {
+            self.ai.test_arm = None;
+        }
         // Local slash commands (C3.1): while the
         // suggestions are visible they own the
         // navigation and completion keys, and Esc
@@ -7260,12 +7367,20 @@ impl Model {
             match key.code {
                 KeyCode::Up => {
                     self.ai.cmd_selected = self.ai.cmd_selected.saturating_sub(1);
+                    // Explicit selection through
+                    // navigation (E1 destructive
+                    // ruling): the keypress counts
+                    // even where the highlight
+                    // clamps at the end it started
+                    // from.
+                    self.ai.cmd_navigated = true;
                     return false;
                 }
                 KeyCode::Down => {
                     let len = self.cmd_suggestions().map(|h| h.len()).unwrap_or(0);
                     self.ai.cmd_selected =
                         (self.ai.cmd_selected + 1).min(len.saturating_sub(1));
+                    self.ai.cmd_navigated = true;
                     return false;
                 }
                 KeyCode::Tab => {
@@ -7273,11 +7388,23 @@ impl Model {
                         self.ai.input = spec.path.to_string();
                         self.ai.input_cursor = self.ai.input.chars().count();
                         self.ai.cmd_selected = 0;
+                        // Canonical completion (E1
+                        // destructive ruling), and
+                        // any showing refusal is
+                        // stale for the completed
+                        // text.
+                        self.ai.cmd_completed = true;
+                        self.ai.cmd_notice = None;
                     }
                     return false;
                 }
                 KeyCode::Esc => {
                     self.ai.cmd_dismissed = true;
+                    // The transcript — refusal
+                    // notices included — is visible
+                    // again once the suggestions
+                    // hide (E1/B4).
+                    self.ai.cmd_notice = None;
                     return false;
                 }
                 _ => {}
@@ -7557,52 +7684,129 @@ impl Model {
     /// in the dropdown's selected style), windowed
     /// around the highlighted row and bounded by
     /// the transcript height exactly as the switcher
-    /// dropdown's lines are. The no-match state is a
-    /// single muted line naming the literal-send
-    /// route. No mouse hits: the suggestions are
+    /// dropdown's lines are. The no-match state is
+    /// short muted lines naming the literal-send
+    /// route; an armed Ctrl+T test's charge
+    /// disclosure and the latest refusal notice
+    /// render as their own rows on top (E1/B2/B4).
+    /// No mouse hits: the suggestions are
     /// keyboard-driven.
-    pub(super) fn ai_command_lines(&self, ui: &crate::theme::UiTheme) -> Vec<Line<'static>> {
+    pub(super) fn ai_command_lines(
+        &self,
+        ui: &crate::theme::UiTheme,
+        width: usize,
+    ) -> Vec<Line<'static>> {
         let muted = Style::default().fg(Color::DarkGray);
+        let arm_style = Style::default()
+            .fg(ui.accent)
+            .add_modifier(Modifier::BOLD);
         let selected_style = Style::default().fg(Color::Black).bg(ui.accent);
+        // Every logical line is wrapped at the
+        // panel width (E1/B4): a line the terminal
+        // truncates mid-instruction is feedback the
+        // user never receives.
+        fn wrapped(rows: &mut Vec<Line<'static>>, text: &str, style: Style, width: usize) {
+            for seg in render::wrap_text(text, width.max(1)) {
+                rows.push(Line::from(Span::styled(seg, style)));
+            }
+        }
+        // The feedback rows are PINNED (E1/B2/B4):
+        // they render first and are never windowed
+        // away by the suggestion rows below, because
+        // feedback the area's windowing scrolls past
+        // is feedback the user never sees.
+        let mut pinned: Vec<Line<'static>> = Vec::new();
+        // An armed connection test shows its charge
+        // disclosure HERE, as the switcher
+        // dropdown's arm line does: the transcript
+        // notice sits behind the suggestion area
+        // that replaces it.
+        if let Some(name) = &self.ai.test_arm {
+            wrapped(
+                &mut pinned,
+                &format!(
+                    " press Ctrl+T again to test {name} — it sends one minimal chat request, which can incur a provider charge"
+                ),
+                arm_style,
+                width,
+            );
+        }
+        // The latest refusal notice, visible
+        // immediately while command mode is active.
+        if let Some(notice) = &self.ai.cmd_notice {
+            let notice = notice.clone();
+            wrapped(&mut pinned, &notice, arm_style, width);
+        }
+        let visible = self.ai.last_visible.max(1);
+        let pinned_shown = pinned.len().min(visible);
+        let body_visible = visible - pinned_shown;
+        let mut rows: Vec<Line<'static>> =
+            pinned.into_iter().take(pinned_shown).collect();
+        if body_visible == 0 {
+            return rows;
+        }
         let hits = commands::search(&self.ai.input[1..]);
         if hits.is_empty() {
-            return vec![Line::from(Span::styled(
-                format!(
-                    " no commands match {:?} — Esc dismisses command mode; Enter then sends the text literally",
-                    self.ai.input
-                ),
+            // The no-match state as short separate
+            // lines (E1/B4): the single long line
+            // truncated at narrow widths before its
+            // literal-send half.
+            let mut body: Vec<Line<'static>> = Vec::new();
+            wrapped(
+                &mut body,
+                &format!(" no commands match {:?}", self.ai.input),
                 muted,
-            ))];
+                width,
+            );
+            wrapped(&mut body, " Esc dismisses command mode", muted, width);
+            wrapped(
+                &mut body,
+                " Enter then sends the text literally",
+                muted,
+                width,
+            );
+            rows.extend(body.into_iter().take(body_visible));
+            return rows;
         }
-        let selected = self.ai.cmd_selected.min(hits.len() - 1);
-        let mut rows: Vec<Line<'static>> = vec![Line::from(Span::styled(
-            " commands · ↑↓ select · Tab complete · Enter run · Esc dismiss".to_string(),
+        let mut body: Vec<Line<'static>> = Vec::new();
+        wrapped(
+            &mut body,
+            " commands · ↑↓ select · Tab complete · Enter run · Esc dismiss",
             muted,
-        ))];
+            width,
+        );
+        let selected = self.ai.cmd_selected.min(hits.len() - 1);
+        let mut sel_row = body.len();
         for (i, spec) in hits.iter().enumerate() {
             let style = if i == selected {
                 selected_style
             } else {
                 Style::default()
             };
-            rows.push(Line::from(Span::styled(
-                format!(" {} — {}", spec.path, spec.description),
+            if i == selected {
+                sel_row = body.len();
+            }
+            wrapped(
+                &mut body,
+                &format!(" {} — {}", spec.path, spec.description),
                 style,
-            )));
+                width,
+            );
         }
-        // Window around the selected row (row 0 is
-        // the header; the selection's row is
-        // `selected + 1`).
-        let total = rows.len();
-        let visible = self.ai.last_visible.max(1);
-        let start = if total <= visible {
+        // Window the body around the selected row,
+        // bounded by the rows the pinned feedback
+        // leaves — the same windowing the switcher
+        // dropdown applies to its full area.
+        let total = body.len();
+        let start = if total <= body_visible {
             0
         } else {
-            (selected + 1)
-                .saturating_sub(visible - 1)
-                .min(total.saturating_sub(visible))
+            sel_row
+                .saturating_sub(body_visible - 1)
+                .min(total.saturating_sub(body_visible))
         };
-        rows.into_iter().skip(start).take(visible).collect()
+        rows.extend(body.into_iter().skip(start).take(body_visible));
+        rows
     }
 
     /// Render the AI panel into `rect` (a top-bordered
@@ -8254,7 +8458,7 @@ impl Model {
         if self.cmd_suggestions().is_some() {
             self.ai.thinking_hits.clear();
             self.ai.form_hits.clear();
-            let lines = self.ai_command_lines(&ui);
+            let lines = self.ai_command_lines(&ui, width);
             frame.render_widget(
                 Paragraph::new(lines),
                 Rect::new(inner.x, inner.y, inner.width, transcript_h),
