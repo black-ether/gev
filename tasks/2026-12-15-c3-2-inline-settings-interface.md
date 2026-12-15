@@ -1155,3 +1155,85 @@ observed queued at submission —
 https://github.com/black-ether/gev/actions/runs/49578669377 —
 submitted, not polled. Stopping for Hana's verification of
 these two fixes only.
+
+## Independent E3 evaluation (Hana, 2026-12-16)
+
+Targeted evaluation of the two remaining E2 findings at record `b0fe231` / implementation `429cb72` (base `290b799`, reproduction `d7fa2ba`); E1/E2 evidence reused elsewhere. No production changes.
+
+## Verdict: accept
+
+Both remaining E2 findings are closed. This is a recommendation
+to accept C3.2, awaiting Jo's acceptance; it is not a merge.
+
+### Finding 1 closed — failure feedback survives the key-setup hint
+
+Original cell re-run (corrupted bound profile, provider pick,
+env key unset): the settings notice holds "the selection of Beta
+for profile 'work' could not be saved…" despite the key-setup
+hint posted afterwards by the same pick; the rendered 80x24 frame
+shows the failure beside `provider: Alpha`; profile
+byte-unchanged, previous effective provider retained, no saved
+claim. The transcript still carries both messages — precedence is
+settings-slot only. The held error replaces normally and does
+not stick or swallow: navigation clears precedence, a later
+informational notice then replaces it, a second failure replaces
+the first and holds, a later success replaces the held error
+with no stale frame text, recovery in the same session persists
+and cleans the frame, and exit/reopen shows no stale error. The
+executor regression now pins the env-unset cell; both
+regressions fail at `d7fa2ba` (exit 101, blocker reasons) and
+pass at `429cb72`.
+
+### Finding 2 closed — long CJK prompt editor opens at 80x24
+
+60-char CJK extra, actual inline-viewport draw at 80x24, row
+rendered with no presentation recorded (the E2 defect cell):
+Enter opens the editor holding the complete 60-char value, not
+the truncated shown value. Opening is byte-unchanged; Esc cancel
+is byte-unchanged and restores the prior chat draft; reopen is
+complete again; append + Enter commits exactly the intended
+value and the bound profile reloads it. A corrupt-profile commit
+keeps the edit open, discloses "could not save", and writes
+nothing. The exemption is Enter-on-Prompt only: blind Left/Right
+on profile/context/NEED/prompt/theme/compact and blind Enter on
+every other row mutate nothing and open no selector/editor/
+reference (state and profile byte-identical), a presenting draw
+re-enables mutation, default-profile prompt Enter still explains
+the ai.toml limitation with no editor, and Ctrl+T arm+confirm in
+settings with no presenting draw dispatched zero requests.
+
+Classification note (recorded for Jo's acceptance, not blocking):
+opening the editor blind (no draw, tiny size, or after resize)
+and then deliberately typing + Enter does persist the edit — the
+commit path has no presentation gate, so the opening exemption
+also removed the indirect protection the commit previously had.
+This is accepted under Jo's corrective ruling: opening is
+non-mutating navigation that must not require presentation of
+the entire value (gating the commit on that same presentation
+would re-block the long-CJK edit at 80x24), and the commit is
+the user's explicit edit-and-confirm in an editor displaying the
+value, with failure feedback — not a blind row mutation. At
+degenerate sizes overwriting requires the deliberate
+open/type/Enter sequence. All row mutations and consequential
+confirmations retain their presentation protection, as verified
+above. If Jo instead wants the commit itself presentation-gated,
+that is a new requirement beyond the corrective ruling, not a
+failure of it.
+
+### CI / counts / scope
+
+CI run 49578669377 head `429cb72`: at recording time 9/12 jobs
+success — all Windows, ubuntu, and macos-15-intel jobs — with
+`installer (macos-15)` in progress and `test`/`lifecycle
+(macos-15)` queued with 0 steps, no failed job; the macos-15
+queue is the same pattern as earlier runs and is the only
+unverified surface. Local full editor suite exact: lib 686
+(685 + 1 new) + 7/5/2/9/2/0, exit 0, only the two pre-existing
+test-code warnings. Targeted regressions 3 passed. Diff
+`290b799..b0fe231` is 3 files (task, ai_panel.rs, tests.rs),
+tui + task only.
+
+## Status
+
+**Accept, awaiting Jo's acceptance.** No production changes, no
+C3.3, no merge into main.
