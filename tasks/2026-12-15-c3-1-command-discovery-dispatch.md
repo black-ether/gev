@@ -200,11 +200,21 @@ Implement through Flowork and update MAP.md where appropriate.
 - [x] Registry unit tests: exact/alias resolution, prefix/substring/nested discovery, stable ranking, case-insensitivity, empty query, no-match
   - Where: `tui/src/commands.rs` `#[cfg(test)]` (test-only registry with nested `/settings/ai/need` + aliases `/h`, `/backend`)
   - Evidence: `cargo test --lib commands::` exit 0, 9 passed (full output `/tmp/c31-commands-test.log` during the run)
-- [ ] Panel integration: derived suggestion state, Up/Down/Tab/Enter/Esc handling, dismissal + literal-send route, unknown-command notice, streaming gate
-- [ ] Dispatch into existing handlers: `/help` notice, `/model` → model dropdown, `/provider` → provider dropdown, `/clear` → `clear_ai_conversation`
-- [ ] Suggestion rendering bounded/windowed by terminal space, no-match line, small-terminal safety
-- [ ] Panel tests: keyboard navigation/completion/dismissal, local execution of each command, zero provider requests, no history entries, normal/multiline/literal slash behavior, conversation reset + profile-binding preservation, small dimensions + selection clamping
-- [ ] Full gev-editor suite with full output captured and cargo's own exit code; other suites untouched (editor only)
+- [x] Panel integration: derived suggestion state, Up/Down/Tab/Enter/Esc handling, dismissal + literal-send route, unknown-command notice, streaming gate
+  - Where: `tui/src/app/ai_panel.rs` — `AiPanel::cmd_selected`/`cmd_dismissed`, `Model::cmd_shaped`/`cmd_suggestions`/`cmd_highlighted`, key interception in `handle_ai_key` (after the switcher/form overlays), edit-reset in `ai_insert`/`ai_delete`
+  - Evidence: panel tests below; one design correction during testing — the Enter interception originally made streaming Enter inert, pre-empting the dispatch gate; it now always routes to `ai_command_enter` so the gate's notice fires (contract §8 as written)
+- [x] Dispatch into existing handlers: `/help` notice, `/model` → model dropdown, `/provider` → provider dropdown, `/clear` → `clear_ai_conversation`
+  - Where: `Model::ai_execute_command` / `ai_command_enter` in `tui/src/app/ai_panel.rs`; `/help` listing built from `commands::REGISTRY`
+  - Evidence: `c31_local_commands_make_zero_provider_requests` (dropdown modes asserted for both selectors, help notice lists all four paths, clear empties history)
+- [x] Suggestion rendering bounded/windowed by terminal space, no-match line, small-terminal safety
+  - Where: `Model::ai_command_lines` + the suggestions branch in `render_ai_panel` (transcript area, same windowing as the switcher dropdown)
+  - Evidence: `c31_suggestions_render_bounded_at_small_terminal_sizes` — header/rows at 80×24, window follows selection, no panic at 40×10 / 24×6 / 16×4 with an out-of-range selection, no-match line at 40×10. Note: at terminal heights where the panel has no transcript row at all (e.g. 30×6) no panel content renders — the pre-existing degenerate case the switcher dropdown shares
+- [x] Panel tests: keyboard navigation/completion/dismissal, local execution of each command, zero provider requests, no history entries, normal/multiline/literal slash behavior, conversation reset + profile-binding preservation, small dimensions + selection clamping
+  - Where: `tui/src/app/tests.rs`, seven `c31_*` tests (navigation/completion/dismissal; zero-requests with a recording-stub control send; unknown-command refusal + literal send after Esc; streaming gate; `/clear` releasing a named profile's binding via the real open path; ordinary/multiline/literal slash sends; small-terminal rendering)
+  - Evidence: `cargo test --lib c31_` exit 0, 7 passed (after two test-side fixes: open_ai_view/DropMode paths, and draw-twice for the first-frame window height)
+- [x] Full gev-editor suite with full output captured and cargo's own exit code; other suites untouched (editor only)
+  - Where: full output captured to a file during the run; `git pull --ff-only` first — already up to date, baseline unchanged
+  - Evidence: `cargo test --manifest-path tui/Cargo.toml` exit 0 — lib 631 passed (615 baseline + 9 registry + 7 panel), bin 7, ai_a7a 5, golden 2, highlight 9, state_cli 2, doc-tests 0; no other package modified, so no other suite was run
 - [x] MAP.md updated in the module's commit
   - Where: `MAP.md` gev-editor section, `tui/src/commands.rs` entry added alongside the module
   - Evidence: same commit as the module (below)

@@ -26,6 +26,7 @@ use rrg::model::Section;
 
 use crate::ai;
 use crate::ailog;
+use crate::commands::{self, CommandId};
 use crate::model::{Node, Path, RowKind};
 
 use super::{make_live, render, Model};
@@ -269,6 +270,21 @@ pub struct AiPanel {
     pub(super) state_unreliable: Option<String>,
     /// The provider/model switcher dropdown, while open.
     pub(super) dropdown: Option<AiDropdown>,
+    /// The highlighted row of the local-command
+    /// suggestions (C3.1): an index into the current
+    /// `commands::search` result for the input,
+    /// clamped where used. Reset to 0 on every
+    /// input edit, so editing refreshes the
+    /// suggestions from the top.
+    pub(super) cmd_selected: usize,
+    /// Command mode dismissed for the current input
+    /// text (C3.1): Esc hides the suggestions
+    /// without touching the input or the
+    /// conversation, and Enter then sends the text
+    /// literally, as an ordinary message. Any input
+    /// edit clears it — editing re-arms command
+    /// mode.
+    pub(super) cmd_dismissed: bool,
     /// The in-flight `GET /models` receiver, and the
     /// provider name it was fetched for.
     models_rx: Option<Receiver<Result<Vec<ai::ModelInfo>, String>>>,
@@ -7064,6 +7080,10 @@ impl Model {
         chars.insert(at, c);
         self.ai.input = chars.into_iter().collect();
         self.ai.input_cursor = at + 1;
+        // An edit refreshes the command suggestions
+        // and re-arms a dismissed command mode (C3.1).
+        self.ai.cmd_selected = 0;
+        self.ai.cmd_dismissed = false;
         self.ai.session.note_input_edited();
     }
 
@@ -7087,8 +7107,119 @@ impl Model {
         next.extend_from_slice(&chars[at + 1..]);
         self.ai.input = next.into_iter().collect();
         self.ai.input_cursor = at;
+        // As in `ai_insert`: an edit refreshes the
+        // command suggestions and re-arms command
+        // mode (C3.1).
+        self.ai.cmd_selected = 0;
+        self.ai.cmd_dismissed = false;
         self.ai.session.note_input_edited();
         true
+    }
+
+    /// Whether the input is command-shaped (C3.1):
+    /// a single whitespace-free token beginning with
+    /// `/`. Anything else — an empty input, text not
+    /// starting with `/`, text containing whitespace
+    /// (a pasted multi-line message lands here: its
+    /// newlines already became spaces), a `/`
+    /// anywhere else — is ordinary chat text with
+    /// its existing behavior.
+    fn cmd_shaped(&self) -> bool {
+        self.ai.input.starts_with('/')
+            && !self.ai.input.chars().any(char::is_whitespace)
+    }
+
+    /// The current command suggestions, when they
+    /// should be visible: command-shaped input that
+    /// Esc has not dismissed for this text. An empty
+    /// result is the visible no-match state, not
+    /// hidden suggestions.
+    pub(super) fn cmd_suggestions(&self) -> Option<Vec<&'static commands::CommandSpec>> {
+        if !self.cmd_shaped() || self.ai.cmd_dismissed {
+            return None;
+        }
+        Some(commands::search(&self.ai.input[1..]))
+    }
+
+    /// The highlighted suggestion, its index clamped
+    /// to the current result list.
+    fn cmd_highlighted(&self) -> Option<&'static commands::CommandSpec> {
+        let hits = self.cmd_suggestions()?;
+        if hits.is_empty() {
+            return None;
+        }
+        let at = self.ai.cmd_selected.min(hits.len() - 1);
+        Some(hits[at])
+    }
+
+    /// Execute a resolved local command (C3.1). The
+    /// caller has established the command is exact —
+    /// a highlighted suggestion or a whole-token
+    /// resolution; a partial query never reaches
+    /// here. Dispatch goes through the existing
+    /// operations, and a local command never reaches
+    /// the provider: no send, no history entry, no
+    /// AI turn record. While a request is streaming
+    /// no command executes (the input is kept) — the
+    /// panel's active-turn restriction, worded as
+    /// the switcher dropdown's streaming refusal is.
+    fn ai_execute_command(&mut self, id: CommandId) {
+        if self.ai.streaming() {
+            self.ai_notice(
+                "local commands are unavailable while a request is streaming — Esc cancels the stream first"
+                    .to_string(),
+            );
+            return;
+        }
+        // The command consumes the input.
+        self.ai.input.clear();
+        self.ai.input_cursor = 0;
+        self.ai.cmd_selected = 0;
+        self.ai.cmd_dismissed = false;
+        match id {
+            CommandId::Help => {
+                // Built from the registry itself, so
+                // the listing cannot drift from what
+                // search and resolution know.
+                let mut text = "local commands:".to_string();
+                for spec in commands::REGISTRY {
+                    text.push_str(&format!("\n{} — {}", spec.path, spec.description));
+                }
+                text.push_str(
+                    "\nstart a message with / to search them; Esc dismisses the suggestions",
+                );
+                self.ai_notice(text);
+            }
+            CommandId::Model => self.ai_toggle_model_dropdown(),
+            CommandId::Provider => self.ai_toggle_dropdown(),
+            CommandId::Clear => {
+                self.clear_ai_conversation();
+                self.ai_notice("conversation cleared".to_string());
+            }
+        }
+    }
+
+    /// Enter on a command-shaped input (C3.1):
+    /// execute the highlighted suggestion, or the
+    /// exact command the whole input names. An
+    /// unmatched command-shaped input is refused
+    /// locally with the literal-send route named —
+    /// it never silently becomes a provider request,
+    /// and the input is preserved.
+    fn ai_command_enter(&mut self) {
+        let id = self
+            .cmd_highlighted()
+            .map(|s| s.id)
+            .or_else(|| commands::resolve(&self.ai.input));
+        match id {
+            Some(id) => self.ai_execute_command(id),
+            None => {
+                self.ai_notice(format!(
+                    "unknown command {:?} — Esc dismisses command mode; with it dismissed, Enter sends the text as an ordinary message",
+                    self.ai.input
+                ));
+            }
+        }
     }
 
     /// The panel owns the keys while it is open: text
@@ -7112,6 +7243,54 @@ impl Model {
         }
         if self.ai.form.is_some() {
             return self.handle_form_key(key);
+        }
+        // Local slash commands (C3.1): while the
+        // suggestions are visible they own the
+        // navigation and completion keys, and Esc
+        // dismisses them (input and conversation
+        // untouched — a second Esc, with the
+        // suggestions already hidden, keeps its
+        // usual meaning below). Enter on any
+        // command-shaped, undismissed input resolves
+        // locally and never falls through to a send;
+        // with command mode dismissed, Enter takes
+        // the ordinary path and sends the text
+        // literally.
+        if self.cmd_suggestions().is_some() {
+            match key.code {
+                KeyCode::Up => {
+                    self.ai.cmd_selected = self.ai.cmd_selected.saturating_sub(1);
+                    return false;
+                }
+                KeyCode::Down => {
+                    let len = self.cmd_suggestions().map(|h| h.len()).unwrap_or(0);
+                    self.ai.cmd_selected =
+                        (self.ai.cmd_selected + 1).min(len.saturating_sub(1));
+                    return false;
+                }
+                KeyCode::Tab => {
+                    if let Some(spec) = self.cmd_highlighted() {
+                        self.ai.input = spec.path.to_string();
+                        self.ai.input_cursor = self.ai.input.chars().count();
+                        self.ai.cmd_selected = 0;
+                    }
+                    return false;
+                }
+                KeyCode::Esc => {
+                    self.ai.cmd_dismissed = true;
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        if key.code == KeyCode::Enter && self.cmd_shaped() && !self.ai.cmd_dismissed {
+            // `ai_execute_command` owns the streaming
+            // gate: while a request is streaming the
+            // command does not execute — a local
+            // notice names the restriction and the
+            // input is kept.
+            self.ai_command_enter();
+            return false;
         }
         // Ctrl+T with the panel open but no switcher
         // (follow-up 3, manual feedback: the key did
@@ -7370,6 +7549,60 @@ impl Model {
             .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
             .sum::<usize>();
         (lines, cur_seg - win_start, col)
+    }
+
+    /// The command suggestions' display lines
+    /// (C3.1): a header, then one row per suggestion
+    /// (` /path — description`, the highlighted row
+    /// in the dropdown's selected style), windowed
+    /// around the highlighted row and bounded by
+    /// the transcript height exactly as the switcher
+    /// dropdown's lines are. The no-match state is a
+    /// single muted line naming the literal-send
+    /// route. No mouse hits: the suggestions are
+    /// keyboard-driven.
+    pub(super) fn ai_command_lines(&self, ui: &crate::theme::UiTheme) -> Vec<Line<'static>> {
+        let muted = Style::default().fg(Color::DarkGray);
+        let selected_style = Style::default().fg(Color::Black).bg(ui.accent);
+        let hits = commands::search(&self.ai.input[1..]);
+        if hits.is_empty() {
+            return vec![Line::from(Span::styled(
+                format!(
+                    " no commands match {:?} — Esc dismisses command mode; Enter then sends the text literally",
+                    self.ai.input
+                ),
+                muted,
+            ))];
+        }
+        let selected = self.ai.cmd_selected.min(hits.len() - 1);
+        let mut rows: Vec<Line<'static>> = vec![Line::from(Span::styled(
+            " commands · ↑↓ select · Tab complete · Enter run · Esc dismiss".to_string(),
+            muted,
+        ))];
+        for (i, spec) in hits.iter().enumerate() {
+            let style = if i == selected {
+                selected_style
+            } else {
+                Style::default()
+            };
+            rows.push(Line::from(Span::styled(
+                format!(" {} — {}", spec.path, spec.description),
+                style,
+            )));
+        }
+        // Window around the selected row (row 0 is
+        // the header; the selection's row is
+        // `selected + 1`).
+        let total = rows.len();
+        let visible = self.ai.last_visible.max(1);
+        let start = if total <= visible {
+            0
+        } else {
+            (selected + 1)
+                .saturating_sub(visible - 1)
+                .min(total.saturating_sub(visible))
+        };
+        rows.into_iter().skip(start).take(visible).collect()
     }
 
     /// Render the AI panel into `rect` (a top-bordered
@@ -7961,7 +8194,8 @@ impl Model {
         let transcript_bar = width > 2
             && transcript_h > 0
             && all.len() > transcript_h as usize
-            && self.ai.dropdown.is_none();
+            && self.ai.dropdown.is_none()
+            && self.cmd_suggestions().is_none();
         if transcript_bar {
             all = self.ai_transcript_lines(width - 1);
         }
@@ -7989,6 +8223,38 @@ impl Model {
                 .filter(|(off, _)| (*off as u16) < transcript_h)
                 .map(|(off, item)| (inner.y + off as u16, item))
                 .collect();
+            frame.render_widget(
+                Paragraph::new(lines),
+                Rect::new(inner.x, inner.y, inner.width, transcript_h),
+            );
+            let preview = self.ai_preview();
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    preview,
+                    Style::default().fg(Color::DarkGray),
+                ))),
+                Rect::new(inner.x, inner.y + transcript_h, inner.width, 1),
+            );
+            frame.render_widget(
+                Paragraph::new(input_lines),
+                Rect::new(inner.x, inner.y + transcript_h + 1, inner.width, input_h),
+            );
+            let cx = inner.x.saturating_add(cursor_col as u16);
+            let cy = inner.y + transcript_h + 1 + cursor_line as u16;
+            return if cx < inner.x + inner.width && cy < inner.y + inner.height {
+                Some((cx, cy))
+            } else {
+                None
+            };
+        }
+        // The command suggestions (C3.1) replace the
+        // transcript area while visible, the same way
+        // the switcher dropdown does (the preview and
+        // input lines below stay live).
+        if self.cmd_suggestions().is_some() {
+            self.ai.thinking_hits.clear();
+            self.ai.form_hits.clear();
+            let lines = self.ai_command_lines(&ui);
             frame.render_widget(
                 Paragraph::new(lines),
                 Rect::new(inner.x, inner.y, inner.width, transcript_h),

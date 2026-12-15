@@ -15228,3 +15228,387 @@ fn e1_log_ensure_failure_adds_no_credential_resolutions() {
     assert!(events.contains("[redacted]"), "redaction marked: {events}");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// ---- C3.1: local slash commands -----
+//
+// Command discovery and dispatch in the AI chat
+// input. The UI-independent registry and its
+// matching tests live in `crate::commands`; these
+// tests cover the panel side: keyboard navigation,
+// completion, dismissal, local execution of each
+// registered command, zero provider requests, and
+// the preservation of ordinary chat behavior
+// around slashes.
+
+/// Type a full command into the chat input and run
+/// it with Enter.
+fn c31_run(m: &mut Model, text: &str) {
+    type_text(m, text);
+    press(m, KeyCode::Enter);
+}
+
+#[test]
+fn c31_navigation_completion_and_dismissal() {
+    let url = ai_stub(vec![ai_sse(&["unused"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    type_text(&mut m, "/");
+    let hits = m.cmd_suggestions().expect("typing / opens the suggestions");
+    assert_eq!(hits.len(), 4, "all four commands listed: {hits:?}");
+    assert_eq!(m.ai.cmd_selected, 0);
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Down);
+    assert_eq!(m.ai.cmd_selected, 2);
+    press(&mut m, KeyCode::Up);
+    assert_eq!(m.ai.cmd_selected, 1);
+    // The selection clamps at both ends.
+    for _ in 0..10 {
+        press(&mut m, KeyCode::Down);
+    }
+    assert_eq!(m.ai.cmd_selected, 3);
+    for _ in 0..10 {
+        press(&mut m, KeyCode::Up);
+    }
+    assert_eq!(m.ai.cmd_selected, 0);
+    // Editing refreshes the suggestions: "/m"
+    // narrows to /model (prefix rank) and /help
+    // (description substring rank), selection back
+    // at the top.
+    type_text(&mut m, "m");
+    let hits = m.cmd_suggestions().expect("still in command mode");
+    assert_eq!(
+        hits.iter().map(|s| s.path).collect::<Vec<_>>(),
+        vec!["/model", "/help"]
+    );
+    assert_eq!(m.ai.cmd_selected, 0);
+    // Tab completes the highlighted canonical path.
+    press(&mut m, KeyCode::Tab);
+    assert_eq!(m.ai.input, "/model");
+    assert_eq!(m.ai.input_cursor, 6);
+    // Esc dismisses: input and conversation
+    // untouched, nothing executed, panel still open.
+    press(&mut m, KeyCode::Esc);
+    assert!(m.ai.cmd_dismissed);
+    assert!(m.cmd_suggestions().is_none());
+    assert_eq!(m.ai.input, "/model");
+    assert!(m.ai.open, "the panel stays open");
+    assert!(
+        m.ai.entries.is_empty(),
+        "dismissal executed and added nothing: {:?}",
+        m.ai.entries
+    );
+    // A second Esc keeps its existing meaning:
+    // close the panel.
+    press(&mut m, KeyCode::Esc);
+    assert!(!m.ai.open);
+}
+
+#[test]
+fn c31_local_commands_make_zero_provider_requests() {
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["answer"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    // Control: one real send, so the recording
+    // stub's silence afterwards is evidence, not
+    // absence of it.
+    type_text(&mut m, "hello");
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    assert_eq!(lock_unpoisoned(&bodies).len(), 1, "the control send went out");
+    let history_len = m.ai.session.history().len();
+    assert!(history_len > 0);
+
+    // /help lists the registry, locally.
+    c31_run(&mut m, "/help");
+    assert!(m.ai.input.is_empty(), "the command consumed the input");
+    let notices = ai_notices(&m);
+    let help = notices
+        .iter()
+        .find(|n| n.contains("local commands:"))
+        .expect("the help notice");
+    for path in ["/help", "/model", "/provider", "/clear"] {
+        assert!(help.contains(path), "help lists {path}: {help}");
+    }
+    assert_eq!(m.ai.session.history().len(), history_len, "no history entry");
+    assert_eq!(lock_unpoisoned(&bodies).len(), 1, "no provider request");
+
+    // /model opens the existing model selector.
+    c31_run(&mut m, "/model");
+    assert_eq!(
+        m.ai.dropdown.as_ref().map(|d| d.mode),
+        Some(crate::app::ai_panel::DropMode::Models),
+        "the model dropdown opened"
+    );
+    press(&mut m, KeyCode::Esc);
+    assert!(m.ai.dropdown.is_none());
+    assert_eq!(lock_unpoisoned(&bodies).len(), 1);
+
+    // /provider opens the existing provider selector.
+    c31_run(&mut m, "/provider");
+    assert_eq!(
+        m.ai.dropdown.as_ref().map(|d| d.mode),
+        Some(crate::app::ai_panel::DropMode::Providers),
+        "the provider dropdown opened"
+    );
+    press(&mut m, KeyCode::Esc);
+    assert!(m.ai.dropdown.is_none());
+    assert_eq!(m.ai.session.history().len(), history_len, "still no history entry");
+    assert_eq!(lock_unpoisoned(&bodies).len(), 1);
+
+    // /clear runs the existing conversation reset.
+    c31_run(&mut m, "/clear");
+    assert!(m.ai.session.history_is_empty(), "the history was dropped");
+    assert_eq!(
+        m.ai.entries.len(),
+        1,
+        "only the cleared notice stands: {:?}",
+        m.ai.entries
+    );
+    assert!(
+        ai_notices(&m).iter().any(|n| n == "conversation cleared"),
+        "the reset is announced: {:?}",
+        ai_notices(&m)
+    );
+    assert_eq!(
+        lock_unpoisoned(&bodies).len(),
+        1,
+        "/clear made no provider request"
+    );
+    // No command ever entered the transcript as a
+    // question.
+    assert!(
+        !m.ai.entries
+            .iter()
+            .any(|e| matches!(e, AiEntry::Question(_))),
+        "no command became a question entry"
+    );
+}
+
+#[test]
+fn c31_unknown_command_is_refused_locally_and_sent_literally_after_dismissal() {
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["answer"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    type_text(&mut m, "/bogus");
+    let hits = m.cmd_suggestions().expect("command mode is active");
+    assert!(hits.is_empty(), "the no-match state: {hits:?}");
+    press(&mut m, KeyCode::Enter);
+    assert_eq!(m.ai.input, "/bogus", "the refused command keeps its text");
+    assert!(!m.ai.streaming(), "nothing dispatched");
+    assert!(
+        lock_unpoisoned(&bodies).is_empty(),
+        "the unknown command made no provider request"
+    );
+    assert!(m.ai.session.history_is_empty());
+    assert!(
+        ai_notices(&m)
+            .iter()
+            .any(|n| n.contains("unknown command") && n.contains("/bogus")),
+        "a local notice names the refusal and the way out: {:?}",
+        ai_notices(&m)
+    );
+    // Esc dismisses command mode; Enter then sends
+    // the text literally, as an ordinary message.
+    press(&mut m, KeyCode::Esc);
+    assert!(m.cmd_suggestions().is_none(), "command mode dismissed");
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    let seen = lock_unpoisoned(&bodies);
+    assert_eq!(seen.len(), 1, "the dismissed text went out as a message");
+    assert!(
+        String::from_utf8_lossy(&seen[0]).contains("/bogus"),
+        "the literal text is on the wire"
+    );
+    drop(seen);
+    assert!(
+        m.ai.entries
+            .iter()
+            .any(|e| matches!(e, AiEntry::Question(q) if q == "/bogus")),
+        "the literal send is a normal question entry"
+    );
+}
+
+#[test]
+fn c31_commands_are_unavailable_while_streaming() {
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["answer"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    type_text(&mut m, "hello");
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.streaming(), "the send dispatched");
+    type_text(&mut m, "/clear");
+    press(&mut m, KeyCode::Enter);
+    // Refused locally: the input is kept and the
+    // in-flight conversation is untouched.
+    assert_eq!(m.ai.input, "/clear");
+    assert!(
+        ai_notices(&m)
+            .iter()
+            .any(|n| n.contains("unavailable while a request is streaming")),
+        "the active-turn restriction is named: {:?}",
+        ai_notices(&m)
+    );
+    ai_wait_idle(&mut m);
+    assert_eq!(lock_unpoisoned(&bodies).len(), 1);
+    assert!(!m.ai.session.history_is_empty(), "the turn completed normally");
+    // Idle now: the same Enter executes the command.
+    press(&mut m, KeyCode::Enter);
+    assert!(m.ai.input.is_empty(), "the command consumed the input");
+    assert!(m.ai.session.history_is_empty(), "/clear ran after the turn");
+    assert_eq!(
+        lock_unpoisoned(&bodies).len(),
+        1,
+        "the command made no provider request"
+    );
+}
+
+#[test]
+fn c31_clear_releases_the_conversation_profile_binding() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["answer"])]);
+    let toml = format!(
+        "[[providers]]\nname = \"Alpha\"\nbase_url = \"{url}\"\nmodel = \"a/1\"\napi_key_env = \"\"\n"
+    );
+    let (home, mut m, _state_path) =
+        a7f2_panel("c31-clear-binding", &toml, "profile_editor = \"work\"\n");
+    let profiles = home.config_dir().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(profiles.join("work.toml"), "provider = \"Alpha\"\n").unwrap();
+    let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
+    m.open_ai_panel();
+    // A real turn first, so the conversation has
+    // history and a taken binding to release.
+    m.ai.input = "hello".to_string();
+    m.ai.input_cursor = 5;
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    assert_eq!(lock_unpoisoned(&bodies).len(), 1);
+    assert!(!m.ai.session.history_is_empty());
+    assert_eq!(
+        m.ai.bound_profile.as_deref(),
+        Some("work"),
+        "the conversation bound to its profile at its first resolution"
+    );
+    c31_run(&mut m, "/clear");
+    assert!(m.ai.session.history_is_empty(), "/clear dropped the history");
+    assert_eq!(
+        m.ai.bound_profile, None,
+        "/clear released the binding — the C1 E2/N1 conversation lifetime"
+    );
+    assert_eq!(
+        lock_unpoisoned(&bodies).len(),
+        1,
+        "/clear made no provider request"
+    );
+    drop(m);
+    drop(home);
+}
+
+#[test]
+fn c31_ordinary_and_multiline_slash_text_still_sends() {
+    let (url, bodies) = ai_stub_recording(vec![
+        ai_sse(&["one"]),
+        ai_sse(&["two"]),
+        ai_sse(&["three"]),
+    ]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    // A slash mid-message is ordinary text.
+    type_text(&mut m, "what does a/b do?");
+    assert!(m.cmd_suggestions().is_none());
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    // A multi-word message that STARTS with a
+    // command name is not command-shaped (the space
+    // ends the token): it sends literally and does
+    // NOT clear the conversation.
+    type_text(&mut m, "/clear now please");
+    assert!(m.cmd_suggestions().is_none());
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    assert!(
+        !m.ai.session.history_is_empty(),
+        "the conversation was not cleared by the literal text"
+    );
+    // Pasted multiline text: newlines become spaces
+    // on the way in (the existing paste behavior),
+    // so a slash starting a later line is ordinary.
+    m.handle_paste("first line\n/second line");
+    assert_eq!(m.ai.input, "first line /second line");
+    assert!(m.cmd_suggestions().is_none());
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    assert_eq!(
+        lock_unpoisoned(&bodies).len(),
+        3,
+        "all three ordinary messages went out"
+    );
+    let questions: Vec<&str> = m
+        .ai
+        .entries
+        .iter()
+        .filter_map(|e| match e {
+            AiEntry::Question(q) => Some(q.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        questions,
+        vec!["what does a/b do?", "/clear now please", "first line /second line"]
+    );
+}
+
+#[test]
+fn c31_suggestions_render_bounded_at_small_terminal_sizes() {
+    let url = ai_stub(vec![ai_sse(&["unused"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    type_text(&mut m, "/");
+    // The full list renders at a normal size. (Two
+    // draws: the first establishes the transcript
+    // height the suggestion window is bounded by —
+    // the same first-frame property the switcher
+    // dropdown's windowing has.)
+    let _ = draw_text(&mut m, 80, 24);
+    let lines = draw_text(&mut m, 80, 24);
+    let joined = lines.join("\n");
+    assert!(joined.contains("commands ·"), "the header is drawn:\n{joined}");
+    assert!(joined.contains("/help —"), "the first row is drawn:\n{joined}");
+    // The panel is short, so the window is bounded
+    // by the transcript height and follows the
+    // selection: highlighting the last command
+    // brings its row into view.
+    for _ in 0..3 {
+        press(&mut m, KeyCode::Down);
+    }
+    let lines = draw_text(&mut m, 80, 24);
+    let joined = lines.join("\n");
+    assert!(
+        joined.contains("/clear —"),
+        "the window followed the selection:\n{joined}"
+    );
+    press(&mut m, KeyCode::Up);
+    press(&mut m, KeyCode::Up);
+    press(&mut m, KeyCode::Up);
+    // An out-of-range selection clamps instead of
+    // panicking, and tiny terminals still draw.
+    m.ai.cmd_selected = 99;
+    for (w, h) in [(40, 10), (24, 6), (16, 4)] {
+        let lines = draw_text(&mut m, w, h);
+        assert_eq!(lines.len(), h as usize);
+    }
+    // The no-match line renders at a small size too
+    // (one with a transcript row to hold it — at
+    // heights where the panel has no transcript row
+    // at all, no panel content renders, the
+    // pre-existing degenerate case the switcher
+    // dropdown shares).
+    type_text(&mut m, "zzz");
+    let _ = draw_text(&mut m, 40, 10);
+    let lines = draw_text(&mut m, 40, 10);
+    assert!(
+        lines.join("\n").contains("no commands match"),
+        "the no-match state is displayed"
+    );
+}
+
