@@ -340,7 +340,7 @@ impl ConnectionReport {
 /// model-discovery fetch ([`list_models`]'s own
 /// implementation) and one minimal chat
 /// completion through the real request path
-/// ([`spawn_request`] over [`build_request_body`]'s
+/// ([`spawn_request`] over [`build_request_body`](crate::client::build_request_body)'s
 /// body). It is an engine operation beside
 /// `list_models`, deliberately **not** a Session
 /// method: no conversation is created, nothing
@@ -359,7 +359,7 @@ impl ConnectionReport {
 ///
 /// Key discipline (the E4 rules, preserved): the
 /// caller resolves the key through the A6d/A6e
-/// resolution path ([`resolve_provider_key_live`])
+/// resolution path ([`resolve_provider_key_live`](crate::client::resolve_provider_key_live))
 /// — which is where stored credentials are
 /// origin-bound and non-HTTPS destinations
 /// refused — and hands the resolved value in,
