@@ -38,7 +38,7 @@
 - [x] C1: effective bindings, overrides and context-aware conflict
       validation; physical-key checks reconciled with configurable
       actions.
-- [ ] C2: shortcut grid capture, conflict notices, alias cycling,
+- [x] C2: shortcut grid capture, conflict notices, alias cycling,
       mouse double-click, reserved explanations, input isolation.
 - [ ] C3: persistence in editor-owned state.toml, malformed override
       handling, failure notices, individual/all reset.
@@ -67,6 +67,22 @@
   exit 0 — lib 724, bin 7, ai_a7a 5, golden 2, highlight 9, state_cli
   2 passed, 0 failed/ignored (2 pre-existing warnings); log
   `c1-test.log`.
+- C2 (shortcut grid interaction): `tui/src/app/shortcut_grid.rs`
+  extended with overlay capture state (`Press key…` on the selected
+  tile, notice row identifying the action/binding being replaced),
+  Enter/double-click capture, Esc cancel, Tab/BackTab binding-alias
+  cycling (capture and normal selection with compact notice), conflict
+  rejection keeping capture active and displaying the conflicting
+  action/context, unsupported-key and key-repeat handling, reserved
+  tile explanations, mouse suppression during capture, effective-keymap
+  refresh after assignment, and a compact footer. Model key routing in
+  `tui/src/app.rs` now delegates to the grid handler; C3.1/C3.2/C3.3B
+  isolation test updated for Enter starting capture. Focused tests
+  `c33c_c2_...` cover capture/cancel/conflict/immediate display,
+  double-click/alias/repeat/unsupported/resize, and draft/session
+  isolation. Full suite exit 0 — lib 727, bin 7, ai_a7a 5, golden 2,
+  highlight 9, state_cli 2 passed, 0 failed/ignored (2 pre-existing
+  warnings); log `c2-test.log`.
 - C3 persistence decision (recorded before implementation): extend the
   existing editor-owned `state.toml` viewer section
   (`tui/src/state.rs` `ViewerState`/`StateOp`) with an optional

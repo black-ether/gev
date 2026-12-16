@@ -18628,7 +18628,6 @@ fn c33b_overlay_isolates_input_from_underlying_view_and_panel() {
         KeyCode::Char('t'),
         KeyCode::Char('a'),
         KeyCode::Char('/'),
-        KeyCode::Enter,
         KeyCode::Delete,
     ] {
         let quit = m.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
@@ -18668,9 +18667,12 @@ fn c33b_overlay_isolates_input_from_underlying_view_and_panel() {
     let input_before = m.ai.input.clone();
     let settings_selected = c32_settings(&m).selected;
     type_text(&mut m, "xyz");
-    press(&mut m, KeyCode::Enter);
     assert_eq!(m.ai.input, input_before, "chat input untouched by overlay keys");
     assert_eq!(c32_settings(&m).selected, settings_selected, "settings untouched");
+    press(&mut m, KeyCode::Enter);
+    assert_eq!(m.ai.input, input_before, "Enter capture did not leak into chat input");
+    press(&mut m, KeyCode::Esc);
+    assert!(m.shortcut_grid.is_some(), "Esc cancelled capture only");
     press(&mut m, KeyCode::Esc);
     assert!(m.shortcut_grid.is_none());
     assert!(m.ai.settings.is_some());
@@ -19323,4 +19325,294 @@ fn c33c_c1_effective_keymap_drives_view_edit_and_ask_dispatch() {
         ),
         Some(ActionId::AskScrollUp)
     );
+}
+
+
+fn c33c_overlay_tile_index(m: &Model, label: &str, context: &str) -> Option<usize> {
+    let mut flat = 0usize;
+    for group in c33b_overlay(m).groups() {
+        for tile in &group.tiles {
+            if tile.label == label && tile.context == context {
+                return Some(flat);
+            }
+            flat += 1;
+        }
+    }
+    None
+}
+
+fn c33c_state_path(m: &mut Model, tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "gev-c33c-{tag}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.toml");
+    m.attach_state(Some(path.clone()), PersistedState::default(), false);
+    (dir, path)
+}
+
+fn c33c_open_grid(m: &mut Model) {
+    let _ = c31_e3_draw(m, 80, 24);
+    press_question(m);
+    assert!(m.shortcut_grid.is_some());
+    let _ = c31_e3_draw(m, 80, 24);
+}
+
+fn c33c_select_tile(m: &mut Model, label: &str, context: &str) -> usize {
+    let idx = c33c_overlay_tile_index(m, label, context)
+        .unwrap_or_else(|| panic!("tile {label:?} ({context}) exists"));
+    m.shortcut_grid.as_mut().unwrap().select_for_test(idx);
+    let _ = c31_e3_draw(m, 80, 24);
+    idx
+}
+
+#[test]
+fn c33c_c2_capture_assignment_cancel_conflict_and_immediate_agreement() {
+    use crate::keybindings::{ActionId, Context, InputKey};
+    let mut m = two_root_model();
+    let (dir, _path) = c33c_state_path(&mut m, "capture");
+    c33c_open_grid(&mut m);
+    c33c_select_tile(&mut m, "cycle the theme preset", "code view");
+    // Enter starts capture; the tile shows the compact Press key… hint.
+    press(&mut m, KeyCode::Enter);
+    assert!(c33b_overlay(&m).capture_active(), "Enter starts capture");
+    let drawn = c31_e3_draw(&mut m, 80, 24);
+    let flat = c31_e2_squash(&drawn);
+    assert!(flat.contains("Press key…"), "capture indicator drawn: {flat}");
+    assert!(
+        c33b_overlay(&m).notice_text().unwrap_or("").contains("replacing t"),
+        "notice identifies the binding being replaced"
+    );
+    // Esc cancels capture without changing anything; grid stays open.
+    press(&mut m, KeyCode::Esc);
+    assert!(m.shortcut_grid.is_some(), "Esc cancels capture, does not close grid");
+    assert!(!c33b_overlay(&m).capture_active());
+    assert_eq!(
+        m.keybindings.resolve(Context::CodeView, &InputKey::new(
+            crate::keybindings::Key::Char('t'), crate::keybindings::Modifiers::NONE
+        )),
+        Some(ActionId::ViewCycleTheme),
+        "cancelled capture leaves the binding unchanged"
+    );
+    // Valid assignment applies immediately and agrees with the grid.
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Char('z'));
+    assert!(!c33b_overlay(&m).capture_active());
+    assert_eq!(
+        m.keybindings.resolve(Context::CodeView, &InputKey::new(
+            crate::keybindings::Key::Char('z'), crate::keybindings::Modifiers::NONE
+        )),
+        Some(ActionId::ViewCycleTheme)
+    );
+    assert_eq!(
+        m.keybindings.resolve(Context::CodeView, &InputKey::new(
+            crate::keybindings::Key::Char('t'), crate::keybindings::Modifiers::NONE
+        )),
+        None,
+        "replaced default removed"
+    );
+    let tile = c33b_overlay(&m)
+        .groups()
+        .iter()
+        .flat_map(|g| g.tiles.iter())
+        .find(|t| t.label == "cycle the theme preset")
+        .unwrap();
+    assert_eq!(tile.keys, "z", "displayed binding updated immediately");
+    let flat = c31_e2_squash(&c31_e3_draw(&mut m, 80, 24));
+    assert!(flat.contains("z · code view"), "drawn grid shows new key: {flat}");
+    // Conflict is rejected, stays in capture, names action and context,
+    // and another key can be tried without reopening the editor.
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Char('m'));
+    assert!(c33b_overlay(&m).capture_active(), "capture survives rejection");
+    let notice = c33b_overlay(&m).notice_text().unwrap_or("").to_string();
+    assert!(notice.contains("rejected"), "{notice}");
+    assert!(notice.contains("toggle the comments view"), "{notice}");
+    assert!(notice.contains("code view"), "{notice}");
+    let flat = c31_e2_squash(&c31_e3_draw(&mut m, 80, 24));
+    assert!(flat.contains("toggle the comments view"), "conflict notice visible: {flat}");
+    assert_eq!(
+        m.keybindings.resolve(Context::CodeView, &InputKey::new(
+            crate::keybindings::Key::Char('z'), crate::keybindings::Modifiers::NONE
+        )),
+        Some(ActionId::ViewCycleTheme),
+        "original binding unchanged on rejection"
+    );
+    press(&mut m, KeyCode::Char('k'));
+    assert!(!c33b_overlay(&m).capture_active(), "second key accepted after rejection");
+    assert_eq!(
+        m.keybindings.resolve(Context::CodeView, &InputKey::new(
+            crate::keybindings::Key::Char('k'), crate::keybindings::Modifiers::NONE
+        )),
+        Some(ActionId::ViewCycleTheme)
+    );
+    // Reserved tile: Enter explains and never captures.
+    c33c_select_tile(&mut m, "send the message", "ask panel");
+    press(&mut m, KeyCode::Enter);
+    assert!(!c33b_overlay(&m).capture_active());
+    assert!(
+        c33b_overlay(&m).notice_text().unwrap_or("").contains("reserved control"),
+        "reserved explanation shown"
+    );
+    // Open-grid key cannot be captured: '?' conflicts with the higher-
+    // priority open control, so users cannot lock themselves out.
+    c33c_select_tile(&mut m, "cycle the theme preset", "code view");
+    press(&mut m, KeyCode::Enter);
+    press_question(&mut m);
+    assert!(c33b_overlay(&m).capture_active());
+    assert!(
+        c33b_overlay(&m).notice_text().unwrap_or("").contains("shortcut-grid open control"),
+        "open key rejected: {:?}",
+        c33b_overlay(&m).notice_text()
+    );
+    press(&mut m, KeyCode::Esc);
+    press(&mut m, KeyCode::Esc);
+    assert!(m.shortcut_grid.is_none(), "Esc closes the grid after capture cancellation");
+    // Dispatch through the rebound shortcut works immediately.
+    let before = m.theme_set.active();
+    press(&mut m, KeyCode::Char('k'));
+    assert_ne!(m.theme_set.active(), before, "rebound key dispatches without restart");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn c33c_c2_double_click_alias_cycling_key_repeat_and_unsupported_keys() {
+    use crossterm::event::{KeyEventKind, KeyEventState};
+    use crate::keybindings::{ActionId, Context, InputKey, Key, Modifiers};
+    let mut m = two_root_model();
+    let (dir, _path) = c33c_state_path(&mut m, "double");
+    c33c_open_grid(&mut m);
+    // Single click selects but does not capture; a second quick click
+    // on the same tile begins capture.
+    let idx = c33c_select_tile(&mut m, "open find", "code view");
+    let (rect, hit_idx) = c33b_overlay(&m)
+        .drawn_hits()
+        .iter()
+        .copied()
+        .find(|&(_, i)| i == idx)
+        .expect("open-find tile drawn");
+    assert_eq!(hit_idx, idx);
+    m.handle_mouse(mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        rect.x + 1,
+        rect.y + 1,
+    ));
+    assert!(!c33b_overlay(&m).capture_active(), "single click only selects");
+    m.handle_mouse(mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        rect.x + 1,
+        rect.y + 1,
+    ));
+    assert!(c33b_overlay(&m).capture_active(), "double-click starts capture");
+    // The open-find tile has two aliases: "/" and Ctrl+F. Tab cycles
+    // which one is being replaced and the notice identifies it.
+    assert_eq!(c33b_overlay(&m).capture_binding_index(), Some(0));
+    press(&mut m, KeyCode::Tab);
+    assert_eq!(c33b_overlay(&m).capture_binding_index(), Some(1));
+    assert!(
+        c33b_overlay(&m).notice_text().unwrap_or("").contains("replacing Ctrl+F"),
+        "alias 2 identified: {:?}",
+        c33b_overlay(&m).notice_text()
+    );
+    // Key repeat during capture does not assign; an unsupported key
+    // reports and keeps capture active.
+    let repeat = KeyEvent {
+        code: KeyCode::Char('x'),
+        modifiers: KeyModifiers::NONE,
+        kind: KeyEventKind::Repeat,
+        state: KeyEventState::NONE,
+    };
+    assert!(!m.handle_key(repeat));
+    assert!(c33b_overlay(&m).capture_active(), "repeat ignored during capture");
+    press(&mut m, KeyCode::F(5));
+    assert!(c33b_overlay(&m).capture_active());
+    assert!(
+        c33b_overlay(&m).notice_text().unwrap_or("").contains("unsupported key"),
+        "unsupported key explained"
+    );
+    // Rebind Ctrl+F slot to Alt+j; the "/" alias is preserved.
+    let quit = m.handle_key(KeyEvent::new(
+        KeyCode::Char('j'),
+        KeyModifiers::ALT,
+    ));
+    assert!(!quit);
+    assert!(!c33b_overlay(&m).capture_active());
+    assert_eq!(
+        m.keybindings.resolve(Context::CodeView, &InputKey::new(Key::Char('j'), Modifiers::ALT)),
+        Some(ActionId::ViewOpenFind)
+    );
+    assert_eq!(
+        m.keybindings.resolve(Context::CodeView, &InputKey::new(Key::Char('/'), Modifiers::NONE)),
+        Some(ActionId::ViewOpenFind),
+        "unrelated alias preserved"
+    );
+    assert_eq!(
+        m.keybindings.resolve(Context::CodeView, &InputKey::new(Key::Char('f'), Modifiers::CONTROL)),
+        None,
+        "replaced alias removed"
+    );
+    // Tab in normal mode cycles the selected binding target compactly.
+    c33c_select_tile(&mut m, "quit the viewer", "code view");
+    press(&mut m, KeyCode::Tab);
+    assert_eq!(c33b_overlay(&m).binding_index(), 1);
+    assert!(
+        c33b_overlay(&m).notice_text().unwrap_or("").contains("Esc"),
+        "binding target identified by chord"
+    );
+    // Resize and small viewport while capturing stay safe.
+    c33c_select_tile(&mut m, "cycle the theme preset", "code view");
+    press(&mut m, KeyCode::Enter);
+    assert!(c33b_overlay(&m).capture_active());
+    for (w, h) in [(40u16, 10u16), (10, 6), (4, 3), (80, 24)] {
+        let lines = c31_e3_draw(&mut m, w, h);
+        assert!(!lines.is_empty() && lines.len() <= h as usize);
+        assert!(m.shortcut_grid.is_some());
+    }
+    press(&mut m, KeyCode::Esc);
+    press(&mut m, KeyCode::Esc);
+    assert!(m.shortcut_grid.is_none());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn c33c_c2_capture_isolates_underlying_document_and_panel_draft() {
+    let url = ai_stub(vec![ai_sse(&["unused"])]);
+    let mut m = two_root_model();
+    let (dir, _path) = c33c_state_path(&mut m, "isolate");
+    open_ai_view(&mut m, &url);
+    c31_run(&mut m, "/settings/keyboard");
+    m.ai.input = "draft".to_string();
+    m.ai.input_cursor = 5;
+    let settings_selected = c32_settings(&m).selected;
+    let id = m.ai.session.id().to_string();
+    let _ = c31_e3_draw(&mut m, 80, 24);
+    assert!(m.shortcut_grid.is_some());
+    c33c_select_tile(&mut m, "cycle the theme preset", "code view");
+    press(&mut m, KeyCode::Enter);
+    assert!(c33b_overlay(&m).capture_active());
+    // Captured keys never reach the chat input, settings, document or
+    // panel behind the overlay.
+    let theme = m.theme_set.active();
+    let quit = m.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert!(!quit);
+    assert!(!c33b_overlay(&m).capture_active(), "x assigned to the theme slot");
+    assert_eq!(m.ai.input, "draft", "chat draft untouched");
+    assert_eq!(c32_settings(&m).selected, settings_selected, "settings unchanged");
+    assert_eq!(m.ai.session.id(), id, "session identity unchanged");
+    assert_eq!(m.theme_set.active(), theme, "underlying theme untouched");
+    assert!(m.ai.open && m.ai.settings.is_some());
+    // Another capture key that would be a view action if leaked.
+    press(&mut m, KeyCode::Enter);
+    let compact = m.compact;
+    press(&mut m, KeyCode::Char('c'));
+    assert_eq!(m.compact, compact, "captured c did not toggle compact");
+    press(&mut m, KeyCode::Esc);
+    assert!(m.shortcut_grid.is_some(), "Esc only cancelled capture");
+    press(&mut m, KeyCode::Esc);
+    assert!(m.shortcut_grid.is_none());
+    assert!(m.ai.settings.is_some(), "settings restored");
+    assert_eq!(m.ai.input, "draft", "draft preserved after close");
+    std::fs::remove_dir_all(&dir).ok();
 }

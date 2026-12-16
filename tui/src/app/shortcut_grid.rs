@@ -1,16 +1,19 @@
-//! Full-viewport keyboard shortcut grid overlay (C3.3B).
+//! Full-viewport keyboard shortcut grid overlay (C3.3B/C3.3C).
 //!
-//! Presentation and navigation only: the overlay renders the
-//! keybinding registry (`crate::keybindings::grid_groups`) as a
+//! Renders the effective keymap (`crate::keybindings::Keymap`) as a
 //! responsive grid of compact tiles grouped by the registry's
-//! semantic groups. Rebinding and key capture belong to C3.3C.
+//! semantic groups. Rebinding captures the next key event on the
+//! selected configurable tile (Enter or double-click), validates it
+//! against the effective keymap and applies valid assignments
+//! immediately; reserved tiles stay visible but cannot be rebound.
 //! The overlay is modal: while open it owns keyboard and mouse
 //! input, and closing it simply removes the overlay state so
-//! whatever view was underneath (document, ask panel, settings,
-//! edit session) is restored untouched.
+//! whatever view was underneath is restored untouched.
+
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -18,7 +21,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::keybindings::{self, ShortcutGridGroup, ShortcutTile};
+use crate::keybindings::{self, Key, KeyChord, Modifiers, ShortcutGridGroup, ShortcutTile};
 
 use super::Model;
 
@@ -31,8 +34,11 @@ const GAP_X: u16 = 1;
 const MIN_TILE_W: u16 = 24;
 /// Mouse wheel scroll step, in content rows.
 const WHEEL_STEP: usize = 3;
+/// Two left-button presses on the same tile within this window
+/// count as a double-click (which starts rebinding).
+const DOUBLE_CLICK_MS: u64 = 450;
 
-const FOOTER_TEXT: &str = "shortcuts · ←↑↓→ select · click · wheel · Esc close";
+const FOOTER_TEXT: &str = "shortcuts · ↑↓←→/click/wheel · Enter/2-click rebind · Tab alias · Esc close";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Direction {
@@ -42,9 +48,17 @@ enum Direction {
     Down,
 }
 
+/// A rebinding capture in progress: which tile and which binding
+/// slot of that tile is being replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CaptureState {
+    tile: usize,
+    binding: usize,
+}
+
 /// Content-space layout of the grid (scroll offset applied at
-/// draw time). Built purely from the registry groups and the
-/// available width, so navigation, visibility and mouse hit
+/// draw time). Built purely from the effective grid groups and
+/// the available width, so navigation, visibility and mouse hit
 /// testing all use the same geometry.
 #[derive(Debug, Clone, Default)]
 struct GridLayout {
@@ -106,6 +120,17 @@ pub(crate) struct ShortcutOverlay {
     groups: Vec<ShortcutGridGroup>,
     /// Selected tile, an index into the flat tile list.
     selected: usize,
+    /// Selected binding slot within the selected tile (for tiles
+    /// carrying multiple bindings/aliases).
+    binding_idx: usize,
+    /// Binding capture in progress, if any.
+    capture: Option<CaptureState>,
+    /// Transient notice (success/conflict/reserved explanation).
+    notice: Option<String>,
+    notice_error: bool,
+    /// Startup problems with stored keybinding overrides; kept
+    /// visible until a successful full reset (C3).
+    issues: Vec<String>,
     /// First visible content row.
     scroll: usize,
     /// Last drawn layout and viewport geometry (content space).
@@ -115,14 +140,43 @@ pub(crate) struct ShortcutOverlay {
     /// Screen-space hit rectangles of the tiles actually drawn
     /// in the last frame: (clipped drawn rect, flat tile index).
     tile_hits: Vec<(Rect, usize)>,
+    /// Last left-click (time, flat tile index) for double-click.
+    last_click: Option<(Instant, usize)>,
 }
 
 impl ShortcutOverlay {
-    pub(super) fn new(keymap: &keybindings::Keymap) -> Self {
+    pub(super) fn new(keymap: &keybindings::Keymap, issues: Vec<String>) -> Self {
         Self {
             groups: keymap.grid_groups(),
+            issues,
             ..Self::default()
         }
+    }
+
+    fn set_notice(&mut self, text: impl Into<String>, error: bool) {
+        self.notice = Some(text.into());
+        self.notice_error = error;
+    }
+
+    fn clear_notice(&mut self) {
+        self.notice = None;
+        self.notice_error = false;
+    }
+
+    /// Rebuild the displayed groups from the effective keymap after a
+    /// successful assignment/reset; keeps the selected tile visible.
+    pub(super) fn refresh(&mut self, keymap: &keybindings::Keymap) {
+        self.groups = keymap.grid_groups();
+        self.capture = None;
+        self.binding_idx = 0;
+        self.last_click = None;
+        let total: usize = self.groups.iter().map(|g| g.tiles.len()).sum();
+        if total == 0 {
+            self.selected = 0;
+        } else if self.selected >= total {
+            self.selected = total - 1;
+        }
+        self.ensure_visible();
     }
 
     fn clamp_scroll(layout: &GridLayout, view_h: usize, scroll: usize) -> usize {
@@ -221,6 +275,8 @@ impl ShortcutOverlay {
         }
         if let Some((idx, _, _)) = best {
             self.selected = idx;
+            self.binding_idx = 0;
+            self.last_click = None;
             self.ensure_visible();
         }
     }
@@ -238,29 +294,205 @@ impl ShortcutOverlay {
         self.scroll = next.clamp(0, max as isize) as usize;
     }
 
-    /// Handle one key while the overlay owns input. Returns true
-    /// when the overlay should close (Esc).
-    pub(super) fn handle_key(&mut self, key: KeyEvent) -> bool {
-        match key.code {
-            KeyCode::Esc => return true,
-            KeyCode::Left => self.move_selection(Direction::Left),
-            KeyCode::Right => self.move_selection(Direction::Right),
-            KeyCode::Up => self.move_selection(Direction::Up),
-            KeyCode::Down => self.move_selection(Direction::Down),
-            _ => {}
+    /// The selected tile, found from the flat index.
+    fn selected_tile_ref(&self) -> Option<&ShortcutTile> {
+        let mut idx = self.selected;
+        for group in &self.groups {
+            if idx < group.tiles.len() {
+                return Some(&group.tiles[idx]);
+            }
+            idx -= group.tiles.len();
         }
-        false
+        None
+    }
+
+    fn selected_binding_len(&self) -> usize {
+        self.selected_tile_ref()
+            .map(|t| t.bindings.len())
+            .unwrap_or(0)
+    }
+
+    /// Cycle the target binding slot within the selected tile (for
+    /// actions with multiple aliases / paired bindings).
+    fn cycle_binding(&mut self, keymap: &keybindings::Keymap, forward: bool) {
+        let len = self.selected_binding_len();
+        if len == 0 {
+            self.set_notice("reserved control — fixed controls cannot be rebound", false);
+            return;
+        }
+        if len == 1 {
+            self.set_notice("this shortcut has a single binding", false);
+            return;
+        }
+        if forward {
+            self.binding_idx = (self.binding_idx + 1) % len;
+        } else {
+            self.binding_idx = (self.binding_idx + len - 1) % len;
+        }
+        if let Some((label, chord)) = self.binding_display(keymap) {
+            self.set_notice(
+                format!(
+                    "binding {}/{}: {chord} — \"{label}\" (Enter rebind · r reset)",
+                    self.binding_idx + 1,
+                    len
+                ),
+                false,
+            );
+        }
+    }
+
+    fn binding_display(&self, keymap: &keybindings::Keymap) -> Option<(String, String)> {
+        let tile = self.selected_tile_ref()?;
+        let b = tile.bindings.get(self.binding_idx.min(tile.bindings.len().saturating_sub(1)))?;
+        let chord = keymap
+            .slot(b.action, &b.slot)
+            .map(|s| s.primary_display())
+            .unwrap_or_else(|| b.display.clone());
+        Some((b.action_label.to_string(), chord))
+    }
+
+    /// Begin capture for the selected tile's current binding slot.
+    /// Reserved tiles stay visible but explain why they cannot be
+    /// rebound. Returns true when capture started.
+    fn start_capture(&mut self, keymap: &keybindings::Keymap) -> bool {
+        let Some(tile) = self.selected_tile_ref().cloned() else {
+            return false;
+        };
+        if !tile.configurable || tile.bindings.is_empty() {
+            self.clear_notice();
+            self.set_notice(
+                format!(
+                    "reserved control — \"{}\" is fixed and cannot be rebound",
+                    tile.label
+                ),
+                false,
+            );
+            return false;
+        }
+        if self.binding_idx >= tile.bindings.len() {
+            self.binding_idx = 0;
+        }
+        self.capture = Some(CaptureState {
+            tile: self.selected,
+            binding: self.binding_idx,
+        });
+        self.update_capture_notice(keymap);
+        true
+    }
+
+    fn capture_tile(&self) -> Option<&ShortcutTile> {
+        let cap = self.capture?;
+        let mut idx = cap.tile;
+        for group in &self.groups {
+            if idx < group.tiles.len() {
+                return Some(&group.tiles[idx]);
+            }
+            idx -= group.tiles.len();
+        }
+        None
+    }
+
+    fn capture_binding_count(&self) -> usize {
+        self.capture_tile()
+            .map(|t| t.bindings.len())
+            .unwrap_or(0)
+    }
+
+    fn update_capture_notice(&mut self, keymap: &keybindings::Keymap) {
+        let Some(cap) = self.capture else {
+            return;
+        };
+        let Some(tile) = self.capture_tile() else {
+            return;
+        };
+        let Some(b) = tile.bindings.get(cap.binding) else {
+            return;
+        };
+        let chord = keymap
+            .slot(b.action, &b.slot)
+            .map(|s| s.primary_display())
+            .unwrap_or_else(|| b.display.clone());
+        let n = tile.bindings.len();
+        let text = if n > 1 {
+            format!(
+                "rebinding \"{}\" — replacing {chord} ({}/{n}) · Tab switches binding · Esc cancels",
+                b.action_label,
+                cap.binding + 1
+            )
+        } else {
+            format!(
+                "rebinding \"{}\" — replacing {chord} · press a key · Esc cancels",
+                b.action_label
+            )
+        };
+        self.set_notice(text, false);
+    }
+
+    fn cycle_capture_binding(&mut self, keymap: &keybindings::Keymap, forward: bool) {
+        let Some(mut cap) = self.capture else {
+            return;
+        };
+        let n = self.capture_binding_count();
+        if n <= 1 {
+            return;
+        }
+        if forward {
+            cap.binding = (cap.binding + 1) % n;
+        } else {
+            cap.binding = (cap.binding + n - 1) % n;
+        }
+        self.capture = Some(cap);
+        self.binding_idx = cap.binding;
+        self.update_capture_notice(keymap);
+    }
+
+    fn capture_target(
+        &self,
+        keymap: &keybindings::Keymap,
+    ) -> Option<(keybindings::ActionId, String, String, String)> {
+        let cap = self.capture?;
+        let tile = self.capture_tile()?;
+        let b = tile.bindings.get(cap.binding)?;
+        let slot = keymap.slot(b.action, &b.slot)?;
+        Some((
+            b.action,
+            b.slot.clone(),
+            b.action_label.to_string(),
+            slot.primary_display(),
+        ))
     }
 
     /// Handle one mouse event while the overlay owns input.
     /// Events never reach the document or AI panel behind it.
-    pub(super) fn handle_mouse(&mut self, m: MouseEvent) {
+    pub(super) fn handle_mouse(&mut self, m: MouseEvent, keymap: &keybindings::Keymap) {
+        if self.capture.is_some() {
+            // A capture in progress consumes mouse input too; no
+            // click or wheel leaks behind the overlay or moves the
+            // capture target out from under the user.
+            return;
+        }
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let pos = (m.column, m.row).into();
                 if let Some(&(_, idx)) = self.tile_hits.iter().find(|(r, _)| r.contains(pos)) {
+                    let double = self.last_click.is_some_and(|(at, last_idx)| {
+                        last_idx == idx
+                            && at.elapsed() <= Duration::from_millis(DOUBLE_CLICK_MS)
+                    });
+                    if self.selected != idx {
+                        self.binding_idx = 0;
+                    }
                     self.selected = idx;
                     self.ensure_visible();
+                    if double {
+                        self.last_click = None;
+                        self.start_capture(keymap);
+                    } else {
+                        self.last_click = Some((Instant::now(), idx));
+                        self.clear_notice();
+                    }
+                } else {
+                    self.last_click = None;
                 }
             }
             MouseEventKind::ScrollDown => self.scroll_by(WHEEL_STEP as isize),
@@ -276,23 +508,168 @@ impl Model {
     pub(super) fn open_shortcut_grid(&mut self) {
         if self.shortcut_grid.is_none() {
             let keymap = &self.keybindings;
-            self.shortcut_grid = Some(ShortcutOverlay::new(keymap));
+            let issues = self.keybinding_issues.clone();
+            self.shortcut_grid = Some(ShortcutOverlay::new(keymap, issues));
         }
     }
 
-    /// Handle one key while the shortcut grid owns input.
+    /// Handle one key while the shortcut grid owns input. Reserved
+    /// controls explain themselves; configurable tiles capture the
+    /// next key event (including modifiers), reject conflicts while
+    /// keeping capture active for another attempt, and assign valid
+    /// bindings immediately.
     pub(super) fn handle_shortcut_grid_key(&mut self, key: KeyEvent) {
-        if let Some(overlay) = &mut self.shortcut_grid {
-            if overlay.handle_key(key) {
-                self.shortcut_grid = None;
+        let Some(mut overlay) = self.shortcut_grid.take() else {
+            return;
+        };
+        if key.kind == KeyEventKind::Release {
+            self.shortcut_grid = Some(overlay);
+            return;
+        }
+        if let Some(cap) = overlay.capture {
+            // Esc cancels capture without changing anything and
+            // keeps the grid open.
+            if key.code == KeyCode::Esc {
+                overlay.capture = None;
+                overlay.clear_notice();
+                self.shortcut_grid = Some(overlay);
+                return;
+            }
+            // Repeat/release events never assign; capture waits for
+            // the next actual press or a grid control.
+            if key.kind != KeyEventKind::Press {
+                self.shortcut_grid = Some(overlay);
+                return;
+            }
+            match key.code {
+                KeyCode::Tab => {
+                    overlay.cycle_capture_binding(&self.keybindings, true);
+                    self.shortcut_grid = Some(overlay);
+                    return;
+                }
+                KeyCode::BackTab => {
+                    overlay.cycle_capture_binding(&self.keybindings, false);
+                    self.shortcut_grid = Some(overlay);
+                    return;
+                }
+                _ => {}
+            }
+            let input = keybindings::InputKey::from_key_event(key);
+            if input.key == Key::Other
+                || input.modifiers.contains(Modifiers::OTHER)
+            {
+                overlay.set_notice(
+                    "unsupported key — press another key, or Esc to cancel",
+                    true,
+                );
+                self.shortcut_grid = Some(overlay);
+                return;
+            }
+            let Some((action, slot, label, old_display)) =
+                overlay.capture_target(&self.keybindings)
+            else {
+                overlay.capture = None;
+                overlay.clear_notice();
+                self.shortcut_grid = Some(overlay);
+                return;
+            };
+            let candidate = KeyChord::exact(input.key, input.modifiers);
+            // Capturing the key already bound to this slot is a
+            // harmless no-op (not an override rewrite).
+            let unchanged = self
+                .keybindings
+                .slot(action, &slot)
+                .is_some_and(|s| s.chords.iter().any(|c| c.matches(&input)));
+            if unchanged {
+                overlay.capture = None;
+                overlay.set_notice(
+                    format!(
+                        "unchanged — {} is already bound to \"{label}\"",
+                        candidate.display()
+                    ),
+                    false,
+                );
+                self.shortcut_grid = Some(overlay);
+                return;
+            }
+            match self.keybindings.validate_assignment(action, &slot, candidate) {
+                Err(reason) => {
+                    // Rejected: original binding unchanged; capture
+                    // stays active so another key can be tried.
+                    let _ = cap;
+                    overlay.set_notice(format!("rejected: {reason}"), true);
+                    self.shortcut_grid = Some(overlay);
+                    return;
+                }
+                Ok(()) => {
+                    let storage_key = format!("{}@{}", action.stable_id(), slot);
+                    self.apply_keybinding_assignment(
+                        &mut overlay,
+                        storage_key,
+                        action,
+                        slot,
+                        candidate,
+                        &label,
+                        &old_display,
+                    );
+                    self.shortcut_grid = Some(overlay);
+                    return;
+                }
             }
         }
+        // Normal grid navigation and commands. Key repeat keeps
+        // navigating with the arrows; one-shot commands ignore repeats
+        // so a held Enter cannot open capture repeatedly.
+        match key.code {
+            KeyCode::Esc => {
+                // Close the grid: dropping the overlay restores the
+                // untouched view underneath.
+                return;
+            }
+            KeyCode::Left => overlay.move_selection(Direction::Left),
+            KeyCode::Right => overlay.move_selection(Direction::Right),
+            KeyCode::Up => overlay.move_selection(Direction::Up),
+            KeyCode::Down => overlay.move_selection(Direction::Down),
+            KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                overlay.start_capture(&self.keybindings);
+            }
+            KeyCode::Tab | KeyCode::BackTab if key.kind == KeyEventKind::Press => {
+                let forward = key.code == KeyCode::Tab;
+                overlay.cycle_binding(&self.keybindings, forward);
+            }
+            _ => {}
+        }
+        self.shortcut_grid = Some(overlay);
+    }
+
+    /// Apply a validated assignment: update the effective keymap and
+    /// rebuild the displayed grid immediately (C3 adds persistence).
+    fn apply_keybinding_assignment(
+        &mut self,
+        overlay: &mut ShortcutOverlay,
+        storage_key: String,
+        action: keybindings::ActionId,
+        slot: String,
+        chord: KeyChord,
+        label: &str,
+        old_display: &str,
+    ) {
+        let _ = (action, &slot);
+        self.keybindings = self.keybindings.with_override(storage_key, chord);
+        overlay.refresh(&self.keybindings);
+        overlay.set_notice(
+            format!(
+                "bound \"{label}\": {old_display} → {}",
+                chord.display()
+            ),
+            false,
+        );
     }
 
     /// Handle one mouse event while the shortcut grid owns input.
     pub(super) fn handle_shortcut_grid_mouse(&mut self, m: MouseEvent) {
         if let Some(overlay) = &mut self.shortcut_grid {
-            overlay.handle_mouse(m);
+            overlay.handle_mouse(m, &self.keybindings);
         }
     }
 }
@@ -301,6 +678,7 @@ impl Model {
 impl ShortcutOverlay {
     pub(super) fn select_for_test(&mut self, idx: usize) {
         self.selected = idx.min(self.tile_count().saturating_sub(1));
+        self.binding_idx = 0;
         self.ensure_visible();
     }
 
@@ -317,14 +695,7 @@ impl ShortcutOverlay {
     }
 
     pub(super) fn selected_tile(&self) -> Option<&ShortcutTile> {
-        let mut idx = self.selected;
-        for group in &self.groups {
-            if idx < group.tiles.len() {
-                return Some(&group.tiles[idx]);
-            }
-            idx -= group.tiles.len();
-        }
-        None
+        self.selected_tile_ref()
     }
 
     pub(super) fn tile_count(&self) -> usize {
@@ -343,6 +714,22 @@ impl ShortcutOverlay {
             .as_ref()
             .map(|l| l.tiles.as_slice())
             .unwrap_or(&[])
+    }
+
+    pub(super) fn capture_active(&self) -> bool {
+        self.capture.is_some()
+    }
+
+    pub(super) fn capture_binding_index(&self) -> Option<usize> {
+        self.capture.map(|c| c.binding)
+    }
+
+    pub(super) fn notice_text(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    pub(super) fn binding_index(&self) -> usize {
+        self.binding_idx
     }
 }
 
@@ -402,6 +789,7 @@ fn paint_tile_row(
     row: u16,
     tile: &ShortcutTile,
     selected: bool,
+    capturing: bool,
 ) {
     if w == 0 {
         return;
@@ -413,6 +801,7 @@ fn paint_tile_row(
     });
     let label_style = Style::default().fg(Color::White);
     let keys_style = Style::default().fg(Color::Gray);
+    let capturing_style = Style::default().fg(Color::White);
     let inner_w = w.saturating_sub(2);
     if w == 1 {
         if matches!(row, 0 | 1 | 2 | 3) {
@@ -436,6 +825,8 @@ fn paint_tile_row(
             if inner_w > 0 {
                 if row == 1 {
                     paint_text(buf, x + 1, y, inner_w, tile.label, label_style);
+                } else if capturing {
+                    paint_text(buf, x + 1, y, inner_w, "Press key…", capturing_style);
                 } else {
                     let keys = if tile.configurable {
                         format!("{} · {}", tile.keys, tile.context)
@@ -451,7 +842,7 @@ fn paint_tile_row(
 }
 
 /// Render the overlay into `area` (the full inner application
-/// viewport: grid plus its own compact footer). Records the
+/// viewport: grid plus its compact notice/footer rows). Records the
 /// actual drawn tile geometry for mouse hit testing.
 pub(super) fn draw_overlay(overlay: &mut ShortcutOverlay, frame: &mut Frame, area: Rect) {
     let buf = frame.buffer_mut();
@@ -461,7 +852,20 @@ pub(super) fn draw_overlay(overlay: &mut ShortcutOverlay, frame: &mut Frame, are
         overlay.tile_hits.clear();
         return;
     }
-    let footer_h = 1u16;
+    let notice_text = overlay.notice.clone().or_else(|| {
+        if overlay.issues.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "stored keybindings: {}",
+                overlay.issues.join("; ")
+            ))
+        }
+    });
+    let notice_is_error = overlay.notice.is_some() && overlay.notice_error
+        || overlay.notice.is_none() && !overlay.issues.is_empty();
+    let show_notice = notice_text.is_some() && area.height >= 3;
+    let footer_h = if show_notice { 2u16 } else { 1u16 };
     let grid_rect = Rect::new(
         area.x,
         area.y,
@@ -518,10 +922,10 @@ pub(super) fn draw_overlay(overlay: &mut ShortcutOverlay, frame: &mut Frame, are
                 let w = rect.width.min(grid_rect.width.saturating_sub(rect.x));
                 let y = grid_rect.y + (vis_top - scroll_usize) as u16;
                 let h = (vis_bottom - vis_top) as u16;
-                overlay.tile_hits.push((
-                    Rect::new(x, y, w, h),
-                    flat_idx,
-                ));
+                overlay.tile_hits.push((Rect::new(x, y, w, h), flat_idx));
+                let capturing = overlay
+                    .capture
+                    .is_some_and(|c| c.tile == flat_idx);
                 for row in 0..rect.height {
                     let content_y = top + row as usize;
                     if content_y < vis_top || content_y >= vis_bottom {
@@ -536,13 +940,26 @@ pub(super) fn draw_overlay(overlay: &mut ShortcutOverlay, frame: &mut Frame, are
                         row,
                         tile,
                         flat_idx == overlay.selected,
+                        capturing,
                     );
                 }
             }
             flat_idx += 1;
         }
     }
-    // Compact navigation footer.
+    // Notice row (failure/conflict/reserved explanation or stored
+    // override issues), then the compact navigation footer.
+    if show_notice {
+        if let Some(text) = notice_text {
+            let style = Style::default().fg(if notice_is_error {
+                Color::Red
+            } else {
+                Color::Yellow
+            });
+            let ny = area.y + area.height - 2;
+            paint_text(buf, area.x, ny, area.width, &text, style);
+        }
+    }
     let footer_style = Style::default().fg(Color::DarkGray);
     let fy = area.y + area.height - 1;
     paint_text(buf, area.x, fy, area.width, FOOTER_TEXT, footer_style);

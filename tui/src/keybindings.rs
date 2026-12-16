@@ -79,7 +79,7 @@ impl Modifiers {
     pub const CONTROL: Self = Self(1);
     pub const ALT: Self = Self(2);
     pub const SHIFT: Self = Self(4);
-    const OTHER: Self = Self(8);
+    pub(crate) const OTHER: Self = Self(8);
 
     pub const fn plus(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -170,7 +170,7 @@ impl KeyChord {
         }
     }
 
-    fn matches(&self, input: &InputKey) -> bool {
+    pub(crate) fn matches(&self, input: &InputKey) -> bool {
         self.key == input.key && self.matches_modifier_bits(input.modifiers.0)
     }
 
