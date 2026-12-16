@@ -183,6 +183,9 @@ impl Model {
         let repo_bar = stored.repo_bar.unwrap_or(true);
         self.repo_bar_enabled = repo_bar;
         self.repo_bar_known = Some(repo_bar);
+        let chrome_bar = stored.chrome_bar.unwrap_or(true);
+        self.chrome_bar_enabled = chrome_bar;
+        self.chrome_bar_known = Some(chrome_bar);
         if let Some(preset) = stored.preset.as_deref().and_then(PresetId::from_name) {
             let before = self.theme_set.active();
             if self.theme_set.try_set_active(preset) && self.theme_set.active() != before {
@@ -283,6 +286,9 @@ impl Model {
         if self.repo_bar_known != Some(self.repo_bar_enabled) {
             pref.push(StateOp::SetRepoBar(self.repo_bar_enabled));
         }
+        if self.chrome_bar_known != Some(self.chrome_bar_enabled) {
+            pref.push(StateOp::SetChromeBar(self.chrome_bar_enabled));
+        }
         if let Some(known_ai) = &self.state_ai_known {
             if known_ai.provider != self.state_ai.provider {
                 ai_pref.push(AiStateOp::SetAiProvider(self.state_ai.provider.clone()));
@@ -342,6 +348,7 @@ impl Model {
             None => (None, None, None),
         };
         let mut kr = self.repo_bar_known;
+        let mut kchrome = self.chrome_bar_known;
         for op in ops {
             match op {
                 // The op's landed value, parsed the
@@ -354,6 +361,7 @@ impl Model {
                 StateOp::SetCompact(value) => kc = Some(*value),
                 StateOp::SetComments(value) => km = Some(*value),
                 StateOp::SetRepoBar(value) => kr = Some(*value),
+                StateOp::SetChromeBar(value) => kchrome = Some(*value),
                 // Keybinding ops ride direct transactions and are
                 // folded through `persist_keybinding_op` instead of
                 // the view-triple diff; they never move these fields.
@@ -363,6 +371,7 @@ impl Model {
             }
         }
         self.repo_bar_known = kr;
+        self.chrome_bar_known = kchrome;
         self.state_known = match (kp, kc, km) {
             (Some(preset), Some(compact), Some(comments)) => {
                 Some((preset, compact, comments))
@@ -647,6 +656,18 @@ impl Model {
     /// message replaces it). In edit mode `t` never
     /// reaches here: it types the letter (see
     /// `handle_edit_key`).
+    /// Toggle the AI panel chrome bar (the top border row that carries
+    /// the session id, provider/model chip and status). The preference
+    /// persists in editor-owned state.toml; hiding reclaims the row.
+    pub(super) fn toggle_chrome_bar(&mut self) {
+        self.chrome_bar_enabled = !self.chrome_bar_enabled;
+        self.status = Some(format!(
+            "chrome bar: {}",
+            if self.chrome_bar_enabled { "on" } else { "off" }
+        ));
+        self.persist_state();
+    }
+
     pub(super) fn cycle_theme(&mut self) {
         let preset = self.theme_set.cycle_next();
         self.status = Some(format!("theme: {}", preset.name()));

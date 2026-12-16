@@ -374,6 +374,8 @@ pub enum ActionId {
     ViewExtendSelectionUp,
     ViewExtendSelectionDown,
     ViewDeleteSelectedRows,
+    ViewToggleChromeBar,
+    ViewToggleGitBar,
     EditSave,
     EditUndo,
     EditRedo,
@@ -417,6 +419,8 @@ impl ActionId {
         ActionId::ViewExtendSelectionUp,
         ActionId::ViewExtendSelectionDown,
         ActionId::ViewDeleteSelectedRows,
+        ActionId::ViewToggleChromeBar,
+        ActionId::ViewToggleGitBar,
         ActionId::EditSave,
         ActionId::EditUndo,
         ActionId::EditRedo,
@@ -461,6 +465,8 @@ impl ActionId {
             ActionId::ViewExtendSelectionUp => "view.extend_selection_up",
             ActionId::ViewExtendSelectionDown => "view.extend_selection_down",
             ActionId::ViewDeleteSelectedRows => "view.delete_selected_rows",
+            ActionId::ViewToggleChromeBar => "view.toggle_chrome_bar",
+            ActionId::ViewToggleGitBar => "view.toggle_git_bar",
             ActionId::EditSave => "editor.save",
             ActionId::EditUndo => "editor.undo",
             ActionId::EditRedo => "editor.redo",
@@ -619,8 +625,9 @@ pub struct SlotBinding {
     pub slot: String,
     pub context: Context,
     pub label: &'static str,
-    pub primary: KeyChord,
-    pub default_primary: KeyChord,
+    /// Effective primary chord; `None` for an initially unassigned slot.
+    pub primary: Option<KeyChord>,
+    pub default_primary: Option<KeyChord>,
     pub chords: Vec<KeyChord>,
     pub default_chords: Vec<KeyChord>,
     pub overridden: bool,
@@ -628,11 +635,15 @@ pub struct SlotBinding {
 
 impl SlotBinding {
     pub fn primary_display(&self) -> String {
-        self.primary.display()
+        self.primary
+            .map(|c| c.display())
+            .unwrap_or_else(|| "unassigned".to_string())
     }
 
     pub fn default_display(&self) -> String {
-        self.default_primary.display()
+        self.default_primary
+            .map(|c| c.display())
+            .unwrap_or_else(|| "unassigned".to_string())
     }
 }
 
@@ -669,7 +680,7 @@ impl Keymap {
             };
             struct Group {
                 slot: String,
-                primary: KeyChord,
+                primary: Option<KeyChord>,
                 chords: Vec<KeyChord>,
                 reference: bool,
             }
@@ -679,7 +690,7 @@ impl Keymap {
                     let slot = d.chord.storage_string();
                     groups.push(Group {
                         slot,
-                        primary: d.chord,
+                        primary: Some(d.chord),
                         chords: vec![d.chord],
                         reference: true,
                     });
@@ -688,11 +699,21 @@ impl Keymap {
                     let _ = g.reference;
                 }
             }
+            if groups.is_empty() {
+                // A configurable action with no default binding starts
+                // as one unassigned slot that can be captured/assigned.
+                groups.push(Group {
+                    slot: "unassigned".to_string(),
+                    primary: None,
+                    chords: Vec::new(),
+                    reference: true,
+                });
+            }
             for g in groups {
                 let key = format!("{}@{}", action.stable_id(), g.slot);
                 let override_chord = overrides.get(&key).copied();
                 let (primary, chords, overridden) = match override_chord {
-                    Some(c) => (c, vec![c], true),
+                    Some(c) => (Some(c), vec![c], true),
                     None => (g.primary, g.chords.clone(), false),
                 };
                 slots.push(SlotBinding {
@@ -922,11 +943,17 @@ fn guard_conflict(context: Context, chord: &KeyChord) -> Option<&'static str> {
 }
 
 fn spec_slots_from_defaults(spec: &BindingSpec) -> Vec<String> {
-    spec.defaults
+    let slots: Vec<String> = spec
+        .defaults
         .iter()
         .filter(|d| d.reference)
         .map(|d| d.chord.storage_string())
-        .collect()
+        .collect();
+    if slots.is_empty() {
+        vec!["unassigned".to_string()]
+    } else {
+        slots
+    }
 }
 
 fn spec_slots(action: ActionId) -> Vec<String> {
@@ -1301,6 +1328,22 @@ pub static BINDINGS: &[BindingSpec] = &[
             DefaultChord::shown(KeyChord::plain(Key::Backspace)),
             DefaultChord::shown(KeyChord::plain(Key::Delete)),
         ],
+        reference_group: None,
+    },
+    BindingSpec {
+        kind: BindingKind::Action(ActionId::ViewToggleChromeBar),
+        label: "Chrome bar",
+        group: ShortcutGroup::View,
+        context: Context::CodeView,
+        defaults: &[],
+        reference_group: None,
+    },
+    BindingSpec {
+        kind: BindingKind::Action(ActionId::ViewToggleGitBar),
+        label: "Git bar",
+        group: ShortcutGroup::View,
+        context: Context::CodeView,
+        defaults: &[],
         reference_group: None,
     },
     BindingSpec {
@@ -2026,11 +2069,13 @@ pub fn validation_problems() -> Vec<String> {
         if spec.group.label().trim().is_empty() {
             problems.push(format!("binding {idx}: empty group label"));
         }
-        if spec.defaults.is_empty() {
-            problems.push(format!("binding {idx}: no default chords"));
-        }
-        if spec.shown_chords().is_empty() {
-            problems.push(format!("binding {idx}: no reference chord"));
+        if spec.is_reserved() {
+            if spec.defaults.is_empty() {
+                problems.push(format!("binding {idx}: no default chords"));
+            }
+            if spec.shown_chords().is_empty() {
+                problems.push(format!("binding {idx}: no reference chord"));
+            }
         }
         // Configurable slot ids (derived from shown chords) must be
         // unique per action, and every alias must name an existing slot.
@@ -2132,7 +2177,7 @@ mod tests {
     fn registry_is_valid_and_unique() {
         let problems = validation_problems();
         assert!(problems.is_empty(), "registry problems: {problems:?}");
-        assert_eq!(ActionId::ALL.len(), 38);
+        assert_eq!(ActionId::ALL.len(), 40);
         assert!(
             BINDINGS.iter().any(BindingSpec::is_reserved),
             "reserved controls are documented"

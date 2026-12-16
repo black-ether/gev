@@ -115,6 +115,9 @@ pub struct ViewerState {
     /// (the default when absent) shows the bar when
     /// repository information is available.
     pub repo_bar: Option<bool>,
+    /// The AI panel chrome bar's Show/Hide preference: `true`
+    /// (the default when absent) shows the panel chrome bar.
+    pub chrome_bar: Option<bool>,
     /// Keyboard shortcut overrides (`[keybindings]` table), stored
     /// raw so unknown/malformed entries survive unrelated writes and
     /// startup never rewrites invalid configuration. The app boundary
@@ -124,7 +127,7 @@ pub struct ViewerState {
 
 impl StateContents for ViewerState {
     const KNOWN_KEYS: &'static [&'static str] =
-        &["preset", "compact", "comments", "repo_bar", "keybindings"];
+        &["preset", "compact", "comments", "repo_bar", "chrome_bar", "keybindings"];
 
     fn parse_doc(doc: &toml::Value) -> Self {
         ViewerState {
@@ -135,6 +138,7 @@ impl StateContents for ViewerState {
             compact: doc.get("compact").and_then(|v| v.as_bool()),
             comments: doc.get("comments").and_then(|v| v.as_bool()),
             repo_bar: doc.get("repo_bar").and_then(|v| v.as_bool()),
+            chrome_bar: doc.get("chrome_bar").and_then(|v| v.as_bool()),
             keybindings: doc.get("keybindings").cloned(),
         }
     }
@@ -168,6 +172,9 @@ impl StateContents for ViewerState {
         }
         if let Some(repo_bar) = self.repo_bar {
             text.push_str(&format!("repo_bar = {repo_bar}\n"));
+        }
+        if let Some(chrome_bar) = self.chrome_bar {
+            text.push_str(&format!("chrome_bar = {chrome_bar}\n"));
         }
         if let Some(value) = file.unknown_scalar("ai_provider") {
             text.push_str(&statefile::render_entry("ai_provider", value));
@@ -218,6 +225,9 @@ pub struct PersistedState {
     /// The repository bar's Show/Hide preference (`None` =
     /// absent/unknown; the editor defaults it to shown).
     pub repo_bar: Option<bool>,
+    /// The AI panel chrome bar's Show/Hide preference (`None` =
+    /// absent/unknown; the editor defaults it to shown).
+    pub chrome_bar: Option<bool>,
     /// Raw `[keybindings]` table from the state file (validated and
     /// interpreted at the app boundary; never rewritten on startup).
     pub keybindings: Option<toml::Value>,
@@ -286,6 +296,7 @@ fn parse_doc(doc: &toml::Value) -> PersistedState {
         compact: viewer.compact,
         comments: viewer.comments,
         repo_bar: viewer.repo_bar,
+        chrome_bar: viewer.chrome_bar,
         keybindings: viewer.keybindings,
         ai: gev_ai::aistate::parse_ai_value(doc),
     }
@@ -306,6 +317,7 @@ pub enum StateOp {
     SetCompact(bool),
     SetComments(bool),
     SetRepoBar(bool),
+    SetChromeBar(bool),
     /// Set one keyboard-override entry (`<action>@<slot> = chord`),
     /// preserving every other entry in the raw table.
     SetKeybinding { key: String, value: String },
@@ -323,6 +335,7 @@ impl StateOp {
             StateOp::SetCompact(value) => state.compact = Some(*value),
             StateOp::SetComments(value) => state.comments = Some(*value),
             StateOp::SetRepoBar(value) => state.repo_bar = Some(*value),
+            StateOp::SetChromeBar(value) => state.chrome_bar = Some(*value),
             StateOp::SetKeybinding { key, value } => {
                 let mut table = match state.keybindings.take() {
                     Some(toml::Value::Table(t)) => t,
@@ -530,6 +543,7 @@ mod tests {
                 compact: Some(true),
                 comments: Some(true),
                 repo_bar: None,
+                chrome_bar: None,
                 keybindings: None,
                 ai: AiSlice::default(),
             }
@@ -548,6 +562,7 @@ mod tests {
                 compact: Some(false),
                 comments: Some(false),
                 repo_bar: None,
+                chrome_bar: None,
                 keybindings: None,
                 ai: AiSlice::default(),
             }
@@ -764,6 +779,7 @@ mod tests {
                 compact: Some(true),
                 comments: Some(true),
                 repo_bar: None,
+                chrome_bar: None,
                 keybindings: None,
                 ai: expected_ai,
             },

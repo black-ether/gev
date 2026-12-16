@@ -524,7 +524,7 @@ impl Model {
     /// here at all: a drag became a text selection in
     /// `press_end` and never reaches this dispatch.
     fn panel_click_release(&mut self, column: u16, row: u16) {
-        if self.ai.outer_rect.is_some_and(|r| row == r.y) {
+        if self.chrome_bar_enabled && self.ai.outer_rect.is_some_and(|r| row == r.y) {
             // The chip is two segments (follow-up 4):
             // the model segment opens the model
             // dropdown, anywhere else on the title

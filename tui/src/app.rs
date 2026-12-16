@@ -250,6 +250,11 @@ pub struct Model {
     /// viewer triple's known state: set at attach and after a
     /// committed `SetRepoBar` op.
     pub(crate) repo_bar_known: Option<bool>,
+    /// AI panel chrome-bar Show/Hide preference (persisted as
+    /// `chrome_bar`; default shown).
+    pub(crate) chrome_bar_enabled: bool,
+    /// Per-field reconciliation basis for `chrome_bar`.
+    pub(crate) chrome_bar_known: Option<bool>,
     /// A repository refresh is requested (open / save /
     /// reload / external tick) and runs on the next poll.
     repo_dirty: bool,
@@ -461,6 +466,8 @@ impl Model {
             repo: None,
             repo_bar_enabled: true,
             repo_bar_known: None,
+            chrome_bar_enabled: true,
+            chrome_bar_known: None,
             repo_dirty: true,
             repo_inflight: false,
             repo_generation: 0,
@@ -1538,6 +1545,8 @@ impl Model {
             Some(keybindings::ActionId::ViewOpenFind) => self.open_find_bar(),
             Some(keybindings::ActionId::ViewNextMatch) => self.cycle_match(1),
             Some(keybindings::ActionId::ViewPreviousMatch) => self.cycle_match(-1),
+            Some(keybindings::ActionId::ViewToggleChromeBar) => self.toggle_chrome_bar(),
+            Some(keybindings::ActionId::ViewToggleGitBar) => self.toggle_repo_bar(),
             _ => {}
         }
         false
@@ -1574,8 +1583,23 @@ impl Model {
     /// `desired_height`, `content_height` and the draw,
     /// so they cannot drift.
     fn panel_rows(&self) -> usize {
-        ((self.term_size.1 as usize * 2 / 5).clamp(5, 16))
-            .min(self.term_size.1.saturating_sub(4).max(5) as usize)
+        self.panel_content_rows() + usize::from(self.ai_chrome_shown())
+    }
+
+    /// The AI panel's content height without its chrome bar: the
+    /// historical panel height minus the chrome row, so the default
+    /// (chrome shown) keeps the exact existing geometry and hiding
+    /// the chrome bar reclaims its row from the viewport.
+    fn panel_content_rows(&self) -> usize {
+        let total = ((self.term_size.1 as usize * 2 / 5).clamp(5, 16))
+            .min(self.term_size.1.saturating_sub(4).max(5) as usize);
+        total.saturating_sub(1)
+    }
+
+    /// Whether the AI panel's chrome bar (top border title with the
+    /// native session id, provider/model chip and status) is shown.
+    pub(super) fn ai_chrome_shown(&self) -> bool {
+        self.chrome_bar_enabled
     }
 
     /// The footer's position indicator: `line X / Y`,

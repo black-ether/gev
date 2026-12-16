@@ -692,6 +692,7 @@ fn stored_custom_without_a_theme_file_falls_back_to_default() {
             compact: Some(true),
             comments: None,
             repo_bar: None,
+            chrome_bar: None,
             keybindings: None,
             ai: gev_ai::aistate::AiSlice::default(),
         },
@@ -10281,6 +10282,7 @@ fn a6a_panel_state_write_preserves_the_view_triple() {
         compact: Some(true),
         comments: Some(false),
         repo_bar: None,
+        chrome_bar: None,
         keybindings: None,
         ai: gev_ai::aistate::AiSlice {
             provider: Some("stub".to_string()),
@@ -15433,7 +15435,8 @@ fn c31_navigation_completion_and_dismissal() {
             "/settings/ai/model",
             "/settings/ai/prompt",
             "/settings/ui/theme",
-            "/settings/ui/compact"
+            "/settings/ui/compact",
+            "/settings/ui/chrome"
         ]
     );
     assert_eq!(m.ai.cmd_selected, 0);
@@ -17424,7 +17427,7 @@ fn c32ux_bare_slash_top_level_and_queries_surface_nested() {
     assert_eq!(query(&mut m, "/theme"), vec!["/settings/ui/theme"]);
     assert_eq!(
         query(&mut m, "/settings/ui"),
-        vec!["/settings/ui/theme", "/settings/ui/compact"]
+        vec!["/settings/ui/theme", "/settings/ui/compact", "/settings/ui/chrome", "/settings/ui/git"]
     );
     // Descriptions remain searchable internally:
     // "retrieval" appears only in the NEED
@@ -17774,7 +17777,7 @@ fn c32_settings_render_in_the_real_inline_viewport() {
     let drawn = c31_e3_draw(&mut m, 80, 24);
     let flat = c31_e2_squash(&drawn);
     assert!(flat.contains("NEED retrieval"), "the selected NEED row is visible:\n{}", drawn.join("\n"));
-    for _ in 0..5 {
+    for _ in 0..6 {
         press(&mut m, KeyCode::Down);
     }
     assert_eq!(SETTING_ROWS[c32_settings(&m).selected], SettingId::Keyboard);
@@ -17848,7 +17851,7 @@ fn c32_e1_trailing_slash_paths_never_discover_or_execute() {
     let hits = m.cmd_suggestions().expect("command mode is active");
     assert_eq!(
         hits.iter().map(|s| s.path).collect::<Vec<_>>(),
-        vec!["/settings/ui/theme", "/settings/ui/compact"],
+        vec!["/settings/ui/theme", "/settings/ui/compact", "/settings/ui/chrome", "/settings/ui/git"],
         "valid nested discovery still surfaces the children"
     );
 }
@@ -19468,6 +19471,364 @@ fn c33d_shortcut_filter_selection_validity_no_results_and_input_ownership() {
         Some(ActionId::ViewCycleTheme),
         "theme binding untouched by filter input"
     );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---- C3.3 final UI: chrome bar / Git bar visibility and shortcuts ----
+
+#[test]
+fn c33d_chrome_and_git_bars_toggle_persist_independently_and_reclaim_space() {
+    let (dir, state_path) = state_home("c33d-bars");
+    let (mut m, repo_dir, file) = l4c1_repo_model("c33d-bars");
+    m.attach_state(Some(state_path.clone()), PersistedState::default(), false);
+    let url = ai_stub(vec![]);
+    open_ai_view(&mut m, &url);
+    set_viewport_framed(&mut m, 80, 24, 0);
+    m.term_size = (80, 24);
+    m.area = Rect::new(0, 0, 80, 24);
+    m.rebuild();
+    assert!(m.chrome_bar_enabled && m.ai_chrome_shown(), "chrome bar shown by default");
+    assert!(m.repo_bar_enabled && m.repo_bar_shown(), "git bar shown by default");
+    let height_full = m.desired_height();
+    let panel_full = m.panel_rows();
+    let _ = draw_text(&mut m, 80, 24);
+    let content_full = m.content_height();
+    let before = draw_text(&mut m, 80, 24);
+    let before_flat = c31_e2_squash(&before);
+    assert!(
+        before_flat.contains("ask ·") && before_flat.contains("stub/model"),
+        "panel chrome title renders: {before_flat}"
+    );
+    assert!(
+        before.iter().any(|l| l.contains(&m.repo.as_ref().unwrap().name) && l.contains("Clean")),
+        "git repository bar renders"
+    );
+
+    // Toggle the chrome bar through the existing settings interaction.
+    c31_run(&mut m, "/settings/ui/chrome");
+    assert_eq!(
+        SETTING_ROWS[c32_settings(&m).selected],
+        SettingId::ChromeBar,
+        "/settings/ui/chrome focuses the chrome bar setting"
+    );
+    c32_e1_present(&mut m);
+    press(&mut m, KeyCode::Right);
+    assert!(!m.chrome_bar_enabled, "chrome bar hidden immediately");
+    assert_eq!(m.panel_rows(), panel_full - 1, "panel shrinks by its chrome row");
+    assert_eq!(m.desired_height(), height_full - 1, "chrome row reclaimed");
+    let _ = draw_text(&mut m, 80, 24);
+    assert_eq!(m.content_height(), content_full + 1, "viewport reclaims the row");
+    let state_text = std::fs::read_to_string(&state_path).unwrap();
+    assert!(state_text.contains("chrome_bar = false"), "{state_text}");
+    let _ = draw_text(&mut m, 80, 24);
+    let after_chrome = draw_text(&mut m, 80, 24);
+    let after_chrome_flat = c31_e2_squash(&after_chrome);
+    assert!(
+        !after_chrome_flat.contains("ask ·"),
+        "hidden panel chrome is not drawn: {after_chrome_flat}"
+    );
+    assert!(
+        after_chrome.iter().any(|l| l.contains(&m.repo.as_ref().unwrap().name) && l.contains("Clean")),
+        "git repository bar stays visible independently"
+    );
+
+    // Toggle the Git repository bar independently.
+    press(&mut m, KeyCode::Esc);
+    assert!(m.ai.settings.is_none());
+    c31_run(&mut m, "/settings/ui/git");
+    assert_eq!(
+        SETTING_ROWS[c32_settings(&m).selected],
+        SettingId::RepoBar,
+        "/settings/ui/git focuses the git repository bar setting"
+    );
+    c32_e1_present(&mut m);
+    press(&mut m, KeyCode::Right);
+    assert!(!m.repo_bar_enabled, "git bar hidden immediately");
+    assert!(!m.chrome_bar_enabled, "chrome bar remains independently hidden");
+    assert_eq!(m.desired_height(), height_full - 2, "both hidden rows reclaimed");
+    let _ = draw_text(&mut m, 80, 24);
+    assert_eq!(m.content_height(), content_full + 2);
+    let state_text = std::fs::read_to_string(&state_path).unwrap();
+    assert!(state_text.contains("repo_bar = false"), "{state_text}");
+    assert!(state_text.contains("chrome_bar = false"), "{state_text}");
+    let _ = draw_text(&mut m, 80, 24);
+    let both_hidden = draw_text(&mut m, 80, 24);
+    assert!(
+        !both_hidden.iter().any(|l| l.contains(&m.repo.as_ref().unwrap().name) && l.contains("Clean")),
+        "hidden git repository bar is not drawn"
+    );
+
+    // Turn the chrome bar back on; the git bar stays independently off.
+    press(&mut m, KeyCode::Esc);
+    assert!(m.ai.settings.is_none());
+    c31_run(&mut m, "/settings/ui/chrome");
+    c32_e1_present(&mut m);
+    press(&mut m, KeyCode::Right);
+    assert!(m.chrome_bar_enabled);
+    assert!(!m.repo_bar_enabled);
+    assert_eq!(m.desired_height(), height_full - 1);
+    let state_text = std::fs::read_to_string(&state_path).unwrap();
+    assert!(state_text.contains("chrome_bar = true"), "{state_text}");
+    assert!(state_text.contains("repo_bar = false"), "{state_text}");
+
+    // Restart: both preferences restore from editor-owned state.toml.
+    let stored = crate::state::load_from_path(&state_path);
+    assert_eq!(stored.chrome_bar, Some(true));
+    assert_eq!(stored.repo_bar, Some(false));
+    let mut m2 = l4c1_model_at(&file);
+    m2.attach_state(Some(state_path.clone()), stored, false);
+    m2.wait_for_repo_metadata();
+    open_ai_view(&mut m2, &url);
+    set_viewport_framed(&mut m2, 80, 24, 0);
+    m2.term_size = (80, 24);
+    m2.area = Rect::new(0, 0, 80, 24);
+    m2.rebuild();
+    assert!(m2.chrome_bar_enabled, "chrome bar preference restored");
+    assert!(!m2.repo_bar_enabled, "git bar preference restored");
+    assert_eq!(m2.desired_height(), height_full - 1);
+    let restarted = draw_text(&mut m2, 80, 24);
+    let restarted_flat = c31_e2_squash(&restarted);
+    assert!(restarted_flat.contains("ask ·"), "restored chrome bar drawn");
+    assert!(
+        !restarted.iter().any(|l| l.contains(&m2.repo.as_ref().unwrap().name) && l.contains("Clean")),
+        "restored hidden git bar not drawn"
+    );
+    // Appearance preferences live in state.toml only; no AI profile state.
+    assert!(!state_text.contains("profile"));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&repo_dir).ok();
+}
+
+#[test]
+fn c33d_hidden_bars_keep_mouse_hit_testing_and_geometry_consistent() {
+    let (dir, state_path) = state_home("c33d-mouse");
+    let (mut m, repo_dir, _file) = l4c1_repo_model("c33d-mouse");
+    m.attach_state(Some(state_path.clone()), PersistedState::default(), false);
+    let url = ai_stub(vec![]);
+    open_ai_view(&mut m, &url);
+    set_viewport_framed(&mut m, 100, 24, 0);
+    let _ = draw_text(&mut m, 100, 24);
+    let outer_before = m.ai.outer_rect.expect("panel drawn");
+    // Provider/model chip click on the chrome title row works while shown.
+    let provider_span = m.ai.chip_provider_span.expect("chip span recorded");
+    m.handle_mouse(mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        provider_span.0,
+        outer_before.y,
+    ));
+    m.handle_mouse(mouse_event(
+        MouseEventKind::Up(MouseButton::Left),
+        provider_span.0,
+        outer_before.y,
+    ));
+    assert!(m.ai.dropdown.is_some(), "chrome title chip opens the selector");
+    press(&mut m, KeyCode::Esc);
+    assert!(m.ai.dropdown.is_none());
+    // Hide only the chrome bar: panel top moves down one row (row
+    // reclaimed by the outline) and chip spans are cleared.
+    m.toggle_chrome_bar();
+    assert!(!m.chrome_bar_enabled);
+    let _ = draw_text(&mut m, 100, 24);
+    let outer_after = m.ai.outer_rect.expect("panel drawn without chrome");
+    assert_eq!(outer_after.y, outer_before.y + 1, "panel content moved down one row");
+    assert_eq!(outer_after.height, outer_before.height - 1, "chrome row reclaimed");
+    assert!(m.ai.chip_provider_span.is_none(), "chip spans cleared");
+    assert!(m.ai.chip_model_span.is_none());
+    // A click on the former chrome row now lands in the panel content
+    // and does not open the provider/model selector.
+    m.handle_mouse(mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        provider_span.0,
+        outer_after.y,
+    ));
+    m.handle_mouse(mouse_event(
+        MouseEventKind::Up(MouseButton::Left),
+        provider_span.0,
+        outer_after.y,
+    ));
+    assert!(m.ai.dropdown.is_none(), "no stale chip hit target while hidden");
+    // Mouse row mapping in the outline follows the rendered layout with
+    // both bars hidden.
+    m.toggle_repo_bar();
+    assert!(!m.repo_bar_enabled);
+    let drawn = draw_text(&mut m, 100, 24);
+    let target_row = drawn
+        .iter()
+        .position(|line| line.contains("fn a()"))
+        .expect("section row drawn") as u16;
+    m.handle_mouse(mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        4,
+        target_row,
+    ));
+    m.handle_mouse(mouse_event(
+        MouseEventKind::Up(MouseButton::Left),
+        4,
+        target_row,
+    ));
+    let selected_row = drawn.iter().position(|l| l.contains("fn a()")).unwrap();
+    assert!(
+        matches!(m.rows[m.selected].kind, RowKind::Section { .. })
+            && m.rows[m.selected].text.contains("fn a()"),
+        "clicking the rendered row selects the matching outline row: selected={} row={:?}",
+        m.selected,
+        m.rows[m.selected].text
+    );
+    assert_eq!(selected_row, target_row as usize);
+    // Wheel routing over the drawn panel rect stays inside the panel
+    // (the outline behind it does not scroll) while the chrome bar is hidden.
+    let before_outer = m.ai.outer_rect.expect("panel drawn");
+    let pos = (before_outer.x + 1, before_outer.y + 1);
+    let doc_scroll = m.scroll;
+    m.handle_mouse(mouse_event(MouseEventKind::ScrollUp, pos.0, pos.1));
+    assert_eq!(m.scroll, doc_scroll, "panel wheel routed to transcript, not outline");
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&repo_dir).ok();
+}
+
+#[test]
+fn c33d_visibility_shortcuts_start_unassigned_assign_persist_and_dispatch() {
+    use crate::keybindings::{ActionId, Context, InputKey, Key, Modifiers};
+    let mut m = two_root_model();
+    let (dir, path) = c33c_state_path(&mut m, "bars-shortcuts");
+    assert_eq!(
+        m.keybindings.resolve(
+            Context::CodeView,
+            &InputKey::new(Key::Char('h'), Modifiers::ALT)
+        ),
+        None
+    );
+    c33c_open_grid(&mut m);
+    let chrome_idx = c33c_overlay_tile_index(&m, "Chrome bar", "code view")
+        .expect("Chrome bar shortcut tile exists");
+    let git_idx = c33c_overlay_tile_index(&m, "Git bar", "code view")
+        .expect("Git bar shortcut tile exists");
+    for idx in [chrome_idx, git_idx] {
+        c33b_overlay_select(&mut m, idx);
+        let tile = c33b_overlay(&m).selected_tile().expect("selected tile");
+        assert_eq!(tile.keys, "unassigned", "initially unassigned action");
+        assert!(tile.configurable);
+    }
+    // Assign chrome bar -> Alt+H.
+    c33b_overlay_select(&mut m, chrome_idx);
+    press(&mut m, KeyCode::Enter);
+    assert!(c33b_overlay(&m).capture_active());
+    let quit = m.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT));
+    assert!(!quit);
+    assert!(!c33b_overlay(&m).capture_active());
+    assert_eq!(
+        m.keybindings.resolve(
+            Context::CodeView,
+            &InputKey::new(Key::Char('h'), Modifiers::ALT)
+        ),
+        Some(ActionId::ViewToggleChromeBar)
+    );
+    let tile = c33b_overlay(&m)
+        .groups()
+        .iter()
+        .flat_map(|g| g.tiles.iter())
+        .find(|t| t.label == "Chrome bar")
+        .unwrap();
+    assert_eq!(tile.keys, "Alt+H", "displayed binding updated");
+    // Assign git bar -> Alt+J.
+    c33b_overlay_select(&mut m, git_idx);
+    press(&mut m, KeyCode::Enter);
+    m.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT));
+    assert_eq!(
+        m.keybindings.resolve(
+            Context::CodeView,
+            &InputKey::new(Key::Char('j'), Modifiers::ALT)
+        ),
+        Some(ActionId::ViewToggleGitBar)
+    );
+    // Conflicting assignment is rejected and leaves the slot unchanged.
+    c33b_overlay_select(&mut m, git_idx);
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Char('m'));
+    assert!(c33b_overlay(&m).capture_active(), "conflict keeps capture active");
+    assert!(
+        c33b_overlay(&m).notice_text().unwrap_or("").contains("rejected"),
+        "{:?}",
+        c33b_overlay(&m).notice_text()
+    );
+    press(&mut m, KeyCode::Esc);
+    assert_eq!(
+        m.keybindings.resolve(
+            Context::CodeView,
+            &InputKey::new(Key::Char('j'), Modifiers::ALT)
+        ),
+        Some(ActionId::ViewToggleGitBar),
+        "original assignment unchanged on rejection"
+    );
+    press(&mut m, KeyCode::Esc);
+    assert!(m.shortcut_grid.is_none());
+    // Persisted representation stores only the overrides.
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("\"view.toggle_chrome_bar@unassigned\" = \"alt+h\""),
+        "{text}"
+    );
+    assert!(
+        text.contains("\"view.toggle_git_bar@unassigned\" = \"alt+j\""),
+        "{text}"
+    );
+    // Dispatch works immediately in the plain view.
+    assert!(m.chrome_bar_enabled && m.repo_bar_enabled);
+    m.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT));
+    assert!(!m.chrome_bar_enabled, "Alt+H toggles the chrome bar");
+    assert!(m.repo_bar_enabled, "git bar unaffected");
+    m.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT));
+    assert!(!m.repo_bar_enabled, "Alt+J toggles the git bar");
+    assert_eq!(
+        m.status.as_deref(),
+        Some("repository bar: off"),
+        "git bar toggle reports its status"
+    );
+    // Restart restores both assigned bindings and dispatch.
+    let stored = crate::state::load_from_path(&path);
+    let mut m2 = two_root_model();
+    m2.attach_state(Some(path.clone()), stored, false);
+    assert_eq!(
+        m2.keybindings.resolve(
+            Context::CodeView,
+            &InputKey::new(Key::Char('h'), Modifiers::ALT)
+        ),
+        Some(ActionId::ViewToggleChromeBar)
+    );
+    assert_eq!(
+        m2.keybindings.resolve(
+            Context::CodeView,
+            &InputKey::new(Key::Char('j'), Modifiers::ALT)
+        ),
+        Some(ActionId::ViewToggleGitBar)
+    );
+    assert!(!m2.chrome_bar_enabled && !m2.repo_bar_enabled, "hidden preferences persist");
+    m2.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT));
+    assert!(m2.chrome_bar_enabled, "rebound chrome toggle dispatches after restart");
+    m2.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT));
+    assert!(m2.repo_bar_enabled, "rebound git toggle dispatches after restart");
+    // Individual restore returns the slot to unassigned and removes the override.
+    c33c_open_grid(&mut m2);
+    c33c_select_tile(&mut m2, "Chrome bar", "code view");
+    press(&mut m2, KeyCode::Char('r'));
+    assert_eq!(
+        m2.keybindings.resolve(
+            Context::CodeView,
+            &InputKey::new(Key::Char('h'), Modifiers::ALT)
+        ),
+        None,
+        "restored action is unassigned again"
+    );
+    let tile = c33b_overlay(&m2)
+        .groups()
+        .iter()
+        .flat_map(|g| g.tiles.iter())
+        .find(|t| t.label == "Chrome bar")
+        .unwrap();
+    assert_eq!(tile.keys, "unassigned");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("view.toggle_chrome_bar@unassigned"), "{text}");
+    assert!(text.contains("view.toggle_git_bar@unassigned"), "{text}");
     std::fs::remove_dir_all(&dir).ok();
 }
 

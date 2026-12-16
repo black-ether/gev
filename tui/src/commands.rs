@@ -55,6 +55,10 @@ pub enum CommandId {
     SettingsTheme,
     /// Settings: compact mode.
     SettingsCompact,
+    /// Settings: the AI panel chrome bar on/off.
+    SettingsChrome,
+    /// Settings: the Git repository bar on/off.
+    SettingsGit,
     /// Settings: the full-viewport keyboard shortcut
     /// grid (C3.3B).
     SettingsKeyboard,
@@ -173,6 +177,20 @@ pub static REGISTRY: &[CommandSpec] = &[
         path: "/settings/ui/compact",
         aliases: &[],
         description: "settings: compact mode on/off",
+        destructive: false,
+    },
+    CommandSpec {
+        id: CommandId::SettingsChrome,
+        path: "/settings/ui/chrome",
+        aliases: &[],
+        description: "settings: chrome bar visibility on/off",
+        destructive: false,
+    },
+    CommandSpec {
+        id: CommandId::SettingsGit,
+        path: "/settings/ui/git",
+        aliases: &[],
+        description: "settings: git repository bar visibility on/off",
         destructive: false,
     },
     CommandSpec {
@@ -491,6 +509,14 @@ mod tests {
             Some(CommandId::SettingsCompact)
         );
         assert_eq!(
+            resolve("/settings/ui/chrome"),
+            Some(CommandId::SettingsChrome)
+        );
+        assert_eq!(
+            resolve("/settings/ui/git"),
+            Some(CommandId::SettingsGit)
+        );
+        assert_eq!(
             resolve("/settings/keyboard"),
             Some(CommandId::SettingsKeyboard)
         );
@@ -559,7 +585,7 @@ mod tests {
         // Valid nested discovery is retained.
         assert_eq!(
             paths(search("settings/ui")),
-            vec!["/settings/ui/theme", "/settings/ui/compact"]
+            vec!["/settings/ui/theme", "/settings/ui/compact", "/settings/ui/chrome", "/settings/ui/git"]
         );
         assert_eq!(paths(search("need")), vec!["/settings/ai/need"]);
         assert_eq!(paths(search("settings/ai/need")), vec!["/settings/ai/need"]);
@@ -705,7 +731,8 @@ mod tests {
                 "/settings/ai/model",
                 "/settings/ai/prompt",
                 "/settings/ui/theme",
-                "/settings/ui/compact"
+                "/settings/ui/compact",
+                "/settings/ui/chrome"
             ]
         );
     }
@@ -741,13 +768,13 @@ mod tests {
         // and compact.
         assert_eq!(
             paths(search("settings/ui")),
-            vec!["/settings/ui/theme", "/settings/ui/compact"]
+            vec!["/settings/ui/theme", "/settings/ui/compact", "/settings/ui/chrome", "/settings/ui/git"]
         );
         // The bare prefix discovers the whole
         // hierarchy: /settings itself at the prefix
         // rank, then its children in registry order.
         let hits = paths(search("settings"));
         assert_eq!(hits.first(), Some(&"/settings"));
-        assert_eq!(hits.len(), 10, "{hits:?}");
+        assert_eq!(hits.len(), 12, "{hits:?}");
     }
 }
