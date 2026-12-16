@@ -80,6 +80,7 @@ gev-ai.
 tui/src/app.rs             app state / event loop (+ app/ modules)
 tui/src/app/ai_panel.rs    AI panel: transcript, selectors, settings view
 tui/src/commands.rs        UI-independent local slash-command registry
+tui/src/keybindings.rs     shared keybinding registry and shortcut reference rows
 tui/src/model.rs           outline view model over rrg's Section tree
 tui/src/edit.rs            section edit buffer (undo, hash-guarded save)
 tui/src/state.rs           viewer slice of state.toml (+ theme.rs)

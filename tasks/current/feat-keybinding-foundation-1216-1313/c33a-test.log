@@ -1,0 +1,27 @@
+warning: unused variable: `home`
+    --> src\app\tests.rs:6505:10
+     |
+6505 |     let (home, mut m) = a6g_credential_home(
+     |          ^^^^ help: if this is intentional, prefix it with an underscore: `_home`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+    --> src\app\tests.rs:7696:17
+     |
+7696 |     let (_home, mut m) = a6g_credential_home(
+     |                 ----^
+     |                 |
+     |                 help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: `gev` (lib test) generated 2 warnings (run `cargo fix --lib -p gev --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.03s
+     Running unittests src\lib.rs (C:\Users\ncode\scripts\gev\target\debug\build\gev/bb2b2b90534da853\out\gev-bb2b2b90534da853.exe)
+
+running 1 test
+test app::tests::c33a_registry_resolves_and_dispatches_view_edit_and_ask_actions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 692 filtered out; finished in 0.45s
+

@@ -18126,3 +18126,116 @@ fn c32_e2_long_cjk_prompt_opens_the_editor_at_80x24() {
         "the cancelled opening changed nothing"
     );
 }
+
+
+// ---- C3.3A: registry-backed dispatch regression ----
+
+#[test]
+fn c33a_registry_resolves_and_dispatches_view_edit_and_ask_actions() {
+    use crate::keybindings::{resolve_key_event, ActionId, Context};
+
+    // View: case-distinct first/last actions resolve and dispatch.
+    let mut m = two_root_model();
+    set_viewport(&mut m, 80, 24, 0);
+    assert_eq!(
+        resolve_key_event(
+            Context::CodeView,
+            KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE),
+        ),
+        Some(ActionId::ViewSelectLast)
+    );
+    press(&mut m, KeyCode::Char('G'));
+    assert_eq!(m.selected, m.rows.len() - 1);
+    assert_eq!(
+        resolve_key_event(
+            Context::CodeView,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+        ),
+        Some(ActionId::ViewSelectFirst)
+    );
+    press(&mut m, KeyCode::Char('g'));
+    assert_eq!(m.selected, 1, "first selectable row after the header");
+
+    // Ctrl+C stays the fixed view no-op; plain c resolves to compact.
+    assert_eq!(
+        resolve_key_event(
+            Context::CodeView,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ),
+        None
+    );
+    press_ctrl(&mut m, KeyCode::Char('c'));
+    assert!(!m.compact);
+    assert!(m.edit.is_none());
+    press(&mut m, KeyCode::Char('c'));
+    assert!(m.compact);
+
+    // Ctrl+A resolves to outline selection ahead of plain a (ask).
+    assert_eq!(
+        resolve_key_event(
+            Context::CodeView,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+        ),
+        Some(ActionId::ViewSelectAllRows)
+    );
+    press_ctrl(&mut m, KeyCode::Char('a'));
+    assert_eq!(m.view_selection_range(), Some((1, 7)));
+    assert!(!m.ai.open);
+    press(&mut m, KeyCode::Esc);
+    assert!(m.view_selection.is_none(), "Esc cleared the outline selection");
+
+    // Section editor: undo and both redo shapes use registry actions.
+    let (mut m, path) = temp_model("c33adispatch", TWO_ROOT_SRC);
+    select_section(&mut m, &[0]);
+    press(&mut m, KeyCode::Enter);
+    assert!(m.edit.is_some());
+    press(&mut m, KeyCode::Char('x'));
+    assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "xfn a() {");
+    assert_eq!(
+        resolve_key_event(
+            Context::SectionEditor,
+            KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL),
+        ),
+        Some(ActionId::EditUndo)
+    );
+    press_ctrl(&mut m, KeyCode::Char('z'));
+    assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "fn a() {");
+    assert_eq!(
+        resolve_key_event(
+            Context::SectionEditor,
+            KeyEvent::new(
+                KeyCode::Char('Z'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+        ),
+        Some(ActionId::EditRedo)
+    );
+    press_ctrl_shift(&mut m, KeyCode::Char('Z'));
+    assert_eq!(m.edit.as_ref().unwrap().lines[0].text, "xfn a() {");
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+
+    // Ask panel: Ctrl+P toggles the selector; Esc closes the panel.
+    let url = ai_stub(vec![ai_sse(&["unused"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    assert_eq!(
+        resolve_key_event(
+            Context::AskPanel,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+        ),
+        Some(ActionId::AskToggleProvider)
+    );
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    assert!(m.ai.dropdown.is_some());
+    press(&mut m, KeyCode::Esc);
+    assert!(m.ai.dropdown.is_none());
+    assert_eq!(
+        resolve_key_event(
+            Context::AskPanel,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        ),
+        Some(ActionId::AskClose)
+    );
+    press(&mut m, KeyCode::Esc);
+    assert!(!m.ai.open);
+}

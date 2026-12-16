@@ -1563,7 +1563,7 @@ mod tests {
     }
 
     #[test]
-    fn every_shown_default_resolves_to_its_action() {
+    fn every_default_resolves_to_its_action() {
         for spec in BINDINGS {
             let Some(action) = spec.action() else {
                 continue;
@@ -1588,6 +1588,7 @@ mod tests {
     #[test]
     fn reserved_controls_never_resolve_through_configurable_lookup() {
         for context in [
+            Context::CodeView,
             Context::AskPanel,
             Context::AskPanelCommand,
             Context::FindBar,

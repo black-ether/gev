@@ -18,16 +18,16 @@ warning: variable does not need to be mutable
      = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
 
 warning: `gev` (lib test) generated 2 warnings (run `cargo fix --lib -p gev --tests` to apply 2 suggestions)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.41s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 11.25s
      Running unittests src\lib.rs (C:\Users\ncode\scripts\gev\target\debug\build\gev/bb2b2b90534da853\out\gev-bb2b2b90534da853.exe)
 
 running 6 tests
-test keybindings::tests::edit_redo_shapes_and_context_key_reuse_are_preserved ... ok
 test keybindings::tests::case_and_modifier_distinctions_are_preserved ... ok
-test keybindings::tests::every_shown_default_resolves_to_its_action ... ok
+test keybindings::tests::edit_redo_shapes_and_context_key_reuse_are_preserved ... ok
+test keybindings::tests::every_default_resolves_to_its_action ... ok
 test keybindings::tests::reserved_controls_never_resolve_through_configurable_lookup ... ok
 test keybindings::tests::registry_is_valid_and_unique ... ok
 test keybindings::tests::shortcut_rows_cover_contexts_and_derive_keys_from_registry ... ok
 
-test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 686 filtered out; finished in 0.00s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 687 filtered out; finished in 0.00s
 

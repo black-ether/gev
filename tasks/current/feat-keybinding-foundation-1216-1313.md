@@ -2,27 +2,115 @@
 
 - Agent: Coder S
 - Started: 2026-12-16T13:14:01+08:00
-- Completed: pending
+- Completed: 2026-12-16T13:32:43+08:00 (implementation + local
+  verification; awaiting manual verification; not pushed or merged)
 - Baseline: `cli-daemon-g1`, working tree clean at `3c6e213`
   (`bdb1348` + the user's `workflow update` commit touching only
   `AGENTS.md`). C1, C2, C3.1 and C3.2 accepted and archived.
 
 ## Report
 
-- Outcome: in progress — source assessment committed before production
-  changes.
-- What changed: task assessment only.
-- How: read the keyboard handlers in `tui/src/app.rs`,
-  `app/ai_panel.rs`, `app/edit_session.rs`, `app/find_bar.rs`,
-  `app/mouse.rs`, `help.rs` and the C3.2 shortcut reference; captured
-  pre-change test and release-build baselines.
-- Verification: baseline editor suite (`cargo test --all-targets` in
-  `tui/`) exit 0 — lib 686, bin 7, ai_a7a 5, golden 2, highlight 9,
-  state_cli 2 passed, 0 failed/ignored; logs in
-  `tasks/current/feat-keybinding-foundation-1216-1313/`. Baseline
-  `cargo build --release` in `tui/` exit 0, no warnings.
-- Left over: implementation, regression tests, reference migration,
-  MAP.md navigation update.
+- Outcome: done — checkpoint A implemented, locally verified and
+  committed on `cli-daemon-g1`; awaiting manual verification. Not
+  pushed and not merged.
+- What changed: added `tui/src/keybindings.rs` (editor-owned,
+  UI-independent keybinding registry: typed key/modifier/chord
+  representation, stable `ActionId` identifiers, labels, shortcut
+  groups, interaction contexts, default bindings, configurable-vs-
+  reserved distinction, specificity-based resolver, registry-derived
+  shortcut reference rows, validation); migrated ordinary configurable
+  shortcuts in view, section editor and ask panel to registry-backed
+  dispatch while reusing existing action handlers and preserving the
+  existing routing hierarchy; made the settings read-only shortcut
+  reference consume registry metadata (including reserved fixed
+  controls); added registry validity/case/modifier/context tests and a
+  dispatch regression test; documented the new module in `MAP.md`.
+- Migrated actions: 38 configurable actions, all in `BINDINGS` with
+  stable ids — code view (23): quit (`q`/`Esc`), move up/down
+  (`Up`/`Down`), page up/down, scroll page up/down (`Alt+PageUp/Down`),
+  first/last (`g`/`G`), collapse/expand (`Left`/`Right`), enter edit
+  (`Enter`), compact (`c`), comments (`m`), theme (`t`), ask (`a`),
+  open find (`/` or `Ctrl+F`), next/previous match (`n`/`N`), select
+  all rows (`Ctrl+A`), extend selection (`Shift+Up/Down`), delete
+  selected rows (`Backspace`/`Delete` into draft); section editor (8):
+  save (`Ctrl+S`), undo (`Ctrl+Z`), redo (`Ctrl+Shift+Z`/`Ctrl+Y`),
+  copy (`Ctrl+C`), cut (`Ctrl+X`), select all (`Ctrl+A`), find
+  (`Ctrl+F`), leave editor (`Esc`); ask panel (7): close/cancel stream
+  (`Esc`), toggle provider selector (`Ctrl+P`), test connection
+  (`Ctrl+T`), scroll transcript up/down (`Up`/`Down`), page transcript
+  up/down (`PgUp`/`PgDn`).
+- Fixed controls deliberately left outside configurable dispatch:
+  outline-selection and rendered-text selection/clipboard precedence
+  layer in `handle_key` (`Ctrl+C` copy of rendered selection, `Esc`
+  clear, arbitrary-key clear, outline-selection `a` ask trigger, view
+  `Ctrl+C` no-op guard, conditional outline-selection `Delete`/
+  `Backspace` handling); edit pending Reload/Discard confirmations and
+  all text-entry primitives (`Enter` split, `Backspace`/`Delete`,
+  arrows/Home/End with Ctrl/Shift, `Ctrl+Backspace`, printable chars);
+  search bar `/` ownership and query editing; AI command suggestions
+  (Up/Down/Tab/Esc and command-shaped Enter); C3.2 settings and
+  keyboard-reference view ownership incl. presentation gate and
+  prompt-edit Enter/Esc; provider/model dropdown, provider form,
+  credential form and manual model entry (navigation, text editing,
+  consent `y`, Delete/Ctrl+D/Ctrl+T confirmation operations); comments
+  `m` force-offer disarm; AI connection-test and provider-removal arm/
+  disarming and presentation authorization. These are recorded as
+  reserved metadata in `BINDINGS` where the reference shows them.
+- Files changed: `tui/src/keybindings.rs` (new), `tui/src/lib.rs`
+  (module export), `tui/src/app.rs` (`handle_key`), 
+  `tui/src/app/edit_session.rs` (`handle_edit_key`),
+  `tui/src/app/ai_panel.rs` (`handle_ai_key`, settings shortcut rows),
+  `tui/src/app/tests.rs` (registry dispatch regression; C3.2 reference
+  test now reads registry rows), `MAP.md` (navigation line), this task
+  record + evidence logs. Architectural boundary: registry logic lives
+  only in `tui/src/keybindings.rs`, depends only on the existing
+  `crossterm` input types, never reaches into Ratatui, AI transport or
+  profile persistence; dispatch consumes `resolve`/`resolve_key_event`
+  from its existing handlers.
+- Verification: baseline `cargo test --all-targets` in `tui/` exit 0 —
+  lib 686, bin 7, ai_a7a 5, golden 2, highlight 9, state_cli 2 passed,
+  0 failed/ignored (`baseline-test.log`); baseline `cargo build
+  --release` exit 0, no warnings (`baseline-release.log`). Final full
+  editor suite: `cargo test --all-targets` in `tui/` exit 0 — lib 693,
+  bin 7, ai_a7a 5, golden 2, highlight 9, state_cli 2 passed, 0 failed/
+  ignored (`final-test.log`); targeted `cargo test --lib keybindings::`
+  exit 0 (6 passed), `cargo test --lib c33a_` exit 0 (1 passed).
+  Release build: `cargo build --release` in `tui/` exit 0, no warnings
+  (`release-build.log`). Existing two test-only warnings (`home`
+  unused, unnecessary `mut`) are unchanged from baseline; no new
+  warnings.
+- How: read all keyboard handlers and the C3.2 reference; recorded the
+  inventory/precedence/modifier contracts in this task file and
+  committed the assessment (`3338b59`) before production edits. Built
+  one `BINDINGS` table (configurable actions + reserved fixed controls),
+  a specificity resolver (exact > contains > without > any, preserving
+  uppercase/lowercase and modifier distinctions), registry-derived
+  reference rows, and migrated only the ordinary commands to
+  `resolve`/`resolve_key_event` dispatch. Implemented in
+  `3d29fdc`; the registry-dispatch regression, reflection tests and
+  MAP.md line follow in the closing commit.
+- Manual verification: in `tui/` run `cargo test --all-targets` and
+  `cargo build --release`; run `gev-editor <file>` and check view keys
+  (`q`/`Esc`, `g`/`G`, `n`/`N` after `/`, `c`, `m`, `t`, `a`, `Ctrl+F`,
+  `Alt+PageUp/Down`, `Shift+Up/Down`, `Ctrl+A`, `Delete` on selection,
+  `Ctrl+C` no-op), edit keys (`Enter`, `Ctrl+S`, `Ctrl+Z`,
+  `Ctrl+Shift+Z`/`Ctrl+Y`, `Ctrl+C/X/A/F`, dirty `Esc` + `y`/`n`/`Esc`),
+  ask-panel keys (`a`, `Esc`, `Ctrl+P`, `Ctrl+T` twice, `/settings/
+  keyboard` search and scroll), and confirmation flows and reference rows show
+  the expanded fixed controls.
+- Left over / limitations: no shortcut grid, mouse navigation, key
+  capture, rebinding, conflict detection or binding persistence (B/C);
+  settings reference is generated from registry metadata, while the
+  compact `--help` page remains prose; fixed controls listed above are
+  intentionally not configurable in A. Remote push/CI deferred per
+  instruction. Unrelated concurrent edits appeared in the working tree
+  during this task in `ai/src/ailog.rs`, `ai/src/session.rs` and
+  `tui/src/app/ai_panel.rs` (conversation-title work, not made by this
+  task); they are left untouched and are not part of these commits.
+- Evidence: logs in
+  `tasks/current/feat-keybinding-foundation-1216-1313/`
+  (`baseline-*`, `kb-test.log`, `c33a-test.log`, `final-test.log`,
+  `release-build.log`).
 
 ## Prompt (verbatim)
 
@@ -384,14 +472,33 @@ AI input `Enter` send/apply/toggle, `Backspace/Delete`, `Left/Right`,
       fixed controls.
   - Where: `tui/src/keybindings.rs` (`shortcut_rows`),
     `tui/src/app/ai_panel.rs` (`settings_shortcut_hits`).
-- [ ] Regression tests for registry validity, registry-backed dispatch,
+- [x] Regression tests for registry validity, registry-backed dispatch,
       case/modifier distinctions, context reuse, text entry, modal
       precedence, selection/clipboard, AI commands/settings and
       consequential confirmations.
-- [ ] Full editor suite on native Windows captured with Cargo exit
+  - Where: `tui/src/keybindings.rs` tests (registry validity,
+    defaults, case/modifier distinctions, redo shapes, context reuse,
+    reserved controls, reference rows) and
+    `tui/src/app/tests.rs::c33a_registry_resolves_and_dispatches_view_edit_and_ask_actions`;
+    existing editor suite retained for text-entry, modal precedence,
+    selection/clipboard, AI command/settings and confirmation flows.
+  - Evidence: `cargo test --lib keybindings::` exit 0 (6 passed);
+    `cargo test --lib c33a_` exit 0 (1 passed); full suite below.
+- [x] Full editor suite on native Windows captured with Cargo exit
       codes; release build with no new warnings.
-- [ ] MAP.md navigation updated where appropriate; final report; local
-      commits; clean working tree; no push/merge.
+  - Evidence: `cargo test --all-targets` exit 0 — lib 693, bin 7,
+    ai_a7a 5, golden 2, highlight 9, state_cli 2 passed; 0 failed/
+    ignored (`final-test.log`); `cargo build --release` exit 0, no
+    warnings (`release-build.log`); baseline logs preserved.
+- [x] MAP.md navigation updated where appropriate; final report; local
+      commits; no push/merge.
+  - Where: `MAP.md` gev-editor tree adds `tui/src/keybindings.rs`.
+  - Evidence: assessment commit `3338b59`; implementation commit
+    `3d29fdc`; follow-up commit for this report/tests/MAP/evidence.
+  - Note: working tree contains unrelated concurrent edits in
+    `ai/src/ailog.rs`, `ai/src/session.rs`, `tui/src/app/ai_panel.rs`
+    observed during the task; left untouched and not committed here.
+    All files changed by this task are committed; no push performed.
 
 ## Plan / log
 
@@ -403,5 +510,10 @@ AI input `Enter` send/apply/toggle, `Backspace/Delete`, `Left/Right`,
   `app/ai_panel.rs`; reference now reads registry rows; full editor
   suite (`cargo test --all-targets`) exit 0 — lib 692, bin 7,
   ai_a7a 5, golden 2, highlight 9, state_cli 2 passed (`test-after-dispatch.log`).
-- Pending: extra registry-dispatch regression test, MAP.md navigation,
-  release build check, final suite, report, archive/close.
+- Registry-dispatch regression test added (`c33a_...`) with targeted
+  run exit 0; MAP.md navigation line added; release build exit 0 no
+  warnings (`release-build.log`); final full editor suite exit 0 —
+  lib 693, bin 7, ai_a7a 5, golden 2, highlight 9, state_cli 2 passed
+  (`final-test.log`). Report finalized; local commits only; no push.
+- Parked awaiting manual verification (task record kept under
+  `tasks/current/`; not archived until acceptance).
