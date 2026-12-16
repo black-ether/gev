@@ -1,0 +1,19 @@
+      3 src\tests.rs: warning: field assignment outside of initializer for an instance created with Default::default()
+      2 tests\cli_pipes.rs: warning: variable does not need to be mutable
+      1 tests\cli_pipes.rs: warning: doc list item without indentation
+      1 tests\cli_pipes.rs: warning: calling `as_bytes` after slicing a string: help: try: `&response.as_bytes()[..split]`
+      1 tests\cli_command.rs: warning: method `env_command` is never used
+      1 tests\cli_command.rs: warning: doc list item without indentation
+      1 tests\cli_ask.rs: warning: the borrowed expression implements the required traits: help: change this to: `events[0]`
+      1 src\update\transaction\retained.rs: warning: this `if` statement can be collapsed
+      1 src\update\transaction\images.rs: warning: returning the result of a `let` binding from a block
+      1 src\update\tests.rs: warning: variable does not need to be mutable
+      1 src\update\archive.rs: warning: items after a test module
+      1 src\shell.rs: warning: try not to call a closure in the expression where it is declared
+      1 src\session_driver.rs: warning: this function has too many arguments (8/7)
+      1 src\prepare.rs: warning: this function has too many arguments (8/7)
+      1 src\prepare.rs: warning: empty line after doc comment
+      1 src\daemon.rs: warning: field assignment outside of initializer for an instance created with Default::default()
+      1 src\daemon.rs: error: this loop never actually loops
+      1 src\command.rs: warning: this function has too many arguments (10/7)
+      1 src\ask.rs: warning: this function has too many arguments (8/7)

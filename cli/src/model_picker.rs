@@ -36,12 +36,6 @@ use crate::prompt::{Prompt, TerminalPrompt};
 // Navigation CLAMPS at both ends (no wrap) — the
 // stated rule the tests pin.
 
-/// One provider as the picker shows it — the same
-/// assembly `model_list` prints (effective set
-/// through `merged_with_state`, effective model,
-/// the current provider marked, a blocked
-/// selection shown distinctly).
-
 /// A key for the picker, in the state machine's
 /// own terms (translated from crossterm by the
 /// runner, driven directly under test).

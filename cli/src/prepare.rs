@@ -13,6 +13,19 @@ pub(super) fn env_get(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name)
 }
 
+/// The checked fresh read of the AI slice is
+/// gev-ai's own public loader (A8b):
+/// `aistate::load_from_path_checked` — the one
+/// definition of "read reliably" (absent = the
+/// empty slice is the truth; UTF-8 + parseable
+/// TOML = its tolerant slice; anything else is
+/// unreliable), shared with the editor's reconcile
+/// discipline (A7f.2 S3). The A8a.1 local mirror of
+/// that discipline is retired in its favour: it
+/// could not reach the document-level TOML-validity
+/// class through the public surface, and now it
+/// does not have to.
+
 pub(super) fn refusal_text(refusal: Refusal) -> String {
     match refusal {
         Refusal::NoConfig => "no provider configuration resolved".to_string(),

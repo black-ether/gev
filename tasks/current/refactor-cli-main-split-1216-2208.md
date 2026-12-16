@@ -117,6 +117,25 @@ Line counts after stage 2: main.rs 4,426 (router + inline tests);
 ask 285, clipboard 200, command 479, document 715, model_cmd 1,158,
 model_picker 706, prepare 496, prompt 291, setup 506, shell 406.
 
+### Stage 3 — the inline test module to tests.rs
+
+The 3,666-line inline `#[cfg(test)] mod tests` became `cli/src/tests.rs`,
+dedented by exactly four spaces; the raw-string fixture lines that start at
+column 0 stayed untouched, so every body line is the source line or the source
+line dedented by four (3,763 lines compared, all matching). `use super::*;`
+stays the file's first line; the module glob imports and the std/gev-ai imports
+the shared list used to provide follow it.
+
+main.rs is now 608 lines: crate doc, `mod` list, crate-root re-exports, the
+router (`main`, `run_invocation`, the ask/command grammar, `ai_route`), and
+`#[cfg(test)] mod tests;`.
+
+One correction carried in this commit: two section banners had absorbed the doc
+comment of the item after them across a module boundary (`ProviderRow`'s note
+had landed in model_picker.rs; the same for the detached `refusal_text` note in
+prepare.rs). Their banner ranges now end at the comment block, so each note sits
+with its item.
+
 ## Report
 
 Outcome: (pending)

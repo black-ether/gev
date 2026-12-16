@@ -1058,6 +1058,11 @@ pub(super) fn model_add(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Opt
     0
 }
 
+/// One provider as the picker shows it — the same
+/// assembly `model_list` prints (effective set
+/// through `merged_with_state`, effective model,
+/// the current provider marked, a blocked
+/// selection shown distinctly).
 pub(super) struct ProviderRow {
     pub(super) name: String,
     pub(super) model: String,
