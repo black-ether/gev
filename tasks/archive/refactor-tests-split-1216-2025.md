@@ -6,7 +6,71 @@ Completed: 2026-12-16 20:53 +0800 CST
 
 ## Original prompt
 
-> [Note: model was just switched from DeepSeek-V4.1-Flash-1017 to DeepSeek-V4.1-Flash-1017 via deepseek. Adjust your self-identification accordingly.]
+# Structural cleanup — app/tests.rs
+
+Target: `tui/src/app/tests.rs` (~20,743 lines).
+
+Follow AGENTS.md and work against the current HEAD.
+
+## Objective
+
+Mechanically split the monolithic application test file into feature-specific test modules. Improve source locality without changing test behavior or production code.
+
+## Proposed boundaries
+
+The following ranges are indicative, based on the current source outline:
+
+| Module | Original lines |
+|---|---|
+| theme_state.rs | 14–1061 |
+| navigation.rs | 1063–1576 |
+| editing.rs | 1578–2580 |
+| mouse_clipboard.rs | 2582–3599 |
+| chrome.rs | 3601–3966 |
+| ai_chat.rs | 3968–4717 |
+| provider_state.rs | 4719–5672 |
+| provider_forms.rs | 5674–8458 |
+| provider_config.rs | 8460–10652 |
+| ai_selection.rs | 10654–12345 |
+| find.rs | 12347–12623 |
+| fetch_stream.rs | 12625–13871 |
+| ai_drafts.rs | 13873–15187 |
+| commands.rs | 15189–17200 |
+| settings.rs | 17202–18247 |
+| shortcuts.rs / repository.rs | 18249–20743 |
+
+Keep tests.rs as the parent module containing module declarations and shared fixtures, helpers and synchronization primitives.
+
+## Assessment
+
+Inspect the actual test functions and helper dependencies before extraction. Do not blindly cut at the supplied line numbers.
+
+If the proposed boundaries are broadly compatible, proceed directly. Adjust boundaries where necessary.
+
+Preserve shared environment locks, temporary-directory fixtures and other synchronization mechanisms. Do not duplicate them per module.
+
+Rust Analyzer currently reports 14 E0133 diagnostics in tests.rs. Check whether Cargo reproduces them. Report the discrepancy if it does not. Do not change the Rust edition or introduce unsafe blocks as part of this cleanup.
+
+## Constraints
+
+- Move existing tests without rewriting their bodies or assertions.
+- Preserve test attributes, comments, fixtures and synchronization.
+- Account for module-relative paths and changed fully qualified test names where necessary.
+- No new tests, dependencies or abstractions.
+- No production behavior changes.
+- No unrelated formatting or warning cleanup.
+
+## Verification
+
+Reuse the recent passing baseline if still applicable.
+
+Check that the original test inventory is preserved. Run the editor test suite once after extraction and compare the test counts.
+
+No release build is required for this test-only refactor.
+
+Commit the completed extraction. Report the resulting module structure, approximate line counts, test results and any deviations.
+
+Stop after this file. Do not push or merge.\
 >
 > # Structural cleanup — app/tests.rs
 >
