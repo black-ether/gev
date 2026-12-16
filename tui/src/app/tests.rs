@@ -692,6 +692,7 @@ fn stored_custom_without_a_theme_file_falls_back_to_default() {
             compact: Some(true),
             comments: None,
             repo_bar: None,
+            keybindings: None,
             ai: gev_ai::aistate::AiSlice::default(),
         },
         false,
@@ -10280,6 +10281,7 @@ fn a6a_panel_state_write_preserves_the_view_triple() {
         compact: Some(true),
         comments: Some(false),
         repo_bar: None,
+        keybindings: None,
         ai: gev_ai::aistate::AiSlice {
             provider: Some("stub".to_string()),
             ..gev_ai::aistate::AiSlice::default()
@@ -19462,10 +19464,10 @@ fn c33c_c2_capture_assignment_cancel_conflict_and_immediate_agreement() {
     press(&mut m, KeyCode::Enter);
     press_question(&mut m);
     assert!(c33b_overlay(&m).capture_active());
+    let notice = c33b_overlay(&m).notice_text().unwrap_or("").to_string();
     assert!(
-        c33b_overlay(&m).notice_text().unwrap_or("").contains("shortcut-grid open control"),
-        "open key rejected: {:?}",
-        c33b_overlay(&m).notice_text()
+        notice.contains("shortcut-grid open control") || notice.contains("open the shortcut grid"),
+        "open key rejected: {notice}"
     );
     press(&mut m, KeyCode::Esc);
     press(&mut m, KeyCode::Esc);
@@ -19614,5 +19616,318 @@ fn c33c_c2_capture_isolates_underlying_document_and_panel_draft() {
     assert!(m.shortcut_grid.is_none());
     assert!(m.ai.settings.is_some(), "settings restored");
     assert_eq!(m.ai.input, "draft", "draft preserved after close");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+
+#[test]
+fn c33c_c3_persistence_roundtrip_restoration_and_unrelated_config() {
+    use crate::keybindings::{ActionId, Context, InputKey, Key, Modifiers};
+    let dir = std::env::temp_dir().join(format!("gev-c33c-c3-roundtrip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.toml");
+    let initial = "preset = \"Matrix\"\ncompact = true\ncomments = false\nai_provider = \"Alpha\"\nfuture_setting = 7\n\n[keybindings]\n\"view.cycle_theme@t\" = \"z\"\n";
+    std::fs::write(&path, initial).unwrap();
+    // Startup applies valid overrides; the file is not rewritten.
+    let mut m = two_root_model();
+    m.attach_state(Some(path.clone()), crate::state::load_from_path(&path), false);
+    assert_eq!(
+        m.keybindings.resolve(Context::CodeView, &InputKey::new(Key::Char('z'), Modifiers::NONE)),
+        Some(ActionId::ViewCycleTheme),
+        "stored override applies"
+    );
+    assert_eq!(
+        m.keybindings.resolve(Context::CodeView, &InputKey::new(Key::Char('t'), Modifiers::NONE)),
+        None,
+        "replaced default removed"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), initial, "startup never rewrites state");
+    // A successful change takes effect immediately and persists only
+    // the override table while preserving unrelated configuration.
+    c33c_open_grid(&mut m);
+    c33c_select_tile(&mut m, "cycle the theme preset", "code view");
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Char('k'));
+    assert!(!c33b_overlay(&m).capture_active(), "valid assignment accepted");
+    assert_eq!(
+        m.keybindings.resolve(Context::CodeView, &InputKey::new(Key::Char('k'), Modifiers::NONE)),
+        Some(ActionId::ViewCycleTheme)
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"view.cycle_theme@t\" = \"k\""), "{text}");
+    assert!(text.contains("preset = \"Matrix\""), "{text}");
+    assert!(text.contains("compact = true"), "{text}");
+    assert!(text.contains("comments = false"), "{text}");
+    assert!(text.contains("ai_provider = \"Alpha\""), "{text}");
+    assert!(text.contains("future_setting = 7"), "{text}");
+    press(&mut m, KeyCode::Esc);
+    // Restart: a fresh model over the same state file applies it.
+    let mut m2 = two_root_model();
+    m2.attach_state(Some(path.clone()), crate::state::load_from_path(&path), false);
+    assert_eq!(
+        m2.keybindings.resolve(Context::CodeView, &InputKey::new(Key::Char('k'), Modifiers::NONE)),
+        Some(ActionId::ViewCycleTheme)
+    );
+    let before_theme = m2.theme_set.active();
+    press(&mut m2, KeyCode::Char('k'));
+    assert_ne!(m2.theme_set.active(), before_theme, "rebound key works after restart");
+    // Individual restore (r) removes only the selected binding slot.
+    c33c_open_grid(&mut m2);
+    c33c_select_tile(&mut m2, "cycle the theme preset", "code view");
+    press(&mut m2, KeyCode::Char('r'));
+    assert!(!c33b_overlay(&m2).notice_text().unwrap_or("").contains("could not"));
+    assert_eq!(
+        m2.keybindings.resolve(Context::CodeView, &InputKey::new(Key::Char('t'), Modifiers::NONE)),
+        Some(ActionId::ViewCycleTheme),
+        "individual reset restores the default"
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("view.cycle_theme@t"), "override entry removed: {text}");
+    assert!(!text.contains("[keybindings]"), "empty keybindings table removed: {text}");
+    // The theme cycle made the active preset persist as Default; the
+    // reset itself must leave every unrelated field exactly as it was.
+    assert!(text.contains("preset = \"Default\""), "{text}");
+    assert!(text.contains("compact = true"), "{text}");
+    assert!(text.contains("comments = false"), "{text}");
+    assert!(text.contains("ai_provider = \"Alpha\""), "{text}");
+    assert!(text.contains("future_setting = 7"), "{text}");
+    press(&mut m2, KeyCode::Esc);
+    // Complete restore (R) clears multiple overrides only.
+    let multi = "preset = \"Midnight\"\ncompact = false\n\n[keybindings]\n\"view.cycle_theme@t\" = \"z\"\n\"view.quit@q\" = \"x\"\n";
+    std::fs::write(&path, multi).unwrap();
+    let mut m3 = two_root_model();
+    m3.attach_state(Some(path.clone()), crate::state::load_from_path(&path), false);
+    assert_eq!(m3.keybindings.override_count(), 2);
+    c33c_open_grid(&mut m3);
+    press(&mut m3, KeyCode::Char('R'));
+    assert_eq!(m3.keybindings.override_count(), 0, "all defaults restored");
+    assert_eq!(
+        m3.keybindings.resolve(Context::CodeView, &InputKey::new(Key::Char('q'), Modifiers::NONE)),
+        Some(ActionId::ViewQuit)
+    );
+    assert_eq!(
+        m3.keybindings.resolve(Context::CodeView, &InputKey::new(Key::Char('t'), Modifiers::NONE)),
+        Some(ActionId::ViewCycleTheme)
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("[keybindings]"), "{text}");
+    assert!(text.contains("preset = \"Midnight\""), "{text}");
+    assert!(text.contains("compact = false"), "{text}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn c33c_c3_failed_writes_leave_effective_binding_and_file_unchanged() {
+    use crate::keybindings::{ActionId, Context, InputKey, Key, Modifiers};
+    let dir = std::env::temp_dir().join(format!("gev-c33c-c3-fail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.toml");
+    let initial = "preset = \"Matrix\"\ncompact = true\n";
+    std::fs::write(&path, initial).unwrap();
+    // A directory at the sidecar lock path makes the transaction fail
+    // without touching the existing state file.
+    let lock = dir.join("state.toml.lock");
+    std::fs::create_dir_all(&lock).unwrap();
+    let mut m = two_root_model();
+    m.attach_state(Some(path.clone()), crate::state::load_from_path(&path), false);
+    c33c_open_grid(&mut m);
+    c33c_select_tile(&mut m, "cycle the theme preset", "code view");
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Char('k'));
+    assert!(!c33b_overlay(&m).capture_active(), "capture ends on write failure");
+    let notice = c33b_overlay(&m).notice_text().unwrap_or("").to_string();
+    assert!(notice.contains("could not save binding"), "{notice}");
+    let flat = c31_e2_squash(&c31_e3_draw(&mut m, 80, 24));
+    assert!(flat.contains("could not save binding"), "failure notice visible in grid: {flat}");
+    assert_eq!(
+        m.keybindings.resolve(Context::CodeView, &InputKey::new(Key::Char('t'), Modifiers::NONE)),
+        Some(ActionId::ViewCycleTheme),
+        "previous effective binding unchanged on failure"
+    );
+    assert_eq!(
+        m.keybindings.resolve(Context::CodeView, &InputKey::new(Key::Char('k'), Modifiers::NONE)),
+        None
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), initial, "persisted file unchanged");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn c33c_c3_malformed_conflicting_stored_overrides_are_visible_and_preserved() {
+    use crate::keybindings::{ActionId, Context, InputKey, Key, Modifiers};
+    let dir = std::env::temp_dir().join(format!("gev-c33c-c3-bad-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.toml");
+    let initial = "preset = \"Matrix\"\ncompact = true\nfuture = 7\n\n[keybindings]\n\"view.cycle_theme@t\" = \"z\"\n\"view.quit@q\" = \"m\"\n\"view.nope@x\" = \"y\"\n\"view.open_find@/\" = \"bogus\"\n\"editor.save@ctrl+s\" = 3\n";
+    std::fs::write(&path, initial).unwrap();
+    let mut m = two_root_model();
+    m.attach_state(Some(path.clone()), crate::state::load_from_path(&path), false);
+    // Valid entry applies; invalid/conflicting entries are skipped.
+    assert_eq!(
+        m.keybindings.resolve(Context::CodeView, &InputKey::new(Key::Char('z'), Modifiers::NONE)),
+        Some(ActionId::ViewCycleTheme)
+    );
+    assert_eq!(
+        m.keybindings.resolve(Context::CodeView, &InputKey::new(Key::Char('q'), Modifiers::NONE)),
+        Some(ActionId::ViewQuit)
+    );
+    assert_eq!(
+        m.keybindings.resolve(Context::CodeView, &InputKey::new(Key::Char('m'), Modifiers::NONE)),
+        Some(ActionId::ViewToggleComments),
+        "conflicting stored override rejected"
+    );
+    assert_eq!(
+        m.keybindings.resolve(Context::CodeView, &InputKey::new(Key::Char('/'), Modifiers::NONE)),
+        Some(ActionId::ViewOpenFind),
+        "malformed chord entry ignored"
+    );
+    let issues = m.keybinding_issues.join("\n");
+    assert!(issues.contains("unknown action or binding slot"), "{issues}");
+    assert!(issues.contains("unsupported key"), "{issues}");
+    assert!(issues.contains("value must be a string"), "{issues}");
+    assert!(issues.contains("conflict") || issues.contains("toggle the comments view"), "{issues}");
+    assert!(
+        m.status.as_deref().unwrap_or("").contains("stored override(s) ignored"),
+        "startup status summary: {:?}",
+        m.status
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), initial, "startup preserves invalid config");
+    c33c_open_grid(&mut m);
+    let flat = c31_e2_squash(&c31_e3_draw(&mut m, 80, 24));
+    assert!(flat.contains("stored keybindings"), "stored issues visible in grid: {flat}");
+    // A later valid change preserves the unrelated fields and the raw
+    // invalid entries (never silently rewritten).
+    c33c_select_tile(&mut m, "cycle the theme preset", "code view");
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Char('k'));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"view.cycle_theme@t\" = \"k\""), "{text}");
+    assert!(text.contains("\"view.nope@x\""), "{text}");
+    assert!(text.contains("\"view.open_find@/\" = \"bogus\""), "{text}");
+    assert!(text.contains("\"editor.save@ctrl+s\" = 3"), "{text}");
+    assert!(text.contains("preset = \"Matrix\""), "{text}");
+    assert!(text.contains("future = 7"), "{text}");
+    // Explicit restore-all clears the whole override table and issues.
+    press(&mut m, KeyCode::Char('R'));
+    assert_eq!(m.keybindings.override_count(), 0);
+    assert!(m.keybinding_issues.is_empty());
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("[keybindings]"), "{text}");
+    assert!(text.contains("preset = \"Matrix\""), "{text}");
+    assert!(text.contains("future = 7"), "{text}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn c33c_c3_associated_behavior_and_confirmation_safety_after_rebinding() {
+    use crate::keybindings::{parse_chord, ActionId, Context, InputKey, Key, Modifiers};
+    // Comments force-offer: rebind m -> v; the refusal notice names v
+    // and the two-press force still works with the rebound key.
+    let dir = std::env::temp_dir().join(format!("gev-c33c-c3-assoc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.toml");
+    let mut m = Model::new(loaded_for("sample.py", "# Only section\nx = 1\n"));
+    m.attach_state(Some(path.clone()), PersistedState::default(), false);
+    m.keybindings = m
+        .keybindings
+        .with_override("view.toggle_comments@m".to_string(), parse_chord("v").unwrap());
+    press(&mut m, KeyCode::Char('v'));
+    assert_eq!(m.view, ViewKind::Structure);
+    assert!(
+        m.status.as_deref().unwrap_or("").contains("press v again to show anyway"),
+        "force-offer notice uses rebound key: {:?}",
+        m.status
+    );
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Char('v'));
+    assert_eq!(m.view, ViewKind::Structure, "intervening key disarmed force offer");
+    press(&mut m, KeyCode::Char('v'));
+    assert_eq!(m.view, ViewKind::Comments, "second consecutive v forces comments view");
+
+    // AskPanel test-connection confirmation: rebind Ctrl+T -> Ctrl+K;
+    // the disclosure names Ctrl+K and the presentation gate still
+    // blocks an unshown confirmation.
+    let url = ai_stub(vec![ai_sse(&["unused"])]);
+    let mut m = two_root_model();
+    m.attach_state(Some(path.clone()), PersistedState::default(), false);
+    open_ai_view(&mut m, &url);
+    m.ai.open = false;
+    m.ai.entries.clear();
+    m.keybindings = m.keybindings.with_override(
+        "ask.test_connection@ctrl+t".to_string(),
+        parse_chord("ctrl+k").unwrap(),
+    );
+    // Open the panel through /settings/keyboard would need command mode;
+    // instead reopen the panel by invoking the same open_ai_view config
+    // (the session/fixture stands in for a fresh panel open).
+    open_ai_view(&mut m, &url);
+    let _ = m.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    assert!(
+        !ai_notices(&m).iter().any(|n| n.contains("testing stub")),
+        "old Ctrl+T no longer arms the test"
+    );
+    let _ = m.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+    assert!(
+        ai_notices(&m).iter().any(|n| n.contains("press Ctrl+K again to run it")),
+        "disclosure names the rebound key: {:?}",
+        ai_notices(&m)
+    );
+    // Second press before any draw presents the disclosure must remain
+    // blocked by the existing presentation authorization.
+    let _ = m.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+    assert!(
+        ai_notices(&m).iter().any(|n| n.contains("cannot test stub yet")),
+        "unpresented confirmation blocked: {:?}",
+        ai_notices(&m)
+    );
+    assert_eq!(
+        m.keybindings.resolve(Context::AskPanel, &InputKey::new(Key::Char('k'), Modifiers::CONTROL)),
+        Some(ActionId::AskTestConnection)
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn c33c_c3_individual_restore_targets_the_selected_alias_slot() {
+    use crate::keybindings::{ActionId, Context, InputKey, Key, Modifiers};
+    let dir = std::env::temp_dir().join(format!("gev-c33c-c3-alias-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.toml");
+    std::fs::write(
+        &path,
+        "[keybindings]\n\"view.open_find@/\" = \"alt+j\"\n\"view.open_find@ctrl+f\" = \"alt+p\"\n",
+    )
+    .unwrap();
+    let mut m = two_root_model();
+    m.attach_state(Some(path.clone()), crate::state::load_from_path(&path), false);
+    assert_eq!(m.keybindings.override_count(), 2);
+    c33c_open_grid(&mut m);
+    c33c_select_tile(&mut m, "open find", "code view");
+    press(&mut m, KeyCode::Tab);
+    assert_eq!(c33b_overlay(&m).binding_index(), 1);
+    press(&mut m, KeyCode::Char('r'));
+    assert_eq!(m.keybindings.override_count(), 1, "only the selected slot reset");
+    assert_eq!(
+        m.keybindings.resolve(Context::CodeView, &InputKey::new(Key::Char('j'), Modifiers::ALT)),
+        Some(ActionId::ViewOpenFind),
+        "sibling override untouched"
+    );
+    assert_eq!(
+        m.keybindings.resolve(Context::CodeView, &InputKey::new(Key::Char('f'), Modifiers::CONTROL)),
+        Some(ActionId::ViewOpenFind),
+        "selected slot back to default Ctrl+F"
+    );
+    assert_eq!(
+        m.keybindings.resolve(Context::CodeView, &InputKey::new(Key::Char('p'), Modifiers::ALT)),
+        None
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"view.open_find@/\" = \"alt+j\""), "{text}");
+    assert!(!text.contains("ctrl+f"), "{text}");
     std::fs::remove_dir_all(&dir).ok();
 }

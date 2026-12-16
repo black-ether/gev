@@ -38,7 +38,8 @@ const WHEEL_STEP: usize = 3;
 /// count as a double-click (which starts rebinding).
 const DOUBLE_CLICK_MS: u64 = 450;
 
-const FOOTER_TEXT: &str = "shortcuts · ↑↓←→/click/wheel · Enter/2-click rebind · Tab alias · Esc close";
+const FOOTER_TEXT: &str =
+    "shortcuts · ↑↓←→/click · Enter/2-click · Tab alias · r reset · R all · Esc close";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Direction {
@@ -177,6 +178,10 @@ impl ShortcutOverlay {
             self.selected = total - 1;
         }
         self.ensure_visible();
+    }
+
+    pub(super) fn set_issues(&mut self, issues: Vec<String>) {
+        self.issues = issues;
     }
 
     fn clamp_scroll(layout: &GridLayout, view_h: usize, scroll: usize) -> usize {
@@ -637,13 +642,28 @@ impl Model {
                 let forward = key.code == KeyCode::Tab;
                 overlay.cycle_binding(&self.keybindings, forward);
             }
+            KeyCode::Char('r') | KeyCode::Char('R') if key.kind == KeyEventKind::Press => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+                if !ctrl && !alt {
+                    if key.code == KeyCode::Char('R') || shift {
+                        self.reset_all_bindings(&mut overlay);
+                    } else {
+                        self.reset_selected_binding(&mut overlay);
+                    }
+                }
+            }
             _ => {}
         }
         self.shortcut_grid = Some(overlay);
     }
 
-    /// Apply a validated assignment: update the effective keymap and
-    /// rebuild the displayed grid immediately (C3 adds persistence).
+    /// Apply a validated assignment: persist the single-slot override
+    /// first, then rebuild the effective keymap and displayed grid
+    /// immediately. A persistence failure leaves both the previous
+    /// effective binding and the persisted configuration unchanged and
+    /// shows the failure notice inside the grid.
     fn apply_keybinding_assignment(
         &mut self,
         overlay: &mut ShortcutOverlay,
@@ -655,15 +675,110 @@ impl Model {
         old_display: &str,
     ) {
         let _ = (action, &slot);
-        self.keybindings = self.keybindings.with_override(storage_key, chord);
-        overlay.refresh(&self.keybindings);
-        overlay.set_notice(
-            format!(
-                "bound \"{label}\": {old_display} → {}",
-                chord.display()
-            ),
-            false,
-        );
+        let op = crate::state::StateOp::SetKeybinding {
+            key: storage_key,
+            value: chord.storage_string(),
+        };
+        match self.persist_keybinding_op(op) {
+            Ok(disclosure) => {
+                overlay.refresh(&self.keybindings);
+                overlay.set_issues(self.keybinding_issues.clone());
+                let mut msg = format!(
+                    "bound \"{label}\": {old_display} → {}",
+                    chord.display()
+                );
+                if let Some(d) = disclosure {
+                    msg.push_str(" · ");
+                    msg.push_str(&d);
+                }
+                overlay.set_notice(msg, false);
+            }
+            Err(e) => {
+                overlay.capture = None;
+                overlay.set_notice(format!("could not save binding: {e}"), true);
+            }
+        }
+    }
+
+    /// Restore the selected binding slot to its built-in default
+    /// (`r`). Only that slot's override entry is removed; unrelated
+    /// configuration and other overrides are untouched. A persistence
+    /// failure leaves the effective binding and file unchanged.
+    fn reset_selected_binding(&mut self, overlay: &mut ShortcutOverlay) {
+        let Some(tile) = overlay.selected_tile_ref().cloned() else {
+            return;
+        };
+        if !tile.configurable || tile.bindings.is_empty() {
+            overlay.set_notice(
+                format!(
+                    "reserved control — \"{}\" has no binding to restore",
+                    tile.label
+                ),
+                false,
+            );
+            return;
+        }
+        let idx = overlay.binding_idx.min(tile.bindings.len() - 1);
+        let b = &tile.bindings[idx];
+        let Some(slot_state) = self.keybindings.slot(b.action, &b.slot) else {
+            return;
+        };
+        if !slot_state.overridden {
+            overlay.set_notice(
+                format!(
+                    "\"{}\" ({}) is already at its default {}",
+                    b.action_label,
+                    slot_state.primary_display(),
+                    slot_state.default_display()
+                ),
+                false,
+            );
+            return;
+        }
+        let default_display = slot_state.default_display();
+        let storage_key = format!("{}@{}", b.action.stable_id(), b.slot);
+        let op = crate::state::StateOp::RemoveKeybinding { key: storage_key };
+        match self.persist_keybinding_op(op) {
+            Ok(disclosure) => {
+                overlay.refresh(&self.keybindings);
+                overlay.set_issues(self.keybinding_issues.clone());
+                let mut msg = format!("restored \"{}\" to {default_display}", b.action_label);
+                if let Some(d) = disclosure {
+                    msg.push_str(" · ");
+                    msg.push_str(&d);
+                }
+                overlay.set_notice(msg, false);
+            }
+            Err(e) => {
+                overlay.set_notice(format!("could not restore binding: {e}"), true);
+            }
+        }
+    }
+
+    /// Restore all default bindings (`R`): clears only the
+    /// `[keybindings]` table through the shared transaction, leaving
+    /// every unrelated editor preference untouched.
+    fn reset_all_bindings(&mut self, overlay: &mut ShortcutOverlay) {
+        if self.keybindings.override_count() == 0 && self.keybinding_issues.is_empty() {
+            overlay.set_notice("all bindings are already at their defaults", false);
+            return;
+        }
+        let op = crate::state::StateOp::ClearKeybindings;
+        match self.persist_keybinding_op(op) {
+            Ok(disclosure) => {
+                overlay.refresh(&self.keybindings);
+                overlay.set_issues(self.keybinding_issues.clone());
+                let mut msg = "restored all default bindings".to_string();
+                if let Some(d) = disclosure {
+                    msg.push_str(" · ");
+                    msg.push_str(&d);
+                }
+                overlay.set_notice(msg, false);
+            }
+            Err(e) => {
+                overlay.set_notice(format!("could not restore defaults: {e}"), true);
+            }
+        }
     }
 
     /// Handle one mouse event while the shortcut grid owns input.

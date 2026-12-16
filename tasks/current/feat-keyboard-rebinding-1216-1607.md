@@ -2,7 +2,10 @@
 
 - Agent: Coder S
 - Started: 2026-12-16T16:07:00+08:00
-- Completed: (pending)
+- Completed: 2026-12-16T16:41:33+08:00 (implementation + local
+  verification; awaiting manual verification and independent
+  evaluation; C3.3 milestone not marked accepted; not pushed or
+  merged)
 - Baseline: `cli-daemon-g1`, working tree clean at `d7810a9`
   (`l4.3c.1` repository metadata work, after the last known C3.3B
   implementation baseline `a3a2d9a`; intervening commit preserved).
@@ -40,11 +43,11 @@
       actions.
 - [x] C2: shortcut grid capture, conflict notices, alias cycling,
       mouse double-click, reserved explanations, input isolation.
-- [ ] C3: persistence in editor-owned state.toml, malformed override
+- [x] C3: persistence in editor-owned state.toml, malformed override
       handling, failure notices, individual/all reset.
-- [ ] Focused regression tests covering the 16 required areas.
-- [ ] Full editor suite + native Windows release build, exits/warnings.
-- [ ] Report; local commits per checkpoint; no push/merge.
+- [x] Focused regression tests covering the 16 required areas.
+- [x] Full editor suite + native Windows release build, exits/warnings.
+- [x] Report; local commits per checkpoint; no push/merge.
 
 ## Plan / log
 
@@ -83,6 +86,26 @@
   isolation. Full suite exit 0 — lib 727, bin 7, ai_a7a 5, golden 2,
   highlight 9, state_cli 2 passed, 0 failed/ignored (2 pre-existing
   warnings); log `c2-test.log`.
+- C3 (persistence and reset): extended the editor-owned viewer
+  state (`tui/src/state.rs`: `ViewerState.keybindings` raw
+  `[keybindings]` table, `StateOp::{SetKeybinding,RemoveKeybinding,ClearKeybindings}`,
+  canonical render after scalar keys; `PersistedState.keybindings`) and
+  `tui/src/app/prefs.rs` (`keymap_from_stored` validation/issue
+  reporting, `persist_keybinding_op` direct locked transaction).
+  `tui/src/app/shortcut_grid.rs` now persists assignments before
+  updating the effective keymap, shows failure notices in the grid,
+  and implements `r` individual restore / `R` (or Shift+r) full
+  restore with footer documentation; stored invalid/conflicting
+  entries stay raw on disk, are skipped visibly at startup and in the
+  grid, and survive unrelated writes. Updated stale C3.3B/registry
+  reserved metadata for the actual grid controls and the open-grid
+  `?` control. Tests: state round-trip/raw-preservation test,
+  `c33c_c3_...` persistence/restart/failure/malformed/restoration/
+  associated-behavior/alias-slot tests. Full suite exit 0 — lib 733,
+  bin 7, ai_a7a 5, golden 2, highlight 9, state_cli 2 passed, 0
+  failed/ignored, only the 2 pre-existing test warnings
+  (`c3-test.log`); release build exit 0, no warnings
+  (`release-build.log`).
 - C3 persistence decision (recorded before implementation): extend the
   existing editor-owned `state.toml` viewer section
   (`tui/src/state.rs` `ViewerState`/`StateOp`) with an optional
@@ -96,7 +119,124 @@
 
 ## Report
 
-(pending)
+- Outcome: done — checkpoints C1, C2 and C3 implemented, locally
+  verified and committed on `cli-daemon-g1` (C1 `6fe87b4`, C2
+  `b6dc4f3`, C3/closing commit from this record); awaiting manual
+  verification and independent evaluation. C3.3 milestone not marked
+  accepted. Not pushed or merged.
+- Preliminary verification: the grid opens from `?` (Shift+/ both
+  terminal event shapes) and `/settings/keyboard` / Keyboard row Enter
+  in the current source and tests. The reported Shift+? failure is an
+  executable-path issue: the installed extension editor at
+  `C:\Users\ncode\.config\gev\extensions\gev-editor\package\gev-editor.exe`
+  (2026-12-15 15:09) predates the C3.3B grid and contains no grid
+  marker, while `tui/target/release/gev-editor.exe` (built 2026-12-16
+  16:32) does. No overlay/entry-point code change was needed.
+- What changed: `tui/src/keybindings.rs` (effective `Keymap` from
+  defaults + per-slot overrides, slot ids from canonical chord storage,
+  folded alias association, stored chord parse/format, modifier-aware
+  overlap/conflict validation, effective grid groups with binding
+  metadata, reserved grid/open-grid metadata);
+  `tui/src/app.rs`, `tui/src/app/edit_session.rs`,
+  `tui/src/app/ai_panel.rs` (dispatch reads `Model::keybindings`;
+  comments force-offer, outline-selection ask trigger and
+  connection-test disclosure follow effective bindings);
+  `tui/src/app/shortcut_grid.rs` (capture `Press key…`, double-click,
+  alias cycling, conflict/unsupported/reserved notices, immediate
+  refresh, persistence gate, `r`/`R` restore, notice/footer rows);
+  `tui/src/state.rs` and `tui/src/app/prefs.rs` (persistence and
+  validation of stored overrides, issue reporting); `tui/src/app/tests.rs`
+  and `tui/src/state.rs` tests. No dependencies, AI profile/shared
+  config, daemon, CLI help, session metadata or gevh changes.
+- Final configurable inventory: 38 configurable actions in 3 contexts
+  (23 code view, 8 section editor, 7 ask panel), each with stable
+  action ids and one or more binding slots; multiple aliases remain
+  individual slots (e.g. `/` and Ctrl+F, Ctrl+Shift+Z and Ctrl+Y,
+  q and Esc, Backspace and Delete), while folded terminal match
+  aliases (uppercase Ctrl+C/A/X/F/P/T/Z/D etc.) belong to their slot
+  and are replaced with it. Reserved inventory: 48 reserved control
+  entries in `BINDINGS` covering code-view selection/clipboard copy and
+  open-grid `?`; ask text send / slash command / command-mode
+  navigation / prompt edit; find bar; provider selector (incl.
+  provider/model ownership, Del and Ctrl+T confirmation); provider
+  form; credential form; manual model entry; section-editor
+  Ctrl+Backspace; settings navigation; and shortcut-grid manager
+  controls (Esc close, arrow navigation, Enter rebind, Tab/BackTab
+  alias switch, r/R reset).
+- Conflict detection semantics: effective slots replace the identified
+  action@slot's default chords with one exact-modifier chord; every
+  other effective slot in the same or an overlapping context is
+  checked for input-event overlap by testing all 16 concrete modifier
+  bit combinations under the actual Any/Exact/Contains/Without rules
+  (so plain `m` with Any overlaps Alt+m, Without(Ctrl) `c` overlaps
+  Alt+c but not reserved Ctrl+C). Overlapping contexts are same
+  context plus ask-panel ↔ command-mode and ask-panel ↔ prompt-edit;
+  modal views that own all input (find bar, selector, forms, settings,
+  grid) are mutually exclusive with the view beneath, allowing reuse.
+  Validation also checks reserved `BINDINGS` entries and higher-priority
+  fixed guards (open-grid `?`/Shift+/, fixed text/chat-input editing
+  primitives). Rejection messages name the conflicting action label or
+  reserved control and its context; reserved target tiles cannot
+  capture. Capturing the slot's current key is a no-op.
+- Persistence location/format: editor-owned `state.toml` (the existing
+  viewer-owner persistence path, `gev_ai::paths` config dir), a
+  `[keybindings]` table storing only overrides:
+  `"<action stable id>@<slot id>" = "<chord>"`, where chord is the
+  canonical storage form of the captured exact-modifier chord
+  (`q`, `G`, `ctrl+shift+z`, `alt+pageup`, `space`). Writes use the
+  existing locked transactional `StateOp` machinery; the raw table is
+  parsed into `PersistedState.keybindings` and validated at the app
+  boundary so unrelated fields and unknown/malformed entries are
+  preserved. Invalid, unsupported or conflicting stored entries are
+  skipped with issues shown in the startup status summary and inside
+  the grid; startup never rewrites the file. Persistence failures leave
+  the previous effective binding and the file unchanged with a red
+  failure notice inside the grid. Reset controls: `Tab`/`Shift+Tab`
+  cycles the selected binding slot (and during capture), `r` restores
+  the selected binding, `R` or Shift+r restores all defaults; footer
+  documents them. Both restore without touching unrelated preferences.
+- Verification: baseline `cargo test --all-targets` in `tui/` exit 0 —
+  lib 717, bin 7, ai_a7a 5, golden 2, highlight 9, state_cli 2 passed;
+  baseline `cargo build --release` exit 0, no warnings
+  (`baseline-*.log`). Final `cargo test --all-targets` exit 0 — lib
+  733, bin 7, ai_a7a 5, golden 2, highlight 9, state_cli 2 passed; 0
+  failed/ignored; only the same 2 pre-existing test warnings (`home`
+  unused, unnecessary `mut`); log `c3-test.log`. Final Windows release
+  build `cargo build --release` exit 0, no warnings
+  (`release-build.log`); executable
+  `tui/target/release/gev-editor.exe` (2026-12-16 16:32, 48,896,000
+  bytes). Focused tests added: keybindings registry/effective/override/
+  alias/case/modifier/context/reserved/merge/guard tests (12 total in
+  module), state keybinding ops/raw-preservation test, `c33c_c1_...`,
+  `c33c_c2_...` (capture/cancel/conflict/display, double-click/alias/
+  repeat/unsupported/resize, draft/session isolation),
+  `c33c_c3_...` (persistence/restart/restore/unrelated config, failed
+  writes, malformed/conflicting stored overrides, associated behavior
+  and confirmation safety, alias-slot restore). Existing C3.1/C3.2/
+  session title/C3.3B tests retained and passing.
+- Manual verification: in `tui/` run `cargo test --all-targets` and
+  `cargo build --release`; launch
+  `tui/target/release/gev-editor.exe` (not the stale installed
+  extension copy) on a file, open `?`, navigate, Enter on a configurable
+  tile, press a key (try `z` on theme), confirm `Press key…`, conflict
+  rejection with action/context and retry, Esc cancel, double-click,
+  Tab alias cycling, reserved tile explanation, `r` and `R` reset,
+  Esc/`?` recovery; verify `state.toml` `[keybindings]` entries and
+  restart persistence; test malformed/conflicting stored entries by
+  hand-editing state.toml; check comments force-offer after rebinding
+  m and ask-panel Ctrl+T disclosure after rebinding Ctrl+T.
+- Left over / limitations: the installed extension copy under
+  `.config/gev/extensions/gev-editor` remains the older executable
+  (not overwritten here); function/unsupported terminals keys are
+  rejected during capture; Tab is reserved for grid alias cycling and
+  Esc cancels capture so neither can be captured (stored overrides may
+  still name them where valid); rebinding a slot replaces folded match
+  aliases with one exact-modifier chord; a malformed non-table
+  `keybindings` value is preserved until the user explicitly edits or
+  resets bindings, at which point the container is replaced; `MAP.md`
+  was not edited per AGENTS permission rule (its `keybindings.rs`
+  navigation description may still mention shortcut reference rows).
+  No push, CI or merge performed.
 
 ## Prompt (verbatim)
 

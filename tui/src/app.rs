@@ -186,7 +186,6 @@ pub struct Model {
     /// Problems found in stored keybinding overrides at startup
     /// (malformed/unsupported/conflicting entries are skipped, kept
     /// raw on disk and reported visibly in the grid).
-    #[allow(dead_code)]
     pub(super) keybinding_issues: Vec<String>,
     /// The rendered-text selection (see
     /// `crate::textsel`): a mouse drag in view mode or

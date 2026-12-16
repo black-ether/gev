@@ -232,8 +232,8 @@ impl KeyChord {
         self.write_modifiers(&mut out);
         let active = self.active_modifiers();
         match self.key {
-            Key::Char(c) if !active.is_empty() => out.push(c.to_ascii_uppercase()),
             Key::Char(' ') => out.push_str("Space"),
+            Key::Char(c) if !active.is_empty() => out.push(c.to_ascii_uppercase()),
             Key::Char(c) => out.push(c),
             Key::Up => out.push('↑'),
             Key::Down => out.push('↓'),
@@ -517,7 +517,7 @@ impl Context {
             Context::CredentialForm => "credential form",
             Context::ModelEntry => "manual model entry",
             Context::Settings => "settings",
-            Context::SettingsKeyboard => "shortcut reference",
+            Context::SettingsKeyboard => "shortcut grid",
         }
     }
 }
@@ -830,15 +830,8 @@ impl Keymap {
                 .iter()
                 .any(|existing| chords_overlap(existing, &chord))
             {
-                let existing_disp = other
-                    .chords
-                    .iter()
-                    .find(|c| chords_overlap(c, &chord))
-                    .map(KeyChord::display)
-                    .unwrap_or_default();
                 return Err(format!(
-                    "{shown} conflicts with {} — \"{}\" in {} (already {existing_disp})",
-                    action_description(other.action, &other.slot),
+                    "{shown} conflicts with \"{}\" in {}",
                     other.label,
                     other.context.label()
                 ));
@@ -874,10 +867,6 @@ impl Keymap {
         }
         Ok(())
     }
-}
-
-fn action_description(action: ActionId, slot: &str) -> String {
-    format!("{}@{}", action.stable_id(), slot)
 }
 
 /// Higher-priority fixed handlers per context, expressed as
@@ -1345,6 +1334,15 @@ pub static BINDINGS: &[BindingSpec] = &[
             DefaultChord::shown(KeyChord::contains(Key::Char('c'), CTRL)),
             DefaultChord::alias("ctrl+c", KeyChord::contains(Key::Char('C'), CTRL)),
         ],
+    ),
+    reserved_spec(
+        "open the shortcut grid",
+        ShortcutGroup::View,
+        Context::CodeView,
+        &[DefaultChord::shown(KeyChord::without(
+            Key::Char('?'),
+            CTRL.plus(ALT),
+        ))],
     ),
     // ---- Ask panel (configurable) ----
     reserved_spec(
@@ -1831,27 +1829,50 @@ pub static BINDINGS: &[BindingSpec] = &[
         Context::Settings,
         &[DefaultChord::shown(KeyChord::plain(Key::Esc))],
     ),
-    // ---- Shortcut reference reserved ----
+    // ---- Shortcut grid reserved (manager controls) ----
     reserved_spec(
-        "return to settings",
+        "close the shortcut grid",
         ShortcutGroup::Settings,
         Context::SettingsKeyboard,
         &[DefaultChord::shown(KeyChord::plain(Key::Esc))],
     ),
     reserved_spec(
-        "scroll the shortcut reference",
+        "navigate the shortcut grid",
         ShortcutGroup::Settings,
         Context::SettingsKeyboard,
         &[
+            DefaultChord::shown(KeyChord::plain(Key::Left)),
+            DefaultChord::shown(KeyChord::plain(Key::Right)),
             DefaultChord::shown(KeyChord::plain(Key::Up)),
             DefaultChord::shown(KeyChord::plain(Key::Down)),
         ],
     ),
     reserved_spec(
-        "delete the last search character",
-        ShortcutGroup::TextEntry,
+        "rebind the selected shortcut",
+        ShortcutGroup::Settings,
         Context::SettingsKeyboard,
-        &[DefaultChord::shown(KeyChord::plain(Key::Backspace))],
+        &[DefaultChord::shown(KeyChord::plain(Key::Enter))],
+    ),
+    reserved_spec(
+        "switch the selected binding alias",
+        ShortcutGroup::Settings,
+        Context::SettingsKeyboard,
+        &[
+            DefaultChord::shown(KeyChord::plain(Key::Tab)),
+            DefaultChord::shown(KeyChord::plain(Key::BackTab)),
+        ],
+    ),
+    reserved_spec(
+        "restore the selected binding to its default",
+        ShortcutGroup::Settings,
+        Context::SettingsKeyboard,
+        &[DefaultChord::shown(KeyChord::plain(Key::Char('r')))],
+    ),
+    reserved_spec(
+        "restore all default bindings",
+        ShortcutGroup::Settings,
+        Context::SettingsKeyboard,
+        &[DefaultChord::shown(KeyChord::plain(Key::Char('R')))],
     ),
 ];
 
@@ -2297,7 +2318,7 @@ mod tests {
             "provider form",
             "credential form",
             "manual model entry",
-            "shortcut reference",
+            "shortcut grid",
         ] {
             assert!(contexts.contains(&ctx), "missing context {ctx}");
         }
@@ -2484,7 +2505,10 @@ mod tests {
                 KeyChord::exact(Key::Char('?'), SHIFT),
             )
             .unwrap_err();
-        assert!(err.contains("shortcut-grid open control"), "{err}");
+        assert!(
+            err.contains("shortcut-grid open control") || err.contains("open the shortcut grid"),
+            "{err}"
+        );
         let err = map
             .validate_assignment(
                 ActionId::EditSave,

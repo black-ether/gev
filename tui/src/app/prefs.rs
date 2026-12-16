@@ -28,7 +28,74 @@ const EXIT_DEADLINE: Duration = Duration::from_millis(500);
 /// the retries stop until the next change.
 const MAX_PENDING_ATTEMPTS: u32 = 30;
 
+/// Interpret the raw stored `[keybindings]` value against the
+/// default registry: valid entries become effective overrides, invalid
+/// / unsupported / conflicting entries are skipped with human-readable
+/// issues (the stored table itself is left untouched).
+pub(super) fn keymap_from_stored(
+    raw: Option<&toml::Value>,
+) -> (crate::keybindings::Keymap, Vec<String>) {
+    use std::collections::BTreeMap;
+    let mut issues: Vec<String> = Vec::new();
+    let mut accepted = BTreeMap::new();
+    let mut keymap = crate::keybindings::Keymap::new();
+    let Some(value) = raw else {
+        return (keymap, issues);
+    };
+    let Some(table) = value.as_table() else {
+        issues.push("keybindings must be a table; stored value ignored".to_string());
+        return (keymap, issues);
+    };
+    let mut entries: Vec<(&String, &toml::Value)> = table.iter().collect();
+    entries.sort_by_key(|(k, _)| k.as_str());
+    for (key, value) in entries {
+        let Some(text) = value.as_str() else {
+            issues.push(format!("keybinding {key:?}: value must be a string"));
+            continue;
+        };
+        let Some((action, slot)) = crate::keybindings::Keymap::split_override_key(key) else {
+            issues.push(format!("keybinding {key:?}: unknown action or binding slot"));
+            continue;
+        };
+        match crate::keybindings::parse_chord(text) {
+            Ok(chord) => match keymap.validate_assignment(action, &slot, chord) {
+                Ok(()) => {
+                    accepted.insert(key.clone(), chord);
+                    keymap = crate::keybindings::Keymap::from_overrides(accepted.clone());
+                }
+                Err(reason) => issues.push(format!("keybinding {key:?} = {text:?}: {reason}")),
+            },
+            Err(e) => issues.push(format!("keybinding {key:?} = {text:?}: {e}")),
+        }
+    }
+    (keymap, issues)
+}
+
 impl Model {
+    /// Persist one keyboard-override operation through the shared
+    /// locked state transaction, updating the effective keymap only
+    /// on success. On failure nothing changes: both the previous
+    /// effective binding and the persisted file stay as they were.
+    pub(super) fn persist_keybinding_op(
+        &mut self,
+        op: StateOp,
+    ) -> Result<Option<String>, String> {
+        let Some(path) = self.state_path.clone() else {
+            return Err("no state file is attached to this run".to_string());
+        };
+        let opts = TransactOpts::new(STRICT_DEADLINE);
+        match crate::state::transact_state(&path, &opts, &[op]) {
+            Ok(commit) => {
+                let disclosure = Self::commit_disclosure(&commit);
+                let (keymap, issues) = keymap_from_stored(commit.state.keybindings.as_ref());
+                self.keybindings = keymap;
+                self.keybinding_issues = issues;
+                Ok(disclosure)
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     /// `c`: flip compact mode (root line rows shown or
     /// omitted). The selection stays on the same logical row
     /// where possible — the same anchor-and-relocate the
@@ -75,6 +142,22 @@ impl Model {
         compact_flag: bool,
     ) {
         self.state_path = path;
+        // Effective keybindings: validated stored overrides over the
+        // built-in defaults; malformed/conflicting entries are skipped
+        // visibly without rewriting the stored configuration.
+        let (keymap, issues) = keymap_from_stored(stored.keybindings.as_ref());
+        self.keybindings = keymap;
+        self.keybinding_issues = issues.clone();
+        if let Some(overlay) = self.shortcut_grid.as_mut() {
+            overlay.refresh(&self.keybindings);
+            overlay.set_issues(issues.clone());
+        }
+        if !self.keybinding_issues.is_empty() && self.status.is_none() {
+            self.status = Some(format!(
+                "keybindings: {} stored override(s) ignored — press ? for details",
+                self.keybinding_issues.len()
+            ));
+        }
         // The reconciliation basis for the viewer
         // triple (A7f.1: per-field — see `state_ops`):
         // only a fully-stated file pins it; a partial
@@ -271,6 +354,12 @@ impl Model {
                 StateOp::SetCompact(value) => kc = Some(*value),
                 StateOp::SetComments(value) => km = Some(*value),
                 StateOp::SetRepoBar(value) => kr = Some(*value),
+                // Keybinding ops ride direct transactions and are
+                // folded through `persist_keybinding_op` instead of
+                // the view-triple diff; they never move these fields.
+                StateOp::SetKeybinding { .. }
+                | StateOp::RemoveKeybinding { .. }
+                | StateOp::ClearKeybindings => {}
             }
         }
         self.repo_bar_known = kr;

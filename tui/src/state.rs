@@ -101,7 +101,7 @@ pub type ViewerCommit = StateCommit<ViewerState>;
 /// per-owner separation; the AI keys are not
 /// nameable here, and reach this type's renders
 /// only as preserved unknowns).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ViewerState {
     /// The last run's active preset, as the plain
     /// name string the file stores (see
@@ -115,10 +115,16 @@ pub struct ViewerState {
     /// (the default when absent) shows the bar when
     /// repository information is available.
     pub repo_bar: Option<bool>,
+    /// Keyboard shortcut overrides (`[keybindings]` table), stored
+    /// raw so unknown/malformed entries survive unrelated writes and
+    /// startup never rewrites invalid configuration. The app boundary
+    /// interprets and validates the entries for the effective keymap.
+    pub keybindings: Option<toml::Value>,
 }
 
 impl StateContents for ViewerState {
-    const KNOWN_KEYS: &'static [&'static str] = &["preset", "compact", "comments", "repo_bar"];
+    const KNOWN_KEYS: &'static [&'static str] =
+        &["preset", "compact", "comments", "repo_bar", "keybindings"];
 
     fn parse_doc(doc: &toml::Value) -> Self {
         ViewerState {
@@ -129,6 +135,7 @@ impl StateContents for ViewerState {
             compact: doc.get("compact").and_then(|v| v.as_bool()),
             comments: doc.get("comments").and_then(|v| v.as_bool()),
             repo_bar: doc.get("repo_bar").and_then(|v| v.as_bool()),
+            keybindings: doc.get("keybindings").cloned(),
         }
     }
 
@@ -168,6 +175,10 @@ impl StateContents for ViewerState {
         text.push_str(&statefile::render_fragment(
             &file.unknown_scalars_except(&["ai_provider"]),
         ));
+        if let Some(value) = &self.keybindings {
+            text.push('\n');
+            text.push_str(&statefile::render_entry("keybindings", value));
+        }
         for key in ["ai_models", "ai_providers", "ai_blocked"] {
             if let Some(value) = file.unknown_table(key) {
                 text.push('\n');
@@ -185,7 +196,7 @@ impl StateContents for ViewerState {
 /// The remembered choices, each field optional: a field
 /// the file does not (validly) state falls back to the
 /// ordinary startup rules, independently of its sibling.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct PersistedState {
     /// The last run's active preset, as the plain
     /// name string the file stores (`"Matrix"`, …).
@@ -207,6 +218,9 @@ pub struct PersistedState {
     /// The repository bar's Show/Hide preference (`None` =
     /// absent/unknown; the editor defaults it to shown).
     pub repo_bar: Option<bool>,
+    /// Raw `[keybindings]` table from the state file (validated and
+    /// interpreted at the app boundary; never rewritten on startup).
+    pub keybindings: Option<toml::Value>,
     /// The AI panel's remembered choices (provider and
     /// model picks, panel-added providers). Only NAMES
     /// live here — provider names, model ids, and the
@@ -272,6 +286,7 @@ fn parse_doc(doc: &toml::Value) -> PersistedState {
         compact: viewer.compact,
         comments: viewer.comments,
         repo_bar: viewer.repo_bar,
+        keybindings: viewer.keybindings,
         ai: gev_ai::aistate::parse_ai_value(doc),
     }
 }
@@ -291,6 +306,14 @@ pub enum StateOp {
     SetCompact(bool),
     SetComments(bool),
     SetRepoBar(bool),
+    /// Set one keyboard-override entry (`<action>@<slot> = chord`),
+    /// preserving every other entry in the raw table.
+    SetKeybinding { key: String, value: String },
+    /// Remove one keyboard-override entry (individual restore).
+    RemoveKeybinding { key: String },
+    /// Remove all keyboard overrides (restore all defaults) without
+    /// touching any other state field.
+    ClearKeybindings,
 }
 
 impl StateOp {
@@ -300,6 +323,23 @@ impl StateOp {
             StateOp::SetCompact(value) => state.compact = Some(*value),
             StateOp::SetComments(value) => state.comments = Some(*value),
             StateOp::SetRepoBar(value) => state.repo_bar = Some(*value),
+            StateOp::SetKeybinding { key, value } => {
+                let mut table = match state.keybindings.take() {
+                    Some(toml::Value::Table(t)) => t,
+                    _ => toml::map::Map::new(),
+                };
+                table.insert(key.clone(), toml::Value::String(value.clone()));
+                state.keybindings = Some(toml::Value::Table(table));
+            }
+            StateOp::RemoveKeybinding { key } => {
+                if let Some(toml::Value::Table(t)) = &mut state.keybindings {
+                    t.remove(key);
+                    if t.is_empty() {
+                        state.keybindings = None;
+                    }
+                }
+            }
+            StateOp::ClearKeybindings => state.keybindings = None,
         }
     }
 }
@@ -490,6 +530,7 @@ mod tests {
                 compact: Some(true),
                 comments: Some(true),
                 repo_bar: None,
+                keybindings: None,
                 ai: AiSlice::default(),
             }
         );
@@ -507,6 +548,7 @@ mod tests {
                 compact: Some(false),
                 comments: Some(false),
                 repo_bar: None,
+                keybindings: None,
                 ai: AiSlice::default(),
             }
         );
@@ -722,6 +764,7 @@ mod tests {
                 compact: Some(true),
                 comments: Some(true),
                 repo_bar: None,
+                keybindings: None,
                 ai: expected_ai,
             },
             "the full state round-trips"
@@ -1410,4 +1453,70 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).ok();
     }
+    #[test]
+    fn keybinding_ops_round_trip_preserve_other_fields_and_raw_invalid_values() {
+        let (dir, path) = temp_state_dir("keybindings");
+        std::fs::write(
+            &path,
+            "preset = \"Matrix\"\nai_provider = \"Alpha\"\nfuture_note = \"keep\"\n",
+        )
+        .unwrap();
+        let ops = [
+            StateOp::SetCompact(true),
+            StateOp::SetKeybinding {
+                key: "view.quit@q".into(),
+                value: "x".into(),
+            },
+            StateOp::SetKeybinding {
+                key: "view.cycle_theme@t".into(),
+                value: "z".into(),
+            },
+        ];
+        transact_state(&path, &TransactOpts::default(), &ops).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[keybindings]"), "{text}");
+        assert!(text.contains("\"view.quit@q\" = \"x\""), "{text}");
+        assert!(text.contains("preset = \"Matrix\""), "{text}");
+        assert!(text.contains("compact = true"), "{text}");
+        assert!(text.contains("future_note = \"keep\""), "{text}");
+        // Removing one entry leaves the sibling and unrelated fields.
+        transact_state(
+            &path,
+            &TransactOpts::default(),
+            &[StateOp::RemoveKeybinding {
+                key: "view.quit@q".into(),
+            }],
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("view.quit@q"), "{text}");
+        assert!(text.contains("\"view.cycle_theme@t\" = \"z\""), "{text}");
+        // Clearing removes only the keybindings table.
+        transact_state(
+            &path,
+            &TransactOpts::default(),
+            &[StateOp::ClearKeybindings],
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("[keybindings]"), "{text}");
+        assert!(text.contains("preset = \"Matrix\""), "{text}");
+        assert!(text.contains("compact = true"), "{text}");
+        assert!(text.contains("future_note = \"keep\""), "{text}");
+        // A malformed raw keybindings value is preserved across
+        // unrelated writes rather than silently rewritten.
+        std::fs::write(&path, "preset = \"Matrix\"\nkeybindings = \"bad\"\n").unwrap();
+        transact_state(
+            &path,
+            &TransactOpts::default(),
+            &[StateOp::SetCompact(true)],
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("keybindings = \"bad\""), "{text}");
+        assert!(text.contains("preset = \"Matrix\""), "{text}");
+        assert!(text.contains("compact = true"), "{text}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
 }
