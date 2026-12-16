@@ -2935,9 +2935,7 @@ mod tests {
         .unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, root.join("profiles")).unwrap();
-        #[cfg(not(unix))]
-        {
-            let _ = &outside;
+        if cfg!(not(unix)) {
             return;
         }
         let dir = root.join("profiles");
@@ -3025,8 +3023,9 @@ mod tests {
         std::fs::write(&elsewhere, "provider = \"Alpha\"\n").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&elsewhere, dir.join("linked.toml")).unwrap();
-        #[cfg(not(unix))]
-        return;
+        if cfg!(not(unix)) {
+            return;
+        }
         // A symlinked profile file is refused even
         // when its target sits inside the tree.
         assert!(load_profile(&dir, "linked").is_err());

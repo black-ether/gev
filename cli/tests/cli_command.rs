@@ -282,6 +282,7 @@ impl TempHome {
     /// harness launches its outermost shell this
     /// way; the environment flows down the chain
     /// by inheritance).
+    #[cfg(target_os = "linux")]
     fn env_command(&self, program: &str) -> Command {
         let mut cmd = Command::new(program);
         cmd.env("HOME", &self.home).env("USERPROFILE", &self.home);

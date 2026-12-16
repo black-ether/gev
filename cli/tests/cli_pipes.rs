@@ -4034,7 +4034,7 @@ fn daemon_cmd_env(
             None => std::thread::sleep(std::time::Duration::from_millis(20)),
         }
     };
-    let mut drain = |rx: std::sync::mpsc::Receiver<Vec<u8>>, stream: &str| {
+    let drain = |rx: std::sync::mpsc::Receiver<Vec<u8>>, stream: &str| {
         match rx.recv_timeout(DRAIN_DEADLINE) {
             Ok(bytes) => bytes,
             Err(_) => panic!(
@@ -4249,7 +4249,7 @@ fn daemon_status_and_stop_refusal_while_busy() {
     let home = daemon_fixture("daemon-busy", &stub, "auth = \"none\"");
     let started = daemon_cmd(&home, &["daemon", "start"]);
     assert_eq!(started.status.code(), Some(0), "{}", stderr(&started));
-    let mut client = home
+    let client = home
         .base_command(Path::new(env!("CARGO_BIN_EXE_gev")))
         .args(["--backend", "daemon", "a slow question"])
         .stdin(Stdio::null())

@@ -825,7 +825,7 @@ fn a6gc_add_form_generated_id_steps_past_an_existing_reference() {
     // provider already references `vault-main`, so
     // the new Vault's generated id is `vault-main-2`.
     let _guard = lock_unpoisoned(&HOME_LOCK);
-    let (home, mut m) = a6g_credential_home(
+    let (_home, mut m) = a6g_credential_home(
         "a6gc-add-collision",
         "[[providers]]\nname = \"Other\"\nbase_url = \"http://127.0.0.1:9/v1\"\nauth = \"stored\"\ncredential = \"vault-main\"\nmodel = \"o/1\"\n",
     );
@@ -2016,7 +2016,7 @@ fn a6gc_env_missing_key_notice_offers_both_options() {
     // migrated and no key prompt opens.
     let _guard = lock_unpoisoned(&HOME_LOCK);
     std::env::remove_var("A6GC_UNSET_VAR_9F3");
-    let (_home, mut m) = a6g_credential_home(
+    let (_home, m) = a6g_credential_home(
         "a6gc-env-hint",
         "[[providers]]\nname = \"Envoy\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"A6GC_UNSET_VAR_9F3\"\nmodel = \"e/1\"\n",
     );

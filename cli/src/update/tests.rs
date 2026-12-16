@@ -811,7 +811,7 @@ fn component_update_aborts_when_a_selected_component_is_missing() {
     let managed = ManagedInstall::open(&exe, home.root(), "0.1.0", target).unwrap();
     // The release ships components but not the rrg this full-set
     // installation needs: selection fails, nothing is applied.
-    let mut server = Server::start(|origin| {
+    let server = Server::start(|origin| {
         component_routes(origin, target, "1.0.0", Channel::Stable, &["gev", "gev-editor"]).0
     });
     let error = prepare(&managed, &server.client()).err().unwrap();

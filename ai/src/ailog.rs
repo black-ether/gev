@@ -1270,7 +1270,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn c1_turn_start_carries_the_effective_record_without_prompt_text() {
         // §9.6: the per-turn record names the profile,
         // provider, model and policy in force and
@@ -1348,6 +1347,7 @@ mod tests {
         assert_eq!(command["host_prompt_kind"], "cli-command");
     }
 
+    #[test]
     fn bootstrap_logger_writes_session_start_and_scrubs_secrets() {
         let base = std::env::temp_dir().join(format!(
             "gev-bootstrap-test-{}",
