@@ -171,13 +171,6 @@ pub(super) struct SettingsState {
     /// transcript is never affected — precedence is
     /// only about this one feedback slot.
     pub notice_error: bool,
-    /// The keyboard shortcut reference is showing
-    /// instead of the settings rows.
-    pub keyboard_view: bool,
-    /// The shortcut reference's search text.
-    pub kb_filter: String,
-    /// The shortcut reference's first visible row.
-    pub kb_scroll: usize,
     /// The selected setting's presentation record
     /// (C3.2 E1/B2, the standing presentation-based
     /// rule applied to settings): `(setting,
@@ -7654,9 +7647,7 @@ impl Model {
             CommandId::SettingsCompact => self.open_settings(Some(SettingId::Compact)),
             CommandId::SettingsKeyboard => {
                 self.open_settings(Some(SettingId::Keyboard));
-                if let Some(s) = &mut self.ai.settings {
-                    s.keyboard_view = true;
-                }
+                self.open_shortcut_grid();
             }
         }
     }
@@ -7832,8 +7823,8 @@ impl Model {
             ),
             SettingId::Keyboard => (
                 "keyboard shortcuts".to_string(),
-                "view reference".to_string(),
-                "read-only · rebinding arrives in C3.3".to_string(),
+                "open shortcut grid".to_string(),
+                "read-only · rebinding arrives in C3.3C".to_string(),
             ),
         }
     }
@@ -8012,7 +8003,7 @@ impl Model {
             }
             SettingId::Keyboard => {
                 self.settings_notice(
-                    "press Enter to view the shortcut reference".to_string(),
+                    "press Enter to open the shortcut grid".to_string(),
                 );
             }
         }
@@ -8062,10 +8053,7 @@ impl Model {
                 self.ai.cmd_dismissed = true;
             }
             SettingId::Keyboard => {
-                if let Some(s) = &mut self.ai.settings {
-                    s.keyboard_view = true;
-                    s.kb_scroll = 0;
-                }
+                self.open_shortcut_grid();
             }
         }
     }
@@ -8135,30 +8123,6 @@ impl Model {
         }
     }
 
-    /// The shortcut rows matching the reference's
-    /// current filter (case-insensitive substring
-    /// over keys, action and context). Rows come from
-    /// the shared keybinding registry (C3.3A), so the
-    /// reference cannot drift from the configured
-    /// defaults.
-    pub(super) fn settings_shortcut_hits(&self) -> Vec<keybindings::ShortcutRow> {
-        let filter = self
-            .ai
-            .settings
-            .as_ref()
-            .map(|s| s.kb_filter.to_lowercase())
-            .unwrap_or_default();
-        keybindings::shortcut_rows()
-            .into_iter()
-            .filter(|s| {
-                filter.is_empty()
-                    || s.keys.to_lowercase().contains(&filter)
-                    || s.action.to_lowercase().contains(&filter)
-                    || s.context.to_lowercase().contains(&filter)
-            })
-            .collect()
-    }
-
     /// Record, on the settings state, that this
     /// draw actually PRESENTED the selected setting
     /// (C3.2 E1/B2): the selected row's label+value
@@ -8181,7 +8145,7 @@ impl Model {
         let Some(settings) = &self.ai.settings else {
             return;
         };
-        if settings.keyboard_view || settings.prompt_edit {
+        if settings.prompt_edit {
             return;
         }
         let id = SETTING_ROWS[settings.selected.min(SETTING_ROWS.len() - 1)];
@@ -8208,46 +8172,10 @@ impl Model {
         // `open_settings`).
         self.ai.test_arm = None;
         self.ai.test_arm_shown = None;
-        let in_keyboard = self
-            .ai
-            .settings
-            .as_ref()
-            .map(|s| s.keyboard_view)
-            .unwrap_or(false);
-        if in_keyboard {
-            match key.code {
-                KeyCode::Esc => {
-                    if let Some(s) = &mut self.ai.settings {
-                        s.keyboard_view = false;
-                        s.kb_filter.clear();
-                        s.kb_scroll = 0;
-                    }
-                }
-                KeyCode::Up => {
-                    if let Some(s) = &mut self.ai.settings {
-                        s.kb_scroll = s.kb_scroll.saturating_sub(1);
-                    }
-                }
-                KeyCode::Down => {
-                    let len = self.settings_shortcut_hits().len();
-                    if let Some(s) = &mut self.ai.settings {
-                        s.kb_scroll = (s.kb_scroll + 1).min(len.saturating_sub(1));
-                    }
-                }
-                KeyCode::Backspace => {
-                    if let Some(s) = &mut self.ai.settings {
-                        s.kb_filter.pop();
-                        s.kb_scroll = 0;
-                    }
-                }
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    if let Some(s) = &mut self.ai.settings {
-                        s.kb_filter.push(c);
-                        s.kb_scroll = 0;
-                    }
-                }
-                _ => {}
-            }
+        // `?` opens the full-viewport shortcut grid over the
+        // settings view; Esc closes the grid and restores settings.
+        if super::shortcut_grid::is_open_key(key) {
+            self.open_shortcut_grid();
             return;
         }
         // A user action in the view ends the
@@ -8378,35 +8306,6 @@ impl Model {
         let Some(settings) = &self.ai.settings else {
             return rows;
         };
-        if settings.keyboard_view {
-            wrapped(
-                &mut rows,
-                "keyboard shortcuts — read-only · type to search · ↑↓ scroll · Esc back",
-                notice_style,
-                width,
-            );
-            if !settings.kb_filter.is_empty() {
-                wrapped(
-                    &mut rows,
-                    &format!("search: {}", settings.kb_filter),
-                    muted,
-                    width,
-                );
-            }
-            let hits = self.settings_shortcut_hits();
-            if hits.is_empty() {
-                wrapped(&mut rows, "no shortcuts match", muted, width);
-            }
-            for sc in hits.iter().skip(settings.kb_scroll) {
-                wrapped(
-                    &mut rows,
-                    &format!("{} — {} ({})", sc.keys, sc.action, sc.context),
-                    Style::default(),
-                    width,
-                );
-            }
-            return rows;
-        }
         // Rendering priorities (C3.2 E1/B2): the
         // SELECTED row — its label+effective value
         // and its scope line, which carries the

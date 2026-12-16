@@ -55,8 +55,8 @@ pub enum CommandId {
     SettingsTheme,
     /// Settings: compact mode.
     SettingsCompact,
-    /// Settings: the read-only keyboard shortcut
-    /// reference.
+    /// Settings: the full-viewport keyboard shortcut
+    /// grid (C3.3B).
     SettingsKeyboard,
 }
 
@@ -179,7 +179,7 @@ pub static REGISTRY: &[CommandSpec] = &[
         id: CommandId::SettingsKeyboard,
         path: "/settings/keyboard",
         aliases: &[],
-        description: "settings: keyboard shortcut reference (read-only)",
+        description: "settings: keyboard shortcut grid",
         destructive: false,
     },
 ];

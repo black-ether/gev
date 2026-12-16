@@ -2,11 +2,11 @@
 //!
 //! This module is the single source of truth for the ordinary
 //! configurable application shortcuts: dispatch resolves key
-//! events against `BINDINGS`, and the read-only shortcut reference
-//! renders from the same table. Fixed modal controls and
-//! fundamental text-entry behaviour stay in their owning handlers;
-//! they are recorded here as reserved metadata only so the
-//! reference can describe them without pretending they are
+//! events against `BINDINGS`, and the full-viewport shortcut
+//! grid (C3.3B) renders from the same table. Fixed modal controls
+//! and fundamental text-entry behaviour stay in their owning
+//! handlers; they are recorded here as reserved metadata only so
+//! the grid can describe them without pretending they are
 //! rebindable.
 //!
 //! Deliberately UI-independent: no Ratatui rendering, no AI
@@ -461,9 +461,8 @@ impl Context {
     }
 }
 
-/// Semantic group for a binding, used by the future shortcut grid
-/// and validation; the current read-only reference groups by
-/// context.
+/// Semantic group for a binding, used by the shortcut grid's
+/// headings and validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShortcutGroup {
     Navigation,
@@ -480,6 +479,21 @@ pub enum ShortcutGroup {
 }
 
 impl ShortcutGroup {
+    /// Display order of the shortcut grid's groups.
+    pub const ALL: &'static [ShortcutGroup] = &[
+        ShortcutGroup::Navigation,
+        ShortcutGroup::View,
+        ShortcutGroup::Find,
+        ShortcutGroup::Selection,
+        ShortcutGroup::Editing,
+        ShortcutGroup::Clipboard,
+        ShortcutGroup::Ai,
+        ShortcutGroup::Settings,
+        ShortcutGroup::Modal,
+        ShortcutGroup::TextEntry,
+        ShortcutGroup::Confirmation,
+    ];
+
     pub const fn label(self) -> &'static str {
         match self {
             ShortcutGroup::Navigation => "Navigation",
@@ -515,6 +529,8 @@ pub struct ReferenceGroup {
 
 /// One registry entry: an action or a reserved fixed control,
 /// with its human label, group, context and default chords.
+/// `reference_group` joins paired actions (such as Up/Down)
+/// into one shortcut-grid tile.
 #[derive(Debug, Clone, Copy)]
 pub struct BindingSpec {
     pub kind: BindingKind,
@@ -1374,14 +1390,21 @@ pub fn resolve_key_event(context: Context, event: KeyEvent) -> Option<ActionId> 
     resolve(context, &InputKey::from_key_event(event))
 }
 
-/// One row of the read-only shortcut reference, generated from the
-/// registry metadata.
+/// One tile of the shortcut grid, generated from the registry
+/// metadata (C3.3B).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShortcutRow {
+pub struct ShortcutTile {
+    pub label: &'static str,
     pub keys: String,
-    pub action: &'static str,
     pub context: &'static str,
     pub configurable: bool,
+}
+
+/// One group of shortcut-grid tiles, in display order.
+#[derive(Debug, Clone)]
+pub struct ShortcutGridGroup {
+    pub group: ShortcutGroup,
+    pub tiles: Vec<ShortcutTile>,
 }
 
 fn join_displays(parts: &[String]) -> String {
@@ -1401,38 +1424,64 @@ fn spec_keys(spec: &BindingSpec) -> String {
     join_displays(&parts)
 }
 
-/// Render the shortcut reference rows from `BINDINGS` in table
-/// order, joining reference-group members into one row.
-pub fn shortcut_rows() -> Vec<ShortcutRow> {
-    let mut rows: Vec<ShortcutRow> = Vec::new();
-    let mut groups: Vec<(&'static str, usize)> = Vec::new();
+/// Build the shortcut grid's groups and tiles from `BINDINGS`
+/// in table order, joining reference-group members into one
+/// tile (so paired actions such as Up/Down share a tile) and
+/// grouping by the registry's semantic `ShortcutGroup`.
+pub fn grid_groups() -> Vec<ShortcutGridGroup> {
+    struct Accum {
+        group: ShortcutGroup,
+        tile: ShortcutTile,
+    }
+    let mut accum: Vec<Accum> = Vec::new();
+    let mut groups_by_ref: Vec<(&'static str, usize)> = Vec::new();
     for spec in BINDINGS {
         let keys = spec_keys(spec);
         if let Some(group) = spec.reference_group {
-            if let Some(&(_, idx)) = groups.iter().find(|(id, _)| *id == group.id) {
-                if !rows[idx].keys.is_empty() {
-                    rows[idx].keys.push_str(" / ");
+            if let Some(&(_, idx)) = groups_by_ref.iter().find(|(id, _)| *id == group.id) {
+                if !accum[idx].tile.keys.is_empty() {
+                    accum[idx].tile.keys.push_str(" / ");
                 }
-                rows[idx].keys.push_str(&keys);
+                accum[idx].tile.keys.push_str(&keys);
                 continue;
             }
-            groups.push((group.id, rows.len()));
-            rows.push(ShortcutRow {
-                keys,
-                action: group.label,
-                context: spec.context.label(),
-                configurable: spec.is_configurable(),
+            groups_by_ref.push((group.id, accum.len()));
+            accum.push(Accum {
+                group: spec.group,
+                tile: ShortcutTile {
+                    label: group.label,
+                    keys,
+                    context: spec.context.label(),
+                    configurable: spec.is_configurable(),
+                },
             });
         } else {
-            rows.push(ShortcutRow {
-                keys,
-                action: spec.label,
-                context: spec.context.label(),
-                configurable: spec.is_configurable(),
+            accum.push(Accum {
+                group: spec.group,
+                tile: ShortcutTile {
+                    label: spec.label,
+                    keys,
+                    context: spec.context.label(),
+                    configurable: spec.is_configurable(),
+                },
             });
         }
     }
-    rows
+    let mut out: Vec<ShortcutGridGroup> = Vec::new();
+    for group in ShortcutGroup::ALL {
+        let tiles: Vec<ShortcutTile> = accum
+            .iter()
+            .filter(|a| a.group == *group)
+            .map(|a| a.tile.clone())
+            .collect();
+        if !tiles.is_empty() {
+            out.push(ShortcutGridGroup {
+                group: *group,
+                tiles,
+            });
+        }
+    }
+    out
 }
 
 /// Validate the registry's identity/default invariants. Empty result
@@ -1681,10 +1730,17 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_rows_cover_contexts_and_derive_keys_from_registry() {
-        let rows = shortcut_rows();
-        assert!(!rows.is_empty());
-        let contexts: Vec<&str> = rows.iter().map(|r| r.context).collect();
+    fn grid_groups_derive_tiles_from_registry_metadata() {
+        let groups = grid_groups();
+        assert!(!groups.is_empty());
+        let all: Vec<(&ShortcutGroup, &ShortcutTile)> = groups
+            .iter()
+            .flat_map(|g| g.tiles.iter().map(move |t| (&g.group, t)))
+            .collect();
+        assert!(all.iter().any(|(g, _)| **g == ShortcutGroup::Navigation));
+        assert!(all.iter().any(|(g, _)| **g == ShortcutGroup::View));
+        assert!(all.iter().any(|(g, _)| **g == ShortcutGroup::Modal));
+        let contexts: Vec<&str> = all.iter().map(|(_, t)| t.context).collect();
         for ctx in [
             "code view",
             "ask panel",
@@ -1699,23 +1755,62 @@ mod tests {
         ] {
             assert!(contexts.contains(&ctx), "missing context {ctx}");
         }
-        let quit = rows
+        let view = groups
             .iter()
-            .find(|r| r.action == "quit the viewer")
-            .expect("quit row");
+            .find(|g| g.group == ShortcutGroup::View)
+            .expect("view group");
+        let quit = view
+            .tiles
+            .iter()
+            .find(|t| t.label == "quit the viewer")
+            .expect("quit tile");
         assert_eq!(quit.keys, "q / Esc");
-        let redo = rows.iter().find(|r| r.action == "redo").expect("redo row");
+        assert!(quit.configurable);
+        assert_eq!(quit.context, "code view");
+        let editing = groups
+            .iter()
+            .find(|g| g.group == ShortcutGroup::Editing)
+            .expect("editing group");
+        let redo = editing
+            .tiles
+            .iter()
+            .find(|t| t.label == "redo")
+            .expect("redo tile");
         assert_eq!(redo.keys, "Ctrl+Shift+Z / Ctrl+Y");
-        let find = rows.iter().find(|r| r.action == "open find" && r.context == "code view").expect("find row");
-        assert_eq!(find.keys, "/ or Ctrl+F");
-        let theme: Vec<_> = rows.iter().filter(|r| {
-            r.keys.to_lowercase().contains("theme")
-                || r.action.to_lowercase().contains("theme")
-                || r.context.to_lowercase().contains("theme")
-        }).collect();
-        assert_eq!(theme.len(), 1, "only one reference row mentions theme");
-        assert!(theme[0].action.contains("theme"));
-        assert!(rows.iter().any(|r| r.keys.contains("Ctrl+P") && r.context == "ask panel"));
-        assert!(rows.iter().any(|r| r.keys.contains("Ctrl+S") && r.context == "section editor"));
+        let find = groups
+            .iter()
+            .find(|g| g.group == ShortcutGroup::Find)
+            .expect("find group");
+        let open_find = find
+            .tiles
+            .iter()
+            .find(|t| t.label == "open find" && t.context == "code view")
+            .expect("find tile");
+        assert_eq!(open_find.keys, "/ or Ctrl+F");
+        // Reserved fixed controls are present and marked as such.
+        let text = groups
+            .iter()
+            .find(|g| g.group == ShortcutGroup::TextEntry)
+            .expect("text entry group");
+        let send = text
+            .tiles
+            .iter()
+            .find(|t| t.label == "send the message")
+            .expect("reserved tile");
+        assert!(!send.configurable);
+        assert_eq!(send.keys, "Enter");
+        assert_eq!(send.context, "ask panel");
+        assert!(all.iter().any(|(_, t)| !t.configurable));
+        assert!(all.iter().any(|(_, t)| t.configurable));
+        let theme_tiles: Vec<_> = all
+            .iter()
+            .filter(|(_, t)| t.label.to_lowercase().contains("theme"))
+            .collect();
+        assert_eq!(theme_tiles.len(), 1, "only one tile mentions theme");
+        // Group order follows ShortcutGroup::ALL.
+        let order: Vec<ShortcutGroup> = groups.iter().map(|g| g.group).collect();
+        let mut expected = ShortcutGroup::ALL.to_vec();
+        expected.retain(|g| order.contains(g));
+        assert_eq!(order, expected);
     }
 }

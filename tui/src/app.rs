@@ -175,6 +175,10 @@ pub struct Model {
     /// config, conversation, transcript, in-flight
     /// request. Per-file, in-memory only.
     pub ai: ai_panel::AiPanel,
+    /// The full-viewport keyboard shortcut grid overlay
+    /// (C3.3B), when open. Modal: owns keys/mouse while
+    /// present; removing it restores the view underneath.
+    pub(super) shortcut_grid: Option<shortcut_grid::ShortcutOverlay>,
     /// The rendered-text selection (see
     /// `crate::textsel`): a mouse drag in view mode or
     /// in the AI panel, copied with Ctrl+C. Never set
@@ -402,6 +406,7 @@ impl Model {
             status: None,
             search: SearchState::default(),
             ai: ai_panel::AiPanel::default(),
+            shortcut_grid: None,
             selection: None,
             view_selection: None,
             selection_text: String::new(),
@@ -610,6 +615,11 @@ impl Model {
     /// (rows + 1 when a status — `EDIT_HINT` included — is
     /// present, rows otherwise).
     pub fn desired_height(&self) -> u16 {
+        // The shortcut grid is full-viewport: while it is open the
+        // editor claims its full allowed viewport height.
+        if self.shortcut_grid.is_some() {
+            return self.cap();
+        }
         let content_rows = self
             .rows
             .len()
@@ -1314,12 +1324,32 @@ impl Model {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> bool {
+        // The shortcut grid owns all keys while open: nothing
+        // leaks into the document, editor, search or AI panel.
+        if let Some(overlay) = &mut self.shortcut_grid {
+            if overlay.handle_key(key) {
+                self.shortcut_grid = None;
+            }
+            return false;
+        }
         // Any key other than `m` itself disarms an armed
         // comments force press (see `toggle_comments`):
         // the "press m again" offer only survives until
         // the next keypress.
         if key.code != KeyCode::Char('m') {
             self.comments_force = false;
+        }
+        // `?` opens the shortcut grid from the plain view (before
+        // the selection-clear layer, so an existing selection
+        // survives the open). Text inputs keep owning `?` because
+        // this branch requires the plain view.
+        if shortcut_grid::is_open_key(key)
+            && self.edit.is_none()
+            && !self.ai.open
+            && !self.search.bar_open
+        {
+            self.open_shortcut_grid();
+            return false;
         }
         let resolved = keybindings::resolve_key_event(keybindings::Context::CodeView, key);
         if self.edit.is_none() && !self.ai.open && !self.search.bar_open {
@@ -1622,6 +1652,13 @@ impl Model {
     /// when an edit session is rendering.
 
     fn handle_mouse(&mut self, m: MouseEvent) {
+        // The shortcut grid overlay owns the mouse while open:
+        // clicks select tiles, the wheel scrolls the grid, and
+        // nothing reaches the document or AI panel behind it.
+        if let Some(overlay) = &mut self.shortcut_grid {
+            overlay.handle_mouse(m);
+            return;
+        }
         // Rendered-text selection (view mode and the AI
         // panel; edit mode keeps its own mouse path
         // untouched below): a press is recorded, a drag
@@ -1802,6 +1839,7 @@ mod find_bar;
 mod mouse;
 mod prefs;
 mod render;
+mod shortcut_grid;
 mod terminal;
 pub use terminal::run;
 

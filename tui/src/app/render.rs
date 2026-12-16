@@ -329,6 +329,19 @@ pub(super) fn draw(frame: &mut Frame, model: &mut Model) {
     } else {
         area
     };
+    // The shortcut grid overlay (C3.3B) occupies the full existing
+    // application viewport (inside the outer chrome). Underlying
+    // panes are not rendered while it is up and their mouse hits
+    // are cleared; the overlay records its own tile geometry.
+    if let Some(overlay) = model.shortcut_grid.as_mut() {
+        super::shortcut_grid::draw_overlay(overlay, frame, inner);
+        model.ai.outer_rect = None;
+        model.ai.rect = None;
+        model.ai.thinking_hits.clear();
+        model.ai.dropdown_hits.clear();
+        model.ai.form_hits.clear();
+        return;
+    }
     // The find bar, when open, takes the inner area's
     // first row; the content and footer split what is
     // below it.

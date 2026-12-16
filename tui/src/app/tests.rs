@@ -17301,12 +17301,14 @@ fn c32_nested_commands_focus_their_setting() {
         press(&mut m, KeyCode::Esc);
         assert!(m.ai.settings.is_none(), "{command}: Esc closed the view");
     }
-    // The keyboard command lands in the reference;
-    // Esc returns to the rows, a second Esc exits.
+    // The keyboard command opens the full-viewport shortcut grid
+    // over the settings view (C3.3B); Esc returns to the rows, a
+    // second Esc exits.
     c31_run(&mut m, "/settings/keyboard");
-    assert!(c32_settings(&m).keyboard_view);
+    assert!(m.shortcut_grid.is_some(), "/settings/keyboard opened the shortcut grid");
+    assert_eq!(SETTING_ROWS[c32_settings(&m).selected], SettingId::Keyboard);
     press(&mut m, KeyCode::Esc);
-    assert!(!c32_settings(&m).keyboard_view, "Esc left the reference");
+    assert!(m.shortcut_grid.is_none(), "Esc left the shortcut grid");
     assert!(m.ai.settings.is_some(), "the settings rows are back");
     press(&mut m, KeyCode::Esc);
     assert!(m.ai.settings.is_none());
@@ -17712,36 +17714,19 @@ fn c32_prompt_edit_saves_and_failure_is_disclosed() {
 
 #[test]
 fn c32_keyboard_reference_is_searchable_and_accurate() {
-    // The reference covers every interaction
-    // context and names real bindings.
-    let rows = crate::keybindings::shortcut_rows();
-    let contexts: Vec<&str> = rows.iter().map(|s| s.context).collect();
-    for ctx in ["code view", "ask panel", "section editor", "settings"] {
-        assert!(contexts.contains(&ctx), "context {ctx} is covered");
-    }
-    assert!(
-        rows.iter()
-            .any(|s| s.keys.contains("Ctrl+P") && s.context == "ask panel"),
-        "Ctrl+P is listed for the ask panel"
-    );
-    assert!(
-        rows.iter()
-            .any(|s| s.keys.contains("Ctrl+S") && s.context == "section editor"),
-        "Ctrl+S is listed for the editor"
-    );
+    // C3.3B replaced the read-only reference with the shortcut
+    // grid; the registry-derived content is covered by the
+    // C3.3B tests below. This test keeps the C3.2 command path
+    // verified: /settings/keyboard opens the grid over settings.
     let url = ai_stub(vec![ai_sse(&["unused"])]);
     let mut m = two_root_model();
     open_ai_view(&mut m, &url);
     c31_run(&mut m, "/settings/keyboard");
-    assert!(c32_settings(&m).keyboard_view);
-    type_text(&mut m, "theme");
-    assert_eq!(c32_settings(&m).kb_filter, "theme");
-    let hits = m.settings_shortcut_hits();
-    assert_eq!(hits.len(), 1, "one shortcut matches: {hits:?}", hits = hits.iter().map(|s| s.keys.as_str()).collect::<Vec<_>>());
-    assert!(hits[0].action.contains("theme"));
+    assert!(m.shortcut_grid.is_some());
+    assert!(c32_settings(&m).selected < SETTING_ROWS.len());
     press(&mut m, KeyCode::Esc);
-    assert!(!c32_settings(&m).keyboard_view);
-    assert!(c32_settings(&m).kb_filter.is_empty(), "leaving clears the search");
+    assert!(m.shortcut_grid.is_none());
+    assert!(m.ai.settings.is_some());
 }
 
 #[test]
@@ -18326,4 +18311,475 @@ fn ai_panel_shows_accepted_question_title_and_clears_it_on_reset() {
     assert!(title_row.contains(&short));
     assert!(!title_row.contains("What does a do?"), "stale title removed: {title_row:?}");
     assert!(title_row.contains("two.rs"), "filename fallback returns: {title_row:?}");
+}
+
+// ---- C3.3B: full-viewport keyboard shortcut grid ----
+
+fn press_question(m: &mut Model) {
+    let quit = m.handle_key(KeyEvent::new(
+        KeyCode::Char('?'),
+        KeyModifiers::SHIFT,
+    ));
+    assert!(!quit, "? must not quit");
+}
+
+fn press_shift_slash(m: &mut Model) {
+    let quit = m.handle_key(KeyEvent::new(
+        KeyCode::Char('/'),
+        KeyModifiers::SHIFT,
+    ));
+    assert!(!quit, "Shift+/ must not quit");
+}
+
+fn c33b_overlay(m: &Model) -> &crate::app::shortcut_grid::ShortcutOverlay {
+    m.shortcut_grid
+        .as_ref()
+        .expect("the shortcut grid overlay is open")
+}
+
+fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+#[test]
+fn c33b_question_mark_and_settings_command_open_the_overlay() {
+    // Both entry points open the same overlay.
+    let mut m = two_root_model();
+    set_viewport(&mut m, 80, 24, 0);
+    let _ = c31_e3_draw(&mut m, 80, 24);
+    press_question(&mut m);
+    assert!(m.shortcut_grid.is_some(), "? opened the shortcut grid");
+    assert_eq!(c33b_overlay(&m).selected_index(), 0);
+    press(&mut m, KeyCode::Esc);
+    assert!(m.shortcut_grid.is_none(), "Esc closed the grid");
+    // The Shift+/ event shape also opens it.
+    press_shift_slash(&mut m);
+    assert!(m.shortcut_grid.is_some());
+    press(&mut m, KeyCode::Esc);
+    assert!(m.shortcut_grid.is_none());
+
+    // /settings/keyboard opens the same overlay over the settings view.
+    let url = ai_stub(vec![ai_sse(&["unused"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    c31_run(&mut m, "/settings/keyboard");
+    assert!(m.shortcut_grid.is_some(), "/settings/keyboard opened the grid");
+    assert!(m.ai.settings.is_some(), "settings state stands underneath");
+    assert_eq!(
+        SETTING_ROWS[c32_settings(&m).selected],
+        SettingId::Keyboard
+    );
+    press(&mut m, KeyCode::Esc);
+    assert!(m.shortcut_grid.is_none(), "Esc closed the grid");
+    assert!(m.ai.settings.is_some(), "settings restored");
+}
+
+#[test]
+fn c33b_overlay_closes_and_restores_previous_view_state() {
+    // A code-view selection survives opening and closing the overlay.
+    let mut m = two_root_model();
+    set_viewport(&mut m, 80, 24, 0);
+    press_shift(&mut m, KeyCode::Down);
+    let sel_before = m.view_selection_range();
+    assert_eq!(sel_before, Some((1, 7)));
+    let selected_before = m.selected;
+    press_question(&mut m);
+    assert!(m.shortcut_grid.is_some());
+    assert_eq!(m.view_selection_range(), sel_before, "selection preserved while open");
+    press(&mut m, KeyCode::Esc);
+    assert!(m.shortcut_grid.is_none());
+    assert_eq!(m.view_selection_range(), sel_before, "selection preserved after close");
+    assert_eq!(m.selected, selected_before, "cursor row preserved");
+    // The underlying view is drawn again.
+    let lines = draw_text(&mut m, 80, 24);
+    assert!(lines.iter().any(|l| l.contains("fn a()")), "document view restored");
+
+    // A settings view keeps its selection and conversation state.
+    let url = ai_stub(vec![ai_sse(&["unused"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    c31_run(&mut m, "/settings");
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Down);
+    assert_eq!(c32_settings(&m).selected, 2);
+    m.ai.entries.push(AiEntry::Notice("kept".to_string()));
+    press_question(&mut m);
+    assert!(m.shortcut_grid.is_some());
+    assert!(m.ai.settings.is_some());
+    press(&mut m, KeyCode::Esc);
+    assert!(m.shortcut_grid.is_none());
+    assert!(m.ai.open, "panel stays open");
+    assert!(m.ai.settings.is_some(), "settings view restored");
+    assert_eq!(c32_settings(&m).selected, 2, "settings selection preserved");
+    assert!(
+        m.ai.entries.iter().any(|e| matches!(e, AiEntry::Notice(s) if s == "kept")),
+        "conversation state preserved"
+    );
+}
+
+#[test]
+fn c33b_question_mark_respects_text_input_ownership() {
+    // AI panel chat input owns '?'.
+    let url = ai_stub(vec![ai_sse(&["unused"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    type_text(&mut m, "what");
+    press_question(&mut m);
+    assert!(m.shortcut_grid.is_none(), "? did not open the overlay from chat input");
+    assert_eq!(m.ai.input, "what?", "? inserted into the chat input");
+
+    // Section editor buffer owns '?'.
+    let (mut m, path) = temp_model("c33bqedit", TWO_ROOT_SRC);
+    select_section(&mut m, &[0]);
+    press(&mut m, KeyCode::Enter);
+    assert!(m.edit.is_some());
+    press_question(&mut m);
+    assert!(m.shortcut_grid.is_none(), "? did not open the overlay from edit mode");
+    assert!(
+        m.edit.as_ref().unwrap().lines[0].text.contains('?'),
+        "? inserted into the edit buffer"
+    );
+    std::fs::remove_file(&path).expect("temp file is cleaned up");
+
+    // Find bar query owns '?'.
+    let mut m = two_root_model();
+    set_viewport(&mut m, 80, 24, 0);
+    let _ = c31_e3_draw(&mut m, 80, 24);
+    press(&mut m, KeyCode::Char('/'));
+    assert!(m.search.bar_open, "find bar opened");
+    press_question(&mut m);
+    assert!(m.shortcut_grid.is_none(), "? did not open the overlay from find bar");
+    assert_eq!(m.search.query, "?", "? inserted into the find query");
+}
+
+#[test]
+fn c33b_spatial_navigation_walks_rows_incomplete_rows_and_groups() {
+    let mut m = two_root_model();
+    let _ = c31_e3_draw(&mut m, 80, 24);
+    press_question(&mut m);
+    let _ = c31_e3_draw(&mut m, 80, 24);
+    let rects: Vec<Rect> = c33b_overlay(&m).content_tile_rects().to_vec();
+    assert!(rects.len() >= 10, "grid has tiles");
+    let same_row = |a: Rect, b: Rect| a.y == b.y;
+    // 80 columns (framed inner 78) yields 3 columns; Navigation has
+    // 7 tiles: rows of 3, 3, and an incomplete 1.
+    let row0: Vec<usize> = (0..rects.len())
+        .filter(|&i| same_row(rects[i], rects[0]))
+        .collect();
+    assert_eq!(row0, vec![0, 1, 2], "three tiles in the first row");
+    press(&mut m, KeyCode::Right);
+    assert_eq!(c33b_overlay(&m).selected_index(), 1);
+    assert_eq!(rects[1].x, rects[0].x + rects[0].width + 1);
+    press(&mut m, KeyCode::Right);
+    assert_eq!(c33b_overlay(&m).selected_index(), 2);
+    press(&mut m, KeyCode::Right);
+    assert_eq!(c33b_overlay(&m).selected_index(), 2, "Right clamps at the row end");
+    press(&mut m, KeyCode::Left);
+    assert_eq!(c33b_overlay(&m).selected_index(), 1);
+    press(&mut m, KeyCode::Down);
+    assert_eq!(c33b_overlay(&m).selected_index(), 4, "Down moves within the row grid");
+    press(&mut m, KeyCode::Up);
+    assert_eq!(c33b_overlay(&m).selected_index(), 1);
+    // Move to the incomplete row (tile 6) then down across the group
+    // boundary to the View group's first tile (tile 7).
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Down);
+    assert_eq!(c33b_overlay(&m).selected_index(), 7);
+    let sel = c33b_overlay(&m).selected_index();
+    let tile = c33b_overlay(&m).selected_tile().expect("selected tile");
+    assert_eq!(tile.label, "quit the viewer", "tile 7 is the View group's first tile: {tile:?}");
+    let before = rects[sel];
+    press(&mut m, KeyCode::Up);
+    let up = c33b_overlay(&m).selected_index();
+    assert!(rects[up].y < before.y, "Up moved to a row above");
+    press(&mut m, KeyCode::Down);
+    assert_eq!(c33b_overlay(&m).selected_index(), sel);
+}
+
+#[test]
+fn c33b_navigation_keeps_selected_tile_visible_and_scrolls() {
+    let mut m = two_root_model();
+    let _ = c31_e3_draw(&mut m, 80, 12);
+    press_question(&mut m);
+    let _ = c31_e3_draw(&mut m, 80, 12);
+    let total = c33b_overlay(&m).tile_count();
+    assert!(total > 10);
+    for _ in 0..8 {
+        press(&mut m, KeyCode::Down);
+    }
+    let selected = c33b_overlay(&m).selected_index();
+    assert!(c33b_overlay(&m).scroll_offset() > 0, "overflow scrolled");
+    let drawn = c31_e3_draw(&mut m, 80, 12);
+    let hits = c33b_overlay(&m).drawn_hits();
+    assert!(
+        hits.iter().any(|(_, idx)| *idx == selected),
+        "selected tile is drawn: selected={selected} hits={hits:?}"
+    );
+    let tile = c33b_overlay(&m).selected_tile().expect("selected tile");
+    // The selected tile's label is visible in the viewport (possibly
+    // truncated to the tile width).
+    let flat = c31_e2_squash(&drawn);
+    let label_tail: String = tile.label.chars().take(10).collect();
+    assert!(
+        flat.contains(&label_tail),
+        "selected label {label_tail:?} visible in frame:\n{}",
+        drawn.join("\n")
+    );
+}
+
+#[test]
+fn c33b_mouse_click_selects_and_wheel_scrolls_without_leaking() {
+    let mut m = two_root_model();
+    let _ = c31_e3_draw(&mut m, 80, 24);
+    let doc_selected = m.selected;
+    press_question(&mut m);
+    let _ = c31_e3_draw(&mut m, 80, 24);
+    let doc_scroll = m.scroll;
+    let hits = c33b_overlay(&m).drawn_hits().to_vec();
+    let (rect, idx) = hits
+        .iter()
+        .copied()
+        .find(|&(_, idx)| idx != 0)
+        .expect("a non-selected visible tile");
+    m.handle_mouse(mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        rect.x + 1,
+        rect.y + 1,
+    ));
+    assert_eq!(c33b_overlay(&m).selected_index(), idx, "click selected the tile");
+    assert_eq!(m.selected, doc_selected, "document selection untouched");
+    // Wheel scrolls the overlay, not the document behind it.
+    let before = c33b_overlay(&m).scroll_offset();
+    m.handle_mouse(mouse_event(MouseEventKind::ScrollDown, rect.x + 1, rect.y + 1));
+    let after = c33b_overlay(&m).scroll_offset();
+    assert!(after > before, "wheel scrolled down: {before} -> {after}");
+    assert_eq!(m.scroll, doc_scroll, "document scroll untouched");
+    m.handle_mouse(mouse_event(MouseEventKind::ScrollUp, rect.x + 1, rect.y + 1));
+    assert_eq!(c33b_overlay(&m).scroll_offset(), before, "wheel scrolled back");
+    // A click outside every drawn tile changes nothing.
+    let current = c33b_overlay(&m).selected_index();
+    m.handle_mouse(mouse_event(MouseEventKind::Down(MouseButton::Left), 0, 0));
+    assert_eq!(c33b_overlay(&m).selected_index(), current);
+}
+
+#[test]
+fn c33b_resize_reflows_columns_and_keeps_selection_visible() {
+    let mut m = two_root_model();
+    let _ = c31_e3_draw(&mut m, 80, 24);
+    press_question(&mut m);
+    let _ = c31_e3_draw(&mut m, 80, 24);
+    let wide_rects = c33b_overlay(&m).content_tile_rects().to_vec();
+    for _ in 0..9 {
+        press(&mut m, KeyCode::Down);
+    }
+    let selected = c33b_overlay(&m).selected_index();
+    assert!(selected > 0);
+    // Narrow terminal: fewer columns, wider relative tiles, same selection.
+    let drawn = c31_e3_draw(&mut m, 40, 10);
+    assert_eq!(c33b_overlay(&m).selected_index(), selected);
+    let narrow_rects = c33b_overlay(&m).content_tile_rects().to_vec();
+    assert!(
+        narrow_rects[0].width > wide_rects[0].width,
+        "narrow layout gives tiles more relative width: {} vs {}",
+        narrow_rects[0].width,
+        wide_rects[0].width
+    );
+    let hits = c33b_overlay(&m).drawn_hits();
+    assert!(
+        hits.iter().any(|(_, idx)| *idx == selected),
+        "selected tile remains visible after resize"
+    );
+    assert!(drawn.iter().any(|l| l.contains("shortcuts")), "footer drawn at 40 wide");
+    // Very narrow and short dimensions must not panic or lose the overlay.
+    for (w, h) in [(20u16, 10u16), (10, 6), (4, 3)] {
+        let lines = c31_e3_draw(&mut m, w, h);
+        assert!(!lines.is_empty() && lines.len() <= h as usize);
+        assert!(m.shortcut_grid.is_some(), "overlay survives {w}x{h}");
+        assert_eq!(c33b_overlay(&m).selected_index(), selected);
+    }
+    // Back to a wide size: layout and hit geometry recompute.
+    let _ = c31_e3_draw(&mut m, 80, 24);
+    let wide_again = c33b_overlay(&m).content_tile_rects().to_vec();
+    assert_eq!(wide_again[0].width, wide_rects[0].width);
+}
+
+#[test]
+fn c33b_overlay_isolates_input_from_underlying_view_and_panel() {
+    let mut m = two_root_model();
+    set_viewport(&mut m, 80, 24, 0);
+    let _ = c31_e3_draw(&mut m, 80, 24);
+    let selected = m.selected;
+    let compact = m.compact;
+    let expanded = m.expanded.clone();
+    press_question(&mut m);
+    let theme = m.theme_set.active();
+    for key in [
+        KeyCode::Char('q'),
+        KeyCode::Char('c'),
+        KeyCode::Char('m'),
+        KeyCode::Char('t'),
+        KeyCode::Char('a'),
+        KeyCode::Char('/'),
+        KeyCode::Enter,
+        KeyCode::Delete,
+    ] {
+        let quit = m.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+        assert!(!quit, "{key:?} while overlay open must not quit");
+        assert!(m.shortcut_grid.is_some(), "{key:?} must not close the overlay");
+    }
+    let quit = m.handle_key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    ));
+    assert!(!quit);
+    assert_eq!(m.selected, selected, "document selection untouched");
+    assert_eq!(m.compact, compact, "compact untouched");
+    assert_eq!(m.expanded, expanded, "fold state untouched");
+    assert_eq!(m.theme_set.active(), theme, "theme untouched");
+    assert!(!m.ai.open, "ask panel not opened");
+    assert!(!m.search.bar_open, "find bar not opened");
+    assert!(m.edit.is_none(), "edit mode not entered");
+    press(&mut m, KeyCode::Esc);
+    assert!(m.shortcut_grid.is_none());
+    // Existing keyboard dispatch still works after the overlay closes.
+    press(&mut m, KeyCode::Char('c'));
+    assert!(m.compact, "compact toggle dispatch preserved");
+    press(&mut m, KeyCode::Char('g'));
+    assert_eq!(m.selected, 1, "first-row navigation dispatch preserved");
+
+    // With the AI panel open underneath, overlay keys never reach the
+    // chat input or command state.
+    let url = ai_stub(vec![ai_sse(&["unused"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    c31_run(&mut m, "/settings");
+    m.ai.input = "draft".to_string();
+    m.ai.input_cursor = 5;
+    press_question(&mut m);
+    assert!(m.shortcut_grid.is_some(), "? opened the grid over settings");
+    let input_before = m.ai.input.clone();
+    let settings_selected = c32_settings(&m).selected;
+    type_text(&mut m, "xyz");
+    press(&mut m, KeyCode::Enter);
+    assert_eq!(m.ai.input, input_before, "chat input untouched by overlay keys");
+    assert_eq!(c32_settings(&m).selected, settings_selected, "settings untouched");
+    press(&mut m, KeyCode::Esc);
+    assert!(m.shortcut_grid.is_none());
+    assert!(m.ai.settings.is_some());
+    assert_eq!(m.ai.input, input_before, "chat draft preserved after close");
+    press(&mut m, KeyCode::Esc);
+    assert!(m.ai.settings.is_none());
+    assert!(m.ai.open);
+    assert_eq!(m.ai.input, input_before, "chat draft preserved in panel");
+}
+
+#[test]
+fn c33b_grid_content_is_derived_from_the_registry() {
+    let mut m = two_root_model();
+    let _ = c31_e3_draw(&mut m, 120, 50);
+    press_question(&mut m);
+    let overlay = c33b_overlay(&m);
+    let expected = crate::keybindings::grid_groups();
+    assert_eq!(
+        overlay.groups().len(),
+        expected.len(),
+        "group count from registry"
+    );
+    for (got, want) in overlay.groups().iter().zip(expected.iter()) {
+        assert_eq!(got.group, want.group);
+        assert_eq!(got.tiles.len(), want.tiles.len());
+        for (gt, wt) in got.tiles.iter().zip(want.tiles.iter()) {
+            assert_eq!(gt, wt, "tile matches registry metadata");
+        }
+    }
+    assert!(
+        overlay.groups().iter().any(|g| {
+            g.tiles.iter().any(|t| !t.configurable)
+        }),
+        "reserved controls included"
+    );
+    assert!(
+        overlay.groups().iter().any(|g| {
+            g.tiles.iter().any(|t| t.configurable)
+        }),
+        "configurable shortcuts included"
+    );
+    // Rendered frame shows group headings, action labels, keys and
+    // the fixed marker for reserved controls.
+    let mut m = two_root_model();
+    let _ = c31_e3_draw(&mut m, 120, 50);
+    press_question(&mut m);
+    let idx = c33b_overlay(&m)
+        .groups()
+        .iter()
+        .flat_map(|g| g.tiles.iter())
+        .position(|t| t.label == "send the message")
+        .expect("reserved tile exists");
+    m.shortcut_grid.as_mut().unwrap().select_for_test(idx);
+    let drawn = c31_e3_draw(&mut m, 120, 50);
+    let flat = c31_e2_squash(&drawn);
+    assert!(flat.contains("Text entry"), "reserved tile's group heading rendered: {flat}");
+    assert!(flat.contains("send the message"), "reserved tile label rendered");
+    assert!(flat.contains("fixed"), "reserved tile distinguished from configurable");
+    let mut m = two_root_model();
+    let _ = c31_e3_draw(&mut m, 120, 50);
+    press_question(&mut m);
+    let quit_idx = c33b_overlay(&m)
+        .groups()
+        .iter()
+        .flat_map(|g| g.tiles.iter())
+        .position(|t| t.label == "quit the viewer")
+        .expect("quit tile exists");
+    m.shortcut_grid.as_mut().unwrap().select_for_test(quit_idx);
+    let drawn = c31_e3_draw(&mut m, 120, 50);
+    let flat = c31_e2_squash(&drawn);
+    assert!(flat.contains("quit the viewer"), "action label rendered: {flat}");
+    assert!(flat.contains("q / Esc"), "registry keys rendered");
+    assert!(flat.contains("View"), "quit tile's group heading rendered");
+}
+
+#[test]
+fn c33b_overlay_preserves_session_title_and_panel_presentation() {
+    let url = ai_stub(vec![ai_sse(&["Answer."])]);
+    let mut m = two_root_model();
+    open_ai(&mut m, &url);
+    let id = m.ai.session.id().to_string();
+    let short = crate::app::ai_panel::short_session_id(&id);
+    m.ai.input = "What does a do?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    assert_eq!(m.ai.session.title(), Some("What does a do?"));
+    let before = c31_e3_draw(&mut m, 80, 24);
+    let before_flat = c31_e2_squash(&before);
+    assert!(before_flat.contains(&short), "session id in panel chrome before");
+    assert!(before_flat.contains("What does a do?"), "title in panel chrome before");
+
+    // /settings/keyboard opens the grid over the panel/settings.
+    c31_run(&mut m, "/settings/keyboard");
+    assert!(m.shortcut_grid.is_some());
+    let overlay_drawn = c31_e3_draw(&mut m, 80, 24);
+    let overlay_flat = c31_e2_squash(&overlay_drawn);
+    assert!(overlay_flat.contains("shortcuts"), "overlay footer rendered");
+    assert!(
+        overlay_flat.contains("Navigation"),
+        "overlay grid rendered instead of the panel"
+    );
+    press(&mut m, KeyCode::Esc);
+    assert!(m.shortcut_grid.is_none());
+    assert!(m.ai.settings.is_some());
+    press(&mut m, KeyCode::Esc);
+    assert!(m.ai.settings.is_none());
+    assert!(m.ai.open);
+    let after = c31_e3_draw(&mut m, 80, 24);
+    let after_flat = c31_e2_squash(&after);
+    assert!(after_flat.contains(&short), "session id preserved after close");
+    assert!(after_flat.contains("What does a do?"), "title preserved after close");
+    assert_eq!(m.ai.session.id(), id, "native session identity preserved");
 }
