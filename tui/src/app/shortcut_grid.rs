@@ -29,9 +29,11 @@ use super::Model;
 const TILE_H: u16 = 4;
 /// Minimal horizontal gap between tiles in one row.
 const GAP_X: u16 = 1;
-/// Smallest comfortable tile width; the column count is derived
-/// from this and the available width.
-const MIN_TILE_W: u16 = 24;
+/// Minimal vertical gap between tile rows and groups.
+const GAP_Y: u16 = 1;
+/// Smallest comfortable tile width for the concise action names;
+/// the column count is derived from this and the available width.
+const MIN_TILE_W: u16 = 18;
 /// Mouse wheel scroll step, in content rows.
 const WHEEL_STEP: usize = 3;
 /// Two left-button presses on the same tile within this window
@@ -39,7 +41,7 @@ const WHEEL_STEP: usize = 3;
 const DOUBLE_CLICK_MS: u64 = 450;
 
 const FOOTER_TEXT: &str =
-    "shortcuts · ↑↓←→/click · Enter/2-click · Tab alias · r reset · R all · Esc close";
+    "shortcuts · / filter · ↑↓←→/click · Enter · Tab · r · R · Esc";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Direction {
@@ -85,14 +87,19 @@ fn compute_layout(groups: &[ShortcutGridGroup], width: u16) -> GridLayout {
     let mut tiles: Vec<Rect> = Vec::with_capacity(total_tiles);
     let mut headings: Vec<(&'static str, u16)> = Vec::new();
     let mut y: u16 = 0;
-    for group in groups {
-        if group.tiles.is_empty() {
-            continue;
+    let visible_groups: Vec<&ShortcutGridGroup> =
+        groups.iter().filter(|g| !g.tiles.is_empty()).collect();
+    for (gi, group) in visible_groups.iter().enumerate() {
+        if gi > 0 {
+            y = y.saturating_add(GAP_Y);
         }
         headings.push((group.group.label(), y));
         y = y.saturating_add(1);
         let rows = group.tiles.len().div_ceil(cols);
         for row in 0..rows {
+            if row > 0 {
+                y = y.saturating_add(GAP_Y);
+            }
             for col in 0..cols {
                 let idx = row * cols + col;
                 if idx >= group.tiles.len() {
@@ -118,7 +125,14 @@ fn compute_layout(groups: &[ShortcutGridGroup], width: u16) -> GridLayout {
 /// Full-viewport shortcut grid state.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ShortcutOverlay {
+    /// Unfiltered grid groups from the effective keymap.
+    base_groups: Vec<ShortcutGridGroup>,
+    /// Filtered groups currently displayed in the grid.
     groups: Vec<ShortcutGridGroup>,
+    /// Keyword filter text (searches action names, keys and group names).
+    filter: String,
+    /// True while `/` filter editing owns the keyboard.
+    filter_active: bool,
     /// Selected tile, an index into the flat tile list.
     selected: usize,
     /// Selected binding slot within the selected tile (for tiles
@@ -147,11 +161,72 @@ pub(crate) struct ShortcutOverlay {
 
 impl ShortcutOverlay {
     pub(super) fn new(keymap: &keybindings::Keymap, issues: Vec<String>) -> Self {
+        let base_groups = keymap.grid_groups();
         Self {
-            groups: keymap.grid_groups(),
+            groups: base_groups.clone(),
+            base_groups,
             issues,
             ..Self::default()
         }
+    }
+
+    /// Recompute the displayed groups from the keyword filter,
+    /// keeping the selected tile valid and forcing the next draw
+    /// to refit the layout and selection visibility.
+    fn apply_filter(&mut self) {
+        let query = self.filter.trim().to_lowercase();
+        if query.is_empty() {
+            self.groups = self.base_groups.clone();
+        } else {
+            self.groups = self
+                .base_groups
+                .iter()
+                .filter_map(|group| {
+                    let group_matches = group.group.label().to_lowercase().contains(&query);
+                    let tiles: Vec<ShortcutTile> = group
+                        .tiles
+                        .iter()
+                        .filter(|tile| {
+                            group_matches
+                                || tile.label.to_lowercase().contains(&query)
+                                || tile.keys.to_lowercase().contains(&query)
+                                || tile.bindings.iter().any(|b| {
+                                    b.action_label.to_lowercase().contains(&query)
+                                        || b.display.to_lowercase().contains(&query)
+                                })
+                        })
+                        .cloned()
+                        .collect();
+                    if tiles.is_empty() {
+                        None
+                    } else {
+                        Some(ShortcutGridGroup {
+                            group: group.group,
+                            tiles,
+                        })
+                    }
+                })
+                .collect();
+        }
+        let total: usize = self.groups.iter().map(|g| g.tiles.len()).sum();
+        if total == 0 {
+            self.selected = 0;
+        } else if self.selected >= total {
+            self.selected = total - 1;
+        }
+        let bindings_len = self
+            .selected_tile_ref()
+            .map(|t| t.bindings.len())
+            .unwrap_or(0);
+        if bindings_len == 0 || self.binding_idx >= bindings_len {
+            self.binding_idx = 0;
+        }
+        self.capture = None;
+        self.last_click = None;
+        self.scroll = 0;
+        self.layout = None;
+        self.view_size = None;
+        self.tile_hits.clear();
     }
 
     fn set_notice(&mut self, text: impl Into<String>, error: bool) {
@@ -167,17 +242,11 @@ impl ShortcutOverlay {
     /// Rebuild the displayed groups from the effective keymap after a
     /// successful assignment/reset; keeps the selected tile visible.
     pub(super) fn refresh(&mut self, keymap: &keybindings::Keymap) {
-        self.groups = keymap.grid_groups();
+        self.base_groups = keymap.grid_groups();
         self.capture = None;
         self.binding_idx = 0;
         self.last_click = None;
-        let total: usize = self.groups.iter().map(|g| g.tiles.len()).sum();
-        if total == 0 {
-            self.selected = 0;
-        } else if self.selected >= total {
-            self.selected = total - 1;
-        }
-        self.ensure_visible();
+        self.apply_filter();
     }
 
     pub(super) fn set_issues(&mut self, issues: Vec<String>) {
@@ -531,6 +600,36 @@ impl Model {
             self.shortcut_grid = Some(overlay);
             return;
         }
+        // While the keyword filter is active it owns the keyboard:
+        // typing filters immediately, Enter returns to grid
+        // navigation/rebinding, Esc clears the filter, and no input
+        // can trigger a shortcut action or start key capture.
+        if overlay.filter_active {
+            match key.code {
+                KeyCode::Esc => {
+                    overlay.filter.clear();
+                    overlay.filter_active = false;
+                    overlay.apply_filter();
+                }
+                KeyCode::Enter => {
+                    overlay.filter_active = false;
+                }
+                KeyCode::Backspace => {
+                    overlay.filter.pop();
+                    overlay.apply_filter();
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    overlay.filter.push(c);
+                    overlay.apply_filter();
+                }
+                _ => {}
+            }
+            self.shortcut_grid = Some(overlay);
+            return;
+        }
         if let Some(cap) = overlay.capture {
             // Esc cancels capture without changing anything and
             // keeps the grid open.
@@ -627,9 +726,23 @@ impl Model {
         // so a held Enter cannot open capture repeatedly.
         match key.code {
             KeyCode::Esc => {
-                // Close the grid: dropping the overlay restores the
-                // untouched view underneath.
-                return;
+                if !overlay.filter.is_empty() {
+                    // Esc clears an active filter before closing the grid.
+                    overlay.filter.clear();
+                    overlay.filter_active = false;
+                    overlay.apply_filter();
+                } else {
+                    // Close the grid: dropping the overlay restores the
+                    // untouched view underneath.
+                    return;
+                }
+            }
+            KeyCode::Char('/')
+                if key.kind == KeyEventKind::Press
+                    && !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                overlay.filter_active = true;
             }
             KeyCode::Left => overlay.move_selection(Direction::Left),
             KeyCode::Right => overlay.move_selection(Direction::Right),
@@ -846,6 +959,14 @@ impl ShortcutOverlay {
     pub(super) fn binding_index(&self) -> usize {
         self.binding_idx
     }
+
+    pub(super) fn filter_text(&self) -> &str {
+        &self.filter
+    }
+
+    pub(super) fn filter_active(&self) -> bool {
+        self.filter_active
+    }
 }
 
 /// True for the `?` shortcut (Shift+/ on a US keyboard, or the
@@ -915,7 +1036,7 @@ fn paint_tile_row(
         Color::DarkGray
     });
     let label_style = Style::default().fg(Color::White);
-    let keys_style = Style::default().fg(Color::Gray);
+    let keys_style = Style::default().fg(Color::DarkGray);
     let capturing_style = Style::default().fg(Color::White);
     let inner_w = w.saturating_sub(2);
     if w == 1 {
@@ -943,12 +1064,7 @@ fn paint_tile_row(
                 } else if capturing {
                     paint_text(buf, x + 1, y, inner_w, "Press key…", capturing_style);
                 } else {
-                    let keys = if tile.configurable {
-                        format!("{} · {}", tile.keys, tile.context)
-                    } else {
-                        format!("fixed · {} · {}", tile.keys, tile.context)
-                    };
-                    paint_text(buf, x + 1, y, inner_w, &keys, keys_style);
+                    paint_text(buf, x + 1, y, inner_w, &tile.keys, keys_style);
                 }
             }
         }
@@ -981,11 +1097,13 @@ pub(super) fn draw_overlay(overlay: &mut ShortcutOverlay, frame: &mut Frame, are
         || overlay.notice.is_none() && !overlay.issues.is_empty();
     let show_notice = notice_text.is_some() && area.height >= 3;
     let footer_h = if show_notice { 2u16 } else { 1u16 };
+    let filter_visible = overlay.filter_active || !overlay.filter.is_empty();
+    let filter_h = if filter_visible && area.height >= 3 { 1u16 } else { 0u16 };
     let grid_rect = Rect::new(
         area.x,
-        area.y,
+        area.y.saturating_add(filter_h),
         area.width,
-        area.height.saturating_sub(footer_h),
+        area.height.saturating_sub(footer_h.saturating_add(filter_h)),
     );
     let layout = compute_layout(&overlay.groups, grid_rect.width);
     let size = (grid_rect.width, grid_rect.height);
@@ -1005,6 +1123,31 @@ pub(super) fn draw_overlay(overlay: &mut ShortcutOverlay, frame: &mut Frame, are
     overlay.layout = Some(layout.clone());
     overlay.tile_hits.clear();
 
+    if filter_h > 0 {
+        let mut line = format!("filter: {}", overlay.filter);
+        if overlay.filter_active {
+            line.push('▏');
+        }
+        paint_text(
+            buf,
+            area.x,
+            area.y,
+            area.width,
+            &line,
+            Style::default().fg(Color::White),
+        );
+    }
+    if overlay.groups.is_empty() && !overlay.filter.is_empty() && grid_rect.height > 0 {
+        let message = format!("no shortcuts match \"{}\"", overlay.filter);
+        paint_text(
+            buf,
+            grid_rect.x,
+            grid_rect.y,
+            grid_rect.width,
+            &message,
+            Style::default().fg(Color::Yellow),
+        );
+    }
     let heading_style = Style::default()
         .fg(Color::White)
         .add_modifier(Modifier::BOLD);

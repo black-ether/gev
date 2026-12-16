@@ -1074,7 +1074,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     // ---- Code view (configurable) ----
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewQuit),
-        label: "quit the viewer",
+        label: "Quit",
         group: ShortcutGroup::View,
         context: Context::CodeView,
         defaults: &[
@@ -1085,7 +1085,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewMoveUp),
-        label: "move the selection up",
+        label: "Up",
         group: ShortcutGroup::Navigation,
         context: Context::CodeView,
         defaults: &[DefaultChord::shown(KeyChord::plain(Key::Up))],
@@ -1096,7 +1096,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewMoveDown),
-        label: "move the selection down",
+        label: "Down",
         group: ShortcutGroup::Navigation,
         context: Context::CodeView,
         defaults: &[DefaultChord::shown(KeyChord::plain(Key::Down))],
@@ -1107,7 +1107,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewPageUp),
-        label: "page up",
+        label: "Page up",
         group: ShortcutGroup::Navigation,
         context: Context::CodeView,
         defaults: &[DefaultChord::shown(KeyChord::plain(Key::PageUp))],
@@ -1118,7 +1118,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewPageDown),
-        label: "page down",
+        label: "Page down",
         group: ShortcutGroup::Navigation,
         context: Context::CodeView,
         defaults: &[DefaultChord::shown(KeyChord::plain(Key::PageDown))],
@@ -1129,7 +1129,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewSelectFirst),
-        label: "select the first section",
+        label: "First",
         group: ShortcutGroup::Navigation,
         context: Context::CodeView,
         defaults: &[DefaultChord::shown(KeyChord::plain(Key::Char('g')))],
@@ -1140,7 +1140,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewSelectLast),
-        label: "select the last section",
+        label: "Last",
         group: ShortcutGroup::Navigation,
         context: Context::CodeView,
         defaults: &[DefaultChord::shown(KeyChord::plain(Key::Char('G')))],
@@ -1151,7 +1151,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewCollapse),
-        label: "collapse the selected section",
+        label: "Collapse",
         group: ShortcutGroup::Navigation,
         context: Context::CodeView,
         defaults: &[DefaultChord::shown(KeyChord::plain(Key::Left))],
@@ -1162,7 +1162,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewExpand),
-        label: "expand the selected section",
+        label: "Expand",
         group: ShortcutGroup::Navigation,
         context: Context::CodeView,
         defaults: &[DefaultChord::shown(KeyChord::plain(Key::Right))],
@@ -1173,7 +1173,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewEnterEdit),
-        label: "edit the selected section",
+        label: "Edit",
         group: ShortcutGroup::Editing,
         context: Context::CodeView,
         defaults: &[DefaultChord::shown(KeyChord::plain(Key::Enter))],
@@ -1181,7 +1181,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewToggleCompact),
-        label: "toggle compact mode",
+        label: "Compact",
         group: ShortcutGroup::View,
         context: Context::CodeView,
         defaults: &[DefaultChord::shown(KeyChord::without(
@@ -1192,7 +1192,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewToggleComments),
-        label: "toggle the comments view",
+        label: "Comments",
         group: ShortcutGroup::View,
         context: Context::CodeView,
         defaults: &[DefaultChord::shown(KeyChord::plain(Key::Char('m')))],
@@ -1200,7 +1200,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewCycleTheme),
-        label: "cycle the theme preset",
+        label: "Theme",
         group: ShortcutGroup::View,
         context: Context::CodeView,
         defaults: &[DefaultChord::shown(KeyChord::plain(Key::Char('t')))],
@@ -1208,7 +1208,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewOpenAsk),
-        label: "open the ask panel",
+        label: "Open AI",
         group: ShortcutGroup::View,
         context: Context::CodeView,
         defaults: &[DefaultChord::shown(KeyChord::plain(Key::Char('a')))],
@@ -1216,7 +1216,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewOpenFind),
-        label: "open find",
+        label: "Find",
         group: ShortcutGroup::Find,
         context: Context::CodeView,
         defaults: &[
@@ -1227,7 +1227,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewNextMatch),
-        label: "next find match",
+        label: "Next match",
         group: ShortcutGroup::Find,
         context: Context::CodeView,
         defaults: &[DefaultChord::shown(KeyChord::without(
@@ -1241,7 +1241,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewPreviousMatch),
-        label: "previous find match",
+        label: "Prev match",
         group: ShortcutGroup::Find,
         context: Context::CodeView,
         defaults: &[DefaultChord::shown(KeyChord::without(
@@ -1255,7 +1255,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewSelectAllRows),
-        label: "select all rows",
+        label: "Select rows",
         group: ShortcutGroup::Selection,
         context: Context::CodeView,
         defaults: &[
@@ -1266,7 +1266,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewExtendSelectionUp),
-        label: "extend the selection up",
+        label: "Extend up",
         group: ShortcutGroup::Selection,
         context: Context::CodeView,
         defaults: &[DefaultChord::shown(KeyChord::contains(
@@ -1280,7 +1280,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewExtendSelectionDown),
-        label: "extend the selection down",
+        label: "Extend down",
         group: ShortcutGroup::Selection,
         context: Context::CodeView,
         defaults: &[DefaultChord::shown(KeyChord::contains(
@@ -1294,7 +1294,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewDeleteSelectedRows),
-        label: "delete the selected rows into a draft",
+        label: "Delete rows",
         group: ShortcutGroup::Selection,
         context: Context::CodeView,
         defaults: &[
@@ -1305,7 +1305,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewScrollPageUp),
-        label: "scroll the viewport up one page",
+        label: "Scroll up",
         group: ShortcutGroup::Navigation,
         context: Context::CodeView,
         defaults: &[DefaultChord::shown(KeyChord::exact(Key::PageUp, ALT))],
@@ -1316,7 +1316,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::ViewScrollPageDown),
-        label: "scroll the viewport down one page",
+        label: "Scroll down",
         group: ShortcutGroup::Navigation,
         context: Context::CodeView,
         defaults: &[DefaultChord::shown(KeyChord::exact(Key::PageDown, ALT))],
@@ -1353,7 +1353,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     ),
     BindingSpec {
         kind: BindingKind::Action(ActionId::AskClose),
-        label: "cancel the stream, or close the panel",
+        label: "Close",
         group: ShortcutGroup::Ai,
         context: Context::AskPanel,
         defaults: &[DefaultChord::shown(KeyChord::plain(Key::Esc))],
@@ -1361,7 +1361,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::AskToggleProvider),
-        label: "open the provider selector",
+        label: "Provider",
         group: ShortcutGroup::Ai,
         context: Context::AskPanel,
         defaults: &[
@@ -1372,7 +1372,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::AskTestConnection),
-        label: "test the connection (press twice to confirm)",
+        label: "Test connection",
         group: ShortcutGroup::Ai,
         context: Context::AskPanel,
         defaults: &[
@@ -1383,8 +1383,8 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::AskScrollUp),
-        label: "scroll the transcript up",
-        group: ShortcutGroup::Navigation,
+        label: "Scroll up",
+        group: ShortcutGroup::Ai,
         context: Context::AskPanel,
         defaults: &[DefaultChord::shown(KeyChord::plain(Key::Up))],
         reference_group: Some(ReferenceGroup {
@@ -1394,8 +1394,8 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::AskScrollDown),
-        label: "scroll the transcript down",
-        group: ShortcutGroup::Navigation,
+        label: "Scroll down",
+        group: ShortcutGroup::Ai,
         context: Context::AskPanel,
         defaults: &[DefaultChord::shown(KeyChord::plain(Key::Down))],
         reference_group: Some(ReferenceGroup {
@@ -1405,8 +1405,8 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::AskPageUp),
-        label: "scroll the transcript up one page",
-        group: ShortcutGroup::Navigation,
+        label: "Page up",
+        group: ShortcutGroup::Ai,
         context: Context::AskPanel,
         defaults: &[DefaultChord::shown(KeyChord::plain(Key::PageUp))],
         reference_group: Some(ReferenceGroup {
@@ -1416,8 +1416,8 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::AskPageDown),
-        label: "scroll the transcript down one page",
-        group: ShortcutGroup::Navigation,
+        label: "Page down",
+        group: ShortcutGroup::Ai,
         context: Context::AskPanel,
         defaults: &[DefaultChord::shown(KeyChord::plain(Key::PageDown))],
         reference_group: Some(ReferenceGroup {
@@ -1695,7 +1695,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     // ---- Section editor (configurable) ----
     BindingSpec {
         kind: BindingKind::Action(ActionId::EditSave),
-        label: "save",
+        label: "Save",
         group: ShortcutGroup::Editing,
         context: Context::SectionEditor,
         defaults: &[DefaultChord::shown(KeyChord::contains(
@@ -1706,7 +1706,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::EditUndo),
-        label: "undo",
+        label: "Undo",
         group: ShortcutGroup::Editing,
         context: Context::SectionEditor,
         defaults: &[DefaultChord::shown(KeyChord::contains(
@@ -1717,7 +1717,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::EditRedo),
-        label: "redo",
+        label: "Redo",
         group: ShortcutGroup::Editing,
         context: Context::SectionEditor,
         defaults: &[
@@ -1732,7 +1732,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::EditCopy),
-        label: "copy the selection",
+        label: "Copy",
         group: ShortcutGroup::Clipboard,
         context: Context::SectionEditor,
         defaults: &[
@@ -1746,7 +1746,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::EditCut),
-        label: "cut the selection",
+        label: "Cut",
         group: ShortcutGroup::Clipboard,
         context: Context::SectionEditor,
         defaults: &[
@@ -1760,7 +1760,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::EditSelectAll),
-        label: "select all text",
+        label: "Select all",
         group: ShortcutGroup::Selection,
         context: Context::SectionEditor,
         defaults: &[
@@ -1771,7 +1771,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::EditFind),
-        label: "open find",
+        label: "Section find",
         group: ShortcutGroup::Find,
         context: Context::SectionEditor,
         defaults: &[
@@ -1782,7 +1782,7 @@ pub static BINDINGS: &[BindingSpec] = &[
     },
     BindingSpec {
         kind: BindingKind::Action(ActionId::EditLeave),
-        label: "leave the editor (asks about unsaved changes)",
+        label: "Leave",
         group: ShortcutGroup::Editing,
         context: Context::SectionEditor,
         defaults: &[DefaultChord::shown(KeyChord::plain(Key::Esc))],
@@ -1928,84 +1928,49 @@ fn join_displays(parts: &[String]) -> String {
     }
 }
 
-fn reserved_spec_keys(spec: &BindingSpec) -> String {
-    let parts: Vec<String> = spec
-        .shown_chords()
-        .iter()
-        .map(KeyChord::display)
-        .collect();
-    join_displays(&parts)
-}
-
 impl Keymap {
     /// Build the shortcut grid's groups and tiles from `BINDINGS`
-    /// in table order, joining reference-group members into one
-    /// tile (so paired actions such as Up/Down share a tile) and
-    /// grouping by the registry's semantic `ShortcutGroup`. Keys
-    /// and tile bindings come from the effective keymap, so the
-    /// grid always agrees with dispatch.
+    /// in table order, grouping by the registry's semantic
+    /// `ShortcutGroup`. Only configurable application shortcuts are
+    /// presented: reserved/fixed controls stay in the registry for
+    /// conflict detection, dispatch precedence and validation, but
+    /// are not shown as tiles. Keys and tile bindings come from the
+    /// effective keymap, so the grid always agrees with dispatch.
     pub fn grid_groups(&self) -> Vec<ShortcutGridGroup> {
         struct Accum {
             group: ShortcutGroup,
             tile: ShortcutTile,
         }
         let mut accum: Vec<Accum> = Vec::new();
-        let mut groups_by_ref: Vec<(&'static str, usize)> = Vec::new();
         for spec in BINDINGS {
-            let (keys, bindings) = match spec.kind {
-                BindingKind::Action(action) => {
-                    let slots: Vec<&SlotBinding> = self.action_slots(action).collect();
-                    let displays: Vec<String> =
-                        slots.iter().map(|s| s.primary_display()).collect();
-                    let keys = join_displays(&displays);
-                    let bindings: Vec<TileBinding> = slots
-                        .iter()
-                        .map(|s| TileBinding {
-                            action: s.action,
-                            slot: s.slot.clone(),
-                            display: s.primary_display(),
-                            default_display: s.default_display(),
-                            overridden: s.overridden,
-                            action_label: s.label,
-                            context_label: s.context.label(),
-                        })
-                        .collect();
-                    (keys, bindings)
-                }
-                BindingKind::Reserved => (reserved_spec_keys(spec), Vec::new()),
+            let BindingKind::Action(action) = spec.kind else {
+                continue;
             };
-            if let Some(group) = spec.reference_group {
-                if let Some(&(_, idx)) = groups_by_ref.iter().find(|(id, _)| *id == group.id) {
-                    if !accum[idx].tile.keys.is_empty() {
-                        accum[idx].tile.keys.push_str(" / ");
-                    }
-                    accum[idx].tile.keys.push_str(&keys);
-                    accum[idx].tile.bindings.extend(bindings);
-                    continue;
-                }
-                groups_by_ref.push((group.id, accum.len()));
-                accum.push(Accum {
-                    group: spec.group,
-                    tile: ShortcutTile {
-                        label: group.label,
-                        keys,
-                        context: spec.context.label(),
-                        configurable: spec.is_configurable(),
-                        bindings,
-                    },
-                });
-            } else {
-                accum.push(Accum {
-                    group: spec.group,
-                    tile: ShortcutTile {
-                        label: spec.label,
-                        keys,
-                        context: spec.context.label(),
-                        configurable: spec.is_configurable(),
-                        bindings,
-                    },
-                });
-            }
+            let slots: Vec<&SlotBinding> = self.action_slots(action).collect();
+            let displays: Vec<String> = slots.iter().map(|s| s.primary_display()).collect();
+            let keys = join_displays(&displays);
+            let bindings: Vec<TileBinding> = slots
+                .iter()
+                .map(|s| TileBinding {
+                    action: s.action,
+                    slot: s.slot.clone(),
+                    display: s.primary_display(),
+                    default_display: s.default_display(),
+                    overridden: s.overridden,
+                    action_label: s.label,
+                    context_label: s.context.label(),
+                })
+                .collect();
+            accum.push(Accum {
+                group: spec.group,
+                tile: ShortcutTile {
+                    label: spec.label,
+                    keys,
+                    context: spec.context.label(),
+                    configurable: true,
+                    bindings,
+                },
+            });
         }
         let mut out: Vec<ShortcutGridGroup> = Vec::new();
         for group in ShortcutGroup::ALL {
@@ -2306,13 +2271,21 @@ mod tests {
             .collect();
         assert!(all.iter().any(|(g, _)| **g == ShortcutGroup::Navigation));
         assert!(all.iter().any(|(g, _)| **g == ShortcutGroup::View));
-        assert!(all.iter().any(|(g, _)| **g == ShortcutGroup::Modal));
+        // Reserved-only groups (Modal, Text entry, Confirmation) are
+        // hidden from the grid entirely, and every shown tile is a
+        // configurable application shortcut.
+        assert!(!all.iter().any(|(g, _)| **g == ShortcutGroup::Modal));
+        assert!(!all.iter().any(|(g, _)| **g == ShortcutGroup::TextEntry));
+        assert!(!all.iter().any(|(g, _)| **g == ShortcutGroup::Confirmation));
+        assert!(all.iter().all(|(_, t)| t.configurable));
+        assert!(
+            !all.iter().any(|(_, t)| matches!(t.label, "send the message" | "close the grid"))
+        );
         let contexts: Vec<&str> = all.iter().map(|(_, t)| t.context).collect();
+        for ctx in ["code view", "ask panel", "section editor"] {
+            assert!(contexts.contains(&ctx), "missing context {ctx}");
+        }
         for ctx in [
-            "code view",
-            "ask panel",
-            "section editor",
-            "settings",
             "find bar",
             "provider selector",
             "provider form",
@@ -2320,7 +2293,7 @@ mod tests {
             "manual model entry",
             "shortcut grid",
         ] {
-            assert!(contexts.contains(&ctx), "missing context {ctx}");
+            assert!(!contexts.contains(&ctx), "reserved-only context {ctx} hidden");
         }
         let view = groups
             .iter()
@@ -2329,11 +2302,17 @@ mod tests {
         let quit = view
             .tiles
             .iter()
-            .find(|t| t.label == "quit the viewer")
+            .find(|t| t.label == "Quit")
             .expect("quit tile");
         assert_eq!(quit.keys, "q / Esc");
         assert!(quit.configurable);
         assert_eq!(quit.context, "code view");
+        let theme = view
+            .tiles
+            .iter()
+            .find(|t| t.label == "Theme")
+            .expect("theme tile");
+        assert_eq!(theme.keys, "t");
         let editing = groups
             .iter()
             .find(|g| g.group == ShortcutGroup::Editing)
@@ -2341,9 +2320,15 @@ mod tests {
         let redo = editing
             .tiles
             .iter()
-            .find(|t| t.label == "redo")
+            .find(|t| t.label == "Redo")
             .expect("redo tile");
         assert_eq!(redo.keys, "Ctrl+Shift+Z / Ctrl+Y");
+        let undo = editing
+            .tiles
+            .iter()
+            .find(|t| t.label == "Undo")
+            .expect("undo tile");
+        assert_eq!(undo.keys, "Ctrl+Z");
         let find = groups
             .iter()
             .find(|g| g.group == ShortcutGroup::Find)
@@ -2351,35 +2336,68 @@ mod tests {
         let open_find = find
             .tiles
             .iter()
-            .find(|t| t.label == "open find" && t.context == "code view")
+            .find(|t| t.label == "Find" && t.context == "code view")
             .expect("find tile");
         assert_eq!(open_find.keys, "/ or Ctrl+F");
-        // Reserved fixed controls are present and marked as such.
-        let text = groups
-            .iter()
-            .find(|g| g.group == ShortcutGroup::TextEntry)
-            .expect("text entry group");
-        let send = text
-            .tiles
-            .iter()
-            .find(|t| t.label == "send the message")
-            .expect("reserved tile");
-        assert!(!send.configurable);
-        assert_eq!(send.keys, "Enter");
-        assert_eq!(send.context, "ask panel");
-        assert!(all.iter().any(|(_, t)| !t.configurable));
-        assert!(all.iter().any(|(_, t)| t.configurable));
-        let theme_tiles: Vec<_> = all
-            .iter()
-            .filter(|(_, t)| t.label.to_lowercase().contains("theme"))
-            .collect();
-        assert_eq!(theme_tiles.len(), 1, "only one tile mentions theme");
+        // Concise registry-derived labels (one to three short words).
+        for (_, tile) in &all {
+            assert!(
+                tile.label.len() <= 16 && tile.label.split_whitespace().count() <= 3,
+                "concise label: {:?}",
+                tile.label
+            );
+        }
         // Group order follows ShortcutGroup::ALL.
         let order: Vec<ShortcutGroup> = groups.iter().map(|g| g.group).collect();
         let mut expected = ShortcutGroup::ALL.to_vec();
         expected.retain(|g| order.contains(g));
         assert_eq!(order, expected);
     }
+
+    #[test]
+    fn reserved_controls_are_hidden_from_grid_but_still_enforced() {
+        let map = Keymap::new();
+        let groups = map.grid_groups();
+        // Every grid tile is configurable; no reserved control is shown.
+        let tiles: Vec<&ShortcutTile> =
+            groups.iter().flat_map(|g| g.tiles.iter()).collect();
+        assert!(!tiles.is_empty());
+        assert!(tiles.iter().all(|t| t.configurable && !t.bindings.is_empty()));
+        let reserved_labels: Vec<&str> = BINDINGS
+            .iter()
+            .filter(|s| s.is_reserved())
+            .map(|s| s.label)
+            .collect();
+        for tile in &tiles {
+            assert!(
+                !reserved_labels.contains(&tile.label),
+                "reserved control shown in grid: {}",
+                tile.label
+            );
+        }
+        // Reserved controls stay enforced during conflict validation.
+        let err = map
+            .validate_assignment(
+                ActionId::ViewCycleTheme,
+                "t",
+                KeyChord::exact(Key::Char('c'), CTRL),
+            )
+            .unwrap_err();
+        assert!(err.contains("reserved"), "{err}");
+        assert!(err.contains("rendered-text selection"), "{err}");
+        let err = map
+            .validate_assignment(
+                ActionId::ViewCycleTheme,
+                "t",
+                KeyChord::exact(Key::Char('?'), SHIFT),
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("shortcut-grid open control") || err.contains("open the shortcut grid"),
+            "{err}"
+        );
+    }
+
     fn keymap_with(entries: &[(&str, &str)]) -> Keymap {
         let mut overrides = BTreeMap::new();
         for (key, chord) in entries {
@@ -2467,7 +2485,7 @@ mod tests {
                 KeyChord::exact(Key::Char('m'), Modifiers::NONE),
             )
             .unwrap_err();
-        assert!(err.contains("toggle the comments view"), "{err}");
+        assert!(err.contains("Comments"), "{err}");
         assert!(err.contains("code view"), "{err}");
         // Default m uses Any: even Alt+m overlaps it (serialized text differs).
         let err = map
@@ -2477,7 +2495,7 @@ mod tests {
                 KeyChord::exact(Key::Char('m'), ALT),
             )
             .unwrap_err();
-        assert!(err.contains("toggle the comments view"), "{err}");
+        assert!(err.contains("Comments"), "{err}");
         // Without(CTRL) still matches Alt+c, so Alt+c conflicts too.
         let err = map
             .validate_assignment(
@@ -2486,7 +2504,7 @@ mod tests {
                 KeyChord::exact(Key::Char('c'), ALT),
             )
             .unwrap_err();
-        assert!(err.contains("toggle compact mode"), "{err}");
+        assert!(err.contains("Compact"), "{err}");
         // Reserved control in the same context.
         let err = map
             .validate_assignment(
@@ -2577,13 +2595,13 @@ mod tests {
         let map = keymap_with(&[("view.quit@q", "x"), ("view.cycle_theme@t", "z")]);
         let groups = map.grid_groups();
         let tiles: Vec<&ShortcutTile> = groups.iter().flat_map(|g| g.tiles.iter()).collect();
-        let quit = tiles.iter().find(|t| t.label == "quit the viewer").unwrap();
+        let quit = tiles.iter().find(|t| t.label == "Quit").unwrap();
         assert_eq!(quit.keys, "x / Esc");
         assert!(quit.bindings[0].overridden);
         assert!(!quit.bindings[1].overridden);
         assert_eq!(quit.bindings[0].slot, "q");
         assert_eq!(quit.bindings[1].slot, "esc");
-        let theme = tiles.iter().find(|t| t.label == "cycle the theme preset").unwrap();
+        let theme = tiles.iter().find(|t| t.label == "Theme").unwrap();
         assert_eq!(theme.keys, "z");
         assert_eq!(theme.bindings[0].display, "z");
         assert_eq!(theme.bindings[0].default_display, "t");

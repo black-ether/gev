@@ -18341,6 +18341,10 @@ fn c33b_overlay(m: &Model) -> &crate::app::shortcut_grid::ShortcutOverlay {
         .expect("the shortcut grid overlay is open")
 }
 
+fn c33b_overlay_select(m: &mut Model, idx: usize) {
+    m.shortcut_grid.as_mut().unwrap().select_for_test(idx);
+}
+
 fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
     MouseEvent {
         kind,
@@ -18470,40 +18474,48 @@ fn c33b_spatial_navigation_walks_rows_incomplete_rows_and_groups() {
     let rects: Vec<Rect> = c33b_overlay(&m).content_tile_rects().to_vec();
     assert!(rects.len() >= 10, "grid has tiles");
     let same_row = |a: Rect, b: Rect| a.y == b.y;
-    // 80 columns (framed inner 78) yields 3 columns; Navigation has
-    // 7 tiles: rows of 3, 3, and an incomplete 1.
     let row0: Vec<usize> = (0..rects.len())
         .filter(|&i| same_row(rects[i], rects[0]))
         .collect();
-    assert_eq!(row0, vec![0, 1, 2], "three tiles in the first row");
+    assert!(row0.len() >= 2, "first row has multiple tiles: {row0:?}");
+    assert_eq!(row0[0], 0);
     press(&mut m, KeyCode::Right);
     assert_eq!(c33b_overlay(&m).selected_index(), 1);
     assert_eq!(rects[1].x, rects[0].x + rects[0].width + 1);
+    for _ in 1..row0.len() {
+        press(&mut m, KeyCode::Right);
+    }
+    let end = *row0.last().unwrap();
+    assert_eq!(c33b_overlay(&m).selected_index(), end);
     press(&mut m, KeyCode::Right);
-    assert_eq!(c33b_overlay(&m).selected_index(), 2);
-    press(&mut m, KeyCode::Right);
-    assert_eq!(c33b_overlay(&m).selected_index(), 2, "Right clamps at the row end");
+    assert_eq!(c33b_overlay(&m).selected_index(), end, "Right clamps at the row end");
     press(&mut m, KeyCode::Left);
-    assert_eq!(c33b_overlay(&m).selected_index(), 1);
+    assert_eq!(c33b_overlay(&m).selected_index(), row0[row0.len() - 2]);
+    // Down moves to a lower tile row; Up returns.
+    let before = c33b_overlay(&m).selected_index();
     press(&mut m, KeyCode::Down);
-    assert_eq!(c33b_overlay(&m).selected_index(), 4, "Down moves within the row grid");
+    let down = c33b_overlay(&m).selected_index();
+    assert!(rects[down].y > rects[before].y, "Down moves to a lower row");
     press(&mut m, KeyCode::Up);
-    assert_eq!(c33b_overlay(&m).selected_index(), 1);
-    // Move to the incomplete row (tile 6) then down across the group
-    // boundary to the View group's first tile (tile 7).
+    assert_eq!(c33b_overlay(&m).selected_index(), before);
+    // The Navigation group's final tile is the end of an incomplete
+    // row; Right clamps there and Down crosses into the next group.
+    let nav_count = c33b_overlay(&m).groups()[0].tiles.len();
+    assert!(nav_count > 1);
+    c33b_overlay_select(&mut m, nav_count - 1);
+    let _ = c31_e3_draw(&mut m, 80, 24);
+    assert_eq!(c33b_overlay(&m).selected_index(), nav_count - 1);
+    let last = rects[nav_count - 1];
+    press(&mut m, KeyCode::Right);
+    assert_eq!(
+        c33b_overlay(&m).selected_index(),
+        nav_count - 1,
+        "incomplete row clamps Right"
+    );
     press(&mut m, KeyCode::Down);
-    press(&mut m, KeyCode::Down);
-    press(&mut m, KeyCode::Down);
-    assert_eq!(c33b_overlay(&m).selected_index(), 7);
-    let sel = c33b_overlay(&m).selected_index();
-    let tile = c33b_overlay(&m).selected_tile().expect("selected tile");
-    assert_eq!(tile.label, "quit the viewer", "tile 7 is the View group's first tile: {tile:?}");
-    let before = rects[sel];
-    press(&mut m, KeyCode::Up);
-    let up = c33b_overlay(&m).selected_index();
-    assert!(rects[up].y < before.y, "Up moved to a row above");
-    press(&mut m, KeyCode::Down);
-    assert_eq!(c33b_overlay(&m).selected_index(), sel);
+    let next = c33b_overlay(&m).selected_index();
+    assert!(next >= nav_count, "Down crossed into the next group");
+    assert!(rects[next].y > last.y, "next group sits below");
 }
 
 #[test]
@@ -18584,15 +18596,21 @@ fn c33b_resize_reflows_columns_and_keeps_selection_visible() {
     }
     let selected = c33b_overlay(&m).selected_index();
     assert!(selected > 0);
-    // Narrow terminal: fewer columns, wider relative tiles, same selection.
+    // Narrow terminal: fewer columns, same selection.
     let drawn = c31_e3_draw(&mut m, 40, 10);
     assert_eq!(c33b_overlay(&m).selected_index(), selected);
     let narrow_rects = c33b_overlay(&m).content_tile_rects().to_vec();
+    let wide_xs: std::collections::BTreeSet<u16> = wide_rects.iter().map(|r| r.x).collect();
+    let narrow_xs: std::collections::BTreeSet<u16> = narrow_rects.iter().map(|r| r.x).collect();
     assert!(
-        narrow_rects[0].width > wide_rects[0].width,
-        "narrow layout gives tiles more relative width: {} vs {}",
-        narrow_rects[0].width,
-        wide_rects[0].width
+        narrow_xs.len() < wide_xs.len(),
+        "narrow layout uses fewer columns: {} vs {}",
+        narrow_xs.len(),
+        wide_xs.len()
+    );
+    assert!(
+        narrow_rects[2].y > wide_rects[2].y,
+        "narrow layout wraps to more rows"
     );
     let hits = c33b_overlay(&m).drawn_hits();
     assert!(
@@ -18635,6 +18653,11 @@ fn c33b_overlay_isolates_input_from_underlying_view_and_panel() {
         let quit = m.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
         assert!(!quit, "{key:?} while overlay open must not quit");
         assert!(m.shortcut_grid.is_some(), "{key:?} must not close the overlay");
+        if key == KeyCode::Char('/') {
+            // `/` owns the filter; Esc clears the filter without
+            // closing, so the following keys keep testing the grid.
+            press(&mut m, KeyCode::Esc);
+        }
     }
     let quit = m.handle_key(KeyEvent::new(
         KeyCode::Char('c'),
@@ -18705,34 +18728,20 @@ fn c33b_grid_content_is_derived_from_the_registry() {
         }
     }
     assert!(
-        overlay.groups().iter().any(|g| {
-            g.tiles.iter().any(|t| !t.configurable)
-        }),
-        "reserved controls included"
+        overlay.groups().iter().all(|g| g.tiles.iter().all(|t| t.configurable)),
+        "only configurable shortcuts are shown"
     );
     assert!(
-        overlay.groups().iter().any(|g| {
-            g.tiles.iter().any(|t| t.configurable)
-        }),
-        "configurable shortcuts included"
+        !overlay.groups().iter().any(|g| matches!(
+            g.group,
+            crate::keybindings::ShortcutGroup::Modal
+                | crate::keybindings::ShortcutGroup::TextEntry
+                | crate::keybindings::ShortcutGroup::Confirmation
+        )),
+        "empty reserved-only groups are omitted"
     );
-    // Rendered frame shows group headings, action labels, keys and
-    // the fixed marker for reserved controls.
-    let mut m = two_root_model();
-    let _ = c31_e3_draw(&mut m, 120, 50);
-    press_question(&mut m);
-    let idx = c33b_overlay(&m)
-        .groups()
-        .iter()
-        .flat_map(|g| g.tiles.iter())
-        .position(|t| t.label == "send the message")
-        .expect("reserved tile exists");
-    m.shortcut_grid.as_mut().unwrap().select_for_test(idx);
-    let drawn = c31_e3_draw(&mut m, 120, 50);
-    let flat = c31_e2_squash(&drawn);
-    assert!(flat.contains("Text entry"), "reserved tile's group heading rendered: {flat}");
-    assert!(flat.contains("send the message"), "reserved tile label rendered");
-    assert!(flat.contains("fixed"), "reserved tile distinguished from configurable");
+    // Rendered frame shows group headings, concise action names and
+    // keys only (no repeated context or fixed prefix).
     let mut m = two_root_model();
     let _ = c31_e3_draw(&mut m, 120, 50);
     press_question(&mut m);
@@ -18740,14 +18749,18 @@ fn c33b_grid_content_is_derived_from_the_registry() {
         .groups()
         .iter()
         .flat_map(|g| g.tiles.iter())
-        .position(|t| t.label == "quit the viewer")
+        .position(|t| t.label == "Quit")
         .expect("quit tile exists");
-    m.shortcut_grid.as_mut().unwrap().select_for_test(quit_idx);
+    c33b_overlay_select(&mut m, quit_idx);
     let drawn = c31_e3_draw(&mut m, 120, 50);
     let flat = c31_e2_squash(&drawn);
-    assert!(flat.contains("quit the viewer"), "action label rendered: {flat}");
+    assert!(flat.contains("Quit"), "action label rendered: {flat}");
     assert!(flat.contains("q / Esc"), "registry keys rendered");
     assert!(flat.contains("View"), "quit tile's group heading rendered");
+    assert!(!flat.contains("send the message"), "reserved tile hidden");
+    assert!(!flat.contains("Text entry"), "reserved-only group hidden");
+    assert!(!flat.contains("fixed ·"), "fixed prefix removed from tiles");
+    assert!(!flat.contains("· code view"), "context suffix removed from tiles");
 }
 
 #[test]
@@ -19218,6 +19231,246 @@ fn l4c1_short_session_id_is_last_eight_scalars_prefixed_only_when_longer() {
     );
 }
 
+// ---- C3.3 final UI: shortcut grid refinement and keyword filter ----
+
+#[test]
+fn c33d_shortcut_grid_shows_configurable_concise_tiles_and_spacing() {
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+    use ratatui::Terminal;
+    let mut m = two_root_model();
+    let _ = c31_e3_draw(&mut m, 120, 50);
+    press_question(&mut m);
+    let drawn = c31_e3_draw(&mut m, 120, 50);
+    let flat = c31_e2_squash(&drawn);
+    assert!(flat.contains("Quit"), "{flat}");
+    assert!(flat.contains("q / Esc"), "{flat}");
+    assert!(flat.contains("/ filter"), "filter documented in footer: {flat}");
+    assert!(!flat.contains("fixed ·"), "reserved prefix hidden: {flat}");
+    assert!(!flat.contains("send the message"), "reserved tiles hidden: {flat}");
+    assert!(!flat.contains("Text entry"), "empty group omitted: {flat}");
+    assert!(!flat.contains("· code view"), "context suffix removed: {flat}");
+
+    let rects = c33b_overlay(&m).content_tile_rects().to_vec();
+    assert!(rects.len() > 2);
+    // One terminal cell horizontal gap between tiles.
+    let row0_len = rects.iter().take_while(|r| r.y == rects[0].y).count();
+    assert!(row0_len >= 2);
+    assert_eq!(rects[1].x, rects[0].x + rects[0].width + 1);
+    // One terminal cell vertical gap between tile rows in the group.
+    let next_row = rects
+        .iter()
+        .take(c33b_overlay(&m).groups()[0].tiles.len())
+        .find(|r| r.x == rects[0].x && r.y > rects[0].y)
+        .expect("second tile row in the first group");
+    assert_eq!(
+        next_row.y,
+        rects[0].y + rects[0].height + 1,
+        "vertical tile gap is one cell"
+    );
+    // Tile styles: action name white, keybinding dark gray, selected
+    // border white, inactive border dark gray, no filled selection.
+    let mut terminal = Terminal::new(TestBackend::new(120, 50)).expect("test terminal");
+    terminal.draw(|f| draw(f, &mut m)).expect("draw succeeds");
+    let buffer = terminal.backend().buffer();
+    let hits = c33b_overlay(&m).drawn_hits().to_vec();
+    let selected_rect = hits.iter().find(|(_, i)| *i == 0).expect("selected tile").0;
+    let other_rect = hits.iter().find(|(_, i)| *i != 0).expect("other tile").0;
+    let selected_border = &buffer[(selected_rect.x, selected_rect.y)];
+    assert_eq!(selected_border.fg, Color::White);
+    let other_border = &buffer[(other_rect.x, other_rect.y)];
+    assert_eq!(other_border.fg, Color::DarkGray);
+    // Find a non-space label cell and a non-space key cell.
+    let tile = &c33b_overlay(&m).selected_tile().unwrap();
+    let mut label_cell = None;
+    let mut keys_cell = None;
+    for x in (selected_rect.x + 1)..(selected_rect.x + selected_rect.width - 1) {
+        let lc = &buffer[(x, selected_rect.y + 1)];
+        if lc.symbol() != " " && label_cell.is_none() {
+            label_cell = Some(lc.clone());
+        }
+        let kc = &buffer[(x, selected_rect.y + 2)];
+        if kc.symbol() != " " && keys_cell.is_none() {
+            keys_cell = Some(kc.clone());
+        }
+    }
+    let label_cell = label_cell.expect("label glyph");
+    assert_eq!(label_cell.fg, Color::White);
+    assert_eq!(keys_cell.expect("key glyph").fg, Color::DarkGray);
+    assert_eq!(label_cell.bg, Color::Reset, "no filled selection");
+    assert!(tile.configurable);
+}
+
+#[test]
+fn c33d_shortcut_filter_matches_names_keys_groups_and_reflows() {
+    use crate::keybindings::{ActionId, Context, InputKey, Key, Modifiers};
+    let mut m = two_root_model();
+    let (dir, _path) = c33c_state_path(&mut m, "filter");
+    c33c_open_grid(&mut m);
+    // `/` activates the compact filter and owns the keyboard.
+    press(&mut m, KeyCode::Char('/'));
+    assert!(c33b_overlay(&m).filter_active());
+    type_text(&mut m, "theme");
+    assert_eq!(c33b_overlay(&m).filter_text(), "theme");
+    assert_eq!(c33b_overlay(&m).tile_count(), 1, "only matching tiles remain");
+    assert_eq!(
+        c33b_overlay(&m).groups().iter().map(|g| g.group).collect::<Vec<_>>(),
+        vec![crate::keybindings::ShortcutGroup::View],
+        "non-matching groups hidden"
+    );
+    let drawn = c31_e3_draw(&mut m, 80, 24);
+    let flat = c31_e2_squash(&drawn);
+    assert!(flat.contains("filter: theme"), "{flat}");
+    assert!(flat.contains("Theme"), "{flat}");
+    assert!(!flat.contains("Navigation"), "empty group hidden: {flat}");
+    assert!(!flat.contains("Quit"), "non-matching tile hidden: {flat}");
+    // Enter exits filter editing without losing the filter; filtering
+    // reflows the remaining tiles into the grid layout.
+    let rects = c33b_overlay(&m).content_tile_rects().to_vec();
+    assert_eq!(rects.len(), 1);
+    press(&mut m, KeyCode::Enter);
+    assert!(!c33b_overlay(&m).filter_active());
+    assert_eq!(c33b_overlay(&m).filter_text(), "theme");
+    // Rebind within the filtered results.
+    press(&mut m, KeyCode::Enter);
+    assert!(c33b_overlay(&m).capture_active(), "Enter rebinds filtered tile");
+    press(&mut m, KeyCode::Char('z'));
+    assert_eq!(
+        m.keybindings.resolve(
+            Context::CodeView,
+            &InputKey::new(Key::Char('z'), Modifiers::NONE)
+        ),
+        Some(ActionId::ViewCycleTheme)
+    );
+    let tile = c33b_overlay(&m).selected_tile().expect("theme tile");
+    assert_eq!(tile.label, "Theme");
+    assert_eq!(tile.keys, "z");
+    // Filter still applies after the refresh.
+    assert_eq!(c33b_overlay(&m).tile_count(), 1);
+    // Esc clears the filter before closing the grid.
+    press(&mut m, KeyCode::Esc);
+    assert!(m.shortcut_grid.is_some(), "Esc cleared the filter only");
+    assert_eq!(c33b_overlay(&m).filter_text(), "");
+    assert!(c33b_overlay(&m).tile_count() > 10, "all tiles restored");
+    let selected = c33b_overlay(&m).selected_index();
+    assert!(selected < c33b_overlay(&m).tile_count());
+    press(&mut m, KeyCode::Esc);
+    assert!(m.shortcut_grid.is_none(), "second Esc closes the grid");
+    std::fs::remove_dir_all(&dir).ok();
+
+    // Key, group-name and case-insensitive matching.
+    let mut m = two_root_model();
+    c33c_open_grid(&mut m);
+    let set_query = |m: &mut Model, q: &str| {
+        press(m, KeyCode::Char('/'));
+        type_text(m, q);
+        let labels: Vec<String> = c33b_overlay(m)
+            .groups()
+            .iter()
+            .flat_map(|g| g.tiles.iter().map(|t| t.label.to_string()))
+            .collect();
+        let _ = c33b_overlay(m).selected_tile().map(|t| t.label);
+        // clear filter and return to grid navigation for the next query
+        press(m, KeyCode::Esc);
+        assert!(m.shortcut_grid.is_some());
+        labels
+    };
+    let by_key = set_query(&mut m, "CTRL+Z");
+    assert!(by_key.iter().any(|l| l == "Undo"), "{by_key:?}");
+    let by_group = set_query(&mut m, "clipboard");
+    assert!(by_group.contains(&"Copy".to_string()), "{by_group:?}");
+    assert!(by_group.contains(&"Cut".to_string()), "{by_group:?}");
+    let by_name = set_query(&mut m, "SAVE");
+    assert!(by_name.contains(&"Save".to_string()), "{by_name:?}");
+    press(&mut m, KeyCode::Esc);
+}
+
+#[test]
+fn c33d_shortcut_filter_selection_validity_no_results_and_input_ownership() {
+    use crate::keybindings::ActionId;
+    let mut m = two_root_model();
+    let (dir, _path) = c33c_state_path(&mut m, "filter-input");
+    c33c_open_grid(&mut m);
+    let total = c33b_overlay(&m).tile_count();
+    c33b_overlay_select(&mut m, total - 1);
+    let _ = c31_e3_draw(&mut m, 80, 24);
+    // Filter results shrink; selection stays valid and visible.
+    press(&mut m, KeyCode::Char('/'));
+    type_text(&mut m, "quit");
+    assert_eq!(c33b_overlay(&m).selected_index(), 0);
+    let _ = c31_e3_draw(&mut m, 80, 24);
+    let hits = c33b_overlay(&m).drawn_hits().to_vec();
+    assert!(hits.iter().any(|(_, idx)| *idx == 0), "selected tile visible");
+    press(&mut m, KeyCode::Esc);
+    assert_eq!(c33b_overlay(&m).filter_text(), "");
+    assert!(c33b_overlay(&m).selected_index() < c33b_overlay(&m).tile_count());
+    // While filter editing, keys never trigger grid commands, capture
+    // or underlying application shortcuts.
+    let selected_before = m.selected;
+    let compact_before = m.compact;
+    let theme_before = m.theme_set.active();
+    let view_before = m.view;
+    press(&mut m, KeyCode::Char('/'));
+    for key in [
+        KeyCode::Char('r'),
+        KeyCode::Char('R'),
+        KeyCode::Char('q'),
+        KeyCode::Char('c'),
+        KeyCode::Char('t'),
+        KeyCode::Char('a'),
+    ] {
+        let quit = m.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+        assert!(!quit, "{key:?} while filtering must not quit");
+        assert!(m.shortcut_grid.is_some());
+        assert!(!c33b_overlay(&m).capture_active());
+    }
+    assert!(c33b_overlay(&m).filter_active());
+    assert_eq!(
+        c33b_overlay(&m).filter_text(),
+        "rRqcta",
+        "printable keys belong to the filter"
+    );
+    assert_eq!(m.selected, selected_before);
+    assert_eq!(m.compact, compact_before);
+    assert_eq!(m.theme_set.active(), theme_before);
+    assert_eq!(m.view, view_before);
+    assert!(!m.ai.open && !m.search.bar_open && m.edit.is_none());
+    // Enter exits filter editing only — it does not start capture.
+    press(&mut m, KeyCode::Enter);
+    assert!(!c33b_overlay(&m).filter_active());
+    assert!(!c33b_overlay(&m).capture_active());
+    // No-results state: compact message, no valid tile, safe fallback.
+    press(&mut m, KeyCode::Char('/'));
+    type_text(&mut m, "zzzz");
+    press(&mut m, KeyCode::Enter);
+    let drawn = c31_e3_draw(&mut m, 80, 24);
+    let flat = c31_e2_squash(&drawn);
+    assert_eq!(c33b_overlay(&m).tile_count(), 0);
+    assert!(flat.contains("no shortcuts match"), "{flat}");
+    press(&mut m, KeyCode::Enter);
+    assert!(!c33b_overlay(&m).capture_active(), "no capture with no results");
+    press(&mut m, KeyCode::Char('r'));
+    assert!(!c33b_overlay(&m).capture_active());
+    // Esc clears the filter, restoring all tiles; next Esc closes.
+    press(&mut m, KeyCode::Esc);
+    assert!(m.shortcut_grid.is_some());
+    assert!(c33b_overlay(&m).tile_count() > 0);
+    press(&mut m, KeyCode::Esc);
+    assert!(m.shortcut_grid.is_none());
+    assert_eq!(
+        m.keybindings.resolve(
+            crate::keybindings::Context::CodeView,
+            &crate::keybindings::InputKey::new(
+                crate::keybindings::Key::Char('t'),
+                crate::keybindings::Modifiers::NONE
+            )
+        ),
+        Some(ActionId::ViewCycleTheme),
+        "theme binding untouched by filter input"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // ---- C3.3C: effective bindings and rebinding ----
 
 #[test]
@@ -19376,7 +19629,7 @@ fn c33c_c2_capture_assignment_cancel_conflict_and_immediate_agreement() {
     let mut m = two_root_model();
     let (dir, _path) = c33c_state_path(&mut m, "capture");
     c33c_open_grid(&mut m);
-    c33c_select_tile(&mut m, "cycle the theme preset", "code view");
+    c33c_select_tile(&mut m, "Theme", "code view");
     // Enter starts capture; the tile shows the compact Press key… hint.
     press(&mut m, KeyCode::Enter);
     assert!(c33b_overlay(&m).capture_active(), "Enter starts capture");
@@ -19419,11 +19672,11 @@ fn c33c_c2_capture_assignment_cancel_conflict_and_immediate_agreement() {
         .groups()
         .iter()
         .flat_map(|g| g.tiles.iter())
-        .find(|t| t.label == "cycle the theme preset")
+        .find(|t| t.label == "Theme")
         .unwrap();
     assert_eq!(tile.keys, "z", "displayed binding updated immediately");
     let flat = c31_e2_squash(&c31_e3_draw(&mut m, 80, 24));
-    assert!(flat.contains("z · code view"), "drawn grid shows new key: {flat}");
+    assert!(flat.contains("Theme") && flat.contains("z"), "drawn grid shows new key: {flat}");
     // Conflict is rejected, stays in capture, names action and context,
     // and another key can be tried without reopening the editor.
     press(&mut m, KeyCode::Enter);
@@ -19431,10 +19684,10 @@ fn c33c_c2_capture_assignment_cancel_conflict_and_immediate_agreement() {
     assert!(c33b_overlay(&m).capture_active(), "capture survives rejection");
     let notice = c33b_overlay(&m).notice_text().unwrap_or("").to_string();
     assert!(notice.contains("rejected"), "{notice}");
-    assert!(notice.contains("toggle the comments view"), "{notice}");
+    assert!(notice.contains("Comments"), "{notice}");
     assert!(notice.contains("code view"), "{notice}");
     let flat = c31_e2_squash(&c31_e3_draw(&mut m, 80, 24));
-    assert!(flat.contains("toggle the comments view"), "conflict notice visible: {flat}");
+    assert!(flat.contains("Comments"), "conflict notice visible: {flat}");
     assert_eq!(
         m.keybindings.resolve(Context::CodeView, &InputKey::new(
             crate::keybindings::Key::Char('z'), crate::keybindings::Modifiers::NONE
@@ -19450,17 +19703,14 @@ fn c33c_c2_capture_assignment_cancel_conflict_and_immediate_agreement() {
         )),
         Some(ActionId::ViewCycleTheme)
     );
-    // Reserved tile: Enter explains and never captures.
-    c33c_select_tile(&mut m, "send the message", "ask panel");
-    press(&mut m, KeyCode::Enter);
-    assert!(!c33b_overlay(&m).capture_active());
+    // Reserved/fixed controls are hidden from the grid entirely.
     assert!(
-        c33b_overlay(&m).notice_text().unwrap_or("").contains("reserved control"),
-        "reserved explanation shown"
+        c33c_overlay_tile_index(&m, "send the message", "ask panel").is_none(),
+        "reserved controls are not shown as tiles"
     );
     // Open-grid key cannot be captured: '?' conflicts with the higher-
     // priority open control, so users cannot lock themselves out.
-    c33c_select_tile(&mut m, "cycle the theme preset", "code view");
+    c33c_select_tile(&mut m, "Theme", "code view");
     press(&mut m, KeyCode::Enter);
     press_question(&mut m);
     assert!(c33b_overlay(&m).capture_active());
@@ -19488,7 +19738,7 @@ fn c33c_c2_double_click_alias_cycling_key_repeat_and_unsupported_keys() {
     c33c_open_grid(&mut m);
     // Single click selects but does not capture; a second quick click
     // on the same tile begins capture.
-    let idx = c33c_select_tile(&mut m, "open find", "code view");
+    let idx = c33c_select_tile(&mut m, "Find", "code view");
     let (rect, hit_idx) = c33b_overlay(&m)
         .drawn_hits()
         .iter()
@@ -19556,7 +19806,7 @@ fn c33c_c2_double_click_alias_cycling_key_repeat_and_unsupported_keys() {
         "replaced alias removed"
     );
     // Tab in normal mode cycles the selected binding target compactly.
-    c33c_select_tile(&mut m, "quit the viewer", "code view");
+    c33c_select_tile(&mut m, "Quit", "code view");
     press(&mut m, KeyCode::Tab);
     assert_eq!(c33b_overlay(&m).binding_index(), 1);
     assert!(
@@ -19564,7 +19814,7 @@ fn c33c_c2_double_click_alias_cycling_key_repeat_and_unsupported_keys() {
         "binding target identified by chord"
     );
     // Resize and small viewport while capturing stay safe.
-    c33c_select_tile(&mut m, "cycle the theme preset", "code view");
+    c33c_select_tile(&mut m, "Theme", "code view");
     press(&mut m, KeyCode::Enter);
     assert!(c33b_overlay(&m).capture_active());
     for (w, h) in [(40u16, 10u16), (10, 6), (4, 3), (80, 24)] {
@@ -19591,7 +19841,7 @@ fn c33c_c2_capture_isolates_underlying_document_and_panel_draft() {
     let id = m.ai.session.id().to_string();
     let _ = c31_e3_draw(&mut m, 80, 24);
     assert!(m.shortcut_grid.is_some());
-    c33c_select_tile(&mut m, "cycle the theme preset", "code view");
+    c33c_select_tile(&mut m, "Theme", "code view");
     press(&mut m, KeyCode::Enter);
     assert!(c33b_overlay(&m).capture_active());
     // Captured keys never reach the chat input, settings, document or
@@ -19646,7 +19896,7 @@ fn c33c_c3_persistence_roundtrip_restoration_and_unrelated_config() {
     // A successful change takes effect immediately and persists only
     // the override table while preserving unrelated configuration.
     c33c_open_grid(&mut m);
-    c33c_select_tile(&mut m, "cycle the theme preset", "code view");
+    c33c_select_tile(&mut m, "Theme", "code view");
     press(&mut m, KeyCode::Enter);
     press(&mut m, KeyCode::Char('k'));
     assert!(!c33b_overlay(&m).capture_active(), "valid assignment accepted");
@@ -19674,7 +19924,7 @@ fn c33c_c3_persistence_roundtrip_restoration_and_unrelated_config() {
     assert_ne!(m2.theme_set.active(), before_theme, "rebound key works after restart");
     // Individual restore (r) removes only the selected binding slot.
     c33c_open_grid(&mut m2);
-    c33c_select_tile(&mut m2, "cycle the theme preset", "code view");
+    c33c_select_tile(&mut m2, "Theme", "code view");
     press(&mut m2, KeyCode::Char('r'));
     assert!(!c33b_overlay(&m2).notice_text().unwrap_or("").contains("could not"));
     assert_eq!(
@@ -19733,7 +19983,7 @@ fn c33c_c3_failed_writes_leave_effective_binding_and_file_unchanged() {
     let mut m = two_root_model();
     m.attach_state(Some(path.clone()), crate::state::load_from_path(&path), false);
     c33c_open_grid(&mut m);
-    c33c_select_tile(&mut m, "cycle the theme preset", "code view");
+    c33c_select_tile(&mut m, "Theme", "code view");
     press(&mut m, KeyCode::Enter);
     press(&mut m, KeyCode::Char('k'));
     assert!(!c33b_overlay(&m).capture_active(), "capture ends on write failure");
@@ -19788,7 +20038,7 @@ fn c33c_c3_malformed_conflicting_stored_overrides_are_visible_and_preserved() {
     assert!(issues.contains("unknown action or binding slot"), "{issues}");
     assert!(issues.contains("unsupported key"), "{issues}");
     assert!(issues.contains("value must be a string"), "{issues}");
-    assert!(issues.contains("conflict") || issues.contains("toggle the comments view"), "{issues}");
+    assert!(issues.contains("conflict") || issues.contains("Comments"), "{issues}");
     assert!(
         m.status.as_deref().unwrap_or("").contains("stored override(s) ignored"),
         "startup status summary: {:?}",
@@ -19800,7 +20050,7 @@ fn c33c_c3_malformed_conflicting_stored_overrides_are_visible_and_preserved() {
     assert!(flat.contains("stored keybindings"), "stored issues visible in grid: {flat}");
     // A later valid change preserves the unrelated fields and the raw
     // invalid entries (never silently rewritten).
-    c33c_select_tile(&mut m, "cycle the theme preset", "code view");
+    c33c_select_tile(&mut m, "Theme", "code view");
     press(&mut m, KeyCode::Enter);
     press(&mut m, KeyCode::Char('k'));
     let text = std::fs::read_to_string(&path).unwrap();
@@ -19907,7 +20157,7 @@ fn c33c_c3_individual_restore_targets_the_selected_alias_slot() {
     m.attach_state(Some(path.clone()), crate::state::load_from_path(&path), false);
     assert_eq!(m.keybindings.override_count(), 2);
     c33c_open_grid(&mut m);
-    c33c_select_tile(&mut m, "open find", "code view");
+    c33c_select_tile(&mut m, "Find", "code view");
     press(&mut m, KeyCode::Tab);
     assert_eq!(c33b_overlay(&m).binding_index(), 1);
     press(&mut m, KeyCode::Char('r'));
