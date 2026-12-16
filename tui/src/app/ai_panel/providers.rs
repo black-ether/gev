@@ -5,6 +5,7 @@
 //! its state.
 
 use super::*;
+use super::selectors::DropMode;
 
 use super::config::PendingSelect;
 use super::config::key_setup_hint;
