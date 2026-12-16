@@ -1,0 +1,496 @@
+use std::path::Path;
+
+use gev_ai::client::{AiConfig, AiProviders};
+use gev_ai::session::Refusal;
+
+use crate::ask::{run_turn, Turn, CLI_SYSTEM_PROMPT};
+use crate::prompt::Prompt;
+use crate::setup::{
+    ensure_model, first_run, install_store, key_resolution_text, prompt_for_key, store_ref, Store,
+};
+
+pub(super) fn env_get(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name)
+}
+
+pub(super) fn refusal_text(refusal: Refusal) -> String {
+    match refusal {
+        Refusal::NoConfig => "no provider configuration resolved".to_string(),
+        Refusal::NoKey => {
+            "the selected provider's API key is not available (its environment \
+             variable is not set)"
+                .to_string()
+        }
+        Refusal::CredentialAbsent => {
+            "the selected provider's stored credential is not in the credential \
+             store — run gev in a terminal to be prompted for it, or add it in \
+             gev-editor"
+                .to_string()
+        }
+        Refusal::StoreUnavailable => {
+            "the credential store is unavailable, so the stored credential \
+             cannot be read"
+                .to_string()
+        }
+        Refusal::StoreDenied => "the credential store refused access".to_string(),
+        Refusal::StoreCancelled => "credential access was cancelled".to_string(),
+        Refusal::StoreIntegrity => {
+            "the credential store's data is not trustworthy".to_string()
+        }
+        Refusal::OriginMismatch => {
+            "the provider's endpoint no longer matches the stored credential's \
+             bound origin — the credential was withheld and nothing was sent"
+                .to_string()
+        }
+        Refusal::InsecureDestination => {
+            "the provider's endpoint is not HTTPS; a stored credential is never \
+             sent over plain HTTP"
+                .to_string()
+        }
+        Refusal::NoModel => {
+            "the selected provider has no model chosen — pick one in gev-editor"
+                .to_string()
+        }
+        Refusal::SelectedProviderRejected => {
+            "the selected provider is blocked and will not be sent to".to_string()
+        }
+    }
+}
+
+/// Everything before the turn: configuration,
+/// first-run setup when needed, the checked slice
+/// load, resolution, the provider-driven key gate
+/// and the model step. On success the resolved
+/// config and the installed store are ready for
+/// the session; on failure the exit code is
+/// returned and every refusal has been announced.
+/// Invocation-local selection (A8f): the
+/// `--provider` / `--model` flags. They steer THIS
+/// invocation's resolution and nothing else — no
+/// state is written for them (the state file's
+/// bytes are unchanged by an override ask, pinned
+/// at binary level), and they ride the existing
+/// resolution, so the block semantics are the
+/// engine's, not a parallel path.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct Selection {
+    pub(super) provider: Option<String>,
+    pub(super) model: Option<String>,
+    /// The C1 per-invocation profile selection
+    /// (`--profile <name>`): a NAME only. Resolution
+    /// happens where the executing runtime's config
+    /// authority lives (embedded: here; daemon: the
+    /// daemon, protocol v8) — never a resolved config.
+    #[serde(default)]
+    pub(super) profile: Option<String>,
+}
+
+impl Selection {
+    /// The no-override selection (the test flows'
+    /// spelling of the standing selection).
+    #[cfg(test)]
+pub(super)     const NONE: Selection = Selection {
+        provider: None,
+        model: None,
+        profile: None,
+    };
+
+    fn active(&self) -> bool {
+        self.provider.is_some() || self.model.is_some() || self.profile.is_some()
+    }
+}
+
+/// Resolve the invocation's config: with no
+/// provider override, the established
+/// `resolve_for_use` over the checked slice (a
+/// `--model` override then replaces the resolved
+/// model for this invocation). With a provider
+/// override, the merged set resolves with the
+/// named provider as the explicit selection —
+/// `AiProviders::resolve`'s own walk, so a name
+/// under a removal block or an auth rejection
+/// resolves to the blocked stand-in and refuses
+/// in `prepare` exactly as a blocked selection
+/// does; the override never lifts a block and
+/// never falls through to a substitute. A name
+/// that is none of those — not listed, not
+/// blocked, not rejected — is an unknown provider:
+/// an error, not a fallthrough.
+pub(super) fn resolve_selection(
+    providers: &AiProviders,
+    slice: &gev_ai::aistate::AiSlice,
+    sel: &Selection,
+    profiles_dir: &Path,
+) -> Result<AiConfig, String> {
+    // C1: the profile regime is decided first. The
+    // default profile takes the legacy walk below,
+    // byte-for-byte; a named profile takes the closed
+    // resolution in gev-ai and never reaches it.
+    let profile_name = gev_ai::profile::active_profile_name(
+        slice,
+        gev_ai::profile::Frontend::Cli,
+        sel.profile.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    let profile = gev_ai::profile::load_profile(profiles_dir, &profile_name)
+        .map_err(|e| e.to_string())?;
+    if !profile.is_default() {
+        let base = gev_ai::profile::resolve_profile_config(providers, slice, &profile)?;
+        return gev_ai::profile::apply_profile_overrides(
+            providers,
+            slice,
+            &profile,
+            &base,
+            sel.provider.as_deref(),
+            sel.model.as_deref(),
+        );
+    }
+    let Some(name) = &sel.provider else {
+        let mut cfg = providers.resolve_for_use(slice);
+        if let Some(model) = &sel.model {
+            cfg.model = model.clone();
+        }
+        return Ok(cfg);
+    };
+    let merged = providers.merged_with_state(slice);
+    let known = merged.provider_named(name).is_some()
+        || merged
+            .selection_blocks
+            .iter()
+            .any(|b| &b.provider_name == name)
+        || merged.auth_rejections.iter().any(|r| &r.name == name);
+    if !known {
+        return Err(format!(
+            "no provider named '{name}' is configured — see `gev model \
+             list`. Nothing was sent."
+        ));
+    }
+    let model_override = sel.model.as_deref().or_else(|| slice.model_for(name));
+    Ok(merged.resolve(Some(name), model_override))
+}
+
+pub(super) fn prepare(
+    prompt: &mut dyn Prompt,
+    ai_path: &Path,
+    state_path: Option<&Path>,
+    sel: &Selection,
+) -> Result<(AiConfig, Option<Store>, Option<String>), i32> {
+    prepare_for_backend(prompt, ai_path, state_path, sel)
+}
+
+/// Embedded preparation: the invoking process resolves the
+/// configuration it will itself execute under. Daemon-mode asks do
+/// not come through here at all — the daemon is the executing
+/// runtime and resolves for itself (PG2); the client prepares
+/// nothing for it beyond the document and the log setting.
+pub(super) fn prepare_for_backend(
+    prompt: &mut dyn Prompt,
+    ai_path: &Path,
+    state_path: Option<&Path>,
+    sel: &Selection,
+) -> Result<(AiConfig, Option<Store>, Option<String>), i32> {
+    if !ai_path.exists() {
+        if !prompt.interactive() {
+            eprintln!(
+                "gev: no provider is configured yet (no ai.toml at {}). \
+                 First-run setup needs a terminal — run gev in a terminal \
+                 once, or configure a provider in gev-editor.",
+                ai_path.display()
+            );
+            return Err(1);
+        }
+        if let Some(code) = first_run(prompt, ai_path, state_path) {
+            return Err(code);
+        }
+    }
+    let slice = match state_path {
+        Some(path) => match gev_ai::aistate::load_from_path_checked(path) {
+            Ok(slice) => slice,
+            Err(reason) => {
+                eprintln!(
+                    "gev: the AI state file at {} could not be read reliably \
+                     ({reason}); refusing to ask over stale security state. \
+                     Fix or remove the file, or open gev-editor.",
+                    path.display()
+                );
+                return Err(1);
+            }
+        },
+        None => gev_ai::aistate::AiSlice::default(),
+    };
+
+    let providers = AiProviders::load_from(ai_path);
+    // The configured research-log directory rides
+    // along for the --log path: the merge inside
+    // resolve_for_use clones the file's set, so the
+    // value here is the resolved set's own.
+    let log_dir_cfg = providers.log_dir.clone();
+    let profiles_dir = ai_path
+        .parent()
+        .map(|d| d.join("profiles"))
+        .unwrap_or_default();
+    let mut cfg: AiConfig = match resolve_selection(&providers, &slice, sel, &profiles_dir) {
+        Ok(cfg) => cfg,
+        Err(message) => {
+            eprintln!("gev: {message}");
+            return Err(1);
+        }
+    };
+
+    if let Some(block) = &cfg.selection_block {
+        eprintln!(
+            "gev: the selected provider '{}' is blocked: {}. Nothing was \
+             sent. Repair the provider or select another in gev-editor.",
+            block.provider_name, block.reason
+        );
+        return Err(1);
+    }
+    // The installed credential store, when the
+    // persisted gevcard policy selects one. A
+    // policy that cannot be loaded is a named
+    // failure, never a silent keyless send.
+    let mut store = match install_store(ai_path) {
+        Ok(store) => store,
+        Err(e) => {
+            eprintln!("gev: the credential store policy could not be loaded: {e}");
+            return Err(1);
+        }
+    };
+
+    // The provider-driven key gate: only a genuinely
+    // ABSENT stored credential prompts (the A6g
+    // rule). Every other resolution class reports
+    // as itself and never re-prompts.
+    let resolution =
+        gev_ai::client::resolve_key_live(&cfg, store_ref(store.as_ref()));
+    use gev_ai::client::KeyResolution;
+    // Absence, in the editor's exact sense (A6g
+    // follow-up 2): the store holds no such
+    // credential (CredentialAbsent), OR no backend
+    // has been chosen yet — `installed_store` is
+    // Ok(None) under `storage = "auto"` with no
+    // persisted pointer, resolution reports
+    // StoreUnavailable, and nothing has ever been
+    // stored, so the truthful class is absence and
+    // the provider-driven prompt applies. A
+    // StoreUnavailable WITH a store installed (or
+    // an uninstallable policy) keeps its own class
+    // and never prompts.
+    let absent = resolution == KeyResolution::CredentialAbsent
+        || (resolution == KeyResolution::StoreUnavailable
+            && cfg.auth == gev_ai::client::AuthMethod::Stored
+            && store.is_none());
+    match resolution {
+        KeyResolution::Key(_) | KeyResolution::NoKey => {}
+        _ if absent => {
+            if !prompt.interactive() {
+                eprintln!(
+                    "gev: {}. Setup needs a terminal — run gev in a \
+                     terminal once to be prompted for the key, or add it \
+                     in gev-editor. Nothing was sent.",
+                    refusal_text(Refusal::CredentialAbsent)
+                );
+                return Err(1);
+            }
+            prompt_for_key(prompt, ai_path, &cfg)?;
+            // Re-resolve against a freshly installed
+            // store: the setup may have persisted the
+            // backend pointer the first install read
+            // before it existed.
+            store = match install_store(ai_path) {
+                Ok(store) => store,
+                Err(e) => {
+                    eprintln!(
+                        "gev: the credential store policy could not be loaded: {e}"
+                    );
+                    return Err(1);
+                }
+            };
+            let again =
+                gev_ai::client::resolve_key_live(&cfg, store_ref(store.as_ref()));
+            match again {
+                KeyResolution::Key(_) | KeyResolution::NoKey => {}
+                other => {
+                    eprintln!("gev: {}", key_resolution_text(other));
+                    return Err(1);
+                }
+            }
+        }
+        KeyResolution::Missing => {
+            eprintln!(
+                "gev: {} Set {} in your shell, or switch {} to a stored key \
+                 in gev-editor (open the provider's edit form and cycle Auth \
+                 to stored) — gev never converts an env provider on its own.",
+                refusal_text(Refusal::NoKey),
+                cfg.api_key_env,
+                cfg.provider_name
+            );
+            return Err(1);
+        }
+        other => {
+            eprintln!("gev: {}", key_resolution_text(other));
+            return Err(1);
+        }
+    }
+
+    if cfg.model.trim().is_empty() {
+        if sel.active() {
+            // An invocation override cannot save a model pick.
+            eprintln!("gev: {}", refusal_text(Refusal::NoModel));
+            return Err(1);
+        }
+        ensure_model(prompt, state_path, &mut cfg, store.as_ref())?;
+    }
+
+    Ok((cfg, store, log_dir_cfg))
+}
+
+/// The plain-words name of a freshness change
+/// (A8d), for the pre-dispatch refusal: what
+/// changed, in the terms the user can act on.
+pub(super) fn freshness_change_text(
+    change: gev_ai::client::FreshnessChange,
+    installed: &AiConfig,
+    fresh: &AiConfig,
+) -> String {
+    use gev_ai::client::FreshnessChange;
+    match change {
+        FreshnessChange::ProfileChanged => format!(
+            "the active profile changed (now '{}'); nothing was sent",
+            fresh.profile_name
+        ),
+        FreshnessChange::ProviderBlocked => format!(
+            "the selected provider '{}' was removed or is now blocked",
+            installed.provider_name
+        ),
+        FreshnessChange::ProviderChanged => format!(
+            "the selected provider changed from '{}' to '{}'",
+            installed.provider_name, fresh.provider_name
+        ),
+        FreshnessChange::EndpointChanged => format!(
+            "the endpoint for '{}' changed from {} to {}",
+            installed.provider_name, installed.base_url, fresh.base_url
+        ),
+        FreshnessChange::AuthChanged => format!(
+            "the authentication method for '{}' changed",
+            installed.provider_name
+        ),
+        FreshnessChange::CredentialChanged => format!(
+            "the credential reference for '{}' changed",
+            installed.provider_name
+        ),
+        FreshnessChange::ModelChanged => format!(
+            "the model for '{}' changed from {} to {}",
+            installed.provider_name, installed.model, fresh.model
+        ),
+    }
+}
+
+/// A8d (W2): the CLI's pre-dispatch freshness
+/// check. `prepare` resolved `installed` at the
+/// start of this invocation — but the interactive
+/// setup it may have run (key entry, model
+/// discovery and pick) can take minutes, and
+/// another process can change the configuration
+/// in that gap. Immediately before the turn is
+/// dispatched, this re-resolves from FRESH state
+/// (the checked slice load — fail closed on an
+/// unreliable read — a fresh `ai.toml` load, the
+/// one snapshot assembly through
+/// `resolve_for_use`) and compares the six
+/// security fields (`freshness_change`). Any
+/// difference refuses before dispatch: nothing is
+/// transmitted, the fresh values are never
+/// silently adopted for this turn, and the
+/// recovery is explicit — re-run, since each
+/// invocation resolves fresh anyway.
+pub(super) fn verify_fresh_before_dispatch(
+    ai_path: &Path,
+    state_path: Option<&Path>,
+    installed: &AiConfig,
+    sel: &Selection,
+) -> Result<(), i32> {
+    let slice = match state_path {
+        Some(path) => match gev_ai::aistate::load_from_path_checked(path) {
+            Ok(slice) => slice,
+            Err(reason) => {
+                eprintln!(
+                    "gev: the AI state file at {} could not be read reliably \
+                     ({reason}); refusing to ask over stale security state. \
+                     Fix or remove the file, or open gev-editor. Nothing \
+                     was sent.",
+                    path.display()
+                );
+                return Err(1);
+            }
+        },
+        None => gev_ai::aistate::AiSlice::default(),
+    };
+    // The fresh resolution re-applies the
+    // invocation's own selection (A8f): the gate
+    // compares like with like, so an override is
+    // not itself flagged as a change — but an
+    // override target that has vanished or been
+    // blocked since `prepare` refuses here, as
+    // any freshness change does.
+    let profiles_dir = ai_path
+        .parent()
+        .map(|d| d.join("profiles"))
+        .unwrap_or_default();
+    let fresh = match resolve_selection(&AiProviders::load_from(ai_path), &slice, sel, &profiles_dir) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            // E1 (§11.4): name the ACTUAL failure. The
+            // previous text discarded the error and
+            // blamed a provider that may never have
+            // been the problem — a profile deleted
+            // mid-invocation (or turned malformed) was
+            // reported as "the provider '' ... is no
+            // longer configured".
+            eprintln!(
+                "gev: the configuration selected for this invocation no \
+                 longer resolves: {e} — nothing was sent. Run gev \
+                 again to ask under the current configuration."
+            );
+            return Err(1);
+        }
+    };
+    if let Some(change) = gev_ai::client::freshness_change(installed, &fresh) {
+        eprintln!(
+            "gev: {} since this invocation resolved its configuration — \
+             nothing was sent. Run gev again to ask under the current \
+             configuration.",
+            freshness_change_text(change, installed, &fresh)
+        );
+        return Err(1);
+    }
+    Ok(())
+}
+
+/// The dispatch boundary after `prepare`: the
+/// A8d pre-dispatch freshness check, then the
+/// turn itself. Split out so the test flow drives
+/// exactly the ask route's post-prepare path.
+pub(super) fn dispatch_after_prepare(
+    turn: &Turn,
+    cfg: &AiConfig,
+    store: Option<Store>,
+    log_dir_cfg: Option<&str>,
+    log: bool,
+    ai_path: &Path,
+    state_path: Option<&Path>,
+    sel: &Selection,
+) -> Result<String, i32> {
+    verify_fresh_before_dispatch(ai_path, state_path, cfg, sel)?;
+    let announce = format!("gev: asking {} ({})…", cfg.provider_name, cfg.model);
+    run_turn(
+        turn,
+        cfg,
+        store,
+        log_dir_cfg,
+        log,
+        &announce,
+        CLI_SYSTEM_PROMPT,
+        gev_ai::context::HostPromptKind::Cli,
+    )
+}

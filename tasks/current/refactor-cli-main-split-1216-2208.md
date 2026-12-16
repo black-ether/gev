@@ -98,6 +98,25 @@ that keep the standalone modules' `crate::` paths valid
 production imports, the `#[cfg(test)] use <module>::*;` globs the inline test
 module needs, and the router items.
 
+### Stage 2 — document, model_cmd, model_picker, setup, prepare, ask, command
+
+Moved 5,025 non-blank lines verbatim (138 runs, all byte-identical after the
+`pub(super)` prefixes). Full CLI suite identical to baseline: 163 unit passed +
+2 ignored, 101 integration passed. Unit-name inventory diff empty.
+`cargo check --all-targets` clean (the only warnings are the two pre-existing
+`unused_mut` ones in update/tests.rs and the integration tests).
+
+Widening: items/methods the remaining main.rs, a sibling module or the test
+module names are `pub(super)`; struct fields read across a module boundary are
+`pub(super)`; declarations named by a widened signature are `pub(super)` so
+`private_interfaces` stays quiet. Crate-root re-exports keep the standalone
+modules (`daemon.rs`, `profile_cmd.rs`, `session_driver.rs`) on their existing
+`crate::X` paths, so none of them was edited.
+
+Line counts after stage 2: main.rs 4,426 (router + inline tests);
+ask 285, clipboard 200, command 479, document 715, model_cmd 1,158,
+model_picker 706, prepare 496, prompt 291, setup 506, shell 406.
+
 ## Report
 
 Outcome: (pending)
