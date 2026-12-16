@@ -3,7 +3,14 @@ use super::*;
 use crate::state::PersistedState;
 
 fn l4c1_norm(path: &std::path::Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut norm = resolved.to_string_lossy().replace('\\', "/");
+    if let Some(unc) = norm.strip_prefix("//?/UNC/") {
+        norm = format!("//{unc}");
+    } else if let Some(plain) = norm.strip_prefix("//?/") {
+        norm = plain.to_string();
+    }
+    norm
 }
 
 #[test]

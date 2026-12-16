@@ -465,6 +465,20 @@ mod tests {
         dir
     }
 
+    /// The path Git reports for a repository root: fully resolved
+    /// (symlinks, Windows long names) with `\` normalized to `/`
+    /// and any extended-length prefix removed.
+    fn canonical_root(path: &Path) -> String {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut norm = normalize_path(&resolved);
+        if let Some(unc) = norm.strip_prefix("//?/UNC/") {
+            norm = format!("//{unc}");
+        } else if let Some(plain) = norm.strip_prefix("//?/") {
+            norm = plain.to_string();
+        }
+        norm
+    }
+
     fn commit(dir: &Path, args: &[&str]) {
         let out = Command::new("git")
             .arg("-C")
@@ -524,13 +538,14 @@ mod tests {
     #[test]
     fn resolution_is_relative_to_the_opened_file() {
         let dir = temp_repo("relative");
+        let expected_root = canonical_root(&dir);
         let nested = dir.join("deep").join("er");
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join("f.txt"), "x\n").unwrap();
         commit(&dir, &["add", "."]);
         commit(&dir, &["commit", "-qm", "init"]);
         let meta = collect(nested.join("f.txt").to_str().unwrap()).unwrap();
-        assert_eq!(meta.root, normalize_path(&dir));
+        assert_eq!(meta.root, expected_root);
         assert_eq!(meta.name, dir.file_name().unwrap().to_string_lossy());
         assert_eq!(meta.file_status.state, FileGitState::Clean);
 
@@ -586,12 +601,13 @@ mod tests {
     #[test]
     fn recording_json_carries_full_paths_and_ids_and_explicit_nulls() {
         let dir = temp_repo("json");
+        let expected_root = canonical_root(&dir);
         std::fs::write(dir.join("f.txt"), "x\n").unwrap();
         commit(&dir, &["add", "."]);
         commit(&dir, &["commit", "-qm", "init"]);
         let meta = collect(dir.join("f.txt").to_str().unwrap()).unwrap();
         let json = repository_json(Some(&meta));
-        assert_eq!(json["root"], normalize_path(&dir));
+        assert_eq!(json["root"], expected_root);
         assert_eq!(json["name"], dir.file_name().unwrap().to_string_lossy().as_ref());
         assert_eq!(json["head"], meta.head.as_deref().unwrap());
         assert_eq!(json["branch"], meta.branch.as_deref().unwrap());
