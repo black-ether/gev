@@ -846,8 +846,9 @@ impl Model {
         // Ordinary editor commands resolve through the shared
         // keybinding registry (C3.3A). Text-entry primitives and
         // pending-confirmation controls stay fixed below.
-        if let Some(action) =
-            keybindings::resolve_key_event(keybindings::Context::SectionEditor, key)
+        if let Some(action) = self
+            .keybindings
+            .resolve_key_event(keybindings::Context::SectionEditor, key)
         {
             match action {
                 keybindings::ActionId::EditSave => self.save_edit(),

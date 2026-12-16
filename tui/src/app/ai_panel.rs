@@ -490,6 +490,11 @@ pub struct AiPanel {
     /// provider runs the test. Any other dropdown
     /// key disarms.
     test_arm: Option<String>,
+    /// Display text of the key that armed the connection test
+    /// (effective binding in the panel, or Ctrl+T in the fixed
+    /// dropdown), so the disclosure instructs the binding the user
+    /// actually pressed even after a rebinding.
+    test_arm_key: String,
     /// The remove arm's disclosure presentation
     /// (C3.1 E3): (provider name, terminal width,
     /// terminal height) of the draw that rendered
@@ -1000,17 +1005,17 @@ fn presentation_authorizes(
 /// second Ctrl+T (C3.1 E3: presentation-based
 /// authorization, recorded by
 /// `note_disclosure_presentations`).
-fn test_arm_essential(name: &str) -> String {
-    format!(" press Ctrl+T again to test {name} — can incur a provider charge")
+fn test_arm_essential(key: &str, name: &str) -> String {
+    format!(" press {key} again to test {name} — can incur a provider charge")
 }
 
 /// The pinned connection-test arm line in full:
 /// the essential action + charge clause, then
 /// the supplementary explanation.
-fn test_arm_pinned(name: &str) -> String {
+fn test_arm_pinned(key: &str, name: &str) -> String {
     format!(
         "{}: it sends one minimal chat request",
-        test_arm_essential(name)
+        test_arm_essential(key, name)
     )
 }
 
@@ -4739,7 +4744,7 @@ impl Model {
                             .to_string(),
                     );
                 } else if let Some(idx) = self.dropdown_target_provider() {
-                    self.ai_test_connection(idx);
+                    self.ai_test_connection(idx, "Ctrl+T");
                 } else {
                     // No provider under the selected
                     // row (the "+ add provider…" row):
@@ -6908,11 +6913,12 @@ impl Model {
             // front-loaded text in the suggestions
             // and the dropdown, the whole arm
             // notice in the plain transcript.
+            let test_key = self.test_arm_key_label();
             let essential = if self.ai.dropdown.is_some() || self.cmd_suggestions().is_some() {
-                test_arm_essential(&name)
+                test_arm_essential(&test_key, &name)
             } else {
                 format!(
-                    "testing {name} sends one minimal chat request, which can incur a provider charge — press Ctrl+T again to run it"
+                    "testing {name} sends one minimal chat request, which can incur a provider charge — press {test_key} again to run it"
                 )
             };
             if text.contains(&squash_ws(&essential)) {
@@ -6947,34 +6953,43 @@ impl Model {
     /// the user could not read must not dispatch.
     /// A blocked press keeps the arm — enlarge
     /// the terminal and press Ctrl+T again.
-    fn ai_test_connection(&mut self, idx: usize) {
+    fn test_arm_key_label(&self) -> String {
+        if self.ai.test_arm_key.is_empty() {
+            "Ctrl+T".to_string()
+        } else {
+            self.ai.test_arm_key.clone()
+        }
+    }
+
+    fn ai_test_connection(&mut self, idx: usize, key_label: &str) {
         let Some(provider) = self.ai.providers.get(idx).cloned() else {
             return;
         };
         if self.ai.test_arm.as_deref() != Some(provider.name.as_str()) {
             self.ai.test_arm = Some(provider.name.clone());
             self.ai.test_arm_shown = None;
+            self.ai.test_arm_key = key_label.to_string();
             self.ai_notice(format!(
-                "testing {} sends one minimal chat request, which can incur a provider charge — press Ctrl+T again to run it",
+                "testing {} sends one minimal chat request, which can incur a provider charge — press {key_label} again to run it",
                 provider.name
             ));
             return;
         }
         if !presentation_authorizes(&self.ai.test_arm_shown, &provider.name, self.term_size) {
             if self.cmd_suggestions().is_some() {
-                self.ai.cmd_notice = Some(
-                    "test blocked: charge warning does not fit · enlarge terminal, then Ctrl+T again"
-                        .to_string(),
-                );
+                self.ai.cmd_notice = Some(format!(
+                    "test blocked: charge warning does not fit · enlarge terminal, then {key_label} again"
+                ));
             }
             self.ai_notice(format!(
-                "cannot test {} yet: the charge warning does not fit this terminal size — enlarge the terminal, then press Ctrl+T again to run it",
+                "cannot test {} yet: the charge warning does not fit this terminal size — enlarge the terminal, then press {key_label} again to run it",
                 provider.name
             ));
             return;
         }
         self.ai.test_arm = None;
         self.ai.test_arm_shown = None;
+        self.ai.test_arm_key.clear();
         if self.ai.test_rx.is_some() {
             self.ai_notice("a connection test is already running".to_string());
             return;
@@ -8566,7 +8581,9 @@ impl Model {
         // Ordinary panel shortcuts resolve through the shared
         // keybinding registry (C3.3A); modal controls and input
         // text editing stay fixed in their existing handlers.
-        let resolved = keybindings::resolve_key_event(keybindings::Context::AskPanel, key);
+        let resolved = self
+            .keybindings
+            .resolve_key_event(keybindings::Context::AskPanel, key);
         // The Ctrl+T charge-confirmation lifecycle
         // is handled BEFORE any command-specific
         // interception (C3.1 E1/B2): a pending
@@ -8672,7 +8689,11 @@ impl Model {
         // disarm there.
         if resolved == Some(keybindings::ActionId::AskTestConnection) {
             let idx = self.ai.active_provider;
-            self.ai_test_connection(idx);
+            let key_label = self
+                .keybindings
+                .primary_display(keybindings::ActionId::AskTestConnection)
+                .unwrap_or_else(|| "Ctrl+T".to_string());
+            self.ai_test_connection(idx, &key_label);
             return false;
         }
         if !scroll_key {
@@ -8975,9 +8996,10 @@ impl Model {
         let visible = self.ai.last_visible.max(1);
         let mut arm_essential_rows = 0;
         if let Some(name) = &self.ai.test_arm {
+            let key_label = self.test_arm_key_label();
             arm_essential_rows =
-                render::wrap_text(&test_arm_essential(name), width.max(1)).len();
-            wrapped(&mut pinned, &test_arm_pinned(name), arm_style, width);
+                render::wrap_text(&test_arm_essential(&key_label, name), width.max(1)).len();
+            wrapped(&mut pinned, &test_arm_pinned(&key_label, name), arm_style, width);
         }
         // The latest refusal notice, visible
         // immediately while command mode is active.
@@ -9149,7 +9171,8 @@ impl Model {
                 format!(" press Del again to remove {name} — this cannot be undone"),
             );
         } else if let Some(name) = &self.ai.test_arm {
-            push_arm(&mut rows, test_arm_pinned(name));
+            let key_label = self.test_arm_key_label();
+            push_arm(&mut rows, test_arm_pinned(&key_label, name));
         }
         // Header + arm lines are pinned above the
         // windowed list rows below (E2 blocker).

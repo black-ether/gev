@@ -179,6 +179,15 @@ pub struct Model {
     /// (C3.3B), when open. Modal: owns keys/mouse while
     /// present; removing it restores the view underneath.
     pub(super) shortcut_grid: Option<shortcut_grid::ShortcutOverlay>,
+    /// Effective keybindings (built-in defaults plus validated user
+    /// overrides, C3.3C). Dispatch and the shortcut grid both read
+    /// this one keymap.
+    pub(super) keybindings: keybindings::Keymap,
+    /// Problems found in stored keybinding overrides at startup
+    /// (malformed/unsupported/conflicting entries are skipped, kept
+    /// raw on disk and reported visibly in the grid).
+    #[allow(dead_code)]
+    pub(super) keybinding_issues: Vec<String>,
     /// The rendered-text selection (see
     /// `crate::textsel`): a mouse drag in view mode or
     /// in the AI panel, copied with Ctrl+C. Never set
@@ -433,6 +442,8 @@ impl Model {
             search: SearchState::default(),
             ai: ai_panel::AiPanel::default(),
             shortcut_grid: None,
+            keybindings: keybindings::Keymap::default(),
+            keybinding_issues: Vec::new(),
             selection: None,
             view_selection: None,
             selection_text: String::new(),
@@ -1128,8 +1139,12 @@ impl Model {
         let noun = if count == 1 { "section" } else { "sections" };
         if count < 3 && !self.comments_force {
             self.comments_force = true;
+            let key = self
+                .keybindings
+                .primary_display(keybindings::ActionId::ViewToggleComments)
+                .unwrap_or_else(|| "m".to_string());
             self.status = Some(format!(
-                "comments: only {count} {noun} ({percent}% of lines) — not much to show · press m again to show anyway"
+                "comments: only {count} {noun} ({percent}% of lines) — not much to show · press {key} again to show anyway"
             ));
             return;
         }
@@ -1366,32 +1381,34 @@ impl Model {
     fn handle_key(&mut self, key: KeyEvent) -> bool {
         // The shortcut grid owns all keys while open: nothing
         // leaks into the document, editor, search or AI panel.
-        if let Some(overlay) = &mut self.shortcut_grid {
-            if overlay.handle_key(key) {
-                self.shortcut_grid = None;
-            }
+        if self.shortcut_grid.is_some() {
+            self.handle_shortcut_grid_key(key);
             return false;
         }
-        // Any key other than `m` itself disarms an armed
-        // comments force press (see `toggle_comments`):
-        // the "press m again" offer only survives until
-        // the next keypress.
-        if key.code != KeyCode::Char('m') {
+        let plain_view =
+            self.edit.is_none() && !self.ai.open && !self.search.bar_open;
+        let resolved = self
+            .keybindings
+            .resolve_key_event(keybindings::Context::CodeView, key);
+        // Any key other than the effective comments-toggle key
+        // disarms an armed comments force press (see
+        // `toggle_comments`): the "press again" offer only
+        // survives until the next non-matching keypress. The
+        // predicate follows the resolved action, so rebinding the
+        // toggle keeps the force-offer semantics intact.
+        if !(plain_view
+            && resolved == Some(keybindings::ActionId::ViewToggleComments))
+        {
             self.comments_force = false;
         }
         // `?` opens the shortcut grid from the plain view (before
         // the selection-clear layer, so an existing selection
         // survives the open). Text inputs keep owning `?` because
         // this branch requires the plain view.
-        if shortcut_grid::is_open_key(key)
-            && self.edit.is_none()
-            && !self.ai.open
-            && !self.search.bar_open
-        {
+        if shortcut_grid::is_open_key(key) && plain_view {
             self.open_shortcut_grid();
             return false;
         }
-        let resolved = keybindings::resolve_key_event(keybindings::Context::CodeView, key);
         if self.edit.is_none() && !self.ai.open && !self.search.bar_open {
             self.last_click = None;
             match resolved {
@@ -1445,8 +1462,9 @@ impl Model {
                     self.selection,
                     Some(s) if s.region == crate::textsel::SelRegion::Outline
                 );
-            let ask_trigger =
-                key.code == KeyCode::Char('a') && !self.ai.open && outline_sel;
+            let ask_trigger = resolved == Some(keybindings::ActionId::ViewOpenAsk)
+                && !self.ai.open
+                && outline_sel;
             let sent_marker = self.ai.open && outline_sel;
             if !ask_trigger && !sent_marker {
                 if key.code == KeyCode::Esc {
@@ -1696,8 +1714,8 @@ impl Model {
         // The shortcut grid overlay owns the mouse while open:
         // clicks select tiles, the wheel scrolls the grid, and
         // nothing reaches the document or AI panel behind it.
-        if let Some(overlay) = &mut self.shortcut_grid {
-            overlay.handle_mouse(m);
+        if self.shortcut_grid.is_some() {
+            self.handle_shortcut_grid_mouse(m);
             return;
         }
         // Rendered-text selection (view mode and the AI

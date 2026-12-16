@@ -15,6 +15,9 @@
 //! stable action ids, contexts and default bindings for a
 //! shortcut grid and configurable overrides.
 
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// A keyboard key, in the registry's own representation.
@@ -39,6 +42,32 @@ pub enum Key {
     Other,
 }
 
+impl Key {
+    /// Stable short token for slot ids and stored override values.
+    /// Character keys keep their exact case; a space is `space`.
+    pub fn storage_token(self) -> String {
+        match self {
+            Key::Char(' ') => "space".to_string(),
+            Key::Char(c) => c.to_string(),
+            Key::Up => "up".to_string(),
+            Key::Down => "down".to_string(),
+            Key::Left => "left".to_string(),
+            Key::Right => "right".to_string(),
+            Key::PageUp => "pageup".to_string(),
+            Key::PageDown => "pagedown".to_string(),
+            Key::Home => "home".to_string(),
+            Key::End => "end".to_string(),
+            Key::Enter => "enter".to_string(),
+            Key::Esc => "esc".to_string(),
+            Key::Tab => "tab".to_string(),
+            Key::BackTab => "backtab".to_string(),
+            Key::Backspace => "backspace".to_string(),
+            Key::Delete => "delete".to_string(),
+            Key::Other => "?".to_string(),
+        }
+    }
+}
+
 /// Modifier bits the registry distinguishes. `OTHER` records
 /// modifiers outside Ctrl/Alt/Shift so an exact match stays
 /// exact; it is never displayed.
@@ -58,10 +87,6 @@ impl Modifiers {
 
     pub const fn contains(self, required: Self) -> bool {
         self.0 & required.0 == required.0
-    }
-
-    const fn intersects(self, other: Self) -> bool {
-        self.0 & other.0 != 0
     }
 
     const fn count(self) -> u16 {
@@ -133,16 +158,20 @@ impl KeyChord {
         }
     }
 
-    fn matches(&self, input: &InputKey) -> bool {
-        if self.key != input.key {
-            return false;
-        }
+    /// True when an event with exactly these modifier bits would match.
+    /// Used by conflict detection to compare actual matching semantics
+    /// (any/contains/without/exact) instead of serialized strings.
+    fn matches_modifier_bits(&self, bits: u8) -> bool {
         match self.matching {
             ModifierMatch::Any => true,
-            ModifierMatch::Exact(m) => input.modifiers == m,
-            ModifierMatch::Contains(m) => input.modifiers.contains(m),
-            ModifierMatch::Without(m) => !input.modifiers.intersects(m),
+            ModifierMatch::Exact(m) => bits == m.0,
+            ModifierMatch::Contains(m) => bits & m.0 == m.0,
+            ModifierMatch::Without(m) => bits & m.0 == 0,
         }
+    }
+
+    fn matches(&self, input: &InputKey) -> bool {
+        self.key == input.key && self.matches_modifier_bits(input.modifiers.0)
     }
 
     /// More specific matches win regardless of table order:
@@ -161,6 +190,27 @@ impl KeyChord {
             ModifierMatch::Exact(m) | ModifierMatch::Contains(m) => m,
             ModifierMatch::Any | ModifierMatch::Without(_) => Modifiers::NONE,
         }
+    }
+
+    fn storage_modifier_prefix(&self) -> String {
+        let active = self.active_modifiers();
+        let mut out = String::new();
+        if active.contains(Modifiers::CONTROL) {
+            out.push_str("ctrl+");
+        }
+        if active.contains(Modifiers::ALT) {
+            out.push_str("alt+");
+        }
+        if active.contains(Modifiers::SHIFT) {
+            out.push_str("shift+");
+        }
+        out
+    }
+
+    /// Canonical storage form of this chord (exact modifiers included).
+    /// Used for override values and for deriving default slot ids.
+    pub fn storage_string(&self) -> String {
+        format!("{}{}", self.storage_modifier_prefix(), self.key.storage_token())
     }
 
     fn write_modifiers(&self, out: &mut String) {
@@ -183,6 +233,7 @@ impl KeyChord {
         let active = self.active_modifiers();
         match self.key {
             Key::Char(c) if !active.is_empty() => out.push(c.to_ascii_uppercase()),
+            Key::Char(' ') => out.push_str("Space"),
             Key::Char(c) => out.push(c),
             Key::Up => out.push('↑'),
             Key::Down => out.push('↓'),
@@ -267,10 +318,14 @@ impl InputKey {
 /// match-only aliases: folded terminal shapes (for example an
 /// uppercase `C` with CONTROL for Ctrl+C) that must keep
 /// working but should not appear as separate reference rows.
+/// Aliases carry the slot id of their shown chord so an override
+/// of that slot replaces the alias with it; shown chords derive
+/// their slot id from their own canonical chord storage form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DefaultChord {
     pub chord: KeyChord,
     pub reference: bool,
+    pub slot: &'static str,
 }
 
 impl DefaultChord {
@@ -278,13 +333,15 @@ impl DefaultChord {
         Self {
             chord,
             reference: true,
+            slot: "",
         }
     }
 
-    pub const fn alias(chord: KeyChord) -> Self {
+    pub const fn alias(slot: &'static str, chord: KeyChord) -> Self {
         Self {
             chord,
             reference: false,
+            slot,
         }
     }
 }
@@ -421,6 +478,10 @@ impl ActionId {
             ActionId::AskPageDown => "ask.page_down",
         }
     }
+
+    pub fn from_stable_id(id: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|a| a.stable_id() == id)
+    }
 }
 
 /// Interaction context of a binding. Context-specific reuse of a
@@ -459,6 +520,437 @@ impl Context {
             Context::SettingsKeyboard => "shortcut reference",
         }
     }
+}
+
+/// Whether two contexts can own the same key event at the same
+/// time (or one can shadow the other conditionally). Modal views
+/// that own all input are mutually exclusive with the view beneath,
+/// so they may reuse keys freely; command mode and prompt editing
+/// partially overlay the ask panel and therefore overlap it.
+pub fn contexts_overlap(a: Context, b: Context) -> bool {
+    if a == b {
+        return true;
+    }
+    use Context::*;
+    matches!(
+        (a, b),
+        (AskPanel, AskPanelCommand)
+            | (AskPanelCommand, AskPanel)
+            | (AskPanel, AskPanelPromptEdit)
+            | (AskPanelPromptEdit, AskPanel)
+    )
+}
+
+/// Parse a stored override chord value (the canonical storage form,
+/// for example `q`, `G`, `ctrl+shift+z`, `alt+pageup`, `space`) into
+/// an exact-match chord. Modifier prefixes are case-insensitive;
+/// character keys keep their exact case.
+pub fn parse_chord(text: &str) -> Result<KeyChord, String> {
+    let s = text.trim();
+    if s.is_empty() {
+        return Err("empty key chord".to_string());
+    }
+    let mut rest = s;
+    let mut mods = Modifiers::NONE;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        if lower.starts_with("ctrl+") {
+            mods = mods.plus(Modifiers::CONTROL);
+            rest = &rest[5..];
+        } else if lower.starts_with("alt+") {
+            mods = mods.plus(Modifiers::ALT);
+            rest = &rest[4..];
+        } else if lower.starts_with("shift+") {
+            mods = mods.plus(Modifiers::SHIFT);
+            rest = &rest[6..];
+        } else {
+            break;
+        }
+    }
+    if rest.is_empty() {
+        return Err("missing key in chord".to_string());
+    }
+    let key = if rest == " " {
+        Key::Char(' ')
+    } else if rest.chars().count() == 1 {
+        Key::Char(rest.chars().next().unwrap())
+    } else {
+        let lower = rest.to_ascii_lowercase();
+        match lower.as_str() {
+            "space" => Key::Char(' '),
+            "up" => Key::Up,
+            "down" => Key::Down,
+            "left" => Key::Left,
+            "right" => Key::Right,
+            "pageup" | "pgup" => Key::PageUp,
+            "pagedown" | "pgdn" => Key::PageDown,
+            "home" => Key::Home,
+            "end" => Key::End,
+            "enter" => Key::Enter,
+            "esc" | "escape" => Key::Esc,
+            "tab" => Key::Tab,
+            "backtab" => Key::BackTab,
+            "backspace" => Key::Backspace,
+            "delete" | "del" => Key::Delete,
+            _ => return Err(format!("unsupported key {rest:?}")),
+        }
+    };
+    Ok(KeyChord::exact(key, mods))
+}
+
+/// Overlap of two chords under their actual modifier-matching
+/// semantics: true when some concrete modifier combination would
+/// match both. Comparing serialized chord text is not enough
+/// (`q` with Any overlaps `Alt+Q`/`Alt+q`; `c` with Without(CTRL)
+/// does not overlap `Ctrl+C` with Contains(CTRL)).
+pub fn chords_overlap(a: &KeyChord, b: &KeyChord) -> bool {
+    if a.key != b.key {
+        return false;
+    }
+    (0u8..16).any(|bits| a.matches_modifier_bits(bits) && b.matches_modifier_bits(bits))
+}
+
+/// One effective configurable binding slot: a stable action id plus
+/// the slot id of one default binding slot (which may carry folded
+/// match aliases). An override replaces the whole slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotBinding {
+    pub action: ActionId,
+    pub slot: String,
+    pub context: Context,
+    pub label: &'static str,
+    pub primary: KeyChord,
+    pub default_primary: KeyChord,
+    pub chords: Vec<KeyChord>,
+    pub default_chords: Vec<KeyChord>,
+    pub overridden: bool,
+}
+
+impl SlotBinding {
+    pub fn primary_display(&self) -> String {
+        self.primary.display()
+    }
+
+    pub fn default_display(&self) -> String {
+        self.default_primary.display()
+    }
+}
+
+/// The effective keymap: built-in defaults with validated user
+/// overrides applied. This is the single object both dispatch and
+/// the shortcut grid consume; a default Keymap with no overrides is
+/// exactly the C3.3A default behaviour.
+#[derive(Debug, Clone)]
+pub struct Keymap {
+    overrides: BTreeMap<String, KeyChord>,
+    slots: Vec<SlotBinding>,
+}
+
+impl Default for Keymap {
+    fn default() -> Self {
+        Self::from_overrides(BTreeMap::new())
+    }
+}
+
+impl Keymap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Build the effective keymap from a complete override map whose
+    /// keys are `<action stable id>@<slot id>` and values are exact
+    /// chords. Invalid keys are ignored (callers validate stored
+    /// entries before building; this is defensive).
+    pub fn from_overrides(overrides: BTreeMap<String, KeyChord>) -> Self {
+        let mut slots: Vec<SlotBinding> = Vec::new();
+        for spec in BINDINGS {
+            let BindingKind::Action(action) = spec.kind else {
+                continue;
+            };
+            struct Group {
+                slot: String,
+                primary: KeyChord,
+                chords: Vec<KeyChord>,
+                reference: bool,
+            }
+            let mut groups: Vec<Group> = Vec::new();
+            for d in spec.defaults {
+                if d.reference {
+                    let slot = d.chord.storage_string();
+                    groups.push(Group {
+                        slot,
+                        primary: d.chord,
+                        chords: vec![d.chord],
+                        reference: true,
+                    });
+                } else if let Some(g) = groups.iter_mut().find(|g| g.slot == d.slot) {
+                    g.chords.push(d.chord);
+                    let _ = g.reference;
+                }
+            }
+            for g in groups {
+                let key = format!("{}@{}", action.stable_id(), g.slot);
+                let override_chord = overrides.get(&key).copied();
+                let (primary, chords, overridden) = match override_chord {
+                    Some(c) => (c, vec![c], true),
+                    None => (g.primary, g.chords.clone(), false),
+                };
+                slots.push(SlotBinding {
+                    action,
+                    slot: g.slot,
+                    context: spec.context,
+                    label: spec.label,
+                    primary,
+                    default_primary: g.primary,
+                    chords,
+                    default_chords: g.chords,
+                    overridden,
+                });
+            }
+        }
+        Self { overrides, slots }
+    }
+
+    pub fn overrides(&self) -> &BTreeMap<String, KeyChord> {
+        &self.overrides
+    }
+
+    pub fn override_count(&self) -> usize {
+        self.overrides.len()
+    }
+
+    pub fn slots(&self) -> &[SlotBinding] {
+        &self.slots
+    }
+
+    pub fn slot(&self, action: ActionId, slot: &str) -> Option<&SlotBinding> {
+        self.slots
+            .iter()
+            .find(|s| s.action == action && s.slot == slot)
+    }
+
+    pub fn action_slots(&self, action: ActionId) -> impl Iterator<Item = &SlotBinding> {
+        self.slots.iter().filter(move |s| s.action == action)
+    }
+
+    /// Display text of the action's first effective binding slot.
+    pub fn primary_display(&self, action: ActionId) -> Option<String> {
+        self.action_slots(action)
+            .next()
+            .map(SlotBinding::primary_display)
+    }
+
+    /// Every slot as (action, slot id), used to validate stored
+    /// override keys.
+    pub fn override_key_valid(key: &str) -> bool {
+        let Some((action_id, slot)) = key.split_once('@') else {
+            return false;
+        };
+        let Some(action) = ActionId::from_stable_id(action_id) else {
+            return false;
+        };
+        spec_slots(action).iter().any(|s| *s == slot)
+    }
+
+    pub fn split_override_key(key: &str) -> Option<(ActionId, String)> {
+        let (action_id, slot) = key.split_once('@')?;
+        let action = ActionId::from_stable_id(action_id)?;
+        if spec_slots(action).iter().any(|s| *s == slot) {
+            Some((action, slot.to_string()))
+        } else {
+            None
+        }
+    }
+
+    pub fn with_override(&self, key: String, chord: KeyChord) -> Self {
+        let mut overrides = self.overrides.clone();
+        overrides.insert(key, chord);
+        Self::from_overrides(overrides)
+    }
+
+    pub fn without_override(&self, key: &str) -> Self {
+        let mut overrides = self.overrides.clone();
+        overrides.remove(key);
+        Self::from_overrides(overrides)
+    }
+
+    pub fn without_all_overrides(&self) -> Self {
+        Self::from_overrides(BTreeMap::new())
+    }
+
+    /// Resolve an input event in a context against the effective
+    /// bindings (most specific chord wins; table order breaks ties).
+    pub fn resolve(&self, context: Context, input: &InputKey) -> Option<ActionId> {
+        let mut best: Option<(ActionId, u16)> = None;
+        for slot in &self.slots {
+            if slot.context != context {
+                continue;
+            }
+            for chord in &slot.chords {
+                if !chord.matches(input) {
+                    continue;
+                }
+                let score = chord.specificity();
+                if best.is_none_or(|(_, best_score)| score > best_score) {
+                    best = Some((slot.action, score));
+                }
+            }
+        }
+        best.map(|(action, _)| action)
+    }
+
+    pub fn resolve_key_event(&self, context: Context, event: KeyEvent) -> Option<ActionId> {
+        self.resolve(context, &InputKey::from_key_event(event))
+    }
+
+    /// Validate assigning `chord` to (action, slot) against the
+    /// effective keymap, reserved controls and higher-priority fixed
+    /// handlers in overlapping contexts. Returns a human-readable
+    /// rejection with the conflicting action/control and context.
+    pub fn validate_assignment(
+        &self,
+        action: ActionId,
+        slot: &str,
+        chord: KeyChord,
+    ) -> Result<(), String> {
+        let Some(target) = self.slot(action, slot) else {
+            return Err(format!("unknown binding slot {slot:?}"));
+        };
+        let shown = chord.display();
+        // 1. Other effective configurable slots in overlapping contexts.
+        for other in &self.slots {
+            if other.action == action && other.slot == slot {
+                continue;
+            }
+            if !contexts_overlap(other.context, target.context) {
+                continue;
+            }
+            if other
+                .chords
+                .iter()
+                .any(|existing| chords_overlap(existing, &chord))
+            {
+                let existing_disp = other
+                    .chords
+                    .iter()
+                    .find(|c| chords_overlap(c, &chord))
+                    .map(KeyChord::display)
+                    .unwrap_or_default();
+                return Err(format!(
+                    "{shown} conflicts with {} — \"{}\" in {} (already {existing_disp})",
+                    action_description(other.action, &other.slot),
+                    other.label,
+                    other.context.label()
+                ));
+            }
+        }
+        // 2. Reserved controls in overlapping contexts.
+        for spec in BINDINGS {
+            if !spec.is_reserved() || !contexts_overlap(spec.context, target.context) {
+                continue;
+            }
+            if let Some(reserved) = spec
+                .defaults
+                .iter()
+                .map(|d| d.chord)
+                .find(|c| chords_overlap(c, &chord))
+            {
+                return Err(format!(
+                    "{shown} is reserved for the fixed control \"{}\" in {} ({})",
+                    spec.label,
+                    spec.context.label(),
+                    reserved.display()
+                ));
+            }
+        }
+        // 3. Higher-priority guards implemented in the handlers
+        // (open-grid key, text-entry primitives). Checked under the
+        // same concrete modifier combinations the candidate matches.
+        if let Some(reason) = guard_conflict(target.context, &chord) {
+            return Err(format!(
+                "{shown} conflicts with {reason} in {}",
+                target.context.label()
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn action_description(action: ActionId, slot: &str) -> String {
+    format!("{}@{}", action.stable_id(), slot)
+}
+
+/// Higher-priority fixed handlers per context, expressed as
+/// predicates over a concrete (key, modifier bits) event.
+fn guard_conflict(context: Context, chord: &KeyChord) -> Option<&'static str> {
+    for bits in 0u8..16 {
+        if !chord.matches_modifier_bits(bits) {
+            continue;
+        }
+        let mods = Modifiers(bits);
+        let ctrl = mods.contains(Modifiers::CONTROL);
+        let alt = mods.contains(Modifiers::ALT);
+        let shift = mods.contains(Modifiers::SHIFT);
+        if contexts_overlap(context, Context::CodeView) {
+            // `?` opens the shortcut grid in the plain view before
+            // registry dispatch.
+            if matches!(chord.key, Key::Char('?')) && !ctrl && !alt {
+                return Some("the shortcut-grid open control (?)");
+            }
+            if matches!(chord.key, Key::Char('/')) && shift && !ctrl && !alt {
+                return Some("the shortcut-grid open control (?)");
+            }
+        }
+        match context {
+            Context::SectionEditor => match chord.key {
+                Key::Enter
+                | Key::Backspace
+                | Key::Delete
+                | Key::Left
+                | Key::Right
+                | Key::Up
+                | Key::Down
+                | Key::Home
+                | Key::End => return Some("fixed text editing"),
+                Key::Char(_) if !ctrl && !alt => return Some("fixed text editing"),
+                _ => {}
+            },
+            Context::AskPanel => match chord.key {
+                Key::Enter
+                | Key::Backspace
+                | Key::Delete
+                | Key::Left
+                | Key::Right
+                | Key::Home
+                | Key::End => return Some("fixed chat input editing"),
+                Key::Char(_) if !ctrl && !alt => return Some("fixed chat input editing"),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    None
+}
+
+fn spec_slots_from_defaults(spec: &BindingSpec) -> Vec<String> {
+    spec.defaults
+        .iter()
+        .filter(|d| d.reference)
+        .map(|d| d.chord.storage_string())
+        .collect()
+}
+
+fn spec_slots(action: ActionId) -> Vec<String> {
+    let Some(spec) = BINDINGS.iter().find(|s| s.action() == Some(action)) else {
+        return Vec::new();
+    };
+    spec_slots_from_defaults(spec)
+}
+
+static DEFAULT_KEYMAP: OnceLock<Keymap> = OnceLock::new();
+
+pub fn default_keymap() -> &'static Keymap {
+    DEFAULT_KEYMAP.get_or_init(Keymap::new)
 }
 
 /// Semantic group for a binding, used by the shortcut grid's
@@ -779,7 +1271,7 @@ pub static BINDINGS: &[BindingSpec] = &[
         context: Context::CodeView,
         defaults: &[
             DefaultChord::shown(KeyChord::contains(Key::Char('a'), CTRL)),
-            DefaultChord::alias(KeyChord::contains(Key::Char('A'), CTRL)),
+            DefaultChord::alias("ctrl+a", KeyChord::contains(Key::Char('A'), CTRL)),
         ],
         reference_group: None,
     },
@@ -849,7 +1341,10 @@ pub static BINDINGS: &[BindingSpec] = &[
         "no-op (copies a rendered-text selection when one exists)",
         ShortcutGroup::View,
         Context::CodeView,
-        &[DefaultChord::shown(KeyChord::contains(Key::Char('c'), CTRL))],
+        &[
+            DefaultChord::shown(KeyChord::contains(Key::Char('c'), CTRL)),
+            DefaultChord::alias("ctrl+c", KeyChord::contains(Key::Char('C'), CTRL)),
+        ],
     ),
     // ---- Ask panel (configurable) ----
     reserved_spec(
@@ -873,7 +1368,7 @@ pub static BINDINGS: &[BindingSpec] = &[
         context: Context::AskPanel,
         defaults: &[
             DefaultChord::shown(KeyChord::contains(Key::Char('p'), CTRL)),
-            DefaultChord::alias(KeyChord::contains(Key::Char('P'), CTRL)),
+            DefaultChord::alias("ctrl+p", KeyChord::contains(Key::Char('P'), CTRL)),
         ],
         reference_group: None,
     },
@@ -884,7 +1379,7 @@ pub static BINDINGS: &[BindingSpec] = &[
         context: Context::AskPanel,
         defaults: &[
             DefaultChord::shown(KeyChord::contains(Key::Char('t'), CTRL)),
-            DefaultChord::alias(KeyChord::contains(Key::Char('T'), CTRL)),
+            DefaultChord::alias("ctrl+t", KeyChord::contains(Key::Char('T'), CTRL)),
         ],
         reference_group: None,
     },
@@ -1074,7 +1569,7 @@ pub static BINDINGS: &[BindingSpec] = &[
         Context::ProviderSelector,
         &[
             DefaultChord::shown(KeyChord::contains(Key::Char('t'), CTRL)),
-            DefaultChord::alias(KeyChord::contains(Key::Char('T'), CTRL)),
+            DefaultChord::alias("ctrl+t", KeyChord::contains(Key::Char('T'), CTRL)),
         ],
     ),
     // ---- Provider form reserved ----
@@ -1151,7 +1646,7 @@ pub static BINDINGS: &[BindingSpec] = &[
         Context::CredentialForm,
         &[
             DefaultChord::shown(KeyChord::contains(Key::Char('d'), CTRL)),
-            DefaultChord::alias(KeyChord::contains(Key::Char('D'), CTRL)),
+            DefaultChord::alias("ctrl+d", KeyChord::contains(Key::Char('D'), CTRL)),
         ],
     ),
     reserved_spec(
@@ -1233,7 +1728,7 @@ pub static BINDINGS: &[BindingSpec] = &[
                 CTRL.plus(SHIFT),
             )),
             DefaultChord::shown(KeyChord::contains(Key::Char('y'), CTRL)),
-            DefaultChord::alias(KeyChord::contains(Key::Char('Z'), CTRL)),
+            DefaultChord::alias("ctrl+shift+z", KeyChord::contains(Key::Char('Z'), CTRL)),
         ],
         reference_group: None,
     },
@@ -1244,7 +1739,7 @@ pub static BINDINGS: &[BindingSpec] = &[
         context: Context::SectionEditor,
         defaults: &[
             DefaultChord::shown(KeyChord::contains(Key::Char('c'), CTRL)),
-            DefaultChord::alias(KeyChord::contains(Key::Char('C'), CTRL)),
+            DefaultChord::alias("ctrl+c", KeyChord::contains(Key::Char('C'), CTRL)),
         ],
         reference_group: Some(ReferenceGroup {
             id: "editor.copy_cut",
@@ -1258,7 +1753,7 @@ pub static BINDINGS: &[BindingSpec] = &[
         context: Context::SectionEditor,
         defaults: &[
             DefaultChord::shown(KeyChord::contains(Key::Char('x'), CTRL)),
-            DefaultChord::alias(KeyChord::contains(Key::Char('X'), CTRL)),
+            DefaultChord::alias("ctrl+x", KeyChord::contains(Key::Char('X'), CTRL)),
         ],
         reference_group: Some(ReferenceGroup {
             id: "editor.copy_cut",
@@ -1272,7 +1767,7 @@ pub static BINDINGS: &[BindingSpec] = &[
         context: Context::SectionEditor,
         defaults: &[
             DefaultChord::shown(KeyChord::contains(Key::Char('a'), CTRL)),
-            DefaultChord::alias(KeyChord::contains(Key::Char('A'), CTRL)),
+            DefaultChord::alias("ctrl+a", KeyChord::contains(Key::Char('A'), CTRL)),
         ],
         reference_group: None,
     },
@@ -1283,7 +1778,7 @@ pub static BINDINGS: &[BindingSpec] = &[
         context: Context::SectionEditor,
         defaults: &[
             DefaultChord::shown(KeyChord::contains(Key::Char('f'), CTRL)),
-            DefaultChord::alias(KeyChord::contains(Key::Char('F'), CTRL)),
+            DefaultChord::alias("ctrl+f", KeyChord::contains(Key::Char('F'), CTRL)),
         ],
         reference_group: None,
     },
@@ -1360,44 +1855,41 @@ pub static BINDINGS: &[BindingSpec] = &[
     ),
 ];
 
-/// Resolve an input event in a context. Only configurable bindings
-/// participate; reserved fixed controls return `None` and stay in
-/// their owning handlers.
+/// Resolve an input event in a context against the default keymap
+/// (no overrides). Runtime dispatch uses `Model::keybindings` so
+/// user overrides take effect; this free function keeps the
+/// default-registry contract handy for tests.
 pub fn resolve(context: Context, input: &InputKey) -> Option<ActionId> {
-    let mut best: Option<(ActionId, u16)> = None;
-    for spec in BINDINGS {
-        let BindingKind::Action(action) = spec.kind else {
-            continue;
-        };
-        if spec.context != context {
-            continue;
-        }
-        for binding in spec.defaults {
-            if !binding.chord.matches(input) {
-                continue;
-            }
-            let score = binding.chord.specificity();
-            if best.is_none_or(|(_, best_score)| score > best_score) {
-                best = Some((action, score));
-            }
-        }
-    }
-    best.map(|(action, _)| action)
+    default_keymap().resolve(context, input)
 }
 
-/// Resolve a crossterm key event in a context.
+/// Resolve a crossterm key event against the default keymap.
 pub fn resolve_key_event(context: Context, event: KeyEvent) -> Option<ActionId> {
-    resolve(context, &InputKey::from_key_event(event))
+    default_keymap().resolve_key_event(context, event)
+}
+
+/// One configurable slot inside a shortcut-grid tile, carrying the
+/// identity needed for capture/restore plus its effective display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileBinding {
+    pub action: ActionId,
+    pub slot: String,
+    pub display: String,
+    pub default_display: String,
+    pub overridden: bool,
+    pub action_label: &'static str,
+    pub context_label: &'static str,
 }
 
 /// One tile of the shortcut grid, generated from the registry
-/// metadata (C3.3B).
+/// metadata and the effective keymap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShortcutTile {
     pub label: &'static str,
     pub keys: String,
     pub context: &'static str,
     pub configurable: bool,
+    pub bindings: Vec<TileBinding>,
 }
 
 /// One group of shortcut-grid tiles, in display order.
@@ -1415,7 +1907,7 @@ fn join_displays(parts: &[String]) -> String {
     }
 }
 
-fn spec_keys(spec: &BindingSpec) -> String {
+fn reserved_spec_keys(spec: &BindingSpec) -> String {
     let parts: Vec<String> = spec
         .shown_chords()
         .iter()
@@ -1424,64 +1916,97 @@ fn spec_keys(spec: &BindingSpec) -> String {
     join_displays(&parts)
 }
 
-/// Build the shortcut grid's groups and tiles from `BINDINGS`
-/// in table order, joining reference-group members into one
-/// tile (so paired actions such as Up/Down share a tile) and
-/// grouping by the registry's semantic `ShortcutGroup`.
-pub fn grid_groups() -> Vec<ShortcutGridGroup> {
-    struct Accum {
-        group: ShortcutGroup,
-        tile: ShortcutTile,
-    }
-    let mut accum: Vec<Accum> = Vec::new();
-    let mut groups_by_ref: Vec<(&'static str, usize)> = Vec::new();
-    for spec in BINDINGS {
-        let keys = spec_keys(spec);
-        if let Some(group) = spec.reference_group {
-            if let Some(&(_, idx)) = groups_by_ref.iter().find(|(id, _)| *id == group.id) {
-                if !accum[idx].tile.keys.is_empty() {
-                    accum[idx].tile.keys.push_str(" / ");
+impl Keymap {
+    /// Build the shortcut grid's groups and tiles from `BINDINGS`
+    /// in table order, joining reference-group members into one
+    /// tile (so paired actions such as Up/Down share a tile) and
+    /// grouping by the registry's semantic `ShortcutGroup`. Keys
+    /// and tile bindings come from the effective keymap, so the
+    /// grid always agrees with dispatch.
+    pub fn grid_groups(&self) -> Vec<ShortcutGridGroup> {
+        struct Accum {
+            group: ShortcutGroup,
+            tile: ShortcutTile,
+        }
+        let mut accum: Vec<Accum> = Vec::new();
+        let mut groups_by_ref: Vec<(&'static str, usize)> = Vec::new();
+        for spec in BINDINGS {
+            let (keys, bindings) = match spec.kind {
+                BindingKind::Action(action) => {
+                    let slots: Vec<&SlotBinding> = self.action_slots(action).collect();
+                    let displays: Vec<String> =
+                        slots.iter().map(|s| s.primary_display()).collect();
+                    let keys = join_displays(&displays);
+                    let bindings: Vec<TileBinding> = slots
+                        .iter()
+                        .map(|s| TileBinding {
+                            action: s.action,
+                            slot: s.slot.clone(),
+                            display: s.primary_display(),
+                            default_display: s.default_display(),
+                            overridden: s.overridden,
+                            action_label: s.label,
+                            context_label: s.context.label(),
+                        })
+                        .collect();
+                    (keys, bindings)
                 }
-                accum[idx].tile.keys.push_str(&keys);
-                continue;
+                BindingKind::Reserved => (reserved_spec_keys(spec), Vec::new()),
+            };
+            if let Some(group) = spec.reference_group {
+                if let Some(&(_, idx)) = groups_by_ref.iter().find(|(id, _)| *id == group.id) {
+                    if !accum[idx].tile.keys.is_empty() {
+                        accum[idx].tile.keys.push_str(" / ");
+                    }
+                    accum[idx].tile.keys.push_str(&keys);
+                    accum[idx].tile.bindings.extend(bindings);
+                    continue;
+                }
+                groups_by_ref.push((group.id, accum.len()));
+                accum.push(Accum {
+                    group: spec.group,
+                    tile: ShortcutTile {
+                        label: group.label,
+                        keys,
+                        context: spec.context.label(),
+                        configurable: spec.is_configurable(),
+                        bindings,
+                    },
+                });
+            } else {
+                accum.push(Accum {
+                    group: spec.group,
+                    tile: ShortcutTile {
+                        label: spec.label,
+                        keys,
+                        context: spec.context.label(),
+                        configurable: spec.is_configurable(),
+                        bindings,
+                    },
+                });
             }
-            groups_by_ref.push((group.id, accum.len()));
-            accum.push(Accum {
-                group: spec.group,
-                tile: ShortcutTile {
-                    label: group.label,
-                    keys,
-                    context: spec.context.label(),
-                    configurable: spec.is_configurable(),
-                },
-            });
-        } else {
-            accum.push(Accum {
-                group: spec.group,
-                tile: ShortcutTile {
-                    label: spec.label,
-                    keys,
-                    context: spec.context.label(),
-                    configurable: spec.is_configurable(),
-                },
-            });
         }
-    }
-    let mut out: Vec<ShortcutGridGroup> = Vec::new();
-    for group in ShortcutGroup::ALL {
-        let tiles: Vec<ShortcutTile> = accum
-            .iter()
-            .filter(|a| a.group == *group)
-            .map(|a| a.tile.clone())
-            .collect();
-        if !tiles.is_empty() {
-            out.push(ShortcutGridGroup {
-                group: *group,
-                tiles,
-            });
+        let mut out: Vec<ShortcutGridGroup> = Vec::new();
+        for group in ShortcutGroup::ALL {
+            let tiles: Vec<ShortcutTile> = accum
+                .iter()
+                .filter(|a| a.group == *group)
+                .map(|a| a.tile.clone())
+                .collect();
+            if !tiles.is_empty() {
+                out.push(ShortcutGridGroup {
+                    group: *group,
+                    tiles,
+                });
+            }
         }
+        out
     }
-    out
+}
+
+/// Grid groups for the default keymap (no overrides).
+pub fn grid_groups() -> Vec<ShortcutGridGroup> {
+    default_keymap().grid_groups()
 }
 
 /// Validate the registry's identity/default invariants. Empty result
@@ -1520,6 +2045,27 @@ pub fn validation_problems() -> Vec<String> {
         }
         if spec.shown_chords().is_empty() {
             problems.push(format!("binding {idx}: no reference chord"));
+        }
+        // Configurable slot ids (derived from shown chords) must be
+        // unique per action, and every alias must name an existing slot.
+        let slot_ids: Vec<String> = spec_slots_from_defaults(spec);
+        let shown_slots: Vec<String> = spec
+            .defaults
+            .iter()
+            .filter(|d| d.reference)
+            .map(|d| d.chord.storage_string())
+            .collect();
+        let mut seen_slots: Vec<String> = Vec::new();
+        for id in &slot_ids {
+            if seen_slots.contains(id) {
+                problems.push(format!("binding {idx}: duplicate slot id {id}"));
+            }
+            seen_slots.push(id.clone());
+        }
+        for d in spec.defaults {
+            if !d.reference && !shown_slots.iter().any(|s| s == d.slot) {
+                problems.push(format!("binding {idx}: alias names unknown slot {:?}", d.slot));
+            }
         }
         match spec.kind {
             BindingKind::Action(action) => {
@@ -1813,4 +2359,210 @@ mod tests {
         expected.retain(|g| order.contains(g));
         assert_eq!(order, expected);
     }
+    fn keymap_with(entries: &[(&str, &str)]) -> Keymap {
+        let mut overrides = BTreeMap::new();
+        for (key, chord) in entries {
+            overrides.insert(
+                key.to_string(),
+                parse_chord(chord).unwrap_or_else(|e| panic!("{chord}: {e}")),
+            );
+        }
+        Keymap::from_overrides(overrides)
+    }
+
+    #[test]
+    fn stored_chord_parser_preserves_case_and_modifiers() {
+        assert_eq!(
+            parse_chord("ctrl+shift+z").unwrap().storage_string(),
+            "ctrl+shift+z"
+        );
+        assert_eq!(parse_chord("G").unwrap().storage_string(), "G");
+        assert_eq!(parse_chord("g").unwrap().storage_string(), "g");
+        assert_eq!(parse_chord("alt+pageup").unwrap().storage_string(), "alt+pageup");
+        let space = parse_chord("space").unwrap();
+        assert_eq!(space.key, Key::Char(' '));
+        assert_eq!(space.matching, ModifierMatch::Exact(Modifiers::NONE));
+        assert!(parse_chord("ctrl+").is_err());
+        assert!(parse_chord("bogus").is_err());
+        assert!(parse_chord("").is_err());
+    }
+
+    #[test]
+    fn overrides_replace_one_slot_and_keep_unrelated_aliases() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "view.quit@q".to_string(),
+            KeyChord::exact(Key::Char('x'), Modifiers::NONE),
+        );
+        let map = Keymap::from_overrides(overrides);
+        let r = |key: Key, mods: Modifiers| map.resolve(Context::CodeView, &InputKey::new(key, mods));
+        assert_eq!(r(Key::Char('q'), Modifiers::NONE), None, "replaced binding removed");
+        assert_eq!(r(Key::Char('x'), Modifiers::NONE), Some(ActionId::ViewQuit));
+        assert_eq!(r(Key::Esc, Modifiers::NONE), Some(ActionId::ViewQuit), "alias kept");
+        assert_eq!(map.override_count(), 1);
+
+        // Replacing one OpenFind slot keeps the other alias.
+        let map = keymap_with(&[("view.open_find@/", "ctrl+g")]);
+        let r = |key: Key, mods: Modifiers| map.resolve(Context::CodeView, &InputKey::new(key, mods));
+        assert_eq!(r(Key::Char('/'), Modifiers::NONE), None);
+        assert_eq!(r(Key::Char('g'), CTRL), Some(ActionId::ViewOpenFind));
+        assert_eq!(r(Key::Char('f'), CTRL), Some(ActionId::ViewOpenFind), "Ctrl+F slot kept");
+        assert_eq!(r(Key::Char('F'), CTRL), None, "only lowercase Ctrl+F accepted by default");
+
+        // Folded uppercase alias is replaced together with its shown slot.
+        let map = keymap_with(&[("editor.copy@ctrl+c", "alt+c")]);
+        let e = |key: Key, mods: Modifiers| {
+            map.resolve(Context::SectionEditor, &InputKey::new(key, mods))
+        };
+        assert_eq!(e(Key::Char('c'), CTRL), None);
+        assert_eq!(e(Key::Char('C'), CTRL), None, "folded alias replaced too");
+        assert_eq!(e(Key::Char('c'), ALT), Some(ActionId::EditCopy));
+        assert_eq!(e(Key::Char('c'), CTRL.plus(ALT)), None, "exact modifiers required");
+    }
+
+    #[test]
+    fn override_preserves_case_and_modifier_distinctions() {
+        let map = keymap_with(&[("view.select_first@g", "shift+X")]);
+        let r = |key: Key, mods: Modifiers| map.resolve(Context::CodeView, &InputKey::new(key, mods));
+        assert_eq!(
+            r(Key::Char('X'), SHIFT),
+            Some(ActionId::ViewSelectFirst),
+            "captured shift+uppercase X matches"
+        );
+        assert_eq!(r(Key::Char('X'), Modifiers::NONE), None);
+        assert_eq!(r(Key::Char('x'), SHIFT), None, "lowercase distinct");
+        assert_eq!(r(Key::Char('X'), CTRL.plus(SHIFT)), None, "extra modifier rejected");
+        assert_eq!(r(Key::Char('g'), Modifiers::NONE), None, "old default removed");
+    }
+
+    #[test]
+    fn conflict_validation_respects_contexts_reserved_and_modifier_matching() {
+        let map = Keymap::new();
+        // Same-context conflict names the conflicting action and context.
+        let err = map
+            .validate_assignment(
+                ActionId::ViewCycleTheme,
+                "t",
+                KeyChord::exact(Key::Char('m'), Modifiers::NONE),
+            )
+            .unwrap_err();
+        assert!(err.contains("toggle the comments view"), "{err}");
+        assert!(err.contains("code view"), "{err}");
+        // Default m uses Any: even Alt+m overlaps it (serialized text differs).
+        let err = map
+            .validate_assignment(
+                ActionId::ViewCycleTheme,
+                "t",
+                KeyChord::exact(Key::Char('m'), ALT),
+            )
+            .unwrap_err();
+        assert!(err.contains("toggle the comments view"), "{err}");
+        // Without(CTRL) still matches Alt+c, so Alt+c conflicts too.
+        let err = map
+            .validate_assignment(
+                ActionId::ViewCycleTheme,
+                "t",
+                KeyChord::exact(Key::Char('c'), ALT),
+            )
+            .unwrap_err();
+        assert!(err.contains("toggle compact mode"), "{err}");
+        // Reserved control in the same context.
+        let err = map
+            .validate_assignment(
+                ActionId::ViewToggleCompact,
+                "c",
+                KeyChord::exact(Key::Char('c'), CTRL),
+            )
+            .unwrap_err();
+        assert!(err.contains("reserved"), "{err}");
+        assert!(err.contains("rendered-text selection"), "{err}");
+        // Higher-priority open-grid key and text-entry guards.
+        let err = map
+            .validate_assignment(
+                ActionId::ViewCycleTheme,
+                "t",
+                KeyChord::exact(Key::Char('?'), SHIFT),
+            )
+            .unwrap_err();
+        assert!(err.contains("shortcut-grid open control"), "{err}");
+        let err = map
+            .validate_assignment(
+                ActionId::EditSave,
+                "ctrl+s",
+                KeyChord::exact(Key::Char('x'), Modifiers::NONE),
+            )
+            .unwrap_err();
+        assert!(err.contains("fixed text editing"), "{err}");
+        let err = map
+            .validate_assignment(
+                ActionId::AskScrollUp,
+                "up",
+                KeyChord::exact(Key::Char('x'), Modifiers::NONE),
+            )
+            .unwrap_err();
+        assert!(err.contains("fixed chat input editing"), "{err}");
+    }
+
+    #[test]
+    fn conflict_validation_allows_exclusive_context_reuse_and_rejects_overlap() {
+        let map = Keymap::new();
+        // AskPanel Ctrl+T and CodeView theme may share Ctrl+T (mutually
+        // exclusive input owners).
+        map.validate_assignment(
+            ActionId::ViewCycleTheme,
+            "t",
+            KeyChord::exact(Key::Char('t'), CTRL),
+        )
+        .expect("code view and ask panel are mutually exclusive");
+        let with = map.with_override(
+            "view.cycle_theme@t".to_string(),
+            KeyChord::exact(Key::Char('t'), CTRL),
+        );
+        assert_eq!(
+            with.resolve(Context::CodeView, &InputKey::new(Key::Char('t'), CTRL)),
+            Some(ActionId::ViewCycleTheme)
+        );
+        assert_eq!(
+            with.resolve(Context::AskPanel, &InputKey::new(Key::Char('t'), CTRL)),
+            Some(ActionId::AskTestConnection),
+            "ask-panel binding unchanged"
+        );
+        // Command-suggestion controls partially overlap the ask panel.
+        let err = map
+            .validate_assignment(
+                ActionId::AskClose,
+                "esc",
+                KeyChord::exact(Key::Tab, Modifiers::NONE),
+            )
+            .unwrap_err();
+        assert!(err.contains("complete the highlighted command"), "{err}");
+        assert!(err.contains("ask panel, command mode"), "{err}");
+        // Prompt-edit Enter/Esc also overlap the ask panel.
+        let err = map
+            .validate_assignment(
+                ActionId::AskClose,
+                "esc",
+                KeyChord::exact(Key::Enter, Modifiers::NONE),
+            )
+            .unwrap_err();
+        assert!(err.contains("send the message") || err.contains("save the prompt extra"), "{err}");
+    }
+
+    #[test]
+    fn grid_groups_reflect_effective_overrides_immediately() {
+        let map = keymap_with(&[("view.quit@q", "x"), ("view.cycle_theme@t", "z")]);
+        let groups = map.grid_groups();
+        let tiles: Vec<&ShortcutTile> = groups.iter().flat_map(|g| g.tiles.iter()).collect();
+        let quit = tiles.iter().find(|t| t.label == "quit the viewer").unwrap();
+        assert_eq!(quit.keys, "x / Esc");
+        assert!(quit.bindings[0].overridden);
+        assert!(!quit.bindings[1].overridden);
+        assert_eq!(quit.bindings[0].slot, "q");
+        assert_eq!(quit.bindings[1].slot, "esc");
+        let theme = tiles.iter().find(|t| t.label == "cycle the theme preset").unwrap();
+        assert_eq!(theme.keys, "z");
+        assert_eq!(theme.bindings[0].display, "z");
+        assert_eq!(theme.bindings[0].default_display, "t");
+    }
+
 }

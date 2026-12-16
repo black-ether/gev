@@ -19213,3 +19213,114 @@ fn l4c1_short_session_id_is_last_eight_scalars_prefixed_only_when_longer() {
         "…εζηθικλμ"
     );
 }
+
+// ---- C3.3C: effective bindings and rebinding ----
+
+#[test]
+fn c33c_c1_effective_keymap_drives_view_edit_and_ask_dispatch() {
+    use crate::keybindings::{parse_chord, ActionId};
+    // View: rebind theme cycle t -> z through the effective keymap; the
+    // old key no longer cycles and the new one does immediately.
+    let mut m = two_root_model();
+    set_viewport(&mut m, 80, 24, 0);
+    m.keybindings = m
+        .keybindings
+        .with_override("view.cycle_theme@t".to_string(), parse_chord("z").unwrap());
+    let before = m.theme_set.active();
+    press(&mut m, KeyCode::Char('t'));
+    assert_eq!(m.theme_set.active(), before, "old t binding removed");
+    press(&mut m, KeyCode::Char('z'));
+    assert_ne!(m.theme_set.active(), before, "new z binding dispatches");
+
+    // Outline-selection ask trigger follows the effective ViewOpenAsk
+    // binding. The panel opens through the rebound key with the
+    // selection target intact and the old key no longer triggers it.
+    let url = ai_stub(vec![ai_sse(&["unused"])]);
+    let mut m = two_root_model();
+    set_viewport(&mut m, 80, 24, 0);
+    open_ai_view(&mut m, &url);
+    m.ai.open = false;
+    m.ai.target = None;
+    m.ai.entries.clear();
+    m.keybindings = m
+        .keybindings
+        .with_override("view.open_ask@a".to_string(), parse_chord("z").unwrap());
+    press_shift(&mut m, KeyCode::Down);
+    assert!(m.view_selection.is_some(), "outline selection exists");
+    press(&mut m, KeyCode::Char('a'));
+    assert!(!m.ai.open, "old a key no longer opens the panel");
+    assert!(m.view_selection.is_none(), "old key cleared the selection as an unbound key");
+    press_shift(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Char('z'));
+    assert!(m.ai.open, "rebound ask key opens the panel");
+    assert!(
+        matches!(
+            m.ai.target,
+            Some(ai::Target {
+                selection: true,
+                ..
+            })
+        ),
+        "selection target preserved after rebinding ask: {:?}",
+        m.ai.target
+    );
+
+    // Edit: rebind save Ctrl+S -> Alt+S and verify the actual save path.
+    let (mut m, path) = temp_model("c33c-save", TWO_ROOT_SRC);
+    select_section(&mut m, &[0]);
+    press(&mut m, KeyCode::Enter);
+    assert!(m.edit.is_some());
+    m.keybindings = m
+        .keybindings
+        .with_override("editor.save@ctrl+s".to_string(), parse_chord("alt+s").unwrap());
+    type_text(&mut m, "// saved via rebind\n");
+    let quit = m.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT));
+    assert!(!quit);
+    let disk = std::fs::read_to_string(&path).unwrap();
+    assert!(disk.contains("saved via rebind"), "alt+s saved the buffer: {disk}");
+    std::fs::remove_file(&path).ok();
+
+    // Ask panel: rebinding AskScrollUp's Up slot removes Up while the
+    // remaining slot set stays consistent, and the new key works.
+    let url = ai_stub(vec![ai_sse(&["unused"])]);
+    let mut m = two_root_model();
+    open_ai_view(&mut m, &url);
+    m.keybindings = m.keybindings.with_override(
+        "ask.scroll_up@up".to_string(),
+        parse_chord("alt+u").unwrap(),
+    );
+    assert_eq!(
+        m.keybindings.resolve(
+            crate::keybindings::Context::AskPanel,
+            &crate::keybindings::InputKey::from_key_event(KeyEvent::new(
+                KeyCode::Up,
+                KeyModifiers::NONE,
+            ))
+        ),
+        None,
+        "old Up binding removed for the rebound slot"
+    );
+    assert_eq!(
+        m.keybindings.resolve(
+            crate::keybindings::Context::AskPanel,
+            &crate::keybindings::InputKey::from_key_event(KeyEvent::new(
+                KeyCode::Char('u'),
+                KeyModifiers::ALT,
+            ))
+        ),
+        Some(ActionId::AskScrollUp)
+    );
+    m.keybindings = m
+        .keybindings
+        .without_override("ask.scroll_up@up");
+    assert_eq!(
+        m.keybindings.resolve(
+            crate::keybindings::Context::AskPanel,
+            &crate::keybindings::InputKey::from_key_event(KeyEvent::new(
+                KeyCode::Up,
+                KeyModifiers::NONE,
+            ))
+        ),
+        Some(ActionId::AskScrollUp)
+    );
+}

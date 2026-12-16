@@ -118,9 +118,9 @@ pub(crate) struct ShortcutOverlay {
 }
 
 impl ShortcutOverlay {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(keymap: &keybindings::Keymap) -> Self {
         Self {
-            groups: keybindings::grid_groups(),
+            groups: keymap.grid_groups(),
             ..Self::default()
         }
     }
@@ -275,7 +275,24 @@ impl Model {
     /// without touching any underlying state.
     pub(super) fn open_shortcut_grid(&mut self) {
         if self.shortcut_grid.is_none() {
-            self.shortcut_grid = Some(ShortcutOverlay::new());
+            let keymap = &self.keybindings;
+            self.shortcut_grid = Some(ShortcutOverlay::new(keymap));
+        }
+    }
+
+    /// Handle one key while the shortcut grid owns input.
+    pub(super) fn handle_shortcut_grid_key(&mut self, key: KeyEvent) {
+        if let Some(overlay) = &mut self.shortcut_grid {
+            if overlay.handle_key(key) {
+                self.shortcut_grid = None;
+            }
+        }
+    }
+
+    /// Handle one mouse event while the shortcut grid owns input.
+    pub(super) fn handle_shortcut_grid_mouse(&mut self, m: MouseEvent) {
+        if let Some(overlay) = &mut self.shortcut_grid {
+            overlay.handle_mouse(m);
         }
     }
 }

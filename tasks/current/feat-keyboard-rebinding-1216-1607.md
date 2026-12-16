@@ -35,7 +35,7 @@
 
 ## Checklist
 
-- [ ] C1: effective bindings, overrides and context-aware conflict
+- [x] C1: effective bindings, overrides and context-aware conflict
       validation; physical-key checks reconciled with configurable
       actions.
 - [ ] C2: shortcut grid capture, conflict notices, alias cycling,
@@ -50,6 +50,23 @@
 
 - Baseline captured (logs in `tasks/current/feat-keyboard-rebinding-1216/`):
   `cargo test --all-targets` exit 0, `cargo build --release` exit 0.
+- C1 (effective bindings and conflict validation): extended
+  `tui/src/keybindings.rs` with `Keymap` (defaults + validated per-slot
+  overrides), slot ids derived from canonical chord storage, folded
+  alias association, exact-match captured chords, `parse_chord` /
+  `storage_string`, `contexts_overlap`, modifier-semantics-aware
+  `chords_overlap` (brute-forces concrete modifier bits under
+  any/contains/without/exact), conflict validation against other
+  effective bindings/reserved controls/higher-priority guards, and
+  effective grid groups carrying tile binding metadata. Dispatch now
+  reads `Model::keybindings` in view/edit/ask handlers; physical checks
+  updated to follow resolved actions (comments force-offer disarm,
+  outline-selection ask trigger) and key labels in comments/test-arm
+  notices follow the effective binding. Tests: 6 new registry tests
+  (12 total in keybindings) + `c33c_c1_...` dispatch test; full suite
+  exit 0 — lib 724, bin 7, ai_a7a 5, golden 2, highlight 9, state_cli
+  2 passed, 0 failed/ignored (2 pre-existing warnings); log
+  `c1-test.log`.
 - C3 persistence decision (recorded before implementation): extend the
   existing editor-owned `state.toml` viewer section
   (`tui/src/state.rs` `ViewerState`/`StateOp`) with an optional
