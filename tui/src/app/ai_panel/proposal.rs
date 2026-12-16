@@ -5,6 +5,7 @@
 //! state and coordination.
 
 use super::*;
+use super::context::section_at;
 
 /// An A8i proposal: a completed turn's reply extracted
 /// to exactly one complete fenced block (see
