@@ -1,0 +1,51 @@
+   Compiling gev v0.1.0 (C:\Users\ncode\scripts\gev\tui)
+error[E0308]: mismatched types
+   --> src\keybindings.rs:116:23
+    |
+ 89 |     Contains(Modifiers),
+    |     -------- `Contains` defines an enum variant constructor here, which should be called
+...
+116 |             matching: ModifierMatch::Contains,
+    |                       ^^^^^^^^^^^^^^^^^^^^^^^ expected `ModifierMatch`, found enum constructor
+    |
+    = note:          expected enum `ModifierMatch`
+            found enum constructor `fn(Modifiers) -> ModifierMatch {ModifierMatch::Contains}`
+help: use parentheses to construct this tuple variant
+    |
+116 |             matching: ModifierMatch::Contains(/* Modifiers */),
+    |                                              +++++++++++++++++
+
+error[E0308]: mismatched types
+   --> src\keybindings.rs:124:23
+    |
+ 86 |     Exact(Modifiers),
+    |     ----- `Exact` defines an enum variant constructor here, which should be called
+...
+124 |             matching: ModifierMatch::Exact,
+    |                       ^^^^^^^^^^^^^^^^^^^^ expected `ModifierMatch`, found enum constructor
+    |
+    = note:          expected enum `ModifierMatch`
+            found enum constructor `fn(Modifiers) -> ModifierMatch {ModifierMatch::Exact}`
+help: use parentheses to construct this tuple variant
+    |
+124 |             matching: ModifierMatch::Exact(/* Modifiers */),
+    |                                           +++++++++++++++++
+
+error[E0308]: mismatched types
+   --> src\keybindings.rs:132:23
+    |
+ 92 |     Without(Modifiers),
+    |     ------- `Without` defines an enum variant constructor here, which should be called
+...
+132 |             matching: ModifierMatch::Without,
+    |                       ^^^^^^^^^^^^^^^^^^^^^^ expected `ModifierMatch`, found enum constructor
+    |
+    = note:          expected enum `ModifierMatch`
+            found enum constructor `fn(Modifiers) -> ModifierMatch {ModifierMatch::Without}`
+help: use parentheses to construct this tuple variant
+    |
+132 |             matching: ModifierMatch::Without(/* Modifiers */),
+    |                                             +++++++++++++++++
+
+For more information about this error, try `rustc --explain E0308`.
+error: could not compile `gev` (lib) due to 3 previous errors

@@ -1,6 +1,6 @@
 use super::*;
 use super::render::{draw, row_line, truncate_middle, with_clip_marker};
-use super::ai_panel::{AiEntry, DropItem, FormField, SettingId, SettingsState, SETTING_ROWS, SHORTCUTS};
+use super::ai_panel::{AiEntry, DropItem, FormField, SettingId, SettingsState, SETTING_ROWS};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use crate::ai;
@@ -17707,16 +17707,19 @@ fn c32_prompt_edit_saves_and_failure_is_disclosed() {
 fn c32_keyboard_reference_is_searchable_and_accurate() {
     // The reference covers every interaction
     // context and names real bindings.
-    let contexts: Vec<&str> = SHORTCUTS.iter().map(|s| s.context).collect();
+    let rows = crate::keybindings::shortcut_rows();
+    let contexts: Vec<&str> = rows.iter().map(|s| s.context).collect();
     for ctx in ["code view", "ask panel", "section editor", "settings"] {
         assert!(contexts.contains(&ctx), "context {ctx} is covered");
     }
     assert!(
-        SHORTCUTS.iter().any(|s| s.keys.contains("Ctrl+P") && s.context == "ask panel"),
+        rows.iter()
+            .any(|s| s.keys.contains("Ctrl+P") && s.context == "ask panel"),
         "Ctrl+P is listed for the ask panel"
     );
     assert!(
-        SHORTCUTS.iter().any(|s| s.keys.contains("Ctrl+S") && s.context == "section editor"),
+        rows.iter()
+            .any(|s| s.keys.contains("Ctrl+S") && s.context == "section editor"),
         "Ctrl+S is listed for the editor"
     );
     let url = ai_stub(vec![ai_sse(&["unused"])]);
@@ -17727,7 +17730,7 @@ fn c32_keyboard_reference_is_searchable_and_accurate() {
     type_text(&mut m, "theme");
     assert_eq!(c32_settings(&m).kb_filter, "theme");
     let hits = m.settings_shortcut_hits();
-    assert_eq!(hits.len(), 1, "one shortcut matches: {hits:?}", hits = hits.iter().map(|s| s.keys).collect::<Vec<_>>());
+    assert_eq!(hits.len(), 1, "one shortcut matches: {hits:?}", hits = hits.iter().map(|s| s.keys.as_str()).collect::<Vec<_>>());
     assert!(hits[0].action.contains("theme"));
     press(&mut m, KeyCode::Esc);
     assert!(!c32_settings(&m).keyboard_view);

@@ -33,6 +33,7 @@ use crate::comments::CommentsData;
 use crate::edit::{BufLine, EditState, LiveHighlights, SpanProvider, EDIT_HINT};
 use crate::find::SearchState;
 use crate::highlight::{self, FileHighlights};
+use crate::keybindings;
 use crate::model::{self, EditRows, Node, Path, Row, RowKind};
 use crate::outline;
 use crate::rawfile::{default_new_file_ending, Ending, RawFile, RawLine};
@@ -1320,23 +1321,27 @@ impl Model {
         if key.code != KeyCode::Char('m') {
             self.comments_force = false;
         }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let resolved = keybindings::resolve_key_event(keybindings::Context::CodeView, key);
         if self.edit.is_none() && !self.ai.open && !self.search.bar_open {
             self.last_click = None;
-            match key.code {
-                KeyCode::Char('a' | 'A') if ctrl => {
+            match resolved {
+                Some(keybindings::ActionId::ViewSelectAllRows) => {
                     self.clear_selection();
                     self.view_selection = Some(mouse::ViewSelection::All);
                     return false;
                 }
-                KeyCode::Up | KeyCode::Down if shift => {
+                Some(keybindings::ActionId::ViewExtendSelectionUp)
+                | Some(keybindings::ActionId::ViewExtendSelectionDown) => {
                     let anchor = self.view_selection_anchor();
-                    self.extend_view_selection(key.code == KeyCode::Down);
+                    self.extend_view_selection(
+                        resolved == Some(keybindings::ActionId::ViewExtendSelectionDown),
+                    );
                     self.select_view_rows(anchor, self.selected);
                     return false;
                 }
-                KeyCode::Backspace | KeyCode::Delete if self.view_selection.is_some() => {
+                Some(keybindings::ActionId::ViewDeleteSelectedRows)
+                    if self.view_selection.is_some() =>
+                {
                     if let Some((start, end)) = self.view_selection_range() {
                         self.delete_view_lines(start, end);
                     }
@@ -1392,14 +1397,15 @@ impl Model {
         if self.search.bar_open {
             return self.handle_bar_key(key);
         }
-        if self.edit.is_none() && key.modifiers == KeyModifiers::ALT {
-            let page = self.content_height() as isize;
-            match key.code {
-                KeyCode::PageUp => {
+        if self.edit.is_none() {
+            match resolved {
+                Some(keybindings::ActionId::ViewScrollPageUp) => {
+                    let page = self.content_height() as isize;
                     self.scroll_by(-page);
                     return false;
                 }
-                KeyCode::PageDown => {
+                Some(keybindings::ActionId::ViewScrollPageDown) => {
+                    let page = self.content_height() as isize;
                     self.scroll_by(page);
                     return false;
                 }
@@ -1414,46 +1420,37 @@ impl Model {
         if self.edit.is_some() {
             return self.handle_edit_key(key);
         }
-        match key.code {
+        // Ctrl+C no longer quits and is deliberately a
+        // no-op in view mode: copying a section from view
+        // mode is not part of item 4. This fixed guard
+        // must precede plain `c` (compact toggle); the
+        // registry records the same exclusion on the
+        // ToggleCompact binding.
+        if matches!(key.code, KeyCode::Char('c' | 'C'))
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            return false;
+        }
+        match resolved {
             // Esc backs out of the viewer, exactly like q
             // (item 4); the final frame stays in scrollback.
-            KeyCode::Esc => return true,
-            KeyCode::Char('q') => return true,
-            // Ctrl+C no longer quits and is deliberately a
-            // no-op in view mode: copying a section from
-            // view mode is not part of item 4. This arm
-            // must precede plain `c` (compact toggle).
-            KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {}
-            KeyCode::Char('c') => self.toggle_compact(),
-            KeyCode::Char('m') => self.toggle_comments(),
-            KeyCode::Char('t') => self.cycle_theme(),
-            // AI ask (Phase 1, explain only): opens the
-            // conversation panel — or the setup notice
-            // when no key is configured.
-            KeyCode::Char('a') => self.open_ai_panel(),
-            // Find: `/` or Ctrl+F opens the bar; with a
-            // live search and the bar closed, `n` / `N`
-            // cycle (wrapping) and announce on the status
-            // line.
-            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.open_find_bar()
-            }
-            KeyCode::Char('/') => self.open_find_bar(),
-            KeyCode::Char('n') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.cycle_match(1)
-            }
-            KeyCode::Char('N') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.cycle_match(-1)
-            }
-            KeyCode::Up => self.move_selection(-1),
-            KeyCode::Down => self.move_selection(1),
-            KeyCode::PageUp => self.page(-1),
-            KeyCode::PageDown => self.page(1),
-            KeyCode::Char('g') => self.select_first(),
-            KeyCode::Char('G') => self.select_last(),
-            KeyCode::Enter => self.enter_edit(),
-            KeyCode::Right => self.expand_deeper(),
-            KeyCode::Left => self.collapse_selected(),
+            Some(keybindings::ActionId::ViewQuit) => return true,
+            Some(keybindings::ActionId::ViewMoveUp) => self.move_selection(-1),
+            Some(keybindings::ActionId::ViewMoveDown) => self.move_selection(1),
+            Some(keybindings::ActionId::ViewPageUp) => self.page(-1),
+            Some(keybindings::ActionId::ViewPageDown) => self.page(1),
+            Some(keybindings::ActionId::ViewSelectFirst) => self.select_first(),
+            Some(keybindings::ActionId::ViewSelectLast) => self.select_last(),
+            Some(keybindings::ActionId::ViewCollapse) => self.collapse_selected(),
+            Some(keybindings::ActionId::ViewExpand) => self.expand_deeper(),
+            Some(keybindings::ActionId::ViewEnterEdit) => self.enter_edit(),
+            Some(keybindings::ActionId::ViewToggleCompact) => self.toggle_compact(),
+            Some(keybindings::ActionId::ViewToggleComments) => self.toggle_comments(),
+            Some(keybindings::ActionId::ViewCycleTheme) => self.cycle_theme(),
+            Some(keybindings::ActionId::ViewOpenAsk) => self.open_ai_panel(),
+            Some(keybindings::ActionId::ViewOpenFind) => self.open_find_bar(),
+            Some(keybindings::ActionId::ViewNextMatch) => self.cycle_match(1),
+            Some(keybindings::ActionId::ViewPreviousMatch) => self.cycle_match(-1),
             _ => {}
         }
         false

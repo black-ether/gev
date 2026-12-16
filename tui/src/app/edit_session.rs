@@ -20,6 +20,7 @@ use rrg::tier2::LazyProfiles;
 
 use crate::edit::{BufLine, EditState, LiveHighlights, Pending, EDIT_HINT};
 use crate::highlight;
+use crate::keybindings;
 use crate::model::{self, Node, Path, RowKind};
 use crate::outline;
 use crate::rawfile::{RawFile, RawLine};
@@ -839,40 +840,35 @@ impl Model {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        match key.code {
-            KeyCode::Esc => return self.esc_edit(),
-            // Clipboard (item 4): Ctrl+C copies and
-            // Ctrl+X cuts the selection via OSC 52.
-            // Neither discards or exits; Esc remains the
-            // discard path. The payload is emitted by the
-            // event loop after the next frame (see
-            // `take_clipboard_osc52`).
-            KeyCode::Char('c' | 'C') if ctrl => self.copy_or_cut_selection(false),
-            KeyCode::Char('x' | 'X') if ctrl => self.copy_or_cut_selection(true),
-            KeyCode::Char('a' | 'A') if ctrl => {
-                if let Some(edit) = &mut self.edit {
-                    edit.mouse_extend((0, 0), edit.buffer_end());
+        // Ordinary editor commands resolve through the shared
+        // keybinding registry (C3.3A). Text-entry primitives and
+        // pending-confirmation controls stay fixed below.
+        if let Some(action) =
+            keybindings::resolve_key_event(keybindings::Context::SectionEditor, key)
+        {
+            match action {
+                keybindings::ActionId::EditSave => self.save_edit(),
+                keybindings::ActionId::EditUndo => self.undo_edit(),
+                keybindings::ActionId::EditRedo => self.redo_edit(),
+                // Clipboard (item 4): copy/cut goes to OSC 52;
+                // neither discards or exits. The payload is
+                // emitted by the event loop after the next frame.
+                keybindings::ActionId::EditCopy => self.copy_or_cut_selection(false),
+                keybindings::ActionId::EditCut => self.copy_or_cut_selection(true),
+                keybindings::ActionId::EditSelectAll => {
+                    if let Some(edit) = &mut self.edit {
+                        edit.mouse_extend((0, 0), edit.buffer_end());
+                    }
+                    self.rebuild();
+                    self.ensure_selected_visible();
                 }
-                self.rebuild();
-                self.ensure_selected_visible();
+                keybindings::ActionId::EditFind => self.open_find_bar(),
+                keybindings::ActionId::EditLeave => return self.esc_edit(),
+                _ => {}
             }
-            KeyCode::Char('s') if ctrl => self.save_edit(),
-            // Undo / redo (the undo checkpoint). Ctrl+Z
-            // undoes. Redo is Ctrl+Shift+Z or Ctrl+Y:
-            // crossterm reports Ctrl+Shift+Z as Char('Z')
-            // with CONTROL on terminals that fold the
-            // shift into the char, and as Char('z') with
-            // CONTROL|SHIFT on ones that report it as a
-            // modifier — both shapes are matched, before
-            // the plain Ctrl+Z arm. (Raw mode delivers
-            // Ctrl+Z as a key event: no SIGTSTP.)
-            KeyCode::Char('Z') if ctrl => self.redo_edit(),
-            KeyCode::Char('z') if ctrl && shift => self.redo_edit(),
-            KeyCode::Char('y') if ctrl => self.redo_edit(),
-            KeyCode::Char('z') if ctrl => self.undo_edit(),
-            // Find in this section (Ctrl+F; `/` types
-            // text here, so it cannot open the bar).
-            KeyCode::Char('f' | 'F') if ctrl => self.open_find_bar(),
+            return false;
+        }
+        match key.code {
             KeyCode::Enter => {
                 if let Some(edit) = &mut self.edit {
                     edit.split();

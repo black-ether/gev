@@ -368,14 +368,22 @@ AI input `Enter` send/apply/toggle, `Backspace/Delete`, `Left/Right`,
 
 ## Checklist
 
-- [ ] Source assessment recorded before production changes and
+- [x] Source assessment recorded before production changes and
       committed.
-- [ ] Registry module with typed structures, uniqueness/validity tests.
-- [ ] Dispatch migration for view, edit and ask-panel actions with
+  - Evidence: assessment commit `3338b59` (record + baseline logs).
+- [x] Registry module with typed structures, uniqueness/validity tests.
+  - Where: `tui/src/keybindings.rs`, `tui/src/lib.rs`.
+  - Evidence: `cargo test --lib keybindings::` exit 0 — 6 passed
+    (log `kb-test.log`).
+- [x] Dispatch migration for view, edit and ask-panel actions with
       routing hierarchy, selection/clipboard precedence, confirmations,
       commands and settings preserved.
-- [ ] Read-only shortcut reference consumes registry metadata including
+  - Where: `tui/src/app.rs` (`handle_key`), `tui/src/app/edit_session.rs`
+    (`handle_edit_key`), `tui/src/app/ai_panel.rs` (`handle_ai_key`).
+- [x] Read-only shortcut reference consumes registry metadata including
       fixed controls.
+  - Where: `tui/src/keybindings.rs` (`shortcut_rows`),
+    `tui/src/app/ai_panel.rs` (`settings_shortcut_hits`).
 - [ ] Regression tests for registry validity, registry-backed dispatch,
       case/modifier distinctions, context reuse, text entry, modal
       precedence, selection/clipboard, AI commands/settings and
@@ -387,8 +395,13 @@ AI input `Enter` send/apply/toggle, `Backspace/Delete`, `Left/Right`,
 
 ## Plan / log
 
-- Assessment commit: pending.
-- Registry module: pending.
-- Dispatch migration: pending.
-- Reference migration + regression tests: pending.
-- Verification + report + clean tree: pending.
+- Assessment commit `3338b59` (source assessment + baseline logs).
+- Registry module `tui/src/keybindings.rs` (`BINDINGS`, typed
+  keys/chords/contexts/groups/stables ids, resolver, reference rows,
+  validation) with 6 unit tests; `cargo test --lib keybindings::` exit 0.
+- Dispatch migration in `app.rs`, `app/edit_session.rs`,
+  `app/ai_panel.rs`; reference now reads registry rows; full editor
+  suite (`cargo test --all-targets`) exit 0 — lib 692, bin 7,
+  ai_a7a 5, golden 2, highlight 9, state_cli 2 passed (`test-after-dispatch.log`).
+- Pending: extra registry-dispatch regression test, MAP.md navigation,
+  release build check, final suite, report, archive/close.

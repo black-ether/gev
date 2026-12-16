@@ -27,6 +27,7 @@ use rrg::model::Section;
 use crate::ai;
 use crate::ailog;
 use crate::commands::{self, CommandId};
+use crate::keybindings;
 use crate::model::{Node, Path, RowKind};
 
 use super::{make_live, render, Model};
@@ -207,54 +208,6 @@ impl SettingsState {
         self.notice_error = error;
     }
 }
-
-/// One row of the read-only keyboard shortcut
-/// reference (C3.2): the keys, what they do, and
-/// the interaction context they belong to. The
-/// table mirrors the actual key handlers
-/// (`Model::handle_key`, `handle_ai_key`,
-/// `handle_edit_key`); a test pins its contexts
-/// and a sample of its entries.
-pub(super) struct Shortcut {
-    pub keys: &'static str,
-    pub action: &'static str,
-    pub context: &'static str,
-}
-
-pub(super) const SHORTCUTS: &[Shortcut] = &[
-    Shortcut { keys: "q / Esc", action: "quit the viewer", context: "code view" },
-    Shortcut { keys: "↑ / ↓", action: "move the selection", context: "code view" },
-    Shortcut { keys: "PgUp / PgDn", action: "page up / down", context: "code view" },
-    Shortcut { keys: "g / G", action: "first / last section", context: "code view" },
-    Shortcut { keys: "← / →", action: "collapse / expand the selected section", context: "code view" },
-    Shortcut { keys: "Enter", action: "edit the selected section", context: "code view" },
-    Shortcut { keys: "c", action: "toggle compact mode", context: "code view" },
-    Shortcut { keys: "m", action: "toggle the comments view", context: "code view" },
-    Shortcut { keys: "t", action: "cycle the theme preset", context: "code view" },
-    Shortcut { keys: "a", action: "open the ask panel", context: "code view" },
-    Shortcut { keys: "/ or Ctrl+F", action: "open find", context: "code view" },
-    Shortcut { keys: "n / N", action: "next / previous find match", context: "code view" },
-    Shortcut { keys: "Ctrl+A", action: "select all rows", context: "code view" },
-    Shortcut { keys: "Shift+↑ / ↓", action: "extend the selection", context: "code view" },
-    Shortcut { keys: "Enter", action: "send the message", context: "ask panel" },
-    Shortcut { keys: "Esc", action: "cancel the stream, or close the panel", context: "ask panel" },
-    Shortcut { keys: "Ctrl+P", action: "open the provider selector", context: "ask panel" },
-    Shortcut { keys: "Ctrl+T", action: "test the connection (press twice to confirm)", context: "ask panel" },
-    Shortcut { keys: "↑ / ↓", action: "scroll the transcript; navigate command suggestions", context: "ask panel" },
-    Shortcut { keys: "Tab", action: "complete the highlighted command", context: "ask panel, command mode" },
-    Shortcut { keys: "/", action: "start a local command (try /settings)", context: "ask panel" },
-    Shortcut { keys: "Ctrl+S", action: "save", context: "section editor" },
-    Shortcut { keys: "Ctrl+Z", action: "undo", context: "section editor" },
-    Shortcut { keys: "Ctrl+Shift+Z / Ctrl+Y", action: "redo", context: "section editor" },
-    Shortcut { keys: "Ctrl+C / Ctrl+X", action: "copy / cut the selection", context: "section editor" },
-    Shortcut { keys: "Ctrl+A", action: "select all text", context: "section editor" },
-    Shortcut { keys: "Ctrl+F", action: "open find", context: "section editor" },
-    Shortcut { keys: "Esc", action: "leave the editor (asks about unsaved changes)", context: "section editor" },
-    Shortcut { keys: "↑ / ↓", action: "select a setting", context: "settings" },
-    Shortcut { keys: "← / →", action: "change the selected setting", context: "settings" },
-    Shortcut { keys: "Enter", action: "open the setting's selector or editor", context: "settings" },
-    Shortcut { keys: "Esc", action: "return to chat", context: "settings" },
-];
 
 /// The AI ask panel's state (Phase 1, explain only).
 /// Per-file and in-memory only: nothing here is ever
@@ -8162,16 +8115,19 @@ impl Model {
 
     /// The shortcut rows matching the reference's
     /// current filter (case-insensitive substring
-    /// over keys, action and context).
-    pub(super) fn settings_shortcut_hits(&self) -> Vec<&'static Shortcut> {
+    /// over keys, action and context). Rows come from
+    /// the shared keybinding registry (C3.3A), so the
+    /// reference cannot drift from the configured
+    /// defaults.
+    pub(super) fn settings_shortcut_hits(&self) -> Vec<keybindings::ShortcutRow> {
         let filter = self
             .ai
             .settings
             .as_ref()
             .map(|s| s.kb_filter.to_lowercase())
             .unwrap_or_default();
-        SHORTCUTS
-            .iter()
+        keybindings::shortcut_rows()
+            .into_iter()
             .filter(|s| {
                 filter.is_empty()
                     || s.keys.to_lowercase().contains(&filter)
@@ -8664,25 +8620,32 @@ impl Model {
                 _ => {}
             }
         }
+        // Ordinary panel shortcuts resolve through the shared
+        // keybinding registry (C3.3A); modal controls and input
+        // text editing stay fixed in their existing handlers.
+        let resolved = keybindings::resolve_key_event(keybindings::Context::AskPanel, key);
         // The Ctrl+T charge-confirmation lifecycle
         // is handled BEFORE any command-specific
         // interception (C3.1 E1/B2): a pending
         // connection-test arm is disarmed by any
-        // key other than Ctrl+T itself and the
+        // key other than the test key itself and the
         // scrolling keys (the panel's existing
         // exemption, the keys a user presses to
         // read the disclosure) — so the command
         // paths below, several of which return
         // early, cannot leave an arm live behind
-        // them, and no branch has to duplicate the
-        // disarm.
-        let ctrl_t = ctrl && matches!(key.code, KeyCode::Char('t' | 'T'));
-        if !ctrl_t
-            && !matches!(
-                key.code,
-                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
-            )
-        {
+        // them, and no branch has to duplicate
+        // the disarm. The exemption follows the
+        // resolved actions, not raw key codes.
+        let test_key = resolved == Some(keybindings::ActionId::AskTestConnection);
+        let scroll_key = matches!(
+            resolved,
+            Some(keybindings::ActionId::AskScrollUp)
+                | Some(keybindings::ActionId::AskScrollDown)
+                | Some(keybindings::ActionId::AskPageUp)
+                | Some(keybindings::ActionId::AskPageDown)
+        );
+        if !test_key && !scroll_key {
             self.ai.test_arm = None;
             self.ai.test_arm_shown = None;
         }
@@ -8764,33 +8727,44 @@ impl Model {
         // precisely to read the disclosure — exactly
         // as the dropdown's navigation keys do not
         // disarm there.
-        if ctrl && matches!(key.code, KeyCode::Char('t' | 'T')) {
+        if resolved == Some(keybindings::ActionId::AskTestConnection) {
             let idx = self.ai.active_provider;
             self.ai_test_connection(idx);
             return false;
         }
-        if !matches!(
-            key.code,
-            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
-        ) {
+        if !scroll_key {
             self.ai.test_arm = None;
             self.ai.test_arm_shown = None;
         }
-        match key.code {
-            KeyCode::Char('p' | 'P') if ctrl => self.ai_toggle_dropdown(),
-            KeyCode::Esc => {
-                if self.ai.streaming() {
-                    self.ai_cancel();
-                } else {
-                    // Closing the panel discards a
-                    // pending proposal with it (the
-                    // answer stays in the transcript
-                    // for the next open; the offer
-                    // does not survive).
-                    self.ai.proposal = None;
-                    self.ai.open = false;
+        if let Some(action) = resolved {
+            match action {
+                keybindings::ActionId::AskToggleProvider => self.ai_toggle_dropdown(),
+                keybindings::ActionId::AskClose => {
+                    if self.ai.streaming() {
+                        self.ai_cancel();
+                    } else {
+                        // Closing the panel discards a
+                        // pending proposal with it (the
+                        // answer stays in the transcript
+                        // for the next open; the offer
+                        // does not survive).
+                        self.ai.proposal = None;
+                        self.ai.open = false;
+                    }
                 }
+                keybindings::ActionId::AskScrollUp => self.ai_scroll(-1),
+                keybindings::ActionId::AskScrollDown => self.ai_scroll(1),
+                keybindings::ActionId::AskPageUp => {
+                    self.ai_scroll(-(self.ai.last_visible as i32))
+                }
+                keybindings::ActionId::AskPageDown => {
+                    self.ai_scroll(self.ai.last_visible as i32)
+                }
+                _ => {}
             }
+            return false;
+        }
+        match key.code {
             KeyCode::Enter => {
                 if self.ai.streaming() {
                     // Enter is inert mid-stream.
@@ -8819,10 +8793,6 @@ impl Model {
                     self.ai_send();
                 }
             }
-            KeyCode::Up => self.ai_scroll(-1),
-            KeyCode::Down => self.ai_scroll(1),
-            KeyCode::PageUp => self.ai_scroll(-(self.ai.last_visible as i32)),
-            KeyCode::PageDown => self.ai_scroll(self.ai.last_visible as i32),
             KeyCode::Backspace => {
                 self.ai_delete(-1);
             }

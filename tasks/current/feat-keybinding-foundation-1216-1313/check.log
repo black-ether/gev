@@ -1,0 +1,211 @@
+    Checking memchr v2.8.3
+    Checking stable_deref_trait v1.2.1
+    Checking windows-sys v0.61.2
+    Checking smallvec v1.16.6
+    Checking pin-project-lite v0.2.19
+    Checking windows-link v0.101.0
+    Checking tree-sitter-language v0.1.9
+    Checking serde_core v1.0.230
+    Checking futures-core v0.3.34
+    Checking bitflags v2.13.2
+    Checking zerofrom v0.1.8
+    Checking once_cell v1.21.4
+    Checking http v1.6.0
+    Checking litemap v0.8.3
+    Checking utf_types v1.0.0
+    Checking writeable v0.6.4
+    Checking yoke v0.8.4
+    Checking ryu v1.0.23
+    Checking either v1.19.0
+   Compiling strsim v0.11.1
+   Compiling equivalent v1.0.3
+    Checking foldhash v0.2.0
+    Checking zerovec v0.11.9
+    Checking utf8_iter v1.1.0
+    Checking zerotrie v0.2.5
+    Checking allocator-api2 v0.2.22
+   Compiling darling_core v0.24.1
+    Checking ring v0.17.14
+   Compiling indexmap v2.14.2
+    Checking aho-corasick v1.1.5
+    Checking icu_normalizer_data v2.4.0
+    Checking icu_properties_data v2.4.0
+    Checking httparse v1.10.1
+    Checking http-body v1.1.0
+    Checking thiserror v2.0.21
+   Compiling zmij v1.0.23
+   Compiling itoa v1.0.19
+    Checking hashbrown v0.17.2
+    Checking tinystr v0.8.5
+    Checking potential_utf v0.1.6
+    Checking futures-task v0.3.34
+    Checking icu_collections v2.4.0
+    Checking slab v0.4.12
+   Compiling windows-link v0.2.1
+    Checking icu_locale_core v2.4.0
+    Checking futures-util v0.3.34
+    Checking castaway v0.2.4
+    Checking regex-automata v0.4.19
+    Checking crossbeam-utils v0.8.23
+    Checking itertools v0.14.0
+    Checking sync_wrapper v1.0.3
+    Checking windows-sys v0.101.0
+    Checking rustls-webpki v0.103.17
+    Checking libc v0.2.191
+    Checking unicode-width v0.2.3
+    Checking icu_provider v2.4.0
+   Compiling serde_json v1.0.154
+    Checking tower-service v0.3.3
+    Checking static_assertions v1.1.0
+    Checking serde v1.0.230
+    Checking try-lock v0.2.5
+    Checking unicode-segmentation v1.13.3
+    Checking want v0.3.2
+    Checking icu_normalizer v2.4.0
+    Checking icu_properties v2.4.0
+    Checking rustls v0.23.48
+    Checking compact_str v0.9.1
+   Compiling winapi-util v0.1.11
+    Checking crossbeam-epoch v0.9.21
+    Checking strum v0.28.0
+    Checking lru v0.18.5
+    Checking kasuari v0.4.13
+    Checking socket2 v0.6.7
+    Checking mio v1.2.5
+    Checking unicode-truncate v2.0.1
+    Checking regex v1.12.4
+    Checking tracing-core v0.1.36
+    Checking form_urlencoded v1.2.3
+    Checking windows-result v0.101.0
+    Checking windows-strings v0.101.0
+    Checking once_cell_polyfill v1.70.2
+   Compiling simd-adler32 v0.3.10
+    Checking critical-section v1.2.0
+    Checking utf8parse v0.2.2
+   Compiling cfg-if v1.0.5
+    Checking atomic-waker v1.1.2
+    Checking anstyle v1.0.15
+    Checking compression-core v0.4.34
+   Compiling adler2 v2.0.1
+    Checking tokio v1.54.1
+    Checking anstyle-parse v1.0.1
+    Checking windows-registry v0.101.0
+    Checking tracing v0.1.44
+   Compiling crc32fast v1.5.6
+   Compiling miniz_oxide v0.9.1
+    Checking compression-codecs v0.4.49
+    Checking ratatui-core v0.1.2
+    Checking same-file v1.0.6
+    Checking anstyle-wincon v3.0.12
+    Checking crossbeam-deque v0.8.8
+    Checking parking_lot_core v0.9.12
+   Compiling tree-sitter v0.27.2
+    Checking anstyle-query v1.1.6
+   Compiling onig_sys v69.9.3
+    Checking futures-channel v0.3.34
+    Checking idna_adapter v1.2.2
+    Checking num-conv v0.2.2
+    Checking idna v1.1.0
+    Checking tower-layer v0.3.3
+    Checking powerfmt v0.2.1
+    Checking is_terminal_polyfill v1.70.2
+    Checking time-core v0.1.9
+    Checking ipnet v2.12.3
+    Checking deranged v0.5.9
+    Checking colorchoice v1.0.6
+    Checking futures-sink v0.3.34
+    Checking base64 v0.23.1
+   Compiling onig v6.5.3
+    Checking anstream v1.0.1
+   Compiling bincode v1.3.3
+    Checking url v2.5.9
+   Compiling flate2 v1.1.11
+    Checking parking_lot v0.12.5
+   Compiling darling_macro v0.24.1
+   Compiling walkdir v2.5.1
+    Checking serde_spanned v1.1.3
+    Checking toml_datetime v1.1.3+spec-1.1.0
+    Checking http-body-util v0.1.5
+    Checking bstr v1.14.0
+    Checking line-clipping v0.3.8
+   Compiling darling v0.24.1
+   Compiling regex-syntax v0.8.12
+   Compiling fnv v1.0.7
+    Checking clap_lex v1.1.2
+   Compiling instability v0.3.14
+    Checking toml v1.2.3+spec-1.1.0
+    Checking windows-native-keyring-store v1.1.0
+    Checking crossterm v0.29.0
+    Checking rayon-core v1.13.0
+    Checking clap_builder v4.6.10
+    Checking ureq-proto v0.5.3
+    Checking serde_urlencoded v0.7.1
+    Checking globset v0.4.22
+    Checking time v0.3.55
+    Checking streaming-iterator v0.1.9
+    Checking ureq v3.1.4
+    Checking ignore v0.4.35
+    Checking rayon v1.12.0
+    Checking keyring v4.2.0
+    Checking ratatui-crossterm v0.1.2
+    Checking tree-sitter-c-sharp v0.24.0
+    Checking tree-sitter-php v0.25.2
+    Checking tree-sitter-swift v0.7.4
+    Checking tree-sitter-erlang v0.22.0
+    Checking tree-sitter-html v0.23.2
+    Checking tree-sitter-go v0.25.0
+    Checking tree-sitter-ruby v0.23.1
+    Checking tree-sitter-lua v0.5.0
+    Checking tree-sitter-bash v0.25.1
+    Checking tree-sitter-java v0.23.5
+    Checking tree-sitter-typescript v0.23.2
+    Checking ratatui-widgets v0.3.2
+    Checking tree-sitter-javascript v0.25.0
+    Checking tree-sitter-c v0.24.2
+    Checking tree-sitter-elixir v0.3.5
+    Checking tree-sitter-python v0.25.0
+    Checking tree-sitter-haskell v0.24.1
+    Checking tree-sitter-r v1.3.0
+    Checking tree-sitter-css v0.25.0
+    Checking tree-sitter-scala v0.26.14
+    Checking tree-sitter-rust v0.24.2
+    Checking tree-sitter-zig v1.1.2
+    Checking tree-sitter-dart v0.3.0
+    Checking tree-sitter-cpp v0.23.4
+    Checking memmap2 v0.9.12
+    Checking hyper v1.13.1
+    Checking tokio-util v0.7.20
+    Checking tower v0.5.3
+    Checking tokio-rustls v0.26.6
+    Checking async-compression v0.4.54
+   Compiling syntect v5.3.0
+    Checking clap v4.6.10
+   Compiling rrg v0.1.0 (C:\Users\ncode\scripts\gev)
+    Checking ratatui-macros v0.7.2
+    Checking ratatui v0.30.2
+    Checking tower-http v0.6.11
+    Checking hyper-util v0.1.22
+    Checking hyper-rustls v0.27.10
+    Checking reqwest v0.12.28
+   Compiling gev v0.1.0 (C:\Users\ncode\scripts\gev\tui)
+    Checking gev-ai v0.1.0 (C:\Users\ncode\scripts\gev\ai)
+warning: unused variable: `home`
+    --> src\app\tests.rs:6505:10
+     |
+6505 |     let (home, mut m) = a6g_credential_home(
+     |          ^^^^ help: if this is intentional, prefix it with an underscore: `_home`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+    --> src\app\tests.rs:7696:17
+     |
+7696 |     let (_home, mut m) = a6g_credential_home(
+     |                 ----^
+     |                 |
+     |                 help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: `gev` (lib test) generated 2 warnings (run `cargo fix --lib -p gev --tests` to apply 2 suggestions)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 49.56s
