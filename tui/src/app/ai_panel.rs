@@ -39,12 +39,12 @@ use super::{make_live, render, Model};
 /// reproduce the same label from the session id. The
 /// complete id stays in `Session` and in the log.
 pub(super) fn short_session_id(id: &str) -> String {
-    let mut chars = id.chars();
-    let prefix: String = chars.by_ref().take(8).collect();
-    if chars.next().is_some() {
-        format!("{prefix}…")
+    let count = id.chars().count();
+    if count <= 8 {
+        id.to_string()
     } else {
-        prefix
+        let tail: String = id.chars().skip(count - 8).collect();
+        format!("…{tail}")
     }
 }
 
@@ -121,6 +121,7 @@ pub(super) enum SettingId {
     Prompt,
     Theme,
     Compact,
+    RepoBar,
     Keyboard,
 }
 
@@ -135,6 +136,7 @@ pub(super) const SETTING_ROWS: &[SettingId] = &[
     SettingId::Prompt,
     SettingId::Theme,
     SettingId::Compact,
+    SettingId::RepoBar,
     SettingId::Keyboard,
 ];
 
@@ -2370,6 +2372,12 @@ impl Model {
                     // none is, never the filename presentation
                     // fallback.
                     "title": self.ai.session.title(),
+                    // The current repository metadata (full
+                    // paths and commit id), or null when
+                    // unavailable. Independent of the
+                    // conversation title and the native
+                    // session identity.
+                    "repository": crate::repo::repository_json(self.repo.as_ref()),
                 }),
             );
             (secrets, record)
@@ -7821,6 +7829,11 @@ impl Model {
                 if self.compact { "on" } else { "off" }.to_string(),
                 "editor preference · state.toml".to_string(),
             ),
+            SettingId::RepoBar => (
+                "repository bar".to_string(),
+                if self.repo_bar_enabled { "on" } else { "off" }.to_string(),
+                "editor preference · state.toml".to_string(),
+            ),
             SettingId::Keyboard => (
                 "keyboard shortcuts".to_string(),
                 "open shortcut grid".to_string(),
@@ -7996,6 +8009,13 @@ impl Model {
                     if self.compact { "on" } else { "off" }
                 ));
             }
+            SettingId::RepoBar => {
+                self.toggle_repo_bar();
+                self.settings_notice(format!(
+                    "repository bar: {}",
+                    if self.repo_bar_enabled { "on" } else { "off" }
+                ));
+            }
             SettingId::Provider | SettingId::Model => {
                 self.settings_notice(
                     "press Enter to open the selector".to_string(),
@@ -8020,7 +8040,9 @@ impl Model {
             SettingId::Profile | SettingId::Context | SettingId::Need => {
                 self.settings_cycle(1)
             }
-            SettingId::Theme | SettingId::Compact => self.settings_cycle(1),
+            SettingId::Theme | SettingId::Compact | SettingId::RepoBar => {
+                self.settings_cycle(1)
+            }
             SettingId::Prompt => {
                 if !self.ai_named_profile() {
                     self.settings_notice(
@@ -8346,8 +8368,8 @@ impl Model {
         let mut block = (0usize, 0usize);
         let groups: [(&str, &[SettingId]); 3] = [
             ("AI profile", &SETTING_ROWS[0..6]),
-            ("Appearance", &SETTING_ROWS[6..8]),
-            ("Keyboard", &SETTING_ROWS[8..9]),
+            ("Appearance", &SETTING_ROWS[6..9]),
+            ("Keyboard", &SETTING_ROWS[9..10]),
         ];
         for (title, group) in groups {
             wrapped(&mut body, title, muted, width);

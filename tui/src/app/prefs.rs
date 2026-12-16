@@ -93,6 +93,13 @@ impl Model {
         // what the next write must actually change.
         self.state_ai = stored.ai.clone();
         self.state_ai_known = Some(stored.ai);
+        // Repository bar preference: absent means the default
+        // (shown when metadata is available). Known mirrors the
+        // effective value, so an untouched preference never
+        // rewrites the historical state file.
+        let repo_bar = stored.repo_bar.unwrap_or(true);
+        self.repo_bar_enabled = repo_bar;
+        self.repo_bar_known = Some(repo_bar);
         if let Some(preset) = stored.preset.as_deref().and_then(PresetId::from_name) {
             let before = self.theme_set.active();
             if self.theme_set.try_set_active(preset) && self.theme_set.active() != before {
@@ -190,6 +197,9 @@ impl Model {
                 pref.push(StateOp::SetComments(triple.2));
             }
         }
+        if self.repo_bar_known != Some(self.repo_bar_enabled) {
+            pref.push(StateOp::SetRepoBar(self.repo_bar_enabled));
+        }
         if let Some(known_ai) = &self.state_ai_known {
             if known_ai.provider != self.state_ai.provider {
                 ai_pref.push(AiStateOp::SetAiProvider(self.state_ai.provider.clone()));
@@ -248,6 +258,7 @@ impl Model {
             Some((p, c, m)) => (Some(p), Some(c), Some(m)),
             None => (None, None, None),
         };
+        let mut kr = self.repo_bar_known;
         for op in ops {
             match op {
                 // The op's landed value, parsed the
@@ -259,8 +270,10 @@ impl Model {
                 StateOp::SetPreset(name) => kp = PresetId::from_name(name),
                 StateOp::SetCompact(value) => kc = Some(*value),
                 StateOp::SetComments(value) => km = Some(*value),
+                StateOp::SetRepoBar(value) => kr = Some(*value),
             }
         }
+        self.repo_bar_known = kr;
         self.state_known = match (kp, kc, km) {
             (Some(preset), Some(compact), Some(comments)) => {
                 Some((preset, compact, comments))

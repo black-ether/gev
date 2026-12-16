@@ -383,9 +383,30 @@ pub(super) fn draw(frame: &mut Frame, model: &mut Model) {
     } else {
         (inner, None)
     };
+    // The dedicated repository bar (L4.3c.1) is its own single
+    // row above the footer, independent of the AI panel. When
+    // hidden (preference) or no repository metadata exists it
+    // takes no row at all, so the content reclaims the space.
+    let (content_rect, repo_rect) = if model.repo_bar_shown() && content_rect.height > 0 {
+        let repo = Rect::new(
+            content_rect.x,
+            content_rect.y + content_rect.height - 1,
+            content_rect.width,
+            1,
+        );
+        let content = Rect::new(
+            content_rect.x,
+            content_rect.y,
+            content_rect.width,
+            content_rect.height - 1,
+        );
+        (content, Some(repo))
+    } else {
+        (content_rect, None)
+    };
     // The AI panel, when open, takes the content area's
-    // bottom rows (still above the footer); the outline
-    // keeps what is above it.
+    // bottom rows (still above the repository bar and footer);
+    // the outline keeps what is above it.
     let ph = model.visible_panel_rows(content_rect.height as usize) as u16;
     let (content_rect, panel_rect) = if ph > 0 {
         (
@@ -464,6 +485,14 @@ pub(super) fn draw(frame: &mut Frame, model: &mut Model) {
     }
     if let (Some(rect), Some(layout)) = (bar_rect, &bar_layout) {
         frame.render_widget(Paragraph::new(layout.line.clone()), rect);
+    }
+    if let Some(repo) = repo_rect {
+        let mut repo_style = Style::default();
+        if let Some(bg) = ui.chrome_background {
+            repo_style = repo_style.bg(bg);
+        }
+        let line = model.repo_bar_line(repo.width as usize);
+        frame.render_widget(Paragraph::new(line).style(repo_style), repo);
     }
     // The AI panel renders last among the regions; it
     // reports the input cursor's position for the

@@ -422,6 +422,13 @@ struct Inner {
     /// `metadata_update` events (e.g. a title already in
     /// `session_start`, or a reset when already cleared).
     recorded_title: Option<Option<String>>,
+    /// The repository metadata this log has recorded:
+    /// `None` = no repository-bearing record yet,
+    /// `Some(None)` = explicitly recorded as unavailable
+    /// (null), `Some(Some(v))` = recorded as the
+    /// metadata value `v`. Used to suppress redundant
+    /// `repository_update` events.
+    recorded_repository: Option<Option<serde_json::Value>>,
 }
 
 /// The ask target as `turn_start` records it.
@@ -554,6 +561,7 @@ impl AiLogger {
                 session_usage: UsageSums::default(),
                 session_end_written: false,
                 recorded_title: None,
+                recorded_repository: None,
             }),
         }))
     }
@@ -710,7 +718,45 @@ impl AiLogger {
                 _ => None,
             });
         }
+        if let Some(repository) = fields.get("repository") {
+            inner.recorded_repository = Some(match repository {
+                serde_json::Value::Null => None,
+                other => Some(other.clone()),
+            });
+        }
         Self::write_event(&mut inner, &self.session_id, "session_start", fields);
+    }
+
+    /// Record a repository-metadata change: `Some(value)` is
+    /// the full repository metadata object, `None` is an
+    /// explicit unavailable/outside-repository null. The
+    /// additive `repository_update` event carries a single
+    /// `repository` field (object or null), independent of
+    /// the conversation-title `metadata_update` event and of
+    /// the native session identity. When the log's recorded
+    /// repository value already equals the requested one (for
+    /// instance because `session_start` carried it), no event
+    /// is written.
+    pub fn repository_update(&self, repository: Option<serde_json::Value>) {
+        let mut inner = self.inner.lock().unwrap();
+        let target = match repository {
+            Some(serde_json::Value::Null) | None => None,
+            Some(value) => Some(value),
+        };
+        if inner.recorded_repository.as_ref() == Some(&target) {
+            return;
+        }
+        let value = match &target {
+            Some(value) => value.clone(),
+            None => serde_json::Value::Null,
+        };
+        Self::write_event(
+            &mut inner,
+            &self.session_id,
+            "repository_update",
+            serde_json::json!({ "repository": value }),
+        );
+        inner.recorded_repository = Some(target);
     }
 
     /// Record a conversation-title change: `Some(title)`
@@ -1767,6 +1813,66 @@ mod tests {
         assert_eq!(end["requests"], 2);
         assert_eq!(end["usage"]["input_tokens"], 30);
         assert_eq!(end["usage"]["output_tokens"], 10);
+        std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn repository_update_is_additive_seeded_and_deduplicated() {
+        let (logger, dir) = temp_logger(None);
+        let repo = serde_json::json!({
+            "working_dir": "/tmp/r",
+            "root": "/tmp/r",
+            "name": "r",
+            "branch": "main",
+            "detached": false,
+            "head": "0123456789abcdef0123456789abcdef01234567",
+            "file_status": {
+                "state": "clean", "staged": false, "unstaged": false,
+                "index": null, "worktree": null
+            }
+        });
+        let mut modified = repo.clone();
+        modified["file_status"]["state"] = "modified".into();
+        modified["file_status"]["unstaged"] = true.into();
+
+        logger.session_start(serde_json::json!({
+            "host": "test",
+            "title": null,
+            "repository": repo.clone()
+        }));
+        // Same value as session_start: no redundant update.
+        logger.repository_update(Some(repo.clone()));
+        // Change: exactly one update.
+        logger.repository_update(Some(modified.clone()));
+        logger.repository_update(Some(modified.clone()));
+        // Transition out of a repository: explicit null, deduplicated.
+        logger.repository_update(None);
+        logger.repository_update(Some(serde_json::Value::Null));
+        // Transition back in.
+        logger.repository_update(Some(modified.clone()));
+
+        let events = read_events(&dir);
+        let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "session_start",
+                "repository_update",
+                "repository_update",
+                "repository_update"
+            ]
+        );
+        assert_eq!(events[0]["repository"], repo);
+        assert!(events[0]["title"].is_null());
+        assert_eq!(events[1]["repository"]["file_status"]["state"], "modified");
+        assert!(events[2]["repository"].is_null());
+        assert_eq!(events[3]["repository"], modified);
+        // Repository metadata never overloads the title event.
+        assert!(events.iter().all(|e| e["kind"] != "metadata_update"));
+        // Every event carries the native session identity.
+        for event in &events {
+            assert_eq!(event["session_id"], logger.session_id());
+        }
         std::fs::remove_dir_all(dir.parent().unwrap()).ok();
     }
 

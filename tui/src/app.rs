@@ -229,6 +229,32 @@ pub struct Model {
     pub area: Rect,
     /// Last known terminal size (columns, rows).
     pub term_size: (u16, u16),
+    /// Repository metadata for the opened document (L4.3c.1).
+    /// Applied from a bounded background collection; `None`
+    /// means unavailable (outside a repository, Git missing,
+    /// or not collected yet). Kept separate from the
+    /// conversation title and native session identity.
+    pub(crate) repo: Option<crate::repo::RepositoryMetadata>,
+    /// Repository-bar Show/Hide preference (persisted as
+    /// `repo_bar`; default shown when metadata exists).
+    pub(crate) repo_bar_enabled: bool,
+    /// Per-field reconciliation basis for `repo_bar`, like the
+    /// viewer triple's known state: set at attach and after a
+    /// committed `SetRepoBar` op.
+    pub(crate) repo_bar_known: Option<bool>,
+    /// A repository refresh is requested (open / save /
+    /// reload / external tick) and runs on the next poll.
+    repo_dirty: bool,
+    /// A repository collection worker is in flight.
+    repo_inflight: bool,
+    /// Monotonic collection generation for discarding stale
+    /// worker results.
+    repo_generation: u64,
+    /// Channel receiving the in-flight worker's result.
+    repo_rx: Option<std::sync::mpsc::Receiver<(u64, Option<crate::repo::RepositoryMetadata>)>>,
+    /// Last time a collection was started/finished (throttles
+    /// external-change polling).
+    pub(crate) repo_last_refresh: Option<Instant>,
     /// Last outline click (time, row, fold gutter).
     last_click: Option<(Instant, usize, bool)>,
     /// Last edit-mode press (time, logical line).
@@ -422,6 +448,14 @@ impl Model {
             scroll: 0,
             area: Rect::default(),
             term_size: (0, 0),
+            repo: None,
+            repo_bar_enabled: true,
+            repo_bar_known: None,
+            repo_dirty: true,
+            repo_inflight: false,
+            repo_generation: 0,
+            repo_rx: None,
+            repo_last_refresh: None,
             last_click: None,
             last_edit_click: None,
             edit_drag: None,
@@ -628,6 +662,7 @@ impl Model {
             + if self.framed() { 2 } else { 0 }
             + if self.has_footer_row() { 1 } else { 0 }
             + if self.search.bar_open { 1 } else { 0 }
+            + if self.repo_bar_shown() { 1 } else { 0 }
             + if self.ai.open { self.panel_rows() } else { 0 };
         (total.min(self.cap() as usize) as u16).max(1)
     }
@@ -990,6 +1025,11 @@ impl Model {
         // that tokens render as they land.
         if self.ai.streaming() {
             return Duration::from_millis(50);
+        }
+        // A repository collection worker is in flight: wake
+        // promptly to pick up its result without blocking.
+        if self.repo_inflight {
+            return Duration::from_millis(20);
         }
         match self.rehighlight_wait() {
             Some(wait) => wait.min(THEME_POLL_TICK),
@@ -1496,7 +1536,8 @@ impl Model {
         let available = (self.area.height as usize)
             .saturating_sub(if self.framed() { 2 } else { 0 })
             .saturating_sub(if self.has_footer_row() { 1 } else { 0 })
-            .saturating_sub(if self.search.bar_open { 1 } else { 0 });
+            .saturating_sub(if self.search.bar_open { 1 } else { 0 })
+            .saturating_sub(if self.repo_bar_shown() { 1 } else { 0 });
         (available - self.visible_panel_rows(available)).max(1)
     }
 
@@ -1839,6 +1880,7 @@ mod find_bar;
 mod mouse;
 mod prefs;
 mod render;
+mod repository;
 mod shortcut_grid;
 mod terminal;
 pub use terminal::run;

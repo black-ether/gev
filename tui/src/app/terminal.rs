@@ -134,8 +134,11 @@ fn event_loop(
     loop {
         // AI stream events are drained every iteration,
         // so tokens land even while the user is typing
-        // in the panel.
+        // in the panel. Repository metadata is collected
+        // on a worker thread; poll it here too (never
+        // blocking input and never running Git on render).
         model.poll_ai_events();
+        model.poll_repo_metadata();
         adapt_height(terminal, model)?;
         terminal.draw(|f| draw(f, model))?;
         // OSC 52 clipboard output (item 4) is emitted only
@@ -163,6 +166,7 @@ fn event_loop(
             model.refresh_rehighlight_if_due();
             model.poll_theme_file();
             model.poll_ai_events();
+            model.poll_repo_metadata();
             // A state write that lost its lock race
             // retries on this same cadence (A6c-2) —
             // no separate timer.

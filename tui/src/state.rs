@@ -111,10 +111,14 @@ pub struct ViewerState {
     pub compact: Option<bool>,
     /// The last run's view: comments or structure.
     pub comments: Option<bool>,
+    /// The repository bar's Show/Hide preference: `true`
+    /// (the default when absent) shows the bar when
+    /// repository information is available.
+    pub repo_bar: Option<bool>,
 }
 
 impl StateContents for ViewerState {
-    const KNOWN_KEYS: &'static [&'static str] = &["preset", "compact", "comments"];
+    const KNOWN_KEYS: &'static [&'static str] = &["preset", "compact", "comments", "repo_bar"];
 
     fn parse_doc(doc: &toml::Value) -> Self {
         ViewerState {
@@ -124,6 +128,7 @@ impl StateContents for ViewerState {
                 .map(str::to_string),
             compact: doc.get("compact").and_then(|v| v.as_bool()),
             comments: doc.get("comments").and_then(|v| v.as_bool()),
+            repo_bar: doc.get("repo_bar").and_then(|v| v.as_bool()),
         }
     }
 
@@ -153,6 +158,9 @@ impl StateContents for ViewerState {
         }
         if let Some(comments) = self.comments {
             text.push_str(&format!("comments = {comments}\n"));
+        }
+        if let Some(repo_bar) = self.repo_bar {
+            text.push_str(&format!("repo_bar = {repo_bar}\n"));
         }
         if let Some(value) = file.unknown_scalar("ai_provider") {
             text.push_str(&statefile::render_entry("ai_provider", value));
@@ -196,6 +204,9 @@ pub struct PersistedState {
     /// comments view worth showing (see
     /// `app::Model::attach_state`).
     pub comments: Option<bool>,
+    /// The repository bar's Show/Hide preference (`None` =
+    /// absent/unknown; the editor defaults it to shown).
+    pub repo_bar: Option<bool>,
     /// The AI panel's remembered choices (provider and
     /// model picks, panel-added providers). Only NAMES
     /// live here — provider names, model ids, and the
@@ -260,6 +271,7 @@ fn parse_doc(doc: &toml::Value) -> PersistedState {
         preset: viewer.preset,
         compact: viewer.compact,
         comments: viewer.comments,
+        repo_bar: viewer.repo_bar,
         ai: gev_ai::aistate::parse_ai_value(doc),
     }
 }
@@ -278,6 +290,7 @@ pub enum StateOp {
     SetPreset(String),
     SetCompact(bool),
     SetComments(bool),
+    SetRepoBar(bool),
 }
 
 impl StateOp {
@@ -286,6 +299,7 @@ impl StateOp {
             StateOp::SetPreset(preset) => state.preset = Some(preset.clone()),
             StateOp::SetCompact(value) => state.compact = Some(*value),
             StateOp::SetComments(value) => state.comments = Some(*value),
+            StateOp::SetRepoBar(value) => state.repo_bar = Some(*value),
         }
     }
 }
@@ -475,6 +489,7 @@ mod tests {
                 preset: Some("Matrix".to_string()),
                 compact: Some(true),
                 comments: Some(true),
+                repo_bar: None,
                 ai: AiSlice::default(),
             }
         );
@@ -491,6 +506,7 @@ mod tests {
                 preset: Some("Default".to_string()),
                 compact: Some(false),
                 comments: Some(false),
+                repo_bar: None,
                 ai: AiSlice::default(),
             }
         );
@@ -705,6 +721,7 @@ mod tests {
                 preset: Some("Matrix".to_string()),
                 compact: Some(true),
                 comments: Some(true),
+                repo_bar: None,
                 ai: expected_ai,
             },
             "the full state round-trips"

@@ -355,7 +355,7 @@ impl Model {
     /// ordinary view session — the create state (and its
     /// `[new file]` badge) is dropped along with the
     /// unsaved buffer.
-    fn reload_from_disk(&mut self) {
+    pub(super) fn reload_from_disk(&mut self) {
         match outline::process_file(&self.path, &LazyProfiles::new(None)) {
             Ok(loaded) => {
                 let was_create = self.create;
@@ -413,6 +413,7 @@ impl Model {
                 }
                 self.rebuild();
                 self.ensure_selected_visible();
+                self.mark_repo_dirty();
             }
             Err(e) => {
                 let reason = match e {
@@ -564,6 +565,7 @@ impl Model {
         self.live = None;
         self.cursor_pos = None;
         self.status = Some("created".to_string());
+        self.mark_repo_dirty();
         self.recompute_search_after_adoption();
         self.rebuild();
         // Land where a normal open lands: the first row
@@ -732,6 +734,7 @@ impl Model {
         // mouse gesture survives into it.
         self.edit_drag = None;
         self.last_edit_click = None;
+        self.mark_repo_dirty();
         self.recompute_search_after_adoption();
         self.rebuild();
         self.ensure_selected_visible();
