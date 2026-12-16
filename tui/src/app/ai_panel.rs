@@ -3046,21 +3046,19 @@ impl Model {
         rows: usize,
         t: &ai::Target,
         est: usize,
-        cfg: &ai::AiConfig,
+        _cfg: &ai::AiConfig,
     ) -> String {
         let (_, visible) = self.ai_view_text();
         let kept = ai::subtract_visible(&t.ranges(), &visible);
         let attached: usize = kept.iter().map(|&(a, b)| b - a + 1).sum();
         format!(
-            "folded view · {} rows · selection · lines {}–{} · {} of {} lines attached · {} tokens → {} @ {}",
+            "folded view · {} rows · selection · lines {}–{} · {} of {} lines attached · {} tokens",
             rows,
             t.start_line,
             t.end_line,
             attached,
             t.total_lines(),
-            ai::fmt_tokens(est),
-            cfg.model,
-            cfg.host()
+            ai::fmt_tokens(est)
         )
     }
 
@@ -3075,20 +3073,16 @@ impl Model {
                     ai::preview_target(t)
                 };
                 format!(
-                    "folded view · {} rows · target: {} (reference only) · {} tokens → {} @ {}",
+                    "folded view · {} rows · target: {} (reference only) · {} tokens",
                     rows,
                     phrase,
-                    ai::fmt_tokens(est),
-                    cfg.model,
-                    cfg.host()
+                    ai::fmt_tokens(est)
                 )
             }
             None => format!(
-                "folded view · {} rows · {} tokens → {} @ {}",
+                "folded view · {} rows · {} tokens",
                 rows,
-                ai::fmt_tokens(est),
-                cfg.model,
-                cfg.host()
+                ai::fmt_tokens(est)
             ),
         }
     }
@@ -3103,11 +3097,9 @@ impl Model {
         match &self.ai.target {
             Some(t) if t.selection => self.ai_selection_preview(rows, t, est, cfg),
             _ => format!(
-                "folded view · {} rows · {} tokens → {} @ {}",
+                "folded view · {} rows · {} tokens",
                 rows,
-                ai::fmt_tokens(est),
-                cfg.model,
-                cfg.host()
+                ai::fmt_tokens(est)
             ),
         }
     }
@@ -3181,7 +3173,7 @@ impl Model {
             return String::new();
         };
         if self.ai.streaming() {
-            return format!("asking {} @ {}…", cfg.model, cfg.host());
+            return "asking…".to_string();
         }
         // A8i: a pending proposal owns the line —
         // the next Enter does not send, it lands
@@ -3220,38 +3212,24 @@ impl Model {
                 ai::ContextPolicy::Folded => self.ai_folded_preview(est, cfg),
                 ai::ContextPolicy::Full => match &self.ai.target {
                     Some(t) if t.selection => format!(
-                        "selection · lines {}–{} · {} lines · {} tokens → {} @ {}",
+                        "selection · lines {}–{} · {} lines · {} tokens",
                         t.start_line,
                         t.end_line,
                         t.total_lines(),
-                        ai::fmt_tokens(est),
-                        cfg.model,
-                        cfg.host()
+                        ai::fmt_tokens(est)
                     ),
                     Some(t) => format!(
-                        "{} · lines {}–{} · {} tokens → {} @ {}",
+                        "{} · lines {}–{} · {} tokens",
                         ai::preview_target(t),
                         t.start_line,
                         t.end_line,
-                        ai::fmt_tokens(est),
-                        cfg.model,
-                        cfg.host()
+                        ai::fmt_tokens(est)
                     ),
-                    None => format!(
-                        "{} tokens → {} @ {}",
-                        ai::fmt_tokens(est),
-                        cfg.model,
-                        cfg.host()
-                    ),
+                    None => format!("{} tokens", ai::fmt_tokens(est)),
                 },
             }
         } else {
-            format!(
-                "follow-up · {} tokens → {} @ {}",
-                ai::fmt_tokens(est),
-                cfg.model,
-                cfg.host()
-            )
+            format!("follow-up · {} tokens", ai::fmt_tokens(est))
         };
         if est > ai::SOFT_CAP_TOKENS {
             if self.ai.session.cap_warned() {
@@ -9742,7 +9720,9 @@ impl Model {
         let width = inner.width as usize;
         let (input_lines, cursor_line, cursor_col) = self.ai_input_render(width);
         let input_h = input_lines.len() as u16;
-        let transcript_h = inner.height.saturating_sub(1 + input_h);
+        let preview = self.ai_preview();
+        let preview_h = u16::from(!preview.is_empty());
+        let transcript_h = inner.height.saturating_sub(preview_h + input_h);
         let mut all = self.ai_transcript_lines(width);
         let transcript_bar = width > 2
             && transcript_h > 0
@@ -9784,20 +9764,21 @@ impl Model {
                 frame,
                 Rect::new(inner.x, inner.y, inner.width, transcript_h),
             );
-            let preview = self.ai_preview();
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    preview,
-                    Style::default().fg(Color::DarkGray),
-                ))),
-                Rect::new(inner.x, inner.y + transcript_h, inner.width, 1),
-            );
+            if preview_h > 0 {
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        preview.clone(),
+                        Style::default().fg(Color::DarkGray),
+                    ))),
+                    Rect::new(inner.x, inner.y + transcript_h, inner.width, 1),
+                );
+            }
             frame.render_widget(
                 Paragraph::new(input_lines),
-                Rect::new(inner.x, inner.y + transcript_h + 1, inner.width, input_h),
+                Rect::new(inner.x, inner.y + transcript_h + preview_h, inner.width, input_h),
             );
             let cx = inner.x.saturating_add(cursor_col as u16);
-            let cy = inner.y + transcript_h + 1 + cursor_line as u16;
+            let cy = inner.y + transcript_h + preview_h + cursor_line as u16;
             return if cx < inner.x + inner.width && cy < inner.y + inner.height {
                 Some((cx, cy))
             } else {
@@ -9820,20 +9801,21 @@ impl Model {
                 frame,
                 Rect::new(inner.x, inner.y, inner.width, transcript_h),
             );
-            let preview = self.ai_preview();
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    preview,
-                    Style::default().fg(Color::DarkGray),
-                ))),
-                Rect::new(inner.x, inner.y + transcript_h, inner.width, 1),
-            );
+            if preview_h > 0 {
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        preview.clone(),
+                        Style::default().fg(Color::DarkGray),
+                    ))),
+                    Rect::new(inner.x, inner.y + transcript_h, inner.width, 1),
+                );
+            }
             frame.render_widget(
                 Paragraph::new(input_lines),
-                Rect::new(inner.x, inner.y + transcript_h + 1, inner.width, input_h),
+                Rect::new(inner.x, inner.y + transcript_h + preview_h, inner.width, input_h),
             );
             let cx = inner.x.saturating_add(cursor_col as u16);
-            let cy = inner.y + transcript_h + 1 + cursor_line as u16;
+            let cy = inner.y + transcript_h + preview_h + cursor_line as u16;
             return if cx < inner.x + inner.width && cy < inner.y + inner.height {
                 Some((cx, cy))
             } else {
@@ -9862,20 +9844,21 @@ impl Model {
                 frame,
                 Rect::new(inner.x, inner.y, inner.width, transcript_h),
             );
-            let preview = self.ai_preview();
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    preview,
-                    Style::default().fg(Color::DarkGray),
-                ))),
-                Rect::new(inner.x, inner.y + transcript_h, inner.width, 1),
-            );
+            if preview_h > 0 {
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        preview.clone(),
+                        Style::default().fg(Color::DarkGray),
+                    ))),
+                    Rect::new(inner.x, inner.y + transcript_h, inner.width, 1),
+                );
+            }
             frame.render_widget(
                 Paragraph::new(input_lines),
-                Rect::new(inner.x, inner.y + transcript_h + 1, inner.width, input_h),
+                Rect::new(inner.x, inner.y + transcript_h + preview_h, inner.width, input_h),
             );
             let cx = inner.x.saturating_add(cursor_col as u16);
-            let cy = inner.y + transcript_h + 1 + cursor_line as u16;
+            let cy = inner.y + transcript_h + preview_h + cursor_line as u16;
             return if cx < inner.x + inner.width && cy < inner.y + inner.height {
                 Some((cx, cy))
             } else {
@@ -9917,20 +9900,21 @@ impl Model {
                 transcript_h,
             ),
         );
-        let preview = self.ai_preview();
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                preview,
-                Style::default().fg(Color::DarkGray),
-            ))),
-            Rect::new(inner.x, inner.y + transcript_h, inner.width, 1),
-        );
+        if preview_h > 0 {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    preview.clone(),
+                    Style::default().fg(Color::DarkGray),
+                ))),
+                Rect::new(inner.x, inner.y + transcript_h, inner.width, 1),
+            );
+        }
         frame.render_widget(
             Paragraph::new(input_lines),
-            Rect::new(inner.x, inner.y + transcript_h + 1, inner.width, input_h),
+            Rect::new(inner.x, inner.y + transcript_h + preview_h, inner.width, input_h),
         );
         let cx = inner.x.saturating_add(cursor_col as u16);
-        let cy = inner.y + transcript_h + 1 + cursor_line as u16;
+        let cy = inner.y + transcript_h + preview_h + cursor_line as u16;
         if cx < inner.x + inner.width && cy < inner.y + inner.height {
             Some((cx, cy))
         } else {

@@ -11128,7 +11128,8 @@ fn a_with_a_selection_asks_about_it_and_the_snapshot_survives_clearing() {
         preview.starts_with("selection · lines 2–3 · 2 lines · "),
         "{preview}"
     );
-    assert!(preview.contains("stub/model"), "{preview}");
+    assert!(!preview.contains("stub/model") && !preview.contains(" @ "), "{preview}");
+    assert!(preview.contains("tokens"), "functional preview info preserved: {preview}");
     // Clearing the selection now must not touch the
     // snapshotted target.
     m.clear_selection();
@@ -12111,7 +12112,13 @@ fn view_no_selection_sends_view_and_question_only() {
         "{preview}"
     );
     assert!(!preview.contains("target"), "{preview}");
-    assert!(preview.contains("→ stub/model @ "), "{preview}");
+    assert!(
+        !preview.contains("stub/model")
+            && !preview.contains(" @ ")
+            && !preview.contains('→'),
+        "provider/model metadata removed from the preview: {preview}"
+    );
+    assert!(preview.contains("tokens"), "functional preview info preserved: {preview}");
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
     assert_eq!(ai_answers(&m), vec!["View answer.".to_string()]);
@@ -19830,6 +19837,75 @@ fn c33d_visibility_shortcuts_start_unassigned_assign_persist_and_dispatch() {
     assert!(!text.contains("view.toggle_chrome_bar@unassigned"), "{text}");
     assert!(text.contains("view.toggle_git_bar@unassigned"), "{text}");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn c33d_ai_input_preview_removes_provider_model_metadata_and_preserves_feedback() {
+    let url = ai_stub(vec![ai_sse(&["Answer."])]);
+    let mut m = two_root_model();
+    set_viewport(&mut m, 80, 24, 0);
+    open_ai_view(&mut m, &url);
+    let preview = m.ai_preview();
+    assert!(preview.starts_with("folded view · "), "{preview}");
+    assert!(
+        !preview.contains("stub")
+            && !preview.contains("stub/model")
+            && !preview.contains(" @ ")
+            && !preview.contains('→'),
+        "no provider/model metadata in the preview line: {preview}"
+    );
+    assert!(preview.contains("tokens"), "token preview preserved: {preview}");
+    // Selection previews keep their functional segments without metadata.
+    m.expanded.insert(vec![0]);
+    m.rebuild();
+    drag_rows(&mut m, 2, 3);
+    press(&mut m, KeyCode::Char('a'));
+    let selection_preview = m.ai_preview();
+    assert!(
+        selection_preview.contains("selection · lines 2–3"),
+        "{selection_preview}"
+    );
+    assert!(
+        !selection_preview.contains("stub") && !selection_preview.contains(" @ "),
+        "{selection_preview}"
+    );
+    // The AI panel chrome still carries provider/model, native session id,
+    // title and streaming/credential status; only the input metadata is gone.
+    m.ai.input = "What does a do?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    let id = m.ai.session.id().to_string();
+    let short = crate::app::ai_panel::short_session_id(&id);
+    let drawn = c31_e3_draw(&mut m, 80, 24);
+    let flat = c31_e2_squash(&drawn);
+    assert!(flat.contains(&short), "native session id preserved in chrome: {flat}");
+    assert!(flat.contains("What does a do?"), "title preserved in chrome: {flat}");
+    assert!(flat.contains("stub/model"), "provider/model preserved in chrome: {flat}");
+    let follow_preview = m.ai_preview();
+    assert!(follow_preview.starts_with("follow-up · "), "{follow_preview}");
+    assert!(
+        !follow_preview.contains("stub/model") && !follow_preview.contains(" @ "),
+        "{follow_preview}"
+    );
+    // When the preview has no functional content (no config), its row is
+    // reclaimed for the transcript.
+    let url2 = ai_stub(vec![]);
+    let mut with_preview = two_root_model();
+    set_viewport(&mut with_preview, 80, 24, 0);
+    open_ai_view(&mut with_preview, &url2);
+    let _ = draw_text(&mut with_preview, 80, 24);
+    assert!(!with_preview.ai_preview().is_empty());
+    let mut without_preview = two_root_model();
+    set_viewport(&mut without_preview, 80, 24, 0);
+    without_preview.ai.open = true;
+    assert!(without_preview.ai_preview().is_empty());
+    let _ = draw_text(&mut without_preview, 80, 24);
+    assert_eq!(
+        without_preview.ai.last_visible,
+        with_preview.ai.last_visible + 1,
+        "empty preview reclaims its row for the transcript"
+    );
 }
 
 // ---- C3.3C: effective bindings and rebinding ----
