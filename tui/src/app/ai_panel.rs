@@ -9604,90 +9604,79 @@ impl Model {
 
     pub(super) fn render_ai_panel(&mut self, frame: &mut Frame, rect: Rect) -> Option<(u16, u16)> {
         let ui = self.theme.ui().clone();
-        let chrome_shown = self.chrome_bar_enabled;
-        let inner = if chrome_shown {
-            // The title is the provider/model chip
-            // (follow-up 4): clicking its provider
-            // segment opens the provider dropdown, its
-            // model segment the model dropdown (Ctrl+P
-            // opens the provider one). With no provider
-            // set up, the model segment shows "-/-" —
-            // there is nothing a model could belong to.
-            let no_provider = !self.has_provider();
-            let (provider_name, model_name, key_missing) = match self.ai.session.config() {
-                Some(c) if !no_provider => (
-                    c.provider_name.clone(),
-                    if c.model.trim().is_empty() {
-                        "(no model)".to_string()
-                    } else {
-                        c.model.clone()
-                    },
-                    c.wants_key() && self.ai_key_for(c).is_none(),
-                ),
-                _ => ("no provider".to_string(), "-/-".to_string(), false),
-            };
-            // Record the segments' column spans for the
-            // mouse hit test: the title is
-            // " ask · <short-id> · <provider> · <model> …" on
-            // the border row (rect.y), starting at rect.x.
-            let short_id = short_session_id(self.ai.session.id());
-            {
-                let prefix_w = " ask · ".width() as u16;
-                let id_w = short_id.width() as u16;
-                let provider_start = rect.x + prefix_w + id_w + " · ".width() as u16;
-                let provider_w = provider_name.width() as u16;
-                let model_start = provider_start + provider_w + " · ".width() as u16;
-                self.ai.chip_provider_span = Some((provider_start, provider_start + provider_w));
-                self.ai.chip_model_span = Some((
-                    model_start,
-                    model_start + model_name.width() as u16,
-                ));
-            }
-            // The native id leads the chrome so it stays visible
-            // at narrow widths (and before any inference, logging
-            // on or off); provider/model follow unchanged. The
-            // current title (or, before the first accepted
-            // question, the opened filename as a transient
-            // presentation label — never stored as the title) is
-            // appended only when the width leaves room for it.
-            let mut title =
-                format!(" ask · {short_id} · {provider_name} · {model_name}");
-            if self.ai.streaming() {
-                title.push_str(" · streaming — Esc cancels");
-            } else if key_missing {
-                title.push_str(" · key not set");
-            }
-            let display_title = self
-                .ai
-                .session
-                .title()
-                .map(str::to_string)
-                .unwrap_or_else(|| self.ai_file_name());
-            let sep_w = " · ".width();
-            let room = (rect.width as usize).saturating_sub(title.width() + sep_w);
-            if !display_title.is_empty() && room >= 4 {
-                title.push_str(" · ");
-                title.push_str(&render::truncate_middle(&display_title, room));
-            }
-            let mut border_style = Style::default().fg(ui.accent);
-            if let Some(bg) = ui.chrome_background {
-                border_style = border_style.bg(bg);
-            }
-            let block = Block::default()
-                .borders(Borders::TOP)
-                .border_style(border_style)
-                .title(title);
-            let inner = block.inner(rect);
-            frame.render_widget(block, rect);
-            inner
-        } else {
-            // The chrome bar is hidden: reclaim its row and draw no
-            // title row; the chip hit spans are cleared so mouse hit
-            // testing matches the rendered layout.
-            self.ai.chip_provider_span = None;
-            self.ai.chip_model_span = None;
-            rect
+        // The title is the provider/model chip
+        // (follow-up 4): clicking its provider
+        // segment opens the provider dropdown, its
+        // model segment the model dropdown (Ctrl+P
+        // opens the provider one). With no provider
+        // set up, the model segment shows "-/-" —
+        // there is nothing a model could belong to.
+        let no_provider = !self.has_provider();
+        let (provider_name, model_name, key_missing) = match self.ai.session.config() {
+            Some(c) if !no_provider => (
+                c.provider_name.clone(),
+                if c.model.trim().is_empty() {
+                    "(no model)".to_string()
+                } else {
+                    c.model.clone()
+                },
+                c.wants_key() && self.ai_key_for(c).is_none(),
+            ),
+            _ => ("no provider".to_string(), "-/-".to_string(), false),
         };
+        // Record the segments' column spans for the
+        // mouse hit test: the title is
+        // " ask · <short-id> · <provider> · <model> …" on
+        // the border row (rect.y), starting at rect.x.
+        let short_id = short_session_id(self.ai.session.id());
+        {
+            let prefix_w = " ask · ".width() as u16;
+            let id_w = short_id.width() as u16;
+            let provider_start = rect.x + prefix_w + id_w + " · ".width() as u16;
+            let provider_w = provider_name.width() as u16;
+            let model_start = provider_start + provider_w + " · ".width() as u16;
+            self.ai.chip_provider_span = Some((provider_start, provider_start + provider_w));
+            self.ai.chip_model_span = Some((
+                model_start,
+                model_start + model_name.width() as u16,
+            ));
+        }
+        // The native id leads the chrome so it stays visible
+        // at narrow widths (and before any inference, logging
+        // on or off); provider/model follow unchanged. The
+        // current title (or, before the first accepted
+        // question, the opened filename as a transient
+        // presentation label — never stored as the title) is
+        // appended only when the width leaves room for it.
+        let mut title =
+            format!(" ask · {short_id} · {provider_name} · {model_name}");
+        if self.ai.streaming() {
+            title.push_str(" · streaming — Esc cancels");
+        } else if key_missing {
+            title.push_str(" · key not set");
+        }
+        let display_title = self
+            .ai
+            .session
+            .title()
+            .map(str::to_string)
+            .unwrap_or_else(|| self.ai_file_name());
+        let sep_w = " · ".width();
+        let room = (rect.width as usize).saturating_sub(title.width() + sep_w);
+        if !display_title.is_empty() && room >= 4 {
+            title.push_str(" · ");
+            title.push_str(&render::truncate_middle(&display_title, room));
+        }
+        let mut border_style = Style::default().fg(ui.accent);
+        if let Some(bg) = ui.chrome_background {
+            border_style = border_style.bg(bg);
+        }
+        let block = Block::default()
+            .borders(Borders::TOP)
+            .border_style(border_style)
+            .title(title);
+        let inner = block.inner(rect);
+        frame.render_widget(block, rect);
         self.ai.rect = Some(inner);
         self.ai.outer_rect = Some(rect);
         if inner.width == 0 || inner.height == 0 {

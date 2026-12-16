@@ -592,7 +592,8 @@ impl Model {
     /// an effective status message, or the hint badges
     /// (`footer_hints` on).
     fn footer_active(&self) -> bool {
-        self.effective_status().is_some() || self.theme.ui().footer_hints
+        self.effective_status().is_some()
+            || (self.chrome_bar_enabled && self.theme.ui().footer_hints)
     }
 
     /// True when a footer/status row is rendered at all.
@@ -601,7 +602,8 @@ impl Model {
     /// renders as the plain status line exactly as before
     /// the chrome pass (and still occupies a row).
     fn has_footer_row(&self) -> bool {
-        self.footer_active() || self.status.as_deref() == Some(EDIT_HINT)
+        self.footer_active()
+            || (self.chrome_bar_enabled && self.status.as_deref() == Some(EDIT_HINT))
     }
 
     /// The index of the first row actually rendered in the
@@ -1583,23 +1585,8 @@ impl Model {
     /// `desired_height`, `content_height` and the draw,
     /// so they cannot drift.
     fn panel_rows(&self) -> usize {
-        self.panel_content_rows() + usize::from(self.ai_chrome_shown())
-    }
-
-    /// The AI panel's content height without its chrome bar: the
-    /// historical panel height minus the chrome row, so the default
-    /// (chrome shown) keeps the exact existing geometry and hiding
-    /// the chrome bar reclaims its row from the viewport.
-    fn panel_content_rows(&self) -> usize {
-        let total = ((self.term_size.1 as usize * 2 / 5).clamp(5, 16))
-            .min(self.term_size.1.saturating_sub(4).max(5) as usize);
-        total.saturating_sub(1)
-    }
-
-    /// Whether the AI panel's chrome bar (top border title with the
-    /// native session id, provider/model chip and status) is shown.
-    pub(super) fn ai_chrome_shown(&self) -> bool {
-        self.chrome_bar_enabled
+        ((self.term_size.1 as usize * 2 / 5).clamp(5, 16))
+            .min(self.term_size.1.saturating_sub(4).max(5) as usize)
     }
 
     /// The footer's position indicator: `line X / Y`,
@@ -1670,7 +1657,7 @@ impl Model {
             }
             return Line::from(spans);
         }
-        if ui.footer_hints {
+        if self.chrome_bar_enabled && ui.footer_hints {
             let hints: &[(&str, &str, &str)] = if self.edit.is_some() {
                 EDIT_HINTS
             } else {
