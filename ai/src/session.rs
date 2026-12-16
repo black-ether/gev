@@ -382,6 +382,15 @@ pub struct Session {
     /// logger is created with it) and in runtime
     /// events; hosts keep no second id for the session.
     id: String,
+    /// The conversation title: derived deterministically
+    /// from the first meaningful non-empty line of the
+    /// first user question accepted into the
+    /// conversation (never from UI width or additional
+    /// model inference). `None` before the first
+    /// accepted question and after `reset`; the session
+    /// id survives both. Ordinary later turns do not
+    /// replace it.
+    title: Option<String>,
     /// Turns committed in this session, logged or not:
     /// the sequence the turn identity numbers. The log
     /// turn uses the same number when a logger is
@@ -527,6 +536,7 @@ impl Session {
         assert_send::<Session>();
         Session {
             id,
+            title: None,
             turn_seq: 0,
             turn_high_water: 0,
             reserved_turn: None,
@@ -561,6 +571,14 @@ impl Session {
     /// and the runtime events carry for this session.
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// The conversation title, when one is established:
+    /// the first meaningful non-empty line of the first
+    /// accepted user question, independent of display
+    /// width and unchanged by later ordinary turns.
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
     }
 
     /// The active turn's identity — session id and turn
@@ -646,6 +664,9 @@ impl Session {
     /// later log call is made from in here or by the
     /// request worker).
     pub fn attach_logger(&mut self, log: Arc<AiLogger>) {
+        if let Some(title) = self.title.as_deref() {
+            log.metadata_update(Some(title));
+        }
         self.log = Some(log);
     }
 
@@ -841,6 +862,13 @@ impl Session {
         };
         self.turn_seq = committed;
         self.active_turn = Some(self.turn_seq);
+        // The title is established once, from the first
+        // accepted question (not a refused or cap-warned
+        // submission, which returned above). It is logged
+        // before the turn starts so a sequential log
+        // reader sees the title change before the turn it
+        // belongs to; later turns leave it alone.
+        self.establish_title(question);
         if let Some(log) = &self.log {
             self.log_turn_seq = self.turn_seq;
             let tid = self.log_turn_seq;
@@ -1024,6 +1052,44 @@ impl Session {
         self.fetch_rounds = 0;
         self.must_answer = false;
         self.cap_warned = false;
+        // The title belongs to the conversation, so it
+        // clears with the history; the session id, turn
+        // sequence, config and logger survive. The clear
+        // is recorded explicitly (and only when a title
+        // was actually present, so no redundant update is
+        // emitted).
+        if self.title.take().is_some() {
+            if let Some(log) = &self.log {
+                log.metadata_update(None);
+            }
+        }
+    }
+
+    /// Establish the conversation title from `question`
+    /// when none exists yet: the first meaningful
+    /// non-empty line, trimmed, independent of display
+    /// width. Only a committed send calls this, so a
+    /// refused or cap-warned submission can never set a
+    /// title. A logger attached from here on receives
+    /// the corresponding metadata update; establishing a
+    /// title on an already-titled conversation is a
+    /// no-op (no redundant log event).
+    fn establish_title(&mut self, question: &str) {
+        if self.title.is_some() {
+            return;
+        }
+        let Some(title) = question
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(str::to_string)
+        else {
+            return;
+        };
+        if let Some(log) = &self.log {
+            log.metadata_update(Some(&title));
+        }
+        self.title = Some(title);
     }
 
     /// Close the active log turn as `cancelled`, when

@@ -1521,3 +1521,272 @@ fn c2_turn_boundary_adoption_and_mid_turn_stability() {
     assert_eq!(tags(&outcomes), ["answer", "completed:Final", "turn-ended"]);
     assert_eq!(lock_unpoisoned(&stub.bodies).len(), 1, "no redispatch under the snapshot");
 }
+
+// ---- L4.3b.1: session identity and title metadata ----
+
+/// Every event of a session log, parsed.
+fn read_title_events(dir: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(dir.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn event_kinds(events: &[serde_json::Value]) -> Vec<&str> {
+    events.iter().map(|e| e["kind"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn session_title_is_derived_once_logged_in_order_and_preserved_across_reset() {
+    let tmp = TempDir::new("title-lifecycle");
+    let stub = start_stub(vec![
+        reply(&["First answer."], (10, 2)),
+        reply(&["Second answer."], (11, 2)),
+        reply(&["Third answer."], (12, 2)),
+    ]);
+    let cfg = load_stub_config(&tmp, &stub.base_url);
+    let native_id = "native-session-title-0001".to_string();
+    let mut session = Session::with_id(native_id.clone());
+    session.set_config(cfg.clone());
+    let log_base = tmp.0.join("logs");
+    let logger = AiLogger::create_with_id(&log_base, session.id()).expect("logger creates");
+    logger.session_start(serde_json::json!({
+        "host": "title-test",
+        "title": session.title(),
+    }));
+    let session_dir = logger.session_dir().to_path_buf();
+    session.attach_logger(logger);
+    assert_eq!(session.title(), None, "no title before the first accepted question");
+    assert_eq!(session.id(), native_id, "native identity intact");
+
+    let doc = fixture_doc();
+    let q1 = "\n   \n  What does alpha do?  \nSecond line is not the title";
+    assert_eq!(
+        session.send(q1, pending(&session, &cfg, q1), &document_target()),
+        SendOutcome::Dispatched
+    );
+    assert_eq!(
+        session.title(),
+        Some("What does alpha do?"),
+        "title is the first meaningful non-empty line, trimmed"
+    );
+    assert_eq!(session.id(), native_id);
+    let _ = drive(&mut session, &doc);
+
+    // A subsequent ordinary turn, plus a configuration change,
+    // neither replaces the title nor emits a redundant update.
+    let mut changed = cfg.clone();
+    changed.model = "stub/model-2".to_string();
+    session.set_config(changed.clone());
+    let q2 = "A follow-up question";
+    assert_eq!(
+        session.send(q2, pending(&session, &changed, q2), &document_target()),
+        SendOutcome::Dispatched
+    );
+    assert_eq!(session.title(), Some("What does alpha do?"));
+    assert_eq!(session.id(), native_id);
+    let _ = drive(&mut session, &doc);
+
+    // Reset clears the title but preserves the native id; the next
+    // meaningful question establishes the new title.
+    session.reset();
+    assert_eq!(session.title(), None, "reset clears the title");
+    assert_eq!(session.id(), native_id, "reset preserves the native session id");
+    let q3 = "Third conversation title\nmore detail";
+    assert_eq!(
+        session.send(q3, pending(&session, &changed, q3), &document_target()),
+        SendOutcome::Dispatched
+    );
+    assert_eq!(session.title(), Some("Third conversation title"));
+    assert_eq!(session.id(), native_id, "regeneration preserves the native id");
+    let _ = drive(&mut session, &doc);
+    drop(session);
+
+    let events = read_title_events(&session_dir);
+    let kinds = event_kinds(&events);
+    assert_eq!(
+        kinds,
+        [
+            "session_start",
+            "metadata_update",
+            "turn_start",
+            "request_start",
+            "request_end",
+            "turn_end",
+            "turn_start",
+            "request_start",
+            "request_end",
+            "turn_end",
+            "metadata_update",
+            "metadata_update",
+            "turn_start",
+            "request_start",
+            "request_end",
+            "turn_end",
+            "session_end",
+        ],
+        "ordered title metadata: establish, no duplicate on turn 2, clear on reset, regenerate"
+    );
+    for event in &events {
+        assert_eq!(event["session_id"], native_id, "every event carries the native id: {event}");
+    }
+    assert_eq!(events[0]["kind"], "session_start");
+    assert!(events[0]["title"].is_null(), "no title at log start: {}", events[0]);
+    let updates: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e["kind"] == "metadata_update")
+        .collect();
+    assert_eq!(updates.len(), 3, "only real title changes are recorded: {updates:?}");
+    assert_eq!(updates[0]["title"], "What does alpha do?");
+    assert!(updates[1].get("title").is_some());
+    assert!(updates[1]["title"].is_null(), "clearing is explicit null: {}", updates[1]);
+    assert_eq!(updates[2]["title"], "Third conversation title");
+    // A sequential consumer reconstructs the exact current title.
+    let mut current: Option<serde_json::Value> = events[0].get("title").cloned();
+    assert!(current.as_ref().is_some_and(|v| v.is_null()));
+    let mut seen = Vec::new();
+    for event in &events {
+        if event["kind"] == "metadata_update" {
+            current = event.get("title").cloned();
+            seen.push(current.clone().unwrap_or(serde_json::Value::Null));
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            serde_json::json!("What does alpha do?"),
+            serde_json::Value::Null,
+            serde_json::json!("Third conversation title"),
+        ]
+    );
+}
+
+#[test]
+fn rejected_and_cap_warned_submissions_do_not_establish_a_title() {
+    let tmp = TempDir::new("title-rejected");
+    let stub = start_stub(vec![reply(&["Capped answer."], (10, 2))]);
+    let cfg = load_stub_config(&tmp, &stub.base_url);
+    let mut session = Session::new();
+    let log_base = tmp.0.join("logs");
+    let logger = AiLogger::create_with_id(&log_base, session.id()).expect("logger creates");
+    logger.session_start(serde_json::json!({"host": "title-rejected", "title": null}));
+    let session_dir = logger.session_dir().to_path_buf();
+    session.attach_logger(logger);
+    let doc = EmptyDoc::new();
+
+    // A refused submission (no model) never commits and never titles.
+    let mut no_model = cfg.clone();
+    no_model.model.clear();
+    session.set_config(no_model.clone());
+    let rejected = "Rejected question?";
+    assert!(matches!(
+        session.send(rejected, pending(&session, &no_model, rejected), &document_target()),
+        SendOutcome::Refused(Refusal::NoModel)
+    ));
+    assert_eq!(session.title(), None, "a refused submission establishes no title");
+    assert!(session.history_is_empty());
+
+    // A first Enter over the soft cap warns (nothing committed);
+    // only the second, accepted send establishes the title.
+    session.set_config(cfg.clone());
+    let huge = format!(
+        "Capped question title\n{}",
+        "filler ".repeat(20_000)
+    );
+    let messages = pending(&session, &cfg, &huge);
+    assert!(matches!(
+        session.send(&huge, messages.clone(), &document_target()),
+        SendOutcome::CapWarning { .. }
+    ));
+    assert_eq!(session.title(), None, "a cap-warned submission establishes no title");
+    assert!(session.history_is_empty());
+    let events_mid = read_title_events(&session_dir);
+    assert!(
+        events_mid.iter().all(|e| e["kind"] != "metadata_update"),
+        "no title event before a committed turn: {:?}",
+        event_kinds(&events_mid)
+    );
+
+    assert_eq!(
+        session.send(&huge, messages, &document_target()),
+        SendOutcome::Dispatched
+    );
+    assert_eq!(session.title(), Some("Capped question title"));
+    let _ = drive(&mut session, &doc);
+    drop(session);
+    let events = read_title_events(&session_dir);
+    assert_eq!(
+        event_kinds(&events),
+        [
+            "session_start",
+            "metadata_update",
+            "turn_start",
+            "request_start",
+            "request_end",
+            "turn_end",
+            "session_end",
+        ]
+    );
+    assert_eq!(events[1]["title"], "Capped question title");
+}
+
+#[test]
+fn late_recording_includes_the_current_title_without_redundant_updates() {
+    let tmp = TempDir::new("title-late-log");
+    let stub = start_stub(vec![
+        reply(&["Unlogged answer."], (10, 2)),
+        reply(&["Logged answer."], (11, 2)),
+    ]);
+    let cfg = load_stub_config(&tmp, &stub.base_url);
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    let doc = fixture_doc();
+    let q1 = "Question before logging starts";
+    assert_eq!(
+        session.send(q1, pending(&session, &cfg, q1), &document_target()),
+        SendOutcome::Dispatched
+    );
+    let _ = drive(&mut session, &doc);
+    assert_eq!(session.title(), Some("Question before logging starts"));
+    assert!(session.logger().is_none());
+
+    // Logging begins after title establishment: session_start carries
+    // the current title, and attaching the logger duplicates nothing.
+    let log_base = tmp.0.join("logs");
+    let logger = AiLogger::create_with_id(&log_base, session.id()).expect("logger creates");
+    logger.session_start(serde_json::json!({
+        "host": "late-log-test",
+        "title": session.title(),
+    }));
+    let session_dir = logger.session_dir().to_path_buf();
+    session.attach_logger(logger);
+    let q2 = "Question after logging starts";
+    assert_eq!(
+        session.send(q2, pending(&session, &cfg, q2), &document_target()),
+        SendOutcome::Dispatched
+    );
+    let _ = drive(&mut session, &doc);
+    drop(session);
+
+    let events = read_title_events(&session_dir);
+    assert_eq!(events[0]["kind"], "session_start");
+    assert_eq!(events[0]["title"], "Question before logging starts");
+    assert_eq!(
+        events.iter().filter(|e| e["kind"] == "metadata_update").count(),
+        0,
+        "title unchanged after log start → no redundant metadata_update: {:?}",
+        event_kinds(&events)
+    );
+    assert_eq!(
+        event_kinds(&events),
+        [
+            "session_start",
+            "turn_start",
+            "request_start",
+            "request_end",
+            "turn_end",
+            "session_end",
+        ]
+    );
+}

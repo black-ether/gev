@@ -32,6 +32,22 @@ use crate::model::{Node, Path, RowKind};
 
 use super::{make_live, render, Model};
 
+/// Deterministic display abbreviation of the native
+/// session id: its first 8 Unicode scalar values, plus
+/// `…` when the id is longer. It is a pure view of the
+/// native id (never a separate identity), so gevh can
+/// reproduce the same label from the session id. The
+/// complete id stays in `Session` and in the log.
+pub(super) fn short_session_id(id: &str) -> String {
+    let mut chars = id.chars();
+    let prefix: String = chars.by_ref().take(8).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
 /// One entry of the AI panel's transcript (see
 /// `crate::ai` for the protocol and client). The
 /// transcript is the panel's display record; the API
@@ -2355,6 +2371,12 @@ impl Model {
                         "path": self.path,
                         "language": self.outline.lang,
                     },
+                    // The current conversation title, when one
+                    // is established (e.g. logging enabled after
+                    // the first accepted question): null when
+                    // none is, never the filename presentation
+                    // fallback.
+                    "title": self.ai.session.title(),
                 }),
             );
             (secrets, record)
@@ -9665,28 +9687,47 @@ impl Model {
         };
         // Record the segments' column spans for the
         // mouse hit test: the title is
-        // " ask · <provider> · <model> …" on the
-        // border row (rect.y), starting at rect.x.
+        // " ask · <short-id> · <provider> · <model> …" on
+        // the border row (rect.y), starting at rect.x.
+        let short_id = short_session_id(self.ai.session.id());
         {
-            use unicode_width::UnicodeWidthStr as _;
             let prefix_w = " ask · ".width() as u16;
+            let id_w = short_id.width() as u16;
+            let provider_start = rect.x + prefix_w + id_w + " · ".width() as u16;
             let provider_w = provider_name.width() as u16;
-            let model_start = rect.x + prefix_w + provider_w + " · ".width() as u16;
-            self.ai.chip_provider_span = Some((rect.x + prefix_w, rect.x + prefix_w + provider_w));
+            let model_start = provider_start + provider_w + " · ".width() as u16;
+            self.ai.chip_provider_span = Some((provider_start, provider_start + provider_w));
             self.ai.chip_model_span = Some((
                 model_start,
                 model_start + model_name.width() as u16,
             ));
         }
-        let title = if self.ai.streaming() {
-            format!(
-                " ask · {provider_name} · {model_name} · streaming — Esc cancels "
-            )
+        // The native id leads the chrome so it stays visible
+        // at narrow widths (and before any inference, logging
+        // on or off); provider/model follow unchanged. The
+        // current title (or, before the first accepted
+        // question, the opened filename as a transient
+        // presentation label — never stored as the title) is
+        // appended only when the width leaves room for it.
+        let mut title =
+            format!(" ask · {short_id} · {provider_name} · {model_name}");
+        if self.ai.streaming() {
+            title.push_str(" · streaming — Esc cancels");
         } else if key_missing {
-            format!(" ask · {provider_name} · {model_name} · key not set ")
-        } else {
-            format!(" ask · {provider_name} · {model_name} ")
-        };
+            title.push_str(" · key not set");
+        }
+        let display_title = self
+            .ai
+            .session
+            .title()
+            .map(str::to_string)
+            .unwrap_or_else(|| self.ai_file_name());
+        let sep_w = " · ".width();
+        let room = (rect.width as usize).saturating_sub(title.width() + sep_w);
+        if !display_title.is_empty() && room >= 4 {
+            title.push_str(" · ");
+            title.push_str(&render::truncate_middle(&display_title, room));
+        }
         let mut border_style = Style::default().fg(ui.accent);
         if let Some(bg) = ui.chrome_background {
             border_style = border_style.bg(bg);

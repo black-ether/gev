@@ -5717,7 +5717,7 @@ fn attach_cli_logger(session: &mut Session, logging: &LogSetting) -> Option<Stri
             VERSION,
             key.is_some(),
             label,
-            serde_json::json!({"host": "gev-cli"}),
+            serde_json::json!({"host": "gev-cli", "title": session.title()}),
         );
         (vec![key], record)
     }) else {

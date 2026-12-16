@@ -415,6 +415,13 @@ struct Inner {
     session_need_rounds: u64,
     session_usage: UsageSums,
     session_end_written: bool,
+    /// The conversation title this log has recorded:
+    /// `None` = no title-bearing record yet, `Some(None)`
+    /// = explicitly recorded as cleared, `Some(Some(t))`
+    /// = recorded as `t`. Used to suppress redundant
+    /// `metadata_update` events (e.g. a title already in
+    /// `session_start`, or a reset when already cleared).
+    recorded_title: Option<Option<String>>,
 }
 
 /// The ask target as `turn_start` records it.
@@ -546,6 +553,7 @@ impl AiLogger {
                 session_need_rounds: 0,
                 session_usage: UsageSums::default(),
                 session_end_written: false,
+                recorded_title: None,
             }),
         }))
     }
@@ -689,10 +697,43 @@ impl AiLogger {
     /// Record the session's start: the gev version,
     /// the file under view, and the effective AI
     /// configuration (the caller assembles the fields;
-    /// the key is never among them).
+    /// the key is never among them). A `title` field,
+    /// when present, is the conversation title at log
+    /// start (string, or null when none is established)
+    /// and seeds the log's recorded-title state so a
+    /// later attach does not duplicate it.
     pub fn session_start(&self, fields: serde_json::Value) {
         let mut inner = self.inner.lock().unwrap();
+        if let Some(title) = fields.get("title") {
+            inner.recorded_title = Some(match title {
+                serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            });
+        }
         Self::write_event(&mut inner, &self.session_id, "session_start", fields);
+    }
+
+    /// Record a conversation-title change: `Some(title)`
+    /// on establishment/regeneration, `None` on an
+    /// explicit clear. The additive `metadata_update`
+    /// event carries `title` as a string or null, so a
+    /// sequential reader knows the current title without
+    /// reconstructing the conversation. When the log's
+    /// recorded title already equals the requested one
+    /// (for instance because `session_start` carried it),
+    /// no event is written.
+    pub fn metadata_update(&self, title: Option<&str>) {
+        let mut inner = self.inner.lock().unwrap();
+        let target = title.filter(|t| !t.is_empty()).map(str::to_string);
+        if inner.recorded_title.as_ref() == Some(&target) {
+            return;
+        }
+        let fields = match &target {
+            Some(title) => serde_json::json!({ "title": title }),
+            None => serde_json::json!({ "title": serde_json::Value::Null }),
+        };
+        Self::write_event(&mut inner, &self.session_id, "metadata_update", fields);
+        inner.recorded_title = Some(target);
     }
 
     /// Record a user turn's start: the question

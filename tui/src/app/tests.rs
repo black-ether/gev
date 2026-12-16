@@ -4520,6 +4520,7 @@ fn ai_logging_records_a_need_round_verbatim() {
         kinds,
         [
             "session_start",
+            "metadata_update",
             "turn_start",
             "request_start",
             "request_end",
@@ -4537,9 +4538,14 @@ fn ai_logging_records_a_need_round_verbatim() {
     assert_eq!(start["key_present"], false);
     assert_eq!(start["file"]["language"], "rust");
     assert_eq!(start["context_policy"], "full");
+    assert!(start["title"].is_null(), "no title at log start: {start}");
+    // The first accepted question establishes the title, logged
+    // before the turn it belongs to.
+    assert_eq!(events[1]["kind"], "metadata_update");
+    assert_eq!(events[1]["title"], "What does a do?");
     // turn_start: the original question, the target.
-    assert_eq!(events[1]["question"], "What does a do?");
-    assert_eq!(events[1]["target"]["kind"], "section");
+    assert_eq!(events[2]["question"], "What does a do?");
+    assert_eq!(events[2]["target"]["kind"], "section");
     // The logged request bodies are byte-identical
     // to what the stub received.
     let bodies = lock_unpoisoned(&bodies);
@@ -4548,12 +4554,12 @@ fn ai_logging_records_a_need_round_verbatim() {
         let sidecar =
             std::fs::read(session.join(format!("payloads/t1-r{rid}-request.json"))).unwrap();
         assert_eq!(sidecar, bodies[i], "request {rid} sidecar == wire bytes");
-        let ev = &events[2 + i * 3];
+        let ev = &events[3 + i * 3];
         assert_eq!(ev["bytes"], bodies[i].len());
         assert_eq!(ev["sha256"], ailog::sha256_hex(&bodies[i]));
     }
     // request_end: status, timings, verbatim usage.
-    let end1 = &events[3];
+    let end1 = &events[4];
     assert_eq!(end1["outcome"], "completed");
     assert_eq!(end1["status"], 200);
     assert!(end1["duration_ms"].is_number());
@@ -4570,7 +4576,7 @@ fn ai_logging_records_a_need_round_verbatim() {
     assert_eq!(resp1["need"], "NEED: lines 1-2");
     // The retrieval: the sidecar is exactly the
     // text appended to the conversation.
-    let ret = &events[4];
+    let ret = &events[5];
     assert_eq!(ret["need"]["kind"], "lines");
     assert_eq!(ret["need"]["argument"], "1-2");
     assert_eq!(ret["need"]["raw"], "NEED: lines 1-2");
@@ -4580,7 +4586,7 @@ fn ai_logging_records_a_need_round_verbatim() {
     assert_eq!(fetched, m.ai.session.history()[2].content, "retrieval sidecar == appended text");
     // turn_end aggregates equal the sums of the
     // two requests' usage.
-    let turn = &events[7];
+    let turn = &events[8];
     assert_eq!(turn["outcome"], "answered");
     assert_eq!(turn["requests"], 2);
     assert_eq!(turn["need_rounds"], 1);
@@ -4692,12 +4698,12 @@ fn ai_logging_records_a_cancelled_turn() {
     let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
     assert_eq!(
         kinds,
-        ["session_start", "turn_start", "request_start", "request_end", "turn_end"],
+        ["session_start", "metadata_update", "turn_start", "request_start", "request_end", "turn_end"],
         "a cancelled turn still closes its records"
     );
-    assert_eq!(events[3]["outcome"], "cancelled");
-    assert!(events[3]["time_to_first_token_ms"].is_number());
     assert_eq!(events[4]["outcome"], "cancelled");
+    assert!(events[4]["time_to_first_token_ms"].is_number());
+    assert_eq!(events[5]["outcome"], "cancelled");
     let resp: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(session.join("payloads/t1-r1-response.json")).unwrap(),
     )
@@ -13413,11 +13419,11 @@ fn ai_logging_cancel_claim_equals_the_transcript_partial() {
     let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
     assert_eq!(
         kinds,
-        ["session_start", "turn_start", "request_start", "request_end", "turn_end"],
+        ["session_start", "metadata_update", "turn_start", "request_start", "request_end", "turn_end"],
         "the claimed cancel still closes its records in order"
     );
-    assert_eq!(events[3]["outcome"], "cancelled");
     assert_eq!(events[4]["outcome"], "cancelled");
+    assert_eq!(events[5]["outcome"], "cancelled");
     let resp: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(session.join("payloads/t1-r1-response.json")).unwrap(),
     )
@@ -13651,12 +13657,13 @@ fn fetch_cap_exhaustion_turn_ends_cap_stopped_under_logging() {
     let session = only_session_dir(&log_dir);
     let events = read_log_events(&session);
     let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
-    let mut expected = vec!["session_start", "turn_start"];
+    let mut expected = vec!["session_start", "metadata_update", "turn_start"];
     for _ in 0..4 {
         expected.extend(["request_start", "request_end", "retrieval"]);
     }
     expected.extend(["request_start", "request_end", "request_start", "request_end", "turn_end"]);
     assert_eq!(kinds, expected, "four retrievals across six requests, in order");
+    assert_eq!(events[1]["title"], "What does a do?");
     let turn = events.last().unwrap();
     assert_eq!(turn["outcome"], "cap_stopped");
     assert_eq!(turn["requests"], 6);
@@ -18238,4 +18245,85 @@ fn c33a_registry_resolves_and_dispatches_view_edit_and_ask_actions() {
     );
     press(&mut m, KeyCode::Esc);
     assert!(!m.ai.open);
+}
+
+// ---- L4.3b.1: editor session identity/title presentation ----
+
+#[test]
+fn ai_panel_chrome_shows_short_native_session_id_before_inference_and_at_narrow_width() {
+    // No request is sent: the native identity must already be visible in
+    // the panel chrome, with logging off and before the first inference.
+    let mut m = two_root_model();
+    open_ai(&mut m, "http://127.0.0.1:9");
+    assert!(m.ai.session.logger().is_none(), "logging is off in this fixture");
+    let id = m.ai.session.id().to_string();
+    let short = crate::app::ai_panel::short_session_id(&id);
+    assert_eq!(
+        short,
+        format!("{}…", &id[..8]),
+        "deterministic abbreviation: first 8 chars plus ellipsis"
+    );
+    assert_eq!(m.ai.session.title(), None);
+
+    let lines = draw_text(&mut m, 80, 24);
+    let title_row = lines
+        .iter()
+        .find(|l| l.contains(" ask · "))
+        .expect("panel chrome is drawn");
+    assert!(title_row.contains(&short), "short native id in chrome: {title_row:?}");
+    assert!(title_row.contains("stub"), "provider preserved: {title_row:?}");
+    assert!(title_row.contains("stub/model"), "model preserved: {title_row:?}");
+    assert!(
+        title_row.contains("two.rs"),
+        "opened filename is the transient pre-question label: {title_row:?}"
+    );
+    assert_eq!(m.ai.session.title(), None, "filename fallback is never stored as title");
+
+    // Narrow terminal: the native id stays visible, the title label is
+    // simply omitted for lack of room, and the panel height is unchanged.
+    let lines = draw_text(&mut m, 20, 10);
+    let title_row = lines
+        .iter()
+        .find(|l| l.contains(" ask · "))
+        .expect("panel chrome is drawn at narrow width");
+    assert!(title_row.contains(&short), "short native id survives narrow width: {title_row:?}");
+    let outer = m.ai.outer_rect.expect("panel outer rect");
+    assert_eq!(outer.height as usize, m.panel_rows(), "panel height unchanged");
+}
+
+#[test]
+fn ai_panel_shows_accepted_question_title_and_clears_it_on_reset() {
+    let url = ai_stub(vec![ai_sse(&["Answer."])]);
+    let mut m = two_root_model();
+    open_ai(&mut m, &url);
+    assert!(m.ai.session.logger().is_none(), "logging off: title still tracked");
+    let id = m.ai.session.id().to_string();
+    let short = crate::app::ai_panel::short_session_id(&id);
+    m.ai.input = "What does a do?".to_string();
+    m.ai.input_cursor = m.ai.input.chars().count();
+    press(&mut m, KeyCode::Enter);
+    ai_wait_idle(&mut m);
+    assert_eq!(m.ai.session.title(), Some("What does a do?"));
+    let lines = draw_text(&mut m, 80, 24);
+    let title_row = lines
+        .iter()
+        .find(|l| l.contains(" ask · "))
+        .expect("panel chrome is drawn");
+    assert!(title_row.contains(&short), "native id visible: {title_row:?}");
+    assert!(title_row.contains("What does a do?"), "title visible: {title_row:?}");
+    assert!(title_row.contains("stub") && title_row.contains("stub/model"));
+
+    // A conversation reset clears the title (id preserved): chrome falls
+    // back to the filename presentation label, not the stale title.
+    m.reset_ai_conversation();
+    assert_eq!(m.ai.session.id(), id, "native id preserved across reset");
+    assert_eq!(m.ai.session.title(), None, "reset clears the title");
+    let lines = draw_text(&mut m, 80, 24);
+    let title_row = lines
+        .iter()
+        .find(|l| l.contains(" ask · "))
+        .expect("panel chrome is drawn after reset");
+    assert!(title_row.contains(&short));
+    assert!(!title_row.contains("What does a do?"), "stale title removed: {title_row:?}");
+    assert!(title_row.contains("two.rs"), "filename fallback returns: {title_row:?}");
 }
