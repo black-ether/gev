@@ -102,3 +102,20 @@ Adjustments in the moved text, all mechanical:
 - `provider_block`, `append_attempt_from_result`, `AuthMethod::parse` → `pub(super)`:
   the test module and provider_write now name them across a module boundary.
 
+### Stage 2 — credentials.rs, transport.rs, models.rs
+
+The remaining production code left client.rs. All six module files are byte-identical
+to their HEAD ranges after reversing the preambles and the documented adjustments
+(708 + 783 + 428 lines this stage). `cargo check --all-targets` clean; warnings are
+still the five pre-existing ones in ailog.rs/profile.rs.
+
+client.rs is now the crate doc, six `mod`/`pub use` pairs and the inline test module
+(4,984 lines). The test module carries its own `AtomicBool` and `Duration` imports
+now that the parent no longer has a `use` block to hand them over (`Arc` already
+comes from the test module's own mid-module import block).
+
+Imports the extracted modules needed: config takes none; protocol and credentials
+take `config` types only; provider_write adds `std::time::Duration` and
+`crate::persist`; transport adds the synchronization/std names, `config` and
+`protocol`; models adds `config`, `protocol` and transport's two error-text helpers.
+
