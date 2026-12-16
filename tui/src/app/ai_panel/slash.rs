@@ -4,9 +4,9 @@
 //! key dispatch.
 
 use super::*;
+
+use super::providers::{test_arm_essential, test_arm_pinned};
 use super::settings::SettingId;
-use super::providers::test_arm_essential;
-use super::providers::test_arm_pinned;
 
 impl Model {
     /// Whether the input is command-shaped (C3.1):

@@ -6,8 +6,8 @@
 
 use super::*;
 
-use super::proposal::EDIT_PROTOCOL_NOTE;
 use super::config::key_setup_hint;
+use super::proposal::EDIT_PROTOCOL_NOTE;
 
 /// The section at an index path into a section tree.
 pub(super) fn section_at<'a>(sections: &'a [Section], path: &[usize]) -> Option<&'a Section> {

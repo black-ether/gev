@@ -5,6 +5,8 @@
 
 use super::*;
 
+use super::draw::{rendered_area_text, squash_ws};
+
 /// One row of the inline settings view (C3.2):
 /// a setting with an existing supported operation
 /// behind it (see the task file's Checkpoint B

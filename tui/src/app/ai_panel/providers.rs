@@ -5,10 +5,10 @@
 //! its state.
 
 use super::*;
-use super::selectors::DropMode;
 
-use super::config::PendingSelect;
-use super::config::key_setup_hint;
+use super::config::{PendingSelect, key_setup_hint};
+use super::draw::{rendered_area_text, squash_ws};
+use super::selectors::DropMode;
 
 /// What the provider form is doing (A6g step 4):
 /// adding a new provider, or editing the named

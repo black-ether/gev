@@ -5,10 +5,8 @@
 
 use super::*;
 
-use super::config::PendingSelect;
-use super::config::key_setup_hint;
-use super::providers::PROVIDER_PRESETS;
-use super::providers::test_arm_pinned;
+use super::config::{PendingSelect, key_setup_hint};
+use super::providers::{PROVIDER_PRESETS, test_arm_pinned};
 
 /// Which list the switcher dropdown is showing
 /// (follow-up 4, Jojo: "make add provider a drop
