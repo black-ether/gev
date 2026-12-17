@@ -244,7 +244,11 @@ pub(super) fn attach_cli_logger(session: &mut Session, logging: &LogSetting) -> 
     }) else {
         return Some(format!("gev: --log: the log directory {label} could not be created — asking without logging"));
     };
-    session.attach_logger(logger);
+    if let Err(refusal) = session.attach_logger(logger) {
+        return Some(format!(
+            "gev: --log: the research logger could not be attached ({refusal}) — asking without logging"
+        ));
+    }
     None
 }
 

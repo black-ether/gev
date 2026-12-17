@@ -71,7 +71,12 @@ impl Model {
         }) else {
             return;
         };
-        self.ai.session.attach_logger(logger);
+        let attached = self.ai.session.attach_logger(logger);
+        if let Err(refusal) = attached {
+            self.ai_notice(format!(
+                "the research logger could not be attached: {refusal}"
+            ));
+        }
     }
 
     /// Push a panel-level notice and stick the

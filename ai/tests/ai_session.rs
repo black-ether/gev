@@ -455,7 +455,7 @@ fn session_drives_a_need_conversation_without_a_panel() {
         "key_present": false,
     }));
     let session_dir = logger.session_dir().to_path_buf();
-    session.attach_logger(logger);
+    session.attach_logger(logger).expect("idle session accepts logger");
 
     let doc = fixture_doc();
     let question = "What does alpha do, and where is needle set?";
@@ -1000,7 +1000,7 @@ fn a8g_logger_redacts_the_key_from_events_and_payloads() {
 
     let mut session = Session::new();
     session.set_config(cfg.clone());
-    session.attach_logger(logger);
+    session.attach_logger(logger).expect("idle session accepts logger");
     let doc = fixture_doc();
     // The canary rides the question itself, as a
     // pasted key would: the payload and the
@@ -1101,7 +1101,7 @@ fn cancel_after_headers_claims_real_status_and_usage() {
     let logger = AiLogger::create(&log_base).expect("the log session creates");
     logger.session_start(serde_json::json!({"host": "g7-test"}));
     let session_dir = logger.session_dir().to_path_buf();
-    session.attach_logger(logger);
+    session.attach_logger(logger).expect("idle session accepts logger");
     let doc = EmptyDoc::new();
     let question = "What does alpha do?";
     let outcome = session.send(question, pending(&session, &cfg, question), &document_target());
@@ -1394,7 +1394,7 @@ fn c2_disabled_turn_log_classifies_need_text_as_syntactic() {
     let session_dir = logger.session_dir().to_path_buf();
     let mut session = Session::new();
     session.set_config(cfg.clone());
-    session.attach_logger(logger);
+    session.attach_logger(logger).expect("idle session accepts logger");
     let doc = fixture_doc();
     let question = "What does alpha do?";
     let outcome = session.send(question, pending(&session, &cfg, question), &document_target());
@@ -1560,7 +1560,7 @@ fn session_title_is_derived_once_logged_in_order_and_preserved_across_reset() {
         "title": session.title(),
     }));
     let session_dir = logger.session_dir().to_path_buf();
-    session.attach_logger(logger);
+    session.attach_logger(logger).expect("idle session accepts logger");
     assert_eq!(session.title(), None, "no title before the first accepted question");
     assert_eq!(session.id(), native_id, "native identity intact");
 
@@ -1676,7 +1676,7 @@ fn rejected_and_cap_warned_submissions_do_not_establish_a_title() {
     let logger = AiLogger::create_with_id(&log_base, session.id()).expect("logger creates");
     logger.session_start(serde_json::json!({"host": "title-rejected", "title": null}));
     let session_dir = logger.session_dir().to_path_buf();
-    session.attach_logger(logger);
+    session.attach_logger(logger).expect("idle session accepts logger");
     let doc = EmptyDoc::new();
 
     // A refused submission (no model) never commits and never titles.
@@ -1764,7 +1764,7 @@ fn late_recording_includes_the_current_title_without_redundant_updates() {
         "title": session.title(),
     }));
     let session_dir = logger.session_dir().to_path_buf();
-    session.attach_logger(logger);
+    session.attach_logger(logger).expect("idle session accepts logger");
     let q2 = "Question after logging starts";
     assert_eq!(
         session.send(q2, pending(&session, &cfg, q2), &document_target()),

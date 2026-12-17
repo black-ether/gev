@@ -413,7 +413,7 @@ fn stored_provider_runs_the_full_path_in_a_second_host() {
         "auth": "stored",
     }));
     let session_dir = logger.session_dir().to_path_buf();
-    session.attach_logger(logger);
+    session.attach_logger(logger).expect("idle session accepts logger");
 
     // The question carries the secret verbatim:
     // if registration preceded the turn's first
@@ -535,7 +535,7 @@ fn stored_resolution_reads_the_store_once_and_redacts_that_value() {
     let logger = AiLogger::create(&tmp.0.join("logs")).expect("the log session creates");
     logger.session_start(serde_json::json!({"host": "e4-test-once"}));
     let session_dir = logger.session_dir().to_path_buf();
-    session.attach_logger(logger);
+    session.attach_logger(logger).expect("idle session accepts logger");
 
     let doc = EmptyDoc;
     let question = "Which key is yours?";

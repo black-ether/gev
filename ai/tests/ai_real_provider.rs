@@ -353,7 +353,7 @@ fn stage(
         "auth": "stored",
     }));
     let session_dir = logger.session_dir().to_path_buf();
-    session.attach_logger(logger);
+    session.attach_logger(logger).expect("idle session accepts logger");
     (session, cfg, session_dir)
 }
 

@@ -140,6 +140,34 @@ pub enum Refusal {
     SelectedProviderRejected,
 }
 
+/// Why `Session::attach_logger` refused: attaching or replacing the
+/// research logger is an idle-Session configuration operation, never
+/// a live-execution operation. A refusal mutates nothing — the
+/// current logger, the shared secret-set identity, a pending request
+/// and execution ownership all stay as they were.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoggerAttachRefusal {
+    /// A provider turn is active (inference or turn processing).
+    TurnActive,
+    /// A shell execution approval request is pending.
+    ApprovalPending,
+    /// A live shell execution is in progress.
+    ExecutionActive,
+    /// An execution transferred to custody or its cleanup is unresolved.
+    CustodyOutstanding,
+}
+
+impl std::fmt::Display for LoggerAttachRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::TurnActive => "a turn is active",
+            Self::ApprovalPending => "an execution approval is pending",
+            Self::ExecutionActive => "a shell execution is live",
+            Self::CustodyOutstanding => "transferred execution custody or cleanup is unresolved",
+        })
+    }
+}
+
 /// Map a non-key resolution outcome to the send
 /// refusal it is (the A6d classes, extended by
 /// E4's stored outcomes). `Key` and `NoKey` never
@@ -920,7 +948,21 @@ impl Session {
     /// `session_start` before handing it over; every
     /// later log call is made from in here or by the
     /// request worker).
-    pub fn attach_logger(&mut self, log: Arc<AiLogger>) {
+    ///
+    /// Attaching or replacing the logger is an
+    /// idle-Session configuration operation: while a
+    /// turn is active, an approval is pending, a
+    /// shell execution is live or its transferred
+    /// custody/cleanup is outstanding, this returns
+    /// `Err` and mutates nothing — the current logger,
+    /// the shared secret-set identity, the pending
+    /// request and execution ownership stay untouched.
+    /// On success, previously registered Session
+    /// secrets join the logger's shared secret set.
+    pub fn attach_logger(&mut self, log: Arc<AiLogger>) -> Result<(), LoggerAttachRefusal> {
+        if let Some(refusal) = self.logger_attach_refusal() {
+            return Err(refusal);
+        }
         // Share one registered-secret set between the logger and
         // the Session: host registrations on the logger protect
         // model-facing observations too, and Session registrations
@@ -932,6 +974,34 @@ impl Session {
             log.metadata_update(Some(title));
         }
         self.log = Some(log);
+        Ok(())
+    }
+
+    /// The outstanding activity that makes logger
+    /// attachment/replacement a refused configuration
+    /// change, if any. Ordered so the most specific
+    /// lifecycle state is reported: pending approval,
+    /// live execution, transferred custody, then the
+    /// active turn (provider inference / turn processing).
+    fn logger_attach_refusal(&self) -> Option<LoggerAttachRefusal> {
+        if self.pending_approval.is_some() {
+            return Some(LoggerAttachRefusal::ApprovalPending);
+        }
+        if self.exec_handle.is_some() || self.exec_result_rx.is_some() {
+            return Some(LoggerAttachRefusal::ExecutionActive);
+        }
+        if self
+            .custody
+            .as_ref()
+            .map(CustodyWatch::outstanding)
+            .unwrap_or(false)
+        {
+            return Some(LoggerAttachRefusal::CustodyOutstanding);
+        }
+        if self.active_turn.is_some() || self.rx.is_some() {
+            return Some(LoggerAttachRefusal::TurnActive);
+        }
+        None
     }
 
     /// Register a credential value for scrubbing from model-facing
