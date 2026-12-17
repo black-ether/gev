@@ -5,9 +5,9 @@
 - Outcome: done locally; SE2a.1 Unix supervision foundation committed. The complete Unix executor is not accepted.
 - Agent: pi (DeepSeek-V4.1-Flash-1214)
 - Started: 2026-12-18 01:15:02 +0800
-- Completed: 2026-12-18 02:32:00 +0800
+- Completed: 2026-12-18 02:33:02 +0800
 - Base revision: `58d509850c0723bdfd28b75bdbeba5a1a21c49ba` (`shell-execution`; accepted SE1 `417337ad2e0ef5f2d8d20b71d6b0830d10c6e361` and SE1-F `64d5ddd85a09c210deaf1c73a4e54e9a22357806` are ancestors; working tree clean before edits except the new task record).
-- Implementation revision: pending implementation commit (recorded in the follow-up docs commit).
+- Implementation revision: `3cadcc52b436efcc830211e358f9e0dbc4f3265d`.
 - Production diff:
   - `ai/src/exec/unix.rs`: new Unix-only (`cfg(unix)`) supervision foundation with `UnixProcessSpec` and `execute_process`: explicit executable/argv/cwd/env, `fork` + async-signal-safe child `setsid`/stdio/`chdir`/`execve`, stdin EOF pipe, merged nonblocking stdout/stderr pipe, spawn handshake error pipe, monotonic deadline, `waitid(..., WNOWAIT)` leader observation, owned-group liveness enumeration, TERM -> 2 s grace -> KILL cleanup, nonblocking bounded-poll output draining and bounded final drain; output goes only to a caller callback and `ExecResult::output` remains the empty excerpt.
   - `ai/src/exec/mod.rs`: declares `#[cfg(unix)] pub mod unix;` and updates the module overview to distinguish SE1's mock from this unwired foundation.
@@ -31,7 +31,7 @@
   - Native Linux release builds (`cargo build --release --locked` for root, `cli/Cargo.toml`, `tui/Cargo.toml`) exit 0; `cargo tree -p gev-ai` forbidden-crate boundary check exit 0.
   - Coverage: successful execution/Exited(0)/Exited(7)/Signalled, exact env/cwd/stdin EOF/merged stderr, invalid executable/cwd, pre-spawn cancellation, runtime cancellation (process observed running), timeout, silent long run, closed-pipe background descendant, pipe-retaining descendant, TERM-ignoring descendant, stopped descendant, timeout/cancel descendant cleanup, output saturation 8 MiB without deadlock with bounded consumer, escaped setsid process retaining pipe returns bounded with independent fixture cleanup, repeated descriptor/thread baseline test. Platform probes are separate and cover the Linux mechanisms above + macOS-equivalent assertions.
 - Resource reclamation measurements: repeated-execution test (12 iterations each success + spawn failure + timeout + pre-cancel, separate process) returned descriptors `4 -> 4` and threads `2 -> 2` (`SE2a.1 reclamation: fds before=4 after=4; threads before=2 after=2`, final run); escaped pipe holder returned within the 100 ms final-drain bound without a reader thread. Linux WSL release binary sizes (same commands/platform that CI uses, baseline measured before edits): rrg `44,469,064 -> 44,469,064` (`0`), gev `13,306,592 -> 13,318,440` (`+11,848`, `+0.089%`), gev-editor `55,966,800 -> 55,981,976` (`+15,176`, `+0.027%`).
-- CI reference: pending submission after the implementation commit.
+- CI reference: run `50127292600` (workflow `test`) at `3cadcc52b436efcc830211e358f9e0dbc4f3265d` — submitted/queued, not polled (https://github.com/black-ether/gev/actions/runs/50127292600).
 - Unverified platform behavior: macOS probes/compilation and macOS group-enumeration behavior (`proc_listpgrppids` + `proc_pidinfo(PROC_PIDTBSDINFO)`) are not locally runnable and remain unverified until CI runs on macos-15/macos-15-intel; Linux results are not claimed for macOS. CI status is not polled.
 - Left over / remaining work: SE2a.2 shell discovery/shell-specific transport and wrapping explicit `UnixProcessSpec` in the shell invocation contract; SE2a.3 integration of the accepted `BoundedCollector`/redaction/progress snapshots and `ExecResult` output accounting + `ShellExecutor`/Session wiring, then full Unix executor acceptance. macOS CI status pending (not polled). No Windows executor, Session lifecycle, collector/redaction redesign, shell capability, CLI/editor/daemon enablement, protocol, or spill work.
 
@@ -285,8 +285,8 @@ Stop after SE2a.1.
 - [x] Focused Linux tests + affected AI regressions
 - [x] All four packages compile individually
 - [x] Windows compilation unaffected
-- [ ] Submit CI for macOS and Linux, record run reference
-- [ ] Commit and archive task record with report
+- [x] Submit CI for macOS and Linux, record run reference
+- [x] Commit and archive task record with report
 
 ## Plan / log
 
