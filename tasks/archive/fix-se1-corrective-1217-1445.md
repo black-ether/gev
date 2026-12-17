@@ -23,7 +23,9 @@
   - `cargo check --workspace --all-targets`: exit 0.
   - Clippy comparison vs established Windows baseline: `gev-ai (lib)` 33 → 32 warnings; `gev-ai (lib test)` 39 → 37; integration `se1_shell` 1 → 0; zero new diagnostics; 30 inherited diagnostics untouched (context/profile/config/etc. remain).
   - `git diff --stat` vs baseline: 7 modified files (+2134/−285) + 2 new test files; no `Cargo.toml`/`Cargo.lock`, no new dependencies, no `std::process` in `ai/src/exec/` or SE1 Session changes, no production subprocess execution.
-- Left over: CI reference pending push (submitted, not polled); original Hana probe files unavailable; non-blocking disposition register below keeps deferred items explicit.
+- Idle docs-only tail (branch tip after tested code commit) has no production change.
+- CI reference: run `49994842866` at `1bf1198e44db62358576ce4713f586286e6c109f` — queued/submitted, not polled (https://github.com/black-ether/gev/actions/runs/49994842866).
+- Left over: CI final status pending (submitted, not polled); original Hana probe files unavailable; non-blocking disposition register below keeps deferred items explicit.
 - Disposition register (other non-blocking findings from `SE1-EVALUATION-HANA.md` §6/§8):
   - Clippy 3 SE1 warnings: fixed; inherited diagnostics untouched.
   - A-N1 cancel on pending id: fixed (defined semantics + test).
