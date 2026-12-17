@@ -314,14 +314,14 @@ pub struct SelectionBlock {
     pub reason: String,
 }
 
-/// The typed capability configuration (C2): the
+/// The typed capability configuration (C2/SE1): the
 /// behavioral toggles a named profile controls,
 /// shared through gev-ai so every host enforces the
-/// same resolved values. Exactly one capability is
-/// implemented — `need`, the NEED retrieval protocol.
-/// There are no placeholder fields: a new capability
-/// joins this struct when it is implemented, not
-/// before.
+/// same resolved values. `need` is the NEED retrieval
+/// protocol; `shell` is the shell-execution request
+/// capability. There are no placeholder fields: a new
+/// capability joins this struct when it is implemented,
+/// not before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capabilities {
     /// The NEED retrieval protocol is active: a model
@@ -329,14 +329,24 @@ pub struct Capabilities {
     /// the Session engine executes. When false, such a
     /// reply is ordinary response text.
     pub need: bool,
+    /// The shell-execution request protocol is active:
+    /// a model reply containing the SHELL grammar is an
+    /// execution request (subject to host approval and
+    /// an attached executor). Disabled by default —
+    /// deliberately asymmetric with `need`: shell
+    /// executes, NEED only reads.
+    pub shell: bool,
 }
 
 impl Default for Capabilities {
-    /// The legacy behavior: NEED enabled. The built-in
-    /// default profile and every profile that omits
-    /// the setting resolve to this.
+    /// The legacy behavior: NEED enabled, shell disabled.
+    /// The built-in default profile and every profile that
+    /// omits the settings resolve to this.
     fn default() -> Self {
-        Capabilities { need: true }
+        Capabilities {
+            need: true,
+            shell: false,
+        }
     }
 }
 

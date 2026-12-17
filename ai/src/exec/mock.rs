@@ -1,0 +1,270 @@
+//! Scriptable mock executor (SE1, test-gated).
+//!
+//! Never touches a process. It owns no reader and no child
+//! handles; its cleanup reporting is always
+//! `CleanupStatus::Complete` for that reason (A9.1's return
+//! obligation is honoured trivially).
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::{
+    CleanupStatus, ExecControl, ExecOutcome, ExecResult, ExecutionSink, OutputExcerpt,
+    OutputSnapshot, PreparedExecRequest, ShellExecutor,
+};
+
+#[derive(Default)]
+struct MockInner {
+    scripted: Mutex<VecDeque<ExecResult>>,
+    progress: Mutex<Vec<OutputSnapshot>>,
+    calls: AtomicUsize,
+    requests: Mutex<Vec<PreparedExecRequest>>,
+    controls: Mutex<Vec<ExecControl>>,
+    blocking: AtomicBool,
+    cancelled_at_entry: AtomicUsize,
+}
+
+/// A cloneable mock executor; clones share all state so a test
+/// keeps a handle while the Session holds the trait object.
+#[derive(Clone, Default)]
+pub struct MockExecutor {
+    inner: Arc<MockInner>,
+}
+
+impl MockExecutor {
+    pub fn new() -> MockExecutor {
+        MockExecutor::default()
+    }
+
+    /// Script one canned terminal result. The execution ID and
+    /// the clamp flag are filled from the request at call time.
+    pub fn script_result(&self, result: ExecResult) {
+        self.inner
+            .scripted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(result);
+    }
+
+    /// Script a canned terminal outcome with empty output and
+    /// complete cleanup.
+    pub fn script_outcome(&self, outcome: ExecOutcome) {
+        self.script_result(ExecResult::new(super::ExecutionId(0), outcome));
+    }
+
+    /// Script a terminal result carrying output and cleanup facts.
+    pub fn script_result_with(
+        &self,
+        outcome: ExecOutcome,
+        output: OutputExcerpt,
+        cleanup: CleanupStatus,
+        redactions: usize,
+    ) {
+        let mut result = ExecResult::new(super::ExecutionId(0), outcome);
+        result.output = output;
+        result.cleanup = cleanup;
+        result.redactions = redactions;
+        self.script_result(result);
+    }
+
+    /// Script a progress snapshot emitted through the owned sink.
+    pub fn script_progress(&self, snapshot: OutputSnapshot) {
+        self.inner
+            .progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(snapshot);
+    }
+
+    /// Block inside `execute` until the execution control is
+    /// cancelled (for cancellation and custody-transfer tests).
+    pub fn blocking_until_cancelled(self) -> MockExecutor {
+        self.inner.blocking.store(true, Ordering::SeqCst);
+        self
+    }
+
+    pub fn set_blocking_until_cancelled(&self) {
+        self.inner.blocking.store(true, Ordering::SeqCst);
+    }
+
+    /// Number of `execute` calls entered so far.
+    pub fn calls(&self) -> usize {
+        self.inner.calls.load(Ordering::SeqCst)
+    }
+
+    /// Every request the mock received, in call order.
+    pub fn requests(&self) -> Vec<PreparedExecRequest> {
+        self.inner
+            .requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Every execution control the mock observed, in call order.
+    pub fn controls(&self) -> Vec<ExecControl> {
+        self.inner
+            .controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// How many calls entered with the control already cancelled.
+    pub fn cancelled_at_entry(&self) -> usize {
+        self.inner.cancelled_at_entry.load(Ordering::SeqCst)
+    }
+
+    /// The mock's cleanup statement: it owns no reader.
+    pub const OWNS_NO_READER: &'static str =
+        "mock executor owns no reader; cleanup Complete means nothing was left unreclaimed";
+}
+
+impl ShellExecutor for MockExecutor {
+    fn execute(
+        &self,
+        req: PreparedExecRequest,
+        control: ExecControl,
+        sink: Arc<dyn ExecutionSink>,
+    ) -> ExecResult {
+        self.inner.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(req.clone());
+        self.inner
+            .controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(control.clone());
+
+        let snapshots = self
+            .inner
+            .progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for snapshot in &snapshots {
+            sink.progress(snapshot);
+        }
+
+        let start = Instant::now();
+        if control.is_cancelled() {
+            self.inner
+                .cancelled_at_entry
+                .fetch_add(1, Ordering::SeqCst);
+            let mut result = ExecResult::new(req.execution_id, ExecOutcome::Cancelled);
+            result.duration = start.elapsed();
+            result.timeout_clamped = req.timeout_clamped;
+            return result;
+        }
+
+        if self.inner.blocking.load(Ordering::SeqCst) {
+            while !control.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut result = ExecResult::new(req.execution_id, ExecOutcome::Cancelled);
+            result.duration = start.elapsed();
+            result.timeout_clamped = req.timeout_clamped;
+            return result;
+        }
+
+        let canned = self
+            .inner
+            .scripted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front();
+        let mut result = canned.unwrap_or_else(|| {
+            ExecResult::new(req.execution_id, ExecOutcome::Exited(0))
+        });
+        result.execution_id = req.execution_id;
+        result.timeout_clamped = req.timeout_clamped;
+        if result.duration.is_zero() {
+            result.duration = start.elapsed();
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{exec::ExecDialect, exec::ResolvedShell};
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    fn request(id: u64) -> PreparedExecRequest {
+        PreparedExecRequest {
+            execution_id: super::super::ExecutionId(id),
+            command: "echo hi".to_string(),
+            shell: ResolvedShell {
+                dialect: ExecDialect::Bash,
+                executable: PathBuf::from("/bin/bash"),
+            },
+            cwd: PathBuf::from("/tmp"),
+            env: Vec::<(OsString, OsString)>::new(),
+            timeout: Duration::from_secs(120),
+            timeout_clamped: false,
+            output_limits: super::super::OutputLimits::default(),
+        }
+    }
+
+    #[test]
+    fn canned_results_calls_and_progress_are_observable() {
+        let mock = MockExecutor::new();
+        mock.script_outcome(ExecOutcome::Exited(7));
+        mock.script_progress(OutputSnapshot {
+            text: "working".to_string(),
+            observed_bytes: 7,
+            observed_lines: 1,
+            truncated: false,
+        });
+        let result = mock.execute(
+            request(11),
+            ExecControl::new(),
+            Arc::new(super::super::NullSink),
+        );
+        assert_eq!(result.execution_id, super::super::ExecutionId(11));
+        assert_eq!(result.outcome, ExecOutcome::Exited(7));
+        assert_eq!(result.cleanup, CleanupStatus::Complete);
+        assert_eq!(mock.calls(), 1);
+        assert_eq!(mock.requests()[0].command, "echo hi");
+        assert_eq!(mock.controls().len(), 1);
+    }
+
+    #[test]
+    fn pre_cancelled_control_returns_cancelled_at_entry() {
+        let mock = MockExecutor::new();
+        mock.script_outcome(ExecOutcome::Exited(0));
+        let control = ExecControl::new();
+        control.cancel();
+        let result = mock.execute(request(3), control, Arc::new(super::super::NullSink));
+        assert_eq!(result.outcome, ExecOutcome::Cancelled);
+        assert_eq!(mock.cancelled_at_entry(), 1);
+        assert_eq!(mock.calls(), 1);
+    }
+
+    #[test]
+    fn blocking_mode_wakes_on_cancellation() {
+        let mock = MockExecutor::new().blocking_until_cancelled();
+        let control = ExecControl::new();
+        let c2 = control.clone();
+        let handle = std::thread::spawn({
+            let mock = mock.clone();
+            move || mock.execute(request(4), c2, Arc::new(super::super::NullSink))
+        });
+        // Wait until the call is observed, then cancel.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while mock.calls() == 0 {
+            assert!(Instant::now() < deadline, "mock never entered execute");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        control.cancel();
+        let result = handle.join().unwrap();
+        assert_eq!(result.outcome, ExecOutcome::Cancelled);
+    }
+}

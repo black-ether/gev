@@ -1,0 +1,1056 @@
+//! The shared, replaceable shell-execution contract (SE1).
+//!
+//! This module owns the pinned contract types, the
+//! [`ShellExecutor`] / [`ExecutionSink`] traits, the strict
+//! SHELL request grammar and the worker-custody helper,
+//! and the J-1 child-environment policy. It contains no
+//! production subprocess code: the only implementation in
+//! SE1 is the test-gated mock (`mock`), and hosts attach an
+//! executor through `Session::attach_executor`.
+
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::ailog::{
+    AiLogger, ExecutionAttemptRecord, ExecutionEndRecord, ExecutionStartRecord,
+};
+
+pub mod collector;
+#[cfg(any(test, feature = "test-support"))]
+pub mod mock;
+
+/// Identity: Session-minted per-session sequence (the
+/// `log_ret_seq` precedent), bound at minting to the completed
+/// provider response that produced the request (A10). Never an
+/// OS PID, never derived from command text.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct ExecutionId(pub u64);
+
+/// The execution-only shell dialect. Deliberately not
+/// `cli::ShellDialect` (which is generation-only and private to
+/// the CLI binary).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum ExecDialect {
+    Bash,
+    Sh,
+    PowerShell7,
+}
+
+impl ExecDialect {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExecDialect::Bash => "bash",
+            ExecDialect::Sh => "sh",
+            ExecDialect::PowerShell7 => "powershell7",
+        }
+    }
+}
+
+/// The pinned shell resolution: dialect + absolute executable
+/// only; transport and invocation profile are executor internals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedShell {
+    pub dialect: ExecDialect,
+    pub executable: PathBuf,
+}
+
+/// Model-facing output bounds: 2,000 lines or 50 KiB, whichever
+/// first; 25% head / 75% tail (B5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputLimits {
+    pub max_lines: usize,
+    pub max_bytes: usize,
+}
+
+impl Default for OutputLimits {
+    fn default() -> Self {
+        OutputLimits {
+            max_lines: 2_000,
+            max_bytes: 50 * 1024,
+        }
+    }
+}
+
+impl OutputLimits {
+    /// Head share of the retention budget: 25%.
+    pub fn head_bytes(&self) -> usize {
+        self.max_bytes / 4
+    }
+
+    /// Tail share of the retention budget: 75%.
+    pub fn tail_bytes(&self) -> usize {
+        self.max_bytes - self.head_bytes()
+    }
+
+    /// Head line share: 25%.
+    pub fn head_lines(&self) -> usize {
+        self.max_lines / 4
+    }
+
+    /// Tail line share: 75%.
+    pub fn tail_lines(&self) -> usize {
+        self.max_lines - self.head_lines()
+    }
+}
+
+/// Whether the bounded collector saw the whole output or had to
+/// retain a head+tail window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureStatus {
+    Complete,
+    Truncated,
+}
+
+impl CaptureStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CaptureStatus::Complete => "complete",
+            CaptureStatus::Truncated => "truncated",
+        }
+    }
+}
+
+/// The bounded excerpt of a command's merged output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputExcerpt {
+    /// Retained, decoded and control-sanitised text (head+tail
+    /// when truncated).
+    pub text: String,
+    /// Raw byte count observed from the stream.
+    pub observed_bytes: usize,
+    /// UTF-8 byte count of `text`.
+    pub retained_bytes: usize,
+    /// Bytes not retained in the excerpt (saturating).
+    pub omitted_bytes: usize,
+    /// Line count of the observed sanitised stream.
+    pub observed_lines: usize,
+    /// Line count of `text`.
+    pub retained_lines: usize,
+    /// Lines not retained in the excerpt (saturating).
+    pub omitted_lines: usize,
+    /// Whether a retention bound forced head+tail truncation.
+    pub capture: CaptureStatus,
+}
+
+impl OutputExcerpt {
+    pub fn empty() -> OutputExcerpt {
+        OutputExcerpt {
+            text: String::new(),
+            observed_bytes: 0,
+            retained_bytes: 0,
+            omitted_bytes: 0,
+            observed_lines: 0,
+            retained_lines: 0,
+            omitted_lines: 0,
+            capture: CaptureStatus::Complete,
+        }
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.capture == CaptureStatus::Truncated
+    }
+}
+
+/// The complete child environment (credential exclusions applied
+/// last) and effective settings preparation pinned before
+/// approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedExecRequest {
+    pub execution_id: ExecutionId,
+    pub command: String,
+    pub shell: ResolvedShell,
+    pub cwd: PathBuf,
+    pub env: Vec<(OsString, OsString)>,
+    pub timeout: Duration,
+    /// Whether preparation clamped the requested timeout to the
+    /// 600 s ceiling; carried for the terminal result.
+    pub timeout_clamped: bool,
+    pub output_limits: OutputLimits,
+}
+
+/// The display-safe projection of a prepared request shown in
+/// approval outcomes. It carries the fields approval display
+/// needs (command, resolved shell, cwd, effective timeout,
+/// governing policy) and never the complete environment map.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ApprovalRequest {
+    pub execution_id: ExecutionId,
+    pub command: String,
+    pub dialect: ExecDialect,
+    pub shell_executable: PathBuf,
+    pub cwd: PathBuf,
+    pub timeout_s: u64,
+    pub timeout_clamped: bool,
+    /// The governing policy sentence for display.
+    pub policy: String,
+}
+
+/// The approval policy sentence surfaced with every approval
+/// outcome (the policy itself is host-level; the executor decides
+/// nothing about authorisation).
+pub const APPROVAL_POLICY: &str =
+    "host approval required: one execution ID, one prepared request; execution starts only after explicit approve";
+
+impl ApprovalRequest {
+    pub fn from_prepared(req: &PreparedExecRequest) -> ApprovalRequest {
+        ApprovalRequest {
+            execution_id: req.execution_id,
+            command: req.command.clone(),
+            dialect: req.shell.dialect,
+            shell_executable: req.shell.executable.clone(),
+            cwd: req.cwd.clone(),
+            timeout_s: req.timeout.as_secs(),
+            timeout_clamped: req.timeout_clamped,
+            policy: APPROVAL_POLICY.to_string(),
+        }
+    }
+}
+
+/// Execution-local cancellation: minted per execution, never
+/// Session's per-provider-request cancel flag.
+#[derive(Debug, Clone, Default)]
+pub struct ExecControl {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl ExecControl {
+    pub fn new() -> ExecControl {
+        ExecControl {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+/// A sanitised, coalescible progress snapshot (A3): progress only,
+/// never start/end/authorisation state.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OutputSnapshot {
+    pub text: String,
+    pub observed_bytes: usize,
+    pub observed_lines: usize,
+    pub truncated: bool,
+}
+
+/// Progress-only sink. Methods never block, return no disposition,
+/// and snapshots are coalesced/droppable by construction.
+pub trait ExecutionSink: Send + Sync {
+    fn progress(&self, snapshot: &OutputSnapshot);
+}
+
+/// The default sink: drops every snapshot (SE1 has no UI wiring).
+pub struct NullSink;
+
+impl ExecutionSink for NullSink {
+    fn progress(&self, _snapshot: &OutputSnapshot) {}
+}
+
+/// Terminal outcome taxonomy (A3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecOutcome {
+    Exited(i32),
+    Signalled(i32),
+    TimedOut,
+    Cancelled,
+    /// Provably never ran — the only outcome safely retryable.
+    SpawnFailed(String),
+    /// May have run — never retried automatically.
+    Uncertain(String),
+}
+
+impl ExecOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ExecOutcome::Exited(_) => "exited",
+            ExecOutcome::Signalled(_) => "signalled",
+            ExecOutcome::TimedOut => "timed_out",
+            ExecOutcome::Cancelled => "cancelled",
+            ExecOutcome::SpawnFailed(_) => "spawn_failed",
+            ExecOutcome::Uncertain(_) => "uncertain",
+        }
+    }
+
+    pub fn exit_code(&self) -> Option<i32> {
+        match self {
+            ExecOutcome::Exited(code) => Some(*code),
+            _ => None,
+        }
+    }
+
+    pub fn signal(&self) -> Option<i32> {
+        match self {
+            ExecOutcome::Signalled(sig) => Some(*sig),
+            _ => None,
+        }
+    }
+
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            ExecOutcome::SpawnFailed(reason) | ExecOutcome::Uncertain(reason) => {
+                Some(reason.as_str())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Cleanup status is independent of the outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CleanupStatus {
+    Complete,
+    SurvivorsPossible,
+    Failed(String),
+}
+
+impl CleanupStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CleanupStatus::Complete => "complete",
+            CleanupStatus::SurvivorsPossible => "survivors_possible",
+            CleanupStatus::Failed(_) => "failed",
+        }
+    }
+
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            CleanupStatus::Failed(reason) => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// A terminal result, exactly once per `execute` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecResult {
+    pub execution_id: ExecutionId,
+    pub outcome: ExecOutcome,
+    pub duration: Duration,
+    pub timeout_clamped: bool,
+    pub output: OutputExcerpt,
+    pub redactions: usize,
+    pub cleanup: CleanupStatus,
+}
+
+impl ExecResult {
+    /// A minimal result with empty output and complete cleanup.
+    pub fn new(execution_id: ExecutionId, outcome: ExecOutcome) -> ExecResult {
+        ExecResult {
+            execution_id,
+            outcome,
+            duration: Duration::ZERO,
+            timeout_clamped: false,
+            output: OutputExcerpt::empty(),
+            redactions: 0,
+            cleanup: CleanupStatus::Complete,
+        }
+    }
+}
+
+/// The replaceable execution boundary. `execute` blocks on a
+/// dedicated execution worker, never on `Session::poll`; it
+/// returns only after any reader it owns is stopped and joined
+/// and its processes/handles are reclaimed, or with cleanup
+/// status != Complete naming the unreclaimed resource.
+pub trait ShellExecutor: Send + Sync {
+    fn execute(
+        &self,
+        req: PreparedExecRequest,
+        control: ExecControl,
+        sink: Arc<dyn ExecutionSink>,
+    ) -> ExecResult;
+}
+
+/// Host-supplied execution scope: session base cwd, pinned shell
+/// resolution and the host's environment source. Session never
+/// resolves a shell executable and never reads the process
+/// environment itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecScope {
+    pub base_cwd: PathBuf,
+    pub shell: ResolvedShell,
+    pub env: Vec<(OsString, OsString)>,
+    /// Names of host-managed credential variables removed as the
+    /// final preparation step (Windows matching is
+    /// case-insensitive).
+    pub credential_vars: Vec<OsString>,
+}
+
+impl ExecScope {
+    pub fn new(base_cwd: PathBuf, shell: ResolvedShell, env: Vec<(OsString, OsString)>) -> ExecScope {
+        ExecScope {
+            base_cwd,
+            shell,
+            env,
+            credential_vars: Vec::new(),
+        }
+    }
+
+    pub fn with_credential_var(mut self, name: impl Into<OsString>) -> ExecScope {
+        self.credential_vars.push(name.into());
+        self
+    }
+}
+
+// -----------------------------------------------------
+// J-1 child-environment policy
+// -----------------------------------------------------
+
+/// Shell-init injection variables removed from the child
+/// environment (A7).
+pub const SHELL_INIT_ENV_VARS: &[&str] = &["BASH_ENV", "ENV"];
+
+/// Exact gev/supervisor internal variable names removed from the
+/// child environment. The full list is pinned at SE2 preparation;
+/// SE1 encodes the policy with the known internal name used by
+/// the research logger.
+pub const SUPERVISOR_INTERNAL_ENV_VARS: &[&str] = &["GEV_AI_LOG_DIR"];
+
+/// Deterministic additions permitted by J-1.
+pub const DETERMINISTIC_ENV_ADDITIONS: &[(&str, &str)] = &[("GIT_PAGER", "cat")];
+
+fn env_names_equal(a: &OsStr, b: &OsStr) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+fn remove_env_name(env: &mut Vec<(OsString, OsString)>, name: &OsStr) {
+    env.retain(|(k, _)| !env_names_equal(k, name));
+}
+
+fn set_env(env: &mut Vec<(OsString, OsString)>, key: OsString, value: OsString) {
+    let mut replaced = false;
+    for (k, v) in env.iter_mut() {
+        if env_names_equal(k, &key) {
+            if !replaced {
+                *k = key.clone();
+                *v = value.clone();
+                replaced = true;
+            }
+        }
+    }
+    if replaced {
+        // Drop any duplicate names that survived (last write wins).
+        let mut seen: Vec<OsString> = Vec::new();
+        env.retain(|(k, _)| {
+            if seen.iter().any(|s| env_names_equal(s, k)) {
+                false
+            } else {
+                seen.push(k.clone());
+                true
+            }
+        });
+    } else {
+        env.push((key, value));
+    }
+}
+
+/// Build the complete child environment under the J-1 policy:
+/// start from the host's environment source, remove shell-init
+/// injection variables and supervisor internals, apply the
+/// deterministic additions, then apply the credential exclusions
+/// **last** so no addition can restore an excluded credential.
+pub fn build_child_environment(
+    source: &[(OsString, OsString)],
+    credential_vars: &[OsString],
+    additions: &[(&str, &str)],
+) -> Vec<(OsString, OsString)> {
+    let mut env: Vec<(OsString, OsString)> = Vec::new();
+    for (k, v) in source {
+        if SHELL_INIT_ENV_VARS.iter().any(|n| env_names_equal(k, OsStr::new(n)))
+            || SUPERVISOR_INTERNAL_ENV_VARS
+                .iter()
+                .any(|n| env_names_equal(k, OsStr::new(n)))
+        {
+            continue;
+        }
+        set_env(&mut env, k.clone(), v.clone());
+    }
+    for (k, v) in additions {
+        set_env(
+            &mut env,
+            OsString::from(k),
+            OsString::from(v),
+        );
+    }
+    // Credential exclusions are applied last, after all host
+    // additions.
+    for name in credential_vars {
+        remove_env_name(&mut env, name);
+    }
+    env
+}
+
+// -----------------------------------------------------
+// Strict SHELL request grammar (B4)
+// -----------------------------------------------------
+
+pub const SHELL_START_MARKER: &str = "<:SHELL_Start:>";
+pub const SHELL_END_MARKER: &str = "<:SHELL_End:>";
+
+/// Global source bound on `command` (A4): an absolute ceiling.
+pub const MAX_SHELL_COMMAND_BYTES: usize = 128 * 1024;
+
+/// Default model timeout when `timeout_s` is omitted.
+pub const DEFAULT_SHELL_TIMEOUT_S: u64 = 120;
+/// The 600 s per-command ceiling (A4/B5).
+pub const MAX_SHELL_TIMEOUT_S: u64 = 600;
+
+/// A strictly parsed SHELL request (before preparation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedShellRequest {
+    pub command: String,
+    pub cwd: Option<String>,
+    pub timeout_s: Option<u64>,
+}
+
+/// Arbitrates SHELL vs NEED: any occurrence of either delimiter
+/// makes the reply a SHELL attempt (malformed unless it is exactly
+/// one well-formed request).
+pub fn contains_shell_markers(text: &str) -> bool {
+    text.contains(SHELL_START_MARKER) || text.contains(SHELL_END_MARKER)
+}
+
+/// Reject duplicate JSON object keys during parsing, before any
+/// `serde_json::Value` map representation can erase them. Recurses
+/// through nested arrays/objects.
+pub fn reject_duplicate_json_fields(json: &str) -> Result<(), String> {
+    use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    struct DupCheck;
+
+    impl<'de> Deserialize<'de> for DupCheck {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            struct V;
+
+            impl<'de> Visitor<'de> for V {
+                type Value = DupCheck;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("any JSON value")
+                }
+
+                fn visit_bool<E>(self, _v: bool) -> Result<DupCheck, E> {
+                    Ok(DupCheck)
+                }
+
+                fn visit_i64<E>(self, _v: i64) -> Result<DupCheck, E> {
+                    Ok(DupCheck)
+                }
+
+                fn visit_u64<E>(self, _v: u64) -> Result<DupCheck, E> {
+                    Ok(DupCheck)
+                }
+
+                fn visit_f64<E>(self, _v: f64) -> Result<DupCheck, E> {
+                    Ok(DupCheck)
+                }
+
+                fn visit_str<E>(self, _v: &str) -> Result<DupCheck, E> {
+                    Ok(DupCheck)
+                }
+
+                fn visit_string<E>(self, _v: String) -> Result<DupCheck, E> {
+                    Ok(DupCheck)
+                }
+
+                fn visit_unit<E>(self) -> Result<DupCheck, E> {
+                    Ok(DupCheck)
+                }
+
+                fn visit_none<E>(self) -> Result<DupCheck, E> {
+                    Ok(DupCheck)
+                }
+
+                fn visit_some<D>(self, deserializer: D) -> Result<DupCheck, D::Error>
+                where
+                    D: Deserializer<'de>,
+                {
+                    DupCheck::deserialize(deserializer)
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> Result<DupCheck, A::Error>
+                where
+                    A: SeqAccess<'de>,
+                {
+                    while seq.next_element::<DupCheck>()?.is_some() {}
+                    Ok(DupCheck)
+                }
+
+                fn visit_map<A>(self, mut map: A) -> Result<DupCheck, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    let mut seen: HashSet<String> = HashSet::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if !seen.insert(key.clone()) {
+                            return Err(de::Error::custom(format!(
+                                "duplicate field '{key}'"
+                            )));
+                        }
+                        map.next_value::<DupCheck>()?;
+                    }
+                    Ok(DupCheck)
+                }
+            }
+
+            deserializer.deserialize_any(V).map(|_| DupCheck)
+        }
+    }
+
+    serde_json::from_str::<DupCheck>(json)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Strict whole-reply parse (B4/A4). The caller has already
+/// established that shell is enabled and markers are present.
+pub fn parse_shell_request(text: &str) -> Result<ParsedShellRequest, String> {
+    let trimmed = text.trim();
+    let Some(inner) = trimmed
+        .strip_prefix(SHELL_START_MARKER)
+        .and_then(|rest| rest.strip_suffix(SHELL_END_MARKER))
+    else {
+        return Err("the reply must be exactly <:SHELL_Start:> ... <:SHELL_End:> with no other text".to_string());
+    };
+    if inner.contains(SHELL_START_MARKER) || inner.contains(SHELL_END_MARKER) {
+        return Err("multiple SHELL requests or stray delimiters are not allowed".to_string());
+    }
+    let json = inner.trim();
+    if json.is_empty() {
+        return Err("the SHELL request body is missing".to_string());
+    }
+    if let Err(e) = reject_duplicate_json_fields(json) {
+        if e.contains("duplicate field") {
+            return Err(format!("duplicate JSON field: {e}"));
+        }
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid JSON: {e}"))?;
+    let Some(object) = value.as_object() else {
+        return Err("the SHELL request body must be a JSON object".to_string());
+    };
+    for key in object.keys() {
+        if !matches!(key.as_str(), "command" | "cwd" | "timeout_s") {
+            return Err(format!("unknown field '{key}'"));
+        }
+    }
+    let command = match object.get("command") {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(_) => return Err("'command' must be a string".to_string()),
+        None => return Err("'command' is required".to_string()),
+    };
+    if command.is_empty() {
+        return Err("'command' must not be empty".to_string());
+    }
+    if command.contains('\0') {
+        return Err("'command' must not contain NUL".to_string());
+    }
+    if command.len() > MAX_SHELL_COMMAND_BYTES {
+        return Err(format!(
+            "'command' exceeds the {} byte source bound",
+            MAX_SHELL_COMMAND_BYTES
+        ));
+    }
+    let cwd = match object.get("cwd") {
+        None => None,
+        Some(serde_json::Value::String(s)) => {
+            if s.is_empty() {
+                return Err("'cwd' must not be empty".to_string());
+            }
+            if s.contains('\0') {
+                return Err("'cwd' must not contain NUL".to_string());
+            }
+            Some(s.clone())
+        }
+        Some(_) => return Err("'cwd' must be a string".to_string()),
+    };
+    let timeout_s = match object.get("timeout_s") {
+        None => None,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "'timeout_s' must be a positive integer".to_string())?;
+            if n == 0 {
+                return Err("'timeout_s' must be greater than 0".to_string());
+            }
+            Some(n)
+        }
+    };
+    Ok(ParsedShellRequest {
+        command,
+        cwd,
+        timeout_s,
+    })
+}
+
+// -----------------------------------------------------
+// Recording helpers (A8/B6 schema through ailog)
+// -----------------------------------------------------
+
+pub fn write_execution_start(
+    logger: Option<&AiLogger>,
+    turn_id: u64,
+    origin: (u64, u64),
+    req: &PreparedExecRequest,
+) {
+    let Some(logger) = logger else { return };
+    logger.execution_start(ExecutionStartRecord {
+        turn_id,
+        execution_id: req.execution_id.0,
+        origin_turn: origin.0,
+        origin_request: origin.1,
+        command: req.command.clone(),
+        dialect: req.shell.dialect.as_str().to_string(),
+        executable: req.shell.executable.to_string_lossy().into_owned(),
+        cwd: req.cwd.to_string_lossy().into_owned(),
+        timeout_s: req.timeout.as_secs(),
+        timeout_clamped: req.timeout_clamped,
+        // Committed execution dispatch, not confirmation that the
+        // OS process started.
+        process_started: false,
+    });
+}
+
+pub fn write_execution_attempt(
+    logger: Option<&AiLogger>,
+    turn_id: u64,
+    execution_id: ExecutionId,
+    disposition: &str,
+    reason: &str,
+) {
+    let Some(logger) = logger else { return };
+    logger.execution_attempt(ExecutionAttemptRecord {
+        turn_id,
+        execution_id: execution_id.0,
+        disposition: disposition.to_string(),
+        reason: reason.to_string(),
+    });
+}
+
+pub fn write_execution_end(logger: Option<&AiLogger>, turn_id: u64, result: &ExecResult) {
+    let Some(logger) = logger else { return };
+    logger.execution_end(ExecutionEndRecord {
+        turn_id,
+        execution_id: result.execution_id.0,
+        outcome: result.outcome.as_str().to_string(),
+        exit_code: result.outcome.exit_code(),
+        duration_ms: result.duration.as_millis().min(u64::MAX as u128) as u64,
+        observed_bytes: result.output.observed_bytes,
+        retained_bytes: result.output.retained_bytes,
+        omitted_bytes: result.output.omitted_bytes,
+        observed_lines: result.output.observed_lines,
+        retained_lines: result.output.retained_lines,
+        omitted_lines: result.output.omitted_lines,
+        redactions: result.redactions,
+        cleanup: result.cleanup.as_str().to_string(),
+        capture_status: result.output.capture.as_str().to_string(),
+        artifact_status: "none".to_string(),
+    });
+}
+
+// -----------------------------------------------------
+// Worker custody (A9)
+// -----------------------------------------------------
+
+/// The Session's ownership record for a live execution. The
+/// logger is optional: custody transfer and cleanup work with or
+/// without logging.
+pub struct ExecHandle {
+    pub(crate) worker: std::thread::JoinHandle<ExecResult>,
+    pub(crate) control: ExecControl,
+    pub(crate) execution_id: ExecutionId,
+    pub(crate) logger: Option<Arc<AiLogger>>,
+    pub(crate) turn_id: u64,
+}
+
+impl ExecHandle {
+    pub(crate) fn new(
+        worker: std::thread::JoinHandle<ExecResult>,
+        control: ExecControl,
+        execution_id: ExecutionId,
+        logger: Option<Arc<AiLogger>>,
+        turn_id: u64,
+    ) -> ExecHandle {
+        ExecHandle {
+            worker,
+            control,
+            execution_id,
+            logger,
+            turn_id,
+        }
+    }
+
+    pub fn execution_id(&self) -> ExecutionId {
+        self.execution_id
+    }
+
+    pub fn control(&self) -> &ExecControl {
+        &self.control
+    }
+}
+
+fn parked_result(execution_id: ExecutionId, outcome: ExecOutcome, cleanup: CleanupStatus) -> ExecResult {
+    ExecResult {
+        execution_id,
+        outcome,
+        duration: Duration::ZERO,
+        timeout_clamped: false,
+        output: OutputExcerpt::empty(),
+        redactions: 0,
+        cleanup,
+    }
+}
+
+/// Custody transfer (A9.3): Session dropped/reset/closed with an
+/// execution live. The joiner owns the worker until it ends, then
+/// writes the `execution_end` record (when a logger is attached).
+/// Works identically with no logger.
+pub fn spawn_custody_joiner(handle: ExecHandle) {
+    std::thread::spawn(move || {
+        let result = match handle.worker.join() {
+            Ok(result) => result,
+            Err(_) => parked_result(
+                handle.execution_id,
+                ExecOutcome::Uncertain("execution worker panicked".to_string()),
+                CleanupStatus::SurvivorsPossible,
+            ),
+        };
+        write_execution_end(handle.logger.as_deref(), handle.turn_id, &result);
+    });
+}
+
+/// Normalize an absolute/relative path lexically without touching
+/// the filesystem: resolves `.`/`..` components against a base.
+pub fn resolve_lexical_path(base: &Path, path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_get<'a>(env: &'a [(OsString, OsString)], name: &str) -> Option<&'a OsStr> {
+        env.iter()
+            .find(|(k, _)| env_names_equal(k, OsStr::new(name)))
+            .map(|(_, v)| v.as_os_str())
+    }
+
+    #[test]
+    fn grammar_accepts_the_exact_form_and_rejects_every_malformed_shape() {
+        let good = "<:SHELL_Start:>\n{\"command\":\"cargo test\",\"cwd\":\"ai\",\"timeout_s\":300}\n<:SHELL_End:>";
+        let parsed = parse_shell_request(good).unwrap();
+        assert_eq!(parsed.command, "cargo test");
+        assert_eq!(parsed.cwd.as_deref(), Some("ai"));
+        assert_eq!(parsed.timeout_s, Some(300));
+        assert!(parse_shell_request(&format!("  \n{good}\n  ")).is_ok());
+
+        let cases = [
+            ("code fence", format!("```\n{good}\n```")),
+            ("explanation", format!("here you go:\n{good}")),
+            (
+                "two requests",
+                format!("{good}\n{good}"),
+            ),
+            (
+                "unknown field",
+                "<:SHELL_Start:>\n{\"command\":\"x\",\"env\":{}}\n<:SHELL_End:>".to_string(),
+            ),
+            (
+                "empty command",
+                "<:SHELL_Start:>\n{\"command\":\"\"}\n<:SHELL_End:>".to_string(),
+            ),
+            (
+                "nul command",
+                "<:SHELL_Start:>\n{\"command\":\"a\\u0000b\"}\n<:SHELL_End:>".to_string(),
+            ),
+            (
+                "zero timeout",
+                "<:SHELL_Start:>\n{\"command\":\"x\",\"timeout_s\":0}\n<:SHELL_End:>".to_string(),
+            ),
+            (
+                "wrong-typed timeout",
+                "<:SHELL_Start:>\n{\"command\":\"x\",\"timeout_s\":\"1\"}\n<:SHELL_End:>".to_string(),
+            ),
+            (
+                "fractional timeout",
+                "<:SHELL_Start:>\n{\"command\":\"x\",\"timeout_s\":1.5}\n<:SHELL_End:>".to_string(),
+            ),
+            (
+                "duplicate field",
+                "<:SHELL_Start:>\n{\"command\":\"x\",\"command\":\"y\"}\n<:SHELL_End:>".to_string(),
+            ),
+            (
+                "nested duplicate field",
+                "<:SHELL_Start:>\n{\"command\":\"x\",\"cwd\":{\"a\":1,\"a\":2}}\n<:SHELL_End:>".to_string(),
+            ),
+            (
+                "start marker without end",
+                "<:SHELL_Start:>\n{\"command\":\"x\"}".to_string(),
+            ),
+        ];
+        for (name, text) in cases {
+            assert!(
+                parse_shell_request(&text).is_err(),
+                "{name} must be malformed: {text}"
+            );
+        }
+        let too_long = format!(
+            "<:SHELL_Start:>\n{{\"command\":\"{}\"}}\n<:SHELL_End:>",
+            "a".repeat(MAX_SHELL_COMMAND_BYTES + 1)
+        );
+        assert!(parse_shell_request(&too_long).is_err());
+        let at_bound = format!(
+            "<:SHELL_Start:>\n{{\"command\":\"{}\"}}\n<:SHELL_End:>",
+            "a".repeat(MAX_SHELL_COMMAND_BYTES)
+        );
+        assert!(parse_shell_request(&at_bound).is_ok(), "the ceiling is inclusive per A4");
+    }
+
+    #[test]
+    fn duplicate_json_field_is_rejected_before_map_erasure() {
+        let err = reject_duplicate_json_fields("{\"a\":1,\"a\":2}").unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
+        assert!(reject_duplicate_json_fields("{\"a\":[{\"b\":1,\"b\":2}]}").is_err());
+        assert!(reject_duplicate_json_fields("{\"a\":1,\"b\":2}").is_ok());
+    }
+
+    #[test]
+    fn contains_shell_markers_detects_either_delimiter() {
+        assert!(contains_shell_markers("x <:SHELL_Start:> y"));
+        assert!(contains_shell_markers("x <:SHELL_End:> y"));
+        assert!(!contains_shell_markers("NEED: lines 1-2"));
+    }
+
+    #[test]
+    fn approval_projection_never_carries_the_environment_map() {
+        let req = PreparedExecRequest {
+            execution_id: ExecutionId(7),
+            command: "echo hi".to_string(),
+            shell: ResolvedShell {
+                dialect: ExecDialect::Bash,
+                executable: PathBuf::from("/bin/bash"),
+            },
+            cwd: PathBuf::from("/tmp/work"),
+            env: vec![(OsString::from("SECRET_VAR"), OsString::from("SECRET_VALUE"))],
+            timeout: Duration::from_secs(120),
+            timeout_clamped: false,
+            output_limits: OutputLimits::default(),
+        };
+        let view = ApprovalRequest::from_prepared(&req);
+        assert_eq!(view.execution_id, ExecutionId(7));
+        assert_eq!(view.command, "echo hi");
+        assert_eq!(view.dialect, ExecDialect::Bash);
+        assert_eq!(view.shell_executable, PathBuf::from("/bin/bash"));
+        assert_eq!(view.cwd, PathBuf::from("/tmp/work"));
+        assert_eq!(view.timeout_s, 120);
+        assert_eq!(view.timeout_clamped, false);
+        assert!(view.policy.contains("approval"));
+        let bytes = serde_json::to_string(&view).unwrap();
+        assert!(!bytes.contains("SECRET"), "{bytes}");
+        assert!(!bytes.contains("SECRET_VAR"), "{bytes}");
+    }
+
+    #[test]
+    fn environment_policy_removes_shell_init_internals_and_excludes_credentials_last() {
+        let source = vec![
+            (OsString::from("PATH"), OsString::from("/usr/bin")),
+            (OsString::from("BASH_ENV"), OsString::from("/tmp/evil.sh")),
+            (OsString::from("ENV"), OsString::from("/tmp/evil2.sh")),
+            (OsString::from("GEV_AI_LOG_DIR"), OsString::from("/tmp/logs")),
+            (OsString::from("OPENROUTER_API_KEY"), OsString::from("secret")),
+            (OsString::from("KEEP"), OsString::from("1")),
+        ];
+        let env = build_child_environment(
+            &source,
+            &[OsString::from("OPENROUTER_API_KEY")],
+            DETERMINISTIC_ENV_ADDITIONS,
+        );
+        assert_eq!(env_get(&env, "PATH"), Some(OsStr::new("/usr/bin")));
+        assert_eq!(env_get(&env, "KEEP"), Some(OsStr::new("1")));
+        assert_eq!(env_get(&env, "BASH_ENV"), None);
+        assert_eq!(env_get(&env, "ENV"), None);
+        assert_eq!(env_get(&env, "GEV_AI_LOG_DIR"), None);
+        assert_eq!(env_get(&env, "OPENROUTER_API_KEY"), None);
+        assert_eq!(env_get(&env, "GIT_PAGER"), Some(OsStr::new("cat")));
+
+        // Exclusions apply after additions: an addition cannot
+        // restore an excluded credential.
+        let env = build_child_environment(
+            &source,
+            &[OsString::from("ADDED_CREDENTIAL")],
+            &[("ADDED_CREDENTIAL", "from-addition")],
+        );
+        assert_eq!(env_get(&env, "ADDED_CREDENTIAL"), None);
+    }
+
+    #[test]
+    fn lexical_resolution_resolves_relative_paths_without_fs_access() {
+        let base = Path::new("/work/project");
+        assert_eq!(
+            resolve_lexical_path(base, Path::new("ai/../src")),
+            PathBuf::from("/work/project/src")
+        );
+        assert_eq!(
+            resolve_lexical_path(base, Path::new("/abs/x/./y")),
+            PathBuf::from("/abs/x/y")
+        );
+    }
+
+    #[test]
+    fn exec_control_is_an_independent_per_execution_flag() {
+        let a = ExecControl::new();
+        let b = ExecControl::new();
+        assert!(!a.is_cancelled());
+        a.cancel();
+        assert!(a.is_cancelled());
+        assert!(!b.is_cancelled(), "controls are execution-local");
+        let clone = a.clone();
+        assert!(clone.is_cancelled());
+    }
+}

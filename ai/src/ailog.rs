@@ -386,6 +386,9 @@ struct TurnAgg {
     need_rounds: u64,
     fetched_lines: u64,
     fetched_bytes: u64,
+    shell_attempts: u64,
+    shell_executions: u64,
+    shell_duration_ms: u64,
     usage: UsageSums,
 }
 
@@ -410,6 +413,8 @@ struct Inner {
     /// the session totals.
     finalized: HashMap<u64, TurnAgg>,
     ended_requests: HashSet<(u64, u64)>,
+    ended_executions: HashSet<u64>,
+    attempted_executions: HashSet<u64>,
     session_turns: u64,
     session_requests: u64,
     session_need_rounds: u64,
@@ -513,6 +518,55 @@ pub struct RequestTrace {
     pub need_enabled: bool,
 }
 
+/// One started execution's `execution_start` record (A8/B6).
+/// `process_started` is false at dispatch: the record marks
+/// committed execution dispatch, not confirmation that the OS
+/// process started; a spawn failure is represented by the
+/// matching `execution_end` outcome.
+#[derive(Debug, Clone)]
+pub struct ExecutionStartRecord {
+    pub turn_id: u64,
+    pub execution_id: u64,
+    pub origin_turn: u64,
+    pub origin_request: u64,
+    pub command: String,
+    pub dialect: String,
+    pub executable: String,
+    pub cwd: String,
+    pub timeout_s: u64,
+    pub timeout_clamped: bool,
+    pub process_started: bool,
+}
+
+/// One started execution's terminal `execution_end` record.
+#[derive(Debug, Clone)]
+pub struct ExecutionEndRecord {
+    pub turn_id: u64,
+    pub execution_id: u64,
+    pub outcome: String,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+    pub observed_bytes: usize,
+    pub retained_bytes: usize,
+    pub omitted_bytes: usize,
+    pub observed_lines: usize,
+    pub retained_lines: usize,
+    pub omitted_lines: usize,
+    pub redactions: usize,
+    pub cleanup: String,
+    pub capture_status: String,
+    pub artifact_status: String,
+}
+
+/// One non-dispatched attempt's `execution_attempt` record.
+#[derive(Debug, Clone)]
+pub struct ExecutionAttemptRecord {
+    pub turn_id: u64,
+    pub execution_id: u64,
+    pub disposition: String,
+    pub reason: String,
+}
+
 /// One session's logger. All methods are best-effort
 /// and never fail the caller; see the module docs.
 pub struct AiLogger {
@@ -555,6 +609,8 @@ impl AiLogger {
                 turns: HashMap::new(),
                 finalized: HashMap::new(),
                 ended_requests: HashSet::new(),
+                ended_executions: HashSet::new(),
+                attempted_executions: HashSet::new(),
                 session_turns: 0,
                 session_requests: 0,
                 session_need_rounds: 0,
@@ -689,7 +745,7 @@ impl AiLogger {
     /// shape `turn_end` carries — plus why the
     /// correction happened.
     fn amend_fields(turn_id: u64, reason: &str, agg: &TurnAgg) -> serde_json::Value {
-        serde_json::json!({
+        let mut fields = serde_json::json!({
             "turn_id": turn_id,
             "reason": reason,
             "requests": agg.requests,
@@ -697,7 +753,13 @@ impl AiLogger {
             "usage": agg.usage.to_json(),
             "fetched_lines": agg.fetched_lines,
             "fetched_bytes": agg.fetched_bytes,
-        })
+        });
+        if agg.shell_attempts > 0 || agg.shell_executions > 0 || agg.shell_duration_ms > 0 {
+            fields["shell_attempts"] = agg.shell_attempts.into();
+            fields["shell_executions"] = agg.shell_executions.into();
+            fields["shell_duration_ms"] = agg.shell_duration_ms.into();
+        }
+        fields
     }
 
     // -- events ----------------------------------------
@@ -995,6 +1057,109 @@ impl AiLogger {
         }
     }
 
+    /// Record a shell execution's committed dispatch
+    /// (`execution_start`). Written at worker start before the
+    /// executor is called; `process_started` is false because
+    /// this marks dispatch, not confirmed OS process start.
+    pub fn execution_start(&self, rec: ExecutionStartRecord) {
+        let mut inner = self.inner.lock().unwrap();
+        let mut amend = None;
+        if let Some(agg) = inner.turns.get_mut(&rec.turn_id) {
+            agg.shell_attempts += 1;
+            agg.shell_executions += 1;
+        } else if let Some(agg) = inner.finalized.get_mut(&rec.turn_id) {
+            agg.shell_attempts += 1;
+            agg.shell_executions += 1;
+            amend = Some(Self::amend_fields(rec.turn_id, "late_execution_start", agg));
+        }
+        let fields = serde_json::json!({
+            "turn_id": rec.turn_id,
+            "execution_id": rec.execution_id,
+            "origin_turn": rec.origin_turn,
+            "origin_request": rec.origin_request,
+            "command": rec.command,
+            "dialect": rec.dialect,
+            "executable": rec.executable,
+            "cwd": rec.cwd,
+            "timeout_s": rec.timeout_s,
+            "timeout_clamped": rec.timeout_clamped,
+            "process_started": rec.process_started,
+        });
+        Self::write_event(&mut inner, &self.session_id, "execution_start", fields);
+        if let Some(fields) = amend {
+            Self::write_event(&mut inner, &self.session_id, "turn_amend", fields);
+        }
+    }
+
+    /// Record a non-dispatched shell attempt (`execution_attempt`):
+    /// exactly once per execution id, `executed: false`, with the
+    /// disposition (`denied` / `refused` / `malformed`) and reason.
+    /// Never accompanied by start/end records.
+    pub fn execution_attempt(&self, rec: ExecutionAttemptRecord) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.attempted_executions.insert(rec.execution_id) {
+            return false;
+        }
+        let mut amend = None;
+        if let Some(agg) = inner.turns.get_mut(&rec.turn_id) {
+            agg.shell_attempts += 1;
+        } else if let Some(agg) = inner.finalized.get_mut(&rec.turn_id) {
+            agg.shell_attempts += 1;
+            amend = Some(Self::amend_fields(rec.turn_id, "late_execution_attempt", agg));
+        }
+        let fields = serde_json::json!({
+            "turn_id": rec.turn_id,
+            "execution_id": rec.execution_id,
+            "executed": false,
+            "disposition": rec.disposition,
+            "reason": rec.reason,
+        });
+        Self::write_event(&mut inner, &self.session_id, "execution_attempt", fields);
+        if let Some(fields) = amend {
+            Self::write_event(&mut inner, &self.session_id, "turn_amend", fields);
+        }
+        true
+    }
+
+    /// Record a started execution's terminal result
+    /// (`execution_end`): exactly once per execution id; a second
+    /// call is a no-op returning false.
+    pub fn execution_end(&self, rec: ExecutionEndRecord) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.ended_executions.insert(rec.execution_id) {
+            return false;
+        }
+        let mut amend = None;
+        if let Some(agg) = inner.turns.get_mut(&rec.turn_id) {
+            agg.shell_duration_ms += rec.duration_ms;
+        } else if let Some(agg) = inner.finalized.get_mut(&rec.turn_id) {
+            agg.shell_duration_ms += rec.duration_ms;
+            amend = Some(Self::amend_fields(rec.turn_id, "late_execution_end", agg));
+        }
+        let fields = serde_json::json!({
+            "turn_id": rec.turn_id,
+            "execution_id": rec.execution_id,
+            "outcome": rec.outcome,
+            "exit_code": rec.exit_code,
+            "duration_ms": rec.duration_ms,
+            "observed_bytes": rec.observed_bytes,
+            "retained_bytes": rec.retained_bytes,
+            "omitted_bytes": rec.omitted_bytes,
+            "observed_lines": rec.observed_lines,
+            "retained_lines": rec.retained_lines,
+            "omitted_lines": rec.omitted_lines,
+            "redactions": rec.redactions,
+            "cleanup": rec.cleanup,
+            "capture_status": rec.capture_status,
+            "artifact_status": rec.artifact_status,
+        });
+        Self::write_event(&mut inner, &self.session_id, "execution_end", fields);
+        if let Some(fields) = amend {
+            Self::write_event(&mut inner, &self.session_id, "turn_amend", fields);
+        }
+        true
+    }
+
     /// Record a user turn's end: the outcome and the
     /// turn's aggregates, summed from the request and
     /// retrieval records this logger has seen.
@@ -1017,20 +1182,29 @@ impl AiLogger {
         // `turn_amend` event, never by rewriting this
         // one.
         inner.finalized.insert(turn_id, agg.clone());
+        let mut fields = serde_json::json!({
+            "turn_id": turn_id,
+            "outcome": outcome,
+            "requests": agg.requests,
+            "need_rounds": agg.need_rounds,
+            "usage": usage.to_json(),
+            "duration_ms": duration_ms,
+            "fetched_lines": agg.fetched_lines,
+            "fetched_bytes": agg.fetched_bytes,
+        });
+        // Additive shell aggregates: omitted entirely when the
+        // turn had no shell activity, keeping shell-off logs
+        // byte-identical to pre-SE1 output.
+        if agg.shell_attempts > 0 || agg.shell_executions > 0 || agg.shell_duration_ms > 0 {
+            fields["shell_attempts"] = agg.shell_attempts.into();
+            fields["shell_executions"] = agg.shell_executions.into();
+            fields["shell_duration_ms"] = agg.shell_duration_ms.into();
+        }
         Self::write_event(
             &mut inner,
             &self.session_id,
             "turn_end",
-            serde_json::json!({
-                "turn_id": turn_id,
-                "outcome": outcome,
-                "requests": agg.requests,
-                "need_rounds": agg.need_rounds,
-                "usage": usage.to_json(),
-                "duration_ms": duration_ms,
-                "fetched_lines": agg.fetched_lines,
-                "fetched_bytes": agg.fetched_bytes,
-            }),
+            fields,
         );
     }
 

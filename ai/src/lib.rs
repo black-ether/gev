@@ -148,6 +148,7 @@ pub mod manage;
 pub mod statefile;
 pub mod client;
 pub mod context;
+pub mod exec;
 pub mod gevcard;
 pub mod paths;
 pub mod persist;

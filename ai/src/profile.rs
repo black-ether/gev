@@ -376,30 +376,35 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
             )));
         }
     }
-    // The capabilities section (C2): a table holding
-    // only `need`, a boolean. Omitted section or
-    // omitted key ⇒ the intrinsic default (enabled).
+    // The capabilities section (C2/SE1): a table holding `need`
+    // and `shell`, booleans. Omitted section/key ⇒ the
+    // intrinsic default (need enabled, shell disabled).
     let capabilities = match table.get("capabilities") {
         None => Capabilities::default(),
         Some(v) => {
             let caps = v.as_table().ok_or_else(|| {
-                malformed("'capabilities' must be a table (write [capabilities] with need = true/false)".to_string())
+                malformed("'capabilities' must be a table (write [capabilities] with need = true/false and/or shell = true/false)".to_string())
             })?;
             for key in caps.keys() {
-                if key != "need" {
+                if key != "need" && key != "shell" {
                     return Err(malformed(format!(
-                        "unknown capability '{key}' — the only implemented capability is 'need'"
+                        "unknown capability '{key}' — the implemented capabilities are 'need' and 'shell'"
                     )));
                 }
             }
-            match caps.get("need") {
-                None => Capabilities::default(),
-                Some(v) => Capabilities {
-                    need: v.as_bool().ok_or_else(|| {
-                        malformed("'capabilities.need' must be a boolean (true or false)".to_string())
-                    })?,
-                },
-            }
+            let need = match caps.get("need") {
+                None => true,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    malformed("'capabilities.need' must be a boolean (true or false)".to_string())
+                })?,
+            };
+            let shell = match caps.get("shell") {
+                None => false,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    malformed("'capabilities.shell' must be a boolean (true or false)".to_string())
+                })?,
+            };
+            Capabilities { need, shell }
         }
     };
     let string_field = |key: &str| -> Result<Option<String>, ProfileError> {
@@ -615,16 +620,21 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
             )
         ));
     }
-    // The capabilities section (C2): a capture writes
-    // it explicitly at its resolved value; a plain
-    // render writes it only when it departs from the
-    // intrinsic default (NEED disabled) — an omitted
-    // section resolves to enabled either way.
-    if explicit || !profile.capabilities.need {
-        text.push_str(&format!(
-            "\n[capabilities]\nneed = {}\n",
-            profile.capabilities.need
-        ));
+    // The capabilities section (C2/SE1): a capture writes every
+    // capability explicitly at its resolved value; a plain render
+    // writes only keys that depart from the intrinsic defaults
+    // (need = true, shell = false), so an omitted section or key
+    // resolves to exactly the same values.
+    let need_explicit = explicit || !profile.capabilities.need;
+    let shell_explicit = explicit || profile.capabilities.shell;
+    if need_explicit || shell_explicit {
+        text.push_str("\n[capabilities]\n");
+        if need_explicit {
+            text.push_str(&format!("need = {}\n", profile.capabilities.need));
+        }
+        if shell_explicit {
+            text.push_str(&format!("shell = {}\n", profile.capabilities.shell));
+        }
     }
     text
 }
@@ -648,7 +658,8 @@ pub fn profile_template(name: &str) -> String {
          # context_policy = \"view\"\n\
          \n\
          # [capabilities]\n\
-         # need = true\n"
+         # need = true\n\
+         # shell = false\n"
     )
 }
 
@@ -743,6 +754,10 @@ pub struct ProfileChanges {
     /// `Some(Some(b))` sets it, `Some(None)` clears
     /// it (back to the intrinsic default, enabled).
     pub need: Option<Option<bool>>,
+    /// The `[capabilities] shell` setting (SE1):
+    /// `Some(Some(b))` sets it, `Some(None)` clears
+    /// it (back to the intrinsic default, disabled).
+    pub shell: Option<Option<bool>>,
 }
 
 /// Apply field changes to a profile file through the
@@ -829,29 +844,30 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
         .map(|v| v.map(|p| p.as_str().to_string()));
     apply("context_policy", &policy_change, &mut out);
     if let Some(need) = &changes.need {
-        set_need_span(&mut out, *need);
+        set_capability_span(&mut out, "need", *need);
+    }
+    if let Some(shell) = &changes.shell {
+        set_capability_span(&mut out, "shell", *shell);
     }
     out
 }
 
-/// Set (or, with `None`, clear) the `need` key inside
-/// the `[capabilities]` table of profile text (C2).
-/// The scalar span editor stops at the first table
-/// header by design, so the capability lives behind
-/// its own section-aware edit with the same
-/// preservation discipline: an existing `need` value
-/// span is replaced in place (key spelling, spacing
-/// and trailing comment survive); a missing `need`
-/// is inserted at the end of the existing section;
-/// with no section standing, a `[capabilities]`
-/// section is appended. Clearing removes the `need`
-/// line (a trailing comment on it survives as its
-/// own comment line, as with scalar clears), and a
-/// section left holding nothing but comments/blank
-/// lines loses its header too, so no dangling empty
-/// `[capabilities]` remains. Everything else is
-/// preserved byte-for-byte.
-fn set_need_span(text: &mut String, rendered: Option<bool>) {
+/// Set (or, with `None`, clear) one capability key (`need` or
+/// `shell`) inside the `[capabilities]` table of profile text.
+/// The scalar span editor stops at the first table header by
+/// design, so the capability lives behind its own section-aware
+/// edit with the same preservation discipline: an existing value
+/// span is replaced in place (key spelling, spacing and trailing
+/// comment survive); a missing key is inserted at the end of the
+/// existing section; with no section standing, a
+/// `[capabilities]` section is appended. Headerless
+/// representations (dotted keys and inline tables) are edited in
+/// place. Clearing removes the key line (a trailing comment on it
+/// survives as its own comment line, as with scalar clears), and a
+/// section left holding nothing but comments/blank lines loses its
+/// header too, so no dangling empty `[capabilities]` remains.
+/// Everything else is preserved byte-for-byte.
+fn set_capability_span(text: &mut String, key: &str, rendered: Option<bool>) {
     // Locate the section: its header line span and
     // the byte range of its body (up to the next
     // table header or EOF).
@@ -863,8 +879,19 @@ fn set_need_span(text: &mut String, rendered: Option<bool>) {
     // an appended duplicate section, and a clear must
     // not silently do nothing.
     if section.is_none() {
-        if let Some(alt) = find_capabilities_value(text) {
-            apply_capabilities_value_edit(text, alt, rendered);
+        let (alt, has_dotted) = scan_capabilities(text, Some(key));
+        if let Some(alt) = alt {
+            apply_capabilities_value_edit(text, alt, key, rendered);
+            return;
+        }
+        if has_dotted {
+            if let Some(value) = rendered {
+                let value = if value { "true" } else { "false" };
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&format!("capabilities.{key} = {value}\n"));
+            }
             return;
         }
     }
@@ -873,7 +900,7 @@ fn set_need_span(text: &mut String, rendered: Option<bool>) {
             let value = if value { "true" } else { "false" };
             match &section {
                 Some(sec) => {
-                    if let Some(span) = find_assignment_in(text, sec.body.clone(), "need") {
+                    if let Some(span) = find_assignment_in(text, sec.body.clone(), key) {
                         text.replace_range(span.value_start..span.value_end, value);
                     } else {
                         // Insert at the end of the
@@ -883,20 +910,20 @@ fn set_need_span(text: &mut String, rendered: Option<bool>) {
                             text.insert(at, '\n');
                             at += 1;
                         }
-                        text.insert_str(at, &format!("need = {value}\n"));
+                        text.insert_str(at, &format!("{key} = {value}\n"));
                     }
                 }
                 None => {
                     if !text.is_empty() && !text.ends_with('\n') {
                         text.push('\n');
                     }
-                    text.push_str(&format!("\n[capabilities]\nneed = {value}\n"));
+                    text.push_str(&format!("\n[capabilities]\n{key} = {value}\n"));
                 }
             }
         }
         None => {
             let Some(sec) = section else { return };
-            let Some(span) = find_assignment_in(text, sec.body.clone(), "need") else {
+            let Some(span) = find_assignment_in(text, sec.body.clone(), key) else {
                 return;
             };
             // Remove the need line, preserving a
@@ -971,26 +998,29 @@ fn set_need_span(text: &mut String, rendered: Option<bool>) {
 
 /// A `capabilities` value written WITHOUT a table
 /// header (§5 item 3): a dotted key
-/// (`capabilities.need = false`) or an inline table
-/// (`capabilities = { need = false }`). Both are
-/// valid TOML that `parse_profile` accepts, so the
+/// (`capabilities.need = false`, `capabilities.shell = true`)
+/// or an inline table (`capabilities = { need = false }`).
+/// Both are valid TOML that `parse_profile` accepts, so the
 /// editor must agree with the parser on them.
 enum CapabilitiesValue {
-    /// `capabilities.need = <value>`: the span is the
-    /// value's.
+    /// `capabilities.<key> = <value>`: the span is the value's.
     Dotted(AssignmentSpan),
-    /// `capabilities = { ... }`: the span is the
-    /// whole inline table's.
+    /// `capabilities = { ... }`: the span is the whole inline
+    /// table's.
     Inline(AssignmentSpan),
 }
 
-/// Locate a headerless `capabilities` value in the
-/// top-level space: the same tokenizer walk as
-/// [`find_assignment`], matching the decoded key
-/// path. Stops at the first table header.
-fn find_capabilities_value(text: &str) -> Option<CapabilitiesValue> {
+/// Locate a headerless `capabilities` value in the top-level
+/// space: the same tokenizer walk as [`find_assignment`],
+/// matching the decoded key path. Stops at the first table
+/// header. Returns the matching dotted key or the inline table,
+/// plus whether any dotted capability assignment exists.
+fn scan_capabilities(text: &str, key: Option<&str>) -> (Option<CapabilitiesValue>, bool) {
     let bytes = text.as_bytes();
     let mut pos = 0usize;
+    let mut inline: Option<AssignmentSpan> = None;
+    let mut dotted: Option<AssignmentSpan> = None;
+    let mut has_dotted = false;
     while pos < bytes.len() {
         let line_start = pos;
         let mut i = skip_inline_ws(bytes, pos);
@@ -1007,7 +1037,7 @@ fn find_capabilities_value(text: &str) -> Option<CapabilitiesValue> {
                 pos = i + usize::from(i < bytes.len());
                 continue;
             }
-            Some(b'[') => return None,
+            Some(b'[') => break,
             _ => {}
         }
         let Some((first, after_key)) = parse_key(bytes, i) else {
@@ -1043,14 +1073,17 @@ fn find_capabilities_value(text: &str) -> Option<CapabilitiesValue> {
             value_start,
             value_end: vend,
         };
-        if segments.len() == 2 && segments[0] == "capabilities" && segments[1] == "need" {
-            return Some(CapabilitiesValue::Dotted(span));
-        }
-        if segments.len() == 1
+        if segments.len() == 2 && segments[0] == "capabilities" {
+            has_dotted = true;
+            if key.is_some_and(|k| segments[1] == k) && dotted.is_none() {
+                dotted = Some(span);
+            }
+        } else if segments.len() == 1
             && segments[0] == "capabilities"
             && bytes.get(value_start) == Some(&b'{')
+            && inline.is_none()
         {
-            return Some(CapabilitiesValue::Inline(span));
+            inline = Some(span);
         }
         let mut j = vend;
         while j < bytes.len() && bytes[j] != b'\n' {
@@ -1058,7 +1091,10 @@ fn find_capabilities_value(text: &str) -> Option<CapabilitiesValue> {
         }
         pos = j + usize::from(j < bytes.len());
     }
-    None
+    let matched = dotted
+        .map(CapabilitiesValue::Dotted)
+        .or_else(|| inline.map(CapabilitiesValue::Inline));
+    (matched, has_dotted)
 }
 
 /// One entry inside an inline table: its key start
@@ -1069,9 +1105,13 @@ struct InlineEntry {
     value_end: usize,
 }
 
-/// Locate the `need` entry inside an inline table's
-/// braces (`range` excludes the braces themselves).
-fn find_inline_need(text: &str, range: std::ops::Range<usize>) -> Option<InlineEntry> {
+/// Locate one capability entry (`key`) inside an inline
+/// table's braces (`range` excludes the braces themselves).
+fn find_inline_capability(
+    text: &str,
+    range: std::ops::Range<usize>,
+    wanted: &str,
+) -> Option<InlineEntry> {
     let bytes = text.as_bytes();
     let mut pos = range.start;
     while pos < range.end {
@@ -1116,7 +1156,7 @@ fn find_inline_need(text: &str, range: std::ops::Range<usize>) -> Option<InlineE
             }
             e
         };
-        if key == "need" && !dotted {
+        if key == wanted && !dotted {
             return Some(InlineEntry {
                 key_start,
                 value_start,
@@ -1132,7 +1172,7 @@ fn find_inline_need(text: &str, range: std::ops::Range<usize>) -> Option<InlineE
 /// representation, in place: a dotted value's span
 /// is replaced (a clear removes its line, rescuing
 /// a trailing comment like any scalar clear); an
-/// inline table's `need` entry is replaced, inserted
+/// inline table's entry is replaced, inserted
 /// inside the braces, or removed with one adjacent
 /// comma — and a table a clear leaves empty loses
 /// its whole assignment line (comment rescued), so
@@ -1140,6 +1180,7 @@ fn find_inline_need(text: &str, range: std::ops::Range<usize>) -> Option<InlineE
 fn apply_capabilities_value_edit(
     text: &mut String,
     alt: CapabilitiesValue,
+    key: &str,
     rendered: Option<bool>,
 ) {
     let rendered_value = rendered.map(|v| if v { "true" } else { "false" });
@@ -1152,7 +1193,7 @@ fn apply_capabilities_value_edit(
         },
         CapabilitiesValue::Inline(span) => {
             let inner = span.value_start + 1..span.value_end - 1;
-            match find_inline_need(text, inner.clone()) {
+            match find_inline_capability(text, inner.clone(), key) {
                 Some(entry) => match rendered_value {
                     Some(value) => {
                         text.replace_range(entry.value_start..entry.value_end, value);
@@ -1178,7 +1219,7 @@ fn apply_capabilities_value_edit(
                         // An emptied table loses its
                         // assignment line.
                         if let Some(CapabilitiesValue::Inline(span)) =
-                            find_capabilities_value(text)
+                            scan_capabilities(text, None).0
                         {
                             if text[span.value_start + 1..span.value_end - 1]
                                 .trim()
@@ -1192,9 +1233,9 @@ fn apply_capabilities_value_edit(
                 None => {
                     if let Some(value) = rendered_value {
                         if text[inner.clone()].trim().is_empty() {
-                            text.insert_str(inner.end, &format!(" need = {value} "));
+                            text.insert_str(inner.end, &format!(" {key} = {value} "));
                         } else {
-                            text.insert_str(inner.end, &format!(", need = {value} "));
+                            text.insert_str(inner.end, &format!(", {key} = {value} "));
                         }
                     }
                 }
@@ -2234,14 +2275,32 @@ mod tests {
         // Unknown capability, wrong types, non-table
         // section: all malformed through the strict
         // contract.
-        assert!(parse_profile("x", "[capabilities]\nneed = false\nshell = true\n").is_err());
+        assert!(parse_profile("x", "[capabilities]\nneed = false\nbogus = true\n").is_err());
+        let err = parse_profile("x", "[capabilities]\nbogus = true\n").unwrap_err();
+        assert!(
+            err.to_string().contains("need") && err.to_string().contains("shell"),
+            "unknown-key message names both capabilities: {err}"
+        );
         assert!(parse_profile("x", "[capabilities]\nneed = \"false\"\n").is_err());
+        assert!(parse_profile("x", "[capabilities]\nshell = \"true\"\n").is_err());
+        assert!(parse_profile("x", "[capabilities]\nshell = 0\n").is_err());
         assert!(parse_profile("x", "[capabilities]\nneed = 0\n").is_err());
         assert!(parse_profile("x", "capabilities = true\n").is_err());
         assert!(parse_profile("x", "capabilities = \"need\"\n").is_err());
-        // The built-in default is enabled.
+        // The built-in default is NEED enabled, shell disabled.
         assert!(Profile::builtin_default().capabilities.need);
+        assert!(!Profile::builtin_default().capabilities.shell);
         assert!(Capabilities::default().need);
+        assert!(!Capabilities::default().shell);
+        // Profile without [capabilities] ⇒ shell false; explicit
+        // shell = true parses.
+        assert!(!parse_profile("x", "").unwrap().capabilities.shell);
+        assert!(parse_profile("x", "[capabilities]\nshell = true\n").unwrap().capabilities.shell);
+        assert!(parse_profile("x", "[capabilities]\nshell = true\n").unwrap().capabilities.need);
+        assert!(!parse_profile("x", "[capabilities]\nshell = true\nneed = false\n")
+            .unwrap()
+            .capabilities
+            .need);
     }
 
     #[test]
@@ -2282,17 +2341,170 @@ mod tests {
         assert!(capture.contains("[capabilities]\nneed = true\n"), "{capture}");
         assert_eq!(parse_profile("r", &capture).unwrap().capabilities, profile.capabilities);
         // Disabled renders in both modes and parses back.
-        profile.capabilities = Capabilities { need: false };
+        profile.capabilities = Capabilities {
+            need: false,
+            shell: false,
+        };
         let rendered = render_profile(&profile, None);
         assert!(rendered.contains("[capabilities]\nneed = false\n"), "{rendered}");
         assert_eq!(parse_profile("r", &rendered).unwrap(), profile);
         let capture = render_capture(&profile, None);
         assert_eq!(parse_profile("r", &capture).unwrap().capabilities, profile.capabilities);
         // The commented template parses (all comments)
-        // and documents the section.
+        // and documents the section, including the shell key.
         let template = profile_template("r");
         assert!(template.contains("# need = true"), "{template}");
+        assert!(template.contains("# shell = false"), "{template}");
         assert!(parse_profile("r", &template).is_ok());
+    }
+
+    #[test]
+    fn se1_shell_capability_renders_and_edits_in_every_representation() {
+        // Render and capture carry shell = true; capture always
+        // writes both keys explicitly and parses back.
+        let mut profile = Profile {
+            name: "r".to_string(),
+            provider: Some("Alpha".to_string()),
+            ..Profile::default()
+        };
+        profile.capabilities.shell = true;
+        let rendered = render_profile(&profile, None);
+        assert!(rendered.contains("shell = true"), "{rendered}");
+        assert!(!rendered.contains("need = true"), "default need stays omitted: {rendered}");
+        assert_eq!(parse_profile("r", &rendered).unwrap().capabilities, profile.capabilities);
+        let capture = render_capture(&profile, None);
+        assert!(capture.contains("need = true"), "{capture}");
+        assert!(capture.contains("shell = true"), "{capture}");
+        assert_eq!(parse_profile("r", &capture).unwrap().capabilities, profile.capabilities);
+
+        // Section form: toggle shell both ways, keeping need.
+        let text = "provider = \"Alpha\"\n\n[capabilities] # caps\nneed = false\n";
+        let out = edit_profile_text(
+            text,
+            &ProfileChanges {
+                shell: Some(Some(true)),
+                ..ProfileChanges::default()
+            },
+        );
+        let parsed = parse_profile("x", &out).unwrap();
+        assert!(parsed.capabilities.shell, "{out}");
+        assert!(!parsed.capabilities.need, "{out}");
+        let out = edit_profile_text(
+            &out,
+            &ProfileChanges {
+                shell: Some(None),
+                ..ProfileChanges::default()
+            },
+        );
+        let parsed = parse_profile("x", &out).unwrap();
+        assert!(!parsed.capabilities.shell, "{out}");
+        assert!(!parsed.capabilities.need, "need survives the shell clear: {out}");
+        assert!(out.contains("need = false"), "{out}");
+        // Clearing need while shell stays keeps the section.
+        let text = "[capabilities]\nneed = false\nshell = true\n";
+        let out = edit_profile_text(
+            text,
+            &ProfileChanges {
+                need: Some(None),
+                ..ProfileChanges::default()
+            },
+        );
+        let parsed = parse_profile("x", &out).unwrap();
+        assert!(parsed.capabilities.need, "{out}");
+        assert!(parsed.capabilities.shell, "{out}");
+        assert!(out.contains("[capabilities]"), "{out}");
+        assert!(out.contains("shell = true"), "{out}");
+        // Clearing the last key removes the section.
+        let out = edit_profile_text(
+            &out,
+            &ProfileChanges {
+                shell: Some(None),
+                ..ProfileChanges::default()
+            },
+        );
+        assert!(!out.contains("[capabilities]"), "{out}");
+        assert!(parse_profile("x", &out).unwrap().capabilities == Capabilities::default());
+
+        // Headerless dotted form: setting shell next to an
+        // existing dotted need writes a second dotted key.
+        let text = "provider = \"Alpha\"\ncapabilities.need = false\n";
+        let out = edit_profile_text(
+            text,
+            &ProfileChanges {
+                shell: Some(Some(true)),
+                ..ProfileChanges::default()
+            },
+        );
+        let parsed = parse_profile("x", &out).unwrap();
+        assert!(parsed.capabilities.shell, "{out}");
+        assert!(!parsed.capabilities.need, "{out}");
+        // Clearing each dotted key edits only its own line.
+        let out = edit_profile_text(
+            &out,
+            &ProfileChanges {
+                need: Some(None),
+                ..ProfileChanges::default()
+            },
+        );
+        let parsed = parse_profile("x", &out).unwrap();
+        assert!(parsed.capabilities.need, "{out}");
+        assert!(parsed.capabilities.shell, "{out}");
+
+        // Inline-table form: toggle shell in place, then clear it
+        // without disturbing need; clearing the last entry removes
+        // the whole assignment line.
+        let text = "capabilities = { need = false }\n";
+        let out = edit_profile_text(
+            text,
+            &ProfileChanges {
+                shell: Some(Some(true)),
+                ..ProfileChanges::default()
+            },
+        );
+        let parsed = parse_profile("x", &out).unwrap();
+        assert!(parsed.capabilities.shell, "{out}");
+        assert!(!parsed.capabilities.need, "{out}");
+        let out = edit_profile_text(
+            &out,
+            &ProfileChanges {
+                need: Some(None),
+                ..ProfileChanges::default()
+            },
+        );
+        let parsed = parse_profile("x", &out).unwrap();
+        assert!(parsed.capabilities.need, "{out}");
+        assert!(parsed.capabilities.shell, "{out}");
+        let out = edit_profile_text(
+            &out,
+            &ProfileChanges {
+                shell: Some(None),
+                ..ProfileChanges::default()
+            },
+        );
+        assert!(!out.contains("capabilities"), "no empty inline husk: {out}");
+        assert!(parse_profile("x", &out).unwrap().capabilities == Capabilities::default());
+
+        // An empty inline table gets the key inserted.
+        let out = edit_profile_text(
+            "capabilities = {}\n",
+            &ProfileChanges {
+                shell: Some(Some(true)),
+                ..ProfileChanges::default()
+            },
+        );
+        assert!(parse_profile("x", &out).unwrap().capabilities.shell, "{out}");
+    }
+
+    #[test]
+    fn se1_freshness_change_still_ignores_capabilities_only_differences() {
+        // Test 15 guard: SE1 does not touch freshness_change; a
+        // capabilities-only difference still returns None so
+        // SE1-F's later change is visible as its own diff.
+        let installed = crate::client::AiConfig::default();
+        let mut fresh = installed.clone();
+        fresh.capabilities.need = !installed.capabilities.need;
+        fresh.capabilities.shell = !installed.capabilities.shell;
+        assert_eq!(crate::client::freshness_change(&installed, &fresh), None);
     }
 
     #[test]
