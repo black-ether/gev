@@ -18,7 +18,7 @@
   - Targeted test execution (`cargo test --manifest-path ai/Cargo.toml --lib --test se2a1_unix --test se2a1_unix_probes --test se2a1_unix_reclamation`): 13.70 s wall including 4.87 s Cargo fingerprint; lib 371 passed (4.44 s), `se2a1_unix` 15 passed (3.58 s), `se2a1_unix_probes` 5 passed (0.25 s), `se2a1_unix_reclamation` 1 passed (0.33 s); 0 failed.
   - Repeated stress verification: compiled `se2a1_unix` test binary, 100 rounds of `spawn_failure_handshake_survives_leader_exit_race`: 12,800 failed-spawn executions, 0 failures, 29.48 s wall.
   - Broader AI regressions once (`cargo test --manifest-path ai/Cargo.toml --all-targets`): compile `--no-run` 357.03 s wall (Cargo 5m56s); test execution 16.55 s wall; 476 passed, 0 failed, 1 ignored (release perf probe) across lib and all integration targets.
-- CI reference: run submitted from the consolidated corrective commit; run reference recorded in final response after push (no polling).
+- CI reference: run `50143837282` (workflow `test`, status queued at submission; not polled): https://github.com/black-ether/gev/actions/runs/50143837282 on corrective commit `aba5c8e4f3ac9afaa24ab44d0a6ed2b6b98d8c93`.
 - Remaining/platform uncertainties: macOS ARM tests were cancelled in run `50136903010`, so neither ARM validation nor final macOS/Windows/Linux acceptance is claimed; CI must confirm both macOS runners for the new probe, handshake resolution and cleanup. WSL-native build-cache migration is deferred; timings reflect the 9p cache. No release rebuilds, installer tests or extension lifecycle tests were run in this correction.
 
 ## Original prompt
