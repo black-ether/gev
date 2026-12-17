@@ -2309,9 +2309,10 @@ fn whole_target(assembly: &Assembly, lines: &[String]) -> gev_ai::context::Targe
 /// verify_fresh_before_dispatch. The comparison covers exactly the
 /// fields `freshness_change` compares: the selection block, the
 /// provider name, the endpoint, the auth method, the credential
-/// reference (credential id or key env var), and the model. A
-/// change in one of those landing between resolution and dispatch
-/// refuses here, before anything is sent. This restores no client
+/// reference (credential id or key env var), the model, and the
+/// effective capabilities (need and shell). A change in one of
+/// those landing between resolution and dispatch refuses here,
+/// before anything is sent. This restores no client
 /// agreement: both resolutions are the daemon's own, from its own
 /// current files.
 fn recheck_fresh(root: &Path, request: &Request, resolved: &AiConfig) -> Result<(), String> {
@@ -3530,6 +3531,70 @@ mod tests {
             .expect_err("a model change between resolution and dispatch refuses");
         assert!(error.contains("model-b"), "the change is named: {error}");
         assert!(error.contains("nothing was sent"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn se1_f_daemon_recheck_catches_capability_change_after_resolution() {
+        // Deterministic seam for the resolve->dispatch window under a
+        // named profile: equal effective defaults pass, then a
+        // capability-only edit refuses before anything is sent.
+        let root = std::env::temp_dir().join(format!(
+            "gev-daemon-se1f-fresh-{}-{}",
+            std::process::id(),
+            new_session_id()
+        ));
+        std::fs::create_dir_all(root.join("profiles")).unwrap();
+        std::fs::write(
+            root.join("ai.toml"),
+            "[[providers]]\nname = \"Fixture\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"model-a\"\nauth = \"none\"\n",
+        )
+        .unwrap();
+        let write_profile = |caps: &str| {
+            std::fs::write(
+                root.join("profiles").join("work.toml"),
+                format!("provider = \"Fixture\"\n{caps}"),
+            )
+            .unwrap();
+        };
+        write_profile("[capabilities]\nneed = true\nshell = false\n");
+        let mut request = request_from_turn(
+            &Turn::bare("q"),
+            &Selection::NONE,
+            "",
+            LogSetting::Off,
+            None,
+            false,
+        );
+        request.selection.profile = Some("work".to_string());
+        let resolved = resolve(&root, &request).expect("initial resolution");
+        assert_eq!(
+            resolved.capabilities,
+            gev_ai::client::Capabilities::default()
+        );
+        assert!(recheck_fresh(&root, &request, &resolved).is_ok());
+        // Omitted capabilities resolve to the same effective defaults.
+        write_profile("");
+        assert!(
+            recheck_fresh(&root, &request, &resolved).is_ok(),
+            "omitted and explicit default capabilities are equivalent"
+        );
+        // Capability-only edits in either direction refuse.
+        for (caps, wording) in [
+            ("[capabilities]\nneed = false\n", "need false"),
+            ("[capabilities]\nshell = true\n", "shell true"),
+            (
+                "[capabilities]\nneed = false\nshell = true\n",
+                "need false, shell true",
+            ),
+        ] {
+            write_profile(caps);
+            let error = recheck_fresh(&root, &request, &resolved)
+                .expect_err("a capability change between resolution and dispatch refuses");
+            assert!(error.contains("capabilities"), "{wording}: {error}");
+            assert!(error.contains(wording), "{wording}: {error}");
+            assert!(error.contains("nothing was sent"), "{wording}: {error}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

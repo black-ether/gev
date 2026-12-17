@@ -2282,6 +2282,109 @@ fn a8d_predispatch_refuses_a_selection_change_after_prepare() {
     assert_eq!(stub.dropped(), 0);
 }
 
+/// SE1-F fixture: a named profile selected by the CLI assignment,
+/// under the Flow Alpha stub provider. Returns the home and the
+/// profile file path.
+fn se1_f_profile_home(tag: &str, stub: &FlowStub, profile_text: &str) -> (FlowHome, PathBuf) {
+    let home = a8d_home(tag, stub, "");
+    let profiles = home.ai().parent().unwrap().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    let profile_path = profiles.join("work.toml");
+    std::fs::write(&profile_path, profile_text).unwrap();
+    std::fs::write(home.state(), "profile_cli = \"work\"\n").unwrap();
+    (home, profile_path)
+}
+
+#[test]
+fn se1_f_predispatch_refuses_capability_change_after_prepare_with_zero_requests() {
+    let cases = [
+        (
+            "se1f-need-off",
+            "provider = \"Flow Alpha\"\n[capabilities]\nneed = true\nshell = false\n",
+            "provider = \"Flow Alpha\"\n[capabilities]\nneed = false\nshell = false\n",
+            "need true, shell false to need false, shell false",
+        ),
+        (
+            "se1f-shell-on",
+            "provider = \"Flow Alpha\"\n[capabilities]\nneed = true\nshell = false\n",
+            "provider = \"Flow Alpha\"\n[capabilities]\nneed = true\nshell = true\n",
+            "need true, shell false to need true, shell true",
+        ),
+    ];
+    for (tag, before, after, wording) in cases {
+        let stub = start_flow_stub(true);
+        let (home, profile_path) = se1_f_profile_home(tag, &stub, before);
+        let mut prompt = ScriptedPrompt::new();
+        let (cfg, store, log_dir_cfg) =
+            prepare(&mut prompt, &home.ai(), Some(&home.state()), &Selection::NONE)
+                .expect("the staged profile prepares");
+        assert_eq!(cfg.profile_name, "work");
+        std::fs::write(&profile_path, after).unwrap();
+        let slice = gev_ai::aistate::load_from_path_checked(&home.state()).unwrap();
+        let providers = AiProviders::load_from(&home.ai());
+        let profiles_dir = home.ai().parent().unwrap().join("profiles");
+        let fresh = resolve_selection(&providers, &slice, &Selection::NONE, &profiles_dir).unwrap();
+        assert_eq!(
+            gev_ai::client::freshness_change(&cfg, &fresh),
+            Some(FreshnessChange::CapabilitiesChanged),
+            "{tag}: capability-only change classified"
+        );
+        let text = freshness_change_text(FreshnessChange::CapabilitiesChanged, &cfg, &fresh);
+        assert!(
+            text.contains("capabilities") && text.contains(wording),
+            "{tag}: diagnostic: {text}"
+        );
+        let result = dispatch_after_prepare(
+            &Turn::bare("hello?"),
+            &cfg,
+            store,
+            log_dir_cfg.as_deref(),
+            false,
+            &home.ai(),
+            Some(&home.state()),
+            &Selection::NONE,
+        );
+        assert!(result.is_err(), "{tag}: the pre-dispatch check refuses");
+        assert!(stub.heads().is_empty(), "{tag}: zero provider requests reached the stub");
+        assert_eq!(stub.dropped(), 0);
+    }
+}
+
+#[test]
+fn se1_f_predispatch_accepts_equivalent_default_capabilities() {
+    let stub = start_flow_stub(true);
+    let (home, profile_path) = se1_f_profile_home(
+        "se1f-defaults",
+        &stub,
+        "provider = \"Flow Alpha\"\n",
+    );
+    let mut prompt = ScriptedPrompt::new();
+    let (cfg, store, log_dir_cfg) =
+        prepare(&mut prompt, &home.ai(), Some(&home.state()), &Selection::NONE)
+            .expect("the staged profile prepares");
+    assert_eq!(cfg.capabilities, gev_ai::client::Capabilities::default());
+    // Rewrite omitted capabilities to their explicit default values.
+    std::fs::write(
+        &profile_path,
+        "provider = \"Flow Alpha\"\n[capabilities]\nneed = true\nshell = false\n",
+    )
+    .unwrap();
+    let answer = dispatch_after_prepare(
+        &Turn::bare("hello?"),
+        &cfg,
+        store,
+        log_dir_cfg.as_deref(),
+        false,
+        &home.ai(),
+        Some(&home.state()),
+        &Selection::NONE,
+    )
+    .expect("equivalent default capabilities are not a freshness change");
+    assert_eq!(answer, FLOW_REPLY);
+    assert_eq!(stub.chat_heads().len(), 1, "the turn dispatched normally");
+    assert_eq!(stub.dropped(), 0);
+}
+
 #[test]
 fn a8d_predispatch_ignores_an_unrelated_providers_change() {
     let stub = start_flow_stub(true);

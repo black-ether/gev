@@ -2496,15 +2496,49 @@ mod tests {
     }
 
     #[test]
-    fn se1_freshness_change_still_ignores_capabilities_only_differences() {
-        // Test 15 guard: SE1 does not touch freshness_change; a
-        // capabilities-only difference still returns None so
-        // SE1-F's later change is visible as its own diff.
+    fn se1_f_freshness_change_detects_capabilities_only_differences() {
+        // SE1-F deliberately changes the SE1 guard: a capability-only
+        // difference now refuses the stale preparation.
         let installed = crate::client::AiConfig::default();
         let mut fresh = installed.clone();
         fresh.capabilities.need = !installed.capabilities.need;
         fresh.capabilities.shell = !installed.capabilities.shell;
-        assert_eq!(crate::client::freshness_change(&installed, &fresh), None);
+        assert_eq!(
+            crate::client::freshness_change(&installed, &fresh),
+            Some(crate::client::FreshnessChange::CapabilitiesChanged)
+        );
+    }
+
+    #[test]
+    fn se1_f_omitted_and_explicit_default_capabilities_are_equivalent() {
+        let slice = AiSlice::default();
+        let providers = providers();
+        let resolve = |text: &str| {
+            let profile = parse_profile("r", text).unwrap();
+            resolve_profile_config(&providers, &slice, &profile).unwrap()
+        };
+        let omitted = resolve("provider = \"Alpha\"\n");
+        for (label, text) in [
+            ("need explicit default", "provider = \"Alpha\"\n[capabilities]\nneed = true\n"),
+            ("shell explicit default", "provider = \"Alpha\"\n[capabilities]\nshell = false\n"),
+            (
+                "both explicit defaults",
+                "provider = \"Alpha\"\n[capabilities]\nneed = true\nshell = false\n",
+            ),
+        ] {
+            let explicit = resolve(text);
+            assert_eq!(explicit.capabilities, omitted.capabilities, "{label}");
+            assert_eq!(
+                crate::client::freshness_change(&omitted, &explicit),
+                None,
+                "{label}: equivalent effective capabilities are not a freshness change"
+            );
+        }
+        let changed = resolve("provider = \"Alpha\"\n[capabilities]\nneed = false\n");
+        assert_eq!(
+            crate::client::freshness_change(&omitted, &changed),
+            Some(crate::client::FreshnessChange::CapabilitiesChanged)
+        );
     }
 
     #[test]

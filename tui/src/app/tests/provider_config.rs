@@ -1138,6 +1138,83 @@ fn e1_b3_editor_profile_edits_apply_at_the_next_turn() {
 }
 
 #[test]
+fn se1_f_editor_freshness_gate_refuses_capability_change_without_dispatch() {
+    // SE1-F: under a named profile, a capability-only profile edit
+    // between turns refuses the stale preparation without a provider
+    // request; the next Enter then uses the freshly resolved profile.
+    let cases = [
+        (
+            "se1f-editor-need",
+            "provider = \"Alpha\"\n[capabilities]\nneed = false\n",
+            false,
+            false,
+            "need true, shell false to need false, shell false",
+        ),
+        (
+            "se1f-editor-shell",
+            "provider = \"Alpha\"\n[capabilities]\nshell = true\n",
+            true,
+            true,
+            "need true, shell false to need true, shell true",
+        ),
+    ];
+    for (tag, after, expect_need, expect_shell, wording) in cases {
+        let _guard = lock_unpoisoned(&HOME_LOCK);
+        let (url, bodies) =
+            ai_stub_recording(vec![ai_sse(&["one"]), ai_sse(&["two"])]);
+        let (home, mut m, _state_path) = a7f2_panel(
+            tag,
+            &a8d_toml(&url),
+            "profile_editor = \"work\"\n",
+        );
+        let profiles = home.config_dir().join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        let profile_path = profiles.join("work.toml");
+        std::fs::write(&profile_path, "provider = \"Alpha\"\n").unwrap();
+        let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
+        m.open_ai_panel();
+        assert_eq!(
+            m.ai.session.config().map(|c| c.capabilities),
+            Some(ai::Capabilities::default())
+        );
+        a8d_send(&mut m);
+        ai_wait_idle(&mut m);
+        assert_eq!(lock_unpoisoned(&bodies).len(), 1, "first send dispatched");
+
+        std::fs::write(&profile_path, after).unwrap();
+        a8d_send(&mut m);
+        assert!(!m.ai.streaming(), "{tag}: the stale preparation refused");
+        assert_eq!(
+            lock_unpoisoned(&bodies).len(),
+            1,
+            "{tag}: zero provider requests on refusal"
+        );
+        let notices = ai_notices(&m);
+        assert!(
+            notices.iter().any(|n| {
+                n.contains("sending refused")
+                    && n.contains("capabilities for profile \"work\" changed from")
+                    && n.contains(wording)
+            }),
+            "{tag}: notice names the capability change: {notices:?}"
+        );
+        let cfg = m.ai.session.config().expect("fresh config installed");
+        assert_eq!(cfg.capabilities.need, expect_need, "{tag}: need adopted");
+        assert_eq!(cfg.capabilities.shell, expect_shell, "{tag}: shell adopted");
+
+        a8d_send(&mut m);
+        ai_wait_idle(&mut m);
+        assert_eq!(
+            lock_unpoisoned(&bodies).len(),
+            2,
+            "{tag}: subsequent send dispatches under the fresh profile"
+        );
+        drop(m);
+        drop(home);
+    }
+}
+
+#[test]
 fn e1_editor_assignment_change_does_not_switch_the_session() {
     // E1/C1.5: the panel binds its profile at first
     // resolution; a later assignment change (written

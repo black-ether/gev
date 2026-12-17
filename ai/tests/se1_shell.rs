@@ -501,6 +501,67 @@ fn se1_disabled_shell_reply_is_final_text_and_prompt_unchanged() {
     assert!(!system.contains("<:SHELL_Start:>"));
 }
 
+#[test]
+fn se1_f_capability_snapshot_survives_profile_edit_and_next_turn_uses_fresh_config() {
+    let tmp = TempDir::new("se1f-snapshot");
+    let request_text = shell_json("echo once", None, None);
+    let stub = start_stub(vec![
+        reply_one(&request_text),
+        reply_one("done"),
+        reply_one(&request_text),
+    ]);
+    let enabled = config(&tmp, &stub.base_url, false, true);
+    let disabled = config(&tmp, &stub.base_url, false, false);
+    let mock = Arc::new(MockExecutor::new());
+    mock.script_outcome(ExecOutcome::Exited(0));
+    let mut session = shell_session(
+        &enabled,
+        scope(&tmp, shell_file(&tmp)),
+        None,
+        Some(mock.clone()),
+    );
+    let doc = EmptyDoc;
+    assert_eq!(send(&mut session, &enabled, "first"), SendOutcome::Dispatched);
+    let (_outs, id, _view) = wait_approval(&mut session, &doc);
+    // The host adopts a freshly resolved profile after admission, while
+    // the approval is pending: the admitted turn keeps its snapshot.
+    session.set_config(disabled.clone());
+    assert!(session.approve(id));
+    let outcomes = wait_turn_end(&mut session, &doc);
+    assert_eq!(mock.calls(), 1, "pending approval keeps the admitted shell snapshot");
+    assert!(outcomes.iter().any(|o| matches!(
+        o,
+        Outcome::AnswerCompleted {
+            disposition: AnswerDisposition::Final,
+            ..
+        }
+    )));
+
+    // The next turn resolves and uses the fresh disabled capability:
+    // the SHELL-shaped reply is ordinary final text, with no execution.
+    assert_eq!(send(&mut session, &disabled, "second"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session, &doc);
+    assert_eq!(mock.calls(), 1, "subsequent turn does not execute under disabled shell");
+    assert!(!outcomes
+        .iter()
+        .any(|o| matches!(o, Outcome::ApprovalRequested { .. })));
+    assert!(outcomes.iter().any(|o| matches!(
+        o,
+        Outcome::AnswerCompleted {
+            disposition: AnswerDisposition::Final,
+            ..
+        }
+    )));
+    let last_assistant = session
+        .history()
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant")
+        .expect("assistant history entry");
+    assert_eq!(last_assistant.content, request_text);
+    assert_eq!(lock_unpoisoned(&stub.bodies).len(), 3);
+}
+
 // ---- 2. Enabled without an executor ----
 
 #[test]

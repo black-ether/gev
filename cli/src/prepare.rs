@@ -399,6 +399,14 @@ pub(super) fn freshness_change_text(
             "the model for '{}' changed from {} to {}",
             installed.provider_name, installed.model, fresh.model
         ),
+        FreshnessChange::CapabilitiesChanged => format!(
+            "the capabilities for profile '{}' changed from need {}, shell {} to need {}, shell {}",
+            installed.profile_name,
+            installed.capabilities.need,
+            installed.capabilities.shell,
+            fresh.capabilities.need,
+            fresh.capabilities.shell
+        ),
     }
 }
 
@@ -413,8 +421,9 @@ pub(super) fn freshness_change_text(
 /// (the checked slice load — fail closed on an
 /// unreliable read — a fresh `ai.toml` load, the
 /// one snapshot assembly through
-/// `resolve_for_use`) and compares the six
-/// security fields (`freshness_change`). Any
+/// `resolve_for_use`) and compares the
+/// freshness fields and effective capabilities
+/// (`freshness_change`). Any
 /// difference refuses before dispatch: nothing is
 /// transmitted, the fresh values are never
 /// silently adopted for this turn, and the

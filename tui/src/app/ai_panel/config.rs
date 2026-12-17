@@ -746,9 +746,9 @@ impl Model {
     /// snapshot assembly (`merged_with_state`), and
     /// the panel's own two-step resolution shape —
     /// and compares the result against the installed
-    /// config on the six security fields
-    /// (`ai::freshness_change`). Any difference
-    /// refuses the turn BEFORE dispatch: nothing is
+    /// config on the freshness fields and effective
+    /// capabilities (`ai::freshness_change`). Any
+    /// difference refuses the turn BEFORE dispatch: nothing is
     /// transmitted, the fresh values are never
     /// silently adopted for this turn, and the
     /// refusal names what changed. The panel then
@@ -1011,6 +1011,7 @@ impl Model {
                     {
                         Some(change)
                     }
+                    ai::FreshnessChange::CapabilitiesChanged => Some(change),
                     _ => None,
                 },
             };
@@ -1024,10 +1025,19 @@ impl Model {
                         "the authentication method for \"{}\" changed",
                         installed.provider_name
                     ),
-                    _ => format!(
+                    ai::FreshnessChange::CredentialChanged => format!(
                         "the credential reference for \"{}\" changed",
                         installed.provider_name
                     ),
+                    ai::FreshnessChange::CapabilitiesChanged => format!(
+                        "the capabilities for profile \"{}\" changed from need {}, shell {} to need {}, shell {}",
+                        installed.profile_name,
+                        installed.capabilities.need,
+                        installed.capabilities.shell,
+                        fresh_cfg.capabilities.need,
+                        fresh_cfg.capabilities.shell
+                    ),
+                    _ => unreachable!("only security changes reach this diagnostic"),
                 };
                 self.ai_notice(format!(
                     "sending refused — nothing was sent: {what} outside this panel \
@@ -1151,6 +1161,14 @@ impl Model {
             ai::FreshnessChange::ModelChanged => format!(
                 "the model for \"{}\" changed from {} to {}",
                 installed.provider_name, installed.model, fresh_cfg.model
+            ),
+            ai::FreshnessChange::CapabilitiesChanged => format!(
+                "the capabilities for profile \"{}\" changed from need {}, shell {} to need {}, shell {}",
+                installed.profile_name,
+                installed.capabilities.need,
+                installed.capabilities.shell,
+                fresh_cfg.capabilities.need,
+                fresh_cfg.capabilities.shell
             ),
         };
         self.ai_notice(format!(

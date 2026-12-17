@@ -1119,6 +1119,10 @@ pub enum FreshnessChange {
     CredentialChanged,
     /// The effective model changed.
     ModelChanged,
+    /// The effective capabilities changed: either
+    /// `need` or `shell` moved between the installed
+    /// and fresh resolutions (SE1-F).
+    CapabilitiesChanged,
 }
 
 /// The W2 send-time freshness comparison (A8d):
@@ -1127,18 +1131,21 @@ pub enum FreshnessChange {
 /// freshly loaded state at turn start, through
 /// [`AiProviders::merged_with_state`] /
 /// [`AiProviders::resolve_for_use`]). Returns the
-/// FIRST differing security-relevant field, or
-/// `None` when the two agree on all six:
+/// FIRST differing freshness-relevant field, or
+/// `None` when the two agree on all of:
 ///
-/// 1. removal blocks covering the selection,
-/// 2. the selected provider's identity,
-/// 3. the full endpoint (the whole `base_url`
+/// 1. the profile identity,
+/// 2. removal blocks covering the selection,
+/// 3. the selected provider's identity,
+/// 4. the full endpoint (the whole `base_url`
 ///    string — origin and path, not origin alone),
-/// 4. the authentication method,
-/// 5. the credential reference (`credential`, and
+/// 5. the authentication method,
+/// 6. the credential reference (`credential`, and
 ///    `api_key_env` — the reference an `env`
 ///    provider's key is resolved through),
-/// 6. the model.
+/// 7. the model,
+/// 8. the effective capabilities (`capabilities`,
+///    both `need` and `shell`).
 ///
 /// The comparison is deliberately field-scoped,
 /// NOT a whole-config equality: the shared layers
@@ -1180,6 +1187,9 @@ pub fn freshness_change(installed: &AiConfig, fresh: &AiConfig) -> Option<Freshn
     }
     if fresh.model != installed.model {
         return Some(FreshnessChange::ModelChanged);
+    }
+    if fresh.capabilities != installed.capabilities {
+        return Some(FreshnessChange::CapabilitiesChanged);
     }
     None
 }

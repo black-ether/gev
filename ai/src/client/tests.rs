@@ -1755,6 +1755,70 @@ fn a8d_freshness_change_classifies_each_security_field() {
     );
 }
 
+/// SE1-F: effective capabilities participate in the shared
+/// freshness comparison. Each single-capability transition and
+/// simultaneous transitions classify as CapabilitiesChanged;
+/// unchanged capabilities never produce a difference.
+#[test]
+fn se1_f_freshness_change_classifies_capability_changes() {
+    let base = AiConfig {
+        capabilities: Capabilities {
+            need: true,
+            shell: false,
+        },
+        ..AiConfig::default()
+    };
+    assert_eq!(freshness_change(&base, &base.clone()), None);
+
+    let cases = [
+        ("need true -> false", (true, false), (false, false)),
+        ("need false -> true", (false, false), (true, false)),
+        ("shell true -> false", (true, true), (true, false)),
+        ("shell false -> true", (true, false), (true, true)),
+        (
+            "simultaneous true/false -> false/true",
+            (true, false),
+            (false, true),
+        ),
+        (
+            "simultaneous false/true -> true/false",
+            (false, true),
+            (true, false),
+        ),
+    ];
+    for (label, (installed_need, installed_shell), (fresh_need, fresh_shell)) in cases {
+        let installed = AiConfig {
+            capabilities: Capabilities {
+                need: installed_need,
+                shell: installed_shell,
+            },
+            ..base.clone()
+        };
+        let fresh = AiConfig {
+            capabilities: Capabilities {
+                need: fresh_need,
+                shell: fresh_shell,
+            },
+            ..base.clone()
+        };
+        assert_eq!(
+            freshness_change(&installed, &fresh),
+            Some(FreshnessChange::CapabilitiesChanged),
+            "{label}"
+        );
+    }
+
+    // Existing field precedence is unchanged: a model change still
+    // classifies as ModelChanged even when capabilities changed too.
+    let mut fresh = base.clone();
+    fresh.model = "a/changed".to_string();
+    fresh.capabilities.need = false;
+    assert_eq!(
+        freshness_change(&base, &fresh),
+        Some(FreshnessChange::ModelChanged)
+    );
+}
+
 #[test]
 fn a6f3_resolve_enforces_removal_blocks() {
     // The set as it stands after a removal
