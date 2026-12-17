@@ -128,38 +128,57 @@ impl CaptureStatus {
 }
 
 /// The bounded excerpt of a command's merged output.
+///
+/// Two accountings are kept separate:
+/// - raw capture: `raw_bytes_observed` counts the bytes taken from the
+///   merged stream before any decoding or sanitisation;
+/// - sanitised UTF-8 observation: `sanitised_bytes_produced` counts the
+///   UTF-8 bytes of the sanitised, redacted stream, and
+///   `retained_bytes = text.len()` + `omitted_bytes` always equals it.
+///
+/// Line counts are in the sanitised observation unit as well.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputExcerpt {
     /// Retained, decoded and control-sanitised text (head+tail
     /// when truncated).
     pub text: String,
-    /// Raw byte count observed from the stream.
-    pub observed_bytes: usize,
+    /// Raw byte count observed from the merged stream (capture unit).
+    pub raw_bytes_observed: usize,
+    /// Sanitised UTF-8 bytes produced (post-sanitisation and
+    /// post-redaction); equals `retained_bytes + omitted_bytes`.
+    pub sanitised_bytes_produced: usize,
     /// UTF-8 byte count of `text`.
     pub retained_bytes: usize,
-    /// Bytes not retained in the excerpt (saturating).
+    /// Sanitised bytes not retained in the excerpt.
     pub omitted_bytes: usize,
-    /// Line count of the observed sanitised stream.
-    pub observed_lines: usize,
+    /// Line count of the sanitised stream.
+    pub sanitised_lines_produced: usize,
     /// Line count of `text`.
     pub retained_lines: usize,
-    /// Lines not retained in the excerpt (saturating).
+    /// Sanitised lines not retained in the excerpt.
     pub omitted_lines: usize,
     /// Whether a retention bound forced head+tail truncation.
     pub capture: CaptureStatus,
+    /// True only when the excerpt was produced with boundary-safe
+    /// redaction of the registration set carried by the request.
+    /// The Session fails closed on a truncated excerpt whose
+    /// producer cannot make that claim while secrets are registered.
+    pub boundary_safe_redaction: bool,
 }
 
 impl OutputExcerpt {
     pub fn empty() -> OutputExcerpt {
         OutputExcerpt {
             text: String::new(),
-            observed_bytes: 0,
+            raw_bytes_observed: 0,
+            sanitised_bytes_produced: 0,
             retained_bytes: 0,
             omitted_bytes: 0,
-            observed_lines: 0,
+            sanitised_lines_produced: 0,
             retained_lines: 0,
             omitted_lines: 0,
             capture: CaptureStatus::Complete,
+            boundary_safe_redaction: false,
         }
     }
 
@@ -168,10 +187,45 @@ impl OutputExcerpt {
     }
 }
 
+/// The registered-secret set carried with a prepared request so an
+/// executor's bounded collector can redact across chunk and
+/// truncation boundaries without the Session importing executor
+/// internals. Its `Debug` never prints secret values.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RedactionConfig {
+    secrets: Vec<String>,
+}
+
+impl RedactionConfig {
+    pub fn new(secrets: Vec<String>) -> RedactionConfig {
+        RedactionConfig { secrets }
+    }
+
+    pub fn secrets(&self) -> &[String] {
+        &self.secrets
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.secrets.is_empty()
+    }
+
+    pub fn redact(&self, text: &str) -> (String, usize) {
+        crate::ailog::redact_with(&self.secrets, text)
+    }
+}
+
+impl std::fmt::Debug for RedactionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedactionConfig")
+            .field("secret_count", &self.secrets.len())
+            .finish()
+    }
+}
+
 /// The complete child environment (credential exclusions applied
 /// last) and effective settings preparation pinned before
 /// approval.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PreparedExecRequest {
     pub execution_id: ExecutionId,
     pub command: String,
@@ -183,6 +237,25 @@ pub struct PreparedExecRequest {
     /// 600 s ceiling; carried for the terminal result.
     pub timeout_clamped: bool,
     pub output_limits: OutputLimits,
+    /// Registered secrets the executor must apply through its
+    /// collector (see `OutputExcerpt::boundary_safe_redaction`).
+    pub redaction: RedactionConfig,
+}
+
+impl std::fmt::Debug for PreparedExecRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedExecRequest")
+            .field("execution_id", &self.execution_id)
+            .field("command", &self.command)
+            .field("shell", &self.shell)
+            .field("cwd", &self.cwd)
+            .field("env", &format_args!("<{} entries redacted>", self.env.len()))
+            .field("timeout", &self.timeout)
+            .field("timeout_clamped", &self.timeout_clamped)
+            .field("output_limits", &self.output_limits)
+            .field("redaction", &self.redaction)
+            .finish()
+    }
 }
 
 /// The display-safe projection of a prepared request shown in
@@ -371,10 +444,34 @@ impl ExecResult {
 }
 
 /// The replaceable execution boundary. `execute` blocks on a
-/// dedicated execution worker, never on `Session::poll`; it
-/// returns only after any reader it owns is stopped and joined
-/// and its processes/handles are reclaimed, or with cleanup
-/// status != Complete naming the unreclaimed resource.
+/// dedicated execution worker, never on `Session::poll`.
+///
+/// Mandatory executor obligations (A9.1, SE2 deliverable — the
+/// contract exists now so SE2 implements against it):
+/// - **Cancellation:** observe `ExecControl::is_cancelled()` and
+///   stop the execution, returning `ExecOutcome::Cancelled` (the
+///   control is advisory to Session; an executor that ignores it
+///   leaks its worker, so observing it is mandatory).
+/// - **Timeout:** enforce `PreparedExecRequest::timeout` as a
+///   monotonic wall-clock deadline and return
+///   `ExecOutcome::TimedOut`; cleanup grace and drain follow it.
+/// - **Reclamation:** return only after every process/group/job it
+///   owns is terminated or confirmed exited, every reader it owns
+///   is stopped and joined, and all handles it opened are closed —
+///   or with cleanup status != `Complete` naming the specific
+///   unreclaimed resource. Returning with a still-blocked detached
+///   reader is a contract violation, not a cleanup status.
+/// - **Redaction:** configure the bounded collector with
+///   `req.redaction` so registered secrets are removed across chunk
+///   and truncation boundaries; set
+///   `OutputExcerpt::boundary_safe_redaction = true` only when that
+///   was done. If the executor cannot establish safe excerpt
+///   handling it must leave the flag false and the Session fails
+///   closed for a truncated excerpt.
+/// - **Output bounds:** respect `req.output_limits`; the Session
+///   re-enforces them at the replacement boundary.
+/// - **Identity:** Session owns the execution ID and timeout-clamp
+///   flag and normalizes returned values.
 pub trait ShellExecutor: Send + Sync {
     fn execute(
         &self,
@@ -388,15 +485,29 @@ pub trait ShellExecutor: Send + Sync {
 /// resolution and the host's environment source. Session never
 /// resolves a shell executable and never reads the process
 /// environment itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExecScope {
     pub base_cwd: PathBuf,
     pub shell: ResolvedShell,
     pub env: Vec<(OsString, OsString)>,
     /// Names of host-managed credential variables removed as the
     /// final preparation step (Windows matching is
-    /// case-insensitive).
+    /// case-insensitive). Exclusions are enumerated names only —
+    /// never wildcard patterns (policy ruling 1). Populating this
+    /// list in production hosts remains a requirement before any
+    /// production execution enablement (SE2/SE3).
     pub credential_vars: Vec<OsString>,
+}
+
+impl std::fmt::Debug for ExecScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecScope")
+            .field("base_cwd", &self.base_cwd)
+            .field("shell", &self.shell)
+            .field("env", &format_args!("<{} entries redacted>", self.env.len()))
+            .field("credential_vars", &self.credential_vars)
+            .finish()
+    }
 }
 
 impl ExecScope {
@@ -447,12 +558,10 @@ fn remove_env_name(env: &mut Vec<(OsString, OsString)>, name: &OsStr) {
 fn set_env(env: &mut Vec<(OsString, OsString)>, key: OsString, value: OsString) {
     let mut replaced = false;
     for (k, v) in env.iter_mut() {
-        if env_names_equal(k, &key) {
-            if !replaced {
-                *k = key.clone();
-                *v = value.clone();
-                replaced = true;
-            }
+        if env_names_equal(k, &key) && !replaced {
+            *k = key.clone();
+            *v = value.clone();
+            replaced = true;
         }
     }
     if replaced {
@@ -766,10 +875,11 @@ pub fn write_execution_end(logger: Option<&AiLogger>, turn_id: u64, result: &Exe
         outcome: result.outcome.as_str().to_string(),
         exit_code: result.outcome.exit_code(),
         duration_ms: result.duration.as_millis().min(u64::MAX as u128) as u64,
-        observed_bytes: result.output.observed_bytes,
+        raw_bytes_observed: result.output.raw_bytes_observed,
+        sanitised_bytes_produced: result.output.sanitised_bytes_produced,
         retained_bytes: result.output.retained_bytes,
         omitted_bytes: result.output.omitted_bytes,
-        observed_lines: result.output.observed_lines,
+        sanitised_lines_produced: result.output.sanitised_lines_produced,
         retained_lines: result.output.retained_lines,
         omitted_lines: result.output.omitted_lines,
         redactions: result.redactions,
@@ -785,11 +895,15 @@ pub fn write_execution_end(logger: Option<&AiLogger>, turn_id: u64, result: &Exe
 
 /// The Session's ownership record for a live execution. The
 /// logger is optional: custody transfer and cleanup work with or
-/// without logging.
+/// without logging. Session-owned metadata (identity, timeout
+/// clamp, output limits) lives here rather than being trusted
+/// from an executor's returned result.
 pub struct ExecHandle {
     pub(crate) worker: std::thread::JoinHandle<ExecResult>,
     pub(crate) control: ExecControl,
     pub(crate) execution_id: ExecutionId,
+    pub(crate) timeout_clamped: bool,
+    pub(crate) output_limits: OutputLimits,
     pub(crate) logger: Option<Arc<AiLogger>>,
     pub(crate) turn_id: u64,
 }
@@ -799,6 +913,8 @@ impl ExecHandle {
         worker: std::thread::JoinHandle<ExecResult>,
         control: ExecControl,
         execution_id: ExecutionId,
+        timeout_clamped: bool,
+        output_limits: OutputLimits,
         logger: Option<Arc<AiLogger>>,
         turn_id: u64,
     ) -> ExecHandle {
@@ -806,6 +922,8 @@ impl ExecHandle {
             worker,
             control,
             execution_id,
+            timeout_clamped,
+            output_limits,
             logger,
             turn_id,
         }
@@ -981,6 +1099,7 @@ mod tests {
             timeout: Duration::from_secs(120),
             timeout_clamped: false,
             output_limits: OutputLimits::default(),
+            redaction: RedactionConfig::default(),
         };
         let view = ApprovalRequest::from_prepared(&req);
         assert_eq!(view.execution_id, ExecutionId(7));
@@ -989,11 +1108,14 @@ mod tests {
         assert_eq!(view.shell_executable, PathBuf::from("/bin/bash"));
         assert_eq!(view.cwd, PathBuf::from("/tmp/work"));
         assert_eq!(view.timeout_s, 120);
-        assert_eq!(view.timeout_clamped, false);
+        assert!(!view.timeout_clamped);
         assert!(view.policy.contains("approval"));
         let bytes = serde_json::to_string(&view).unwrap();
         assert!(!bytes.contains("SECRET"), "{bytes}");
         assert!(!bytes.contains("SECRET_VAR"), "{bytes}");
+        let debug = format!("{req:?}");
+        assert!(!debug.contains("SECRET_VALUE"), "env value leaked: {debug}");
+        assert!(!debug.contains("SECRET_VAR"), "env name leaked: {debug}");
     }
 
     #[test]

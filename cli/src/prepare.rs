@@ -60,6 +60,9 @@ pub(super) fn refusal_text(refusal: Refusal) -> String {
              sent over plain HTTP"
                 .to_string()
         }
+        Refusal::ExecutionActive => {
+            "a shell execution is still active; wait for it to finish or cancel it".to_string()
+        }
         Refusal::NoModel => {
             "the selected provider has no model chosen — pick one in gev-editor"
                 .to_string()

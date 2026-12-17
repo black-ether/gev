@@ -210,6 +210,7 @@ mod tests {
             timeout: Duration::from_secs(120),
             timeout_clamped: false,
             output_limits: super::super::OutputLimits::default(),
+            redaction: super::super::RedactionConfig::default(),
         }
     }
 

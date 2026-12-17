@@ -42,17 +42,21 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::ailog::{self, AiLogger, RequestEnd, RequestTrace, ResponseData, TargetInfo};
+use super::ailog::{
+    self, redact_with, AiLogger, RequestEnd, RequestTrace, ResponseData, SecretSet,
+    StreamingRedactor, TargetInfo,
+};
 use super::client::{
     parse_need, request_body_bytes, resolve_key_live, spawn_request_traced_with_facts, AiConfig,
     AiEvent, Capabilities, RequestFacts,
     AuthMethod, ChatMessage, CredentialStore, KeyResolution, Need, Usage,
 };
 use super::context::{append_shell_layer, est_messages_tokens, system_content_configured};
+use super::exec::collector::normalize_excerpt;
 use super::exec::{
     self, ApprovalRequest, CleanupStatus, ExecControl, ExecDialect, ExecHandle, ExecOutcome,
-    ExecResult, ExecScope, ExecutionId, ExecutionSink, NullSink, OutputLimits,
-    PreparedExecRequest, ShellExecutor,
+    ExecResult, ExecScope, ExecutionId, ExecutionSink, NullSink, OutputLimits, OutputSnapshot,
+    PreparedExecRequest, RedactionConfig, ShellExecutor,
 };
 use super::retrieval::{fetch, HostDocument};
 
@@ -119,6 +123,10 @@ pub enum Refusal {
     /// released only to HTTPS (loopback HTTP
     /// excepted), never silently, never keyless.
     InsecureDestination,
+    /// An execution is still active in this Session: a new turn is
+    /// refused until it reaches its terminal outcome or is cancelled
+    /// and its resources are reclaimed.
+    ExecutionActive,
     /// The active provider has no model chosen.
     NoModel,
     /// The explicitly selected provider was rejected
@@ -255,10 +263,11 @@ pub struct ExecResultSummary {
     /// `complete`, `survivors_possible`, or `failed`.
     pub cleanup: String,
     pub cleanup_reason: Option<String>,
-    pub observed_bytes: usize,
+    pub raw_bytes_observed: usize,
+    pub sanitised_bytes_produced: usize,
     pub retained_bytes: usize,
     pub omitted_bytes: usize,
-    pub observed_lines: usize,
+    pub sanitised_lines_produced: usize,
     pub retained_lines: usize,
     pub omitted_lines: usize,
     pub capture: String,
@@ -276,10 +285,11 @@ impl ExecResultSummary {
             redactions: result.redactions,
             cleanup: result.cleanup.as_str().to_string(),
             cleanup_reason: result.cleanup.detail().map(str::to_string),
-            observed_bytes: result.output.observed_bytes,
+            raw_bytes_observed: result.output.raw_bytes_observed,
+            sanitised_bytes_produced: result.output.sanitised_bytes_produced,
             retained_bytes: result.output.retained_bytes,
             omitted_bytes: result.output.omitted_bytes,
-            observed_lines: result.output.observed_lines,
+            sanitised_lines_produced: result.output.sanitised_lines_produced,
             retained_lines: result.output.retained_lines,
             omitted_lines: result.output.omitted_lines,
             capture: result.output.capture.as_str().to_string(),
@@ -478,11 +488,37 @@ pub struct CancelReport {
 }
 
 /// One prepared request awaiting the host's one-shot decision
-/// (A10). Session holds at most one.
+/// (A10). Session holds at most one. The executor and request are
+/// pinned when the approval is prepared: changing the Session's
+/// executor attachment afterwards cannot alter this approval's
+/// execution.
 struct PendingApproval {
     execution_id: ExecutionId,
     origin: (u64, u64),
     request: PreparedExecRequest,
+    executor: Option<Arc<dyn ShellExecutor>>,
+}
+
+/// Progress sink wrapper: registered secrets are removed from
+/// progress snapshots before they reach the host sink, with the
+/// streaming carry-over window so a secret split across snapshots
+/// is scrubbed as a whole.
+struct RedactingSink {
+    inner: Arc<dyn ExecutionSink>,
+    redactor: std::sync::Mutex<StreamingRedactor>,
+}
+
+impl ExecutionSink for RedactingSink {
+    fn progress(&self, snapshot: &OutputSnapshot) {
+        let (text, _) = self
+            .redactor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .feed(&snapshot.text);
+        let mut out = snapshot.clone();
+        out.text = text;
+        self.inner.progress(&out);
+    }
 }
 
 /// One AI conversation's engine-owned state. Exactly
@@ -636,6 +672,10 @@ pub struct Session {
     /// Optional host sink for execution progress
     /// (snapshots only; default drops them).
     exec_sink: Arc<dyn ExecutionSink>,
+    /// Registered secrets shared with the logger when one is
+    /// attached; owned by Session otherwise, so redaction works
+    /// independently of persistent logging.
+    secrets: SecretSet,
     /// At most one pending approval (A10).
     pending_approval: Option<PendingApproval>,
     /// The live execution owned by Session (A9).
@@ -715,6 +755,7 @@ impl Session {
             executor: None,
             exec_scope: None,
             exec_sink: Arc::new(NullSink),
+            secrets: SecretSet::new(),
             pending_approval: None,
             exec_handle: None,
             exec_result_rx: None,
@@ -824,10 +865,26 @@ impl Session {
     /// later log call is made from in here or by the
     /// request worker).
     pub fn attach_logger(&mut self, log: Arc<AiLogger>) {
+        // Share one registered-secret set between the logger and
+        // the Session: host registrations on the logger protect
+        // model-facing observations too, and Session registrations
+        // protect every record.
+        let set = log.secret_set();
+        set.merge_from(&self.secrets);
+        self.secrets = set;
         if let Some(title) = self.title.as_deref() {
             log.metadata_update(Some(title));
         }
         self.log = Some(log);
+    }
+
+    /// Register a credential value for scrubbing from model-facing
+    /// observations, subsequent provider requests, progress
+    /// snapshots, executor diagnostics and (when attached) log
+    /// records. Works with logging on or off. Short values are
+    /// ignored by the shared secret set's length guard.
+    pub fn add_secret(&mut self, secret: Option<&str>) {
+        self.secrets.add(secret);
     }
 
     /// Install the host's layer-2 system prompt and
@@ -982,6 +1039,13 @@ impl Session {
         let Some(cfg) = self.config.clone() else {
             return SendOutcome::Refused(Refusal::NoConfig);
         };
+        // B1 (policy ruling 5): a new turn is refused while an
+        // execution remains active, without mutating the active
+        // turn's history, identity, budgets, provider receiver or
+        // execution ownership.
+        if self.execution_active() {
+            return SendOutcome::Refused(Refusal::ExecutionActive);
+        }
         // The selection block is checked before
         // everything else: a blocked config has no
         // endpoint, no key and no model by
@@ -1009,9 +1073,7 @@ impl Session {
         if cfg.wants_key() {
             match self.resolve_request_key(&cfg) {
                 KeyResolution::Key(value) => {
-                    if let Some(log) = &self.log {
-                        log.add_secret(Some(&value));
-                    }
+                    self.secrets.add(Some(&value));
                     dispatch_key = Some(value);
                 }
                 outcome => return SendOutcome::Refused(refusal_for(&outcome)),
@@ -1100,9 +1162,21 @@ impl Session {
     }
 
     /// The active turn's shell capability, from its snapshot
-    /// (SE1): disabled when no turn snapshot stands.
+    /// (SE1): disabled when no turn snapshot stands. The CLI
+    /// command-generation host prompt (`gev -c`) stays
+    /// generation-only irrespective of the shell capability
+    /// (policy ruling 3).
     fn turn_shell_enabled(&self) -> bool {
-        self.turn_capabilities.map(|c| c.shell).unwrap_or(false)
+        let enabled = self.turn_capabilities.map(|c| c.shell).unwrap_or(false);
+        enabled
+            && !matches!(
+                &self.system_prompt,
+                Some((_, crate::context::HostPromptKind::CliCommand))
+            )
+    }
+
+    fn execution_active(&self) -> bool {
+        self.exec_handle.is_some() || self.exec_result_rx.is_some()
     }
 
     /// Redispatch within a turn (a NEED fetch round
@@ -1124,9 +1198,7 @@ impl Session {
         };
         let key = match self.resolve_request_key(&cfg) {
             KeyResolution::Key(value) => {
-                if let Some(log) = &self.log {
-                    log.add_secret(Some(&value));
-                }
+                self.secrets.add(Some(&value));
                 Some(value)
             }
             KeyResolution::NoKey => None,
@@ -1197,7 +1269,7 @@ impl Session {
             (Some(log), Some(tid)) => {
                 self.log_req_seq += 1;
                 let rid = self.log_req_seq;
-                log.add_secret(key.as_deref());
+                self.secrets.add(key.as_deref());
                 log.request_start(tid, rid, &body, &cfg.provider_name, &cfg.model, &cfg.base_url);
                 Some(RequestTrace {
                     logger: log,
@@ -1418,6 +1490,7 @@ impl Session {
         dialect: ExecDialect,
         cwd: &Path,
         result: &ExecResult,
+        output_omitted_for_redaction: bool,
     ) -> String {
         let mut summary = match &result.outcome {
             ExecOutcome::Exited(code) => format!("exited {code}"),
@@ -1443,20 +1516,30 @@ impl Session {
             summary,
             Self::format_duration(result.duration)
         );
-        let escaped = Self::escape_observation_text(&result.output.text);
-        if !escaped.is_empty() {
-            out.push('\n');
-            out.push_str(&escaped);
+        if output_omitted_for_redaction {
+            out.push_str(
+                "\n[output omitted: replacement executor did not provide boundary-safe redaction for registered secrets]",
+            );
+        } else {
+            let escaped = Self::escape_observation_text(&result.output.text);
+            if !escaped.is_empty() {
+                out.push('\n');
+                out.push_str(&escaped);
+            }
         }
         if result.output.truncated() {
             if !out.ends_with('\n') {
                 out.push('\n');
             }
             out.push_str(&format!(
-                "[output truncated: {} bytes observed, {} retained, {} omitted]",
-                result.output.observed_bytes,
+                "[output truncated: {} raw bytes observed; sanitised UTF-8 {} bytes produced ({} retained, {} omitted); {} lines produced ({} retained, {} omitted)]",
+                result.output.raw_bytes_observed,
+                result.output.sanitised_bytes_produced,
                 result.output.retained_bytes,
-                result.output.omitted_bytes
+                result.output.omitted_bytes,
+                result.output.sanitised_lines_produced,
+                result.output.retained_lines,
+                result.output.omitted_lines
             ));
         }
         out
@@ -1464,8 +1547,15 @@ impl Session {
 
     /// Enforce the cumulative observation budget BEFORE inserting an
     /// observation into history (A4/B5). Returns false when the
-    /// observation would exceed the turn's budget.
+    /// observation would exceed the turn's budget. Registered
+    /// secrets are scrubbed from every observation here as the final
+    /// model-facing gate, independently of persistent logging.
     fn insert_shell_observation(&mut self, observation: String) -> bool {
+        let observation = if self.secrets.is_empty() {
+            observation
+        } else {
+            self.secrets.redact(&observation).0
+        };
         if self
             .shell_observation_bytes
             .saturating_add(observation.len())
@@ -1697,6 +1787,7 @@ impl Session {
             timeout: Duration::from_secs(timeout_s),
             timeout_clamped,
             output_limits: OutputLimits::default(),
+            redaction: RedactionConfig::new(self.secrets.snapshot()),
         };
         let view = ApprovalRequest::from_prepared(&request);
         outcomes.push(Outcome::AnswerCompleted {
@@ -1712,6 +1803,9 @@ impl Session {
             execution_id,
             origin: (self.turn_seq, self.turn_request_seq),
             request,
+            // Pin the executor at preparation: later attachment
+            // changes cannot alter this approval's execution.
+            executor: self.executor.clone(),
         });
         outcomes.push(Outcome::ApprovalRequested {
             execution_id,
@@ -1724,8 +1818,13 @@ impl Session {
     /// Identity is checked BEFORE consuming the pending entry: a stale
     /// decision is a no-op and never affects a newer pending request.
     /// The worker starts only inside this transition; duplicate
-    /// approve/deny calls on the same id find no entry.
+    /// approve/deny calls on the same id find no entry. Defensive
+    /// guard: an approval never overwrites a live execution handle or
+    /// result receiver.
     pub fn approve(&mut self, id: ExecutionId) -> bool {
+        if self.execution_active() {
+            return false;
+        }
         let matches = self
             .pending_approval
             .as_ref()
@@ -1735,7 +1834,7 @@ impl Session {
             return false;
         }
         let pending = self.pending_approval.take().expect("identity checked");
-        let Some(executor) = self.executor.clone() else {
+        let Some(executor) = pending.executor.clone() else {
             let mut outcomes = Vec::new();
             self.refuse_shell_attempt(
                 None,
@@ -1751,7 +1850,15 @@ impl Session {
         let origin = pending.origin;
         let request = pending.request.clone();
         let logger = self.log.clone();
-        let sink = self.exec_sink.clone();
+        let secrets = self.secrets.snapshot();
+        let sink: Arc<dyn ExecutionSink> = if secrets.is_empty() {
+            self.exec_sink.clone()
+        } else {
+            Arc::new(RedactingSink {
+                inner: self.exec_sink.clone(),
+                redactor: std::sync::Mutex::new(StreamingRedactor::new(&secrets)),
+            })
+        };
         let worker_control = control.clone();
         let worker_logger = logger.clone();
         let worker_sink = sink;
@@ -1769,7 +1876,7 @@ impl Session {
             let started = Instant::now();
             let execution_id = worker_request.execution_id;
             let timeout_clamped = worker_request.timeout_clamped;
-            let result = if worker_control.is_cancelled() {
+            let mut result = if worker_control.is_cancelled() {
                 let mut r = ExecResult::new(execution_id, ExecOutcome::Cancelled);
                 r.duration = started.elapsed();
                 r.timeout_clamped = timeout_clamped;
@@ -1813,6 +1920,10 @@ impl Session {
                     }
                 }
             };
+            // Session owns execution identity and timeout-clamp
+            // metadata: never trust arbitrary executor-returned values.
+            result.execution_id = execution_id;
+            result.timeout_clamped = timeout_clamped;
             let _ = tx.send(result.clone());
             result
         });
@@ -1820,6 +1931,8 @@ impl Session {
             worker,
             control,
             id,
+            request.timeout_clamped,
+            request.output_limits,
             logger,
             origin.0,
         ));
@@ -1855,10 +1968,15 @@ impl Session {
         true
     }
 
-    /// Cancel the live execution with this exact execution ID without
-    /// closing the turn: the worker observes its execution-local
-    /// control and the terminal `Cancelled` result flows back through
-    /// `poll` (one result, start/end records, observation, redispatch).
+    /// Cancel an execution by ID. For a live execution this sets its
+    /// execution-local cancel control and returns true; the terminal
+    /// `Cancelled` result still flows back through `poll`. For a
+    /// pending approval ID it cancels the approval (defined
+    /// semantics): the pending entry is consumed, an
+    /// `execution_attempt{refused, reason: "approval cancelled by
+    /// host"}` is recorded, an `ExecutionRefused` outcome is queued
+    /// and the turn continues — no worker runs. Unknown/stale IDs
+    /// return false and change nothing.
     pub fn cancel_execution(&mut self, id: ExecutionId) -> bool {
         if let Some(handle) = &self.exec_handle {
             if handle.execution_id == id {
@@ -1866,6 +1984,100 @@ impl Session {
                 return true;
             }
         }
+        let pending_matches = self
+            .pending_approval
+            .as_ref()
+            .map(|p| p.execution_id == id)
+            .unwrap_or(false);
+        if pending_matches {
+            let pending = self.pending_approval.take().expect("identity checked");
+            exec::write_execution_attempt(
+                self.log.as_deref(),
+                pending.origin.0,
+                id,
+                "refused",
+                "approval cancelled by host",
+            );
+            let mut outcomes = vec![Outcome::ExecutionRefused {
+                execution_id: id,
+                reason: "approval cancelled by host".to_string(),
+            }];
+            self.continue_after_shell_observation(
+                "[gev shell: approval cancelled by host; nothing ran]".to_string(),
+                &mut outcomes,
+            );
+            self.deferred_outcomes.extend(outcomes);
+            return true;
+        }
+        false
+    }
+
+    fn count_text_lines(text: &str) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+        let newlines = text.bytes().filter(|b| *b == b'\n').count();
+        if text.ends_with('\n') {
+            newlines
+        } else {
+            newlines + 1
+        }
+    }
+
+    /// Scrub registered secrets from executor diagnostics and the
+    /// bounded excerpt. For a truncated excerpt whose producer did
+    /// not attest boundary-safe redaction, fail closed: drop the
+    /// excerpt text and report omitted output instead of
+    /// transmitting it. Returns true when output was failed closed.
+    fn apply_result_redaction(result: &mut ExecResult, secrets: &[String]) -> bool {
+        if secrets.is_empty() {
+            return false;
+        }
+        let mut extra = 0usize;
+        result.outcome = match &result.outcome {
+            ExecOutcome::SpawnFailed(reason) => {
+                let (clean, n) = redact_with(secrets, reason);
+                extra += n;
+                ExecOutcome::SpawnFailed(clean)
+            }
+            ExecOutcome::Uncertain(reason) => {
+                let (clean, n) = redact_with(secrets, reason);
+                extra += n;
+                ExecOutcome::Uncertain(clean)
+            }
+            other => other.clone(),
+        };
+        result.cleanup = match &result.cleanup {
+            CleanupStatus::Failed(reason) => {
+                let (clean, n) = redact_with(secrets, reason);
+                extra += n;
+                CleanupStatus::Failed(clean)
+            }
+            other => other.clone(),
+        };
+        if result.output.truncated() && !result.output.boundary_safe_redaction {
+            result.output.text.clear();
+            result.output.retained_bytes = 0;
+            result.output.retained_lines = 0;
+            result.output.omitted_bytes = result.output.sanitised_bytes_produced;
+            result.output.omitted_lines = result.output.sanitised_lines_produced;
+            result.redactions += extra;
+            return true;
+        }
+        if !result.output.text.is_empty() {
+            let (clean, n) = redact_with(secrets, &result.output.text);
+            if n > 0 {
+                let new_bytes = clean.len();
+                let new_lines = Self::count_text_lines(&clean);
+                result.output.text = clean;
+                result.output.retained_bytes = new_bytes;
+                result.output.sanitised_bytes_produced = result.output.omitted_bytes + new_bytes;
+                result.output.retained_lines = new_lines;
+                result.output.sanitised_lines_produced = result.output.omitted_lines + new_lines;
+                result.redactions += n;
+            }
+        }
+        result.redactions += extra;
         false
     }
 
@@ -1882,27 +2094,49 @@ impl Session {
         let Some(received) = received else { return };
         self.exec_result_rx = None;
         let handle = self.exec_handle.take();
-        let result = match (received, handle) {
+        let (mut result, logger, turn_id, exec_id, timeout_clamped, limits) = match (received, handle)
+        {
             (Ok(result), Some(handle)) => {
-                let _ = handle.worker.join();
-                exec::write_execution_end(handle.logger.as_deref(), handle.turn_id, &result);
-                result
+                let ExecHandle {
+                    worker,
+                    control: _,
+                    execution_id,
+                    timeout_clamped,
+                    output_limits,
+                    logger,
+                    turn_id,
+                } = handle;
+                let _ = worker.join();
+                (result, logger, turn_id, execution_id, timeout_clamped, output_limits)
             }
             (Ok(result), None) => {
-                exec::write_execution_end(
-                    self.log.as_deref(),
+                let id = result.execution_id;
+                let clamped = result.timeout_clamped;
+                (
+                    result,
+                    self.log.clone(),
                     self.current_turn_for_records(),
-                    &result,
-                );
-                result
+                    id,
+                    clamped,
+                    OutputLimits::default(),
+                )
             }
             (Err(()), Some(handle)) => {
-                let joined = handle.worker.join();
+                let ExecHandle {
+                    worker,
+                    control: _,
+                    execution_id,
+                    timeout_clamped,
+                    output_limits,
+                    logger,
+                    turn_id,
+                } = handle;
+                let joined = worker.join();
                 let result = match joined {
                     Ok(result) => result,
                     Err(_) => {
                         let mut r = ExecResult::new(
-                            handle.execution_id,
+                            execution_id,
                             ExecOutcome::Uncertain(
                                 "execution worker terminated unexpectedly".to_string(),
                             ),
@@ -1911,20 +2145,40 @@ impl Session {
                         r
                     }
                 };
-                exec::write_execution_end(handle.logger.as_deref(), handle.turn_id, &result);
-                result
+                (result, logger, turn_id, execution_id, timeout_clamped, output_limits)
             }
             (Err(()), None) => return,
         };
+        // Session-owned identity and clamp metadata; enforce output
+        // limits and accounting at the replacement boundary.
+        result.execution_id = exec_id;
+        result.timeout_clamped = timeout_clamped;
+        normalize_excerpt(&mut result.output, limits);
+        let secrets = self.secrets.snapshot();
+        let output_omitted_for_redaction = Self::apply_result_redaction(&mut result, &secrets);
+        normalize_excerpt(&mut result.output, limits);
         let (dialect, cwd) = self
             .exec_observation
             .take()
             .unwrap_or((ExecDialect::Bash, PathBuf::new()));
+        let mut observation = Self::format_execution_observation(
+            dialect,
+            &cwd,
+            &result,
+            output_omitted_for_redaction,
+        );
+        if !secrets.is_empty() {
+            let (clean, n) = redact_with(&secrets, &observation);
+            if n > 0 {
+                observation = clean;
+                result.redactions += n;
+            }
+        }
+        exec::write_execution_end(logger.as_deref(), turn_id, &result);
         outcomes.push(Outcome::ExecutionCompleted {
-            execution_id: result.execution_id,
+            execution_id: exec_id,
             result: ExecResultSummary::from_result(&result),
         });
-        let observation = Self::format_execution_observation(dialect, &cwd, &result);
         if !self.insert_shell_observation(observation) {
             self.trigger_must_answer();
         }
@@ -2305,5 +2559,78 @@ mod sink_tests {
         assert_eq!(sink.notices(), ["first", "second"]);
         assert_eq!(sink.committed(), None);
         assert_eq!(sink.pending(), "");
+    }
+}
+
+#[cfg(test)]
+mod b1_guard_tests {
+    use super::*;
+    use crate::exec::ResolvedShell;
+    use std::sync::mpsc;
+
+    #[test]
+    fn approve_refuses_to_overwrite_live_execution_handle_and_receiver() {
+        let mut session = Session::new();
+        let (tx, rx) = mpsc::channel::<ExecResult>();
+        let handle = ExecHandle::new(
+            std::thread::spawn(|| {
+                ExecResult::new(ExecutionId(1), ExecOutcome::Exited(0))
+            }),
+            ExecControl::new(),
+            ExecutionId(1),
+            false,
+            OutputLimits::default(),
+            None,
+            0,
+        );
+        session.exec_handle = Some(handle);
+        session.exec_result_rx = Some(rx);
+        let request = PreparedExecRequest {
+            execution_id: ExecutionId(2),
+            command: "echo x".to_string(),
+            shell: ResolvedShell {
+                dialect: ExecDialect::Bash,
+                executable: PathBuf::from("/bin/bash"),
+            },
+            cwd: PathBuf::from("/tmp"),
+            env: Vec::new(),
+            timeout: Duration::from_secs(120),
+            timeout_clamped: false,
+            output_limits: OutputLimits::default(),
+            redaction: RedactionConfig::default(),
+        };
+        session.pending_approval = Some(PendingApproval {
+            execution_id: ExecutionId(2),
+            origin: (1, 1),
+            request,
+            executor: None,
+        });
+        assert!(
+            !session.approve(ExecutionId(2)),
+            "approve must refuse while an execution handle is live"
+        );
+        assert_eq!(
+            session
+                .exec_handle
+                .as_ref()
+                .expect("live handle retained")
+                .execution_id,
+            ExecutionId(1)
+        );
+        assert!(
+            session.exec_result_rx.is_some(),
+            "live result receiver not overwritten"
+        );
+        assert_eq!(
+            session
+                .pending_approval
+                .as_ref()
+                .expect("pending entry left untouched")
+                .execution_id,
+            ExecutionId(2)
+        );
+        let _ = tx.send(ExecResult::new(ExecutionId(1), ExecOutcome::Exited(0)));
+        let handle = session.exec_handle.take().expect("handle");
+        let _ = handle.worker.join();
     }
 }

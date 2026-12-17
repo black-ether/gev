@@ -5,16 +5,19 @@
 
 use gev_ai::ailog::{AiLogger, TargetInfo};
 use gev_ai::client::{AiConfig, AiProviders, Capabilities, ChatMessage};
-use gev_ai::context::system_content;
+use gev_ai::context::{system_content, HostPromptKind};
+use gev_ai::exec::collector::collect_with_redaction;
 use gev_ai::exec::mock::MockExecutor;
 use gev_ai::exec::{
     resolve_lexical_path, write_execution_end, write_execution_start, ApprovalRequest,
     CaptureStatus, CleanupStatus, ExecControl, ExecDialect, ExecOutcome, ExecResult, ExecScope,
-    ExecutionId, ExecutionSink, OutputExcerpt, PreparedExecRequest, ResolvedShell, ShellExecutor,
-    MAX_SHELL_COMMAND_BYTES,
+    ExecutionId, ExecutionSink, OutputExcerpt, OutputLimits, OutputSnapshot, PreparedExecRequest,
+    RedactionConfig, ResolvedShell, ShellExecutor, MAX_SHELL_COMMAND_BYTES,
 };
 use gev_ai::retrieval::{HostDocument, SectionEntry};
-use gev_ai::session::{AnswerDisposition, ExecResultSummary, Outcome, SendOutcome, Session};
+use gev_ai::session::{
+    AnswerDisposition, ExecResultSummary, Outcome, Refusal, SendOutcome, Session,
+};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -500,13 +503,15 @@ fn se1_logger_absence_changes_nothing_about_result_delivery() {
         ExecOutcome::Exited(0),
         OutputExcerpt {
             text: "no-log-output".to_string(),
-            observed_bytes: 13,
+            raw_bytes_observed: 13,
+            sanitised_bytes_produced: 13,
             retained_bytes: 13,
             omitted_bytes: 0,
-            observed_lines: 1,
+            sanitised_lines_produced: 1,
             retained_lines: 1,
             omitted_lines: 0,
             capture: CaptureStatus::Complete,
+            boundary_safe_redaction: false,
         },
         CleanupStatus::Complete,
         0,
@@ -724,7 +729,7 @@ fn se1_arbitration_shell_markers_beat_need_and_need_only_stays() {
         let outcomes = wait_turn_end(&mut session, &doc);
         assert!(outcomes.iter().any(|o| matches!(o, Outcome::Fetched { .. })));
         assert!(outcomes.iter().any(|o| matches!(o, Outcome::AnswerCompleted { disposition: AnswerDisposition::DiscardedNeed, .. })));
-        assert!(events_of(&events(&logger), "retrieval").len() >= 1);
+        assert!(!events_of(&events(&logger), "retrieval").is_empty());
         assert_eq!(mock.calls(), 0);
     }
 }
@@ -1194,6 +1199,7 @@ fn se1_cancellation_during_blocking_execute_and_precancelled_control() {
             timeout: Duration::from_secs(120),
             timeout_clamped: false,
             output_limits: Default::default(),
+            redaction: RedactionConfig::default(),
         };
         write_execution_start(Some(&logger), 1, (1, 1), &request);
         let result = mock.execute(
@@ -1382,13 +1388,15 @@ fn big_excerpt() -> OutputExcerpt {
     let len = text.len();
     OutputExcerpt {
         text,
-        observed_bytes: len,
+        raw_bytes_observed: len,
+        sanitised_bytes_produced: len,
         retained_bytes: len,
         omitted_bytes: 0,
-        observed_lines: 1,
+        sanitised_lines_produced: 1,
         retained_lines: 1,
         omitted_lines: 0,
         capture: CaptureStatus::Complete,
+        boundary_safe_redaction: false,
     }
 }
 
@@ -1555,25 +1563,29 @@ fn se1_result_observations_cover_variants_cleanup_counts_and_escaping() {
 
     let truncated = OutputExcerpt {
         text: "HEAD...TAIL".to_string(),
-        observed_bytes: 1000,
-        retained_bytes: 100,
-        omitted_bytes: 900,
-        observed_lines: 20,
-        retained_lines: 2,
-        omitted_lines: 18,
+        raw_bytes_observed: 1000,
+        sanitised_bytes_produced: 100,
+        retained_bytes: 11,
+        omitted_bytes: 89,
+        sanitised_lines_produced: 20,
+        retained_lines: 1,
+        omitted_lines: 19,
         capture: CaptureStatus::Truncated,
+        boundary_safe_redaction: false,
     };
     mock.script_result_with(
         ExecOutcome::Exited(0),
         OutputExcerpt {
             text: "plain".to_string(),
-            observed_bytes: 5,
+            raw_bytes_observed: 5,
+            sanitised_bytes_produced: 5,
             retained_bytes: 5,
             omitted_bytes: 0,
-            observed_lines: 1,
+            sanitised_lines_produced: 1,
             retained_lines: 1,
             omitted_lines: 0,
             capture: CaptureStatus::Complete,
+            boundary_safe_redaction: false,
         },
         CleanupStatus::Complete,
         0,
@@ -1613,13 +1625,15 @@ fn se1_result_observations_cover_variants_cleanup_counts_and_escaping() {
         ExecOutcome::Exited(5),
         OutputExcerpt {
             text: forge.to_string(),
-            observed_bytes: forge.len(),
+            raw_bytes_observed: forge.len(),
+            sanitised_bytes_produced: forge.len(),
             retained_bytes: forge.len(),
             omitted_bytes: 0,
-            observed_lines: 4,
+            sanitised_lines_produced: 4,
             retained_lines: 4,
             omitted_lines: 0,
             capture: CaptureStatus::Complete,
+            boundary_safe_redaction: false,
         },
         CleanupStatus::Complete,
         0,
@@ -1654,7 +1668,7 @@ fn se1_result_observations_cover_variants_cleanup_counts_and_escaping() {
     assert_eq!(completed[1].signal, Some(9));
     assert_eq!(completed[1].cleanup, "survivors_possible");
     assert_eq!(completed[2].outcome, "timed_out");
-    assert_eq!(completed[2].omitted_bytes, 900);
+    assert_eq!(completed[2].omitted_bytes, 89);
     assert_eq!(completed[3].outcome, "cancelled");
     assert_eq!(completed[4].outcome, "spawn_failed");
     assert_eq!(completed[4].reason.as_deref(), Some("provably never ran"));
@@ -1672,7 +1686,9 @@ fn se1_result_observations_cover_variants_cleanup_counts_and_escaping() {
     assert!(obs[2].contains("timed out"), "{}", obs[2]);
     assert!(obs[2].contains("HEAD...TAIL"), "{}", obs[2]);
     assert!(
-        obs[2].contains("[output truncated: 1000 bytes observed, 100 retained, 900 omitted]"),
+        obs[2].contains(
+            "[output truncated: 1000 raw bytes observed; sanitised UTF-8 100 bytes produced (11 retained, 89 omitted); 20 lines produced (1 retained, 19 omitted)]"
+        ),
         "{}",
         obs[2]
     );
@@ -1715,13 +1731,15 @@ impl ShellExecutor for SecondExecutor {
         result.timeout_clamped = req.timeout_clamped;
         result.output = OutputExcerpt {
             text,
-            observed_bytes: len,
+            raw_bytes_observed: len,
+            sanitised_bytes_produced: len,
             retained_bytes: len,
             omitted_bytes: 0,
-            observed_lines: 1,
+            sanitised_lines_produced: 1,
             retained_lines: 1,
             omitted_lines: 0,
             capture: CaptureStatus::Complete,
+            boundary_safe_redaction: false,
         };
         result
     }
@@ -1767,13 +1785,15 @@ fn se1_executor_substitution_runs_the_same_session_flow() {
         ExecOutcome::Exited(0),
         OutputExcerpt {
             text: "mock-output".to_string(),
-            observed_bytes: 11,
+            raw_bytes_observed: 11,
+            sanitised_bytes_produced: 11,
             retained_bytes: 11,
             omitted_bytes: 0,
-            observed_lines: 1,
+            sanitised_lines_produced: 1,
             retained_lines: 1,
             omitted_lines: 0,
             capture: CaptureStatus::Complete,
+            boundary_safe_redaction: false,
         },
         CleanupStatus::Complete,
         0,
@@ -1811,13 +1831,15 @@ impl ShellExecutor for OrderCheckingExecutor {
         result.timeout_clamped = req.timeout_clamped;
         result.output = OutputExcerpt {
             text: "ordered".to_string(),
-            observed_bytes: 7,
+            raw_bytes_observed: 7,
+            sanitised_bytes_produced: 7,
             retained_bytes: 7,
             omitted_bytes: 0,
-            observed_lines: 1,
+            sanitised_lines_produced: 1,
             retained_lines: 1,
             omitted_lines: 0,
             capture: CaptureStatus::Complete,
+            boundary_safe_redaction: false,
         };
         result
     }
@@ -1968,4 +1990,632 @@ fn se1_shell_off_logs_keep_the_pre_se1_shape() {
         ],
         "turn_end carries no shell fields when shell was off"
     );
+}
+
+// ---- 16. Corrective regressions (B1-B5 and required corrections) ----
+
+#[test]
+fn se1_b1_send_while_execution_live_is_refused_without_mutating_active_turn() {
+    let tmp = TempDir::new("b1-send");
+    let stub = start_stub(vec![
+        reply_one(&shell_json("echo live", None, None)),
+        reply_one("done after live"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, false, true);
+    let logger = make_logger(&tmp);
+    let entered = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(AtomicBool::new(false));
+    let control = Arc::new(Mutex::new(None));
+    let executor = Arc::new(FlagExecutor {
+        entered: entered.clone(),
+        finished: finished.clone(),
+        control: control.clone(),
+    });
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        Some(logger.clone()),
+        Some(executor),
+    );
+    let doc = EmptyDoc;
+    assert_eq!(send(&mut session, &cfg, "q1"), SendOutcome::Dispatched);
+    let (_outs, id1, _view) = wait_approval(&mut session, &doc);
+    assert!(session.approve(id1));
+    wait_until("executor entered", Duration::from_secs(5), || {
+        entered.load(Ordering::SeqCst)
+    });
+    let history_before = session.history().to_vec();
+    let turn_seq_before = session.turn_seq();
+    let turn_id_before = session.turn_id();
+    let bodies_before = lock_unpoisoned(&stub.bodies).len();
+    assert_eq!(bodies_before, 1);
+    let outcome = send(&mut session, &cfg, "q2");
+    assert_eq!(
+        outcome,
+        SendOutcome::Refused(Refusal::ExecutionActive),
+        "new turns are refused while an execution is active"
+    );
+    assert_eq!(
+        session.history(),
+        &history_before[..],
+        "refused send must not mutate the active turn's history"
+    );
+    assert_eq!(session.turn_seq(), turn_seq_before, "turn identity unchanged");
+    assert_eq!(session.turn_id(), turn_id_before, "active turn unchanged");
+    assert_eq!(
+        lock_unpoisoned(&stub.bodies).len(),
+        bodies_before,
+        "refused send must not dispatch a provider request"
+    );
+    // The live execution remains owned and completes once; no second
+    // execution or approval can arise.
+    assert!(session.cancel_execution(id1));
+    let outcomes = wait_turn_end(&mut session, &doc);
+    let completed: Vec<&Outcome> = outcomes
+        .iter()
+        .filter(|o| matches!(o, Outcome::ExecutionCompleted { .. }))
+        .collect();
+    assert_eq!(completed.len(), 1, "{outcomes:?}");
+    assert!(matches!(
+        completed[0],
+        Outcome::ExecutionCompleted { execution_id, result, .. }
+            if *execution_id == id1 && result.outcome == "cancelled"
+    ));
+    let evs = events(&logger);
+    let starts = events_of(&evs, "execution_start");
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["execution_id"], id1.0);
+    let ends = events_of(&evs, "execution_end");
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0]["execution_id"], id1.0);
+    assert_eq!(lock_unpoisoned(&stub.bodies).len(), 2);
+}
+
+#[test]
+fn se1_b2_secret_scrubbed_from_observations_requests_diagnostics_and_progress() {
+    for with_logger in [true, false] {
+        let tmp = TempDir::new(if with_logger { "b2-log" } else { "b2-nolog" });
+        let stub = start_stub(vec![
+            reply_one(&shell_json("echo hi", None, None)),
+            reply_one(&shell_json("echo again", None, None)),
+            reply_one("done"),
+        ]);
+        let cfg = config(&tmp, &stub.base_url, false, true);
+        let canary = "SE1_PRIV_CANARY_SECRET";
+        let logger = if with_logger {
+            let logger = make_logger(&tmp);
+            logger.add_secret(Some(canary));
+            Some(logger)
+        } else {
+            None
+        };
+        let mock = Arc::new(MockExecutor::new());
+        let first_text = format!("output {canary} tail");
+        let first_len = first_text.len();
+        mock.script_result_with(
+            ExecOutcome::Exited(0),
+            OutputExcerpt {
+                text: first_text,
+                raw_bytes_observed: first_len,
+                sanitised_bytes_produced: first_len,
+                retained_bytes: first_len,
+                omitted_bytes: 0,
+                sanitised_lines_produced: 1,
+                retained_lines: 1,
+                omitted_lines: 0,
+                capture: CaptureStatus::Complete,
+                boundary_safe_redaction: true,
+            },
+            CleanupStatus::Failed(format!("cleanup failed {canary}")),
+            0,
+        );
+        mock.script_result_with(
+            ExecOutcome::SpawnFailed(format!("spawn failed {canary}")),
+            OutputExcerpt::empty(),
+            CleanupStatus::Complete,
+            0,
+        );
+        let split = 10;
+        mock.script_progress(OutputSnapshot {
+            text: format!("start {}", &canary[..split]),
+            observed_bytes: 6 + split,
+            observed_lines: 1,
+            truncated: false,
+        });
+        mock.script_progress(OutputSnapshot {
+            text: format!("{} end", &canary[split..]),
+            observed_bytes: canary.len() - split + 4,
+            observed_lines: 1,
+            truncated: false,
+        });
+        let received_snapshots = Arc::new(Mutex::new(Vec::new()));
+        let mut session = shell_session(
+            &cfg,
+            scope(&tmp, shell_file(&tmp)),
+            logger.clone(),
+            Some(mock.clone()),
+        );
+        if !with_logger {
+            session.add_secret(Some(canary));
+        }
+        session.attach_execution_sink(Arc::new(RecordingSink {
+            snapshots: received_snapshots.clone(),
+        }));
+        let doc = EmptyDoc;
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let (mut outcomes, id1, _) = wait_approval(&mut session, &doc);
+        assert!(session.approve(id1));
+        let (outs2, id2, _) = wait_approval(&mut session, &doc);
+        outcomes.extend(outs2);
+        assert!(session.approve(id2));
+        outcomes.extend(wait_turn_end(&mut session, &doc));
+        assert_eq!(mock.calls(), 2);
+        // History and observations carry no canary.
+        for message in session.history() {
+            assert!(
+                !message.content.contains(canary),
+                "canary leaked into history: {}",
+                message.content
+            );
+        }
+        let obs = observations(&session);
+        assert_eq!(obs.len(), 2, "{obs:?}");
+        for o in &obs {
+            assert!(!o.contains(canary), "canary leaked into observation: {o}");
+            assert!(!o.contains("SE1_PRIV_CANARY"), "{o}");
+            assert!(o.contains("[redacted]"), "redaction visible: {o}");
+        }
+        // Outcomes (host-facing summary) carry no canary in reasons or
+        // cleanup text.
+        let completed: Vec<&ExecResultSummary> = outcomes
+            .iter()
+            .filter_map(|o| match o {
+                Outcome::ExecutionCompleted { result, .. } => Some(result),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completed.len(), 2, "{outcomes:?}");
+        for summary in &completed {
+            assert!(!format!("{summary:?}").contains(canary));
+            assert!(summary.redactions >= 1, "{summary:?}");
+        }
+        assert_eq!(
+            completed[0].cleanup_reason.as_deref(),
+            Some("cleanup failed [redacted]")
+        );
+        assert_eq!(
+            completed[1].reason.as_deref(),
+            Some("spawn failed [redacted]")
+        );
+        // Subsequent provider requests carry no canary.
+        let bodies = lock_unpoisoned(&stub.bodies);
+        assert_eq!(bodies.len(), 3);
+        for body in bodies.iter() {
+            let text = String::from_utf8_lossy(body);
+            assert!(!text.contains(canary), "canary leaked into provider body");
+        }
+        // Progress snapshots: split across two snapshots and scrubbed
+        // by the Session's streaming progress redactor.
+        let snaps = lock_unpoisoned(&received_snapshots).clone();
+        assert_eq!(snaps.len(), 4, "{snaps:?}");
+        for s in &snaps {
+            assert!(!s.contains(canary), "canary in snapshot: {s}");
+            assert!(!s.contains("SE1_PRIV_C"), "partial secret in snapshot: {s}");
+            assert!(!s.contains("ANARY_SECRET"), "partial secret in snapshot: {s}");
+        }
+        assert!(
+            snaps.iter().any(|s| s.contains("[redacted]")),
+            "progress redaction visible: {snaps:?}"
+        );
+        if let Some(logger) = &logger {
+            let mut files = Vec::new();
+            collect_files(logger.session_dir(), &mut files);
+            for file in files {
+                let bytes = std::fs::read(&file).unwrap();
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(
+                    !text.contains(canary),
+                    "raw canary persisted in {}",
+                    file.display()
+                );
+            }
+        }
+    }
+}
+
+struct RecordingSink {
+    snapshots: Arc<Mutex<Vec<String>>>,
+}
+
+impl ExecutionSink for RecordingSink {
+    fn progress(&self, snapshot: &OutputSnapshot) {
+        lock_unpoisoned(&self.snapshots).push(snapshot.text.clone());
+    }
+}
+
+#[test]
+fn se1_b2_truncated_excerpt_without_boundary_safe_redaction_fails_closed() {
+    let tmp = TempDir::new("b2-failclosed");
+    let stub = start_stub(vec![
+        reply_one(&shell_json("echo hi", None, None)),
+        reply_one("done"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, false, true);
+    let canary = "TRUNCATED_SECRET_CANARY_42";
+    let partial = &canary[..14];
+    let text = format!("visible prefix {partial} suffix");
+    let text_len = text.len();
+    let mock = Arc::new(MockExecutor::new());
+    mock.script_result_with(
+        ExecOutcome::Exited(0),
+        OutputExcerpt {
+            text,
+            raw_bytes_observed: 4096,
+            sanitised_bytes_produced: text_len,
+            retained_bytes: text_len,
+            omitted_bytes: 0,
+            sanitised_lines_produced: 1,
+            retained_lines: 1,
+            omitted_lines: 0,
+            capture: CaptureStatus::Truncated,
+            boundary_safe_redaction: false,
+        },
+        CleanupStatus::Complete,
+        0,
+    );
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        None,
+        Some(mock),
+    );
+    session.add_secret(Some(canary));
+    let doc = EmptyDoc;
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let (_, id, _) = wait_approval(&mut session, &doc);
+    assert!(session.approve(id));
+    let outcomes = wait_turn_end(&mut session, &doc);
+    let obs = observations(&session);
+    assert_eq!(obs.len(), 1);
+    assert!(
+        obs[0].contains("[output omitted: replacement executor did not provide boundary-safe redaction"),
+        "{}",
+        obs[0]
+    );
+    assert!(!obs[0].contains("visible prefix"), "{}", obs[0]);
+    assert!(!obs[0].contains(partial), "partial secret leaked: {}", obs[0]);
+    let summary = outcomes
+        .iter()
+        .find_map(|o| match o {
+            Outcome::ExecutionCompleted { result, .. } => Some(result),
+            _ => None,
+        })
+        .expect("completion outcome");
+    assert_eq!(summary.retained_bytes, 0);
+    assert_eq!(summary.omitted_bytes, text_len);
+    assert_eq!(summary.sanitised_bytes_produced, text_len);
+    assert_eq!(summary.raw_bytes_observed, 4096);
+    let bodies = lock_unpoisoned(&stub.bodies);
+    for body in bodies.iter() {
+        let raw = String::from_utf8_lossy(body);
+        assert!(!raw.contains(partial), "partial secret in provider body");
+    }
+}
+
+#[test]
+fn se1_b2_collector_boundary_safe_truncated_excerpt_is_delivered_redacted() {
+    let tmp = TempDir::new("b2-safe");
+    let secret = "SEAM_SECRET_TOKEN_99";
+    let input = format!(
+        "{}{}{}",
+        "H".repeat(12780),
+        secret,
+        "T".repeat(50000)
+    );
+    let list = vec![secret.to_string()];
+    let (excerpt, redactions) =
+        collect_with_redaction(input.as_bytes(), OutputLimits::default(), &list);
+    assert!(excerpt.boundary_safe_redaction);
+    assert!(redactions >= 1);
+    assert!(excerpt.truncated());
+    assert!(!excerpt.text.contains(secret));
+    let stub = start_stub(vec![
+        reply_one(&shell_json("echo hi", None, None)),
+        reply_one("done"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, false, true);
+    let mock = Arc::new(MockExecutor::new());
+    mock.script_result_with(ExecOutcome::Exited(0), excerpt, CleanupStatus::Complete, redactions);
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        None,
+        Some(mock),
+    );
+    session.add_secret(Some(secret));
+    let doc = EmptyDoc;
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let (_, id, _) = wait_approval(&mut session, &doc);
+    assert!(session.approve(id));
+    let _ = wait_turn_end(&mut session, &doc);
+    let obs = observations(&session);
+    assert_eq!(obs.len(), 1);
+    assert!(!obs[0].contains(secret), "{}", obs[0]);
+    assert!(!obs[0].contains("SEAM_SECRET"), "{}", obs[0]);
+    assert!(
+        !obs[0].contains("[output omitted"),
+        "boundary-safe output must not be failed closed: {}",
+        obs[0]
+    );
+    assert!(obs[0].contains("[redacted]"), "{}", obs[0]);
+}
+
+#[test]
+fn se1_pending_approval_cancel_semantics_are_defined() {
+    let tmp = TempDir::new("cancelpending");
+    let stub = start_stub(vec![
+        reply_one(&shell_json("echo no", None, None)),
+        reply_one("done"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, false, true);
+    let logger = make_logger(&tmp);
+    let mock = Arc::new(MockExecutor::new());
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        Some(logger.clone()),
+        Some(mock.clone()),
+    );
+    let doc = EmptyDoc;
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let (_, id, _) = wait_approval(&mut session, &doc);
+    assert!(session.cancel_execution(id), "pending approval cancels by id");
+    assert!(!session.cancel_execution(id), "already cancelled");
+    assert!(!session.approve(id), "cancelled approval cannot start a worker");
+    assert!(!session.deny(id), "cancelled approval is gone");
+    let outcomes = wait_turn_end(&mut session, &doc);
+    assert!(outcomes.iter().any(|o| matches!(
+        o,
+        Outcome::ExecutionRefused { execution_id, reason }
+            if *execution_id == id && reason == "approval cancelled by host"
+    )));
+    assert_eq!(mock.calls(), 0);
+    let evs = events(&logger);
+    let attempts = events_of(&evs, "execution_attempt");
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0]["disposition"], "refused");
+    assert_eq!(attempts[0]["reason"], "approval cancelled by host");
+    assert_eq!(attempts[0]["executed"], false);
+    assert!(events_of(&evs, "execution_start").is_empty());
+    assert!(events_of(&evs, "execution_end").is_empty());
+    assert!(session
+        .history()
+        .iter()
+        .any(|m| m.role == "user" && m.content.contains("approval cancelled by host; nothing ran")));
+}
+
+#[test]
+fn se1_executor_attachment_changes_do_not_alter_approved_execution() {
+    // Change before approve: the executor pinned at preparation runs.
+    {
+        let tmp = TempDir::new("pin-before");
+        let stub = start_stub(vec![
+            reply_one(&shell_json("echo hi", None, None)),
+            reply_one("done"),
+        ]);
+        let cfg = config(&tmp, &stub.base_url, false, true);
+        let mock_a = Arc::new(MockExecutor::new());
+        mock_a.script_result_with(
+            ExecOutcome::Exited(0),
+            OutputExcerpt {
+                text: "from-a".to_string(),
+                raw_bytes_observed: 6,
+                sanitised_bytes_produced: 6,
+                retained_bytes: 6,
+                omitted_bytes: 0,
+                sanitised_lines_produced: 1,
+                retained_lines: 1,
+                omitted_lines: 0,
+                capture: CaptureStatus::Complete,
+                boundary_safe_redaction: true,
+            },
+            CleanupStatus::Complete,
+            0,
+        );
+        let mock_b = Arc::new(MockExecutor::new());
+        let mut session = shell_session(
+            &cfg,
+            scope(&tmp, shell_file(&tmp)),
+            None,
+            Some(mock_a.clone()),
+        );
+        let doc = EmptyDoc;
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let (_, id, _) = wait_approval(&mut session, &doc);
+        session.attach_executor(mock_b.clone());
+        assert!(session.approve(id));
+        let _ = wait_turn_end(&mut session, &doc);
+        assert_eq!(mock_a.calls(), 1, "pinned executor ran");
+        assert_eq!(mock_b.calls(), 0, "later attachment did not alter approval");
+        assert!(observations(&session)[0].contains("from-a"));
+    }
+    // Change after approve while live: the running execution keeps its
+    // pinned executor and the attachment change is inert.
+    {
+        let tmp = TempDir::new("pin-after");
+        let stub = start_stub(vec![
+            reply_one(&shell_json("echo hi", None, None)),
+            reply_one("done"),
+        ]);
+        let cfg = config(&tmp, &stub.base_url, false, true);
+        let entered = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let control = Arc::new(Mutex::new(None));
+        let executor = Arc::new(FlagExecutor {
+            entered: entered.clone(),
+            finished: finished.clone(),
+            control: control.clone(),
+        });
+        let mut session = shell_session(
+            &cfg,
+            scope(&tmp, shell_file(&tmp)),
+            None,
+            Some(executor),
+        );
+        let doc = EmptyDoc;
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let (_, id, _) = wait_approval(&mut session, &doc);
+        assert!(session.approve(id));
+        wait_until("executor entered", Duration::from_secs(5), || {
+            entered.load(Ordering::SeqCst)
+        });
+        let other = Arc::new(MockExecutor::new());
+        session.attach_executor(other.clone());
+        assert!(session.cancel_execution(id));
+        let _ = wait_turn_end(&mut session, &doc);
+        assert!(finished.load(Ordering::SeqCst));
+        assert_eq!(other.calls(), 0);
+    }
+}
+
+struct BadMetadataExecutor;
+
+impl ShellExecutor for BadMetadataExecutor {
+    fn execute(
+        &self,
+        req: PreparedExecRequest,
+        _control: ExecControl,
+        _sink: Arc<dyn ExecutionSink>,
+    ) -> ExecResult {
+        let text = "z".repeat(60 * 1024);
+        let len = text.len();
+        let mut result = ExecResult::new(ExecutionId(999), ExecOutcome::Exited(0));
+        result.duration = Duration::from_millis(1);
+        result.timeout_clamped = !req.timeout_clamped;
+        result.output = OutputExcerpt {
+            text,
+            raw_bytes_observed: len,
+            sanitised_bytes_produced: len,
+            retained_bytes: len,
+            omitted_bytes: 0,
+            sanitised_lines_produced: 1,
+            retained_lines: 1,
+            omitted_lines: 0,
+            capture: CaptureStatus::Complete,
+            boundary_safe_redaction: false,
+        };
+        result
+    }
+}
+
+#[test]
+fn se1_session_owns_identity_clamp_and_enforces_output_limits() {
+    let tmp = TempDir::new("meta-limits");
+    let stub = start_stub(vec![
+        reply_one(&shell_json("echo big", None, None)),
+        reply_one("done"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, false, true);
+    let logger = make_logger(&tmp);
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        Some(logger.clone()),
+        Some(Arc::new(BadMetadataExecutor)),
+    );
+    let doc = EmptyDoc;
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let (_, id, _) = wait_approval(&mut session, &doc);
+    assert!(session.approve(id));
+    let outcomes = wait_turn_end(&mut session, &doc);
+    let summary = outcomes
+        .iter()
+        .find_map(|o| match o {
+            Outcome::ExecutionCompleted { execution_id, result } => {
+                assert_eq!(*execution_id, id, "Session id wins over executor result id");
+                Some(result)
+            }
+            _ => None,
+        })
+        .expect("completion outcome");
+    assert!(!summary.timeout_clamped, "Session clamp metadata wins");
+    assert_eq!(summary.capture, "truncated");
+    assert_eq!(summary.raw_bytes_observed, 60 * 1024);
+    assert_eq!(summary.sanitised_bytes_produced, 60 * 1024);
+    assert!(summary.retained_bytes <= 50 * 1024);
+    assert_eq!(
+        summary.retained_bytes + summary.omitted_bytes,
+        summary.sanitised_bytes_produced
+    );
+    assert_eq!(
+        summary.retained_lines + summary.omitted_lines,
+        summary.sanitised_lines_produced
+    );
+    let obs = observations(&session);
+    assert_eq!(obs.len(), 1);
+    assert!(obs[0].contains("[output truncated: 61440 raw bytes observed"));
+    assert!(obs[0].contains("sanitised UTF-8 61440 bytes produced"));
+    assert!(obs[0].len() < 60 * 1024, "observation stays bounded: {}", obs[0].len());
+    let evs = events(&logger);
+    let start = &events_of(&evs, "execution_start")[0];
+    assert_eq!(start["execution_id"], id.0);
+    assert_eq!(start["timeout_clamped"], false);
+    let end = &events_of(&evs, "execution_end")[0];
+    assert_eq!(end["execution_id"], id.0);
+    assert_eq!(end["raw_bytes_observed"], 60 * 1024);
+    assert_eq!(end["sanitised_bytes_produced"], 60 * 1024);
+    assert_eq!(end["retained_bytes"], summary.retained_bytes);
+    assert_eq!(end["omitted_bytes"], summary.omitted_bytes);
+    assert_eq!(end["sanitised_lines_produced"], 1);
+    assert_eq!(end["retained_lines"], 1);
+    assert_eq!(end["omitted_lines"], 0);
+    assert_eq!(
+        end["sanitised_bytes_produced"].as_u64().unwrap(),
+        end["retained_bytes"].as_u64().unwrap()
+            + end["omitted_bytes"].as_u64().unwrap()
+    );
+}
+
+#[test]
+fn se1_cli_command_host_prompt_stays_generation_only() {
+    let tmp = TempDir::new("cli-command");
+    let shell_reply = shell_json("echo should-not-run", None, None);
+    let stub = start_stub(vec![reply_one(&shell_reply)]);
+    let cfg = config(&tmp, &stub.base_url, false, true);
+    let mock = Arc::new(MockExecutor::new());
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        None,
+        Some(mock.clone()),
+    );
+    session.set_host_prompt("generate a command only".to_string(), HostPromptKind::CliCommand);
+    let doc = EmptyDoc;
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session, &doc);
+    assert_eq!(mock.calls(), 0, "gev -c never executes");
+    assert!(outcomes.iter().any(|o| matches!(
+        o,
+        Outcome::AnswerCompleted {
+            disposition: AnswerDisposition::Final,
+            ..
+        }
+    )));
+    assert!(!outcomes
+        .iter()
+        .any(|o| matches!(o, Outcome::ApprovalRequested { .. })));
+    let last_assistant = session
+        .history()
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant")
+        .unwrap();
+    assert_eq!(last_assistant.content, shell_reply);
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert_eq!(system, "generate a command only");
+    assert!(!system.contains("<:SHELL_Start:>"));
+    assert!(!system.contains("SHELL request"));
 }
