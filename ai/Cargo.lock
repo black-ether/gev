@@ -684,6 +684,7 @@ dependencies = [
  "gev-ai",
  "keyring",
  "keyring-core",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",

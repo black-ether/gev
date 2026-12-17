@@ -64,6 +64,12 @@ tokio = { version = "=1.54.1", features = ["rt", "net", "time", "macros"] }
 keyring = "=4.2.0"
 keyring-core = "=1.1.0"
 
+[target.'cfg(unix)'.dependencies]
+# SE2a.1 Unix process supervision foundation: the one dependency
+# edge authorised by the SE0 specification (exact pin, already in
+# the repository's dependency graph; no new crate).
+libc = "=0.2.191"
+
 [target.'cfg(windows)'.dependencies]
 # gevcard file backend (A6e-E1 follow-up): Windows ACL
 # enforcement/verification for credential files — the

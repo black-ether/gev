@@ -3,10 +3,12 @@
 //! This module owns the pinned contract types, the
 //! [`ShellExecutor`] / [`ExecutionSink`] traits, the strict
 //! SHELL request grammar and the worker-custody helper,
-//! and the J-1 child-environment policy. It contains no
-//! production subprocess code: the only implementation in
-//! SE1 is the test-gated mock (`mock`), and hosts attach an
-//! executor through `Session::attach_executor`.
+//! and the J-1 child-environment policy. SE1's only complete
+//! `ShellExecutor` implementation is the test-gated mock (`mock`);
+//! the SE2a.1 Unix process-supervision foundation lives in `unix`
+//! (Unix targets only) and is not yet wired to Session or the
+//! bounded collector. Hosts attach an executor through
+//! `Session::attach_executor`.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -22,6 +24,8 @@ use super::ailog::{
 pub mod collector;
 #[cfg(any(test, feature = "test-support"))]
 pub mod mock;
+#[cfg(unix)]
+pub mod unix;
 
 /// Identity: Session-minted per-session sequence (the
 /// `log_ret_seq` precedent), bound at minting to the completed

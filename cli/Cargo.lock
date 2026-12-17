@@ -751,6 +751,7 @@ version = "0.1.0"
 dependencies = [
  "keyring",
  "keyring-core",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",
