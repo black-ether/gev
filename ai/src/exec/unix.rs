@@ -27,7 +27,12 @@
 //!   bounded two-second grace, then `SIGKILL` if still present.
 //!   Stopped processes are counted as live; `SIGTERM` may remain
 //!   pending on them until `SIGTERM`'s grace expires, and `SIGKILL`
-//!   terminates them directly.
+//!   terminates them directly. Cleanup observes the leader before
+//!   signaling, and on Darwin (where a process group whose only
+//!   member is the unreaped zombie leader reports `EPERM` rather
+//!   than Linux's success) a failed group signal is accepted only
+//!   after confirming that no live owned member remains; a real
+//!   signal failure with a live target is still reported.
 //! - The output reader is the supervisor thread itself using a
 //!   nonblocking descriptor and bounded `poll` slices. There is no
 //!   detached reader thread. Cleanup is followed by a bounded final
@@ -966,7 +971,11 @@ fn send_group_or_leader_signal(pid: i32, signal: i32) -> Result<(), String> {
         return Ok(());
     }
     let group_errno = last_errno();
-    if group_errno == libc::ESRCH {
+    if group_errno == libc::ESRCH || group_errno == libc::EPERM {
+        // On Darwin a process group whose only member is an unreaped
+        // zombie leader reports EPERM for a group signal; fall back to
+        // the direct leader and let the caller confirm whether any
+        // live owned target remains.
         let leader_result = unsafe { libc::kill(pid, signal) };
         if leader_result == 0 {
             return Ok(());
@@ -976,7 +985,8 @@ fn send_group_or_leader_signal(pid: i32, signal: i32) -> Result<(), String> {
             return Ok(());
         }
         return Err(format!(
-            "kill({pid}, signal {signal}) failed: {}",
+            "kill(-{pid}, signal {signal}) failed: {}; kill({pid}, signal {signal}) failed: {}",
+            errno_text(group_errno),
             errno_text(leader_errno)
         ));
     }
@@ -984,6 +994,38 @@ fn send_group_or_leader_signal(pid: i32, signal: i32) -> Result<(), String> {
         "kill(-{pid}, signal {signal}) failed: {}",
         errno_text(group_errno)
     ))
+}
+
+/// Send a signal to the owned group/leader, distinguishing a real
+/// signal failure from a no-live-target race (for example Darwin's
+/// EPERM for a zombie-only group after the leader exited between the
+/// liveness check and the kill).
+fn signal_with_confirmation(
+    pid: i32,
+    signal: i32,
+    exit: &mut Option<LeaderExit>,
+) -> Result<(), String> {
+    match send_group_or_leader_signal(pid, signal) {
+        Ok(()) => Ok(()),
+        Err(signal_error) => {
+            if exit.is_none() {
+                match observe_leader(pid) {
+                    Ok(Some(observed)) => *exit = Some(observed),
+                    Ok(None) => {}
+                    Err(observe_error) => {
+                        return Err(format!("{signal_error}; {observe_error}"));
+                    }
+                }
+            }
+            match group_live_members(pid, exit.map(|_| pid)) {
+                Ok(0) if exit.is_some() => Ok(()),
+                Ok(_) => Err(signal_error),
+                Err(member_error) => Err(format!(
+                    "{signal_error}; process-group liveness check failed: {member_error}"
+                )),
+            }
+        }
+    }
 }
 
 /// Count live (non-zombie) members of `pgid`. When the leader's exit
@@ -1101,6 +1143,19 @@ fn cleanup_owned<F: FnMut(&[u8])>(
     let pid = owned.pid();
     let mut error: Option<String> = None;
     let mut survivors_possible = false;
+    // Observe a leader that exited after the main loop chose a cause
+    // (notably a spawn-failure child that wrote its handshake record
+    // and exited before cleanup started) so cleanup does not signal an
+    // already-zombie-only group.
+    if exit.is_none() {
+        match observe_leader(pid) {
+            Ok(Some(observed)) => exit = Some(observed),
+            Ok(None) => {}
+            Err(reason) => {
+                error.get_or_insert(reason);
+            }
+        }
+    }
     let mut needs_signals = exit.is_none();
     if !needs_signals {
         match group_live_members(pid, exit.map(|_| pid)) {
@@ -1114,7 +1169,7 @@ fn cleanup_owned<F: FnMut(&[u8])>(
     }
 
     if needs_signals {
-        if let Err(reason) = send_group_or_leader_signal(pid, libc::SIGTERM) {
+        if let Err(reason) = signal_with_confirmation(pid, libc::SIGTERM, &mut exit) {
             error.get_or_insert(reason);
         }
         let grace_deadline = Instant::now() + TERM_GRACE;
@@ -1155,7 +1210,7 @@ fn cleanup_owned<F: FnMut(&[u8])>(
         let members_after_grace = group_live_members(pid, exit.map(|_| pid));
         let all_gone = exit.is_some() && matches!(members_after_grace, Ok(0));
         if !all_gone {
-            if let Err(reason) = send_group_or_leader_signal(pid, libc::SIGKILL) {
+            if let Err(reason) = signal_with_confirmation(pid, libc::SIGKILL, &mut exit) {
                 error.get_or_insert(reason);
             }
             let settle_deadline = Instant::now() + KILL_SETTLE_BOUND;

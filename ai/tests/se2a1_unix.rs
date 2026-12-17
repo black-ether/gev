@@ -418,26 +418,26 @@ fn silent_long_running_command_completes_without_output() {
 fn run_background_fixture(
     tag: &str,
     inner_script: &str,
+    wait_stopped: bool,
     timeout: Duration,
 ) -> (TempDir, i32, Duration, ExecOutcome, CleanupStatus) {
     let temp = TempDir::new(tag);
+    let helper = compile_helper(&temp);
+    let helper_text = helper.to_string_lossy().into_owned();
     let pidfile = temp.path().join("descendant.pid");
-    let outer = r#"/bin/sh -c "$2" & printf '%s\n' "$!" > "$1"; exit 0"#;
+    let ready = temp.path().join("descendant.ready");
+    let mut args = vec![
+        s("background"),
+        pidfile.as_os_str().to_os_string(),
+        ready.as_os_str().to_os_string(),
+        s(inner_script),
+    ];
+    if wait_stopped {
+        args.push(s("stopped"));
+    }
     let started = Instant::now();
     let result = execute_process(
-        spec(
-            "/bin/sh",
-            vec![
-                s("-c"),
-                s(outer),
-                s("sh"),
-                pidfile.as_os_str().to_os_string(),
-                s(inner_script),
-            ],
-            temp.path(),
-            minimal_env(),
-            timeout,
-        ),
+        spec(&helper_text, args, temp.path(), minimal_env(), timeout),
         ExecControl::new(),
         |_| {},
     );
@@ -450,7 +450,8 @@ fn run_background_fixture(
 fn normal_leader_exit_terminates_background_descendant_with_closed_pipe() {
     let (_temp, pid, elapsed, outcome, cleanup) = run_background_fixture(
         "bg-closed",
-        "/bin/sleep 30 >/dev/null 2>&1",
+        r#"printf ready > "$1"; exec /bin/sleep 30 >/dev/null 2>&1"#,
+        false,
         Duration::from_secs(5),
     );
     let guard = PidGuard::new(pid);
@@ -466,8 +467,12 @@ fn normal_leader_exit_terminates_background_descendant_with_closed_pipe() {
 
 #[test]
 fn descendant_retaining_output_pipe_is_terminated() {
-    let (_temp, pid, elapsed, outcome, cleanup) =
-        run_background_fixture("bg-pipe", "/bin/sleep 30", Duration::from_secs(5));
+    let (_temp, pid, elapsed, outcome, cleanup) = run_background_fixture(
+        "bg-pipe",
+        r#"printf ready > "$1"; exec /bin/sleep 30"#,
+        false,
+        Duration::from_secs(5),
+    );
     let guard = PidGuard::new(pid);
     assert_eq!(outcome, ExecOutcome::Exited(0));
     assert_eq!(cleanup, CleanupStatus::Complete);
@@ -483,7 +488,8 @@ fn descendant_retaining_output_pipe_is_terminated() {
 fn descendant_ignoring_term_is_killed_after_bounded_grace() {
     let (_temp, pid, elapsed, outcome, cleanup) = run_background_fixture(
         "bg-ignore",
-        r#"trap "" TERM; while :; do /bin/sleep 1; done"#,
+        r#"trap "" HUP TERM; printf ready > "$1"; while :; do /bin/sleep 1; done"#,
+        false,
         Duration::from_secs(8),
     );
     let guard = PidGuard::new(pid);
@@ -503,8 +509,12 @@ fn descendant_ignoring_term_is_killed_after_bounded_grace() {
 
 #[test]
 fn stopped_descendant_is_killed_after_bounded_grace() {
-    let (_temp, pid, elapsed, outcome, cleanup) =
-        run_background_fixture("bg-stopped", "kill -STOP $$", Duration::from_secs(8));
+    let (_temp, pid, elapsed, outcome, cleanup) = run_background_fixture(
+        "bg-stopped",
+        r#"trap "" HUP TERM; printf ready > "$1"; kill -STOP $$"#,
+        true,
+        Duration::from_secs(8),
+    );
     let guard = PidGuard::new(pid);
     assert_eq!(outcome, ExecOutcome::Exited(0));
     assert_eq!(cleanup, CleanupStatus::Complete);
@@ -621,36 +631,94 @@ fn output_saturation_does_not_deadlock_and_consumer_stays_bounded() {
     assert!(started.elapsed() < Duration::from_secs(8));
 }
 
-fn compile_escape_helper(temp: &TempDir) -> PathBuf {
-    let source = temp.path().join("escape_helper.rs");
-    let binary = temp.path().join("escape_helper");
+fn compile_helper(temp: &TempDir) -> PathBuf {
+    let source = temp.path().join("se2a1_helper.rs");
+    let binary = temp.path().join("se2a1_helper");
     fs::write(
         &source,
         r#"
+use std::process::Command;
+use std::time::{Duration, Instant};
+
 extern "C" {
     fn setsid() -> i32;
     fn getpid() -> i32;
+    fn signal(signum: i32, handler: usize) -> usize;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
 }
+
+const SIGHUP: i32 = 1;
+const SIG_IGN: usize = 1;
+const WNOHANG: i32 = 1;
+const WUNTRACED: i32 = 2;
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 {
-        std::process::exit(2);
-    }
-    if unsafe { setsid() } < 0 {
-        std::process::exit(3);
-    }
-    let pid = unsafe { getpid() };
-    let ready = &args[1];
-    let tmp = format!("{ready}.tmp");
-    if std::fs::write(&tmp, pid.to_string()).is_err() {
-        std::process::exit(4);
-    }
-    if std::fs::rename(&tmp, ready).is_err() {
-        std::process::exit(5);
-    }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(50));
+    match args.get(1).map(String::as_str) {
+        Some("background") => {
+            let pidfile = &args[2];
+            let readyfile = &args[3];
+            let script = &args[4];
+            let wait_stopped = args.get(5).map(|s| s == "stopped").unwrap_or(false);
+            let child = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script)
+                .arg("sh")
+                .arg(readyfile)
+                .spawn()
+                .expect("spawn background fixture");
+            let pid = child.id();
+            let tmp = format!("{pidfile}.tmp");
+            std::fs::write(&tmp, pid.to_string()).expect("write pid file");
+            std::fs::rename(&tmp, pidfile).expect("publish pid file");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !std::path::Path::new(readyfile).exists() {
+                if Instant::now() >= deadline {
+                    std::process::exit(6);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if wait_stopped {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let mut status = 0i32;
+                    let r = unsafe {
+                        waitpid(pid as i32, &mut status, WNOHANG | WUNTRACED)
+                    };
+                    if r == pid as i32 {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        std::process::exit(7);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            std::process::exit(0);
+        }
+        Some("escape") => {
+            unsafe {
+                signal(SIGHUP, SIG_IGN);
+                if setsid() < 0 {
+                    std::process::exit(3);
+                }
+            }
+            let pid = unsafe { getpid() };
+            let ready = &args[2];
+            let tmp = format!("{ready}.tmp");
+            if std::fs::write(&tmp, pid.to_string()).is_err() {
+                std::process::exit(4);
+            }
+            if std::fs::rename(&tmp, ready).is_err() {
+                std::process::exit(5);
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            std::process::exit(0);
+        }
+        _ => std::process::exit(2),
     }
 }
 "#,
@@ -664,7 +732,7 @@ fn main() {
         .arg("-o")
         .arg(&binary)
         .output()
-        .expect("run rustc for escape helper");
+        .expect("run rustc for helper");
     assert!(
         output.status.success(),
         "rustc failed: {}",
@@ -676,9 +744,9 @@ fn main() {
 #[test]
 fn escaped_process_retaining_output_pipe_does_not_block_return() {
     let temp = TempDir::new("escaped");
-    let helper = compile_escape_helper(&temp);
+    let helper = compile_helper(&temp);
     let ready = temp.path().join("escaped.ready");
-    let script = r#""$1" "$2" & while [ ! -s "$2" ]; do /bin/sleep 0.01; done; exit 0"#;
+    let script = r#""$1" escape "$2" & while [ ! -s "$2" ]; do /bin/sleep 0.01; done; exit 0"#;
     let started = Instant::now();
     let result = execute_process(
         spec(

@@ -305,14 +305,38 @@ fn probe_group_signaling_while_leader_unreaped() {
     let zombie_after_reap = unsafe { libc::kill(-zombie, 0) };
     let zombie_after_errno = unsafe { errno_value() };
     assert!(libc::WIFEXITED(zombie_status));
-    assert_eq!(
-        zombie_group_zero, 0,
-        "zombie-only group kill 0 errno {zombie_group_errno}"
-    );
-    assert_eq!(
-        zombie_term, 0,
-        "zombie-only group TERM errno {zombie_term_errno}"
-    );
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            zombie_group_zero, 0,
+            "zombie-only group kill 0 errno {zombie_group_errno}"
+        );
+        assert_eq!(
+            zombie_term, 0,
+            "zombie-only group TERM errno {zombie_term_errno}"
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Darwin reports EPERM for a group whose only member is the
+        // unreaped zombie leader (observed in CI run 50127292600).
+        assert!(
+            zombie_group_zero == 0
+                || (zombie_group_zero == -1 && zombie_group_errno == libc::EPERM),
+            "unexpected Darwin zombie-only kill(-pgid,0): rc={zombie_group_zero} errno={zombie_group_errno}"
+        );
+        assert_eq!(zombie_term, -1);
+        assert_eq!(zombie_term_errno, libc::EPERM);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (
+            zombie_group_zero,
+            zombie_group_errno,
+            zombie_term,
+            zombie_term_errno,
+        );
+    }
     assert_eq!(zombie_after_reap, -1);
     assert_eq!(zombie_after_errno, libc::ESRCH);
 }
