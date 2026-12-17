@@ -92,39 +92,14 @@ fn reap(pid: libc::pid_t) -> i32 {
     }
 }
 
-fn wait_exit_nowait(pid: libc::pid_t) -> (i32, i32) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let mut info: libc::siginfo_t = unsafe { mem::zeroed() };
-        let r = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-            )
-        };
-        if r == 0 {
-            let reported = unsafe { info.si_pid() };
-            if reported == pid {
-                let code = info.si_code;
-                // Darwin can surface a pending stop through waitid even
-                // when only WEXITED was requested. It is not an exit.
-                if code != libc::CLD_STOPPED && code != libc::CLD_CONTINUED {
-                    return (code, unsafe { info.si_status() });
-                }
-            } else if reported != 0 {
-                panic!("waitid returned unexpected pid {reported}");
-            }
-        } else {
-            panic!("waitid failed: {}", std::io::Error::last_os_error());
-        }
-        assert!(Instant::now() < deadline, "leader {pid} never exited");
-        sleep_ms(5);
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitObservation {
+    NoEvent,
+    NonTerminal { code: i32, status: i32 },
+    Terminal { code: i32, status: i32 },
 }
 
-fn assert_no_terminal_exit(pid: libc::pid_t, context: &str) {
+fn observe_wexited_nowait(pid: libc::pid_t, context: &str) -> ExitObservation {
     let mut info: libc::siginfo_t = unsafe { mem::zeroed() };
     let r = unsafe {
         libc::waitid(
@@ -137,17 +112,31 @@ fn assert_no_terminal_exit(pid: libc::pid_t, context: &str) {
     assert_eq!(r, 0, "{context}: waitid failed");
     let reported = unsafe { info.si_pid() };
     if reported == 0 {
-        return;
+        return ExitObservation::NoEvent;
     }
     assert_eq!(reported, pid, "{context}: unexpected pid");
     let code = info.si_code;
     let status = unsafe { info.si_status() };
-    // macOS 15 CI reports a pending CLD_STOPPED event even for
-    // WEXITED-only requests; that is not a terminal exit.
-    assert!(
-        code == libc::CLD_STOPPED && status == libc::SIGSTOP,
-        "{context}: unexpected non-terminal waitid event code={code} status={status}"
-    );
+    // Darwin can surface a pending stop through waitid even when only
+    // WEXITED was requested. Stop/continue are intermediate, non-terminal
+    // observations and must not be mistaken for an exit.
+    if code == libc::CLD_STOPPED || code == libc::CLD_CONTINUED {
+        ExitObservation::NonTerminal { code, status }
+    } else {
+        ExitObservation::Terminal { code, status }
+    }
+}
+
+fn wait_exit_nowait(pid: libc::pid_t) -> (i32, i32) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match observe_wexited_nowait(pid, "wait_exit_nowait") {
+            ExitObservation::Terminal { code, status } => return (code, status),
+            ExitObservation::NoEvent | ExitObservation::NonTerminal { .. } => {}
+        }
+        assert!(Instant::now() < deadline, "leader {pid} never exited");
+        sleep_ms(5);
+    }
 }
 
 fn wait_stop_nowait(pid: libc::pid_t) -> (i32, i32) {
@@ -559,16 +548,55 @@ fn probe_stopped_process_and_errno_behavior() {
     assert_eq!(code, libc::CLD_STOPPED);
     assert_eq!(status, libc::SIGSTOP);
 
-    assert_no_terminal_exit(pid, "stopped child");
+    let stopped_observation = observe_wexited_nowait(pid, "stopped child");
+    match stopped_observation {
+        ExitObservation::NoEvent => {}
+        ExitObservation::NonTerminal { code, status } => {
+            assert_eq!(code, libc::CLD_STOPPED);
+            assert_eq!(status, libc::SIGSTOP);
+        }
+        ExitObservation::Terminal { code, status } => {
+            panic!("stopped child reported a terminal waitid event code={code} status={status}")
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    assert_eq!(
+        stopped_observation,
+        ExitObservation::NoEvent,
+        "Linux WEXITED-only waitid must not report a stopped process"
+    );
 
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
     sleep_ms(100);
-    assert_no_terminal_exit(pid, "TERM while stopped must remain pending");
-
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
-    let (code, status) = wait_exit_nowait(pid);
-    assert_eq!(code, libc::CLD_KILLED);
-    assert_eq!(status, libc::SIGTERM);
+    let after_term = observe_wexited_nowait(pid, "TERM while stopped");
+    let terminated_before_continue = match after_term {
+        ExitObservation::Terminal { code, status } => {
+            assert_eq!(
+                code,
+                libc::CLD_KILLED,
+                "TERM on stopped child must terminate by signal"
+            );
+            assert_eq!(status, libc::SIGTERM);
+            true
+        }
+        ExitObservation::NonTerminal { code, status } => {
+            assert_eq!(code, libc::CLD_STOPPED);
+            assert_eq!(status, libc::SIGSTOP);
+            false
+        }
+        ExitObservation::NoEvent => false,
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    assert!(
+        !terminated_before_continue,
+        "Linux must keep TERM pending while the child is stopped"
+    );
+    if !terminated_before_continue {
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+        let (code, status) = wait_exit_nowait(pid);
+        assert_eq!(code, libc::CLD_KILLED);
+        assert_eq!(status, libc::SIGTERM);
+    }
     let status = reap(pid);
     guard.disarm();
     assert!(libc::WIFSIGNALED(status));

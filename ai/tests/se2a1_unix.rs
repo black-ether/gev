@@ -277,7 +277,12 @@ fn invalid_executable_and_working_directory_are_spawn_failures() {
         ExecControl::new(),
         |_| {},
     );
-    assert!(matches!(result.outcome, ExecOutcome::SpawnFailed(_)));
+    assert!(
+        matches!(result.outcome, ExecOutcome::SpawnFailed(_)),
+        "unexpected outcome {:?} with cleanup {:?}",
+        result.outcome,
+        result.cleanup
+    );
     assert_eq!(result.cleanup, CleanupStatus::Complete);
 
     let marker = temp.path().join("must-not-exist");
@@ -298,9 +303,61 @@ fn invalid_executable_and_working_directory_are_spawn_failures() {
         ExecControl::new(),
         |_| {},
     );
-    assert!(matches!(result.outcome, ExecOutcome::SpawnFailed(_)));
+    assert!(
+        matches!(result.outcome, ExecOutcome::SpawnFailed(_)),
+        "unexpected outcome {:?} with cleanup {:?}",
+        result.outcome,
+        result.cleanup
+    );
     assert_eq!(result.cleanup, CleanupStatus::Complete);
     assert!(!marker.exists(), "invalid cwd must prevent execution");
+}
+
+#[test]
+fn spawn_failure_handshake_survives_leader_exit_race() {
+    let temp = TempDir::new("spawn-race");
+    let missing_exe = temp.path().join("no-such-executable");
+    let missing_cwd = temp.path().join("no-such-directory");
+    for iteration in 0..64 {
+        let result = execute_process(
+            UnixProcessSpec::new(
+                ExecutionId(3),
+                missing_exe.clone(),
+                Vec::new(),
+                temp.path(),
+                minimal_env(),
+                Duration::from_secs(2),
+            ),
+            ExecControl::new(),
+            |_| {},
+        );
+        assert!(
+            matches!(result.outcome, ExecOutcome::SpawnFailed(_))
+                && result.cleanup == CleanupStatus::Complete,
+            "missing executable iteration {iteration} misreported as {:?} ({:?})",
+            result.outcome,
+            result.cleanup
+        );
+
+        let result = execute_process(
+            spec(
+                "/bin/sh",
+                vec![s("-c"), s("exit 0")],
+                &missing_cwd,
+                minimal_env(),
+                Duration::from_secs(2),
+            ),
+            ExecControl::new(),
+            |_| {},
+        );
+        assert!(
+            matches!(result.outcome, ExecOutcome::SpawnFailed(_))
+                && result.cleanup == CleanupStatus::Complete,
+            "missing cwd iteration {iteration} misreported as {:?} ({:?})",
+            result.outcome,
+            result.cleanup
+        );
+    }
 }
 
 #[test]

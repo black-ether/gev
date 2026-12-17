@@ -26,13 +26,15 @@
 //!   EOF or leader exit alone. Live members get `SIGTERM`, up to the
 //!   bounded two-second grace, then `SIGKILL` if still present.
 //!   Stopped processes are counted as live; `SIGTERM` may remain
-//!   pending on them until `SIGTERM`'s grace expires, and `SIGKILL`
-//!   terminates them directly. Cleanup observes the leader before
-//!   signaling, and on Darwin (where a process group whose only
-//!   member is the unreaped zombie leader reports `EPERM` rather
-//!   than Linux's success) a failed group signal is accepted only
-//!   after confirming that no live owned member remains; a real
-//!   signal failure with a live target is still reported.
+//!   pending on them until `SIGTERM`'s grace expires (or may terminate
+//!   them immediately where the platform delivers TERM to stopped
+//!   processes), and `SIGKILL` terminates them directly. Cleanup
+//!   observes the leader before signaling, and on Darwin (where a
+//!   process group whose only member is the unreaped zombie leader
+//!   reports `EPERM` rather than Linux's success) a failed group signal
+//!   is accepted only after confirming that no live owned member
+//!   remains; a real signal failure with a live target is still
+//!   reported.
 //! - The output reader is the supervisor thread itself using a
 //!   nonblocking descriptor and bounded `poll` slices. There is no
 //!   detached reader thread. Cleanup is followed by a bounded final
@@ -46,8 +48,11 @@
 //! Terminal observation precedence (deterministic):
 //! 1. Cancellation already set before any spawn preparation or
 //!    fork returns `Cancelled` without starting a process.
-//! 2. A fork/pre-exec spawn failure observed before a running
-//!    terminal condition returns `SpawnFailed` (provably never ran).
+//! 2. A fork/pre-exec spawn failure is resolved from the child's
+//!    handshake record before an observed leader exit is classified as
+//!    natural, even if the record arrived between the periodic
+//!    handshake read and the leader observation; it returns
+//!    `SpawnFailed` (provably never ran).
 //! 3. A leader exit observed in the supervision loop
 //!    (`Exited`/`Signalled`) wins over cancellation and timeout
 //!    noticed in the same iteration.
@@ -276,23 +281,25 @@ where
                 &mut error_record_len,
             );
         }
-        match &handshake {
-            Handshake::Pending => {}
-            Handshake::Succeeded => {}
-            Handshake::Failed { stage, errno } => {
-                break TerminalCause::SpawnFailed(format!(
-                    "{} failed: {}",
-                    stage_name(*stage),
-                    errno_text(*errno)
-                ));
-            }
-            Handshake::Malformed(reason) => {
-                break TerminalCause::Uncertain(reason.clone());
-            }
+        if let Some(cause) = handshake_terminal_cause(&handshake) {
+            break cause;
         }
 
         match observe_leader(owned.leader_pid) {
             Ok(Some(exit)) => {
+                // The leader can write its pre-exec failure record and
+                // exit between the handshake check above and this
+                // observation. Re-check the now-quiescent handshake
+                // before accepting a natural exit so a spawn failure
+                // is never misreported as `Exited(127)`.
+                if let Some(cause) = resolve_handshake_after_exit(
+                    &mut error_read,
+                    &mut handshake,
+                    &mut error_record,
+                    &mut error_record_len,
+                ) {
+                    break cause;
+                }
                 observed_exit = Some(exit);
                 break TerminalCause::Natural(exit);
             }
@@ -372,6 +379,38 @@ enum Handshake {
     Malformed(String),
 }
 
+fn handshake_terminal_cause(handshake: &Handshake) -> Option<TerminalCause> {
+    match handshake {
+        Handshake::Failed { stage, errno } => Some(TerminalCause::SpawnFailed(format!(
+            "{} failed: {}",
+            stage_name(*stage),
+            errno_text(*errno)
+        ))),
+        Handshake::Malformed(reason) => Some(TerminalCause::Uncertain(reason.clone())),
+        Handshake::Pending | Handshake::Succeeded => None,
+    }
+}
+
+fn resolve_handshake_after_exit(
+    error_read: &mut Option<Fd>,
+    handshake: &mut Handshake,
+    record: &mut [u8; 8],
+    record_len: &mut usize,
+) -> Option<TerminalCause> {
+    if matches!(handshake, Handshake::Pending) {
+        step_handshake(error_read, handshake, record, record_len);
+    }
+    if let Some(cause) = handshake_terminal_cause(handshake) {
+        return Some(cause);
+    }
+    if matches!(handshake, Handshake::Pending) {
+        return Some(TerminalCause::Uncertain(
+            "spawn handshake unresolved after leader exit".to_string(),
+        ));
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy)]
 enum LeaderExit {
     Exited(i32),
@@ -387,6 +426,7 @@ impl LeaderExit {
     }
 }
 
+#[derive(Debug)]
 enum TerminalCause {
     Natural(LeaderExit),
     Cancelled,
@@ -1291,5 +1331,147 @@ fn cleanup_owned<F: FnMut(&[u8])>(
         let reason =
             error.unwrap_or_else(|| format!("owned leader pid {pid} state could not be confirmed"));
         CleanupStatus::Failed(reason)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_bytes(fd: &Fd, bytes: &[u8]) {
+        let mut written = 0usize;
+        while written < bytes.len() {
+            let n = unsafe {
+                libc::write(
+                    fd.raw(),
+                    bytes[written..].as_ptr() as *const libc::c_void,
+                    bytes.len() - written,
+                )
+            };
+            assert!(n > 0, "handshake fixture write failed");
+            written += n as usize;
+        }
+    }
+
+    fn write_record(fd: &Fd, record: ChildErrorRecord) {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                &record as *const ChildErrorRecord as *const u8,
+                mem::size_of::<ChildErrorRecord>(),
+            )
+        };
+        write_bytes(fd, bytes);
+    }
+
+    #[test]
+    fn leader_exit_rechecks_pending_spawn_failure_handshake() {
+        let (read, write) = make_pipe().expect("pipe");
+        set_nonblock(read.raw()).expect("nonblocking handshake read");
+        write_record(
+            &write,
+            ChildErrorRecord {
+                stage: STAGE_CHDIR,
+                errno: libc::ENOENT,
+            },
+        );
+        drop(write);
+
+        let mut error_read = Some(read);
+        let mut handshake = Handshake::Pending;
+        let mut record = [0u8; 8];
+        let mut record_len = 0usize;
+        let cause = resolve_handshake_after_exit(
+            &mut error_read,
+            &mut handshake,
+            &mut record,
+            &mut record_len,
+        )
+        .expect("pending failed handshake must override a natural exit");
+        match cause {
+            TerminalCause::SpawnFailed(reason) => {
+                assert!(reason.contains("chdir failed"), "reason {reason}");
+            }
+            other => panic!("expected SpawnFailed cause, got {other:?}"),
+        }
+        assert!(matches!(handshake, Handshake::Failed { .. }));
+    }
+
+    #[test]
+    fn leader_exit_keeps_natural_exit_after_empty_handshake_eof() {
+        let (read, write) = make_pipe().expect("pipe");
+        set_nonblock(read.raw()).expect("nonblocking handshake read");
+        drop(write);
+
+        let mut error_read = Some(read);
+        let mut handshake = Handshake::Pending;
+        let mut record = [0u8; 8];
+        let mut record_len = 0usize;
+        let cause = resolve_handshake_after_exit(
+            &mut error_read,
+            &mut handshake,
+            &mut record,
+            &mut record_len,
+        );
+        assert!(cause.is_none());
+        assert!(matches!(handshake, Handshake::Succeeded));
+    }
+
+    #[test]
+    fn leader_exit_marks_incomplete_handshake_uncertain() {
+        let (read, write) = make_pipe().expect("pipe");
+        set_nonblock(read.raw()).expect("nonblocking handshake read");
+        write_bytes(&write, &[1, 2, 3]);
+        drop(write);
+
+        let mut error_read = Some(read);
+        let mut handshake = Handshake::Pending;
+        let mut record = [0u8; 8];
+        let mut record_len = 0usize;
+        let cause = resolve_handshake_after_exit(
+            &mut error_read,
+            &mut handshake,
+            &mut record,
+            &mut record_len,
+        )
+        .expect("incomplete handshake must be uncertain");
+        match cause {
+            TerminalCause::Uncertain(reason) => {
+                assert!(
+                    reason.contains("incomplete spawn handshake record"),
+                    "reason {reason}"
+                );
+            }
+            other => panic!("expected Uncertain cause, got {other:?}"),
+        }
+        assert!(matches!(handshake, Handshake::Malformed(_)));
+    }
+
+    #[test]
+    fn leader_exit_marks_unresolved_handshake_uncertain() {
+        let (read, write) = make_pipe().expect("pipe");
+        set_nonblock(read.raw()).expect("nonblocking handshake read");
+
+        let mut error_read = Some(read);
+        let mut handshake = Handshake::Pending;
+        let mut record = [0u8; 8];
+        let mut record_len = 0usize;
+        let cause = resolve_handshake_after_exit(
+            &mut error_read,
+            &mut handshake,
+            &mut record,
+            &mut record_len,
+        )
+        .expect("unresolved handshake must be uncertain");
+        match cause {
+            TerminalCause::Uncertain(reason) => {
+                assert!(
+                    reason.contains("unresolved after leader exit"),
+                    "reason {reason}"
+                );
+            }
+            other => panic!("expected Uncertain cause, got {other:?}"),
+        }
+        assert!(matches!(handshake, Handshake::Pending));
+        drop(write);
     }
 }
