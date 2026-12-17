@@ -36,8 +36,8 @@ Completed: 2026-12-17 12:45 +0800 CST
   - root `rrg`: `cargo test` — 0 failed.
   - `cargo check --all-targets` passed for root, `cli/`, `tui/` (downstream compatibility); `ai/` all-targets passed.
   - No production process spawning: no `std::process` or `Command` references in `ai/src/exec/` or SE1 `session.rs` changes.
-  - Exact tested revision: implementation commit on `shell-execution` (recorded in the close-out reply).
-  - CI: submitted on push of this branch; status recorded in close-out (pending, not reported as passed).
+  - Exact tested revision: `9a4a12dcb88b41bb2673f4d83ccee021565cdc49` (implementation commit on `shell-execution`; local suites rerun on this commit and all passed).
+  - CI: submitted on push — run https://github.com/black-ether/gev/actions/runs/49978972204 for `9a4a12dcb88b41bb2673f4d83ccee021565cdc49`, status `queued` at submission (pending, not reported as passed).
 - Left over: SE1 awaits independent evaluation and is not accepted; CI legs pending; SE1-F and SE2 not started.
 
 ## Prompt
