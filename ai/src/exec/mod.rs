@@ -194,11 +194,26 @@ impl OutputExcerpt {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct RedactionConfig {
     secrets: Vec<String>,
+    /// Revision of the secret set when `secrets` was snapshotted.
+    revision: u64,
 }
 
 impl RedactionConfig {
     pub fn new(secrets: Vec<String>) -> RedactionConfig {
-        RedactionConfig { secrets }
+        RedactionConfig {
+            secrets,
+            revision: 0,
+        }
+    }
+
+    /// A config carrying the secret set's revision alongside the
+    /// secrets taken in the same snapshot.
+    pub fn with_revision(secrets: Vec<String>, revision: u64) -> RedactionConfig {
+        RedactionConfig { secrets, revision }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn secrets(&self) -> &[String] {
@@ -956,6 +971,10 @@ pub struct ExecHandle {
     pub(crate) output_limits: OutputLimits,
     pub(crate) logger: Option<Arc<AiLogger>>,
     pub(crate) turn_id: u64,
+    /// Secret-set revision the execution's redaction config was
+    /// collected against; truncated output is only trusted while
+    /// the live secret set still has this revision.
+    pub(crate) redaction_revision: u64,
 }
 
 impl ExecHandle {
@@ -976,7 +995,13 @@ impl ExecHandle {
             output_limits,
             logger,
             turn_id,
+            redaction_revision: 0,
         }
+    }
+
+    pub(crate) fn with_redaction_revision(mut self, revision: u64) -> ExecHandle {
+        self.redaction_revision = revision;
+        self
     }
 
     pub fn execution_id(&self) -> ExecutionId {

@@ -512,6 +512,13 @@ struct PendingApproval {
 struct RedactingSink {
     inner: Arc<dyn ExecutionSink>,
     secrets: SecretSet,
+    /// Revision of the secret set the execution's collector was
+    /// configured with. Truncated snapshots are only trusted while
+    /// the live set still has this revision: a late-registered
+    /// secret could sit as an invisible fragment at a head/tail
+    /// retention seam. Complete snapshots are always re-redacted
+    /// as a whole against the live set.
+    collection_revision: u64,
 }
 
 /// Drop a trailing fragment that is a proper prefix of a registered
@@ -545,7 +552,16 @@ impl ExecutionSink for RedactingSink {
         if !snapshot.boundary_safe_redaction {
             return;
         }
-        let secrets = self.secrets.snapshot();
+        // One consistent snapshot of the secret set: the revision
+        // check and the redaction below use the same secrets.
+        let (secrets, current_revision) = self.secrets.snapshot_with_revision();
+        // A truncated snapshot's boundary safety was attested against
+        // the secret set in force when it was collected. If a secret
+        // was registered since, a fragment at the head/tail seam
+        // cannot be detected by whole-snapshot redaction: omit it.
+        if snapshot.truncated && current_revision != self.collection_revision {
+            return;
+        }
         let mut out = snapshot.clone();
         if !secrets.is_empty() {
             let (clean, _) = redact_with(&secrets, &snapshot.text);
@@ -1827,6 +1843,7 @@ impl Session {
             &credential_vars,
             exec::DETERMINISTIC_ENV_ADDITIONS,
         );
+        let (secret_snapshot, secret_revision) = self.secrets.snapshot_with_revision();
         let request = PreparedExecRequest {
             execution_id,
             command: parsed.command,
@@ -1836,7 +1853,7 @@ impl Session {
             timeout: Duration::from_secs(timeout_s),
             timeout_clamped,
             output_limits: OutputLimits::default(),
-            redaction: RedactionConfig::new(self.secrets.snapshot()),
+            redaction: RedactionConfig::with_revision(secret_snapshot, secret_revision),
         };
         let view = ApprovalRequest::from_prepared(&request);
         outcomes.push(Outcome::AnswerCompleted {
@@ -1898,10 +1915,12 @@ impl Session {
         let (tx, rx) = mpsc::channel();
         let origin = pending.origin;
         let request = pending.request.clone();
+        let collection_revision = request.redaction.revision();
         let logger = self.log.clone();
         let sink: Arc<dyn ExecutionSink> = Arc::new(RedactingSink {
             inner: self.exec_sink.clone(),
             secrets: self.secrets.clone(),
+            collection_revision,
         });
         let worker_control = control.clone();
         let worker_logger = logger.clone();
@@ -1971,15 +1990,18 @@ impl Session {
             let _ = tx.send(result.clone());
             result
         });
-        self.exec_handle = Some(ExecHandle::new(
-            worker,
-            control,
-            id,
-            request.timeout_clamped,
-            request.output_limits,
-            logger,
-            origin.0,
-        ));
+        self.exec_handle = Some(
+            ExecHandle::new(
+                worker,
+                control,
+                id,
+                request.timeout_clamped,
+                request.output_limits,
+                logger,
+                origin.0,
+            )
+            .with_redaction_revision(collection_revision),
+        );
         self.exec_result_rx = Some(rx);
         true
     }
@@ -2070,10 +2092,17 @@ impl Session {
 
     /// Scrub registered secrets from executor diagnostics and the
     /// bounded excerpt. For a truncated excerpt whose producer did
-    /// not attest boundary-safe redaction, fail closed: drop the
-    /// excerpt text and report omitted output instead of
-    /// transmitting it. Returns true when output was failed closed.
-    fn apply_result_redaction(result: &mut ExecResult, secrets: &[String]) -> bool {
+    /// not attest boundary-safe redaction, or whose boundary safety
+    /// was attested against a secret set that has since changed, fail
+    /// closed: drop the excerpt text and report omitted output
+    /// instead of transmitting it. Returns true when output was
+    /// failed closed.
+    fn apply_result_redaction(
+        result: &mut ExecResult,
+        secrets: &[String],
+        collection_revision: u64,
+        current_revision: u64,
+    ) -> bool {
         if secrets.is_empty() {
             return false;
         }
@@ -2099,7 +2128,10 @@ impl Session {
             }
             other => other.clone(),
         };
-        if result.output.truncated() && !result.output.boundary_safe_redaction {
+        if result.output.truncated()
+            && (!result.output.boundary_safe_redaction
+                || current_revision != collection_revision)
+        {
             result.output.text.clear();
             result.output.retained_bytes = 0;
             result.output.retained_lines = 0;
@@ -2138,7 +2170,8 @@ impl Session {
         let Some(received) = received else { return };
         self.exec_result_rx = None;
         let handle = self.exec_handle.take();
-        let (mut result, logger, turn_id, exec_id, timeout_clamped, limits) = match (received, handle)
+        let (mut result, logger, turn_id, exec_id, timeout_clamped, limits, collection_revision) =
+            match (received, handle)
         {
             (Ok(result), Some(handle)) => {
                 let ExecHandle {
@@ -2149,9 +2182,18 @@ impl Session {
                     output_limits,
                     logger,
                     turn_id,
+                    redaction_revision,
                 } = handle;
                 let _ = worker.join();
-                (result, logger, turn_id, execution_id, timeout_clamped, output_limits)
+                (
+                    result,
+                    logger,
+                    turn_id,
+                    execution_id,
+                    timeout_clamped,
+                    output_limits,
+                    redaction_revision,
+                )
             }
             (Ok(result), None) => {
                 let id = result.execution_id;
@@ -2163,6 +2205,7 @@ impl Session {
                     id,
                     clamped,
                     OutputLimits::default(),
+                    u64::MAX,
                 )
             }
             (Err(()), Some(handle)) => {
@@ -2174,6 +2217,7 @@ impl Session {
                     output_limits,
                     logger,
                     turn_id,
+                    redaction_revision,
                 } = handle;
                 let joined = worker.join();
                 let result = match joined {
@@ -2189,7 +2233,15 @@ impl Session {
                         r
                     }
                 };
-                (result, logger, turn_id, execution_id, timeout_clamped, output_limits)
+                (
+                    result,
+                    logger,
+                    turn_id,
+                    execution_id,
+                    timeout_clamped,
+                    output_limits,
+                    redaction_revision,
+                )
             }
             (Err(()), None) => return,
         };
@@ -2198,8 +2250,13 @@ impl Session {
         result.execution_id = exec_id;
         result.timeout_clamped = timeout_clamped;
         normalize_excerpt(&mut result.output, limits);
-        let secrets = self.secrets.snapshot();
-        let output_omitted_for_redaction = Self::apply_result_redaction(&mut result, &secrets);
+        let (secrets, current_revision) = self.secrets.snapshot_with_revision();
+        let output_omitted_for_redaction = Self::apply_result_redaction(
+            &mut result,
+            &secrets,
+            collection_revision,
+            current_revision,
+        );
         normalize_excerpt(&mut result.output, limits);
         let (dialect, cwd) = self
             .exec_observation

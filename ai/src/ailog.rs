@@ -69,9 +69,21 @@ fn normalize_secrets(secrets: &[String]) -> Vec<String> {
 /// register credentials here; the logger, collector and
 /// progress redactor all read from the same set. Redaction
 /// therefore works whether or not persistent logging is on.
+///
+/// The set carries a revision that advances whenever a new
+/// secret is registered. Boundary-safe redaction of truncated
+/// output is only valid for the exact secret-set snapshot it was
+/// collected against; consumers compare revisions to decide
+/// whether truncated output can still be trusted.
 #[derive(Clone, Default)]
 pub struct SecretSet {
-    inner: Arc<Mutex<Vec<String>>>,
+    inner: Arc<Mutex<SecretState>>,
+}
+
+#[derive(Default)]
+struct SecretState {
+    secrets: Vec<String>,
+    revision: u64,
 }
 
 impl std::fmt::Debug for SecretSet {
@@ -90,24 +102,39 @@ impl SecretSet {
     /// Register one secret value. Every non-empty value is
     /// scrubbed; there is no minimum-length restriction. Empty
     /// values are ignored (there is nothing to scrub for them).
+    /// A newly registered secret advances the set's revision.
     pub fn add(&self, secret: Option<&str>) {
         let Some(secret) = secret else { return };
         if secret.is_empty() {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
-        if !inner.iter().any(|s| s == secret) {
-            inner.push(secret.to_string());
+        if !inner.secrets.iter().any(|s| s == secret) {
+            inner.secrets.push(secret.to_string());
+            inner.revision += 1;
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.inner.lock().unwrap().is_empty()
+        self.inner.lock().unwrap().secrets.is_empty()
+    }
+
+    /// The current revision of the secret set.
+    pub fn revision(&self) -> u64 {
+        self.inner.lock().unwrap().revision
     }
 
     /// A deterministic snapshot, longest secret first.
     pub fn snapshot(&self) -> Vec<String> {
-        normalize_secrets(&self.inner.lock().unwrap())
+        self.snapshot_with_revision().0
+    }
+
+    /// A deterministic snapshot together with its revision,
+    /// taken under one lock so the secrets and revision are
+    /// always consistent with each other.
+    pub fn snapshot_with_revision(&self) -> (Vec<String>, u64) {
+        let inner = self.inner.lock().unwrap();
+        (normalize_secrets(&inner.secrets), inner.revision)
     }
 
     /// Merge another set's secrets into this one.
@@ -186,6 +213,17 @@ impl StreamingRedactor {
         while i < buf.len() {
             let rest = &buf[i..];
             if let Some(secret) = self.secrets.iter().find(|s| rest.starts_with(s.as_str())) {
+                // A shorter match that is a proper prefix of what
+                // could still become a longer registered secret must
+                // wait for more input (or end of stream): whole-input
+                // redaction picks the longest match at this position.
+                if self
+                    .secrets
+                    .iter()
+                    .any(|t| t.len() > rest.len() && t.starts_with(rest))
+                {
+                    break;
+                }
                 out.push_str("[redacted]");
                 i += secret.len();
                 count += 1;
@@ -763,6 +801,18 @@ pub struct ExecutionAttemptRecord {
     pub reason: String,
 }
 
+/// How a payload sidecar's bytes are interpreted. The producer
+/// states this explicitly; it is never inferred from payload shape
+/// (plain retrieval text that happens to be `true`, `null` or
+/// `1234` is still plain text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PayloadKind {
+    /// Structured JSON: scrubbed structurally (string values only).
+    Json,
+    /// Plain text: scrubbed by the text path.
+    Text,
+}
+
 /// One session's logger. All methods are best-effort
 /// and never fail the caller; see the module docs.
 pub struct AiLogger {
@@ -879,21 +929,28 @@ impl AiLogger {
         (out, count)
     }
 
-    /// Scrub one payload sidecar. A payload that parses as JSON is
-    /// scrubbed structurally: only string values are rewritten, so
+    /// Scrub one payload sidecar. A payload declared structured JSON
+    /// is scrubbed structurally: only string values are rewritten, so
     /// keys, numbers, booleans, nulls and JSON syntax are never
     /// corrupted (a secret equal to `true`, `null`, `1234` or a
     /// field name cannot break the payload). When no string value
-    /// changes, the original bytes are written unchanged. A
-    /// non-JSON payload is scrubbed through the plain-text
+    /// changes, the original bytes are written unchanged. A payload
+    /// declared structured JSON that cannot be parsed is omitted
+    /// rather than silently passed through an unsafe representation.
+    /// A plain-text payload is always scrubbed through the plain-text
     /// byte-level path. Returns `None` when a sensitive payload
     /// cannot be persisted without compromising its structure.
-    fn scrub_payload(secrets: &[String], bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
+    fn scrub_payload(
+        secrets: &[String],
+        bytes: &[u8],
+        kind: PayloadKind,
+    ) -> Option<(Vec<u8>, usize)> {
         if secrets.is_empty() {
             return Some((bytes.to_vec(), 0));
         }
-        match serde_json::from_slice::<serde_json::Value>(bytes) {
-            Ok(mut value) => {
+        match kind {
+            PayloadKind::Json => {
+                let mut value = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
                 let count = scrub_json_values(&mut value, secrets);
                 if count == 0 {
                     return Some((bytes.to_vec(), 0));
@@ -906,7 +963,7 @@ impl AiLogger {
                 }
                 Some((out, count))
             }
-            Err(_) => Some(Self::scrub_bytes_with(secrets, bytes)),
+            PayloadKind::Text => Some(Self::scrub_bytes_with(secrets, bytes)),
         }
     }
 
@@ -942,9 +999,15 @@ impl AiLogger {
         }
     }
 
-    fn write_payload(inner: &mut Inner, dir: &Path, name: &str, bytes: &[u8]) -> PayloadWrite {
+    fn write_payload(
+        inner: &mut Inner,
+        dir: &Path,
+        name: &str,
+        bytes: &[u8],
+        kind: PayloadKind,
+    ) -> PayloadWrite {
         let secrets = inner.secrets.snapshot();
-        let Some((scrubbed, redactions)) = Self::scrub_payload(&secrets, bytes) else {
+        let Some((scrubbed, redactions)) = Self::scrub_payload(&secrets, bytes, kind) else {
             // A sensitive payload that cannot be persisted without
             // compromising its structure or privacy is omitted
             // explicitly (the referencing event records a null
@@ -1136,7 +1199,7 @@ impl AiLogger {
         let name = format!("t{turn_id}-r{request_id}-request.json");
         let sha = sha256_hex(body);
         let mut inner = self.inner.lock().unwrap();
-        let written = Self::write_payload(&mut inner, &self.dir, &name, body);
+        let written = Self::write_payload(&mut inner, &self.dir, &name, body, PayloadKind::Json);
         let mut fields = serde_json::json!({
             "turn_id": turn_id,
             "request_id": request_id,
@@ -1174,7 +1237,13 @@ impl AiLogger {
                 "partial": resp.partial,
             })
             .to_string();
-            let written = Self::write_payload(&mut inner, &self.dir, &name, body.as_bytes());
+            let written = Self::write_payload(
+                &mut inner,
+                &self.dir,
+                &name,
+                body.as_bytes(),
+                PayloadKind::Json,
+            );
             if written.written {
                 response_ref = format!("payloads/{name}").into();
                 response_redacted = written.redacted;
@@ -1246,7 +1315,13 @@ impl AiLogger {
     ) {
         let name = format!("t{turn_id}-ret{retrieval_id}-result.txt");
         let mut inner = self.inner.lock().unwrap();
-        let written = Self::write_payload(&mut inner, &self.dir, &name, result_text.as_bytes());
+        let written = Self::write_payload(
+            &mut inner,
+            &self.dir,
+            &name,
+            result_text.as_bytes(),
+            PayloadKind::Text,
+        );
         let mut amend = None;
         if let Some(agg) = inner.turns.get_mut(&turn_id) {
             agg.need_rounds += 1;
@@ -2533,6 +2608,167 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("payloads/t1-ret1-result.txt")).unwrap();
         assert!(!text.contains("PLAIN_SECRET_X"), "{text}");
         assert!(text.contains("[redacted]"), "{text}");
+        std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+    }
+
+    fn run_streaming(secrets: &[String], chunks: &[&str]) -> (String, usize) {
+        let mut redactor = StreamingRedactor::new(secrets);
+        let mut out = String::new();
+        let mut count = 0;
+        for chunk in chunks {
+            let (clean, n) = redactor.feed(chunk);
+            out.push_str(&clean);
+            count += n;
+        }
+        let (clean, n) = redactor.finish();
+        out.push_str(&clean);
+        count += n;
+        (out, count)
+    }
+
+    fn split_streaming(secrets: &[String], input: &str, split: usize) -> (String, usize) {
+        let mut redactor = StreamingRedactor::new(secrets);
+        let (a, n1) = redactor.feed(&input[..split]);
+        let (b, n2) = redactor.feed(&input[split..]);
+        let (c, n3) = redactor.finish();
+        (format!("{a}{b}{c}"), n1 + n2 + n3)
+    }
+
+    #[test]
+    fn streaming_redaction_is_chunk_independent_with_prefix_overlapping_secrets() {
+        // (secrets, input, explicitly specified expected output)
+        let cases: Vec<(Vec<&str>, &str, &str)> = vec![
+            (vec!["a", "abcd"], "abcd", "[redacted]"),
+            (vec!["abcd", "a"], "abcd", "[redacted]"),
+            (vec!["ab", "abcd"], "xx abcd yy", "xx [redacted] yy"),
+            (
+                vec!["a", "ab", "abc", "abcd"],
+                "abcd abc ab a",
+                "[redacted] [redacted] [redacted] [redacted]",
+            ),
+            (vec!["abc", "bcd"], "abcd", "[redacted]d"),
+            (vec!["aa"], "aaaaa", "[redacted][redacted]a"),
+            (vec!["a", "abcd"], "abcd abcd abcd", "[redacted] [redacted] [redacted]"),
+            // Incomplete longer match at end of stream resolves to the
+            // shorter registered secret.
+            (vec!["a", "abcd"], "xx ab", "xx [redacted]b"),
+            (vec!["ab", "abcd"], "xx ab", "xx [redacted]"),
+            // Multibyte secrets, including prefix overlap and splits.
+            (vec!["é", "aé"], "aéx", "[redacted]x"),
+            (vec!["é", "éé"], "ééx", "[redacted]x"),
+            (vec!["€x", "a€x"], "a€x b€x", "[redacted] b[redacted]"),
+        ];
+        for (secret_refs, input, expected) in &cases {
+            let input: &str = input;
+            let list: Vec<String> = secret_refs.iter().map(|s| s.to_string()).collect();
+            let normalized = normalize_secrets(&list);
+            let (whole, whole_n) = redact_with(&normalized, input);
+            assert_eq!(&whole, expected, "whole reference for {input:?}");
+            let single = run_streaming(&list, &[input]);
+            assert_eq!(single, (expected.to_string(), whole_n), "single feed {input:?}");
+            // Every possible split point (char boundaries only).
+            for (idx, _) in input.char_indices().skip(1) {
+                let split = split_streaming(&list, input, idx);
+                assert_eq!(split, single, "split {idx} of {input:?}");
+            }
+            // Single-character chunks.
+            let chars: Vec<&str> = input.char_indices().map(|(i, c)| &input[i..i + c.len_utf8()]).collect();
+            let per_char = run_streaming(&list, &chars);
+            assert_eq!(per_char, single, "char chunks of {input:?}");
+            // Irregular chunk sizes (including chunks shorter than a
+            // held prefix).
+            for size in [1usize, 2, 3, 5] {
+                let mut pieces = Vec::new();
+                let mut rest = input;
+                while !rest.is_empty() {
+                    let mut cut = 0;
+                    for (i, c) in rest.char_indices() {
+                        if i >= size && i > cut {
+                            break;
+                        }
+                        cut = i + c.len_utf8();
+                    }
+                    pieces.push(&rest[..cut]);
+                    rest = &rest[cut..];
+                }
+                let chunked = run_streaming(&list, &pieces);
+                assert_eq!(chunked, single, "chunk size {size} of {input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn plain_text_retrieval_scalars_always_take_the_text_redaction_path() {
+        for secret in ["true", "false", "null", "1234"] {
+            let payloads = [
+                secret.to_string(),
+                format!(" {secret} "),
+                format!("  {secret}\n"),
+                format!("\"{secret}\""),
+                format!("[\"{secret}\",\"other\"]"),
+                format!("{{\"k\": \"{secret}\"}}"),
+            ];
+            for (i, payload) in payloads.iter().enumerate() {
+                let (logger, dir) = temp_logger(Some(secret));
+                logger.retrieval(1, 1, 1, "lines", "1", None, payload, 1, 0);
+                let sidecar =
+                    std::fs::read_to_string(dir.join("payloads/t1-ret1-result.txt")).unwrap();
+                assert!(
+                    !sidecar.contains(secret),
+                    "plain-text retrieval payload {payload:?} leaked secret {secret:?} (case {i})"
+                );
+                assert!(sidecar.contains("[redacted]"), "{sidecar}");
+                let events = read_events(&dir);
+                let ret = events
+                    .iter()
+                    .find(|e| e["kind"] == "retrieval")
+                    .expect("retrieval record");
+                assert_eq!(ret["redacted"], true, "{ret}");
+                std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+            }
+        }
+        // Genuine structured JSON keeps structure, keys, booleans,
+        // numbers and validity while scrubbing string values.
+        for secret in ["true", "false", "null", "1234"] {
+            let (logger, dir) = temp_logger(Some(secret));
+            let body = serde_json::json!({
+                "model": "m",
+                "stream": true,
+                "other": false,
+                "z": null,
+                "n": 1234,
+                "text": format!("value {secret} end")
+            });
+            logger.request_start(1, 1, body.to_string().as_bytes(), "p", "m", "http://x");
+            let sidecar =
+                std::fs::read_to_string(dir.join("payloads/t1-r1-request.json")).unwrap();
+            let parsed: serde_json::Value =
+                serde_json::from_str(&sidecar).expect("structured payload stays valid JSON");
+            assert_eq!(parsed["stream"], true);
+            assert_eq!(parsed["other"], false);
+            assert_eq!(parsed["z"], serde_json::Value::Null);
+            assert_eq!(parsed["n"], 1234);
+            assert_eq!(parsed["model"], "m");
+            assert_eq!(parsed["text"], "value [redacted] end");
+            std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+        }
+        // A payload declared structured JSON that cannot be parsed is
+        // omitted rather than written unsanitised.
+        let (logger, dir) = temp_logger(Some("SECRET_TOKEN_99"));
+        let broken = b"{\"content\":\"SECRET_TOKEN_99\"";
+        logger.request_start(1, 1, broken, "p", "m", "http://x");
+        assert!(
+            !dir.join("payloads/t1-r1-request.json").exists(),
+            "malformed structured payload must be omitted"
+        );
+        let events = read_events(&dir);
+        let req = events
+            .iter()
+            .find(|e| e["kind"] == "request_start")
+            .expect("request_start record");
+        assert!(req["payload"].is_null(), "{req}");
+        let all = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(!all.contains("SECRET_TOKEN_99"), "secret leaked: {all}");
         std::fs::remove_dir_all(dir.parent().unwrap()).ok();
     }
 }

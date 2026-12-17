@@ -3215,3 +3215,299 @@ fn se1_b3s_short_secrets_protected_across_session_surfaces() {
         }
     }
 }
+
+// ---- 18. SE1-C3 regressions (B2-P-R, B3-L-R, R2-R) ----
+
+fn truncated_excerpt(text: &str, boundary_safe_redaction: bool) -> OutputExcerpt {
+    let bytes = text.len();
+    OutputExcerpt {
+        text: text.to_string(),
+        raw_bytes_observed: bytes * 4,
+        sanitised_bytes_produced: bytes,
+        retained_bytes: bytes,
+        omitted_bytes: 0,
+        sanitised_lines_produced: 1,
+        retained_lines: 1,
+        omitted_lines: 0,
+        capture: CaptureStatus::Truncated,
+        boundary_safe_redaction,
+    }
+}
+
+fn all_logger_text(logger: &AiLogger) -> String {
+    let mut files = Vec::new();
+    collect_files(logger.session_dir(), &mut files);
+    let mut out = String::new();
+    for path in files {
+        if let Ok(bytes) = std::fs::read(&path) {
+            out.push_str(&String::from_utf8_lossy(&bytes));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+struct LateSeamExecutor {
+    entered: Arc<Mutex<bool>>,
+    release: Arc<Mutex<bool>>,
+    canary: String,
+}
+
+impl ShellExecutor for LateSeamExecutor {
+    fn execute(
+        &self,
+        req: PreparedExecRequest,
+        _control: ExecControl,
+        sink: Arc<dyn ExecutionSink>,
+    ) -> ExecResult {
+        *lock_unpoisoned(&self.entered) = true;
+        while !*lock_unpoisoned(&self.release) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let c = &self.canary;
+        // Complete snapshot: re-redacted as a whole after late registration.
+        sink.progress(&attested_snap(&format!("progress {c} tail"), false, true));
+        // Truncated snapshots whose boundary safety was attested against
+        // the prepare-time secret set: head seam prefix, tail seam suffix,
+        // a full secret, and a safe-looking truncated snapshot. All are
+        // omitted once the secret set has changed.
+        sink.progress(&attested_snap(
+            &format!("headhead {}tailtailtailtail", &c[..14]),
+            true,
+            true,
+        ));
+        sink.progress(&attested_snap(
+            &format!("headhead {} tailtail", &c[c.len() - 12..]),
+            true,
+            true,
+        ));
+        sink.progress(&attested_snap(
+            &format!("head {c} tail"),
+            true,
+            true,
+        ));
+        sink.progress(&attested_snap("head safe tail", true, true));
+        let mut result = ExecResult::new(req.execution_id, ExecOutcome::Exited(0));
+        result.output = truncated_excerpt(
+            &format!("head {} tail {c}", &c[..14]),
+            true,
+        );
+        result
+    }
+}
+
+#[test]
+fn se1_b2pr_changed_secret_set_omits_truncated_progress_and_excerpt() {
+    let canary = "LATE_SECRET_CANARY_64";
+    let partial_head = &canary[..14];
+    let partial_tail = &canary[canary.len() - 12..];
+    for with_logger in [false, true] {
+        let tmp = TempDir::new("b2pr-late-seam");
+        let stub = start_stub(vec![
+            reply_one(&shell_json("echo hi", None, None)),
+            reply_one("done"),
+        ]);
+        let cfg = config(&tmp, &stub.base_url, false, true);
+        let logger = if with_logger {
+            Some(make_logger(&tmp))
+        } else {
+            None
+        };
+        let entered = Arc::new(Mutex::new(false));
+        let release = Arc::new(Mutex::new(false));
+        let exec = Arc::new(LateSeamExecutor {
+            entered: entered.clone(),
+            release: release.clone(),
+            canary: canary.to_string(),
+        });
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let mut session = shell_session(
+            &cfg,
+            scope(&tmp, shell_file(&tmp)),
+            logger.clone(),
+            Some(exec),
+        );
+        session.attach_execution_sink(Arc::new(RecordingSink {
+            snapshots: received.clone(),
+        }));
+        let doc = EmptyDoc;
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let (_, id, _) = wait_approval(&mut session, &doc);
+        assert!(session.approve(id));
+        wait_until("executor entered", Duration::from_secs(5), || {
+            *lock_unpoisoned(&entered)
+        });
+        // Registered mid-execution: the prepare-time secret set did not
+        // include it, so truncated output can no longer be trusted.
+        session.add_secret(Some(canary));
+        *lock_unpoisoned(&release) = true;
+        let _ = wait_turn_end(&mut session, &doc);
+        let snaps = lock_unpoisoned(&received).clone();
+        assert_eq!(
+            snaps,
+            vec!["progress [redacted] tail".to_string()],
+            "only the complete snapshot survives late registration (log={with_logger}): {snaps:?}"
+        );
+        let obs = observations(&session);
+        assert_eq!(obs.len(), 1);
+        assert!(
+            obs[0].contains("output omitted"),
+            "truncated final excerpt must fail closed: {}",
+            obs[0]
+        );
+        for text in [obs[0], &snaps[0]] {
+            assert!(!text.contains(canary), "full secret leaked: {text}");
+            assert!(!text.contains(partial_head), "head seam partial leaked: {text}");
+            assert!(!text.contains(partial_tail), "tail seam partial leaked: {text}");
+        }
+        for body in lock_unpoisoned(&stub.bodies).iter() {
+            let body = String::from_utf8_lossy(body);
+            assert!(!body.contains(canary), "provider body leaked full secret");
+            assert!(!body.contains(partial_head), "provider body leaked head partial");
+            assert!(!body.contains(partial_tail), "provider body leaked tail partial");
+        }
+        if let Some(logger) = &logger {
+            let all = all_logger_text(logger);
+            assert!(!all.contains(canary), "log leaked full secret");
+            assert!(!all.contains(partial_head), "log leaked head partial");
+            assert!(!all.contains(partial_tail), "log leaked tail partial");
+        }
+    }
+}
+
+#[test]
+fn se1_b2pr_secret_registered_after_preparation_before_delivery_omits_truncated() {
+    let canary = "PREP_LATE_CANARY_77";
+    let partial_head = &canary[..12];
+    let tmp = TempDir::new("b2pr-prep-late");
+    let stub = start_stub(vec![
+        reply_one(&shell_json("echo hi", None, None)),
+        reply_one("done"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, false, true);
+    let mock = Arc::new(MockExecutor::new());
+    // Executor prepared its snapshots/excerpt against the prepare-time
+    // secret set (empty), then the host registers a secret before the
+    // decision: only complete output may be forwarded.
+    mock.script_progress(attested_snap(
+        &format!("complete {canary} tail"),
+        false,
+        true,
+    ));
+    mock.script_progress(attested_snap(
+        &format!("headhead {}tailtail", partial_head),
+        true,
+        true,
+    ));
+    let mut result = ExecResult::new(ExecutionId(0), ExecOutcome::Exited(0));
+    result.output = truncated_excerpt(&format!("head {partial_head} tail"), true);
+    mock.script_result(result);
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        None,
+        Some(mock.clone()),
+    );
+    session.attach_execution_sink(Arc::new(RecordingSink {
+        snapshots: received.clone(),
+    }));
+    let doc = EmptyDoc;
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let (_, id, _) = wait_approval(&mut session, &doc);
+    // After preparation, before progress delivery / approval.
+    session.add_secret(Some(canary));
+    assert!(session.approve(id));
+    let _ = wait_turn_end(&mut session, &doc);
+    let snaps = lock_unpoisoned(&received).clone();
+    assert_eq!(snaps, vec!["complete [redacted] tail".to_string()]);
+    let obs = observations(&session);
+    assert!(obs[0].contains("output omitted"), "{}", obs[0]);
+    assert!(!obs[0].contains(partial_head), "{}", obs[0]);
+    assert!(!obs[0].contains(canary), "{}", obs[0]);
+}
+
+struct UnchangedSeamsExecutor {
+    canary: String,
+    safe_truncated: OutputExcerpt,
+}
+
+impl ShellExecutor for UnchangedSeamsExecutor {
+    fn execute(
+        &self,
+        req: PreparedExecRequest,
+        _control: ExecControl,
+        sink: Arc<dyn ExecutionSink>,
+    ) -> ExecResult {
+        let c = &self.canary;
+        sink.progress(&attested_snap(&format!("progress {c} tail"), false, true));
+        sink.progress(&attested_snap(&self.safe_truncated.text, true, true));
+        let mut result = ExecResult::new(req.execution_id, ExecOutcome::Exited(0));
+        result.output = self.safe_truncated.clone();
+        result
+    }
+}
+
+#[test]
+fn se1_b2pr_unchanged_secret_set_retains_safe_complete_and_truncated_output() {
+    let canary = "UNCHANGED_SECRET_CANARY_91";
+    let tmp = TempDir::new("b2pr-unchanged");
+    let stub = start_stub(vec![
+        reply_one(&shell_json("echo hi", None, None)),
+        reply_one("done"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, false, true);
+    // Honest collector-produced truncated excerpt: the secret is present
+    // at both the head and tail retention seams and removed before
+    // retention.
+    let limits = OutputLimits {
+        max_lines: 4,
+        max_bytes: 64,
+    };
+    let input = format!(
+        "HHHHHHHHHH{canary}{}{canary}TTTT",
+        "M".repeat(200)
+    );
+    let (excerpt, _) = collect_with_redaction(
+        input.as_bytes(),
+        limits,
+        &[canary.to_string()],
+    );
+    assert!(excerpt.truncated());
+    assert!(excerpt.boundary_safe_redaction);
+    assert!(!excerpt.text.contains(canary));
+    assert!(excerpt.text.contains("[redacted]"));
+    assert!(!excerpt.text.contains(&canary[..10]));
+    assert!(!excerpt.text.contains(&canary[canary.len() - 10..]));
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        None,
+        Some(Arc::new(UnchangedSeamsExecutor {
+            canary: canary.to_string(),
+            safe_truncated: excerpt.clone(),
+        })),
+    );
+    // Registered before preparation: the collection revision matches.
+    session.add_secret(Some(canary));
+    session.attach_execution_sink(Arc::new(RecordingSink {
+        snapshots: received.clone(),
+    }));
+    let doc = EmptyDoc;
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let (_, id, _) = wait_approval(&mut session, &doc);
+    assert!(session.approve(id));
+    let _ = wait_turn_end(&mut session, &doc);
+    let snaps = lock_unpoisoned(&received).clone();
+    assert_eq!(snaps.len(), 2, "truncated safe output retained: {snaps:?}");
+    assert_eq!(snaps[0], "progress [redacted] tail");
+    assert_eq!(snaps[1], excerpt.text);
+    let obs = observations(&session);
+    assert_eq!(obs.len(), 1);
+    assert!(!obs[0].contains("output omitted"), "{}", obs[0]);
+    assert!(obs[0].contains("[redacted]"), "{}", obs[0]);
+    assert!(!obs[0].contains(canary), "{}", obs[0]);
+    assert!(!obs[0].contains(&canary[..10]), "{}", obs[0]);
+    assert!(!obs[0].contains(&canary[canary.len() - 10..]), "{}", obs[0]);
+}

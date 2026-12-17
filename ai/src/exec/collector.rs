@@ -1094,4 +1094,76 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn chunking_matrix_covers_prefix_overlapping_secrets() {
+        // Prefix-overlapping and self-overlapping secret sets must be
+        // chunk-independent, including at trim boundaries.
+        let sets: Vec<Vec<String>> = vec![
+            secrets(&["a", "abcd"]),
+            secrets(&["ab", "abcd"]),
+            secrets(&["a", "ab", "abc", "abcd"]),
+            secrets(&["abc", "bcd"]),
+            secrets(&["aa"]),
+            secrets(&["é", "éé"]),
+        ];
+        // Independently specified whole-input expectations for the
+        // complete (untruncated) case.
+        let explicit = [
+            (secrets(&["a", "abcd"]), b"abcd".as_slice(), "[redacted]".to_string()),
+            (secrets(&["ab", "abcd"]), b"xx abcd yy\n".as_slice(), "xx [redacted] yy\n".to_string()),
+            (secrets(&["abc", "bcd"]), b"abcd\n".as_slice(), "[redacted]d\n".to_string()),
+            (secrets(&["aa"]), b"aaaaa\n".as_slice(), "[redacted][redacted]a\n".to_string()),
+        ];
+        for (list, input, expected) in &explicit {
+            let whole = collect_with_redaction(input, OutputLimits::default(), list);
+            assert_eq!(&whole.0.text, expected);
+            for chunk in [1usize, 2, 3] {
+                let (out, n) = chunked_excerpt(input, OutputLimits::default(), chunk, Some(list));
+                assert_eq!(&out, &whole.0, "explicit chunk {chunk}");
+                assert_eq!(n, whole.1, "explicit chunk {chunk}");
+            }
+        }
+        let mut input = Vec::new();
+        input.extend_from_slice(b"abcd abc ab a ");
+        input.extend_from_slice("aé éé €x ".as_bytes());
+        input.extend_from_slice(b"\xff\xfe ");
+        for i in 0..400 {
+            input.extend_from_slice(format!("line {i} abcd abcd abcd ").as_bytes());
+            input.extend_from_slice("éé aé ".as_bytes());
+            input.extend_from_slice(b"\xff\n");
+        }
+        let limit_sets = [
+            OutputLimits::default(),
+            limits(1000, 64),
+            limits(4, 64),
+            limits(2, 17),
+            limits(0, 0),
+            limits(3, 7),
+        ];
+        for list in &sets {
+            for lim in limit_sets {
+                let (base, base_n) = collect_with_redaction(&input, lim, list);
+                assert_eq!(
+                    base.sanitised_bytes_produced,
+                    base.retained_bytes + base.omitted_bytes
+                );
+                assert_eq!(
+                    base.sanitised_lines_produced,
+                    base.retained_lines + base.omitted_lines
+                );
+                assert!(base.retained_bytes <= lim.max_bytes);
+                assert!(base.retained_lines <= lim.max_lines);
+                for chunk in [1usize, 2, 3, 7, 13, 64, 4096] {
+                    let (out, n) = chunked_excerpt(&input, lim, chunk, Some(list));
+                    assert_eq!(out, base, "secrets {list:?} limits {lim:?} chunk {chunk}");
+                    assert_eq!(n, base_n, "secrets {list:?} limits {lim:?} chunk {chunk}");
+                    assert_eq!(
+                        out.sanitised_bytes_produced,
+                        out.retained_bytes + out.omitted_bytes
+                    );
+                }
+            }
+        }
+    }
 }
