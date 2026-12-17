@@ -5,7 +5,59 @@
 //! platform-specific evidence, not inferred across platforms.
 
 use std::mem;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+// Manual fork() children inherit every descriptor open in the test
+// process. Keep probes serialized so a child from another probe cannot
+// keep a pipe write end alive while this probe checks POLLHUP or reaps
+// its own child.
+static PROBE_SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    PROBE_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct ChildGuard {
+    pid: Option<libc::pid_t>,
+}
+
+impl ChildGuard {
+    fn new(pid: libc::pid_t) -> Self {
+        Self { pid: Some(pid) }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                loop {
+                    let mut status = 0;
+                    let r = libc::waitpid(pid, &mut status, 0);
+                    if r == pid {
+                        break;
+                    }
+                    if r < 0 {
+                        let errno = errno_value();
+                        if errno == libc::EINTR {
+                            continue;
+                        }
+                        if errno == libc::ECHILD {
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 unsafe fn errno_value() -> i32 {
@@ -55,9 +107,13 @@ fn wait_exit_nowait(pid: libc::pid_t) -> (i32, i32) {
         if r == 0 {
             let reported = unsafe { info.si_pid() };
             if reported == pid {
-                return (info.si_code, unsafe { info.si_status() });
-            }
-            if reported != 0 {
+                let code = info.si_code;
+                // Darwin can surface a pending stop through waitid even
+                // when only WEXITED was requested. It is not an exit.
+                if code != libc::CLD_STOPPED && code != libc::CLD_CONTINUED {
+                    return (code, unsafe { info.si_status() });
+                }
+            } else if reported != 0 {
                 panic!("waitid returned unexpected pid {reported}");
             }
         } else {
@@ -66,6 +122,32 @@ fn wait_exit_nowait(pid: libc::pid_t) -> (i32, i32) {
         assert!(Instant::now() < deadline, "leader {pid} never exited");
         sleep_ms(5);
     }
+}
+
+fn assert_no_terminal_exit(pid: libc::pid_t, context: &str) {
+    let mut info: libc::siginfo_t = unsafe { mem::zeroed() };
+    let r = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        )
+    };
+    assert_eq!(r, 0, "{context}: waitid failed");
+    let reported = unsafe { info.si_pid() };
+    if reported == 0 {
+        return;
+    }
+    assert_eq!(reported, pid, "{context}: unexpected pid");
+    let code = info.si_code;
+    let status = unsafe { info.si_status() };
+    // macOS 15 CI reports a pending CLD_STOPPED event even for
+    // WEXITED-only requests; that is not a terminal exit.
+    assert!(
+        code == libc::CLD_STOPPED && status == libc::SIGSTOP,
+        "{context}: unexpected non-terminal waitid event code={code} status={status}"
+    );
 }
 
 fn wait_stop_nowait(pid: libc::pid_t) -> (i32, i32) {
@@ -112,6 +194,7 @@ fn wait_pid_gone(pid: libc::pid_t, timeout: Duration) -> bool {
 
 #[test]
 fn probe_setsid_creates_session_and_rejects_group_leader() {
+    let _serial = serial();
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0);
     if pid == 0 {
@@ -155,6 +238,7 @@ fn probe_setsid_creates_session_and_rejects_group_leader() {
 
 #[test]
 fn probe_waitid_wnowait_observes_exit_without_reaping() {
+    let _serial = serial();
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0);
     if pid == 0 {
@@ -211,6 +295,7 @@ fn probe_waitid_wnowait_observes_exit_without_reaping() {
 
 #[test]
 fn probe_group_signaling_while_leader_unreaped() {
+    let _serial = serial();
     let mut pipe_fds = [0 as libc::c_int; 2];
     assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
     let leader = unsafe { libc::fork() };
@@ -345,6 +430,7 @@ extern "C" fn on_alarm(_signal: libc::c_int) {}
 
 #[test]
 fn probe_nonblocking_pipe_and_bounded_poll() {
+    let _serial = serial();
     let mut p = [0 as libc::c_int; 2];
     assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
     let flags = unsafe { libc::fcntl(p[0], libc::F_GETFL) };
@@ -456,6 +542,7 @@ fn probe_nonblocking_pipe_and_bounded_poll() {
 
 #[test]
 fn probe_stopped_process_and_errno_behavior() {
+    let _serial = serial();
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0);
     if pid == 0 {
@@ -467,45 +554,23 @@ fn probe_stopped_process_and_errno_behavior() {
             libc::_exit(0);
         }
     }
+    let mut guard = ChildGuard::new(pid);
     let (code, status) = wait_stop_nowait(pid);
     assert_eq!(code, libc::CLD_STOPPED);
     assert_eq!(status, libc::SIGSTOP);
 
-    let mut info: libc::siginfo_t = unsafe { mem::zeroed() };
-    let r = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-        )
-    };
-    assert_eq!(r, 0);
-    assert_eq!(unsafe { info.si_pid() }, 0);
+    assert_no_terminal_exit(pid, "stopped child");
 
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
     sleep_ms(100);
-    let mut info: libc::siginfo_t = unsafe { mem::zeroed() };
-    let r = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-        )
-    };
-    assert_eq!(r, 0);
-    assert_eq!(
-        unsafe { info.si_pid() },
-        0,
-        "TERM must remain pending while stopped"
-    );
+    assert_no_terminal_exit(pid, "TERM while stopped must remain pending");
 
     assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
     let (code, status) = wait_exit_nowait(pid);
     assert_eq!(code, libc::CLD_KILLED);
     assert_eq!(status, libc::SIGTERM);
     let status = reap(pid);
+    guard.disarm();
     assert!(libc::WIFSIGNALED(status));
     assert_eq!(libc::WTERMSIG(status), libc::SIGTERM);
 
@@ -526,6 +591,7 @@ fn probe_stopped_process_and_errno_behavior() {
             libc::_exit(0);
         }
     }
+    let mut guard = ChildGuard::new(pid);
     let (code, status) = wait_stop_nowait(pid);
     assert_eq!(code, libc::CLD_STOPPED);
     assert_eq!(status, libc::SIGSTOP);
@@ -534,6 +600,7 @@ fn probe_stopped_process_and_errno_behavior() {
     assert_eq!(code, libc::CLD_KILLED);
     assert_eq!(status, libc::SIGKILL);
     let status = reap(pid);
+    guard.disarm();
     assert!(libc::WIFSIGNALED(status));
     assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
 }

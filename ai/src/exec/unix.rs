@@ -933,6 +933,12 @@ fn observe_leader(pid: i32) -> Result<Option<LeaderExit>, String> {
             return match info.si_code {
                 libc::CLD_EXITED => Ok(Some(LeaderExit::Exited(status))),
                 libc::CLD_KILLED | libc::CLD_DUMPED => Ok(Some(LeaderExit::Signalled(status))),
+                // Darwin was observed in CI returning a pending stop event
+                // through waitid even when only WEXITED was requested.
+                // Stop/continue notifications are non-terminal: the owned
+                // leader is still running (or stopped) and must not be
+                // mistaken for an exit.
+                libc::CLD_STOPPED | libc::CLD_CONTINUED => Ok(None),
                 other => Err(format!("waitid returned unexpected code {other}")),
             };
         }

@@ -2,24 +2,21 @@
 
 ## Report
 
-- Outcome: local fix done; CI verification pending. Root causes of run `50127292600` macOS failures identified and fixed.
-- Agent: pi (DeepSeek-V4.1-Flash-1214)
-- Started: 2026-12-18 02:48:32 +0800
-- Completed:
-- Base revision: `8ebf7d3`
-- Root causes:
-  1. Darwin returns `EPERM` for `kill(-pgid, SIGTERM)` when the owned process group contains only the unreaped zombie leader, whereas Linux returns success. Spawn-failure cleanup (`invalid_executable_and_working_directory_are_spawn_failures`) signaled the group after the failed child had already exited and treated the Darwin `EPERM` as a cleanup failure. Cleanup now observes the leader before deciding to signal, and a failed group signal is accepted only after confirming the leader exited and zero live owned members remain; real signal failures with live targets still report failure. Direct leader fallback handles `ESRCH`/`EPERM` group responses.
-  2. The background-descendant test fixtures used `/bin/sh -c "... & ...; exit 0"`; macOS `/bin/sh` HUP/CONTs background jobs when exiting, so the TERM-ignoring and stopped descendants died before the supervisor could exercise the TERM->grace->KILL path (elapsed ~12-13 ms instead of the 2 s grace). Linux dash left them alive. Test fixtures now use a compiled single-threaded helper that forks the descendant, waits for its ready/stopped state, and exits without signaling; descendants ignore HUP as well as TERM where intended, and the escaped fixture also ignores HUP.
-  3. Platform probe coverage updated for the Darwin zombie-only group behavior observed in CI (`kill(-pgid,SIGTERM) == -1/EPERM`, `kill(-pgid,0)` 0 or `EPERM`) while live-descendant group signaling remains successful and post-reap `kill(-pgid,0)` is `ESRCH`.
-- Local verification (Debian WSL, final code, exit 0): focused `se2a1_unix` 13 passed, `se2a1_unix_probes` 5 passed, `se2a1_unix_reclamation` 1 passed; full `cargo test --manifest-path ai/Cargo.toml --all-targets` passed all suites, 0 failed, 1 ignored release perf probe. Windows compile checks unaffected (Unix module/tests cfg-gated).
-- CI reference: pending fix commit push.
-- Remaining: macOS CI confirmation of the new probes and fixtures; final task archive/report update.
-
+- Outcome: local fixes done; second CI verification pending. First CI rerun `50132766378` passed all 13 `se2a1_unix` macOS tests (including spawn failures, TERM-ignoring and stopped descendants, and the bounded grace); only two platform probes failed and are now fixed.
 - Agent: pi (DeepSeek-V4.1-Flash-1214)
 - Started: 2026-12-18 02:48:32 +0800
 - Completed:
 - Base revision: `8ebf7d3`
 - Related accepted task record: `tasks/archive/feat-se2a1-unix-supervision-1218-0115.md`
+- Root causes fixed:
+  1. Darwin returns `EPERM` for `kill(-pgid, SIGTERM)` when the owned process group contains only the unreaped zombie leader, whereas Linux returns success. Spawn-failure cleanup (`invalid_executable_and_working_directory_are_spawn_failures`) signaled the group after the failed child had already exited and treated the Darwin `EPERM` as a cleanup failure. Cleanup now observes the leader before deciding to signal, and a failed group signal is accepted only after confirming the leader exited and zero live owned members remain; real signal failures with live targets still report failure. Direct leader fallback handles `ESRCH`/`EPERM` group responses.
+  2. Background-descendant test fixtures used `/bin/sh -c "... & ...; exit 0"`; macOS `/bin/sh` HUP/CONTs background jobs when exiting, so TERM-ignoring and stopped descendants died before the supervisor could exercise the TERM->grace->KILL path (elapsed ~12-13 ms instead of 2 s grace). Linux dash left them alive. Fixtures now compile a single-threaded helper that forks the descendant, waits for readiness/stopped state, and exits without signaling; descendants ignore HUP in addition to TERM where intended, and the escaped fixture ignores HUP.
+  3. Darwin probe observed `waitid(... WEXITED|WNOWAIT|WNOHANG)` reporting a pending `CLD_STOPPED` event for a stopped child rather than only a zero `si_pid` (probe run 50132766378). `observe_leader` now treats `CLD_STOPPED`/`CLD_CONTINUED` as non-terminal observations instead of an unexpected-code failure, and the stopped probe asserts no terminal event is reported and uses a cleanup guard so panics cannot leave a stopped child behind. Added `stopped_leader_is_killed_after_bounded_grace` regression coverage.
+  4. Probe tests fork children without exec while Rust runs tests in parallel; children inherited other probes' pipe descriptors, so a concurrently alive child held the write end and `poll` after parent close returned timeout instead of `POLLHUP`. Probes now serialize with a shared mutex so only the current probe's child exists during descriptor checks.
+  5. Probe group-signaling assertions now record Darwin's zombie-only `EPERM` behavior (`kill(-pgid,0)` 0 or `EPERM`, `kill(-pgid,SIGTERM)` `-1/EPERM`) while Linux keeps strict 0, live-descendant signaling remains 0 on both, and post-reap is `ESRCH`.
+- Local verification (Debian WSL, final code): focused `se2a1_unix` 14 passed, `se2a1_unix_probes` 5 passed, `se2a1_unix_reclamation` 1 passed (0 failed); full AI `--all-targets` regression run in progress after cache rebuild; Windows compile checks passed after first fix and Unix module/probes are cfg-gated.
+- CI reference: first rerun `50132766378` (macOS `se2a1_unix` 13/13 passed; probes 3/5, failures fixed); second rerun pending push.
+- Remaining: second macOS CI confirmation; full AI suite rerun; final archive/report update.
 
 ## Original prompt
 

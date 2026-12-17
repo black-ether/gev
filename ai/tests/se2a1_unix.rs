@@ -531,6 +531,41 @@ fn stopped_descendant_is_killed_after_bounded_grace() {
 }
 
 #[test]
+fn stopped_leader_is_killed_after_bounded_grace() {
+    let temp = TempDir::new("leader-stopped");
+    let ready = temp.path().join("leader.ready");
+    let started = Instant::now();
+    let result = execute_process(
+        spec(
+            "/bin/sh",
+            vec![
+                s("-c"),
+                s(r#"trap "" HUP TERM; printf ready > "$1"; kill -STOP $$"#),
+                s("sh"),
+                ready.as_os_str().to_os_string(),
+            ],
+            temp.path(),
+            minimal_env(),
+            Duration::from_millis(250),
+        ),
+        ExecControl::new(),
+        |_| {},
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        ready.exists(),
+        "leader did not reach the stop point before the deadline"
+    );
+    assert_eq!(result.outcome, ExecOutcome::TimedOut);
+    assert_eq!(result.cleanup, CleanupStatus::Complete);
+    assert!(
+        elapsed >= TERM_GRACE.saturating_sub(Duration::from_millis(300)),
+        "grace was not observed: elapsed {elapsed:?}"
+    );
+    assert!(elapsed < Duration::from_secs(6), "elapsed {elapsed:?}");
+}
+
+#[test]
 fn timeout_and_cancellation_terminate_owned_descendants() {
     let temp = TempDir::new("desc-timeout");
     let pidfile = temp.path().join("desc.pid");
