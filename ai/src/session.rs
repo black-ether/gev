@@ -43,8 +43,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::ailog::{
-    self, redact_with, AiLogger, RequestEnd, RequestTrace, ResponseData, SecretSet,
-    StreamingRedactor, TargetInfo,
+    self, redact_with, AiLogger, RequestEnd, RequestTrace, ResponseData, SecretSet, TargetInfo,
 };
 use super::client::{
     parse_need, request_body_bytes, resolve_key_live, spawn_request_traced_with_facts, AiConfig,
@@ -54,9 +53,9 @@ use super::client::{
 use super::context::{append_shell_layer, est_messages_tokens, system_content_configured};
 use super::exec::collector::normalize_excerpt;
 use super::exec::{
-    self, ApprovalRequest, CleanupStatus, ExecControl, ExecDialect, ExecHandle, ExecOutcome,
-    ExecResult, ExecScope, ExecutionId, ExecutionSink, NullSink, OutputLimits, OutputSnapshot,
-    PreparedExecRequest, RedactionConfig, ShellExecutor,
+    self, ApprovalRequest, CleanupStatus, CustodyWatch, ExecControl, ExecDialect, ExecHandle,
+    ExecOutcome, ExecResult, ExecScope, ExecutionId, ExecutionSink, NullSink, OutputLimits,
+    OutputSnapshot, PreparedExecRequest, RedactionConfig, ShellExecutor,
 };
 use super::retrieval::{fetch, HostDocument};
 
@@ -499,24 +498,59 @@ struct PendingApproval {
     executor: Option<Arc<dyn ShellExecutor>>,
 }
 
-/// Progress sink wrapper: registered secrets are removed from
-/// progress snapshots before they reach the host sink, with the
-/// streaming carry-over window so a secret split across snapshots
-/// is scrubbed as a whole.
+/// Progress sink wrapper: each `OutputSnapshot` is a complete,
+/// bounded, independently sanitised display snapshot (never an
+/// incremental chunk), so it is redacted as a whole against the
+/// live registered-secret set — never fed into a streaming redactor
+/// as if consecutive snapshots were consecutive chunks. A snapshot
+/// whose producer did not attest boundary-safe redaction cannot be
+/// shown safe, so it is omitted rather than forwarded. In a complete
+/// cumulative snapshot the only possible not-yet-completed secret is
+/// a trailing prefix of one, which is withheld (the next snapshot or
+/// the final output resolves it); no redaction tail is ever held
+/// back indefinitely.
 struct RedactingSink {
     inner: Arc<dyn ExecutionSink>,
-    redactor: std::sync::Mutex<StreamingRedactor>,
+    secrets: SecretSet,
+}
+
+/// Drop a trailing fragment that is a proper prefix of a registered
+/// secret. Used on complete display snapshots: anything withheld is
+/// still resolved by a later snapshot or the final output.
+fn withhold_partial_secret_suffix(secrets: &[String], text: &str) -> String {
+    let mut keep = text.len();
+    let boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    for secret in secrets {
+        let sbytes = secret.as_bytes();
+        if sbytes.len() < 2 {
+            continue;
+        }
+        for &idx in &boundaries {
+            let k = text.len() - idx;
+            if k == 0 || k >= sbytes.len() || idx >= keep {
+                continue;
+            }
+            if text.as_bytes()[idx..] == sbytes[..k] {
+                keep = idx;
+            }
+        }
+    }
+    text[..keep].to_string()
 }
 
 impl ExecutionSink for RedactingSink {
     fn progress(&self, snapshot: &OutputSnapshot) {
-        let (text, _) = self
-            .redactor
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .feed(&snapshot.text);
+        // Safe redaction cannot be established for a snapshot whose
+        // producer did not attest it (truncated or not): omit it.
+        if !snapshot.boundary_safe_redaction {
+            return;
+        }
+        let secrets = self.secrets.snapshot();
         let mut out = snapshot.clone();
-        out.text = text;
+        if !secrets.is_empty() {
+            let (clean, _) = redact_with(&secrets, &snapshot.text);
+            out.text = withhold_partial_secret_suffix(&secrets, &clean);
+        }
         self.inner.progress(&out);
     }
 }
@@ -680,6 +714,11 @@ pub struct Session {
     pending_approval: Option<PendingApproval>,
     /// The live execution owned by Session (A9).
     exec_handle: Option<ExecHandle>,
+    /// Completion barrier for an execution transferred to custody
+    /// (reset/cancel/drop, SE1-C2): the transferred worker remains an
+    /// outstanding execution until the joiner finishes and cleanup
+    /// is confirmed complete.
+    custody: Option<CustodyWatch>,
     /// Terminal result channel from the live worker.
     exec_result_rx: Option<Receiver<ExecResult>>,
     /// Observation context (dialect + effective cwd) for the
@@ -758,6 +797,7 @@ impl Session {
             secrets: SecretSet::new(),
             pending_approval: None,
             exec_handle: None,
+            custody: None,
             exec_result_rx: None,
             exec_observation: None,
             deferred_outcomes: VecDeque::new(),
@@ -881,8 +921,8 @@ impl Session {
     /// Register a credential value for scrubbing from model-facing
     /// observations, subsequent provider requests, progress
     /// snapshots, executor diagnostics and (when attached) log
-    /// records. Works with logging on or off. Short values are
-    /// ignored by the shared secret set's length guard.
+    /// records. Works with logging on or off. Every non-empty value
+    /// is scrubbed; there is no minimum-length restriction.
     pub fn add_secret(&mut self, secret: Option<&str>) {
         self.secrets.add(secret);
     }
@@ -1176,7 +1216,13 @@ impl Session {
     }
 
     fn execution_active(&self) -> bool {
-        self.exec_handle.is_some() || self.exec_result_rx.is_some()
+        self.exec_handle.is_some()
+            || self.exec_result_rx.is_some()
+            || self
+                .custody
+                .as_ref()
+                .map(CustodyWatch::outstanding)
+                .unwrap_or(false)
     }
 
     /// Redispatch within a turn (a NEED fetch round
@@ -1629,13 +1675,16 @@ impl Session {
     /// Hand a live execution to the custody joiner (A9.3): set its
     /// cancel flag, then move the handle to the exec module's joiner,
     /// which joins the worker and writes `execution_end`. Works with
-    /// or without an attached logger.
+    /// or without an attached logger. The returned watch becomes the
+    /// Session's completion barrier: the transferred worker stays an
+    /// outstanding execution (refusing new turns) until cleanup and
+    /// joining complete; a contract violation keeps the barrier held.
     fn transfer_execution_to_custody(&mut self) {
         if let Some(handle) = self.exec_handle.take() {
             handle.control.cancel();
             self.exec_result_rx = None;
             self.exec_observation = None;
-            exec::spawn_custody_joiner(handle);
+            self.custody = Some(exec::spawn_custody_joiner(handle));
         }
     }
 
@@ -1850,15 +1899,10 @@ impl Session {
         let origin = pending.origin;
         let request = pending.request.clone();
         let logger = self.log.clone();
-        let secrets = self.secrets.snapshot();
-        let sink: Arc<dyn ExecutionSink> = if secrets.is_empty() {
-            self.exec_sink.clone()
-        } else {
-            Arc::new(RedactingSink {
-                inner: self.exec_sink.clone(),
-                redactor: std::sync::Mutex::new(StreamingRedactor::new(&secrets)),
-            })
-        };
+        let sink: Arc<dyn ExecutionSink> = Arc::new(RedactingSink {
+            inner: self.exec_sink.clone(),
+            secrets: self.secrets.clone(),
+        });
         let worker_control = control.clone();
         let worker_logger = logger.clone();
         let worker_sink = sink;

@@ -49,20 +49,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 // Registered secrets and redaction
 // -----------------------------------------------------
 
-/// Registered secrets shorter than this are ignored: a
-/// one- or two-character value cannot be scrubbed without
-/// corrupting ordinary text, and the structured scrub
-/// path guards record integrity against such values.
-pub const MIN_SECRET_LEN: usize = 4;
-
 /// Sort secrets longest-first (then lexicographically) and
 /// drop duplicates. Longest-first makes overlapping matches
 /// deterministic: the longest matching secret at a position
-/// wins.
+/// wins. All non-empty registered secrets are supported: there
+/// is no minimum secret-length restriction.
 fn normalize_secrets(secrets: &[String]) -> Vec<String> {
     let mut out: Vec<String> = secrets
         .iter()
-        .filter(|s| s.len() >= MIN_SECRET_LEN)
+        .filter(|s| !s.is_empty())
         .cloned()
         .collect();
     out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
@@ -92,11 +87,12 @@ impl SecretSet {
         SecretSet::default()
     }
 
-    /// Register one secret value. Empty values and values
-    /// shorter than [`MIN_SECRET_LEN`] are ignored.
+    /// Register one secret value. Every non-empty value is
+    /// scrubbed; there is no minimum-length restriction. Empty
+    /// values are ignored (there is nothing to scrub for them).
     pub fn add(&self, secret: Option<&str>) {
         let Some(secret) = secret else { return };
-        if secret.len() < MIN_SECRET_LEN {
+        if secret.is_empty() {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
@@ -855,17 +851,16 @@ impl AiLogger {
 
     // -- scrubbing ------------------------------------
 
-    /// Scrub `bytes`, returning the cleaned bytes and
-    /// how many secret occurrences were replaced. Both the
+    /// Scrub `bytes` as plain text, returning the cleaned bytes
+    /// and how many secret occurrences were replaced. Both the
     /// raw secret bytes and their JSON-escaped representation
     /// are scrubbed, so a secret containing quotes,
     /// backslashes, newlines or tabs cannot leak through a
     /// serialized payload.
-    fn scrub_bytes(inner: &Inner, bytes: &[u8]) -> (Vec<u8>, usize) {
-        let secrets = inner.secrets.snapshot();
+    fn scrub_bytes_with(secrets: &[String], bytes: &[u8]) -> (Vec<u8>, usize) {
         let mut out = bytes.to_vec();
         let mut count = 0;
-        for secret in &secrets {
+        for secret in secrets {
             let (next, hits) = replace_all(&out, secret.as_bytes(), b"[redacted]");
             out = next;
             count += hits;
@@ -882,6 +877,37 @@ impl AiLogger {
             }
         }
         (out, count)
+    }
+
+    /// Scrub one payload sidecar. A payload that parses as JSON is
+    /// scrubbed structurally: only string values are rewritten, so
+    /// keys, numbers, booleans, nulls and JSON syntax are never
+    /// corrupted (a secret equal to `true`, `null`, `1234` or a
+    /// field name cannot break the payload). When no string value
+    /// changes, the original bytes are written unchanged. A
+    /// non-JSON payload is scrubbed through the plain-text
+    /// byte-level path. Returns `None` when a sensitive payload
+    /// cannot be persisted without compromising its structure.
+    fn scrub_payload(secrets: &[String], bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
+        if secrets.is_empty() {
+            return Some((bytes.to_vec(), 0));
+        }
+        match serde_json::from_slice::<serde_json::Value>(bytes) {
+            Ok(mut value) => {
+                let count = scrub_json_values(&mut value, secrets);
+                if count == 0 {
+                    return Some((bytes.to_vec(), 0));
+                }
+                let out = serde_json::to_vec(&value).ok()?;
+                // Defensive: a structurally scrubbed payload must
+                // still parse as JSON; otherwise omit it.
+                if serde_json::from_slice::<serde_json::Value>(&out).is_err() {
+                    return None;
+                }
+                Some((out, count))
+            }
+            Err(_) => Some(Self::scrub_bytes_with(secrets, bytes)),
+        }
     }
 
     // -- writing (callers hold the lock) ---------------
@@ -917,7 +943,17 @@ impl AiLogger {
     }
 
     fn write_payload(inner: &mut Inner, dir: &Path, name: &str, bytes: &[u8]) -> PayloadWrite {
-        let (scrubbed, redactions) = Self::scrub_bytes(inner, bytes);
+        let secrets = inner.secrets.snapshot();
+        let Some((scrubbed, redactions)) = Self::scrub_payload(&secrets, bytes) else {
+            // A sensitive payload that cannot be persisted without
+            // compromising its structure or privacy is omitted
+            // explicitly (the referencing event records a null
+            // payload) rather than written corrupted or unsanitised.
+            return PayloadWrite {
+                written: false,
+                redacted: true,
+            };
+        };
         let redacted = redactions > 0;
         match std::fs::write(dir.join("payloads").join(name), &scrubbed) {
             Ok(()) => PayloadWrite {
@@ -2377,16 +2413,24 @@ mod tests {
     }
 
     #[test]
-    fn short_secrets_are_guarded_and_cannot_corrupt_records() {
-        for short in ["", "e", "ab", "xyz"] {
-            let (logger, dir) = temp_logger(Some(short));
+    fn short_secrets_are_protected_and_cannot_corrupt_records() {
+        // Non-empty secrets of 1..4 characters all scrub string values;
+        // empty values are the only ignored input. Structural JSON
+        // (kinds, field names, numbers, booleans) is never rewritten.
+        for secret in ["", "z", "qz", "wqz", "vwqz"] {
+            let (logger, dir) = temp_logger(Some(secret));
             logger.session_start(serde_json::json!({"host": "short"}));
+            let command = if secret.is_empty() {
+                "echo hello".to_string()
+            } else {
+                format!("echo value-{secret}-end")
+            };
             logger.execution_start(ExecutionStartRecord {
                 turn_id: 1,
                 execution_id: 7,
                 origin_turn: 1,
                 origin_request: 1,
-                command: "echo hello".to_string(),
+                command: command.clone(),
                 dialect: "bash".to_string(),
                 executable: "/bin/bash".to_string(),
                 cwd: "/tmp".to_string(),
@@ -2403,33 +2447,92 @@ mod tests {
                 .iter()
                 .find(|e| e["kind"] == "execution_start")
                 .expect("execution_start record");
-            assert_eq!(start["execution_id"], 7);
             assert_eq!(start["timeout_clamped"], false);
-            assert_eq!(start["command"], "echo hello");
+            assert_eq!(start["execution_id"], 7);
             assert_eq!(start["kind"], "execution_start");
+            if secret.is_empty() {
+                assert_eq!(start["command"], "echo hello");
+            } else {
+                let command = start["command"].as_str().unwrap();
+                assert!(
+                    !command.contains(secret),
+                    "short secret {secret:?} not scrubbed: {command}"
+                );
+                assert!(command.contains("[redacted]"), "{command}");
+            }
             std::fs::remove_dir_all(dir.parent().unwrap()).ok();
         }
-        // A secret at the minimum length still scrubs string values
-        // without touching keys, kinds or booleans.
-        let (logger, dir) = temp_logger(Some("abcd"));
-        logger.execution_start(ExecutionStartRecord {
-            turn_id: 1,
-            execution_id: 9,
-            origin_turn: 1,
-            origin_request: 1,
-            command: "echo abcd".to_string(),
-            dialect: "bash".to_string(),
-            executable: "/bin/bash".to_string(),
-            cwd: "/tmp".to_string(),
-            timeout_s: 120,
-            timeout_clamped: false,
-            process_started: false,
-        });
-        let raw = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
-        let record: serde_json::Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
-        assert_eq!(record["kind"], "execution_start");
-        assert_eq!(record["command"], "echo [redacted]");
-        assert_eq!(record["timeout_clamped"], false);
+    }
+
+    #[test]
+    fn sidecar_scrub_is_structural_for_json_literals_and_keys() {
+        // Secrets equal to JSON literals, numbers or field names must
+        // not corrupt the payload: the JSON stays valid and structural
+        // metadata is preserved.
+        for secret in ["true", "false", "null", "1234", "model", "content"] {
+            let (logger, dir) = temp_logger(Some(secret));
+            let body = serde_json::json!({
+                "model": "stub/model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": true,
+                "other": false,
+                "z": null,
+                "n": 1234,
+                "text": format!("has {secret} inside")
+            });
+            logger.request_start(1, 1, body.to_string().as_bytes(), "p", "m", "http://x");
+            let sidecar =
+                std::fs::read_to_string(dir.join("payloads/t1-r1-request.json")).unwrap();
+            let parsed: serde_json::Value =
+                serde_json::from_str(&sidecar).expect("sidecar must stay valid JSON");
+            assert_eq!(parsed["stream"], true);
+            assert_eq!(parsed["other"], false);
+            assert_eq!(parsed["z"], serde_json::Value::Null);
+            assert_eq!(parsed["n"], 1234);
+            assert!(parsed["model"].is_string(), "key preserved: {sidecar}");
+            assert!(parsed["messages"][0]["content"].is_string(), "{sidecar}");
+            assert!(
+                !parsed["text"].as_str().unwrap().contains(secret),
+                "string value not scrubbed: {sidecar}"
+            );
+            assert_eq!(parsed["text"], "has [redacted] inside");
+            // Event line stays valid JSON too.
+            let event_lines = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+            for line in event_lines.lines().filter(|l| !l.trim().is_empty()) {
+                serde_json::from_str::<serde_json::Value>(line).expect("valid event line");
+            }
+            std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+        }
+        // A \u-escaped secret decodes before structural scrubbing.
+        let (logger, dir) = temp_logger(Some("SECRET_TOKEN_99"));
+        logger.request_start(
+            1,
+            1,
+            br#"{"content":"\u0053ECRET_TOKEN_99"}"#,
+            "p",
+            "m",
+            "http://x",
+        );
+        let sidecar = std::fs::read_to_string(dir.join("payloads/t1-r1-request.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&sidecar).unwrap();
+        assert_eq!(parsed["content"], "[redacted]");
+        std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+        // Plain-text retrieval sidecar uses the text-redaction path.
+        let (logger, dir) = temp_logger(Some("PLAIN_SECRET_X"));
+        logger.retrieval(
+            1,
+            1,
+            1,
+            "lines",
+            "1-2",
+            None,
+            "line one PLAIN_SECRET_X line two",
+            2,
+            3,
+        );
+        let text = std::fs::read_to_string(dir.join("payloads/t1-ret1-result.txt")).unwrap();
+        assert!(!text.contains("PLAIN_SECRET_X"), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
         std::fs::remove_dir_all(dir.parent().unwrap()).ok();
     }
 }

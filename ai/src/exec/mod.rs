@@ -321,16 +321,58 @@ impl ExecControl {
 
 /// A sanitised, coalescible progress snapshot (A3): progress only,
 /// never start/end/authorisation state.
+///
+/// Representation (pinned for executors, SE1-C2):
+/// - `text` is a **complete, bounded, independently sanitised
+///   display snapshot** of the execution output observed up to the
+///   moment the snapshot is produced — never an incremental chunk
+///   and never a delta. Successive snapshots may overlap, replace
+///   one another or be dropped; a host renders each one on its own
+///   and never concatenates snapshots.
+/// - The snapshot must be generated from output that has already
+///   passed through the executor's sanitisation, boundary-safe
+///   redaction and bounded-retention stages (the same collector
+///   pipeline that produces `OutputExcerpt`), so a secret split
+///   across input chunks or a truncation seam cannot reach a
+///   snapshot.
+/// - `observed_bytes` is the raw byte count observed from the
+///   merged stream so far (capture unit, same as
+///   `OutputExcerpt::raw_bytes_observed`).
+/// - `observed_lines` is the counted number of sanitised UTF-8
+///   lines produced so far (sanitised observation unit, same as
+///   `OutputExcerpt::sanitised_lines_produced`).
+/// - `truncated` is true only when `text` is a bounded head+tail
+///   excerpt with an omitted middle (the bounded-retention stage);
+///   false means `text` is the complete sanitised output observed
+///   so far.
+/// - `boundary_safe_redaction` carries the same attestation as
+///   `OutputExcerpt::boundary_safe_redaction`: true only when the
+///   snapshot text was produced after boundary-safe redaction of
+///   the request's registered-secret set. The Session forwards only
+///   attested snapshots (whole-snapshot redacted again against the
+///   live secret set); an unattested or otherwise unsafe snapshot is
+///   omitted rather than exposing potentially sensitive fragments.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OutputSnapshot {
+    /// Complete display snapshot text (not an incremental chunk).
     pub text: String,
+    /// Raw bytes observed from the merged stream so far.
     pub observed_bytes: usize,
+    /// Sanitised UTF-8 lines produced so far.
     pub observed_lines: usize,
+    /// True when `text` is a bounded head+tail excerpt with an
+    /// omitted middle.
     pub truncated: bool,
+    /// True only when `text` was generated through boundary-safe
+    /// redaction of the request's registered-secret set.
+    #[serde(default)]
+    pub boundary_safe_redaction: bool,
 }
 
 /// Progress-only sink. Methods never block, return no disposition,
-/// and snapshots are coalesced/droppable by construction.
+/// and snapshots are coalesced/droppable by construction. Each
+/// snapshot is a complete display snapshot (see [`OutputSnapshot`]);
+/// hosts must not concatenate successive snapshots.
 pub trait ExecutionSink: Send + Sync {
     fn progress(&self, snapshot: &OutputSnapshot);
 }
@@ -468,6 +510,14 @@ impl ExecResult {
 ///   was done. If the executor cannot establish safe excerpt
 ///   handling it must leave the flag false and the Session fails
 ///   closed for a truncated excerpt.
+/// - **Progress snapshots:** emit [`OutputSnapshot`]s as complete,
+///   bounded, independently sanitised display snapshots generated
+///   from output that has already passed through the collector's
+///   sanitisation, boundary-safe redaction and bounded-retention
+///   stages; set `OutputSnapshot::boundary_safe_redaction = true`
+///   only when that was done. The Session omits snapshots whose
+///   safety cannot be established, and redacts every forwarded
+///   snapshot again against the live registered-secret set.
 /// - **Output bounds:** respect `req.output_limits`; the Session
 ///   re-enforces them at the replacement boundary.
 /// - **Identity:** Session owns the execution ID and timeout-clamp
@@ -954,18 +1004,65 @@ fn parked_result(execution_id: ExecutionId, outcome: ExecOutcome, cleanup: Clean
 /// execution live. The joiner owns the worker until it ends, then
 /// writes the `execution_end` record (when a logger is attached).
 /// Works identically with no logger.
-pub fn spawn_custody_joiner(handle: ExecHandle) {
+///
+/// The returned watch is the Session's completion barrier (SE1-C2):
+/// a transferred worker remains an outstanding execution until the
+/// joiner has finished joining it and its cleanup is confirmed
+/// complete. A worker that panics or reports cleanup other than
+/// `Complete` leaves the barrier held (ownership preserved, failure
+/// reported through the `execution_end` record) rather than being
+/// treated as successfully reclaimed.
+pub fn spawn_custody_joiner(handle: ExecHandle) -> CustodyWatch {
+    let state = Arc::new(CustodyState {
+        done: AtomicBool::new(false),
+        cleanup_failed: AtomicBool::new(false),
+    });
+    let watch = CustodyWatch {
+        state: state.clone(),
+    };
     std::thread::spawn(move || {
-        let result = match handle.worker.join() {
-            Ok(result) => result,
-            Err(_) => parked_result(
-                handle.execution_id,
-                ExecOutcome::Uncertain("execution worker panicked".to_string()),
-                CleanupStatus::SurvivorsPossible,
+        let (result, cleanup_failed) = match handle.worker.join() {
+            Ok(result) => {
+                let failed = result.cleanup != CleanupStatus::Complete;
+                (result, failed)
+            }
+            Err(_) => (
+                parked_result(
+                    handle.execution_id,
+                    ExecOutcome::Uncertain("execution worker panicked".to_string()),
+                    CleanupStatus::SurvivorsPossible,
+                ),
+                true,
             ),
         };
         write_execution_end(handle.logger.as_deref(), handle.turn_id, &result);
+        state.cleanup_failed.store(cleanup_failed, Ordering::SeqCst);
+        state.done.store(true, Ordering::SeqCst);
     });
+    watch
+}
+
+struct CustodyState {
+    /// The joiner finished joining the worker and recorded its end.
+    done: AtomicBool,
+    /// The worker panicked or reported cleanup other than Complete:
+    /// reclamation is not confirmed, so the barrier stays held.
+    cleanup_failed: AtomicBool,
+}
+
+/// Completion barrier for an execution transferred to custody: the
+/// Session treats it as outstanding (refusing a new turn with
+/// `Refusal::ExecutionActive`) until the joiner has finished and
+/// cleanup was confirmed complete. Non-blocking to query.
+#[derive(Clone)]
+pub struct CustodyWatch {
+    state: Arc<CustodyState>,
+}
+
+impl CustodyWatch {
+    pub fn outstanding(&self) -> bool {
+        !self.state.done.load(Ordering::SeqCst) || self.state.cleanup_failed.load(Ordering::SeqCst)
+    }
 }
 
 /// Normalize an absolute/relative path lexically without touching

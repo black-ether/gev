@@ -499,7 +499,24 @@ impl BoundedCollector {
         let tail_bytes = self.limits.tail_bytes();
         if self.tail.len() > tail_bytes {
             let drain_to = char_boundary_ceil(&self.tail, self.tail.len() - tail_bytes);
+            // Adjust the cached newline counter for the drained
+            // prefix before the line bound is computed: the line
+            // count below must reflect the remaining tail, and the
+            // result must not depend on when this trim happened
+            // (i.e. on caller chunking).
+            let drained_newlines = self.tail.as_bytes()[..drain_to]
+                .iter()
+                .filter(|b| **b == b'\n')
+                .count();
             self.tail.drain(..drain_to);
+            self.tail_newlines = self.tail_newlines.saturating_sub(drained_newlines);
+            if self.tail.is_empty() {
+                self.tail_newlines = 0;
+                self.tail_has_text = false;
+                self.tail_ends_newline = false;
+            } else {
+                self.tail_has_text = true;
+            }
         }
         let tail_lines = self.limits.tail_lines();
         if tail_lines == 0 {
@@ -981,5 +998,100 @@ mod tests {
             elapsed < std::time::Duration::from_secs(20),
             "collector regressed toward quadratic time: {elapsed:?}"
         );
+    }
+
+    fn chunked_excerpt(
+        bytes: &[u8],
+        limits: OutputLimits,
+        chunk: usize,
+        with_secrets: Option<&[String]>,
+    ) -> (OutputExcerpt, usize) {
+        let mut c = match with_secrets {
+            Some(list) => BoundedCollector::with_redaction(limits, list),
+            None => BoundedCollector::new(limits),
+        };
+        for piece in bytes.chunks(chunk.max(1)) {
+            c.push(piece);
+        }
+        c.finish_with_redactions()
+    }
+
+    #[test]
+    fn chunking_is_independent_when_byte_and_line_bounds_both_bind() {
+        // SE1-C2 R2 reproduction: 25-byte lines x 20,000 at default
+        // limits (retention used to depend on caller chunking).
+        let input = b"aaaaaaaaaaaaaaaaaaaaaaaa\n".repeat(20_000);
+        let whole = collect(&input, OutputLimits::default());
+        assert!(
+            whole.retained_bytes <= 50 * 1024 && whole.retained_lines <= 2_000,
+            "retained {}B/{} lines",
+            whole.retained_bytes,
+            whole.retained_lines
+        );
+        for chunk in [1usize, 7, 100, 1000, 4096, 65536] {
+            let (out, _) = chunked_excerpt(&input, OutputLimits::default(), chunk, None);
+            assert_eq!(out, whole, "chunk {chunk}");
+            assert_eq!(
+                out.sanitised_bytes_produced,
+                out.retained_bytes + out.omitted_bytes,
+                "chunk {chunk}"
+            );
+        }
+
+        // Tiny limits 4 lines / 64 bytes: 82-byte chunks used to
+        // retain 24 lines (a bound violation).
+        let mut tiny_input = vec![b'x'; 300];
+        tiny_input.extend_from_slice(b"[redacted]");
+        for _ in 0..100 {
+            tiny_input.extend_from_slice(b"y\n");
+        }
+        let tiny = limits(4, 64);
+        let whole = collect(&tiny_input, tiny);
+        assert!(whole.retained_bytes <= 64 && whole.retained_lines <= 4);
+        for chunk in [1usize, 7, 82, 100, 4096] {
+            let (out, _) = chunked_excerpt(&tiny_input, tiny, chunk, None);
+            assert_eq!(out, whole, "tiny chunk {chunk}");
+            assert!(out.retained_bytes <= 64, "chunk {chunk}: {}", out.retained_bytes);
+            assert!(out.retained_lines <= 4, "chunk {chunk}: {}", out.retained_lines);
+            assert_eq!(out.sanitised_bytes_produced, out.retained_bytes + out.omitted_bytes);
+        }
+    }
+
+    #[test]
+    fn chunking_matrix_covers_redaction_utf8_limits_and_overlap() {
+        let list = secrets(&["SUPER_SECRET_TOKEN", "abcd"]);
+        let mut input = Vec::new();
+        input.extend_from_slice(b"start SUPER_SECRET_TOKEN \xff\xfe ");
+        input.extend_from_slice("€😀".as_bytes());
+        for i in 0..300 {
+            input.extend_from_slice(format!("line {i} SUPER_SECRET_TOKEN abcd ").as_bytes());
+            input.extend_from_slice(b"\xff\n");
+        }
+        let cases = [
+            OutputLimits::default(),
+            limits(1000, 64),
+            limits(4, 64),
+            limits(2, 17),
+            limits(0, 0),
+            limits(3, 7),
+        ];
+        for lim in cases {
+            let (base, base_n) = collect_with_redaction(&input, lim, &list);
+            assert!(!base.text.contains("SUPER_SECRET_TOKEN"));
+            assert!(!base.text.contains("abcd"));
+            assert_eq!(base.sanitised_bytes_produced, base.retained_bytes + base.omitted_bytes);
+            assert_eq!(
+                base.sanitised_lines_produced,
+                base.retained_lines + base.omitted_lines
+            );
+            for chunk in [1usize, 2, 3, 7, 13, 64, 4096] {
+                let (out, n) = chunked_excerpt(&input, lim, chunk, Some(&list));
+                assert_eq!(out, base, "limits {lim:?} chunk {chunk}");
+                assert_eq!(n, base_n, "limits {lim:?} chunk {chunk}");
+                assert!(out.retained_bytes <= lim.max_bytes, "limits {lim:?} chunk {chunk}");
+                assert!(out.retained_lines <= lim.max_lines, "limits {lim:?} chunk {chunk}");
+                assert_eq!(out.sanitised_bytes_produced, out.retained_bytes + out.omitted_bytes);
+            }
+        }
     }
 }

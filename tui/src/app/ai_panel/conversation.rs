@@ -305,6 +305,15 @@ impl Model {
                     cfg.provider_name, cfg.base_url
                 ));
             }
+            // An execution (or its transferred cleanup custody) is
+            // still outstanding: the engine refuses a new turn until
+            // it is finished and joined, so nothing is queued or run.
+            ai::SendOutcome::Refused(ai::Refusal::ExecutionActive) => {
+                self.ai_notice(
+                    "a shell execution is still active or being cleaned up — wait for it to finish or cancel it"
+                        .to_string(),
+                );
+            }
             ai::SendOutcome::Refused(ai::Refusal::NoModel) => {
                 self.ai_notice(format!(
                     "no model chosen for {} — press Ctrl+P and pick one",

@@ -223,6 +223,7 @@ mod tests {
             observed_bytes: 7,
             observed_lines: 1,
             truncated: false,
+            boundary_safe_redaction: false,
         });
         let result = mock.execute(
             request(11),

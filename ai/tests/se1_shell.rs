@@ -2116,17 +2116,23 @@ fn se1_b2_secret_scrubbed_from_observations_requests_diagnostics_and_progress() 
             0,
         );
         let split = 10;
+        // Complete cumulative display snapshots (SE1-C2): each is an
+        // independently sanitised snapshot, attested boundary-safe.
+        // The first ends in a prefix of the secret, which the
+        // Session's sink withholds rather than exposing.
         mock.script_progress(OutputSnapshot {
             text: format!("start {}", &canary[..split]),
             observed_bytes: 6 + split,
             observed_lines: 1,
             truncated: false,
+            boundary_safe_redaction: true,
         });
         mock.script_progress(OutputSnapshot {
-            text: format!("{} end", &canary[split..]),
-            observed_bytes: canary.len() - split + 4,
+            text: format!("start {canary} end"),
+            observed_bytes: 6 + canary.len() + 4,
             observed_lines: 1,
             truncated: false,
+            boundary_safe_redaction: true,
         });
         let received_snapshots = Arc::new(Mutex::new(Vec::new()));
         let mut session = shell_session(
@@ -2194,8 +2200,9 @@ fn se1_b2_secret_scrubbed_from_observations_requests_diagnostics_and_progress() 
             let text = String::from_utf8_lossy(body);
             assert!(!text.contains(canary), "canary leaked into provider body");
         }
-        // Progress snapshots: split across two snapshots and scrubbed
-        // by the Session's streaming progress redactor.
+        // Progress snapshots: each is a complete display snapshot,
+        // redacted as a whole; the trailing secret prefix of the
+        // first snapshot is withheld, never exposed.
         let snaps = lock_unpoisoned(&received_snapshots).clone();
         assert_eq!(snaps.len(), 4, "{snaps:?}");
         for s in &snaps {
@@ -2618,4 +2625,593 @@ fn se1_cli_command_host_prompt_stays_generation_only() {
     assert_eq!(system, "generate a command only");
     assert!(!system.contains("<:SHELL_Start:>"));
     assert!(!system.contains("SHELL request"));
+}
+
+// ---- 17. SE1-C2 regressions (B2-P, B3-S, B1-C) ----
+
+fn text_result(id: ExecutionId, outcome: ExecOutcome, text: &str) -> ExecResult {
+    let n = text.len();
+    let mut result = ExecResult::new(id, outcome);
+    result.output = OutputExcerpt {
+        text: text.to_string(),
+        raw_bytes_observed: n,
+        sanitised_bytes_produced: n,
+        retained_bytes: n,
+        omitted_bytes: 0,
+        sanitised_lines_produced: 1,
+        retained_lines: 1,
+        omitted_lines: 0,
+        capture: CaptureStatus::Complete,
+        boundary_safe_redaction: true,
+    };
+    result
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum CustodyMode {
+    IgnoreCancelGate,
+    SlowCleanup,
+    BadCleanup,
+}
+
+struct CustodyExecutor {
+    mode: CustodyMode,
+    marker: String,
+    entered: AtomicBool,
+    release: AtomicBool,
+    calls: AtomicUsize,
+    active: AtomicUsize,
+    max_active: AtomicUsize,
+    controls: Mutex<Vec<ExecControl>>,
+}
+
+impl CustodyExecutor {
+    fn new(mode: CustodyMode, marker: &str) -> Arc<CustodyExecutor> {
+        Arc::new(CustodyExecutor {
+            mode,
+            marker: marker.to_string(),
+            entered: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            controls: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl ShellExecutor for CustodyExecutor {
+    fn execute(
+        &self,
+        req: PreparedExecRequest,
+        control: ExecControl,
+        _sink: Arc<dyn ExecutionSink>,
+    ) -> ExecResult {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let now_active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active.fetch_max(now_active, Ordering::SeqCst);
+        lock_unpoisoned(&self.controls).push(control.clone());
+        self.entered.store(true, Ordering::SeqCst);
+        let result = match self.mode {
+            CustodyMode::IgnoreCancelGate if n == 1 => {
+                while !self.release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                text_result(
+                    req.execution_id,
+                    ExecOutcome::Cancelled,
+                    &format!("{}-OLD-{n}", self.marker),
+                )
+            }
+            CustodyMode::SlowCleanup if n == 1 => {
+                while !control.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(150));
+                text_result(
+                    req.execution_id,
+                    ExecOutcome::Cancelled,
+                    &format!("{}-OLD-{n}", self.marker),
+                )
+            }
+            CustodyMode::BadCleanup if n == 1 => {
+                while !control.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let mut r = ExecResult::new(req.execution_id, ExecOutcome::Cancelled);
+                r.cleanup = CleanupStatus::Failed("reader stuck".to_string());
+                r
+            }
+            _ => text_result(
+                req.execution_id,
+                ExecOutcome::Exited(0),
+                &format!("{}-NEW-{n}", self.marker),
+            ),
+        };
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+}
+
+#[test]
+fn se1_b1c_reset_custody_blocks_new_turn_until_joined() {
+    let tmp = TempDir::new("b1c-reset");
+    let stub = start_stub(vec![
+        reply_one(&shell_json("echo one", None, None)),
+        reply_one(&shell_json("echo two", None, None)),
+        reply_one("done-two"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, false, true);
+    let logger = make_logger(&tmp);
+    let exec = CustodyExecutor::new(CustodyMode::IgnoreCancelGate, "MARKER-A");
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        Some(logger.clone()),
+        Some(exec.clone()),
+    );
+    let doc = EmptyDoc;
+    assert_eq!(send(&mut session, &cfg, "q1"), SendOutcome::Dispatched);
+    let (_, id1, _) = wait_approval(&mut session, &doc);
+    assert!(session.approve(id1));
+    wait_until("executor entered", Duration::from_secs(5), || {
+        exec.entered.load(Ordering::SeqCst)
+    });
+    session.reset();
+    // The transferred worker is still an outstanding execution.
+    assert_eq!(
+        send(&mut session, &cfg, "q2"),
+        SendOutcome::Refused(Refusal::ExecutionActive),
+        "reset must not start a new execution while custody cleanup is outstanding"
+    );
+    // A different independent session is unaffected.
+    {
+        let other_tmp = TempDir::new("b1c-other");
+        let other_stub = start_stub(vec![reply_one(&shell_json("echo x", None, None)), reply_one("ok")]);
+        let other_cfg = config(&other_tmp, &other_stub.base_url, false, true);
+        let other_mock = Arc::new(MockExecutor::new());
+        let mut other = shell_session(
+            &other_cfg,
+            scope(&other_tmp, shell_file(&other_tmp)),
+            None,
+            Some(other_mock.clone()),
+        );
+        assert_eq!(send(&mut other, &other_cfg, "other"), SendOutcome::Dispatched);
+        let (_, oid, _) = wait_approval(&mut other, &EmptyDoc);
+        assert!(other.approve(oid));
+        let _ = wait_turn_end(&mut other, &EmptyDoc);
+    }
+    // Release the gated worker; the joiner finishes and clears the barrier.
+    exec.release.store(true, Ordering::SeqCst);
+    wait_until("custody execution_end", Duration::from_secs(5), || {
+        !events_of(&events(&logger), "execution_end").is_empty()
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(send(&mut session, &cfg, "q2"), SendOutcome::Dispatched);
+    let (_, id2, _) = wait_approval(&mut session, &doc);
+    assert_ne!(id1, id2, "distinct execution identities");
+    assert!(session.approve(id2));
+    let outcomes = wait_turn_end(&mut session, &doc);
+    assert!(outcomes.iter().any(|o| matches!(
+        o,
+        Outcome::ExecutionCompleted { execution_id, .. } if *execution_id == id2
+    )));
+    assert_eq!(exec.max_active.load(Ordering::SeqCst), 1, "no overlap");
+    assert!(!session
+        .history()
+        .iter()
+        .any(|m| m.content.contains("MARKER-A-OLD-1")), "no contamination");
+    let evs = events(&logger);
+    for id in [id1, id2] {
+        assert_eq!(
+            events_of(&evs, "execution_end")
+                .iter()
+                .filter(|e| e["execution_id"] == id.0)
+                .count(),
+            1,
+            "exactly-once terminal record for {id:?}"
+        );
+    }
+}
+
+#[test]
+fn se1_b1c_cancel_turn_slow_cleanup_blocks_until_joined() {
+    let tmp = TempDir::new("b1c-cancel");
+    let stub = start_stub(vec![
+        reply_one(&shell_json("echo one", None, None)),
+        reply_one(&shell_json("echo two", None, None)),
+        reply_one("done-two"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, false, true);
+    let logger = make_logger(&tmp);
+    let exec = CustodyExecutor::new(CustodyMode::SlowCleanup, "MARKER-B");
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        Some(logger.clone()),
+        Some(exec.clone()),
+    );
+    let doc = EmptyDoc;
+    assert_eq!(send(&mut session, &cfg, "q1"), SendOutcome::Dispatched);
+    let (_, id1, _) = wait_approval(&mut session, &doc);
+    assert!(session.approve(id1));
+    wait_until("executor entered", Duration::from_secs(5), || {
+        exec.entered.load(Ordering::SeqCst)
+    });
+    let _ = session.cancel();
+    assert!(lock_unpoisoned(&exec.controls)[0].is_cancelled());
+    assert_eq!(send(&mut session, &cfg, "q2"), SendOutcome::Refused(Refusal::ExecutionActive));
+    wait_until("custody execution_end", Duration::from_secs(5), || {
+        !events_of(&events(&logger), "execution_end").is_empty()
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(send(&mut session, &cfg, "q2"), SendOutcome::Dispatched);
+    let (_, id2, _) = wait_approval(&mut session, &doc);
+    assert_ne!(id1, id2);
+    assert!(session.approve(id2));
+    let _ = wait_turn_end(&mut session, &doc);
+    assert_eq!(exec.max_active.load(Ordering::SeqCst), 1, "no overlap");
+    assert!(!session
+        .history()
+        .iter()
+        .any(|m| m.content.contains("MARKER-B-OLD-1")));
+    let evs = events(&logger);
+    for id in [id1, id2] {
+        assert_eq!(
+            events_of(&evs, "execution_end")
+                .iter()
+                .filter(|e| e["execution_id"] == id.0)
+                .count(),
+            1,
+            "end once for {id:?}"
+        );
+    }
+}
+
+#[test]
+fn se1_b1c_cleanup_violation_keeps_barrier_and_reports_failure() {
+    let tmp = TempDir::new("b1c-badcleanup");
+    let stub = start_stub(vec![reply_one(&shell_json("echo one", None, None))]);
+    let cfg = config(&tmp, &stub.base_url, false, true);
+    let logger = make_logger(&tmp);
+    let exec = CustodyExecutor::new(CustodyMode::BadCleanup, "MARKER-C");
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        Some(logger.clone()),
+        Some(exec.clone()),
+    );
+    let doc = EmptyDoc;
+    assert_eq!(send(&mut session, &cfg, "q1"), SendOutcome::Dispatched);
+    let (_, id1, _) = wait_approval(&mut session, &doc);
+    assert!(session.approve(id1));
+    wait_until("executor entered", Duration::from_secs(5), || {
+        exec.entered.load(Ordering::SeqCst)
+    });
+    session.reset();
+    wait_until("custody execution_end", Duration::from_secs(5), || {
+        !events_of(&events(&logger), "execution_end").is_empty()
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    let evs = events(&logger);
+    let ends = events_of(&evs, "execution_end");
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0]["execution_id"], id1.0);
+    assert_eq!(ends[0]["cleanup"], "failed", "failure reported honestly");
+    // The executor violated its reclamation contract: the barrier is
+    // not released as if cleanup had succeeded.
+    assert_eq!(
+        send(&mut session, &cfg, "q2"),
+        SendOutcome::Refused(Refusal::ExecutionActive)
+    );
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 1, "no overlapping execution started");
+}
+
+fn attested_snap(text: &str, truncated: bool, boundary_safe_redaction: bool) -> OutputSnapshot {
+    OutputSnapshot {
+        text: text.to_string(),
+        observed_bytes: text.len(),
+        observed_lines: 1,
+        truncated,
+        boundary_safe_redaction,
+    }
+}
+
+#[test]
+fn se1_b2p_progress_snapshots_are_whole_independently_sanitised_snapshots() {
+    let tmp = TempDir::new("b2p-progress");
+    let canary = "ROLLING_SECRET_CANARY_31";
+    let stub = start_stub(vec![
+        reply_one(&shell_json("echo hi", None, None)),
+        reply_one("done"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, false, true);
+    let mock = Arc::new(MockExecutor::new());
+    mock.script_progress(attested_snap("start ROLLING_SEC", false, true));
+    mock.script_progress(attested_snap(
+        &format!("start {canary} end"),
+        false,
+        true,
+    ));
+    mock.script_progress(attested_snap(
+        &format!("start {canary} end plus more"),
+        false,
+        true,
+    ));
+    mock.script_progress(attested_snap(
+        &format!("headhead {} tailtailtailtail", &canary[..14]),
+        true,
+        false,
+    ));
+    mock.script_progress(attested_snap(
+        &format!("unattested {canary} complete"),
+        false,
+        false,
+    ));
+    mock.script_progress(attested_snap(
+        &format!("head {canary} tail"),
+        true,
+        true,
+    ));
+    mock.script_result_with(
+        ExecOutcome::Exited(0),
+        text_result(ExecutionId(0), ExecOutcome::Exited(0), &format!("output {canary} tail")).output,
+        CleanupStatus::Complete,
+        0,
+    );
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        None,
+        Some(mock.clone()),
+    );
+    session.add_secret(Some(canary));
+    session.attach_execution_sink(Arc::new(RecordingSink {
+        snapshots: received.clone(),
+    }));
+    let doc = EmptyDoc;
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let (_, id, _) = wait_approval(&mut session, &doc);
+    assert!(session.approve(id));
+    let _ = wait_turn_end(&mut session, &doc);
+    let snaps = lock_unpoisoned(&received).clone();
+    assert_eq!(
+        snaps,
+        vec![
+            "start ".to_string(),
+            "start [redacted] end".to_string(),
+            "start [redacted] end plus more".to_string(),
+            "head [redacted] tail".to_string(),
+        ],
+        "attested snapshots are whole-redacted (trailing secret prefix withheld); \
+         unattested snapshots are omitted: {snaps:?}"
+    );
+    for s in &snaps {
+        assert!(!s.contains("ROLLING_SEC"), "partial secret in snapshot: {s}");
+        assert!(!s.contains(canary), "secret in snapshot: {s}");
+    }
+    // The final observation is complete and carries the full redaction.
+    let obs = observations(&session);
+    assert_eq!(obs.len(), 1);
+    assert!(obs[0].contains("output [redacted] tail"), "{}", obs[0]);
+    assert!(!obs[0].contains(canary));
+}
+
+struct GateProgressExecutor {
+    entered: Arc<Mutex<bool>>,
+    release: Arc<Mutex<bool>>,
+    canary: String,
+}
+
+impl ShellExecutor for GateProgressExecutor {
+    fn execute(
+        &self,
+        req: PreparedExecRequest,
+        _control: ExecControl,
+        sink: Arc<dyn ExecutionSink>,
+    ) -> ExecResult {
+        *lock_unpoisoned(&self.entered) = true;
+        while !*lock_unpoisoned(&self.release) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        sink.progress(&attested_snap(
+            &format!("progress {} tail", self.canary),
+            false,
+            true,
+        ));
+        text_result(
+            req.execution_id,
+            ExecOutcome::Exited(0),
+            &format!("out {} tail", self.canary),
+        )
+    }
+}
+
+#[test]
+fn se1_b2p_late_registered_secret_protects_forwarded_progress() {
+    let tmp = TempDir::new("b2p-late");
+    let canary = "LATE_SECRET_CANARY_64";
+    let stub = start_stub(vec![
+        reply_one(&shell_json("echo hi", None, None)),
+        reply_one("done"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, false, true);
+    let entered = Arc::new(Mutex::new(false));
+    let release = Arc::new(Mutex::new(false));
+    let exec = Arc::new(GateProgressExecutor {
+        entered: entered.clone(),
+        release: release.clone(),
+        canary: canary.to_string(),
+    });
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        None,
+        Some(exec),
+    );
+    session.attach_execution_sink(Arc::new(RecordingSink {
+        snapshots: received.clone(),
+    }));
+    let doc = EmptyDoc;
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let (_, id, _) = wait_approval(&mut session, &doc);
+    assert!(session.approve(id));
+    wait_until("executor entered", Duration::from_secs(5), || {
+        *lock_unpoisoned(&entered)
+    });
+    // Registered only after approval: the live secret set still guards
+    // every forwarded snapshot (whole-snapshot redaction).
+    session.add_secret(Some(canary));
+    *lock_unpoisoned(&release) = true;
+    let _ = wait_turn_end(&mut session, &doc);
+    let snaps = lock_unpoisoned(&received).clone();
+    assert_eq!(snaps.len(), 1);
+    assert!(!snaps[0].contains(canary), "late-registered secret leaked: {:?}", snaps[0]);
+    assert!(snaps[0].contains("[redacted]"), "{:?}", snaps[0]);
+    let obs = observations(&session);
+    assert!(!obs[0].contains(canary));
+}
+
+#[test]
+fn se1_b3s_short_secrets_protected_across_session_surfaces() {
+    use gev_ai::ailog::ExecutionStartRecord;
+    for secret in ["z", "qz", "wqz", "vwqz"] {
+        let tmp = TempDir::new("b3s-short");
+        let stub = start_stub(vec![
+            reply_one(&shell_json("echo hi", None, None)),
+            reply_one("done"),
+        ]);
+        let cfg = config(&tmp, &stub.base_url, false, true);
+        let logger = make_logger(&tmp);
+        let mock = Arc::new(MockExecutor::new());
+        let mut result = text_result(
+            ExecutionId(0),
+            ExecOutcome::Exited(0),
+            &format!("output canary-{secret}-end tail"),
+        );
+        result.cleanup = CleanupStatus::Failed(format!("cleanup canary-{secret}-end"));
+        mock.script_result(result);
+        mock.script_progress(attested_snap(
+            &format!("progress canary-{secret}-end tail"),
+            false,
+            true,
+        ));
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let mut session = shell_session(
+            &cfg,
+            scope(&tmp, shell_file(&tmp)),
+            Some(logger.clone()),
+            Some(mock.clone()),
+        );
+        session.add_secret(Some(secret));
+        session.attach_execution_sink(Arc::new(RecordingSink {
+            snapshots: received.clone(),
+        }));
+        let doc = EmptyDoc;
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let (_, id, _) = wait_approval(&mut session, &doc);
+        assert!(session.approve(id));
+        let outcomes = wait_turn_end(&mut session, &doc);
+        let raw = format!("canary-{secret}-end");
+        let redacted = "canary-[redacted]-end".to_string();
+        let obs = observations(&session);
+        assert_eq!(obs.len(), 1);
+        assert!(
+            !obs[0].contains(&raw),
+            "short secret {secret:?} in observation: {}",
+            obs[0]
+        );
+        assert!(obs[0].contains(&redacted), "{}", obs[0]);
+        let summary = outcomes
+            .iter()
+            .find_map(|o| match o {
+                Outcome::ExecutionCompleted { result, .. } => Some(result),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            summary.cleanup_reason.as_deref(),
+            Some(format!("cleanup {redacted}").as_str()),
+            "short secret {secret:?} in diagnostics"
+        );
+        let snaps = lock_unpoisoned(&received).clone();
+        assert_eq!(snaps.len(), 1);
+        assert!(
+            snaps[0].contains(&format!("progress {redacted} tail")),
+            "snapshot redacted: {:?}",
+            snaps[0]
+        );
+        assert!(!snaps[0].contains(&raw));
+        let bodies = lock_unpoisoned(&stub.bodies);
+        assert!(!bodies.is_empty());
+        let last_body = String::from_utf8_lossy(bodies.last().unwrap()).into_owned();
+        assert!(
+            !last_body.contains(&raw),
+            "short secret in next provider body"
+        );
+        assert!(last_body.contains(&redacted));
+        drop(bodies);
+        // Persisted command fields and payload sidecars (through the
+        // logger directly, so the model-authored command is not in the
+        // session history path).
+        let logger_tmp = TempDir::new("b3s-logger");
+        let logger2 = make_logger(&logger_tmp);
+        logger2.add_secret(Some(secret));
+        logger2.execution_start(ExecutionStartRecord {
+            turn_id: 1,
+            execution_id: 1,
+            origin_turn: 1,
+            origin_request: 1,
+            command: format!("echo {raw}"),
+            dialect: "bash".to_string(),
+            executable: "/bin/bash".to_string(),
+            cwd: "/tmp".to_string(),
+            timeout_s: 120,
+            timeout_clamped: false,
+            process_started: false,
+        });
+        let body = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": format!("key {raw} here")}],
+            "n": 42,
+            "b": true,
+            "z": null
+        });
+        logger2.request_start(1, 1, body.to_string().as_bytes(), "p", "m", "http://x");
+        let evs = events(&logger2);
+        let start = &events_of(&evs, "execution_start")[0];
+        assert_eq!(start["command"], format!("echo {redacted}"));
+        assert_eq!(start["kind"], "execution_start");
+        let sidecar =
+            std::fs::read_to_string(logger2.session_dir().join("payloads/t1-r1-request.json"))
+                .unwrap();
+        assert!(!sidecar.contains(&raw), "short secret persisted in sidecar");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&sidecar).expect("sidecar stays valid JSON");
+        assert_eq!(parsed["n"], 42);
+        assert_eq!(parsed["b"], true);
+        assert_eq!(parsed["z"], serde_json::Value::Null);
+        assert_eq!(parsed["messages"][0]["content"], format!("key {redacted} here"));
+        // No logger file contains the raw secret-bearing sentinel.
+        let mut files = Vec::new();
+        collect_files(logger.session_dir(), &mut files);
+        collect_files(logger2.session_dir(), &mut files);
+        for file in &files {
+            let text = String::from_utf8_lossy(&std::fs::read(file).unwrap()).into_owned();
+            assert!(
+                !text.contains(&raw),
+                "short secret {secret:?} persisted in {}",
+                file.display()
+            );
+        }
+        for line in std::fs::read_to_string(logger2.session_dir().join("events.jsonl"))
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+        {
+            serde_json::from_str::<serde_json::Value>(line).expect("event line stays valid JSON");
+        }
+    }
 }
