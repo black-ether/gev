@@ -869,3 +869,215 @@ fn escaped_process_retaining_output_pipe_does_not_block_return() {
         "independent fixture cleanup must remove escaped process"
     );
 }
+
+// ---- SE2a.1-C1 regression coverage ----
+
+/// Directory whose entries enumerate the calling process's open
+/// descriptors.
+#[cfg(target_os = "macos")]
+const SELF_FD_DIR: &str = "/dev/fd";
+#[cfg(not(target_os = "macos"))]
+const SELF_FD_DIR: &str = "/proc/self/fd";
+
+/// Snapshot this test process's own descriptor numbers (the host
+/// set). Any descriptor an executed child shows beyond its stdio
+/// and this set was created after the snapshot — in this test the
+/// only such creator is the executor itself, so a leaked executor
+/// descriptor is caught, while pre-existing host descriptors
+/// (the documented residual category: harness/runner descriptors
+/// created without CLOEXEC before the test started) are correctly
+/// not attributed to the executor.
+fn host_fd_snapshot() -> std::collections::BTreeSet<i32> {
+    list_self_fds()
+}
+
+/// List the calling process's descriptor numbers via opendir,
+/// excluding the enumeration descriptor itself.
+fn list_self_fds() -> std::collections::BTreeSet<i32> {
+    let cstr = std::ffi::CString::new(SELF_FD_DIR).expect("fd dir path");
+    let dir = unsafe { libc::opendir(cstr.as_ptr()) };
+    assert!(!dir.is_null(), "opendir {SELF_FD_DIR}");
+    let own = unsafe { libc::dirfd(dir) };
+    let mut out = std::collections::BTreeSet::new();
+    loop {
+        let entry = unsafe { libc::readdir(dir) };
+        if entry.is_null() {
+            break;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if let Ok(n) = name.to_string_lossy().parse::<i32>() {
+            if n != own {
+                out.insert(n);
+            }
+        }
+    }
+    unsafe { libc::closedir(dir) };
+    out
+}
+
+/// Compile (once) the fd-listing helper: it enumerates its own
+/// descriptors, excluding the enumeration descriptor itself, so
+/// the printed set is exactly the descriptor set it inherited.
+fn fdlist_helper() -> &'static PathBuf {
+    static HELPER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    HELPER.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("gev-se2a1-fdlist-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create fdlist helper dir");
+        let source = dir.join("fdlist.rs");
+        let binary = dir.join("fdlist");
+        fs::write(
+            &source,
+            r#"
+fn main() {
+    let dir = if cfg!(target_os = "macos") { "/dev/fd" } else { "/proc/self/fd" };
+    let cstr = std::ffi::CString::new(dir).expect("fd dir path");
+    let d = unsafe { opendir(cstr.as_ptr()) };
+    assert!(!d.is_null(), "opendir");
+    let own = unsafe { dirfd(d) };
+    let mut fds: Vec<i32> = Vec::new();
+    loop {
+        let entry = unsafe { readdir(d) };
+        if entry.is_null() {
+            break;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if let Ok(n) = name.to_string_lossy().parse::<i32>() {
+            if n != own {
+                fds.push(n);
+            }
+        }
+    }
+    unsafe { closedir(d) };
+    fds.sort_unstable();
+    for f in fds {
+        println!("{f}");
+    }
+}
+
+type DIR = std::ffi::c_void;
+#[cfg(not(target_os = "macos"))]
+#[repr(C)]
+struct Dirent {
+    d_ino: u64,
+    d_off: u64,
+    d_reclen: u16,
+    d_type: u8,
+    d_name: [std::ffi::c_char; 256],
+}
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct Dirent {
+    d_ino: u64,
+    d_seekoff: u64,
+    d_reclen: u16,
+    d_namlen: u16,
+    d_type: u8,
+    d_name: [std::ffi::c_char; 1024],
+}
+extern "C" {
+    fn opendir(name: *const std::ffi::c_char) -> *mut DIR;
+    fn readdir(dir: *mut DIR) -> *mut Dirent;
+    fn dirfd(dir: *mut DIR) -> i32;
+    fn closedir(dir: *mut DIR) -> i32;
+}
+"#,
+        )
+        .expect("write fdlist helper source");
+        let status = std::process::Command::new("rustc")
+            .arg("-O")
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .status()
+            .expect("run rustc for fdlist helper");
+        assert!(status.success(), "fdlist helper must compile");
+        binary
+    })
+}
+
+#[test]
+fn concurrent_executions_are_descriptor_isolated() {
+    // B1 regression (adapted from both evaluators' reproductions):
+    // many concurrent executions whose children enumerate their own
+    // descriptors. Every outcome must be a clean Exited(0) (a
+    // foreign child holding this execution's handshake write end
+    // previously misclassified it as Uncertain), no child may show
+    // a descriptor beyond its stdio and the pre-existing host set
+    // (an executor descriptor leaked through a sibling's fork/exec
+    // window), and no execution may observe another's marker.
+    let host_fds = host_fd_snapshot();
+    let helper = fdlist_helper().clone();
+    let mut handles = Vec::new();
+    for thread in 0..6u32 {
+        let helper = helper.clone();
+        let host_fds = host_fds.clone();
+        handles.push(std::thread::spawn(move || {
+            for iteration in 0..60u32 {
+                let marker = format!("EVL-MARKER-{thread}-{iteration}");
+                let script = format!("printf '{marker}\\n'; exec {} fdlist", helper.display());
+                let mut out = Vec::new();
+                let result = execute_process(
+                    spec(
+                        "/bin/sh",
+                        vec![s("-c"), s(&script)],
+                        &std::env::temp_dir(),
+                        minimal_env(),
+                        Duration::from_secs(10),
+                    ),
+                    ExecControl::new(),
+                    |bytes| out.extend_from_slice(bytes),
+                );
+                assert_eq!(
+                    result.outcome,
+                    ExecOutcome::Exited(0),
+                    "thread {thread} iteration {iteration}: outcome {:?} cleanup {:?}",
+                    result.outcome,
+                    result.cleanup
+                );
+                assert_eq!(result.cleanup, CleanupStatus::Complete);
+                let text = String::from_utf8_lossy(&out).into_owned();
+                let mut lines = text.lines();
+                assert_eq!(lines.next(), Some(marker.as_str()), "own marker missing: {text}");
+                for line in lines {
+                    let fd: i32 = line.parse().expect("fd number");
+                    assert!(
+                        fd <= 2 || host_fds.contains(&fd),
+                        "thread {thread} iteration {iteration}: executor descriptor {fd} leaked into child (host set {host_fds:?}): {text}"
+                    );
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("concurrent execution thread panicked");
+    }
+}
+
+#[test]
+fn overflowing_timeout_is_rejected_without_spawning() {
+    let temp = TempDir::new("timeout-overflow");
+    let marker = temp.path().join("ran");
+    let result = execute_process(
+        spec(
+            "/bin/sh",
+            vec![
+                s("-c"),
+                s("printf ran > \"$1\""),
+                s("sh"),
+                marker.as_os_str().to_os_string(),
+            ],
+            temp.path(),
+            minimal_env(),
+            Duration::MAX,
+        ),
+        ExecControl::new(),
+        |_| {},
+    );
+    assert!(
+        matches!(result.outcome, ExecOutcome::SpawnFailed(_)),
+        "overflowing timeout must be rejected as a spawn failure, got {:?}",
+        result.outcome
+    );
+    assert_eq!(result.cleanup, CleanupStatus::Complete);
+    assert!(!marker.exists(), "rejected timeout must not start a process");
+}
