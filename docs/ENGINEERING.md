@@ -678,6 +678,34 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
   was no longer the tip. A bug report against a stale binary is
   indistinguishable from a real one until someone checks.
 
+### Native WSL builds run from the ext4 checkout, not under `/mnt/c`
+
+- **Invariant:** Linux verification in WSL runs from the persistent
+  Linux-native checkout `/home/blacketherjojo/src/gev` (Windows path
+  `\\wsl.localhost\Debian\home\blacketherjojo\src\gev`) with its
+  native Cargo target `/home/blacketherjojo/src/gev/target`. Do not
+  run Cargo verification from `/mnt/c/Users/ncode/scripts/gev` (9p)
+  and do not point Linux builds at the Windows target. The repository
+  `.cargo/config.toml` resolves `target-dir = "target"` relative to
+  the checkout, so the native checkout automatically uses ext4; the
+  Windows checkout keeps its own `/mnt/c` target.
+- **Commands (from `~/src/gev`):**
+  - SE2a.1 targeted verification:
+    `cargo test --manifest-path ai/Cargo.toml --lib --test se2a1_unix --test se2a1_unix_probes --test se2a1_unix_reclamation`
+  - Full gev-ai verification:
+    `cargo test --manifest-path ai/Cargo.toml --all-targets`
+  - Sync committed Windows revisions into native:
+    `wsl.exe bash -lc 'cd ~/src/gev && git fetch windows && git switch <branch> && git merge --ff-only windows/<branch>'`
+  - Sync committed native revisions into Windows: from
+    `C:\Users\ncode\scripts\gev`, `git fetch native <branch>`.
+  - WSL git is `/home/blacketherjojo/.local/bin/git` (local Debian
+    git wrapper; the distro has no system git).
+- **Why / measured:** Compiling the SE2a.1 benchmark from `/mnt/c`
+  (9p) took 233.16 s versus 105.49 s cold on the native ext4 target;
+  test execution took 13.70 s versus 8.40 s. The native checkout and
+  target persist across agent sessions; sync only committed revisions
+  through git and never copy or share `target/`.
+
 ### WSL interop is a documented limitation, not a detection bug
 
 - **Invariant:** A Windows `gev.exe` launched from WSL bash has the
