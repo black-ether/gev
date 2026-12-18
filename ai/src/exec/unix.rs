@@ -911,17 +911,52 @@ fn make_pipe() -> Result<(Fd, Fd), String> {
 }
 
 /// Per-string transport limit, **including** the NUL terminator:
-/// Linux `MAX_ARG_STRLEN` (32 pages of 4 KiB). Applied on every
-/// Unix platform as the portable per-string bound.
+/// Linux `MAX_ARG_STRLEN`, defined by the kernel as 32 pages —
+/// 131,072 bytes on the 4 KiB-page platforms this code runs on.
+/// What this module *measures* is each string's byte length plus
+/// one terminator byte; the limit it is compared against is that
+/// derived constant. It is applied on every Unix platform as a
+/// conservative policy bound (other platforms' own per-string
+/// kernel limits differ — e.g. macOS has no identical constant —
+/// so this is a deliberate conservative choice, not a claim that
+/// every platform's kernel enforces exactly this value).
 pub(crate) const MAX_ARG_STRING_BYTES: usize = 131_072;
 
-/// Aggregate argv+environment transport limit for the platform
-/// (Linux `ARG_MAX`; macOS `ARG_MAX` is 256 KiB). Other Unix
-/// platforms use the conservative 256 KiB figure.
+/// Fallback aggregate argv+environment limit, used on Linux only
+/// when the runtime query (below) cannot produce a value, and as
+/// the fixed figure on other Unix platforms (macOS `ARG_MAX` is
+/// 256 KiB). On Linux the compiled-in `ARG_MAX` figure is
+/// 2,097,152 bytes; it is a *fallback*, never presented as a
+/// queried runtime value.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) const TRANSPORT_AGGREGATE_LIMIT: usize = 2_097_152;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub(crate) const TRANSPORT_AGGREGATE_LIMIT: usize = 262_144;
+
+/// The aggregate argv+environment transport limit in force, and
+/// whether it came from the runtime. On Linux the kernel's limit
+/// is coupled to `RLIMIT_STACK` (one quarter of the stack limit,
+/// capped), so the limit is obtained at runtime via
+/// `sysconf(_SC_ARG_MAX)` (SE2a.2 correction B2). If the query
+/// fails or returns an indeterminate/non-positive value, the
+/// honest behaviour is to fall back to the conservative compiled
+/// constant above and say so — the fallback is reported as a
+/// fallback, never as a queried value. Other Unix platforms use
+/// their conservative constant directly.
+pub(crate) fn aggregate_transport_limit() -> (usize, bool) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let value = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
+        if value > 0 {
+            return (value as usize, true);
+        }
+        (TRANSPORT_AGGREGATE_LIMIT, false)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        (TRANSPORT_AGGREGATE_LIMIT, false)
+    }
+}
 
 /// Bytes of the aggregate limit reserved for invocation and
 /// kernel overhead (argv/env pointer vectors, auxiliary vector
@@ -954,11 +989,17 @@ pub(crate) fn transport_size_error(argv: &[&[u8]], env: &[&[u8]]) -> Option<Stri
         .sum();
     let pointers = (argv.len() + env.len() + 2) * std::mem::size_of::<*const libc::c_char>();
     let total = strings + pointers;
-    let usable = TRANSPORT_AGGREGATE_LIMIT - TRANSPORT_OVERHEAD_RESERVE;
+    let (aggregate_limit, queried) = aggregate_transport_limit();
+    let usable = aggregate_limit.saturating_sub(TRANSPORT_OVERHEAD_RESERVE);
     if total > usable {
+        let limit_source = if queried {
+            "runtime aggregate limit from sysconf(_SC_ARG_MAX)"
+        } else {
+            "conservative aggregate limit (runtime query unavailable)"
+        };
         return Some(format!(
-            "transport size: argv+environment occupy {total} bytes (strings, terminators and pointer vectors), exceeding the usable transport capacity of {usable} bytes (platform aggregate limit {} minus {} bytes reserved for invocation overhead)",
-            TRANSPORT_AGGREGATE_LIMIT, TRANSPORT_OVERHEAD_RESERVE
+            "transport size: argv+environment occupy {total} bytes (strings, terminators and pointer vectors), exceeding the usable transport capacity of {usable} bytes ({limit_source} {aggregate_limit} minus {} bytes reserved for invocation overhead)",
+            TRANSPORT_OVERHEAD_RESERVE
         ));
     }
     None
@@ -1073,28 +1114,55 @@ unsafe fn write_child_error(error_fd: i32, stage: i32, errno: i32) -> ! {
     libc::_exit(127)
 }
 
-#[allow(clippy::too_many_arguments)]
-/// Child signal-state policy (SE2a.2, integration obligation 1):
-/// the executed program starts with an **empty signal mask** and
-/// with every signal that the host process was *ignoring* reset
-/// to its default disposition. Dispositions the host set to a
+/// The highest signal number sanitised in the child: on Linux
+/// the full range through `SIGRTMAX` (64), covering the realtime
+/// signals; elsewhere the portable range through 31.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn max_signal_number() -> i32 {
+    libc::SIGRTMAX()
+}
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn max_signal_number() -> i32 {
+    31
+}
+
+/// Child signal-state policy (SE2a.2, integration obligation 1;
+/// correction B3): the executed program starts with an **empty
+/// signal mask** and with every signal that the host process was
+/// *ignoring* reset to its default disposition, across the full
+/// supported signal range — on Linux including the realtime
+/// signals `SIGRTMIN..=SIGRTMAX`. Dispositions the host set to a
 /// handler cannot survive `execve` anyway (the kernel resets
 /// caught signals to the default), so the only inherited state
 /// that can leak into the child is the mask and `SIG_IGN`
-/// dispositions — both are sanitised here. Only async-signal-safe
-/// calls are used (`pthread_sigmask`, `sigemptyset`, `sigaction`),
-/// and a setup failure is reported through the validated pre-exec
-/// handshake (stage `STAGE_SIGNAL`) instead of running the program
-/// under unsanitised state. The parent's own mask and dispositions
-/// are never touched: this runs in the forked child only.
+/// dispositions — both are sanitised here.
+///
+/// Ordering: dispositions are restored **first**, while the
+/// inherited mask still blocks any signal whose disposition is
+/// being changed; the mask is cleared **last**, so no sanitised
+/// signal is ever observable in a half-restored state. This runs
+/// after `setsid` (see `exec_child`): the child's independent
+/// session is established before the sanitised state can be
+/// exposed to anything.
+///
+/// Reserved and unqueryable signals are handled explicitly: a
+/// signal whose current disposition cannot be queried (the
+/// `sigaction` query fails — on Linux glibc reserves signals 32
+/// and 33 for NPTL and the kernel rejects queries for them) is
+/// **skipped**, by design and documented here; it never fails the
+/// setup and is never claimed as covered. A signal that *was*
+/// successfully queried as ignored but cannot be reset is an
+/// unexpected setup failure and is reported through the validated
+/// pre-exec handshake (stage `STAGE_SIGNAL`). `pthread_sigmask`
+/// returns its error number directly (it does not set `errno`);
+/// that returned value is what is reported. Only
+/// async-signal-safe calls are used (`sigaction`, `sigemptyset`,
+/// `pthread_sigmask`). The parent's own mask and dispositions are
+/// never touched: this runs in the forked child only.
 unsafe fn reset_child_signal_state(error_write: i32) {
-    let mut empty: libc::sigset_t = mem::zeroed();
-    libc::sigemptyset(&mut empty);
-    if libc::pthread_sigmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut()) != 0 {
-        write_child_error(error_write, STAGE_SIGNAL, child_errno());
-    }
+    let max_sig = max_signal_number();
     let mut sig = 1;
-    while sig <= 31 {
+    while sig <= max_sig {
         if sig != libc::SIGKILL && sig != libc::SIGSTOP {
             let mut old: libc::sigaction = mem::zeroed();
             if libc::sigaction(sig, std::ptr::null(), &mut old) == 0
@@ -1107,11 +1175,23 @@ unsafe fn reset_child_signal_state(error_write: i32) {
                     write_child_error(error_write, STAGE_SIGNAL, child_errno());
                 }
             }
+            // Query failed: reserved or unqueryable signal (see
+            // the policy above) — skipped explicitly, never a
+            // setup failure and never claimed as sanitised.
         }
         sig += 1;
     }
+    // Unblock last: restore dispositions before exposing the
+    // child to delivery under the sanitised state.
+    let mut empty: libc::sigset_t = mem::zeroed();
+    libc::sigemptyset(&mut empty);
+    let rc = libc::pthread_sigmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+    if rc != 0 {
+        write_child_error(error_write, STAGE_SIGNAL, rc);
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn exec_child(
     executable: *const libc::c_char,
     argv: *const *const libc::c_char,
@@ -1126,10 +1206,14 @@ unsafe fn exec_child(
     libc::close(error_read);
     libc::close(output_read);
 
-    reset_child_signal_state(error_write);
+    // The child's independent session is established first
+    // (correction B3): only then is the signal state sanitised,
+    // so the sanitised behaviour is never exposed before the
+    // session exists.
     if libc::setsid() < 0 {
         write_child_error(error_write, STAGE_SETSID, child_errno());
     }
+    reset_child_signal_state(error_write);
     if libc::dup2(output_write, libc::STDOUT_FILENO) < 0 {
         write_child_error(error_write, STAGE_DUP_STDOUT, child_errno());
     }

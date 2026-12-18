@@ -26,17 +26,23 @@
 //!   documented A5 non-guarantee, not something this layer claims
 //!   to close.)
 //! - Invocation is non-login and non-interactive with no startup
-//!   profiles: Bash runs `--noprofile --norc -c <command>`, sh
-//!   runs `-c <command>`. The command text is exactly one argument
-//!   following `-c`; because `-c` consumes the next argument
-//!   unconditionally, a command beginning with a hyphen is never
-//!   parsed as an invocation option (that is the option
-//!   termination this transport provides). There is no extra eval
-//!   layer, no interpolation, no temporary script file and no
-//!   silent truncation. Startup-file injection through the
-//!   environment is handled above this layer: preparation's J-1
-//!   policy (`build_child_environment`) removes `BASH_ENV`/`ENV`,
-//!   and non-interactive sh does not read `ENV` at all.
+//!   profiles: Bash runs `--noprofile --norc -c -- <command>
+//!   gev-exec`, sh runs `-c -- <command> gev-exec`. The `--`
+//!   terminates the shell's own invocation option parsing, so the
+//!   command text — exactly one argument — is taken as the
+//!   command string even when it begins with `-` or `+`, and the
+//!   trailing operand becomes the command's `$0`. (Without the
+//!   `--`, a leading-dash command is consumed as an invocation
+//!   option — `-n` silently exits 0, `--help` prints shell usage
+//!   — and a leading-`+` command promotes `gev-exec` into the
+//!   command-string role, executing a PATH-resolved program of
+//!   that name; both measured on bash and dash, SE2a.2 correction
+//!   B1.) There is no extra eval layer, no interpolation, no
+//!   temporary script file and no silent truncation. Startup-file
+//!   injection through the environment is handled above this
+//!   layer: preparation's J-1 policy (`build_child_environment`)
+//!   removes `BASH_ENV`/`ENV`, and non-interactive sh does not
+//!   read `ENV` at all.
 //! - Transport capacity is enforced before spawn (see
 //!   `transport_size_error` in the supervisor module): per-string
 //!   and aggregate argv/environment limits, with terminators,
@@ -57,7 +63,6 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -86,11 +91,26 @@ fn env_value<'a>(env: &'a [(OsString, OsString)], name: &str) -> Option<&'a OsSt
         .map(|(_, v)| v.as_os_str())
 }
 
+/// Whether **this process** can execute `path` (SE2a.2
+/// correction B5): the file must exist, be a regular file, and
+/// pass `access(2)` with `X_OK`. Permission bits alone are not
+/// sufficient evidence — they say nothing about ownership, ACLs
+/// or mount flags (a root-owned mode-0100 file carries an
+/// execute bit yet returns EACCES for an unprivileged process),
+/// so the kernel's own accessibility answer is used.
 fn is_executable_file(path: &Path) -> bool {
-    match std::fs::metadata(path) {
-        Ok(md) => md.is_file() && md.permissions().mode() & 0o111 != 0,
+    let is_file = match std::fs::metadata(path) {
+        Ok(md) => md.is_file(),
         Err(_) => false,
+    };
+    if !is_file {
+        return false;
     }
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let rc = unsafe { libc::access(c_path.as_ptr(), libc::X_OK) };
+    rc == 0
 }
 
 /// Search `path_env` for `name` in order. Empty and relative PATH
@@ -230,9 +250,13 @@ pub fn resolve_unix_shell(
 
 /// The invocation arguments for one command under `dialect`
 /// (excluding argv[0], which the supervisor sets to the pinned
-/// executable). The command text is the single argument after
-/// `-c`; the trailing operand is the shell's `$0` for the
-/// command, so the command text is never shifted into that role.
+/// executable): `-c -- <command> gev-exec`. The `--` terminates
+/// invocation option parsing for both Bash and sh, so the
+/// command text is the single argument taken as the command
+/// string regardless of a leading `-`/`+`, and the trailing
+/// operand is the shell's `$0` for the command — the command
+/// text is never shifted into that role, and `gev-exec` is never
+/// shifted into the command-string role.
 pub fn invocation_args(dialect: ExecDialect, command: &str) -> Vec<OsString> {
     let mut args: Vec<OsString> = match dialect {
         ExecDialect::Bash => vec![OsString::from("--noprofile"), OsString::from("--norc")],
@@ -240,6 +264,7 @@ pub fn invocation_args(dialect: ExecDialect, command: &str) -> Vec<OsString> {
         ExecDialect::PowerShell7 => Vec::new(),
     };
     args.push(OsString::from("-c"));
+    args.push(OsString::from("--"));
     args.push(OsString::from(command));
     args.push(OsString::from("gev-exec"));
     args
@@ -522,10 +547,11 @@ mod tests {
                 OsString::from("--noprofile"),
                 OsString::from("--norc"),
                 OsString::from("-c"),
+                OsString::from("--"),
                 OsString::from("echo \"$HOME\" && printf 'x y'"),
                 OsString::from("gev-exec"),
             ],
-            "command text is one argument after -c"
+            "command text is one argument after `-c --`"
         );
         let sh_req = PreparedExecRequest {
             shell: ResolvedShell {
@@ -535,8 +561,16 @@ mod tests {
             ..prepared("true")
         };
         let spec = spec_from_prepared(&sh_req).unwrap();
-        assert_eq!(spec.args[0], OsString::from("-c"));
-        assert_eq!(spec.args.len(), 3);
+        assert_eq!(
+            spec.args,
+            vec![
+                OsString::from("-c"),
+                OsString::from("--"),
+                OsString::from("true"),
+                OsString::from("gev-exec"),
+            ],
+            "sh uses the same `-c -- <command> gev-exec` shape"
+        );
     }
 
     #[test]

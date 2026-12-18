@@ -102,6 +102,302 @@ fn command_fidelity_quotes_dollars_hyphens_multiline_unicode_whitespace() {
 }
 
 #[test]
+fn leading_dash_plus_commands_are_command_text_and_gev_exec_stub_never_runs() {
+    // SE2a.2 correction B1: the invocation is `-c -- <command>
+    // gev-exec`. Without the `--`, a command string beginning
+    // with `-`/`+` is consumed by the shell's own invocation
+    // option parsing (`-n` silently exits 0, `--help` prints
+    // shell usage) and `gev-exec` is promoted into the command
+    // string role — executing a PATH-resolved stub of that name.
+    let dir = gev_ai::temp::TestDir::new("se2a2-b1-stub");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let stub_dir = cwd.join("stubbin");
+    std::fs::create_dir(&stub_dir).unwrap();
+    let marker = cwd.join("stub-ran");
+    let stub = stub_dir.join("gev-exec");
+    std::fs::write(
+        &stub,
+        format!("#!/bin/sh\nprintf ran > {}\n", marker.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let env = vec![(s("PATH"), s(&format!("{}:/usr/bin:/bin", stub_dir.display())))];
+
+    for dialect_name in ["bash", "sh"] {
+        let shell = resolve_unix_shell(ShellSelection::Explicit(dialect_name), &base_env())
+            .unwrap_or_else(|e| panic!("{dialect_name} resolvable: {e}"));
+        for command in ["-n", "+n", "-c", "--help", "-"] {
+            let mut req = request(command, &cwd, env.clone());
+            req.shell = shell.clone();
+            let (result, out) = capture(&req, ExecControl::new());
+            assert_eq!(
+                result.outcome,
+                ExecOutcome::Exited(127),
+                "{dialect_name} command {command:?} must be command text (not an invocation option); out: {}",
+                String::from_utf8_lossy(&out)
+            );
+            assert!(
+                String::from_utf8_lossy(&out).contains(command),
+                "{dialect_name} error must name the command text {command:?}: {}",
+                String::from_utf8_lossy(&out)
+            );
+            assert!(
+                !marker.exists(),
+                "gev-exec stub must never execute ({dialect_name}, command {command:?})"
+            );
+        }
+        // $0 for the command is the trailing operand, gev-exec.
+        let mut req = request("printf %s \"$0\"", &cwd, env.clone());
+        req.shell = shell.clone();
+        let (result, out) = capture(&req, ExecControl::new());
+        assert_eq!(result.outcome, ExecOutcome::Exited(0));
+        assert_eq!(String::from_utf8_lossy(&out), "gev-exec");
+        assert!(!marker.exists(), "gev-exec stub must never execute ($0 check)");
+    }
+}
+
+#[test]
+fn additions_cannot_restore_shell_init_end_to_end() {
+    // SE2a.2 correction B4, end to end: a deterministic addition
+    // that tries to reintroduce BASH_ENV/ENV pointing at a
+    // startup script must be dropped by build_child_environment,
+    // so the script's marker never appears and the command runs.
+    let dir = gev_ai::temp::TestDir::new("se2a2-b4-additions");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let marker = cwd.join("addition-startup-ran");
+    let script = cwd.join("addition-startup.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\nprintf ran > {}\n", marker.display()),
+    )
+    .unwrap();
+    let script_str = script.to_string_lossy().into_owned();
+    let source = vec![(s("PATH"), s("/usr/bin:/bin"))];
+    let env = build_child_environment(
+        &source,
+        &[],
+        &[
+            ("BASH_ENV", &script_str),
+            ("ENV", &script_str),
+            ("GEV_AI_LOG_DIR", "/tmp/addition-internal"),
+            ("GIT_PAGER", "cat"),
+        ],
+    );
+    let names: Vec<&OsStr> = env.iter().map(|(k, _)| k.as_os_str()).collect();
+    assert!(!names.contains(&OsStr::new("BASH_ENV")), "addition restored BASH_ENV");
+    assert!(!names.contains(&OsStr::new("ENV")), "addition restored ENV");
+    assert!(!names.contains(&OsStr::new("GEV_AI_LOG_DIR")), "addition restored an internal");
+
+    let req = request("printf ok", &cwd, env);
+    let (result, out) = capture(&req, ExecControl::new());
+    assert_eq!(result.outcome, ExecOutcome::Exited(0));
+    assert_eq!(String::from_utf8_lossy(&out), "ok");
+    assert!(!marker.exists(), "startup script reintroduced by an addition must not run");
+}
+
+/// Reduced-stack helper body (B2). Runs only when re-invoked by
+/// `transport_limit_uses_runtime_arg_max_under_reduced_stack`
+/// with `GEV_SE2A2_STACK_HELPER` set; returns immediately in a
+/// normal run. Lowering `RLIMIT_STACK` lowers the kernel's
+/// aggregate argv+env limit (Linux: `sysconf(_SC_ARG_MAX)` is a
+/// quarter of the stack limit, capped); a representation that
+/// fits the old static 2 MiB constant but exceeds the runtime
+/// limit must be rejected before fork.
+#[test]
+fn reduced_stack_child() {
+    if std::env::var_os("GEV_SE2A2_STACK_HELPER").is_none() {
+        return;
+    }
+    let dir = gev_ai::temp::TestDir::new("se2a2-b2-stack");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let marker = cwd.join("reduced-stack-ran");
+    unsafe {
+        let mut rl: libc::rlimit = std::mem::zeroed();
+        assert_eq!(libc::getrlimit(libc::RLIMIT_STACK, &mut rl), 0);
+        rl.rlim_cur = 1024 * 1024;
+        assert_eq!(libc::setrlimit(libc::RLIMIT_STACK, &rl), 0);
+        // Sanity: the runtime query now reports the reduced limit.
+        assert_eq!(libc::sysconf(libc::_SC_ARG_MAX), 262_144);
+    }
+    // ~512 KiB of environment: fits the static 2 MiB aggregate
+    // (the faulty implementation ran it), exceeds the runtime
+    // usable capacity (262,144 - overhead reserve).
+    let mut env = base_env();
+    for i in 0..8 {
+        env.push((s(&format!("GEV_STACK_{i}")), s(&"y".repeat(64 * 1024))));
+    }
+    let command = format!("printf ran > {}", marker.display());
+    let req = request(&command, &cwd, env);
+    let (result, _out) = capture(&req, ExecControl::new());
+    match &result.outcome {
+        ExecOutcome::SpawnFailed(reason) => {
+            assert!(reason.contains("transport size"), "reason: {reason}");
+        }
+        other => panic!("oversized-for-runtime-limit request must be SpawnFailed, got {other:?}"),
+    }
+    assert!(!marker.exists(), "rejected request must never run (no fork side effect)");
+}
+
+#[test]
+fn transport_limit_uses_runtime_arg_max_under_reduced_stack() {
+    if std::env::var_os("GEV_SE2A2_STACK_HELPER").is_some() {
+        return;
+    }
+    let exe = std::env::current_exe().expect("test binary path");
+    let output = std::process::Command::new(&exe)
+        .args(["--exact", "reduced_stack_child", "--nocapture", "--test-threads=1"])
+        .env("GEV_SE2A2_STACK_HELPER", "1")
+        .output()
+        .expect("reduced-stack helper spawns");
+    assert!(
+        output.status.success(),
+        "reduced-stack helper failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Unprivileged-access helper body (B5). Runs only when
+/// re-invoked under `setpriv` as `nobody` by
+/// `resolver_access_check_skips_unusable_first_candidate_unprivileged`,
+/// with `GEV_SE2A2_ACCESS_PATH` (PATH value) and
+/// `GEV_SE2A2_ACCESS_UNUSABLE` (the unusable candidate path) set;
+/// returns immediately in a normal run.
+#[test]
+fn access_helper_body() {
+    let Ok(path_env) = std::env::var("GEV_SE2A2_ACCESS_PATH") else {
+        return;
+    };
+    let unusable = PathBuf::from(
+        std::env::var("GEV_SE2A2_ACCESS_UNUSABLE").expect("unusable candidate path"),
+    );
+    let expected = PathBuf::from(
+        std::env::var("GEV_SE2A2_ACCESS_EXPECTED").expect("expected resolved path"),
+    );
+    let env = vec![(s("PATH"), s(&path_env))];
+    // Discovery skips the candidate this process cannot execute
+    // (owner-only execute bit, owned by root; we are nobody) and
+    // resolves the usable second candidate.
+    let resolved = resolve_unix_shell(ShellSelection::Auto, &env)
+        .expect("discovery must fall back to the usable candidate");
+    assert_eq!(resolved.executable, expected, "discovery must skip the unusable candidate");
+    assert_eq!(resolved.dialect, ExecDialect::Bash);
+    // An explicit selection of the unusable candidate refuses.
+    assert!(
+        resolve_unix_shell(
+            ShellSelection::Explicit(unusable.to_str().unwrap()),
+            &env
+        )
+        .is_err(),
+        "explicit unusable candidate must refuse"
+    );
+    // Post-approval: a pinned unusable executable is refused at
+    // translation — never substituted with the usable candidate.
+    let mut req = request(
+        "printf ok",
+        Path::new("/tmp"),
+        vec![(s("PATH"), s(&path_env))],
+    );
+    req.shell = ResolvedShell {
+        dialect: ExecDialect::Bash,
+        executable: unusable,
+    };
+    let (result, _out) = capture(&req, ExecControl::new());
+    assert!(
+        matches!(result.outcome, ExecOutcome::SpawnFailed(_)),
+        "pinned unusable executable must be SpawnFailed, got {:?}",
+        result.outcome
+    );
+    // The usable pinned candidate executes normally.
+    let mut req = request(
+        "printf ok",
+        Path::new("/tmp"),
+        vec![(s("PATH"), s(&path_env))],
+    );
+    req.shell = resolved;
+    let (result, out) = capture(&req, ExecControl::new());
+    assert_eq!(result.outcome, ExecOutcome::Exited(0));
+    assert_eq!(String::from_utf8_lossy(&out), "ok");
+}
+
+#[test]
+fn resolver_access_check_skips_unusable_first_candidate_unprivileged() {
+    // B5: permission *bits* lie — a root-owned mode-0100 file has
+    // an execute bit set, so the old bits-only check accepted it,
+    // but an unprivileged process gets EACCES. The resolver must
+    // ask access(2) whether THIS process can execute it. This
+    // parent runs as root (where access would succeed), so the
+    // assertions run in a helper copy of this test binary under
+    // setpriv as nobody. When root/setpriv is unavailable the
+    // test self-skips with a printed reason.
+    if std::env::var_os("GEV_SE2A2_ACCESS_PATH").is_some() {
+        return;
+    }
+    let euid = unsafe { libc::geteuid() };
+    if euid != 0 || !Path::new("/usr/bin/setpriv").exists() {
+        eprintln!(
+            "B5 unprivileged test skipped: needs root + setpriv to drop to nobody (euid {euid})"
+        );
+        return;
+    }
+    // Owned fixture under /tmp (TestDir's root is not traversable
+    // by nobody); removed at the end of the test.
+    let base = std::env::temp_dir().join(format!("se2a2-b5-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir1 = base.join("first");
+    let dir2 = base.join("second");
+    std::fs::create_dir_all(&dir1).unwrap();
+    std::fs::create_dir_all(&dir2).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    for d in [&base, &dir1, &dir2] {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // First candidate: a real file with owner-execute only,
+    // owned by root — bits claim "executable", nobody cannot.
+    let unusable = dir1.join("bash");
+    std::fs::write(&unusable, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&unusable, std::fs::Permissions::from_mode(0o100)).unwrap();
+    // Second candidate: usable by everyone (symlink to real bash;
+    // keeps its `bash` invocation name).
+    let usable = dir2.join("bash");
+    std::os::unix::fs::symlink("/bin/bash", &usable).unwrap();
+
+    let helper = base.join("se2a2-access-helper");
+    std::fs::copy(std::env::current_exe().unwrap(), &helper).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = format!("{}:{}", dir1.display(), dir2.display());
+    let output = std::process::Command::new("/usr/bin/setpriv")
+        .args([
+            "--reuid=65534",
+            "--regid=65534",
+            "--clear-groups",
+            helper.to_str().unwrap(),
+            "--exact",
+            "access_helper_body",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("GEV_SE2A2_ACCESS_PATH", &path_env)
+        .env("GEV_SE2A2_ACCESS_UNUSABLE", unusable.to_str().unwrap())
+        .env("GEV_SE2A2_ACCESS_EXPECTED", usable.to_str().unwrap())
+        .env("HOME", "/tmp")
+        .output()
+        .expect("setpriv helper spawns");
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(
+        output.status.success(),
+        "unprivileged access helper failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn native_exit_codes_including_genuine_127_and_signal_termination() {
     let dir = gev_ai::temp::TestDir::new("se2a2-exits");
     let cwd = std::fs::canonicalize(dir.path()).unwrap();
@@ -372,6 +668,23 @@ fn signal_helper_parent() {
                 libc::signal(libc::SIGTERM, libc::SIG_IGN);
                 libc::signal(libc::SIGPIPE, libc::SIG_IGN);
             }
+            "rt" => {
+                // SE2a.2 correction B3: realtime signals must be
+                // sanitised too — the faulty implementation only
+                // covered signals 1..=31, so an ignored realtime
+                // signal stayed ignored in the child.
+                #[cfg(target_os = "linux")]
+                {
+                    libc::signal(libc::SIGRTMIN() + 2, libc::SIG_IGN);
+                    let mut set: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&mut set);
+                    libc::sigaddset(&mut set, libc::SIGRTMIN() + 3);
+                    assert_eq!(
+                        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()),
+                        0
+                    );
+                }
+            }
             "block" => {
                 let mut set: libc::sigset_t = std::mem::zeroed();
                 libc::sigemptyset(&mut set);
@@ -384,6 +697,53 @@ fn signal_helper_parent() {
             }
             other => panic!("unknown helper mode {other}"),
         }
+    }
+
+    // Realtime mode has its own child/parent assertions (Linux).
+    #[cfg(target_os = "linux")]
+    if mode == "rt" {
+        let req = request(
+            "grep -E '^(SigBlk|SigIgn):' /proc/self/status",
+            &cwd,
+            base_env(),
+        );
+        let (result, out) = capture(&req, ExecControl::new());
+        assert_eq!(result.outcome, ExecOutcome::Exited(0), "rt mode");
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let field = |name: &str| -> u64 {
+            let line = text
+                .lines()
+                .find(|l| l.starts_with(name))
+                .unwrap_or_else(|| panic!("missing {name} in:\n{text}"));
+            u64::from_str_radix(line.split_whitespace().nth(1).unwrap(), 16).unwrap()
+        };
+        let rt_ign = libc::SIGRTMIN() + 2;
+        let rt_blk = libc::SIGRTMIN() + 3;
+        assert_eq!(
+            field("SigIgn:") & (1u64 << (rt_ign as u64 - 1)),
+            0,
+            "realtime signal {rt_ign} must not stay ignored in child:\n{text}"
+        );
+        assert_eq!(
+            field("SigBlk:") & (1u64 << (rt_blk as u64 - 1)),
+            0,
+            "realtime signal {rt_blk} must not stay blocked in child:\n{text}"
+        );
+        assert_eq!(field("SigBlk:"), 0, "child mask must be empty (rt mode):\n{text}");
+        // Parent state preserved: RT+2 still ignored, RT+3 still blocked.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(rt_ign, std::ptr::null(), &mut old), 0);
+            assert_eq!(old.sa_sigaction, libc::SIG_IGN, "parent RT disposition changed");
+            let mut current: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut current);
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut current),
+                0
+            );
+            assert_eq!(libc::sigismember(&current, rt_blk), 1, "parent RT mask changed");
+        }
+        return;
     }
 
     // The child must observe sanitised state regardless of the
@@ -452,7 +812,10 @@ fn child_signal_state_is_sanitised_and_parent_state_preserved() {
         return;
     }
     let exe = std::env::current_exe().expect("test binary path");
-    for mode in ["ignore", "block"] {
+    let mut modes = vec!["ignore", "block"];
+    #[cfg(target_os = "linux")]
+    modes.push("rt");
+    for mode in modes {
         let output = std::process::Command::new(&exe)
             .args([
                 "--exact",

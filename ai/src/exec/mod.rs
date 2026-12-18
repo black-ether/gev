@@ -656,6 +656,10 @@ fn set_env(env: &mut Vec<(OsString, OsString)>, key: OsString, value: OsString) 
 /// injection variables and supervisor internals, apply the
 /// deterministic additions, then apply the credential exclusions
 /// **last** so no addition can restore an excluded credential.
+/// The shell-init / supervisor-internal exclusion applies to the
+/// additions too (SE2a.2 correction B4): an addition naming one
+/// of those variables is dropped, never applied, so no addition
+/// can restore what the policy removed from the source.
 pub fn build_child_environment(
     source: &[(OsString, OsString)],
     credential_vars: &[OsString],
@@ -673,6 +677,9 @@ pub fn build_child_environment(
         set_env(&mut env, k.clone(), v.clone());
     }
     for (k, v) in additions {
+        if SHELL_INIT_ENV_VARS.contains(k) || SUPERVISOR_INTERNAL_ENV_VARS.contains(k) {
+            continue;
+        }
         set_env(
             &mut env,
             OsString::from(k),
@@ -1277,6 +1284,42 @@ mod tests {
             &[("ADDED_CREDENTIAL", "from-addition")],
         );
         assert_eq!(env_get(&env, "ADDED_CREDENTIAL"), None);
+    }
+
+    #[test]
+    fn environment_additions_cannot_restore_shell_init_or_internals() {
+        // SE2a.2 correction B4: the exclusion of shell-init
+        // variables and supervisor internals applies to the
+        // deterministic additions as well as to the source — an
+        // addition naming one of them must be dropped, never
+        // applied — while ordinary additions still land and
+        // credential exclusions remain last.
+        let source = vec![(OsString::from("PATH"), OsString::from("/usr/bin"))];
+        let env = build_child_environment(
+            &source,
+            &[OsString::from("SYNTHETIC_CREDENTIAL")],
+            &[
+                ("BASH_ENV", "/tmp/addition-evil.sh"),
+                ("ENV", "/tmp/addition-evil2.sh"),
+                ("GEV_AI_LOG_DIR", "/tmp/addition-logs"),
+                ("SYNTHETIC_CREDENTIAL", "from-addition"),
+                ("GIT_PAGER", "cat"),
+            ],
+        );
+        assert_eq!(env_get(&env, "BASH_ENV"), None, "addition restored BASH_ENV");
+        assert_eq!(env_get(&env, "ENV"), None, "addition restored ENV");
+        assert_eq!(
+            env_get(&env, "GEV_AI_LOG_DIR"),
+            None,
+            "addition restored a supervisor internal"
+        );
+        assert_eq!(
+            env_get(&env, "SYNTHETIC_CREDENTIAL"),
+            None,
+            "credential exclusion must remain last"
+        );
+        assert_eq!(env_get(&env, "GIT_PAGER"), Some(OsStr::new("cat")));
+        assert_eq!(env_get(&env, "PATH"), Some(OsStr::new("/usr/bin")));
     }
 
     #[test]
