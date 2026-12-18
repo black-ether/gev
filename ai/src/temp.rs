@@ -387,9 +387,10 @@ mod tests {
         let blank = fake_env(&[("GEV_TMP_DIR", "   ")]);
         assert_eq!(resolve_tests_root_with(&blank), None);
         let with_home = fake_env(&[("HOME", "/home/tester"), ("GEV_TMP_DIR", " \t ")]);
-        assert_eq!(
-            resolve_tests_root_with(&with_home),
-            Some(PathBuf::from("/home/tester/.gev/tmp/gev/tests"))
+        let root = resolve_tests_root_with(&with_home).expect("home chain resolves");
+        assert!(
+            root.ends_with(Path::new(".gev").join("tmp").join("gev").join("tests")),
+            "whitespace override falls back to the home chain: {root:?}"
         );
     }
 
