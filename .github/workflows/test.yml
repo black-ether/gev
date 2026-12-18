@@ -1,9 +1,9 @@
 # Cross-platform test matrix: the 2026-12-03 Windows validation round
 # caught a stack overflow (recursive `Section` drop), a Unix-only
 # path assertion, and CRLF golden-snapshot mismatches that Linux
-# never showed. Run the full suite on every supported platform on
-# every push and pull request so the next platform difference fails
-# here first. Since A8j.4c the matrix covers all four supported
+# never showed. The full suite runs on every supported platform for
+# main-branch pushes and pull requests so the next platform difference
+# fails here first. Since A8j.4c the matrix covers all four supported
 # platforms: Windows, Linux, Apple Silicon macOS and Intel macOS.
 #
 # Windows runners include the MSVC C++ build tools, which the
@@ -47,10 +47,12 @@
 # acceptance matrix. Feature-branch pushes do not launch it
 # automatically; select a lane explicitly with:
 #   gh workflow run test.yml --ref <branch> -f scope=unix-dev
-#   gh workflow run test.yml --ref <branch> -f scope=full
-# The targeted Unix development lane runs only the SE2a.1 Unix
-# probes and supervision tests on Ubuntu, Apple Silicon macOS and
-# Intel macOS, with an OS/architecture/toolchain-isolated Cargo
+#   gh workflow run test.yml --ref <revision> -f scope=full
+# Intermediate Unix corrections use scope=unix-dev; milestone
+# acceptance requires scope=full at the exact implementation
+# revision. The targeted Unix development lane runs only the SE2a.1
+# Unix probes and supervision tests on Ubuntu, Apple Silicon macOS
+# and Intel macOS, with an OS/architecture/toolchain-isolated Cargo
 # cache; it skips release builds, installer and lifecycle tests.
 name: test
 

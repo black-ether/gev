@@ -706,6 +706,26 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
   target persist across agent sessions; sync only committed revisions
   through git and never copy or share `target/`.
 
+### CI verification lanes: targeted Unix development vs milestone acceptance
+
+- **Invariant:** Intermediate Unix corrections are verified through
+  the scoped workflow-dispatch lane
+  `gh workflow run test.yml --ref <branch> -f scope=unix-dev`, which
+  runs the SE2a.1 Unix probes, supervision tests and targeted
+  `gev-ai` unit tests on Ubuntu, Apple Silicon macOS and Intel macOS
+  with an isolated Cargo cache, without release, installer or
+  lifecycle jobs. A milestone is accepted only with `scope=full` at
+  the exact implementation revision
+  (`gh workflow run test.yml --ref <revision> -f scope=full`), which
+  runs the complete 12-job matrix. `main` pushes and pull requests
+  keep automatic full-matrix verification; do not weaken or bypass
+  them. A `scope=unix-dev` pass is corrective evidence, not milestone
+  acceptance.
+- **Why:** Fast targeted Unix loops avoid waiting on unrelated
+  release, installer and lifecycle jobs during correction, while the
+  exact-revision full matrix remains the mandatory cross-platform
+  gate for accepted milestones.
+
 ### WSL interop is a documented limitation, not a detection bug
 
 - **Invariant:** A Windows `gev.exe` launched from WSL bash has the

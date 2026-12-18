@@ -14,6 +14,13 @@
 - Update only the task record by default; ask before modifying other documentation unless explicitly requested.
 - `MAP.md` may be consulted for navigation but must not be modified without explicit permission; report material inaccuracies instead.
 
+## Verification and CI
+
+- Unix development and verification use the persistent Linux-native WSL checkout `/home/blacketherjojo/src/gev` with its native ext4 Cargo target, never `/mnt/c`; see `docs/ENGINEERING.md` for the commands.
+- Intermediate Unix corrections use the scoped development lane: `gh workflow run test.yml --ref <branch> -f scope=unix-dev`.
+- Milestone acceptance requires `scope=full` at the exact implementation revision (`gh workflow run test.yml --ref <revision> -f scope=full`); a `scope=unix-dev` run is not milestone acceptance.
+- Preserve full main-branch and pull-request verification: `main` pushes and pull requests run the full 12-job matrix automatically; do not weaken or bypass it.
+
 ## 1. Size the request
 
 - **Small:** Clear, contained, easy to undo. Implement, test, commit and stop. No task file required.
