@@ -9,7 +9,7 @@ fn ai_open_without_a_key_opens_with_the_setup_notice() {
     // the provider switcher must stay reachable —
     // with the setup notice inside it, and sending
     // is what refuses.
-    let dir = std::env::temp_dir().join(format!("gev-ai-nokey-{}", std::process::id()));
+    let dir = gev_ai::temp::TestDir::new("gev-ai-nokey");
     let cfg_dir = dir.join(".config").join("gev");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     std::fs::write(
@@ -90,7 +90,7 @@ fn a6d_stored_provider_opens_with_the_store_notice_and_send_refuses() {
     // (nothing has ever been stored) and answers
     // with the automatic key prompt, so it no
     // longer characterizes an unavailable store.
-    let dir = std::env::temp_dir().join(format!("gev-ai-stored-{}", std::process::id()));
+    let dir = gev_ai::temp::TestDir::new("gev-ai-stored");
     let cfg_dir = dir.join(".config").join("gev");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     std::fs::write(
@@ -185,7 +185,7 @@ fn a6d_rejected_provider_is_surfaced_at_open() {
     // rejection is a notice in the panel — the
     // provider never just silently vanishes from
     // the switcher, and no method is derived for it.
-    let dir = std::env::temp_dir().join(format!("gev-ai-badauth-{}", std::process::id()));
+    let dir = gev_ai::temp::TestDir::new("gev-ai-badauth");
     let cfg_dir = dir.join(".config").join("gev");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     std::fs::write(

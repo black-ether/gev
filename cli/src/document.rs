@@ -617,31 +617,17 @@ fn structural_doc(name: &str, parts: &SnapshotParts, outline: RrgOutline) -> Sna
 
 /// The invocation-private snapshot file rrg is
 /// invoked on (contract C4): the captured bytes
-/// under a unique temp name carrying the source
-/// extension (so rrg's language detection sees
-/// the same name shape as the live file's),
+/// under a unique runtime-temp name carrying the
+/// source extension (so rrg's language detection
+/// sees the same name shape as the live file's),
 /// deleted on drop — every exit path cleans up.
-struct SnapshotTemp(PathBuf);
-
-impl Drop for SnapshotTemp {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
+/// Allocation lives under the centralized
+/// `~/.gev/tmp/gev/runtime/` purpose (or the
+/// `GEV_TMP_DIR` scratch root).
+type SnapshotTemp = gev_ai::temp::RuntimeFile;
 
 fn write_snapshot_temp(bytes: &[u8], ext: Option<&str>) -> Option<SnapshotTemp> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mut name = format!("gev-snapshot-{}-{nanos}", std::process::id());
-    if let Some(ext) = ext {
-        name.push('.');
-        name.push_str(ext);
-    }
-    let path = std::env::temp_dir().join(name);
-    std::fs::write(&path, bytes).ok()?;
-    Some(SnapshotTemp(path))
+    gev_ai::temp::RuntimeFile::create("gev-snapshot", ext, bytes).ok()
 }
 
 /// Build the `--file` document (contract C4–C7):
@@ -687,7 +673,7 @@ pub(super) fn build_file_document(path_str: &str) -> Result<SnapshotDoc, i32> {
         );
         return Ok(plain_doc(path_str, &lang, &parts));
     };
-    match run_rrg_outline(&rrg, &temp.0) {
+    match run_rrg_outline(&rrg, temp.path()) {
         RrgOutcome::Outline(outline)
             if outline.hash == parts.hash
                 && outline.total_lines == parts.lines.len() =>
@@ -711,5 +697,26 @@ pub(super) fn build_file_document(path_str: &str) -> Result<SnapshotDoc, i32> {
             );
             Ok(plain_doc(path_str, &lang, &parts))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_temp_uses_runtime_root_and_cleans_up_on_drop() {
+        let temp = write_snapshot_temp(b"fn a() {}\n", Some("rs")).expect("snapshot writes");
+        let path = temp.path().to_path_buf();
+        let root = gev_ai::temp::runtime_root();
+        assert!(path.starts_with(&root), "{path:?} not under {root:?}");
+        assert!(
+            root.ends_with(Path::new("gev").join("runtime")),
+            "runtime root belongs to gev/runtime: {root:?}"
+        );
+        assert!(path.to_string_lossy().ends_with(".rs"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"fn a() {}\n");
+        drop(temp);
+        assert!(!path.exists(), "snapshot temp file is removed on drop");
     }
 }

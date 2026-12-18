@@ -358,13 +358,7 @@ fn extension_remove_reports_cleanup_failure_after_unregistration() {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
-    let nonce = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let registry =
-        std::env::temp_dir().join(format!("gev-remove-cleanup-{}-{nonce}", std::process::id()));
-    fs::create_dir(&registry).unwrap();
+    let registry = gev_ai::temp::TestDir::new("gev-remove-cleanup");
     let registered = registry.join("example");
     fs::create_dir(&registered).unwrap();
     fs::write(registered.join("held"), b"package bytes").unwrap();

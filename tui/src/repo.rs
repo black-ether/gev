@@ -443,13 +443,8 @@ fn parse_porcelain_entry(entry: &str) -> FileGitStatus {
 mod tests {
     use super::*;
 
-    fn temp_repo(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "gev-repo-unit-{tag}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn temp_repo(tag: &str) -> gev_ai::temp::TestDir {
+        let dir = gev_ai::temp::TestDir::new(&format!("gev-repo-unit-{tag}"));
         let git = |args: &[&str]| {
             let out = Command::new("git")
                 .arg("-C")
@@ -551,12 +546,7 @@ mod tests {
 
         // A non-repository directory yields None even though the
         // process cwd (this repo) is under Git.
-        let outside = std::env::temp_dir().join(format!(
-            "gev-repo-outside-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&outside);
-        std::fs::create_dir_all(&outside).unwrap();
+        let outside = gev_ai::temp::TestDir::new("gev-repo-outside");
         std::fs::write(outside.join("f.txt"), "x\n").unwrap();
         let outside_file = outside.join("f.txt");
         let got = collect(outside_file.to_str().unwrap());
@@ -581,12 +571,7 @@ mod tests {
         assert!(meta.head.as_deref().is_some_and(|h| h.len() >= 40));
 
         // Unborn branch: branch name reported, head absent.
-        let unborn = std::env::temp_dir().join(format!(
-            "gev-repo-unborn-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&unborn);
-        std::fs::create_dir_all(&unborn).unwrap();
+        let unborn = gev_ai::temp::TestDir::new("gev-repo-unborn");
         commit(&unborn, &["init", "-q"]);
         std::fs::write(unborn.join("f.txt"), "x\n").unwrap();
         let meta = collect(unborn.join("f.txt").to_str().unwrap()).unwrap();

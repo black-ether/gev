@@ -329,12 +329,7 @@ mod tests {
 
     #[test]
     fn route_new_on_absent_path_creates_on_existing_path_opens() {
-        let dir = std::env::temp_dir().join(format!(
-            "gev-step2-route-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir creates");
+        let dir = gev_ai::temp::TestDir::new("gev-step2-route");
         let existing = dir.join("here.rs");
         std::fs::write(&existing, "fn a() {}\n").expect("temp file writes");
         let absent = dir.join("not-here.rs");

@@ -342,20 +342,12 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 // chose — not of the host temp folder's inherited
 // ACLs.
 
-struct TempDir(PathBuf);
+struct TempDir(gev_ai::temp::TestDir);
 
 impl TempDir {
     fn new(tag: &str) -> TempDir {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "gev-a6h-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(&dir)
+        let dir = gev_ai::temp::TestDir::new(&format!("gev-a6h-{tag}"));
+        gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(dir.path())
             .unwrap();
         TempDir(dir)
     }
@@ -376,11 +368,7 @@ impl TempDir {
     }
 }
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+
 
 /// Set an environment variable for a test's scope
 /// and remove it on drop (panic-safe). The names

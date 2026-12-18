@@ -97,14 +97,8 @@ fn t_in_edit_mode_types_the_letter_instead_of_switching() {
 
 /// A temp dir holding (once written) a theme file for
 /// the live-reload tests; returns (dir, theme path).
-fn theme_watch_home(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!(
-        "gev-theme-watch-{}-{}",
-        tag,
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+fn theme_watch_home(tag: &str) -> (gev_ai::temp::TestDir, std::path::PathBuf) {
+    let dir = gev_ai::temp::TestDir::new(&format!("gev-theme-watch-{tag}"));
     let path = dir.join("theme.toml");
     (dir, path)
 }
@@ -752,9 +746,7 @@ fn a6c2_permanent_state_failure_is_disclosed_and_stops_retrying() {
     // on the status line at once and is NOT
     // retried by the poll path — the transaction
     // count stays frozen across polls.
-    let dir = std::env::temp_dir().join(format!("gev-a6c2-perm-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = gev_ai::temp::TestDir::new("gev-a6c2-perm");
     let blocker = dir.join("blocker");
     std::fs::write(&blocker, "a file, not a directory").unwrap();
     let path = blocker.join("state.toml");
@@ -862,8 +854,7 @@ fn a6c2_transactions_per_user_action() {
     // that spans both classes: the strict
     // definition write, then the preference write
     // carrying the pick of the new provider.
-    let dir = std::env::temp_dir().join(format!("gev-a6c2-countfb-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = gev_ai::temp::TestDir::new("gev-a6c2-countfb");
     let cfg_dir = dir.join(".config").join("gev");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     std::fs::write(cfg_dir.join("ai.toml"), "[other]\nx = 1\n").unwrap();

@@ -6,31 +6,23 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
-
 struct TempDir {
+    guard: gev_ai::temp::TestDir,
     path: PathBuf,
 }
 
 impl TempDir {
     fn new(tag: &str) -> TempDir {
-        let n = NEXT_TEMP.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!("gev-se2a1-{tag}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&path).expect("create test temp dir");
-        TempDir { path }
+        let guard = gev_ai::temp::TestDir::new(&format!("gev-se2a1-{tag}"));
+        let path = guard.path().to_path_buf();
+        TempDir { guard, path }
     }
 
     fn path(&self) -> &Path {
+        let _ = &self.guard;
         &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
     }
 }
 

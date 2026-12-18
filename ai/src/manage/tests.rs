@@ -61,11 +61,8 @@ fn a6g_completion_generated_credential_id_slugs_and_suffixes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn test_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("gev-manage-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn test_dir(tag: &str) -> crate::temp::TestDir {
+    crate::temp::TestDir::new(&format!("gev-manage-{tag}"))
 }
 
 fn provider(name: &str, base_url: &str) -> Provider {
@@ -1771,9 +1768,9 @@ fn a6g_envelope() -> CredentialEnvelope {
 /// finding). Production enforcement is
 /// untouched: the fixture earns approval on
 /// the descriptor's merits.
-fn a6g_store_dir(tag: &str) -> PathBuf {
+fn a6g_store_dir(tag: &str) -> crate::temp::TestDir {
     let dir = test_dir(tag);
-    crate::gevcard::test_support::apply_controlled_directory_descriptor(&dir)
+    crate::gevcard::test_support::apply_controlled_directory_descriptor(dir.path())
         .unwrap();
     dir
 }

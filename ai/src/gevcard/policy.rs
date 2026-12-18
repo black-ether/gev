@@ -1297,38 +1297,26 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     // ---------- helpers ----------
 
-    struct TestDir(PathBuf);
+    struct TestDir(crate::temp::TestDir);
 
     impl TestDir {
         fn new(tag: &str) -> TestDir {
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "gev-policy-test-{}-{}-{}",
-                std::process::id(),
-                tag,
-                n
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir = crate::temp::TestDir::new(&format!("gev-policy-test-{tag}"));
+            let path = dir.path();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
-            // Windows: the host TEMP directory's
-            // inherited ACLs can carry outsider
-            // write ACEs the production directory
-            // rule rightly refuses — the gevcard
-            // TestDir discipline (E1 follow-up),
-            // adopted here now that E4's tests put
-            // a real file store in these dirs.
+            // Windows: judge the production directory rule
+            // against a deliberately controlled descriptor.
             #[cfg(windows)]
-            super::super::winacl::apply_fixture_directory_descriptor(&dir).unwrap();
+            super::super::winacl::apply_fixture_directory_descriptor(path).unwrap();
             TestDir(dir)
         }
 
@@ -1336,12 +1324,6 @@ mod tests {
             let path = self.0.join("ai.toml");
             std::fs::write(&path, text).unwrap();
             path
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 

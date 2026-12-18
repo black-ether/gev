@@ -36,14 +36,8 @@ fn loaded_for(display: &str, source: &str) -> outline::Loaded {
 /// A temp dir holding (once written) a state file
 /// for the persistence tests; returns (dir, state
 /// path).
-fn state_home(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!(
-        "gev-state-{}-{}",
-        tag,
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+fn state_home(tag: &str) -> (gev_ai::temp::TestDir, std::path::PathBuf) {
+    let dir = gev_ai::temp::TestDir::new(&format!("gev-state-{tag}"));
     let path = dir.join("state.toml");
     (dir, path)
 }
@@ -144,18 +138,47 @@ fn two_root_model() -> Model {
 
 /// A model over a REAL temp file (Step 1 entry needs a
 /// file backing: `raw` facts plus a writable path).
-/// Returns the model and the file's path (the caller
-/// cleans it up).
-fn temp_model(name: &str, source: &str) -> (Model, std::path::PathBuf) {
+/// Returns the model and an RAII fixture path whose
+/// directory is removed on drop.
+struct FixtureFile {
+    path: std::path::PathBuf,
+    _dir: gev_ai::temp::TestDir,
+}
+
+impl FixtureFile {
+    fn create(tag: &str, file_name: &str, source: &str) -> FixtureFile {
+        let dir = gev_ai::temp::TestDir::new(&format!("gev-step1-{tag}"));
+        let path = dir.join(file_name);
+        std::fs::write(&path, source).expect("temp file writes");
+        FixtureFile { path, _dir: dir }
+    }
+}
+
+impl std::ops::Deref for FixtureFile {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl AsRef<std::path::Path> for FixtureFile {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for FixtureFile {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.path.as_os_str()
+    }
+}
+
+fn temp_model(name: &str, source: &str) -> (Model, FixtureFile) {
     temp_model_ext(name, "rs", source)
 }
 
-fn temp_model_ext(name: &str, ext: &str, source: &str) -> (Model, std::path::PathBuf) {
-    let path = std::env::temp_dir().join(format!(
-        "gev-step1-{name}-{}.{ext}",
-        std::process::id()
-    ));
-    std::fs::write(&path, source).expect("temp file writes");
+fn temp_model_ext(name: &str, ext: &str, source: &str) -> (Model, FixtureFile) {
+    let path = FixtureFile::create(name, &format!("{name}.{ext}"), source);
     let display = path.to_string_lossy().into_owned();
     let profiles = rrg::tier2::LazyProfiles::new(None);
     let loaded = match outline::process_file(&display, &profiles) {
@@ -187,14 +210,8 @@ fn press_ctrl_z(m: &mut Model) {
 /// sub-directory that does not exist. Returns the model,
 /// the target path (as given on the "command line"), and
 /// the directory (the caller cleans it up).
-fn create_model(name: &str, file_name: &str) -> (Model, std::path::PathBuf, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!(
-        "gev-step2-{}-{}",
-        name,
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("temp dir creates");
+fn create_model(name: &str, file_name: &str) -> (Model, std::path::PathBuf, gev_ai::temp::TestDir) {
+    let dir = gev_ai::temp::TestDir::new(&format!("gev-step2-{name}"));
     let target = dir.join(file_name);
     assert!(!target.exists(), "create target must start absent");
     let display = target.to_string_lossy().into_owned();
@@ -630,12 +647,8 @@ fn ai_sse_events(events: &[&str]) -> String {
 /// (and the logger) resolve exactly as in use.
 /// Returns (home, log_dir); the caller holds
 /// HOME_LOCK and restores the env.
-fn ai_log_home(base_url: &str) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!(
-        "gev-ailog-{}-{}",
-        std::process::id(),
-        ailog::new_session_id()
-    ));
+fn ai_log_home(base_url: &str) -> (gev_ai::temp::TestDir, PathBuf) {
+    let dir = gev_ai::temp::TestDir::new(&format!("gev-ailog-{}", ailog::new_session_id()));
     let cfg_dir = dir.join(".config").join("gev");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     std::fs::write(
@@ -939,7 +952,7 @@ fn drag_rows(m: &mut Model, y0: u16, y1: u16) {
 /// the panel against the stub. Restores HOME and
 /// removes the dir on drop; pair with HOME_LOCK.
 struct TempAiHome {
-    dir: std::path::PathBuf,
+    dir: gev_ai::temp::TestDir,
     old_home: Option<std::ffi::OsString>,
 }
 
@@ -962,10 +975,7 @@ impl TempAiHome {
     }
 
     fn with_policy(url: &str, policy: &str) -> TempAiHome {
-        let dir = std::env::temp_dir().join(format!(
-            "gev-ai-selhome-{}",
-            std::process::id()
-        ));
+        let dir = gev_ai::temp::TestDir::new("gev-ai-selhome");
         let cfg_dir = dir.join(".config").join("gev");
         std::fs::create_dir_all(&cfg_dir).unwrap();
         std::fs::write(
@@ -997,18 +1007,13 @@ impl Drop for TempAiHome {
 /// `.config/gev/ai.toml`. Hold `HOME_LOCK` for the
 /// whole test, like every $HOME-pointing test.
 struct ConfigHome {
-    dir: std::path::PathBuf,
+    dir: gev_ai::temp::TestDir,
     old_home: Option<std::ffi::OsString>,
 }
 
 impl ConfigHome {
     fn new(tag: &str) -> ConfigHome {
-        let dir = std::env::temp_dir().join(format!(
-            "gev-a2-config-{tag}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = gev_ai::temp::TestDir::new(&format!("gev-a2-config-{tag}"));
         let old_home = std::env::var_os("HOME");
         std::env::set_var("HOME", &dir);
         ConfigHome { dir, old_home }
@@ -1269,13 +1274,8 @@ fn l4c1_git(dir: &std::path::Path, args: &[&str]) {
     );
 }
 
-fn l4c1_repo_root(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "gev-l4c1-{tag}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+fn l4c1_repo_root(tag: &str) -> gev_ai::temp::TestDir {
+    let dir = gev_ai::temp::TestDir::new(&format!("gev-l4c1-{tag}"));
     l4c1_git(&dir, &["init", "-q"]);
     l4c1_git(&dir, &["config", "user.email", "test@example.com"]);
     l4c1_git(&dir, &["config", "user.name", "Test"]);
@@ -1299,7 +1299,7 @@ fn l4c1_model_at(path: &std::path::Path) -> Model {
 
 /// A temporary repo with one committed nested source file,
 /// opened as a model with its initial metadata collected.
-fn l4c1_repo_model(tag: &str) -> (Model, std::path::PathBuf, std::path::PathBuf) {
+fn l4c1_repo_model(tag: &str) -> (Model, gev_ai::temp::TestDir, std::path::PathBuf) {
     let dir = l4c1_repo_root(tag);
     let sub = dir.join("sub");
     std::fs::create_dir_all(&sub).unwrap();

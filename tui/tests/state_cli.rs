@@ -16,11 +16,8 @@ use std::process::Command;
 /// change the output observably.
 const FIXTURE: &str = "fn alpha() {\n    a();\n}\n\nfn beta() {\n    b();\n}\n";
 
-fn temp_home(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("gev-state-cli-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_home(tag: &str) -> gev_ai::temp::TestDir {
+    gev_ai::temp::TestDir::new(&format!("gev-state-cli-{tag}"))
 }
 
 fn write_fixture(dir: &Path) -> PathBuf {

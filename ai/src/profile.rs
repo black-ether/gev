@@ -2609,7 +2609,7 @@ mod tests {
 
     #[test]
     fn c2_update_profile_writes_capabilities_through_the_transaction() {
-        let dir = std::env::temp_dir().join(format!("gev-c2-update-{}", std::process::id()));
+        let dir = crate::temp::TestDir::new("gev-c2-update");
         let pdir = dir.join("profiles");
         std::fs::create_dir_all(&pdir).unwrap();
         std::fs::write(
@@ -2701,7 +2701,7 @@ mod tests {
         assert!(!parsed.capabilities.need, "{out}");
         // Through the transaction as well: the file
         // on disk parses and carries both fields.
-        let dir = std::env::temp_dir().join(format!("gev-c2x-scalar-{}", std::process::id()));
+        let dir = crate::temp::TestDir::new("gev-c2x-scalar");
         let pdir = dir.join("profiles");
         std::fs::create_dir_all(&pdir).unwrap();
         std::fs::write(pdir.join("r.toml"), "[capabilities]\nneed = false\n").unwrap();
@@ -2729,7 +2729,7 @@ mod tests {
     // different named provider ⇒ nothing written.
     #[test]
     fn c2x_record_model_pick_with_capabilities_section() {
-        let dir = std::env::temp_dir().join(format!("gev-c2x-pick-{}", std::process::id()));
+        let dir = crate::temp::TestDir::new("gev-c2x-pick");
         let pdir = dir.join("profiles");
         std::fs::create_dir_all(&pdir).unwrap();
         // Omits provider and model.
@@ -2940,7 +2940,7 @@ mod tests {
         // together; matching provider → model alone;
         // a different named provider → nothing
         // written, run-only outcome.
-        let base = std::env::temp_dir().join(format!("gev-e2-n2-{}", std::process::id()));
+        let base = crate::temp::TestDir::new("gev-e2-n2");
         let dir = base.join("profiles");
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -3169,7 +3169,7 @@ mod tests {
 
     #[test]
     fn e1_b5_symlinked_profiles_dir_is_refused() {
-        let base = std::env::temp_dir().join(format!("gev-e1-b5-{}", std::process::id()));
+        let base = crate::temp::TestDir::new("gev-e1-b5");
         let root = base.join("root");
         let outside = base.join("outside");
         std::fs::create_dir_all(&root).unwrap();
@@ -3213,7 +3213,7 @@ mod tests {
         // not write through it, enumeration does not
         // surface its target's files. Runs in the CI
         // Windows leg.
-        let base = std::env::temp_dir().join(format!("gev-e2-b5w-{}", std::process::id()));
+        let base = crate::temp::TestDir::new("gev-e2-b5w");
         let root = base.join("root");
         let outside = base.join("outside");
         std::fs::create_dir_all(&root).unwrap();
@@ -3262,7 +3262,7 @@ mod tests {
 
     #[test]
     fn e1_b5_symlinked_profile_file_is_refused_and_removable() {
-        let base = std::env::temp_dir().join(format!("gev-e1-b5f-{}", std::process::id()));
+        let base = crate::temp::TestDir::new("gev-e1-b5f");
         let dir = base.join("profiles");
         let elsewhere = base.join("elsewhere.toml");
         std::fs::create_dir_all(&dir).unwrap();
@@ -3285,7 +3285,7 @@ mod tests {
 
     #[test]
     fn e1_enumeration_surfaces_reserved_and_builtin_files() {
-        let dir = std::env::temp_dir().join(format!("gev-e1-enum-{}", std::process::id()));
+        let dir = crate::temp::TestDir::new("gev-e1-enum");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("con.toml"), "provider = \"Alpha\"\n").unwrap();
         std::fs::write(dir.join("default.toml"), "provider = \"Alpha\"\n").unwrap();
@@ -3326,7 +3326,7 @@ mod tests {
 
     #[test]
     fn create_list_remove_round_trip() {
-        let dir = std::env::temp_dir().join(format!("gev-c1-profile-{}", std::process::id()));
+        let dir = crate::temp::TestDir::new("gev-c1-profile");
         let pdir = dir.join("profiles");
         std::fs::create_dir_all(&pdir).unwrap();
         let profile = Profile {

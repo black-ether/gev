@@ -731,9 +731,8 @@ fn mouse_drag_past_the_viewport_edge_auto_scrolls_one_row_per_event() {
 
 #[test]
 fn mouse_click_works_in_a_create_session() {
-    let path =
-        std::env::temp_dir().join(format!("gev-mouse-create-{}.rs", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let dir = gev_ai::temp::TestDir::new("gev-mouse-create");
+    let path = dir.join("create.rs");
     let display = path.to_string_lossy().into_owned();
     let mut m = Model::create_session(display, LoadedTheme::built_in(), false);
     set_viewport(&mut m, 80, 24, 0);

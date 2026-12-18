@@ -286,8 +286,7 @@ fn resolve_prefers_state_then_config_then_first_and_model_override_wins() {
 
 #[test]
 fn append_provider_appends_without_touching_existing_bytes() {
-    let dir = std::env::temp_dir().join(format!("gev-append-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::temp::TestDir::new("gev-append");
     let path = dir.join("ai.toml");
     let original = "base_url = \"https://openrouter.ai/api/v1\"\nmodel = \"m/1\"\napi_key_env = \"K\"\n";
     std::fs::write(&path, original).unwrap();
@@ -319,8 +318,7 @@ fn append_provider_appends_without_touching_existing_bytes() {
 
 #[test]
 fn append_provider_refuses_when_a_table_header_would_capture_the_entry() {
-    let dir = std::env::temp_dir().join(format!("gev-append2-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::temp::TestDir::new("gev-append2");
     let path = dir.join("ai.toml");
     std::fs::write(&path, "[other]\nx = 1\n").unwrap();
     let new = Provider::default_openrouter();
@@ -345,11 +343,8 @@ fn append_provider_refuses_when_a_table_header_would_capture_the_entry() {
 // rule (append only when the file parses and no
 // table header other than `[[providers]]` appears).
 
-fn a6a_append_dir(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("gev-a6a-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn a6a_append_dir(tag: &str) -> crate::temp::TestDir {
+    crate::temp::TestDir::new(&format!("gev-a6a-{tag}"))
 }
 
 fn a6a_provider(name: &str, base_url: &str) -> Provider {
@@ -502,8 +497,10 @@ fn append_provider_falls_back_when_the_path_is_a_directory() {
     // read as text: the same FellBack as a missing
     // file, never a panic.
     let dir = a6a_append_dir("dirpath");
+    let target = dir.join("ai.toml");
+    std::fs::create_dir(&target).unwrap();
     assert_eq!(
-        append_provider_to_config(&dir, &a6a_provider("Two", "https://two.example/v1")),
+        append_provider_to_config(&target, &a6a_provider("Two", "https://two.example/v1")),
         AppendOutcome::FellBack
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -837,13 +834,15 @@ fn append_attempt_distinguishes_ineligibility_from_failure() {
     // surface folds it into (the A6a matrix
     // pin, which still holds below).
     let dir = a6a_append_dir("distinguish");
+    let target = dir.join("ai.toml");
+    std::fs::create_dir(&target).unwrap();
     let new = a6a_provider("Two", "https://two.example/v1");
-    match try_append_provider_to_config(&dir, &new) {
+    match try_append_provider_to_config(&target, &new) {
         AppendAttempt::Failed(AppendFailure::ReadFailed(_)) => {}
         other => panic!("a directory is a read failure, got {other:?}"),
     }
     assert_eq!(
-        append_provider_to_config(&dir, &new),
+        append_provider_to_config(&target, &new),
         AppendOutcome::FellBack,
         "the two-verdict surface folds the failure as it always has"
     );

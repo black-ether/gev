@@ -35,12 +35,8 @@ impl ai::CredentialStore for E1CountingStore {
 /// E1CountingStore's envelope), for the E1 logger
 /// tests. Returns the home dir; the caller holds
 /// HOME_LOCK and restores the env.
-fn e1_log_home() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "gev-e1log-{}-{}",
-        std::process::id(),
-        ailog::new_session_id()
-    ));
+fn e1_log_home() -> gev_ai::temp::TestDir {
+    let dir = gev_ai::temp::TestDir::new(&format!("gev-e1log-{}", ailog::new_session_id()));
     let cfg_dir = dir.join(".config").join("gev");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     std::fs::write(

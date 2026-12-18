@@ -165,28 +165,18 @@ fn scrub_proxy_env() {
     });
 }
 
-struct TempDir(PathBuf);
+#[allow(dead_code)] // second field is the RAII cleanup guard
+struct TempDir(PathBuf, Option<gev_ai::temp::TestDir>);
 
 impl TempDir {
     fn new(tag: &str) -> TempDir {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "gev-e4-real-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        // The staging directory goes under the
-        // controlled fixture descriptor (the
-        // test-support surface) on every
-        // platform, so the file store staged in
-        // it is judged on a descriptor the test
-        // chose.
-        gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(&dir)
+        let dir = gev_ai::temp::TestDir::new(&format!("gev-e4-real-{tag}"));
+        // The staging directory goes under the controlled fixture
+        // descriptor (the test-support surface) on every platform.
+        gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(dir.path())
             .unwrap();
-        TempDir(dir)
+        let path = dir.path().to_path_buf();
+        TempDir(path, Some(dir))
     }
 
     /// A staging directory under the CURRENT
@@ -214,7 +204,7 @@ impl TempDir {
         std::fs::create_dir_all(&dir).unwrap();
         gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(&dir)
             .unwrap();
-        TempDir(dir)
+        TempDir(dir, None)
     }
 }
 

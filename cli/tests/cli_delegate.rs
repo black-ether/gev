@@ -88,37 +88,54 @@ fn exe_name(stem: &str) -> String {
     format!("{stem}{}", std::env::consts::EXE_SUFFIX)
 }
 
-/// The fake companion binary, compiled once for
-/// the whole test process and copied wherever a
-/// layout needs a gev-editor.
-fn fake_editor_master() -> &'static Path {
-    static MASTER: OnceLock<PathBuf> = OnceLock::new();
-    MASTER.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!(
-            "gev-a8c-fake-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("fake_editor.rs");
-        std::fs::write(&source, FAKE_SOURCE).unwrap();
-        let out = dir.join(exe_name("fake-editor"));
-        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
-        let status = Command::new(rustc)
-            .args(["--edition", "2021", "-O"])
-            .arg(&source)
-            .arg("-o")
-            .arg(&out)
-            .status()
-            .expect("rustc runs to build the fake companion");
-        assert!(status.success(), "the fake companion compiles");
-        out
-    })
+/// The fake companion binary, compiled under the owned
+/// fixture root and kept only while a layout needs to copy it.
+struct MasterFixture {
+    path: PathBuf,
+    _dir: gev_ai::temp::TestDir,
+}
+
+impl std::ops::Deref for MasterFixture {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn fake_editor_master() -> Arc<MasterFixture> {
+    static MASTER: OnceLock<Mutex<std::sync::Weak<MasterFixture>>> = OnceLock::new();
+    let slot = MASTER.get_or_init(|| Mutex::new(std::sync::Weak::new()));
+    let mut slot = slot.lock().unwrap();
+    if let Some(existing) = slot.upgrade() {
+        return existing;
+    }
+    let guard = gev_ai::temp::TestDir::new("gev-a8c-fake");
+    let dir = guard.path().to_path_buf();
+    let source = dir.join("fake_editor.rs");
+    std::fs::write(&source, FAKE_SOURCE).unwrap();
+    let out = dir.join(exe_name("fake-editor"));
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let status = Command::new(rustc)
+        .args(["--edition", "2021", "-O"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&out)
+        .status()
+        .expect("rustc runs to build the fake companion");
+    assert!(status.success(), "the fake companion compiles");
+    let master = Arc::new(MasterFixture {
+        path: out,
+        _dir: guard,
+    });
+    *slot = Arc::downgrade(&master);
+    master
 }
 
 // ---- The layout ----------------------------------
 
 struct Layout {
     root: PathBuf,
+    _guard: gev_ai::temp::TestDir,
     bin: PathBuf,
     path_dir: PathBuf,
     empty_dir: PathBuf,
@@ -129,15 +146,12 @@ impl Layout {
     /// real `gev` binary. Nothing else is planted:
     /// each test decides where the companion is.
     fn new(tag: &str) -> Layout {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let temp = std::env::temp_dir();
-        // Darwin's /var and /tmp aliases would fail the registry's link checks.
-        #[cfg(target_os = "macos")]
-        let temp = temp.canonicalize().unwrap();
-        let root = temp.join(format!("gev-a8c-{tag}-{}-{nanos}", std::process::id()));
+        let guard = gev_ai::temp::TestDir::new(&format!("gev-a8c-{tag}"));
+        // Preserve the canonical path shape the registry's link checks expect.
+        let root = guard
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| guard.path().to_path_buf());
         let bin = root.join("bin");
         let path_dir = root.join("on-path");
         let empty_dir = root.join("empty");
@@ -148,6 +162,7 @@ impl Layout {
             .expect("the gev binary copies into the layout");
         Layout {
             root,
+            _guard: guard,
             bin,
             path_dir,
             empty_dir,
@@ -174,7 +189,7 @@ impl Layout {
                 .as_str()
                 .unwrap(),
         );
-        std::fs::copy(fake_editor_master(), &binary).unwrap();
+        std::fs::copy(&**fake_editor_master(), &binary).unwrap();
         if inherit {
             std::fs::write(installation.join(".inherit-environment"), "inherit\n").unwrap();
         }
@@ -184,14 +199,14 @@ impl Layout {
     /// Place a decoy beside the gev copy.
     fn plant_sibling(&self) -> PathBuf {
         let target = self.bin.join(exe_name("gev-editor"));
-        std::fs::copy(fake_editor_master(), &target).unwrap();
+        std::fs::copy(&**fake_editor_master(), &target).unwrap();
         target
     }
 
     /// Place a decoy on PATH.
     fn plant_on_path(&self) -> PathBuf {
         let target = self.path_dir.join(exe_name("gev-editor"));
-        std::fs::copy(fake_editor_master(), &target).unwrap();
+        std::fs::copy(&**fake_editor_master(), &target).unwrap();
         target
     }
 
@@ -366,7 +381,7 @@ mod extension_tests {
         std::fs::create_dir_all(package.join("bin")).unwrap();
         std::fs::create_dir_all(package.join("data")).unwrap();
         std::fs::copy(
-            fake_editor_master(),
+            &**fake_editor_master(),
             package.join("bin").join(exe_name("fixture")),
         )
         .unwrap();

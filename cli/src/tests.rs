@@ -85,10 +85,8 @@ fn logger_creation_failure_resolves_no_credentials() {
     });
     let mut session = stored_session(store);
     // Uncreatable: a regular file as the log path's parent.
-    let blocker = std::env::temp_dir().join(format!(
-        "gev-cli-log-blocker-{}",
-        std::process::id()
-    ));
+    let guard = gev_ai::temp::TestDir::new("gev-cli-log-blocker");
+    let blocker = guard.join("blocker");
     std::fs::write(&blocker, b"not a directory").unwrap();
     let logging = LogSetting::Directory {
         path: blocker.join("logs"),
@@ -115,13 +113,9 @@ fn logger_creation_success_resolves_once_and_redacts() {
         reads: reads.clone(),
     });
     let mut session = stored_session(store);
-    let base = std::env::temp_dir().join(format!(
-        "gev-cli-log-ok-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = gev_ai::temp::TestDir::new("gev-cli-log-ok");
     let logging = LogSetting::Directory {
-        path: base.clone(),
+        path: base.path().to_path_buf(),
         label: base.display().to_string(),
     };
     let note = attach_cli_logger(&mut session, &logging);
@@ -1194,15 +1188,7 @@ fn c1_resolve_selection_named_profile_is_a_closed_regime() {
     let mut slice = gev_ai::aistate::AiSlice::default();
     slice.provider = Some("Beta".to_string());
     slice.set_model("Alpha", "legacy-override");
-    let dir = std::env::temp_dir().join(format!(
-        "gev-c1-resolve-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = gev_ai::temp::TestDir::new("gev-c1-resolve");
     std::fs::write(
         dir.join("research.toml"),
         "provider = \"Alpha\"\n",
@@ -1360,17 +1346,8 @@ fn config_is_gone_and_model_shapes_route_as_usage_errors() {
 
 // ---- Optional rrg discovery ------------------
 
-fn scratch_dir(tag: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "gev-rrg-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn scratch_dir(tag: &str) -> gev_ai::temp::TestDir {
+    gev_ai::temp::TestDir::new(&format!("gev-rrg-{tag}"))
 }
 
 fn plant_rrg(dir: &Path) -> PathBuf {
@@ -1591,19 +1568,12 @@ impl Prompt for ScriptedPrompt {
 }
 
 struct FlowHome {
-    root: PathBuf,
+    root: gev_ai::temp::TestDir,
 }
 
 impl FlowHome {
     fn new(tag: &str) -> FlowHome {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "gev-a8b-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
+        let root = gev_ai::temp::TestDir::new(&format!("gev-a8b-{tag}"));
         let cfg = root.join(".config").join("gev");
         std::fs::create_dir_all(&cfg).unwrap();
         gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(&cfg)

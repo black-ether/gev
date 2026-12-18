@@ -3,9 +3,9 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-struct Temp(PathBuf);
+#[allow(dead_code)] // second field is the RAII cleanup guard
+struct Temp(PathBuf, gev_ai::temp::TestDir);
 
 impl Drop for Temp {
     fn drop(&mut self) {
@@ -15,16 +15,12 @@ impl Drop for Temp {
 
 #[test]
 fn independent_executable_recovers_a_prepared_journal_without_gev() {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let home = Temp(
-        std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("gev-recovery-test-{}-{nonce}", std::process::id())),
-    );
+    let guard = gev_ai::temp::TestDir::new("gev-recovery-test");
+    let path = guard
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| guard.path().to_path_buf());
+    let home = Temp(path, guard);
     let root = home.0.join("install");
     let config = home.0.join(".config/gev");
     let registry = config.join("extensions");

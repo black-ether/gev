@@ -3500,12 +3500,7 @@ mod tests {
         // Deterministic seam for the resolve→dispatch window: resolve
         // against a temp config root, change the configuration on
         // disk, and the recheck must refuse; unchanged, it must pass.
-        let root = std::env::temp_dir().join(format!(
-            "gev-daemon-fresh-{}-{}",
-            std::process::id(),
-            new_session_id()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = gev_ai::temp::TestDir::new("gev-daemon-fresh");
         let write = |model: &str| {
             std::fs::write(
                 root.join("ai.toml"),
@@ -3539,11 +3534,7 @@ mod tests {
         // Deterministic seam for the resolve->dispatch window under a
         // named profile: equal effective defaults pass, then a
         // capability-only edit refuses before anything is sent.
-        let root = std::env::temp_dir().join(format!(
-            "gev-daemon-se1f-fresh-{}-{}",
-            std::process::id(),
-            new_session_id()
-        ));
+        let root = gev_ai::temp::TestDir::new("gev-daemon-se1f-fresh");
         std::fs::create_dir_all(root.join("profiles")).unwrap();
         std::fs::write(
             root.join("ai.toml"),

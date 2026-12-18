@@ -159,20 +159,13 @@ impl Drop for Stub {
 }
 
 struct TempHome {
-    root: PathBuf,
+    root: gev_ai::temp::TestDir,
     home: PathBuf,
 }
 
 impl TempHome {
     fn new(tag: &str) -> TempHome {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "gev-a8b-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
+        let root = gev_ai::temp::TestDir::new(&format!("gev-a8b-{tag}"));
         let home = root.join("home");
         let cfg = home.join(".config").join("gev");
         std::fs::create_dir_all(&cfg).unwrap();

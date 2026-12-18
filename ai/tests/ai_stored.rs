@@ -174,37 +174,16 @@ fn reply(parts: &[&str], usage: (u64, u64)) -> String {
 
 // ---- Temp dirs --------------------------------------
 
-struct TempDir(PathBuf);
+struct TempDir(gev_ai::temp::TestDir);
 
 impl TempDir {
     fn new(tag: &str) -> TempDir {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "gev-e4-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        // The file store judges its directory's
-        // posture: put the staging directory under
-        // the controlled fixture descriptor (the
-        // test-support surface) on every platform,
-        // so the judgment is of a descriptor the
-        // test chose — on Unix the 0o755 fixture
-        // mode, on Windows the intended directory
-        // descriptor — not of whatever the host's
-        // temp folder bequeathed it.
-        gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(&dir)
+        let dir = gev_ai::temp::TestDir::new(&format!("gev-e4-{tag}"));
+        // The file store judges its directory's posture: apply
+        // the controlled fixture descriptor on every platform.
+        gev_ai::gevcard::test_support::apply_controlled_directory_descriptor(dir.path())
             .unwrap();
         TempDir(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

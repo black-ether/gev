@@ -42,12 +42,45 @@ struct TempDir {
     path: PathBuf,
 }
 
+fn tests_root() -> PathBuf {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    let tmp = var("GEV_TMP_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = var("HOME").map(PathBuf::from).or_else(|| {
+                var("USERPROFILE").map(PathBuf::from).or_else(|| {
+                    match (var("HOMEDRIVE"), var("HOMEPATH")) {
+                        (Some(drive), Some(path)) => {
+                            let mut joined = drive;
+                            joined.push(path);
+                            Some(PathBuf::from(joined))
+                        }
+                        _ => None,
+                    }
+                })
+            });
+            home.map(|h| h.join(".gev").join("tmp"))
+                .unwrap_or_else(|| std::env::temp_dir().join("gev-tmp"))
+        });
+    tmp.join("gev").join("tests")
+}
+
 impl TempDir {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir()
-            .join(format!("rrg-it-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let root = tests_root();
+        fs::create_dir_all(&root).unwrap();
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = root.join(format!(
+            "rrg-it-{name}-{}-{nanos}-{n}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).unwrap();
         TempDir { path }
     }
 

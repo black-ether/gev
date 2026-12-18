@@ -198,7 +198,7 @@ impl Drop for Stub {
 // ---- Temp config home ----------------------------
 
 struct TempHome {
-    root: PathBuf,
+    root: gev_ai::temp::TestDir,
     home: PathBuf,
 }
 
@@ -211,14 +211,7 @@ impl TempHome {
     }
 
     fn new_without_credentials(tag: &str) -> TempHome {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "gev-a8f-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
+        let root = gev_ai::temp::TestDir::new(&format!("gev-a8f-{tag}"));
         let home = root.join("home");
         let cfg = home.join(".config").join("gev");
         std::fs::create_dir_all(&cfg).unwrap();
@@ -421,7 +414,7 @@ fn exe_name(stem: &str) -> String {
 }
 
 struct Layout {
-    root: PathBuf,
+    root: gev_ai::temp::TestDir,
     bin: PathBuf,
     path_dir: PathBuf,
     empty_dir: PathBuf,
@@ -429,14 +422,7 @@ struct Layout {
 
 impl Layout {
     fn new(tag: &str) -> Layout {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "gev-a8f-layout-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
+        let root = gev_ai::temp::TestDir::new(&format!("gev-a8f-layout-{tag}"));
         let bin = root.join("bin");
         let path_dir = root.join("on-path");
         let empty_dir = root.join("empty");
@@ -459,7 +445,7 @@ impl Layout {
 
     /// Plant the fake rrg beside the gev copy.
     fn plant_rrg_sibling(&self) {
-        std::fs::copy(fake_rrg_master(), self.bin.join(exe_name("rrg"))).unwrap();
+        std::fs::copy(&**fake_rrg_master(), self.bin.join(exe_name("rrg"))).unwrap();
     }
 }
 
@@ -607,28 +593,45 @@ fn main() {
 }
 "#;
 
-fn fake_rrg_master() -> &'static Path {
-    static MASTER: OnceLock<PathBuf> = OnceLock::new();
-    MASTER.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!(
-            "gev-a8f-fake-rrg-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("fake_rrg.rs");
-        std::fs::write(&source, FAKE_RRG_SOURCE).unwrap();
-        let out = dir.join(exe_name("fake-rrg"));
-        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
-        let status = Command::new(rustc)
-            .args(["--edition", "2021", "-O"])
-            .arg(&source)
-            .arg("-o")
-            .arg(&out)
-            .status()
-            .expect("rustc runs to build the fake rrg");
-        assert!(status.success(), "the fake rrg compiles");
-        out
-    })
+struct MasterFixture {
+    path: PathBuf,
+    _dir: gev_ai::temp::TestDir,
+}
+
+impl std::ops::Deref for MasterFixture {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn fake_rrg_master() -> Arc<MasterFixture> {
+    static MASTER: OnceLock<Mutex<std::sync::Weak<MasterFixture>>> = OnceLock::new();
+    let slot = MASTER.get_or_init(|| Mutex::new(std::sync::Weak::new()));
+    let mut slot = slot.lock().unwrap();
+    if let Some(existing) = slot.upgrade() {
+        return existing;
+    }
+    let guard = gev_ai::temp::TestDir::new("gev-a8f-fake-rrg");
+    let dir = guard.path().to_path_buf();
+    let source = dir.join("fake_rrg.rs");
+    std::fs::write(&source, FAKE_RRG_SOURCE).unwrap();
+    let out = dir.join(exe_name("fake-rrg"));
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let status = Command::new(rustc)
+        .args(["--edition", "2021", "-O"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&out)
+        .status()
+        .expect("rustc runs to build the fake rrg");
+    assert!(status.success(), "the fake rrg compiles");
+    let master = Arc::new(MasterFixture {
+        path: out,
+        _dir: guard,
+    });
+    *slot = Arc::downgrade(&master);
+    master
 }
 
 /// FNV-1a (rrg's `fnv1a_hex` shape), for asserting

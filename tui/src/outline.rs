@@ -252,10 +252,8 @@ mod tests {
         // own hash — the two are computed by the same
         // function over the same bytes, so the save path's
         // changed-on-disk guard can compare them directly.
-        let path = std::env::temp_dir().join(format!(
-            "gev-rawfile-test-{}.rs",
-            std::process::id()
-        ));
+        let dir = gev_ai::temp::TestDir::new("gev-rawfile-test");
+        let path = dir.join("raw.rs");
         std::fs::write(&path, "fn a() {\r\n    x();\n}\r\n").expect("temp file writes");
         let display = path.to_string_lossy().into_owned();
         let profiles = rrg::tier2::LazyProfiles::new(None);

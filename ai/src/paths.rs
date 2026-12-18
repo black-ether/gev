@@ -168,6 +168,60 @@ pub fn sessions_dir_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathB
     data_dir_with(get).map(|dir| dir.join("sessions"))
 }
 
+/// The environment variable that overrides the temporary
+/// artifact root for CI or other isolated scratch runs.
+/// When set and non-empty it takes the place of
+/// `<home>/.gev/tmp`; the owner/purpose layout below is
+/// still applied beneath it, so ownership boundaries never
+/// change.
+pub const TMP_DIR_ENV: &str = "GEV_TMP_DIR";
+
+/// Temporary-artifact ownership convention:
+/// `<tmp root>/<owner>/<purpose>/<artifact>`, where
+/// `<tmp root>` is `GEV_TMP_DIR` when set and non-empty,
+/// else `<home>/.gev/tmp`. gev owns only the `gev` subtree;
+/// its two declared purposes are `tests` (test fixtures)
+/// and `runtime` (short-lived runtime artifacts). A future
+/// cleanup may remove only entries beneath a known owner and
+/// purpose, never the shared tmp root, another owner's
+/// subtree, or the persistent configuration/recording trees.
+pub const TMP_OWNER: &str = "gev";
+pub const TMP_TESTS: &str = "tests";
+pub const TMP_RUNTIME: &str = "runtime";
+
+/// The shared temporary-artifact root: `GEV_TMP_DIR` when
+/// set and non-empty, else `<home>/.gev/tmp` under the same
+/// home chain as every other gev path. Resolution creates
+/// nothing.
+pub fn tmp_root_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if let Some(dir) = get(TMP_DIR_ENV).filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    data_dir_with(get).map(|dir| dir.join("tmp"))
+}
+
+/// A purpose directory under the shared ownership layout:
+/// `<tmp root>/<owner>/<purpose>`. The owner name is a
+/// single path component and scopes future cleanup.
+pub fn owned_tmp_dir_with(
+    get: &dyn Fn(&str) -> Option<OsString>,
+    owner: &str,
+    purpose: &str,
+) -> Option<PathBuf> {
+    tmp_root_with(get).map(|root| root.join(owner).join(purpose))
+}
+
+/// The isolated test-fixture root: `<tmp root>/gev/tests`.
+pub fn tests_tmp_dir_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    owned_tmp_dir_with(get, TMP_OWNER, TMP_TESTS)
+}
+
+/// The short-lived runtime-artifact root:
+/// `<tmp root>/gev/runtime`.
+pub fn runtime_tmp_dir_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    owned_tmp_dir_with(get, TMP_OWNER, TMP_RUNTIME)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,5 +287,54 @@ mod tests {
             Some(PathBuf::from(r"C:\Users\tester").join(".gev").join("sessions"))
         );
         assert_eq!(sessions_dir_with(&fake_env(&[])), None);
+    }
+
+    #[test]
+    fn tmp_roots_follow_home_and_owner_purpose_layout() {
+        let get = fake_env(&[
+            ("HOME", "/home/tester"),
+            ("GEV_CONFIG_DIR", "/srv/gev-dev/config"),
+        ]);
+        assert_eq!(
+            tmp_root_with(&get),
+            Some(PathBuf::from("/home/tester/.gev/tmp"))
+        );
+        assert_eq!(
+            tests_tmp_dir_with(&get),
+            Some(PathBuf::from("/home/tester/.gev/tmp/gev/tests"))
+        );
+        assert_eq!(
+            runtime_tmp_dir_with(&get),
+            Some(PathBuf::from("/home/tester/.gev/tmp/gev/runtime"))
+        );
+        assert_eq!(
+            owned_tmp_dir_with(&get, "other", "work"),
+            Some(PathBuf::from("/home/tester/.gev/tmp/other/work"))
+        );
+    }
+
+    #[test]
+    fn tmp_root_env_override_is_isolated_and_keeps_layout() {
+        let get = fake_env(&[
+            ("HOME", "/home/tester"),
+            ("GEV_TMP_DIR", "/srv/gev-scratch"),
+        ]);
+        assert_eq!(tmp_root_with(&get), Some(PathBuf::from("/srv/gev-scratch")));
+        assert_eq!(
+            tests_tmp_dir_with(&get),
+            Some(PathBuf::from("/srv/gev-scratch/gev/tests"))
+        );
+        assert_eq!(
+            runtime_tmp_dir_with(&get),
+            Some(PathBuf::from("/srv/gev-scratch/gev/runtime"))
+        );
+        // Empty override falls back to the home chain.
+        let blank = fake_env(&[("HOME", "/home/tester"), ("GEV_TMP_DIR", "")]);
+        assert_eq!(
+            tests_tmp_dir_with(&blank),
+            Some(PathBuf::from("/home/tester/.gev/tmp/gev/tests"))
+        );
+        // No home and no override resolves nothing.
+        assert_eq!(tests_tmp_dir_with(&fake_env(&[])), None);
     }
 }

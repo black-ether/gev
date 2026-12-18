@@ -1821,7 +1821,7 @@ mod tests {
         // fingerprints the layer-1 prompt — the prompt
         // text itself is never duplicated into
         // turn_start.
-        let (logger, dir) = temp_logger(None);
+        let (logger, dir, _guard) = temp_logger(None);
         let mut cfg = crate::client::AiConfig::default();
         cfg.profile_name = "research".to_string();
         cfg.provider_name = "Alpha".to_string();
@@ -1862,7 +1862,6 @@ mod tests {
             !start.to_string().contains("secret sauce"),
             "the prompt text is not duplicated: {start}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1894,11 +1893,7 @@ mod tests {
 
     #[test]
     fn bootstrap_logger_writes_session_start_and_scrubs_secrets() {
-        let base = std::env::temp_dir().join(format!(
-            "gev-bootstrap-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::temp::TestDir::new("gev-bootstrap-test");
         let logger = bootstrap_logger(&base, "bootstrap-test-session", || {
             let record = session_start_record(
                 &crate::client::AiConfig::default(),
@@ -1927,17 +1922,14 @@ mod tests {
         assert!(!events.contains("sk-test-secret"), "secret leaked: {events}");
         assert!(events.contains("[redacted]"), "redaction marked: {events}");
         drop(logger);
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn bootstrap_logger_never_invokes_produce_when_creation_fails() {
         // An uncreatable base: a regular file standing
         // where a parent directory would have to be.
-        let file = std::env::temp_dir().join(format!(
-            "gev-bootstrap-blocker-{}",
-            std::process::id()
-        ));
+        let dir = crate::temp::TestDir::new("gev-bootstrap-blocker");
+        let file = dir.join("blocker");
         std::fs::write(&file, b"not a directory").expect("blocker file written");
         let base = file.join("logs");
         let invoked = std::cell::Cell::new(false);
@@ -2064,11 +2056,8 @@ mod tests {
 
     #[test]
     fn resolution_and_off_do_not_create_directories() {
-        let root = std::env::temp_dir().join(format!(
-            "gev-ailog-resolve-{}-{}",
-            std::process::id(),
-            new_session_id()
-        ));
+        let guard = crate::temp::TestDir::new("gev-ailog-resolve");
+        let root = guard.join("home");
         let home_text = root.display().to_string();
         let env = fake_log_env(&[("HOME", &home_text)]);
         assert_eq!(
@@ -2086,15 +2075,12 @@ mod tests {
 
     #[test]
     fn concurrent_sessions_are_isolated_under_one_base() {
-        let base = std::env::temp_dir().join(format!(
-            "gev-ailog-concurrent-{}-{}",
-            std::process::id(),
-            new_session_id()
-        ));
+        let base = crate::temp::TestDir::new("gev-ailog-concurrent");
+        let base_path = base.path().to_path_buf();
         let barrier = Arc::new(std::sync::Barrier::new(4));
         let mut threads = Vec::new();
         for i in 0..4 {
-            let base = base.clone();
+            let base = base_path.clone();
             let barrier = barrier.clone();
             threads.push(std::thread::spawn(move || {
                 let session_id = format!("concurrent-session-{i}");
@@ -2138,18 +2124,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    fn temp_logger(secret: Option<&str>) -> (Arc<AiLogger>, PathBuf) {
-        let base = std::env::temp_dir().join(format!(
-            "gev-ailog-test-{}-{}",
-            std::process::id(),
-            new_session_id()
-        ));
-        let logger = AiLogger::create(&base).expect("logger created");
+    fn temp_logger(secret: Option<&str>) -> (Arc<AiLogger>, PathBuf, crate::temp::TestDir) {
+        let base = crate::temp::TestDir::new("gev-ailog-test");
+        let logger = AiLogger::create(base.path()).expect("logger created");
         if let Some(s) = secret {
             logger.add_secret(Some(s));
         }
         let dir = logger.session_dir().to_path_buf();
-        (logger, dir)
+        (logger, dir, base)
     }
 
     fn read_events(dir: &Path) -> Vec<serde_json::Value> {
@@ -2162,7 +2144,7 @@ mod tests {
     #[test]
     fn events_and_payloads_are_written_and_scrubbed() {
         let secret = "sk-test-1234567890";
-        let (logger, dir) = temp_logger(Some(secret));
+        let (logger, dir, _guard) = temp_logger(Some(secret));
         logger.session_start(serde_json::json!({"provider": "stub"}));
         let target = TargetInfo {
             kind: "section",
@@ -2241,12 +2223,11 @@ mod tests {
         assert!(!all.contains(secret), "events scrubbed");
         assert!(!sidecar.contains(secret), "payload scrubbed");
         assert_eq!(logger.log_errors(), 0);
-        std::fs::remove_dir_all(dir.parent().unwrap()).ok();
     }
 
     #[test]
     fn cancelled_request_sequence_records_the_partial() {
-        let (logger, dir) = temp_logger(None);
+        let (logger, dir, _guard) = temp_logger(None);
         let target = TargetInfo {
             kind: "gap",
             ranges: vec![(5, 9)],
@@ -2281,13 +2262,12 @@ mod tests {
                 .unwrap();
         assert_eq!(resp["partial"], true);
         assert_eq!(resp["content"], "half an ans");
-        std::fs::remove_dir_all(dir.parent().unwrap()).ok();
     }
 
     #[test]
     fn redaction_is_explicitly_marked() {
         let secret = "sk-test-1234567890";
-        let (logger, dir) = temp_logger(Some(secret));
+        let (logger, dir, _guard) = temp_logger(Some(secret));
         let target = TargetInfo {
             kind: "section",
             ranges: vec![(1, 3)],
@@ -2364,7 +2344,6 @@ mod tests {
             assert!(e.get("redacted").is_none(), "unmarked: {e}");
             assert!(e.get("redactions").is_none(), "uncounted: {e}");
         }
-        std::fs::remove_dir_all(dir.parent().unwrap()).ok();
     }
 
     #[test]
@@ -2373,7 +2352,7 @@ mod tests {
         // every event must be exactly what the logger
         // wrote before marking existed — no `redacted`,
         // no `redactions`, anywhere.
-        let (logger, dir) = temp_logger(Some("sk-never-appears"));
+        let (logger, dir, _guard) = temp_logger(Some("sk-never-appears"));
         let target = TargetInfo {
             kind: "section",
             ranges: vec![(1, 3)],
@@ -2407,12 +2386,11 @@ mod tests {
             assert!(e.get("redacted").is_none(), "no payload mark: {e}");
             assert!(e.get("redactions").is_none(), "no line count: {e}");
         }
-        std::fs::remove_dir_all(dir.parent().unwrap()).ok();
     }
 
     #[test]
     fn late_request_end_amends_the_finalized_turn() {
-        let (logger, dir) = temp_logger(None);
+        let (logger, dir, _guard) = temp_logger(None);
         let target = TargetInfo {
             kind: "section",
             ranges: vec![(1, 3)],
@@ -2483,12 +2461,11 @@ mod tests {
         assert_eq!(end["requests"], 2);
         assert_eq!(end["usage"]["input_tokens"], 30);
         assert_eq!(end["usage"]["output_tokens"], 10);
-        std::fs::remove_dir_all(dir.parent().unwrap()).ok();
     }
 
     #[test]
     fn repository_update_is_additive_seeded_and_deduplicated() {
-        let (logger, dir) = temp_logger(None);
+        let (logger, dir, _guard) = temp_logger(None);
         let repo = serde_json::json!({
             "working_dir": "/tmp/r",
             "root": "/tmp/r",
@@ -2543,12 +2520,11 @@ mod tests {
         for event in &events {
             assert_eq!(event["session_id"], logger.session_id());
         }
-        std::fs::remove_dir_all(dir.parent().unwrap()).ok();
     }
 
     #[test]
     fn late_retrieval_amends_the_finalized_turn() {
-        let (logger, dir) = temp_logger(None);
+        let (logger, dir, _guard) = temp_logger(None);
         let target = TargetInfo {
             kind: "section",
             ranges: vec![(1, 3)],
@@ -2613,13 +2589,12 @@ mod tests {
         let end = &events[6];
         assert_eq!(end["requests"], 1);
         assert_eq!(end["need_rounds"], 1);
-        std::fs::remove_dir_all(dir.parent().unwrap()).ok();
     }
 
     #[test]
     fn execution_records_scrub_json_escapable_secrets_structurally() {
         let secret = "SECRET\"QUOTE\\SLASH\nNEWLINE\tTAB";
-        let (logger, dir) = temp_logger(Some(secret));
+        let (logger, dir, _guard) = temp_logger(Some(secret));
         logger.execution_start(ExecutionStartRecord {
             turn_id: 1,
             execution_id: 1,
@@ -2674,7 +2649,6 @@ mod tests {
             "escaped secret in payload: {sidecar}"
         );
         assert!(sidecar.contains("[redacted]"), "{sidecar}");
-        std::fs::remove_dir_all(dir.parent().unwrap()).ok();
     }
 
     #[test]
@@ -2683,7 +2657,7 @@ mod tests {
         // empty values are the only ignored input. Structural JSON
         // (kinds, field names, numbers, booleans) is never rewritten.
         for secret in ["", "z", "qz", "wqz", "vwqz"] {
-            let (logger, dir) = temp_logger(Some(secret));
+            let (logger, dir, _guard) = temp_logger(Some(secret));
             logger.session_start(serde_json::json!({"host": "short"}));
             let command = if secret.is_empty() {
                 "echo hello".to_string()
@@ -2725,8 +2699,7 @@ mod tests {
                 );
                 assert!(command.contains("[redacted]"), "{command}");
             }
-            std::fs::remove_dir_all(dir.parent().unwrap()).ok();
-        }
+            }
     }
 
     #[test]
@@ -2735,7 +2708,7 @@ mod tests {
         // not corrupt the payload: the JSON stays valid and structural
         // metadata is preserved.
         for secret in ["true", "false", "null", "1234", "model", "content"] {
-            let (logger, dir) = temp_logger(Some(secret));
+            let (logger, dir, _guard) = temp_logger(Some(secret));
             let body = serde_json::json!({
                 "model": "stub/model",
                 "messages": [{"role": "user", "content": "hello"}],
@@ -2766,10 +2739,9 @@ mod tests {
             for line in event_lines.lines().filter(|l| !l.trim().is_empty()) {
                 serde_json::from_str::<serde_json::Value>(line).expect("valid event line");
             }
-            std::fs::remove_dir_all(dir.parent().unwrap()).ok();
-        }
+            }
         // A \u-escaped secret decodes before structural scrubbing.
-        let (logger, dir) = temp_logger(Some("SECRET_TOKEN_99"));
+        let (logger, dir, _guard) = temp_logger(Some("SECRET_TOKEN_99"));
         logger.request_start(
             1,
             1,
@@ -2781,9 +2753,8 @@ mod tests {
         let sidecar = std::fs::read_to_string(dir.join("payloads/t1-r1-request.json")).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&sidecar).unwrap();
         assert_eq!(parsed["content"], "[redacted]");
-        std::fs::remove_dir_all(dir.parent().unwrap()).ok();
         // Plain-text retrieval sidecar uses the text-redaction path.
-        let (logger, dir) = temp_logger(Some("PLAIN_SECRET_X"));
+        let (logger, dir, _guard) = temp_logger(Some("PLAIN_SECRET_X"));
         logger.retrieval(
             1,
             1,
@@ -2798,7 +2769,6 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("payloads/t1-ret1-result.txt")).unwrap();
         assert!(!text.contains("PLAIN_SECRET_X"), "{text}");
         assert!(text.contains("[redacted]"), "{text}");
-        std::fs::remove_dir_all(dir.parent().unwrap()).ok();
     }
 
     fn run_streaming(secrets: &[String], chunks: &[&str]) -> (String, usize) {
@@ -2899,7 +2869,7 @@ mod tests {
                 format!("{{\"k\": \"{secret}\"}}"),
             ];
             for (i, payload) in payloads.iter().enumerate() {
-                let (logger, dir) = temp_logger(Some(secret));
+                let (logger, dir, _guard) = temp_logger(Some(secret));
                 logger.retrieval(1, 1, 1, "lines", "1", None, payload, 1, 0);
                 let sidecar =
                     std::fs::read_to_string(dir.join("payloads/t1-ret1-result.txt")).unwrap();
@@ -2914,13 +2884,12 @@ mod tests {
                     .find(|e| e["kind"] == "retrieval")
                     .expect("retrieval record");
                 assert_eq!(ret["redacted"], true, "{ret}");
-                std::fs::remove_dir_all(dir.parent().unwrap()).ok();
-            }
+                    }
         }
         // Genuine structured JSON keeps structure, keys, booleans,
         // numbers and validity while scrubbing string values.
         for secret in ["true", "false", "null", "1234"] {
-            let (logger, dir) = temp_logger(Some(secret));
+            let (logger, dir, _guard) = temp_logger(Some(secret));
             let body = serde_json::json!({
                 "model": "m",
                 "stream": true,
@@ -2940,11 +2909,10 @@ mod tests {
             assert_eq!(parsed["n"], 1234);
             assert_eq!(parsed["model"], "m");
             assert_eq!(parsed["text"], "value [redacted] end");
-            std::fs::remove_dir_all(dir.parent().unwrap()).ok();
-        }
+            }
         // A payload declared structured JSON that cannot be parsed is
         // omitted rather than written unsanitised.
-        let (logger, dir) = temp_logger(Some("SECRET_TOKEN_99"));
+        let (logger, dir, _guard) = temp_logger(Some("SECRET_TOKEN_99"));
         let broken = b"{\"content\":\"SECRET_TOKEN_99\"";
         logger.request_start(1, 1, broken, "p", "m", "http://x");
         assert!(
@@ -2959,6 +2927,5 @@ mod tests {
         assert!(req["payload"].is_null(), "{req}");
         let all = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
         assert!(!all.contains("SECRET_TOKEN_99"), "secret leaked: {all}");
-        std::fs::remove_dir_all(dir.parent().unwrap()).ok();
     }
 }

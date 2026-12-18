@@ -181,26 +181,11 @@ fn reply(parts: &[&str], usage: (u64, u64)) -> String {
 
 // ---- Temp dirs --------------------------------------
 
-struct TempDir(PathBuf);
+struct TempDir(gev_ai::temp::TestDir);
 
 impl TempDir {
     fn new(tag: &str) -> TempDir {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "gev-a5e-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        TempDir(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        TempDir(gev_ai::temp::TestDir::new(&format!("gev-a5e-{tag}")))
     }
 }
 

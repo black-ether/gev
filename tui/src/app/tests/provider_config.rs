@@ -473,9 +473,7 @@ fn dropdown_model_rows_show_reported_capabilities_and_bare_rows_unchanged() {
 
 #[test]
 fn provider_switch_persists_the_choice_and_loads_its_models() {
-    let dir = std::env::temp_dir().join(format!("gev-ai-switch-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = gev_ai::temp::TestDir::new("gev-ai-switch");
     let path = dir.join("state.toml");
     let mut m = two_root_model();
     m.attach_state(
@@ -564,7 +562,7 @@ fn form_add_provider_falls_back_to_state_when_ai_toml_cannot_be_appended() {
     // table: appending a [[providers]] entry there
     // would land inside that table, so the provider
     // must be stored in state instead.
-    let dir = std::env::temp_dir().join(format!("gev-ai-form-{}", std::process::id()));
+    let dir = gev_ai::temp::TestDir::new("gev-ai-form");
     let cfg_dir = dir.join(".config").join("gev");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     std::fs::write(cfg_dir.join("ai.toml"), "[other]\nx = 1\n").unwrap();
@@ -606,7 +604,7 @@ fn form_add_provider_appends_to_a_plain_ai_toml() {
     // A temp HOME whose ai.toml is the plain v1 flat
     // shape: the new provider is appended, existing
     // bytes untouched.
-    let dir = std::env::temp_dir().join(format!("gev-ai-form2-{}", std::process::id()));
+    let dir = gev_ai::temp::TestDir::new("gev-ai-form2");
     let cfg_dir = dir.join(".config").join("gev");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     let original = "base_url = \"https://openrouter.ai/api/v1\"\nmodel = \"m/1\"\napi_key_env = \"K\"\n";
@@ -646,7 +644,7 @@ fn form_add_provider_surfaces_an_append_failure_without_falling_back() {
     // state route is a separate strict operation,
     // reached only by the ineligibility verdict —
     // see the foreign-table test above).
-    let dir = std::env::temp_dir().join(format!("gev-ai-form3-{}", std::process::id()));
+    let dir = gev_ai::temp::TestDir::new("gev-ai-form3");
     let cfg_dir = dir.join(".config").join("gev");
     std::fs::create_dir_all(cfg_dir.join("ai.toml")).unwrap();
     let state_path = dir.join("state.toml");
@@ -1640,9 +1638,7 @@ fn a6a_equiv_padded_model_override_unified_trimmed() {
     let _guard = lock_unpoisoned(&HOME_LOCK);
     // Reachability: the padded override survives
     // the state file's own parser.
-    let dir = std::env::temp_dir().join(format!("gev-a6a-g2-pad-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = gev_ai::temp::TestDir::new("gev-a6a-g2-pad");
     let state_path = dir.join("state.toml");
     std::fs::write(
         &state_path,
@@ -1706,9 +1702,7 @@ fn a6a_panel_state_write_preserves_the_view_triple() {
     // file's loaded state (main loads it from this
     // path) — is made true here explicitly. The
     // assertions below are the A6a ones, unchanged.
-    let dir = std::env::temp_dir().join(format!("gev-a6a-g3-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = gev_ai::temp::TestDir::new("gev-a6a-g3");
     let path = dir.join("state.toml");
     std::fs::write(
         &path,
@@ -1832,7 +1826,7 @@ fn form_trims_every_field_and_strips_trailing_url_slashes() {
     // trailing slashes. Driven through the state
     // fallback (an unappendable ai.toml) so the
     // stored entry itself can be asserted.
-    let dir = std::env::temp_dir().join(format!("gev-a6a-g5-{}", std::process::id()));
+    let dir = gev_ai::temp::TestDir::new("gev-a6a-g5");
     let cfg_dir = dir.join(".config").join("gev");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     std::fs::write(cfg_dir.join("ai.toml"), "[other]\nx = 1\n").unwrap();

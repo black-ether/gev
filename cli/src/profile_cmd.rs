@@ -629,19 +629,12 @@ mod tests {
     }
 
     struct Home {
-        root: PathBuf,
+        root: gev_ai::temp::TestDir,
     }
 
     impl Home {
         fn new(tag: &str) -> Home {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let root = std::env::temp_dir().join(format!(
-                "gev-c1-cli-{tag}-{}-{nanos}",
-                std::process::id()
-            ));
+            let root = gev_ai::temp::TestDir::new(&format!("gev-c1-cli-{tag}"));
             std::fs::create_dir_all(root.join("profiles")).unwrap();
             std::fs::write(
                 root.join("ai.toml"),

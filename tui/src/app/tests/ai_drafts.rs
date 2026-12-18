@@ -21,7 +21,7 @@ const MD_CHAIN_SRC: &str = "## gev — Glance, Edit, View\n\
     - **Edit** — press Enter on any section to edit just that section;\n\
     \x20 Ctrl+S saves in place, byte-preserving outside the section.\n";
 
-fn expanded_md_chain_model(tag: &str) -> (Model, std::path::PathBuf) {
+fn expanded_md_chain_model(tag: &str) -> (Model, FixtureFile) {
     let (mut m, path) = temp_model_ext(tag, "md", MD_CHAIN_SRC);
     let mut stack: Vec<&Node> = m.nodes.iter().collect();
     let mut heads = Vec::new();
@@ -229,7 +229,7 @@ fn ai_ask(m: &mut Model, q: &str) {
 fn a8i_setup(
     name: &str,
     responses: Vec<String>,
-) -> (Model, std::path::PathBuf, Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
+) -> (Model, FixtureFile, Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
     let (url, bodies) = ai_stub_recording(responses);
     let (mut m, path) = temp_model(name, TWO_ROOT_SRC);
     set_viewport(&mut m, 80, 24, 0);
@@ -850,7 +850,7 @@ fn a8i_file_without_a_final_newline_stays_without_one() {
 fn a8i_title_setup(
     name: &str,
     responses: Vec<String>,
-) -> (Model, std::path::PathBuf, Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
+) -> (Model, FixtureFile, Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
     let (url, bodies) = ai_stub_recording(responses);
     let (mut m, path) = temp_model(name, TWO_ROOT_SRC);
     set_viewport(&mut m, 80, 24, 0);

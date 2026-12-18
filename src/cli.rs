@@ -1068,13 +1068,11 @@ mod tests {
         // "0" as a directory name is contrived; use the repo root itself:
         // a numeric string that exists as a path must stay a path.
         // (No numeric path exists in the fixture set, so use a temp dir.)
-        let dir = std::env::temp_dir().join("rrg-test-depth-42");
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_temp::TestDir::new("rrg-test-depth-42");
         let name = dir.file_name().unwrap().to_string_lossy().into_owned();
         let r = resolve_depth(vec![name.clone()], None, 1);
         assert_eq!(r.paths, vec![name]);
         assert_eq!(r.depth, 1);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

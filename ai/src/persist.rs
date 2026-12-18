@@ -874,32 +874,17 @@ mod tests {
 
     // ---------- shared helpers ----------
 
-    /// A unique temp directory per test, removed
-    /// on drop (including on panic).
-    struct TestDir(PathBuf);
+    /// The shared RAII test-directory guard from the
+    /// centralized temporary-artifact store.
+    use crate::temp::TestDir;
 
-    impl TestDir {
-        fn new(tag: &str) -> TestDir {
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "gev-persist-test-{}-{}-{}",
-                std::process::id(),
-                tag,
-                n
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            TestDir(dir)
-        }
-
-        fn target(&self, name: &str) -> PathBuf {
-            self.0.join(name)
-        }
+    trait TestDirExt {
+        fn target(&self, name: &str) -> PathBuf;
     }
 
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+    impl TestDirExt for TestDir {
+        fn target(&self, name: &str) -> PathBuf {
+            self.join(name)
         }
     }
 
@@ -910,7 +895,7 @@ mod tests {
     /// Names in `dir` other than the target and
     /// its lock file: temp residue shows up here.
     fn residue(dir: &TestDir, target_name: &str) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(&dir.0)
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -1429,9 +1414,9 @@ mod tests {
         let dir = TestDir::new("disjoint");
         let target = dir.target("state.toml");
         std::fs::write(&target, "alpha = 0\nbeta = 0\n").unwrap();
-        let a = spawn_child(TEST, "a", &dir.0);
-        let b = spawn_child(TEST, "b", &dir.0);
-        std::fs::write(dir.0.join("go"), "").unwrap();
+        let a = spawn_child(TEST, "a", dir.path());
+        let b = spawn_child(TEST, "b", dir.path());
+        std::fs::write(dir.path().join("go"), "").unwrap();
         assert_child_ok(&wait_child(a, "disjoint writer a"), "disjoint writer a");
         assert_child_ok(&wait_child(b, "disjoint writer b"), "disjoint writer b");
         let final_text = std::fs::read_to_string(&target).unwrap();
@@ -1499,15 +1484,15 @@ mod tests {
         let dir = TestDir::new("exclusion");
         let target = dir.target("state.toml");
         std::fs::write(&target, "alpha = 0\nbeta = 0\n").unwrap();
-        let holder = spawn_child(TEST, "holder", &dir.0);
+        let holder = spawn_child(TEST, "holder", dir.path());
         // A is provably inside its transaction
         // (the marker is written by its
         // transform, which runs inside the lock).
-        wait_for_file(&dir.0.join("a-inside"), "writer A entering its transaction");
-        let contender = spawn_child(TEST, "contender", &dir.0);
+        wait_for_file(&dir.path().join("a-inside"), "writer A entering its transaction");
+        let contender = spawn_child(TEST, "contender", dir.path());
         assert_child_ok(&wait_child(contender, "contender"), "contender");
         assert_eq!(
-            std::fs::read_to_string(dir.0.join("b-result")).unwrap(),
+            std::fs::read_to_string(dir.path().join("b-result")).unwrap(),
             "contended"
         );
         // B wrote nothing, and A has not
@@ -1517,7 +1502,7 @@ mod tests {
             std::fs::read_to_string(&target).unwrap(),
             "alpha = 0\nbeta = 0\n"
         );
-        std::fs::write(dir.0.join("release-a"), "").unwrap();
+        std::fs::write(dir.path().join("release-a"), "").unwrap();
         assert_child_ok(&wait_child(holder, "holder"), "holder");
         // Now B's update goes through, and both
         // writers' updates are present.
@@ -1601,13 +1586,13 @@ mod tests {
         let dir = TestDir::new("verify-exclusion");
         let target = dir.target("state.toml");
         std::fs::write(&target, "alpha = 0\nbeta = 0\n").unwrap();
-        let verifier = spawn_child(TEST, "verifier", &dir.0);
+        let verifier = spawn_child(TEST, "verifier", dir.path());
         // The verifier is provably inside its
         // verification step (the marker is
         // written by the checker, which runs
         // after the commit, inside the lock).
         wait_for_file(
-            &dir.0.join("in-verify"),
+            &dir.path().join("in-verify"),
             "the verifier entering verification",
         );
         // Its commit has already landed.
@@ -1615,10 +1600,10 @@ mod tests {
             std::fs::read_to_string(&target).unwrap(),
             "alpha = V\nbeta = 0\n"
         );
-        let contender = spawn_child(TEST, "contender", &dir.0);
+        let contender = spawn_child(TEST, "contender", dir.path());
         assert_child_ok(&wait_child(contender, "contender"), "contender");
         assert_eq!(
-            std::fs::read_to_string(dir.0.join("b-result")).unwrap(),
+            std::fs::read_to_string(dir.path().join("b-result")).unwrap(),
             "contended"
         );
         // The contender wrote nothing.
@@ -1626,7 +1611,7 @@ mod tests {
             std::fs::read_to_string(&target).unwrap(),
             "alpha = V\nbeta = 0\n"
         );
-        std::fs::write(dir.0.join("release-verify"), "").unwrap();
+        std::fs::write(dir.path().join("release-verify"), "").unwrap();
         assert_child_ok(&wait_child(verifier, "verifier"), "verifier");
         // After the release, the contender's
         // update goes through normally.
@@ -1668,9 +1653,9 @@ mod tests {
         let dir = TestDir::new("samefield");
         let target = dir.target("state.toml");
         std::fs::write(&target, "shared = none\na = 0\nb = 0\n").unwrap();
-        let a = spawn_child(TEST, "a", &dir.0);
-        let b = spawn_child(TEST, "b", &dir.0);
-        std::fs::write(dir.0.join("go"), "").unwrap();
+        let a = spawn_child(TEST, "a", dir.path());
+        let b = spawn_child(TEST, "b", dir.path());
+        std::fs::write(dir.path().join("go"), "").unwrap();
         assert_child_ok(&wait_child(a, "same-field writer a"), "same-field writer a");
         assert_child_ok(&wait_child(b, "same-field writer b"), "same-field writer b");
         let final_text = std::fs::read_to_string(&target).unwrap();
@@ -1707,8 +1692,8 @@ mod tests {
         let dir = TestDir::new("killed");
         let target = dir.target("state.toml");
         std::fs::write(&target, "alpha = 0\n").unwrap();
-        let mut doomed = spawn_child(TEST, "doomed", &dir.0);
-        wait_for_file(&dir.0.join("doomed-inside"), "the doomed holder entering");
+        let mut doomed = spawn_child(TEST, "doomed", dir.path());
+        wait_for_file(&dir.path().join("doomed-inside"), "the doomed holder entering");
         doomed.kill().unwrap();
         let _ = doomed.wait();
         // The killed writer never committed.
@@ -1744,7 +1729,7 @@ mod tests {
         let dir = TestDir::new("interrupted");
         let target = dir.target("state.toml");
         std::fs::write(&target, "alpha = 0\n").unwrap();
-        let crasher = spawn_child(TEST, "crasher", &dir.0);
+        let crasher = spawn_child(TEST, "crasher", dir.path());
         let output = wait_child(crasher, "crasher");
         assert_eq!(output.status.code(), Some(1), "the crasher died as directed");
         // The orphan is present before the next

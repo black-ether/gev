@@ -834,12 +834,7 @@ fn first_save_guard_refuses_when_the_target_appeared_then_dismiss_or_abandon() {
 #[test]
 fn first_save_with_a_missing_parent_fails_naming_the_directory() {
     // `new nope/x.rs`: the parent `nope` never exists.
-    let dir = std::env::temp_dir().join(format!(
-        "gev-step2-missingparent-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("temp dir creates");
+    let dir = gev_ai::temp::TestDir::new("gev-step2-missingparent");
     let target = dir.join("nope").join("x.rs");
     let display = target.to_string_lossy().into_owned();
     let mut m = Model::create_session(display, LoadedTheme::built_in(), false);
@@ -920,10 +915,7 @@ fn first_save_write_failure_keeps_the_buffer_and_create_state() {
     // The target's parent exists but is a regular
     // file, so the write itself fails (ENOTDIR) even
     // though the parent check passes.
-    let dir =
-        std::env::temp_dir().join(format!("gev-step2-writefail-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("temp dir creates");
+    let dir = gev_ai::temp::TestDir::new("gev-step2-writefail");
     let blocker = dir.join("blocker");
     std::fs::write(&blocker, "not a directory").expect("blocker file writes");
     let target = blocker.join("x.rs");

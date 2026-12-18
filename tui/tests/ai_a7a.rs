@@ -36,22 +36,13 @@ use gev::ai::{AiProviders, AuthMethod};
 use gev_ai::aistate::{AddedProvider, AiSlice, BlockedSelection};
 use std::path::PathBuf;
 
-fn test_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "gev-a7a-{tag}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn test_dir(tag: &str) -> gev_ai::temp::TestDir {
+    gev_ai::temp::TestDir::new(&format!("gev-a7a-{tag}"))
 }
 
 const AI_TOML: &str = "provider = \"Alpha\"\n\n[[providers]]\nname = \"Alpha\"\nbase_url = \"https://alpha.test/v1\"\napi_key_env = \"ALPHA_KEY\"\nmodel = \"alpha/m1\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"https://beta.test/v1\"\napi_key_env = \"BETA_KEY\"\nmodel = \"beta/m1\"\n";
 
-fn fixture(tag: &str) -> (PathBuf, PathBuf) {
+fn fixture(tag: &str) -> (gev_ai::temp::TestDir, PathBuf) {
     let dir = test_dir(tag);
     let ai = dir.join("ai.toml");
     std::fs::write(&ai, AI_TOML).unwrap();

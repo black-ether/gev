@@ -92,12 +92,7 @@ fn l4c1_detached_head_non_repository_and_unavailable_git_are_graceful() {
 
     // A file outside any repository: no metadata, no bar row,
     // editing still works.
-    let outside = std::env::temp_dir().join(format!(
-        "gev-l4c1-outside-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&outside);
-    std::fs::create_dir_all(&outside).unwrap();
+    let outside = gev_ai::temp::TestDir::new("gev-l4c1-outside");
     let file = outside.join("plain.rs");
     std::fs::write(&file, "fn p() {\n    x();\n}\n").unwrap();
     let mut m = l4c1_model_at(&file);

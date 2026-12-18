@@ -12,11 +12,7 @@ use gev_ai::persist::TransactOpts;
 
 #[test]
 fn prec1_ai_owner_write_preserves_c1_assignment_keys() {
-    let dir = std::env::temp_dir().join(format!(
-        "gev-c1-downgrade-gate-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = gev_ai::temp::TestDir::new("gev-c1-downgrade-gate");
     let path = dir.join("state.toml");
     // A state file as the C1 build would leave it: the
     // legacy AI keys, the viewer keys, and the two new

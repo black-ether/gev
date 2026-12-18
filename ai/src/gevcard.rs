@@ -825,25 +825,18 @@ impl CredentialStore for FileCredentialStore {
 mod tests {
     use super::super::client::StoreError as _StoreError;
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     // ---------- shared helpers ----------
 
-    struct TestDir(PathBuf);
+    struct TestDir(crate::temp::TestDir);
 
     impl TestDir {
         fn new(tag: &str) -> TestDir {
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "gev-gevcard-test-{}-{}-{}",
-                std::process::id(),
-                tag,
-                n
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir = crate::temp::TestDir::new(&format!("gev-gevcard-test-{tag}"));
+            let path = dir.path();
             // The directory posture rule refuses
             // group/other-writable directories;
             // model a compliant one explicitly
@@ -852,29 +845,18 @@ mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
-            // Windows: the host TEMP directory's
-            // inherited ACLs are the host's, not
-            // the fixture's — they can carry
-            // outsider write ACEs the production
-            // directory rule rightly refuses.
-            // Judge the rule against a
-            // deliberately controlled descriptor
-            // instead of the host environment.
+            // Windows: inherited ACLs are the host's, not
+            // the fixture's — judge the rule against a
+            // deliberately controlled descriptor.
             #[cfg(windows)]
-            winacl::apply_fixture_directory_descriptor(&dir).unwrap();
+            winacl::apply_fixture_directory_descriptor(path).unwrap();
             TestDir(dir)
         }
 
         fn store(&self) -> FileCredentialStore {
             FileCredentialStore::new(self.0.join("gevcard.toml"))
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 

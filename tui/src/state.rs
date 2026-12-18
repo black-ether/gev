@@ -505,8 +505,7 @@ mod tests {
 
     #[test]
     fn load_from_a_missing_or_corrupt_path_is_the_empty_state() {
-        let dir = std::env::temp_dir().join(format!("gev-state-load-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = gev_ai::temp::TestDir::new("gev-state-load");
         let path = dir.join("state.toml");
         assert_eq!(load_from_path(&path), PersistedState::default());
         std::fs::create_dir_all(&dir).unwrap();
@@ -521,8 +520,7 @@ mod tests {
         // transaction (the wholesale writers are
         // gone); the assertions are the ones the
         // old `save_to_path` test made.
-        let dir = std::env::temp_dir().join(format!("gev-state-save-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = gev_ai::temp::TestDir::new("gev-state-save");
         // A nested path: the transaction creates
         // the config directory itself.
         let path = dir.join(".config").join("gev").join("state.toml");
@@ -637,8 +635,7 @@ mod tests {
         // transaction that states the full triple
         // and nothing else produces exactly the
         // historical three lines.
-        let dir = std::env::temp_dir().join(format!("gev-state-ai0-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = gev_ai::temp::TestDir::new("gev-state-ai0");
         let path = dir.join("state.toml");
         write_state(&path, "Default", false, false, &AiSlice::default());
         assert_eq!(
@@ -650,8 +647,7 @@ mod tests {
 
     #[test]
     fn write_round_trips_the_ai_slice() {
-        let dir = std::env::temp_dir().join(format!("gev-state-ai1-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = gev_ai::temp::TestDir::new("gev-state-ai1");
         let path = dir.join("state.toml");
         let mut ai = AiSlice {
             provider: Some("Local".to_string()),
@@ -752,8 +748,7 @@ mod tests {
         // slice) must round-trip exactly at each
         // step. The assertions are the A6a ones,
         // unchanged.
-        let dir = std::env::temp_dir().join(format!("gev-state-a6a1-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = gev_ai::temp::TestDir::new("gev-state-a6a1");
         let path = dir.join("state.toml");
         let mut ai = AiSlice {
             provider: Some("Local".to_string()),
@@ -820,8 +815,7 @@ mod tests {
         // management surface will lean on this
         // round-trip. (Re-based on the transaction
         // writer in A6c-2; assertions unchanged.)
-        let dir = std::env::temp_dir().join(format!("gev-state-a6a2-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = gev_ai::temp::TestDir::new("gev-state-a6a2");
         let path = dir.join("state.toml");
         let mut ai = AiSlice {
             provider: Some("We \"ird\" \\ Name".to_string()),
@@ -848,10 +842,8 @@ mod tests {
 
     // ---------- A6c-2 adopter pins ----------
 
-    fn temp_state_dir(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("gev-state-a6c2-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn temp_state_dir(tag: &str) -> (gev_ai::temp::TestDir, std::path::PathBuf) {
+        let dir = gev_ai::temp::TestDir::new(&format!("gev-state-a6c2-{tag}"));
         let path = dir.join("state.toml");
         (dir, path)
     }

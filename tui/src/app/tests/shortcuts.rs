@@ -1386,13 +1386,8 @@ fn c33c_overlay_tile_index(m: &Model, label: &str, context: &str) -> Option<usiz
     None
 }
 
-fn c33c_state_path(m: &mut Model, tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!(
-        "gev-c33c-{tag}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+fn c33c_state_path(m: &mut Model, tag: &str) -> (gev_ai::temp::TestDir, std::path::PathBuf) {
+    let dir = gev_ai::temp::TestDir::new(&format!("gev-c33c-{tag}"));
     let path = dir.join("state.toml");
     m.attach_state(Some(path.clone()), PersistedState::default(), false);
     (dir, path)
@@ -1662,9 +1657,7 @@ fn c33c_c2_capture_isolates_underlying_document_and_panel_draft() {
 #[test]
 fn c33c_c3_persistence_roundtrip_restoration_and_unrelated_config() {
     use crate::keybindings::{ActionId, Context, InputKey, Key, Modifiers};
-    let dir = std::env::temp_dir().join(format!("gev-c33c-c3-roundtrip-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = gev_ai::temp::TestDir::new("gev-c33c-c3-roundtrip");
     let path = dir.join("state.toml");
     let initial = "preset = \"Matrix\"\ncompact = true\ncomments = false\nai_provider = \"Alpha\"\nfuture_setting = 7\n\n[keybindings]\n\"view.cycle_theme@t\" = \"z\"\n";
     std::fs::write(&path, initial).unwrap();
@@ -1759,9 +1752,7 @@ fn c33c_c3_persistence_roundtrip_restoration_and_unrelated_config() {
 #[test]
 fn c33c_c3_failed_writes_leave_effective_binding_and_file_unchanged() {
     use crate::keybindings::{ActionId, Context, InputKey, Key, Modifiers};
-    let dir = std::env::temp_dir().join(format!("gev-c33c-c3-fail-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = gev_ai::temp::TestDir::new("gev-c33c-c3-fail");
     let path = dir.join("state.toml");
     let initial = "preset = \"Matrix\"\ncompact = true\n";
     std::fs::write(&path, initial).unwrap();
@@ -1796,9 +1787,7 @@ fn c33c_c3_failed_writes_leave_effective_binding_and_file_unchanged() {
 #[test]
 fn c33c_c3_malformed_conflicting_stored_overrides_are_visible_and_preserved() {
     use crate::keybindings::{ActionId, Context, InputKey, Key, Modifiers};
-    let dir = std::env::temp_dir().join(format!("gev-c33c-c3-bad-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = gev_ai::temp::TestDir::new("gev-c33c-c3-bad");
     let path = dir.join("state.toml");
     let initial = "preset = \"Matrix\"\ncompact = true\nfuture = 7\n\n[keybindings]\n\"view.cycle_theme@t\" = \"z\"\n\"view.quit@q\" = \"m\"\n\"view.nope@x\" = \"y\"\n\"view.open_find@/\" = \"bogus\"\n\"editor.save@ctrl+s\" = 3\n";
     std::fs::write(&path, initial).unwrap();
@@ -1865,9 +1854,7 @@ fn c33c_c3_associated_behavior_and_confirmation_safety_after_rebinding() {
     use crate::keybindings::{parse_chord, ActionId, Context, InputKey, Key, Modifiers};
     // Comments force-offer: rebind m -> v; the refusal notice names v
     // and the two-press force still works with the rebound key.
-    let dir = std::env::temp_dir().join(format!("gev-c33c-c3-assoc-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = gev_ai::temp::TestDir::new("gev-c33c-c3-assoc");
     let path = dir.join("state.toml");
     let mut m = Model::new(loaded_for("sample.py", "# Only section\nx = 1\n"));
     m.attach_state(Some(path.clone()), PersistedState::default(), false);
@@ -1933,9 +1920,7 @@ fn c33c_c3_associated_behavior_and_confirmation_safety_after_rebinding() {
 #[test]
 fn c33c_c3_individual_restore_targets_the_selected_alias_slot() {
     use crate::keybindings::{ActionId, Context, InputKey, Key, Modifiers};
-    let dir = std::env::temp_dir().join(format!("gev-c33c-c3-alias-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = gev_ai::temp::TestDir::new("gev-c33c-c3-alias");
     let path = dir.join("state.toml");
     std::fs::write(
         &path,
@@ -1989,8 +1974,7 @@ fn c33e_startup_actual(_home: &std::path::Path, repo: &std::path::Path) -> Model
 #[test]
 fn c33e_visibility_preferences_survive_actual_startup_and_relaunch() {
     let _g = lock_unpoisoned(&HOME_LOCK);
-    let dir = std::env::temp_dir().join(format!("gev-c33e-startup-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = gev_ai::temp::TestDir::new("gev-c33e-startup");
     let cfg = dir.join(".config").join("gev");
     std::fs::create_dir_all(&cfg).unwrap();
     // No chrome_bar/repo_bar keys: existing default visibility applies.

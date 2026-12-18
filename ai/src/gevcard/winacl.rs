@@ -896,29 +896,13 @@ pub fn create_protected_temp(path: &Path) -> io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    struct TestDir(PathBuf);
+
+    struct TestDir(crate::temp::TestDir);
 
     impl TestDir {
         fn new(tag: &str) -> TestDir {
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "gev-winacl-test-{}-{}-{}",
-                std::process::id(),
-                tag,
-                n
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            TestDir(dir)
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            TestDir(crate::temp::TestDir::new(&format!("gev-winacl-test-{tag}")))
         }
     }
 

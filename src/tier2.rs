@@ -2454,9 +2454,7 @@ mod tests {
 
     #[test]
     fn load_dir_overrides_and_skips_malformed() {
-        let dir = std::env::temp_dir().join("rrg-test-profiles-1");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_temp::TestDir::new("rrg-test-profiles");
         std::fs::write(
             dir.join("klingon.toml"),
             "id = \"klingon\"\nblock_style = \"braces\"\n[[declaration]]\nkind = \"fn\"\npattern = \"^Qapla' (?P<name>[A-Za-z]+)\"\nname_group = \"name\"\n",
@@ -2474,7 +2472,6 @@ mod tests {
         set2.load_dir(&dir.join("does-not-exist"));
         assert!(set2.errors.is_empty());
         assert!(set2.ids().is_empty());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

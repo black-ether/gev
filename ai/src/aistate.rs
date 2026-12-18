@@ -778,10 +778,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    fn temp_state_dir(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("gev-aistate-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn temp_state_dir(tag: &str) -> (crate::temp::TestDir, std::path::PathBuf) {
+        let dir = crate::temp::TestDir::new(&format!("gev-aistate-{tag}"));
         let path = dir.join("state.toml");
         (dir, path)
     }
@@ -824,9 +822,7 @@ mod tests {
         // loads back to the same slice. With no
         // records, the section is absent entirely
         // (the pre-A6f-3 bytes are unchanged).
-        let dir = std::env::temp_dir().join(format!("gev-state-blocked-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::temp::TestDir::new("gev-state-blocked");
         let path = dir.join("state.toml");
         let opts = TransactOpts::new(std::time::Duration::from_secs(2));
         transact_state(
@@ -897,7 +893,7 @@ mod tests {
                     "--test-threads=1",
                 ])
                 .env(CHILD_ENV, format!("{TEST}:{role}"))
-                .env(CHILD_DIR_ENV, &dir)
+                .env(CHILD_DIR_ENV, dir.path())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .spawn()

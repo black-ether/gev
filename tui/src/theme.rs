@@ -1340,7 +1340,7 @@ mod tests {
 
     #[test]
     fn missing_file_is_built_in_without_invalid_flag() {
-        let dir = std::env::temp_dir().join(format!("rrg-theme-test-{}", std::process::id()));
+        let dir = gev_ai::temp::TestDir::new("rrg-theme-test");
         let path = dir.join("no-such-theme.toml");
         let loaded = load_from_path(&path);
         assert!(!loaded.invalid);
@@ -1791,7 +1791,7 @@ mod tests {
 
     #[test]
     fn checked_path_is_recorded_when_no_file_was_there() {
-        let dir = std::env::temp_dir().join(format!("rrg-theme-test-{}", std::process::id()));
+        let dir = gev_ai::temp::TestDir::new("rrg-theme-test");
         let path = dir.join("no-such-theme.toml");
         let loaded = load_from_path(&path);
         assert_eq!(loaded.source, None);
@@ -1801,9 +1801,8 @@ mod tests {
 
     /// A temp home directory holding a theme.toml that sets
     /// keyword to green; returns (home, theme file).
-    fn write_theme_home(tag: &str) -> (PathBuf, PathBuf) {
-        let home =
-            std::env::temp_dir().join(format!("gev-theme-home-{}-{tag}", std::process::id()));
+    fn write_theme_home(tag: &str) -> (gev_ai::temp::TestDir, PathBuf) {
+        let home = gev_ai::temp::TestDir::new(&format!("gev-theme-home-{tag}"));
         let gev_dir = home.join(".config").join("gev");
         std::fs::create_dir_all(&gev_dir).unwrap();
         let theme_file = gev_dir.join("theme.toml");
@@ -2186,9 +2185,7 @@ mod tests {
 
     #[test]
     fn fresh_home_creates_the_template_and_starts_on_default() {
-        let home =
-            std::env::temp_dir().join(format!("gev-theme-fresh-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = gev_ai::temp::TestDir::new("gev-theme-fresh");
         let env = fake_env(&[("HOME", home.to_str().unwrap())]);
         let loaded = load_with(&env);
         // The file (and its directory) now exist, holding
@@ -2236,8 +2233,8 @@ mod tests {
         // directory can never be created under it. Creation
         // is best-effort — the load must not panic or flag
         // the theme invalid, just proceed on the defaults.
-        let file_home =
-            std::env::temp_dir().join(format!("gev-theme-filehome-{}", std::process::id()));
+        let guard = gev_ai::temp::TestDir::new("gev-theme-filehome");
+        let file_home = guard.join("home");
         std::fs::write(&file_home, "not a directory").unwrap();
         let env = fake_env(&[("HOME", file_home.to_str().unwrap())]);
         let loaded = load_with(&env);
