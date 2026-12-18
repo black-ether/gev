@@ -76,3 +76,12 @@ Do not modify gevh, implement migration, or introduce a cleanup interface.
 - [x] Preserve persistent recording paths, credentials, configuration and shell-execution behavior.
 - [x] Focused regression verification; report intentional exceptions.
 - [x] Update only the task record and commit.
+
+## Correction (SE2 storage corrections, 2026-12-18, Ether)
+
+The exception recorded above for the SE2a.1 test files was inaccurate as written. Corrected statement:
+
+- `ai/tests/se2a1_unix_reclamation.rs` did **not** use `std::env::temp_dir()` only as a neutral cwd. At the evaluated revision (`30a6ce4`) it also created artifacts in the shared OS temp dir: the unwind fixture directories (`gev-se2a1-c1-<tag>-<pid>`) and the escapee helper directory (`gev-se2a1-escapee-<pid>`). Only the `temp_cwd()` use is an artifact-free neutral cwd; that single use remains.
+- `ai/tests/se2a1_unix.rs` likewise retained a shared-temp artifact not noted above: the fdlist helper directory (`gev-se2a1-fdlist-<pid>`).
+
+Under correction B3 of the SE2 storage-integration follow-up, all three artifacts were moved into the gev-owned test hierarchy (`gev_ai::temp::TestDir`, removed on drop). See `tasks/current/fix-se2-storage-b1-b3-1218-1808.md`.

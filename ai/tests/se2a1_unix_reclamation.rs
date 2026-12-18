@@ -250,10 +250,13 @@ fn read_pid_file(path: &PathBuf) -> i32 {
         .expect("pid file contains a pid")
 }
 
-fn unwind_temp(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("gev-se2a1-c1-{tag}-{}", std::process::id()));
-    fs::create_dir_all(&dir).expect("create unwind temp dir");
-    dir
+/// Fixture directory in the gev-owned test hierarchy (SE2
+/// storage correction B3): the returned RAII guard removes the
+/// directory on drop, including during unwinding. Previously
+/// these artifacts were created in the shared OS temp dir and
+/// left behind.
+fn unwind_temp(tag: &str) -> gev_ai::temp::TestDir {
+    gev_ai::temp::TestDir::new(&format!("gev-se2a1-unwind-{tag}"))
 }
 
 #[test]
@@ -263,7 +266,8 @@ fn panicking_consumer_during_collection_does_not_abandon_process() {
     let fds_before = fd_count();
     let threads_before = thread_count();
 
-    let dir = unwind_temp("panic-collect");
+    let guard = unwind_temp("panic-collect");
+    let dir = guard.path().to_path_buf();
     let leader_file = dir.join("leader.pid");
     let desc_file = dir.join("desc.pid");
     let script = format!(
@@ -321,7 +325,8 @@ fn panicking_consumer_during_cleanup_does_not_abandon_descendants() {
     let fds_before = fd_count();
     let threads_before = thread_count();
 
-    let dir = unwind_temp("panic-cleanup");
+    let guard = unwind_temp("panic-cleanup");
+    let dir = guard.path().to_path_buf();
     let leader_file = dir.join("leader.pid");
     let desc_file = dir.join("desc.pid");
     // The descendant ignores TERM and starts printing only after
@@ -429,11 +434,11 @@ fn concurrent_executions_return_descriptors_and_threads_to_baseline() {
 /// drain (the bounded final drain) — or, under scheduling delay,
 /// by a cleanup drain; both run inside the same unwind-custody
 /// region this test exercises.
-fn escapee_helper() -> &'static PathBuf {
-    static HELPER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    HELPER.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("gev-se2a1-escapee-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create escapee helper dir");
+/// Compile the escapee helper into the calling test's owned
+/// fixture directory (B3), instead of a process-lifetime
+/// directory in the shared OS temp dir.
+fn compile_escapee_helper(dir: &std::path::Path) -> PathBuf {
+    {
         let source = dir.join("escapee.rs");
         let binary = dir.join("escapee");
         fs::write(
@@ -469,7 +474,7 @@ fn main() {
             .expect("run rustc for escapee helper");
         assert!(status.success(), "escapee helper must compile");
         binary
-    })
+    }
 }
 
 #[test]
@@ -479,16 +484,18 @@ fn panicking_consumer_in_final_drain_keeps_custody() {
     let fds_before = fd_count();
     let threads_before = thread_count();
 
-    let dir = unwind_temp("panic-final-drain");
+    let guard = unwind_temp("panic-final-drain");
+    let dir = guard.path().to_path_buf();
     let leader_file = dir.join("leader.pid");
     let escapee_file = dir.join("escapee.pid");
     // The leader lingers 150 ms before exiting so the escapee is
     // fully started (setsid done, write loop running) before
     // cleanup and the final drain begin.
+    let escapee = compile_escapee_helper(&dir);
     let script = format!(
         "printf '%s' $$ > '{}'; {} '{}' & /bin/sleep 0.15; exit 0",
         leader_file.display(),
-        escapee_helper().display(),
+        escapee.display(),
         escapee_file.display()
     );
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

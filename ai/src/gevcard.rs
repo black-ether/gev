@@ -1606,8 +1606,28 @@ mod tests {
             return;
         }
         use std::os::unix::fs::PermissionsExt as _;
-        let base = TestDir::new("nobody");
-        std::fs::set_permissions(&base.0, std::fs::Permissions::from_mode(0o777)).unwrap();
+        // SE2-B1 interaction: gev-owned test fixtures now live
+        // beneath owner-only (0700) ancestors, which user
+        // `nobody` cannot traverse — by design. This test's
+        // whole purpose is cross-user access, so it stages in a
+        // self-owned directory under the OS temp dir whose
+        // ancestors it controls, with the same explicit modes.
+        struct NobodyBase(std::path::PathBuf);
+        impl Drop for NobodyBase {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = {
+            let dir = std::env::temp_dir().join(format!(
+                "gev-gevcard-nobody-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            NobodyBase(dir)
+        };
         // A copy of the test binary nobody can execute.
         let bin = base.0.join("gevcard-test-bin");
         std::fs::copy(std::env::current_exe().unwrap(), &bin).unwrap();

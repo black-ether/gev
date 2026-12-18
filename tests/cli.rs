@@ -43,26 +43,71 @@ struct TempDir {
 }
 
 fn tests_root() -> PathBuf {
-    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
-    let tmp = var("GEV_TMP_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = var("HOME").map(PathBuf::from).or_else(|| {
-                var("USERPROFILE").map(PathBuf::from).or_else(|| {
-                    match (var("HOMEDRIVE"), var("HOMEPATH")) {
-                        (Some(drive), Some(path)) => {
-                            let mut joined = drive;
-                            joined.push(path);
-                            Some(PathBuf::from(joined))
-                        }
-                        _ => None,
+    // SE2-B2: no shared-temp fallback. A whitespace-only
+    // override is unset; relative roots are absolutized at
+    // allocation; missing home + no override fails explicitly.
+    let var = |name: &str| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty() && !v.to_string_lossy().trim().is_empty())
+    };
+    let absolutize = |p: PathBuf| {
+        if p.is_absolute() {
+            p
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&p))
+                .unwrap_or(p)
+        }
+    };
+    let tmp = var("GEV_TMP_DIR").map(PathBuf::from).unwrap_or_else(|| {
+        let home = var("HOME").map(PathBuf::from).or_else(|| {
+            var("USERPROFILE").map(PathBuf::from).or_else(|| {
+                match (var("HOMEDRIVE"), var("HOMEPATH")) {
+                    (Some(drive), Some(path)) => {
+                        let mut joined = drive;
+                        joined.push(path);
+                        Some(PathBuf::from(joined))
                     }
-                })
-            });
-            home.map(|h| h.join(".gev").join("tmp"))
-                .unwrap_or_else(|| std::env::temp_dir().join("gev-tmp"))
+                    _ => None,
+                }
+            })
         });
-    tmp.join("gev").join("tests")
+        absolutize(
+            home.map(|h| h.join(".gev").join("tmp")).expect(
+                "rrg CLI test allocation requires a usable home directory or                  GEV_TMP_DIR; refusing to fall back to a shared temporary directory",
+            ),
+        )
+    });
+    absolutize(tmp).join("gev").join("tests")
+}
+
+/// Owner-only directory creation on Unix (0700 at creation;
+/// mirrors the gev storage posture, SE2-B1).
+fn create_dir_all_private(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)
+    }
+}
+
+fn create_dir_private(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
 }
 
 impl TempDir {
@@ -70,7 +115,7 @@ impl TempDir {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let root = tests_root();
-        fs::create_dir_all(&root).unwrap();
+        create_dir_all_private(&root).unwrap();
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -80,7 +125,7 @@ impl TempDir {
             "rrg-it-{name}-{}-{nanos}-{n}",
             std::process::id()
         ));
-        fs::create_dir(&path).unwrap();
+        create_dir_private(&path).unwrap();
         TempDir { path }
     }
 

@@ -844,10 +844,14 @@ impl AiLogger {
     pub fn create_with_id(base: &Path, session_id: &str) -> Option<Arc<AiLogger>> {
         let session_id = session_id.to_string();
         let dir = base.join(format!("{}-{}", dir_stamp(SystemTime::now()), session_id));
-        std::fs::create_dir_all(dir.join("payloads")).ok()?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
+        // SE2-B1: gev-owned recording directories are created
+        // owner-only (0700 on Unix, creation-time only — a
+        // pre-existing user-selected base is never chmodded),
+        // and the events file is created 0600.
+        crate::temp::create_dir_all_private(&dir.join("payloads")).ok()?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        let file = crate::temp::private_file_mode(&mut options)
             .open(dir.join("events.jsonl"))
             .ok()?;
         Some(Arc::new(AiLogger {
@@ -1023,7 +1027,14 @@ impl AiLogger {
             };
         };
         let redacted = redactions > 0;
-        match std::fs::write(dir.join("payloads").join(name), &scrubbed) {
+        // SE2-B1: payload sidecars are created owner-only
+        // (0600 on Unix, creation-time mode).
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        let write_result = crate::temp::private_file_mode(&mut options)
+            .open(dir.join("payloads").join(name))
+            .and_then(|mut f| std::io::Write::write_all(&mut f, &scrubbed));
+        match write_result {
             Ok(()) => PayloadWrite {
                 written: true,
                 redacted,
@@ -2139,6 +2150,57 @@ mod tests {
         text.lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recording_dirs_and_files_are_owner_only_under_umask_022() {
+        // SE2-B1 regression: gev-owned recording directories
+        // are created 0700 and recording files (events +
+        // payload sidecars) 0600, even under a permissive
+        // umask 022. Modes are creation-time only.
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let previous = unsafe { libc::umask(0o022) };
+        let (logger, dir, _guard) = temp_logger(None);
+        logger.session_start(serde_json::json!({"provider": "stub"}));
+        let target = TargetInfo {
+            kind: "section",
+            ranges: vec![(1, 3)],
+            breadcrumb: "x.rs › fn a".into(),
+        };
+        logger.turn_start(1, "q", &target, serde_json::Value::Null);
+        logger.request_start(1, 1, br#"{"model":"m"}"#, "stub", "m", "http://x/v1");
+        logger.request_end(RequestEnd {
+            turn_id: 1,
+            request_id: 1,
+            outcome: "completed",
+            status: Some(200),
+            duration_ms: 1,
+            time_to_first_token_ms: None,
+            usage: None,
+            error: None,
+            response: Some(ResponseData {
+                content: "the answer".into(),
+                reasoning: String::new(),
+                need_line: None,
+                partial: false,
+            }),
+        });
+        logger.session_end();
+        let modes = (
+            mode(&dir),
+            mode(&dir.join("payloads")),
+            mode(&dir.join("events.jsonl")),
+            mode(&dir.join("payloads/t1-r1-request.json")),
+            mode(&dir.join("payloads/t1-r1-response.json")),
+        );
+        unsafe { libc::umask(previous) };
+        assert_eq!(modes.0, 0o700, "session recording directory");
+        assert_eq!(modes.1, 0o700, "payloads directory");
+        assert_eq!(modes.2, 0o600, "events file");
+        assert_eq!(modes.3, 0o600, "request sidecar");
+        assert_eq!(modes.4, 0o600, "response sidecar");
     }
 
     #[test]

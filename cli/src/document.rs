@@ -708,7 +708,7 @@ mod tests {
     fn snapshot_temp_uses_runtime_root_and_cleans_up_on_drop() {
         let temp = write_snapshot_temp(b"fn a() {}\n", Some("rs")).expect("snapshot writes");
         let path = temp.path().to_path_buf();
-        let root = gev_ai::temp::runtime_root();
+        let root = gev_ai::temp::runtime_root().expect("runtime root resolves in tests");
         assert!(path.starts_with(&root), "{path:?} not under {root:?}");
         assert!(
             root.ends_with(Path::new("gev").join("runtime")),

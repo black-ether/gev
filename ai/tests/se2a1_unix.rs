@@ -915,14 +915,15 @@ fn list_self_fds() -> std::collections::BTreeSet<i32> {
     out
 }
 
-/// Compile (once) the fd-listing helper: it enumerates its own
-/// descriptors, excluding the enumeration descriptor itself, so
-/// the printed set is exactly the descriptor set it inherited.
-fn fdlist_helper() -> &'static PathBuf {
-    static HELPER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    HELPER.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("gev-se2a1-fdlist-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create fdlist helper dir");
+/// Compile the fd-listing helper into the calling test's owned
+/// fixture directory (SE2 storage correction B3: test artifacts
+/// live in the gev-owned test hierarchy and are cleaned up with
+/// the fixture, not left in the shared OS temp dir). The helper
+/// enumerates its own descriptors, excluding the enumeration
+/// descriptor itself, so the printed set is exactly the
+/// descriptor set it inherited.
+fn compile_fdlist_helper(dir: &Path) -> PathBuf {
+    {
         let source = dir.join("fdlist.rs");
         let binary = dir.join("fdlist");
         fs::write(
@@ -992,7 +993,7 @@ extern "C" {
             .expect("run rustc for fdlist helper");
         assert!(status.success(), "fdlist helper must compile");
         binary
-    })
+    }
 }
 
 #[test]
@@ -1006,11 +1007,14 @@ fn concurrent_executions_are_descriptor_isolated() {
     // (an executor descriptor leaked through a sibling's fork/exec
     // window), and no execution may observe another's marker.
     let host_fds = host_fd_snapshot();
-    let helper = fdlist_helper().clone();
+    let temp = TempDir::new("fdlist");
+    let helper = compile_fdlist_helper(temp.path());
+    let exec_cwd = temp.path().to_path_buf();
     let mut handles = Vec::new();
     for thread in 0..6u32 {
         let helper = helper.clone();
         let host_fds = host_fds.clone();
+        let exec_cwd = exec_cwd.clone();
         handles.push(std::thread::spawn(move || {
             for iteration in 0..60u32 {
                 let marker = format!("EVL-MARKER-{thread}-{iteration}");
@@ -1020,7 +1024,7 @@ fn concurrent_executions_are_descriptor_isolated() {
                     spec(
                         "/bin/sh",
                         vec![s("-c"), s(&script)],
-                        &std::env::temp_dir(),
+                        &exec_cwd,
                         minimal_env(),
                         Duration::from_secs(10),
                     ),

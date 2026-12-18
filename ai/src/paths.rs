@@ -194,7 +194,13 @@ pub const TMP_RUNTIME: &str = "runtime";
 /// home chain as every other gev path. Resolution creates
 /// nothing.
 pub fn tmp_root_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    if let Some(dir) = get(TMP_DIR_ENV).filter(|v| !v.is_empty()) {
+    // A whitespace-only override is treated as unset
+    // (SE2 storage correction): it cannot name a usable
+    // scratch root, and honouring it literally would
+    // allocate beneath a directory named by spaces.
+    if let Some(dir) = get(TMP_DIR_ENV)
+        .filter(|v| !v.is_empty() && !v.to_string_lossy().trim().is_empty())
+    {
         return Some(PathBuf::from(dir));
     }
     data_dir_with(get).map(|dir| dir.join("tmp"))
