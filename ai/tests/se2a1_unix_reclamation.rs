@@ -446,8 +446,16 @@ fn main() {
     let pidfile = std::env::args().nth(1).expect("pidfile arg");
     unsafe { setsid() };
     std::fs::write(&pidfile, std::process::id().to_string()).expect("write pidfile");
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    println!("FINALMARK");
+    // Write repeatedly: the marker must land inside whichever
+    // drain is active when it arrives, independent of exec and
+    // scheduling delays on slower runners (observed on macOS CI:
+    // a single write at +50 ms missed the final-drain window
+    // entirely). The consumer panics on the first copy it sees.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    for _ in 0..40 {
+        println!("FINALMARK");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
 }
 "#,
         )
@@ -474,8 +482,11 @@ fn panicking_consumer_in_final_drain_keeps_custody() {
     let dir = unwind_temp("panic-final-drain");
     let leader_file = dir.join("leader.pid");
     let escapee_file = dir.join("escapee.pid");
+    // The leader lingers 150 ms before exiting so the escapee is
+    // fully started (setsid done, write loop running) before
+    // cleanup and the final drain begin.
     let script = format!(
-        "printf '%s' $$ > '{}'; {} '{}' & exit 0",
+        "printf '%s' $$ > '{}'; {} '{}' & /bin/sleep 0.15; exit 0",
         leader_file.display(),
         escapee_helper().display(),
         escapee_file.display()
