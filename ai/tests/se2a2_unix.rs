@@ -206,7 +206,13 @@ fn additions_cannot_restore_shell_init_end_to_end() {
 /// aggregate argv+env limit (Linux: `sysconf(_SC_ARG_MAX)` is a
 /// quarter of the stack limit, capped); a representation that
 /// fits the old static 2 MiB constant but exceeds the runtime
-/// limit must be rejected before fork.
+/// limit must be rejected before fork. Linux-only: the
+/// stack/ARG_MAX coupling does not exist on macOS (its
+/// `sysconf(_SC_ARG_MAX)` is a fixed 262,144 and the production
+/// limit query is Linux-only), and Darwin's `setrlimit` rejects
+/// lowering `RLIMIT_STACK` in a running process — the ungated
+/// test failed on macos-15-intel at that `setrlimit`.
+#[cfg(target_os = "linux")]
 #[test]
 fn reduced_stack_child() {
     if std::env::var_os("GEV_SE2A2_STACK_HELPER").is_none() {
@@ -242,6 +248,7 @@ fn reduced_stack_child() {
     assert!(!marker.exists(), "rejected request must never run (no fork side effect)");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn transport_limit_uses_runtime_arg_max_under_reduced_stack() {
     if std::env::var_os("GEV_SE2A2_STACK_HELPER").is_some() {
