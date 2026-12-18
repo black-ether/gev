@@ -53,3 +53,10 @@ C1-E1 verdict NOT-YET. B1 descriptor isolation is closed; the original B2 callba
 - [x] Handshake terminology corrected in code comments, unit-test name, archived C1 record
 - [x] §5 unit/integration regression cases against the production mechanism
 - [x] Targeted tests + AI regressions once; targeted CI; full CI once on final candidate
+
+## Acceptance and consolidation (2026-12-18)
+
+- **Hana SE2a.1-C2-E2 verdict: ACCEPT SE2a.1** at evaluated implementation `0b3b850d42211b20ec9cf868eff99458293551bc` (relayed by Jojo, 2026-12-18 15:08 +0800). Acceptance covers the Unix supervision foundation only.
+- CI evidence at the evaluated revision: targeted CI run 50233522985 (`scope=unix-dev`) 3/3 success; full CI run 50233932757 (`scope=full`) 12/12 success on attempt 1.
+- Consolidated into `shell-execution` by merge commit `47b36b0` (no squash; C1+C2 corrective history preserved). Post-merge verification: `git diff 0b3b850..HEAD -- ai/` is empty — the production tree is byte-identical to the accepted implementation, so no redundant CI was run.
+- Integration obligations arising from SE2a.1 are recorded separately in `tasks/archive/docs-se2a-integration-obligations-1218-1508.md`. None were implemented during consolidation.
