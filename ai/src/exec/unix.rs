@@ -41,6 +41,29 @@
 //!   drain; an escaped process retaining the pipe cannot keep the
 //!   executor from returning and all owned descriptors are closed
 //!   before return.
+//! - Descriptor creation is close-on-exec from the moment each
+//!   descriptor exists (SE2a.1-C1/B1): `pipe2(O_CLOEXEC)` and
+//!   `F_DUPFD_CLOEXEC` on Linux/Android; on platforms without an
+//!   atomic form (macOS), descriptor creation through the fork is
+//!   serialised by a parent-side mutex held only by
+//!   `execute_process` callers. Nonblocking mode is applied only
+//!   to the supervisor's read ends; the child's stdout/stderr
+//!   write end stays blocking. This isolation covers this
+//!   module's own concurrency. It is NOT host-wide isolation: a
+//!   fork performed by unrelated host code can still capture a
+//!   not-yet-CLOEXEC descriptor on non-atomic platforms, and the
+//!   child still inherits any unrelated host descriptors the host
+//!   created without CLOEXEC, plus the host's signal mask and
+//!   ignored dispositions. The residual host-wide window must be
+//!   resolved or explicitly accepted before host enablement.
+//! - Unwind custody (SE2a.1-C1/B2): supervision runs under
+//!   `catch_unwind`; a panic (including in the output consumer)
+//!   triggers emergency cleanup with a discarding sink — the
+//!   panicking consumer is never invoked again — and then
+//!   resumes. An `OwnedProcess` dropped unreaped makes a bounded
+//!   reclamation attempt and otherwise transfers custody to a
+//!   reclamation thread; it never signals an identity after the
+//!   leader was reaped or ownership was lost (`ECHILD`).
 //! - Output bytes are handed only to the supplied callback. This
 //!   slice does not retain, sanitise or redact output; the accepted
 //!   bounded collector is integrated in SE2a.3.
@@ -113,7 +136,14 @@ pub const FINAL_DRAIN_BOUND: Duration = Duration::from_millis(100);
 pub const FINAL_DRAIN_MAX_BYTES: usize = 1024 * 1024;
 /// Output pipe read chunk size.
 pub const OUTPUT_READ_CHUNK: usize = 8192;
+
 const READ_CHUNKS_PER_TURN: usize = 16;
+
+/// Serialises pipe creation through fork on platforms without
+/// atomic close-on-exec pipe creation (SE2a.1-C1/B1). Parent-side
+/// only; never acquired after `fork` in the child.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+static SPAWN_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const STAGE_SETSID: i32 = 1;
 const STAGE_DUP_STDOUT: i32 = 2;
@@ -167,12 +197,22 @@ impl UnixProcessSpec {
 /// Execute one explicit Unix process under supervision.
 ///
 /// `on_output` receives merged stdout/stderr bytes as they are
-/// drained. This function owns no reader thread: it polls the
-/// nonblocking output descriptor itself, and closes every descriptor
-/// it opened before returning. Output retention/redaction is the
-/// caller's responsibility (the accepted bounded collector is wired
-/// in SE2a.3); the returned [`ExecResult::output`] is the empty
-/// excerpt in this foundation slice.
+/// drained. **Consumer requirement:** the callback runs on the
+/// supervisor thread and must be bounded and nonblocking — the
+/// documented timeout and cleanup bounds assume it returns
+/// promptly, and time spent inside the callback is time the
+/// supervisor cannot check the deadline or cancellation (a
+/// blocking callback delays the outcome by at least its own
+/// duration; the bounds do not silently cover arbitrary callback
+/// behaviour). If the callback panics, emergency custody cleanup
+/// runs with a discarding sink and the panic resumes (see module
+/// docs, unwind custody). This function owns no reader thread: it
+/// polls the nonblocking output descriptor itself, and closes
+/// every descriptor it opened before returning. Output
+/// retention/redaction is the caller's responsibility (the
+/// accepted bounded collector is wired in SE2a.3); the returned
+/// [`ExecResult::output`] is the empty excerpt in this foundation
+/// slice.
 pub fn execute_process<F>(
     spec: UnixProcessSpec,
     control: ExecControl,
@@ -199,6 +239,22 @@ where
         return finish(ExecOutcome::Cancelled, CleanupStatus::Complete);
     }
 
+    // SE2a.1-C1: reject a timeout that cannot be represented as a
+    // deadline. The previous behaviour silently treated an
+    // overflowing checked_add as "no deadline at all", disabling
+    // the timeout entirely; an out-of-range timeout is a spec
+    // error, reported like other pre-spawn preparation failures,
+    // and nothing is started.
+    if started.checked_add(spec.timeout).is_none() {
+        return finish(
+            ExecOutcome::SpawnFailed(format!(
+                "timeout {:?} is out of range and cannot be represented as a deadline",
+                spec.timeout
+            )),
+            CleanupStatus::Complete,
+        );
+    }
+
     let prepared = match PreparedExec::new(&spec) {
         Ok(prepared) => prepared,
         Err(reason) => return finish(ExecOutcome::SpawnFailed(reason), CleanupStatus::Complete),
@@ -207,6 +263,23 @@ where
         return finish(ExecOutcome::Cancelled, CleanupStatus::Complete);
     }
 
+    // SE2a.1-C1 (B1): platforms without atomic close-on-exec pipe
+    // creation (macOS has no pipe2) serialise descriptor creation
+    // through the fork and the parent's closing of the child's ends,
+    // so two execute_process calls in this process can never capture
+    // each other's not-yet-CLOEXEC descriptors. The guard is held
+    // only by the parent thread; the forked child never acquires it
+    // (exec_child does not touch it, and execve replaces the image).
+    // This covers executor-internal concurrency only: a fork by an
+    // unrelated host subsystem that creates its own descriptors
+    // non-atomically can still interleave on such platforms, and an
+    // execute_process fork can still inherit unrelated host
+    // descriptors that the host itself created without CLOEXEC.
+    // Host-wide descriptor isolation is therefore NOT claimed; the
+    // residual window must be resolved or explicitly accepted
+    // before host enablement (see module docs).
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _spawn_guard = SPAWN_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let pipes = match SpawnPipes::new() {
         Ok(pipes) => pipes,
         Err(reason) => return finish(ExecOutcome::SpawnFailed(reason), CleanupStatus::Complete),
@@ -254,11 +327,19 @@ where
     drop(pipes.out_write);
     drop(pipes.err_write);
     drop(pipes.stdin_read);
+    // The child's ends are closed in the parent and every pipe end
+    // is now CLOEXEC in both processes: the serialised creation
+    // window (non-atomic platforms) is over.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    drop(_spawn_guard);
 
     // Identity recorded for the owned process: after setsid succeeds,
     // leader_pid is pid, process-group id and session id. The leader
     // remains unreaped while its group identity is used.
-    let owned = OwnedProcess { leader_pid };
+    let mut owned = OwnedProcess {
+        leader_pid,
+        reaped: false,
+    };
     let mut error_read = Some(pipes.err_read);
     let mut handshake = Handshake::Pending;
     let mut error_record = [0u8; 8];
@@ -272,6 +353,15 @@ where
     let deadline = started.checked_add(spec.timeout);
     let mut observed_exit: Option<LeaderExit> = None;
 
+    // SE2a.1-C1 (B2): everything from here to the final drain runs
+    // under catch_unwind. A panic — in the output consumer, which is
+    // caller code invoked on this thread, or anywhere else in the
+    // supervision path — must not abandon the owned process group:
+    // on unwind, emergency custody cleanup runs with a discarding
+    // sink (the panicking consumer is never invoked again) and the
+    // original panic then resumes. The OwnedProcess Drop guard is
+    // the backstop for panics inside the emergency path itself.
+    let supervised = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
     let cause = loop {
         if matches!(handshake, Handshake::Pending) {
             step_handshake(
@@ -347,12 +437,38 @@ where
         TerminalCause::Uncertain(reason) => ExecOutcome::Uncertain(reason.clone()),
     };
 
-    let cleanup = cleanup_owned(owned, observed_exit, &mut output);
+    let cleanup = cleanup_owned(&mut owned, observed_exit, &mut output);
 
     // After process cleanup, permit only a bounded final drain. This
     // covers buffered bytes and blocks an escaped pipe holder from
     // extending the execution indefinitely.
     output.final_drain();
+    (outcome, cleanup)
+    }));
+    let (outcome, cleanup) = match supervised {
+        Ok(pair) => pair,
+        Err(payload) => {
+            // Emergency custody on unwind: full cleanup with a
+            // discarding sink. The consumer that panicked is never
+            // invoked again, output is dropped, and the original
+            // panic resumes afterwards so the caller observes the
+            // failure honestly (no fabricated ExecResult).
+            output.close();
+            let mut discard = |_: &[u8]| {};
+            let mut discard_reader = OutputReader {
+                fd: None,
+                eof: true,
+                error: None,
+                consumer: &mut discard,
+            };
+            if !owned.reaped {
+                let _ = cleanup_owned(&mut owned, None, &mut discard_reader);
+            }
+            drop(error_read);
+            drop(prepared);
+            std::panic::resume_unwind(payload);
+        }
+    };
     output.close();
     drop(error_read);
     drop(prepared);
@@ -364,12 +480,125 @@ struct OwnedProcess {
     /// After `setsid` succeeds this pid is also the process-group id
     /// and session id. It is never signaled after `waitpid` reaps it.
     leader_pid: i32,
+    /// Set once `waitpid` has reaped the leader (in `cleanup_owned`).
+    /// The Drop guard and the unwind path consult it before any
+    /// signal: after reaping, the identity may be recycled and must
+    /// never be signaled again (SE2a.1-C1/B2).
+    reaped: bool,
 }
 
 impl OwnedProcess {
     fn pid(&self) -> i32 {
         self.leader_pid
     }
+}
+
+/// Backstop custody (SE2a.1-C1/B2). If an `OwnedProcess` is dropped
+/// while its leader was never reaped — a panic that escaped the
+/// emergency cleanup in `execute_process`, or a cleanup that could
+/// not confirm reclamation — the group must not be silently
+/// abandoned. The guard never blocks unconditionally and never
+/// panics: it makes a bounded non-blocking reclamation attempt and,
+/// if reclamation still cannot be confirmed, explicitly transfers
+/// custody to a dedicated reclamation thread.
+impl Drop for OwnedProcess {
+    fn drop(&mut self) {
+        if !self.reaped {
+            emergency_reclaim(self.leader_pid);
+        }
+    }
+}
+
+/// Bounded, allocation-light emergency reclamation used by the
+/// `OwnedProcess` Drop guard. Ownership is established before any
+/// signal is sent: if the leader cannot be observed as our
+/// unreaped child (`ECHILD` — a foreign reaper took it, or it was
+/// already reaped), nothing is signaled.
+fn emergency_reclaim(pid: i32) {
+    match observe_leader(pid) {
+        // Ownership lost or unprovable: never signal.
+        Err(_) => return,
+        // Already exited and still unreaped: reap without blocking.
+        Ok(Some(_)) => {
+            let _ = poll_reap(pid, Duration::from_millis(100));
+            return;
+        }
+        Ok(None) => {}
+    }
+    // The leader is still our unreaped child, so its process-group
+    // identity cannot have been recycled: group signals are safe.
+    let _ = send_group_or_leader_signal(pid, libc::SIGTERM);
+    if poll_reap(pid, Duration::from_millis(150)) {
+        return;
+    }
+    let _ = send_group_or_leader_signal(pid, libc::SIGKILL);
+    if poll_reap(pid, Duration::from_millis(250)) {
+        return;
+    }
+    // Reclamation could not be confirmed within the bounded
+    // attempt: transfer custody explicitly to a reclamation thread
+    // rather than abandoning the group. If even the transfer fails,
+    // one last KILL + non-blocking reap attempt is all a destructor
+    // may honestly do; the process remains in its own session and
+    // this failure mode requires SIGKILL to have been ignored by
+    // the kernel (uninterruptible sleep), not by the process.
+    let spawned = std::thread::Builder::new()
+        .name("gev-exec-custody".to_string())
+        .spawn(move || custody_reclaim(pid));
+    if spawned.is_err() {
+        let _ = send_group_or_leader_signal(pid, libc::SIGKILL);
+        let _ = poll_reap(pid, Duration::from_millis(50));
+    }
+}
+
+/// Poll `waitpid(WNOHANG)` for up to `budget`. Returns true when
+/// the leader is known reaped — by us, or by anyone (`ECHILD`:
+/// custody is resolved either way, and the identity must not be
+/// signaled again).
+fn poll_reap(pid: i32, budget: Duration) -> bool {
+    let deadline = Instant::now() + budget;
+    loop {
+        let mut status = 0 as libc::c_int;
+        let result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if result == pid {
+            return true;
+        }
+        if result < 0 {
+            let errno = last_errno();
+            if errno == libc::ECHILD {
+                return true;
+            }
+            if errno != libc::EINTR {
+                return false;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Custody-thread reclamation: the full TERM -> grace -> KILL
+/// sequence with no output consumer, ending in a reap. Runs on its
+/// own thread, so its bounded waits do not block a destructor or a
+/// caller. The leader is our unreaped child throughout (transferred
+/// before any reap), so group identity cannot be recycled while
+/// this runs.
+fn custody_reclaim(pid: i32) {
+    let _ = send_group_or_leader_signal(pid, libc::SIGTERM);
+    if poll_reap(pid, TERM_GRACE) {
+        return;
+    }
+    let _ = send_group_or_leader_signal(pid, libc::SIGKILL);
+    if poll_reap(pid, KILL_SETTLE_BOUND) {
+        return;
+    }
+    // SIGKILL has been delivered; a blocking reap on this dedicated
+    // thread is bounded by the kernel completing the kill (a leader
+    // in uninterruptible sleep delays it, and this thread — not the
+    // host — waits).
+    let _ = reap_leader(pid);
 }
 
 enum Handshake {
@@ -404,9 +633,28 @@ fn resolve_handshake_after_exit(
         return Some(cause);
     }
     if matches!(handshake, Handshake::Pending) {
-        return Some(TerminalCause::Uncertain(
-            "spawn handshake unresolved after leader exit".to_string(),
-        ));
+        // SE2a.1-C1: EOF is the wrong completion condition here.
+        // The handshake write end is dup2'd onto the child's
+        // stderr, so EOF waits for the leader *and every descendant
+        // that inherited stderr* — and under concurrency it also
+        // waits for unrelated sibling children caught between fork
+        // and execve holding an inherited copy. The leader's exit
+        // itself is the completion proof: the child writes its
+        // failure record (one atomic 8-byte write) strictly before
+        // exiting, so once the leader is observed exited, any
+        // record it ever wrote is already in the pipe and was
+        // drained by the step above. Zero record bytes therefore
+        // proves the child passed the final pre-exec write point,
+        // i.e. execve succeeded — regardless of who still holds
+        // the write end. A partial record means the leader died
+        // mid-write: genuinely unresolved, reported Uncertain.
+        if *record_len == 0 {
+            *handshake = Handshake::Succeeded;
+            return None;
+        }
+        return Some(TerminalCause::Uncertain(format!(
+            "partial spawn handshake record after leader exit ({record_len} of 8 bytes)"
+        )));
     }
     None
 }
@@ -527,15 +775,17 @@ fn lift_fd(fd: Fd) -> Result<Fd, String> {
         set_cloexec(fd.raw())?;
         return Ok(fd);
     }
-    let new_fd = unsafe { libc::fcntl(fd.raw(), libc::F_DUPFD, 3) };
+    // F_DUPFD_CLOEXEC: the lifted descriptor is close-on-exec from
+    // the moment it exists (SE2a.1-C1/B1); the previous F_DUPFD +
+    // separate fcntl had the same capture window as pipe().
+    let new_fd = unsafe { libc::fcntl(fd.raw(), libc::F_DUPFD_CLOEXEC, 3) };
     if new_fd < 0 {
         return Err(format!(
-            "fcntl(F_DUPFD) failed: {}",
+            "fcntl(F_DUPFD_CLOEXEC) failed: {}",
             errno_text(last_errno())
         ));
     }
     let lifted = Fd(new_fd);
-    set_cloexec(lifted.raw())?;
     // `fd` drops here, closing the original low descriptor.
     Ok(lifted)
 }
@@ -569,7 +819,21 @@ impl SpawnPipes {
 
 fn make_pipe() -> Result<(Fd, Fd), String> {
     let mut raw = [0 as libc::c_int; 2];
-    if unsafe { libc::pipe(raw.as_mut_ptr()) } != 0 {
+    // SE2a.1-C1 (B1): create both ends close-on-exec *atomically*
+    // where the platform supports it. The previous sequence —
+    // pipe() followed by a separate fcntl(F_SETFD, FD_CLOEXEC) —
+    // left a window in which a concurrent fork in another thread
+    // captured the descriptor without CLOEXEC; the creator's later
+    // fcntl does not affect the forked copy, so the descriptor
+    // survived that child's execve into an unrelated program
+    // (measured: foreign descriptors visible in executed children,
+    // and a handshake write end held open by a foreign child,
+    // misclassifying a clean exit as Uncertain).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let result = unsafe { libc::pipe2(raw.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let result = unsafe { libc::pipe(raw.as_mut_ptr()) };
+    if result != 0 {
         return Err(format!("pipe failed: {}", errno_text(last_errno())));
     }
     let read = Fd(raw[0]);
@@ -742,7 +1006,30 @@ fn step_handshake(
             if *record_len == record.len() {
                 let stage = i32::from_ne_bytes([record[0], record[1], record[2], record[3]]);
                 let errno = i32::from_ne_bytes([record[4], record[5], record[6], record[7]]);
-                *handshake = Handshake::Failed { stage, errno };
+                // SE2a.1-C1: validate the complete record before
+                // classifying it as a spawn failure. A record whose
+                // stage is not one the child can send, or whose
+                // errno is not a plausible errno value, is not
+                // evidence of a pre-exec failure — it is a
+                // malformed handshake and the outcome is Uncertain,
+                // never a fabricated SpawnFailed.
+                let valid_stage = matches!(
+                    stage,
+                    STAGE_SETSID
+                        | STAGE_DUP_STDOUT
+                        | STAGE_DUP_STDERR
+                        | STAGE_DUP_STDIN
+                        | STAGE_CHDIR
+                        | STAGE_EXEC
+                );
+                let valid_errno = errno > 0 && errno < 4096;
+                *handshake = if valid_stage && valid_errno {
+                    Handshake::Failed { stage, errno }
+                } else {
+                    Handshake::Malformed(format!(
+                        "invalid spawn handshake record (stage {stage}, errno {errno})"
+                    ))
+                };
                 *error_read = None;
                 return;
             }
@@ -1182,10 +1469,16 @@ fn group_live_members(_pgid: i32, _exclude_leader: Option<i32>) -> Result<usize,
 }
 
 fn cleanup_owned<F: FnMut(&[u8])>(
-    owned: OwnedProcess,
+    owned: &mut OwnedProcess,
     mut exit: Option<LeaderExit>,
     output: &mut OutputReader<'_, F>,
 ) -> CleanupStatus {
+    // Already reaped (e.g. an earlier cleanup completed before a
+    // later panic triggered the emergency path): the identity may
+    // be recycled — never signal or wait on it again.
+    if owned.reaped {
+        return CleanupStatus::Complete;
+    }
     let pid = owned.pid();
     let mut error: Option<String> = None;
     let mut survivors_possible = false;
@@ -1317,8 +1610,11 @@ fn cleanup_owned<F: FnMut(&[u8])>(
     }
 
     if exit.is_some() {
-        if let Err(reason) = reap_leader(pid) {
-            error.get_or_insert(reason);
+        match reap_leader(pid) {
+            Ok(()) => owned.reaped = true,
+            Err(reason) => {
+                error.get_or_insert(reason);
+            }
         }
         if let Some(reason) = error {
             CleanupStatus::Failed(reason)
@@ -1447,7 +1743,70 @@ mod tests {
     }
 
     #[test]
-    fn leader_exit_marks_unresolved_handshake_uncertain() {
+    fn invalid_handshake_records_are_malformed_not_spawn_failed() {
+        for (stage, errno) in [(99, libc::ENOENT), (STAGE_CHDIR, 0), (STAGE_EXEC, -1)] {
+            let (read, write) = make_pipe().expect("pipe");
+            set_nonblock(read.raw()).expect("nonblocking handshake read");
+            write_record(&write, ChildErrorRecord { stage, errno });
+            drop(write);
+
+            let mut error_read = Some(read);
+            let mut handshake = Handshake::Pending;
+            let mut record = [0u8; 8];
+            let mut record_len = 0usize;
+            let cause = resolve_handshake_after_exit(
+                &mut error_read,
+                &mut handshake,
+                &mut record,
+                &mut record_len,
+            )
+            .expect("invalid record must be uncertain, not spawn-failed");
+            match cause {
+                TerminalCause::Uncertain(reason) => {
+                    assert!(
+                        reason.contains("invalid spawn handshake record"),
+                        "reason {reason}"
+                    );
+                }
+                other => panic!("expected Uncertain for stage {stage}/errno {errno}, got {other:?}"),
+            }
+            assert!(matches!(handshake, Handshake::Malformed(_)));
+        }
+    }
+
+    #[test]
+    fn pipe_ends_are_cloexec_and_only_read_ends_nonblocking() {
+        // B1: every pipe end must be close-on-exec from creation,
+        // and nonblocking mode must be confined to the supervisor
+        // read ends — the child's stdout/stderr write end stays
+        // blocking.
+        let pipes = SpawnPipes::new().expect("pipes");
+        for fd in [
+            pipes.out_read.raw(),
+            pipes.out_write.raw(),
+            pipes.err_read.raw(),
+            pipes.err_write.raw(),
+            pipes.stdin_read.raw(),
+        ] {
+            let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(fd_flags >= 0 && fd_flags & libc::FD_CLOEXEC != 0, "fd {fd} not CLOEXEC");
+            assert!(fd > 2, "fd {fd} not lifted above the standard range");
+        }
+        for fd in [pipes.out_read.raw(), pipes.err_read.raw()] {
+            let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert!(fl >= 0 && fl & libc::O_NONBLOCK != 0, "read fd {fd} must be nonblocking");
+        }
+        let fl = unsafe { libc::fcntl(pipes.out_write.raw(), libc::F_GETFL) };
+        assert!(fl >= 0 && fl & libc::O_NONBLOCK == 0, "child output write end must stay blocking");
+    }
+
+    #[test]
+    fn leader_exit_with_no_record_bytes_proves_spawn_succeeded() {
+        // SE2a.1-C1: the write end is still held open here (by this
+        // test), so EOF never arrives — but the leader's exit is
+        // itself the proof: a pre-exec failure record is written
+        // strictly before the child exits, so zero drained record
+        // bytes after the exit means execve succeeded.
         let (read, write) = make_pipe().expect("pipe");
         set_nonblock(read.raw()).expect("nonblocking handshake read");
 
@@ -1460,18 +1819,47 @@ mod tests {
             &mut handshake,
             &mut record,
             &mut record_len,
+        );
+        assert!(cause.is_none(), "expected natural exit, got {cause:?}");
+        assert!(matches!(handshake, Handshake::Succeeded));
+        drop(write);
+    }
+
+    #[test]
+    fn leader_exit_with_partial_record_is_uncertain() {
+        let (read, write) = make_pipe().expect("pipe");
+        set_nonblock(read.raw()).expect("nonblocking handshake read");
+        // Half a record: the leader died mid-write.
+        let partial = [3u8, 0, 0, 0];
+        let n = unsafe {
+            libc::write(
+                write.raw(),
+                partial.as_ptr() as *const libc::c_void,
+                partial.len(),
+            )
+        };
+        assert_eq!(n, 4);
+        drop(write);
+
+        let mut error_read = Some(read);
+        let mut handshake = Handshake::Pending;
+        let mut record = [0u8; 8];
+        let mut record_len = 0usize;
+        let cause = resolve_handshake_after_exit(
+            &mut error_read,
+            &mut handshake,
+            &mut record,
+            &mut record_len,
         )
-        .expect("unresolved handshake must be uncertain");
+        .expect("partial record must be uncertain");
         match cause {
             TerminalCause::Uncertain(reason) => {
                 assert!(
-                    reason.contains("unresolved after leader exit"),
+                    reason.contains("incomplete spawn handshake record"),
                     "reason {reason}"
                 );
             }
-            other => panic!("expected Uncertain cause, got {other:?}"),
+            other => panic!("expected Uncertain, got {other:?}"),
         }
-        assert!(matches!(handshake, Handshake::Pending));
-        drop(write);
     }
 }

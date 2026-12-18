@@ -877,3 +877,94 @@ fn escaped_process_retaining_output_pipe_does_not_block_return() {
         "independent fixture cleanup must remove escaped process"
     );
 }
+
+// ---- SE2a.1-C1 regression coverage ----
+
+#[cfg(target_os = "linux")]
+const FD_LIST_SCRIPT: &str = "ls -1 /proc/self/fd";
+#[cfg(target_os = "macos")]
+const FD_LIST_SCRIPT: &str = "ls -1 /dev/fd";
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const FD_LIST_SCRIPT: &str = "ls -1 /proc/self/fd";
+
+#[test]
+fn concurrent_executions_are_descriptor_isolated() {
+    // B1 regression (adapted from both evaluators' reproductions):
+    // many concurrent executions whose children enumerate their own
+    // descriptors. Every child must see exactly the standard
+    // descriptors plus the enumerator's own directory descriptor,
+    // every outcome must be a clean Exited(0) (a foreign child
+    // holding this execution's handshake write end previously
+    // misclassified it as Uncertain), and no execution may observe
+    // another execution's marker.
+    let mut handles = Vec::new();
+    for thread in 0..6u32 {
+        handles.push(std::thread::spawn(move || {
+            for iteration in 0..60u32 {
+                let marker = format!("EVL-MARKER-{thread}-{iteration}");
+                let script = format!("printf '{marker}\\n'; {FD_LIST_SCRIPT}");
+                let mut out = Vec::new();
+                let result = execute_process(
+                    spec(
+                        "/bin/sh",
+                        vec![s("-c"), s(&script)],
+                        &std::env::temp_dir(),
+                        minimal_env(),
+                        Duration::from_secs(10),
+                    ),
+                    ExecControl::new(),
+                    |bytes| out.extend_from_slice(bytes),
+                );
+                assert_eq!(
+                    result.outcome,
+                    ExecOutcome::Exited(0),
+                    "thread {thread} iteration {iteration}: outcome {:?} cleanup {:?}",
+                    result.outcome,
+                    result.cleanup
+                );
+                assert_eq!(result.cleanup, CleanupStatus::Complete);
+                let text = String::from_utf8_lossy(&out).into_owned();
+                let mut lines = text.lines();
+                assert_eq!(lines.next(), Some(marker.as_str()), "own marker missing: {text}");
+                let fds: Vec<&str> = lines.collect();
+                assert_eq!(
+                    fds,
+                    vec!["0", "1", "2", "3"],
+                    "thread {thread} iteration {iteration}: foreign descriptors inherited: {text}"
+                );
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("concurrent execution thread panicked");
+    }
+}
+
+#[test]
+fn overflowing_timeout_is_rejected_without_spawning() {
+    let temp = TempDir::new("timeout-overflow");
+    let marker = temp.path().join("ran");
+    let result = execute_process(
+        spec(
+            "/bin/sh",
+            vec![
+                s("-c"),
+                s("printf ran > \"$1\""),
+                s("sh"),
+                marker.as_os_str().to_os_string(),
+            ],
+            temp.path(),
+            minimal_env(),
+            Duration::MAX,
+        ),
+        ExecControl::new(),
+        |_| {},
+    );
+    assert!(
+        matches!(result.outcome, ExecOutcome::SpawnFailed(_)),
+        "overflowing timeout must be rejected as a spawn failure, got {:?}",
+        result.outcome
+    );
+    assert_eq!(result.cleanup, CleanupStatus::Complete);
+    assert!(!marker.exists(), "rejected timeout must not start a process");
+}
