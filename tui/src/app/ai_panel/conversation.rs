@@ -9,18 +9,23 @@ use super::config::ai_setup_notice;
 use super::context::PanelDocument;
 
 impl Model {
-    /// Create the research logger when a log
-    /// directory is configured (the env var beats
+    /// Create the research logger when an explicit
+    /// log destination is configured (the env var beats
     /// `ai.toml`; see `crate::ailog`) and record the
     /// session's start. Runs at panel open; once a
     /// logger exists it is kept for the whole gev
     /// session. With nothing configured — the default
-    /// — this is a no-op and no file is ever created.
+    /// — this is a no-op and no file is ever created:
+    /// the editor never enables recording automatically
+    /// (the canonical ~/.gev/sessions default applies to
+    /// hosts that explicitly request recording, like the
+    /// CLI's --log). An explicit empty `log_dir` also
+    /// keeps recording off.
     pub(super) fn ai_log_ensure(&mut self) {
         if self.ai.session.logger().is_some() {
             return;
         }
-        let Some(dir) = ailog::resolve_log_dir(self.ai.log_dir_cfg.as_deref()) else {
+        let Some(dir) = ailog::resolve_explicit_log_dir(self.ai.log_dir_cfg.as_deref()) else {
             return;
         };
         // The bootstrap itself — create, scrub-secret

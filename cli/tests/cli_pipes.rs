@@ -258,6 +258,9 @@ impl TempHome {
     fn base_command(&self, exe: &Path) -> Command {
         let mut cmd = Command::new(exe);
         cmd.env("HOME", &self.home).env("USERPROFILE", &self.home);
+        // Never inherit the developer's recording/config overrides;
+        // fixtures that test overrides set them explicitly per child.
+        cmd.env_remove("GEV_AI_LOG_DIR").env_remove("GEV_CONFIG_DIR");
         for var in [
             "ALL_PROXY",
             "all_proxy",
@@ -1170,6 +1173,41 @@ fn daemon_reuses_gev_with_identical_snapshot_requests_and_logs() {
         }
     }
     assert_eq!(logs[0], logs[1]);
+}
+
+#[test]
+fn embedded_and_daemon_logging_default_to_the_persistent_session_root() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-default-root", &stub, "auth = \"none\"");
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+
+    let embedded = home.run(&["--log", "embedded question"]);
+    assert_eq!(embedded.status.code(), Some(0), "{}", stderr(&embedded));
+    assert_eq!(stdout(&embedded), format!("{REPLY}\n"));
+
+    let remote = home.run(&["--backend", "daemon", "--log", "daemon question"]);
+    assert_eq!(remote.status.code(), Some(0), "{}", stderr(&remote));
+    assert_eq!(stdout(&remote), format!("{REPLY}\n"));
+
+    let root = home.home.join(".gev").join("sessions");
+    let sessions = logged_events(&root);
+    assert_eq!(sessions.len(), 2, "one isolated session per host: {sessions:?}");
+    let ids: Vec<&str> = sessions
+        .iter()
+        .map(|events| events[0]["session_id"].as_str().unwrap())
+        .collect();
+    assert_ne!(ids[0], ids[1], "embedded and daemon sessions have distinct identities");
+    for events in &sessions {
+        let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds.first(), Some(&"session_start"));
+        assert_eq!(kinds.last(), Some(&"session_end"));
+        let id = events[0]["session_id"].as_str().unwrap();
+        assert!(events.iter().all(|event| event["session_id"] == id));
+    }
+    // The default root is created only under the fixture home.
+    assert!(!home.root.join("logs").exists());
+    assert_eq!(stub.bodies().len(), 2);
+    assert_eq!(stub.dropped(), 0);
 }
 
 #[test]

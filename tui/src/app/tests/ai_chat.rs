@@ -339,12 +339,66 @@ fn ai_logging_off_by_default_creates_nothing() {
     ai_wait_idle(&mut m);
     assert_eq!(ai_answers(&m), vec!["Plain answer.".to_string()]);
     // Nothing but the config directory exists in
-    // the temp HOME: no session dirs anywhere.
+    // the temp HOME: no session dirs anywhere,
+    // including the canonical ~/.gev/sessions root.
     let names: Vec<String> = std::fs::read_dir(&home)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(names, [".config".to_string()]);
+    assert!(
+        !home.join(".gev").exists(),
+        "the editor never enables the canonical recording root automatically"
+    );
+    std::fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn ai_logging_editor_uses_config_override_and_env_precedence() {
+    let url = ai_stub(vec![ai_sse(&["Plain answer."])]);
+    let _home_guard = lock_unpoisoned(&HOME_LOCK);
+    let (home, _default_log_dir) = ai_log_home(&url);
+    let config_logs = home.join("config-logs");
+    let env_logs = home.join("env-logs");
+    let ai_path = home.join(".config").join("gev").join("ai.toml");
+    let text = std::fs::read_to_string(&ai_path).unwrap();
+    std::fs::write(
+        &ai_path,
+        format!("log_dir = '{}'\n{text}", config_logs.display()),
+    )
+    .unwrap();
+    let home_env = EnvRestore::set("HOME", home.as_os_str());
+    let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
+    let mut m = two_root_model();
+    press(&mut m, KeyCode::Char('a'));
+    assert!(m.ai.session.logger().is_some(), "configured editor logger attaches");
+    let configured_session = m.ai.session.logger().unwrap().session_dir().to_path_buf();
+    assert!(
+        configured_session.starts_with(&config_logs),
+        "ai.toml log_dir overrides the default: {configured_session:?}"
+    );
+    assert!(
+        !home.join(".gev").exists(),
+        "the default root stayed untouched"
+    );
+
+    // A fresh panel with GEV_AI_LOG_DIR set: the env override wins
+    // over ai.toml's log_dir.
+    drop(m);
+    let _env_log_dir = EnvRestore::set("GEV_AI_LOG_DIR", env_logs.as_os_str());
+    let mut m = two_root_model();
+    press(&mut m, KeyCode::Char('a'));
+    assert!(m.ai.session.logger().is_some(), "env-overridden editor logger attaches");
+    let env_session = m.ai.session.logger().unwrap().session_dir().to_path_buf();
+    assert!(
+        env_session.starts_with(&env_logs),
+        "GEV_AI_LOG_DIR beats ai.toml: {env_session:?}"
+    );
+    assert!(
+        !home.join(".gev").exists(),
+        "the default root stayed untouched under overrides"
+    );
+    drop(home_env);
     std::fs::remove_dir_all(&home).ok();
 }
 

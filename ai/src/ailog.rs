@@ -2,18 +2,23 @@
 //! (GEV-Phase 1 — Observability): optional, persistent
 //! records of AI sessions, for research use.
 //!
-//! Logging is OFF unless a log directory is configured
-//! — `log_dir` in `ai.toml`, or the `GEV_AI_LOG_DIR`
-//! environment variable (which wins). With it off,
-//! nothing here is constructed and the panel behaves
-//! exactly as before. With it on, each gev run gets a
-//! session directory `<log_dir>/<YYYYMMDD-HHMMSS>-<id>/`
-//! holding `events.jsonl` (one JSON object per event)
-//! and `payloads/` (sidecar files: the exact request
-//! bodies sent, the assembled responses, the fetched
-//! chunks), referenced from the events by relative
-//! path. The log is separate from the conversation:
-//! the panel's history and transcript never read it.
+//! Logging remains optional and OFF unless a host requests
+//! it (the CLI's `--log`, or the editor's configured log
+//! destination). A requested recording uses, in order:
+//! the `GEV_AI_LOG_DIR` environment variable (when
+//! non-empty), `log_dir` in `ai.toml` (when non-empty),
+//! or the canonical persistent root `<home>/.gev/sessions`
+//! unless `log_dir` is explicitly empty (recording
+//! disabled). With logging off, nothing here is
+//! constructed and no directory is created. With it on,
+//! each gev run gets a session directory
+//! `<log_dir>/<YYYYMMDD-HHMMSS>-<id>/` holding
+//! `events.jsonl` (one JSON object per event) and
+//! `payloads/` (sidecar files: the exact request bodies
+//! sent, the assembled responses, the fetched chunks),
+//! referenced from the events by relative path. The log
+//! is separate from the conversation: the panel's history
+//! and transcript never read it.
 //!
 //! Hygiene: the API key never enters a record. Headers
 //! are never recorded; the logger is handed the key
@@ -1690,21 +1695,81 @@ pub fn bootstrap_logger(
     Some(logger)
 }
 
-/// Resolve the configured log directory: the
-/// `GEV_AI_LOG_DIR` environment variable (when set and
-/// non-empty) beats the `ai.toml` `log_dir`. `None`
-/// (the default) means logging is off.
-pub fn resolve_log_dir(config_log_dir: Option<&str>) -> Option<PathBuf> {
-    if let Ok(v) = std::env::var("GEV_AI_LOG_DIR") {
-        let v = v.trim();
-        if !v.is_empty() {
-            return Some(PathBuf::from(v));
+/// The explicit-destination resolution before the canonical
+/// default is considered: an explicit empty `log_dir` is the
+/// recording-disable setting, while an unset `log_dir` is
+/// simply an unspecified destination.
+enum ConfiguredLogDir {
+    Override(PathBuf),
+    Disabled,
+    Unspecified,
+}
+
+fn configured_log_dir_with(
+    config_log_dir: Option<&str>,
+    get: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> ConfiguredLogDir {
+    // Existing precedence: a set, non-empty GEV_AI_LOG_DIR beats
+    // ai.toml's log_dir. An empty env var is ignored, and a
+    // non-UTF-8 or empty value does not override the config.
+    if let Some(v) = get("GEV_AI_LOG_DIR") {
+        if let Some(v) = v.to_str() {
+            let v = v.trim();
+            if !v.is_empty() {
+                return ConfiguredLogDir::Override(PathBuf::from(v));
+            }
         }
     }
-    config_log_dir
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+    match config_log_dir {
+        Some(v) if v.trim().is_empty() => ConfiguredLogDir::Disabled,
+        Some(v) => ConfiguredLogDir::Override(PathBuf::from(v.trim())),
+        None => ConfiguredLogDir::Unspecified,
+    }
+}
+
+/// Resolve an explicit custom destination only (`GEV_AI_LOG_DIR`
+/// beats `ai.toml`'s `log_dir`). An explicit empty `log_dir`
+/// disables recording; `None` means no explicit destination was
+/// configured (logging stays off for hosts that require opt-in,
+/// such as the editor). No directory is created.
+pub fn resolve_explicit_log_dir(config_log_dir: Option<&str>) -> Option<PathBuf> {
+    resolve_explicit_log_dir_with(config_log_dir, &|name| std::env::var_os(name))
+}
+
+/// Pure explicit-destination resolution for tests and shared
+/// host use.
+pub fn resolve_explicit_log_dir_with(
+    config_log_dir: Option<&str>,
+    get: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    match configured_log_dir_with(config_log_dir, get) {
+        ConfiguredLogDir::Override(path) => Some(path),
+        ConfiguredLogDir::Disabled | ConfiguredLogDir::Unspecified => None,
+    }
+}
+
+/// Resolve a requested recording's destination: the explicit
+/// override (`GEV_AI_LOG_DIR` beats `ai.toml`'s `log_dir`), else
+/// the canonical persistent root `<home>/.gev/sessions`. An
+/// explicit empty `log_dir` disables recording even when a host
+/// requested it. `None` means no destination could be resolved
+/// (no override, explicit disable, or no home directory). Path
+/// resolution never creates a directory.
+pub fn resolve_log_dir(config_log_dir: Option<&str>) -> Option<PathBuf> {
+    resolve_log_dir_with(config_log_dir, &|name| std::env::var_os(name))
+}
+
+/// Pure requested-recording resolution for tests and shared host
+/// use.
+pub fn resolve_log_dir_with(
+    config_log_dir: Option<&str>,
+    get: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    match configured_log_dir_with(config_log_dir, get) {
+        ConfiguredLogDir::Override(path) => Some(path),
+        ConfiguredLogDir::Disabled => None,
+        ConfiguredLogDir::Unspecified => crate::paths::sessions_dir_with(get),
+    }
 }
 
 #[cfg(test)]
@@ -1930,22 +1995,147 @@ mod tests {
         );
     }
 
+    fn fake_log_env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        let map: std::collections::HashMap<String, std::ffi::OsString> = pairs
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string(),
+                    std::ffi::OsString::from(v),
+                )
+            })
+            .collect();
+        move |name| map.get(name).cloned()
+    }
+
     #[test]
-    fn resolve_log_dir_env_beats_config() {
-        // No env manipulation here (process-global and
-        // racy across tests): the config path is the
-        // fallback whenever the env var is unset/empty,
-        // which is the test environment's state unless
-        // a caller set it. Only the pure cases are
-        // pinned.
-        assert_eq!(resolve_log_dir(None), None);
-        assert_eq!(resolve_log_dir(Some("  ")), None);
-        if std::env::var_os("GEV_AI_LOG_DIR").is_none() {
-            assert_eq!(
-                resolve_log_dir(Some("rel/dir")),
-                Some(PathBuf::from("rel/dir"))
-            );
+    fn resolve_log_dir_precedence_default_and_disable() {
+        let home = fake_log_env(&[("HOME", "/home/tester")]);
+        // Requested recording with no custom destination resolves
+        // to the canonical persistent root under the home chain.
+        assert_eq!(
+            resolve_log_dir_with(None, &home),
+            Some(PathBuf::from("/home/tester/.gev/sessions"))
+        );
+        // An env override beats ai.toml and the default.
+        let env_override = fake_log_env(&[
+            ("HOME", "/home/tester"),
+            ("GEV_AI_LOG_DIR", "/srv/logs"),
+        ]);
+        assert_eq!(
+            resolve_log_dir_with(Some("/tmp/config-logs"), &env_override),
+            Some(PathBuf::from("/srv/logs"))
+        );
+        // A config override beats the default.
+        assert_eq!(
+            resolve_log_dir_with(Some("rel/dir"), &home),
+            Some(PathBuf::from("rel/dir"))
+        );
+        // Blank env is ignored (existing precedence): config then
+        // default apply.
+        let blank_env = fake_log_env(&[("HOME", "/home/tester"), ("GEV_AI_LOG_DIR", "  ")]);
+        assert_eq!(
+            resolve_log_dir_with(Some("/tmp/config-logs"), &blank_env),
+            Some(PathBuf::from("/tmp/config-logs"))
+        );
+        assert_eq!(
+            resolve_log_dir_with(None, &blank_env),
+            Some(PathBuf::from("/home/tester/.gev/sessions"))
+        );
+        // An explicitly empty/blank log_dir disables recording,
+        // even when the host requested it.
+        assert_eq!(resolve_log_dir_with(Some(""), &home), None);
+        assert_eq!(resolve_log_dir_with(Some("  "), &home), None);
+        assert_eq!(
+            resolve_explicit_log_dir_with(Some(""), &home),
+            None
+        );
+        // The editor's explicit-destination path never invents the
+        // default: unspecified or disabled stays off.
+        assert_eq!(resolve_explicit_log_dir_with(None, &home), None);
+        assert_eq!(
+            resolve_explicit_log_dir_with(Some("/tmp/config-logs"), &home),
+            Some(PathBuf::from("/tmp/config-logs"))
+        );
+        // No home and no override/disable: no destination exists.
+        let no_home = fake_log_env(&[]);
+        assert_eq!(resolve_log_dir_with(None, &no_home), None);
+    }
+
+    #[test]
+    fn resolution_and_off_do_not_create_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "gev-ailog-resolve-{}-{}",
+            std::process::id(),
+            new_session_id()
+        ));
+        let home_text = root.display().to_string();
+        let env = fake_log_env(&[("HOME", &home_text)]);
+        assert_eq!(
+            resolve_log_dir_with(None, &env),
+            Some(root.join(".gev").join("sessions"))
+        );
+        assert_eq!(resolve_explicit_log_dir_with(None, &env), None);
+        assert_eq!(resolve_explicit_log_dir_with(Some(""), &env), None);
+        assert!(
+            !root.exists(),
+            "resolution alone creates no ~/.gev or session directories"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_sessions_are_isolated_under_one_base() {
+        let base = std::env::temp_dir().join(format!(
+            "gev-ailog-concurrent-{}-{}",
+            std::process::id(),
+            new_session_id()
+        ));
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut threads = Vec::new();
+        for i in 0..4 {
+            let base = base.clone();
+            let barrier = barrier.clone();
+            threads.push(std::thread::spawn(move || {
+                let session_id = format!("concurrent-session-{i}");
+                barrier.wait();
+                let logger = AiLogger::create_with_id(&base, &session_id)
+                    .expect("a concurrent logger creates its own session directory");
+                logger.session_start(serde_json::json!({"host": format!("host-{i}")}));
+                let dir = logger.session_dir().to_path_buf();
+                drop(logger);
+                (session_id, dir)
+            }));
         }
+        let mut dirs = Vec::new();
+        for thread in threads {
+            let (session_id, dir) = thread.join().expect("logger thread joins");
+            assert!(
+                dir.to_string_lossy().ends_with(&session_id),
+                "session directory carries its native id: {dir:?}"
+            );
+            let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+            assert!(events.contains(&session_id), "own events: {events}");
+            for other in 0..4 {
+                let other_id = format!("concurrent-session-{other}");
+                if other_id != session_id {
+                    assert!(
+                        !events.contains(&other_id),
+                        "another session's events leaked into {session_id}: {events}"
+                    );
+                }
+            }
+            dirs.push(dir);
+        }
+        dirs.sort();
+        dirs.dedup();
+        assert_eq!(dirs.len(), 4, "every session has its own directory: {dirs:?}");
+        let entries: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(entries.len(), 4, "one directory per session: {entries:?}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn temp_logger(secret: Option<&str>) -> (Arc<AiLogger>, PathBuf) {

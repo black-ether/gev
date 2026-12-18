@@ -634,12 +634,11 @@ impl AiProviders {
                 .map(str::trim)
                 .unwrap_or_default()
                 .to_string(),
-            log_dir: file
-                .log_dir
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
+            // Preserve an explicitly present empty value: it is
+            // the explicit recording-disable setting (the
+            // canonical default session root applies only when
+            // no custom destination and no disable were set).
+            log_dir: file.log_dir.as_deref().map(|s| s.trim().to_string()),
             context_policy: file
                 .context_policy
                 .as_deref()
@@ -1415,13 +1414,17 @@ model = "google/gemma-4-31b-it:free"
 # protocol instructions, which always apply.
 # system_prompt_extra = ""
 
-# Optional research logging (off unless set): when a
+# Optional research logging destination (off by
+# default unless a host requests recording): when a
 # log directory is configured here — or via the
 # GEV_AI_LOG_DIR environment variable, which wins —
-# each run records its AI sessions (questions, request
-# bodies, responses, usage, fetches) as JSONL plus
-# payload files under <dir>/<session>/. API keys are
-# never recorded. See docs/tui/AI.md, "Research
-# logging".
+# each requested recording writes its AI sessions
+# (questions, request bodies, responses, usage,
+# fetches) as JSONL plus payload files under
+# <dir>/<session>/. A requested recording with no
+# custom destination uses ~/.gev/sessions; set
+# log_dir = "" to disable recording explicitly. API
+# keys are never recorded. See docs/tui/AI.md,
+# "Research logging".
 # log_dir = ""
 "##;

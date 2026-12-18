@@ -150,6 +150,24 @@ pub fn gevcard_path_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathB
     config_file_path_with(get, "gevcard.toml")
 }
 
+/// The per-user persistent application-data directory for
+/// gev: `<home>/.gev` under the same home chain every
+/// configuration path uses. This is deliberately separate
+/// from the configuration root (`~/.config/gev`, or
+/// `GEV_CONFIG_DIR`) because it holds persistent
+/// session recordings rather than configuration.
+pub fn data_dir_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    home_dir_with(get).map(|home| home.join(".gev"))
+}
+
+/// The canonical default persistent recording root:
+/// `<home>/.gev/sessions`. Only a requested recording
+/// resolves/creates a session directory beneath it; path
+/// resolution itself creates nothing.
+pub fn sessions_dir_with(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    data_dir_with(get).map(|dir| dir.join("sessions"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,5 +214,24 @@ mod tests {
             config_dir_with(&get),
             Some(PathBuf::from("/home/tester/.config/gev"))
         );
+    }
+
+    #[test]
+    fn sessions_dir_defaults_to_home_dot_gev_and_ignores_config_dir() {
+        let get = fake_env(&[
+            ("HOME", "/home/tester"),
+            ("GEV_CONFIG_DIR", "/srv/gev-dev/config"),
+        ]);
+        assert_eq!(
+            sessions_dir_with(&get),
+            Some(PathBuf::from("/home/tester/.gev/sessions"))
+        );
+        // The home chain still supplies the fallback platforms.
+        let windows = fake_env(&[("USERPROFILE", r"C:\Users\tester")]);
+        assert_eq!(
+            sessions_dir_with(&windows),
+            Some(PathBuf::from(r"C:\Users\tester").join(".gev").join("sessions"))
+        );
+        assert_eq!(sessions_dir_with(&fake_env(&[])), None);
     }
 }

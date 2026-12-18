@@ -214,7 +214,7 @@ pub(super) fn attach_cli_logger(session: &mut Session, logging: &LogSetting) -> 
     let (dir, label) = match logging {
         LogSetting::Off => return None,
         LogSetting::MissingDirectory => return Some(
-            "gev: --log: no log directory is configured (set log_dir in ai.toml or GEV_AI_LOG_DIR) — asking without logging".into()
+            "gev: --log: no log directory could be resolved (set log_dir in ai.toml, GEV_AI_LOG_DIR, or a home directory for ~/.gev/sessions) — asking without logging".into()
         ),
         LogSetting::Directory { path, label } => (path, label),
     };

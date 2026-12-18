@@ -210,6 +210,12 @@ impl TempHome {
         std::fs::write(self.ai(), "[gevcard]\nstorage = \"file\"\n").unwrap();
     }
 
+    /// Set a top-level ai.toml key (before any table header).
+    fn set_top_level(&self, line: &str) {
+        let text = std::fs::read_to_string(self.ai()).unwrap_or_default();
+        std::fs::write(self.ai(), format!("{line}\n{text}")).unwrap();
+    }
+
     /// Run the real `gev` binary with this temp
     /// home as its HOME, from a neutral working
     /// directory inside the fixture (so the
@@ -229,7 +235,11 @@ impl TempHome {
         cmd.args(args)
             .current_dir(&workdir)
             .env("HOME", &self.home)
-            .env("USERPROFILE", &self.home);
+            .env("USERPROFILE", &self.home)
+            // Never inherit the developer's recording override:
+            // tests must not touch the real user's recording tree.
+            .env_remove("GEV_AI_LOG_DIR")
+            .env_remove("GEV_CONFIG_DIR");
         for (name, value) in extra_env {
             cmd.env(name, value);
         }
@@ -533,6 +543,109 @@ fn the_log_flag_writes_the_research_log() {
         !text.contains(SECRET),
         "the stored credential is scrubbed from the log: {text}"
     );
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn the_log_flag_without_override_uses_the_persistent_session_root() {
+    // A requested recording with no GEV_AI_LOG_DIR / log_dir uses the
+    // canonical ~/.gev/sessions root under this fixture's HOME (never
+    // the developer's real home).
+    let stub = start_stub(REPLY);
+    let home = stored_home("defaultlog", &stub);
+    let output = home.run(&["--log", "What does alpha do?"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    let sessions = home.home.join(".gev").join("sessions");
+    let files = walk_files(&sessions);
+    let events: Vec<_> = files.iter().filter(|p| p.ends_with("events.jsonl")).collect();
+    assert_eq!(events.len(), 1, "one session under ~/.gev/sessions: {files:?}");
+    assert!(
+        files.iter().any(|p| p.components().any(|c| c.as_os_str() == "payloads")),
+        "the session payloads directory exists: {files:?}"
+    );
+    let text = std::fs::read_to_string(sessions.join(&events[0])).unwrap();
+    for kind in ["session_start", "turn_start", "request_start", "request_end", "turn_end", "session_end"] {
+        assert!(text.contains(&format!("\"{kind}\"")), "the log records {kind}: {text}");
+    }
+    assert!(
+        !text.contains(SECRET),
+        "the stored credential is scrubbed from the default-root log: {text}"
+    );
+    // No log artifacts elsewhere in the fixture home.
+    let outside: Vec<_> = walk_files(&home.home)
+        .into_iter()
+        .filter(|p| is_log_artifact(p) && !p.starts_with(".gev"))
+        .collect();
+    assert!(outside.is_empty(), "no stray log artifacts: {outside:?}");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn log_destination_overrides_and_explicit_disable_are_preserved() {
+    let stub = start_stub(REPLY);
+    let home = stored_home("overrides", &stub);
+    let config_logs = home.root.join("config-logs");
+    let env_logs = home.root.join("env-logs");
+    let default_logs = home.home.join(".gev").join("sessions");
+    home.set_top_level(&format!("log_dir = '{}'", config_logs.display()));
+
+    // ai.toml log_dir beats the canonical default root.
+    let output = home.run(&["--log", "What does alpha do?"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(walk_files(&config_logs).iter().filter(|p| p.ends_with("events.jsonl")).count(), 1);
+    assert!(!default_logs.exists(), "default root untouched when config overrides");
+    assert_eq!(stub.bodies().len(), 1);
+
+    // GEV_AI_LOG_DIR beats ai.toml.
+    let output = home.run_with_env(
+        &["--log", "What does alpha do?"],
+        &[("GEV_AI_LOG_DIR", &env_logs)],
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(walk_files(&env_logs).iter().filter(|p| p.ends_with("events.jsonl")).count(), 1);
+    assert_eq!(
+        walk_files(&config_logs).iter().filter(|p| p.ends_with("events.jsonl")).count(),
+        1,
+        "env override did not write to the config destination"
+    );
+    assert_eq!(stub.bodies().len(), 2);
+
+    // An explicitly empty log_dir disables recording even with --log.
+    let empty = stored_home("disabled", &stub);
+    empty.set_top_level("log_dir = \"\"");
+    let output = empty.run(&["--log", "What does alpha do?"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert!(
+        !empty.home.join(".gev").exists(),
+        "explicit disable creates no default session root"
+    );
+    assert!(
+        stderr(&output).contains("no log directory could be resolved"),
+        "disable warning on stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(stub.bodies().len(), 3);
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn unwritable_default_recording_root_does_not_disrupt_inference() {
+    let stub = start_stub(REPLY);
+    let home = stored_home("blockedlog", &stub);
+    // A regular file where ~/.gev would be makes the default root
+    // impossible to create.
+    std::fs::write(home.home.join(".gev"), b"not a directory").unwrap();
+    let output = home.run(&["--log", "What does alpha do?"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"), "inference still succeeds");
+    assert!(
+        stderr(&output).contains("could not be created"),
+        "logging failure is reported: {}",
+        stderr(&output)
+    );
+    assert_eq!(stub.bodies().len(), 1, "the provider request still ran");
     assert_eq!(stub.dropped(), 0);
 }
 
