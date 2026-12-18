@@ -42,14 +42,36 @@
 # installer elsewhere — covering both channel installation
 # orders, refresh preservation, environment preservation and
 # failed-registration behaviour under a sandboxed home.
+#
+# Triggers: `main` pushes and pull requests run the full 12-job
+# acceptance matrix. Feature-branch pushes do not launch it
+# automatically; select a lane explicitly with:
+#   gh workflow run test.yml --ref <branch> -f scope=unix-dev
+#   gh workflow run test.yml --ref <branch> -f scope=full
+# The targeted Unix development lane runs only the SE2a.1 Unix
+# probes and supervision tests on Ubuntu, Apple Silicon macOS and
+# Intel macOS, with an OS/architecture/toolchain-isolated Cargo
+# cache; it skips release builds, installer and lifecycle tests.
 name: test
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: 'Verification scope'
+        required: true
+        default: full
+        type: choice
+        options:
+          - full
+          - unix-dev
 
 jobs:
   test:
+    if: github.event_name != 'workflow_dispatch' || inputs.scope == 'full'
     strategy:
       fail-fast: false
       matrix:
@@ -100,6 +122,7 @@ jobs:
           fi
 
   lifecycle:
+    if: github.event_name != 'workflow_dispatch' || inputs.scope == 'full'
     strategy:
       fail-fast: false
       matrix:
@@ -153,6 +176,7 @@ jobs:
             --editor-manifest tui/extension.toml
 
   installer:
+    if: github.event_name != 'workflow_dispatch' || inputs.scope == 'full'
     strategy:
       fail-fast: false
       matrix:
@@ -177,3 +201,38 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: sh scripts/install/smoke-test.sh
+
+  unix-dev:
+    name: unix-dev (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch' && inputs.scope == 'unix-dev'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve Rust toolchain version for cache isolation
+        id: toolchain
+        shell: bash
+        run: echo "version=$(rustc --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+      - name: Cache Rust build artifacts (platform, architecture and toolchain isolated)
+        uses: actions/cache@v4
+        with:
+          path: |
+            target
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-${{ steps.toolchain.outputs.version }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-rust-${{ steps.toolchain.outputs.version }}-
+      - name: Unix platform probes (SE2a.1)
+        run: cargo test --manifest-path ai/Cargo.toml --no-fail-fast --test se2a1_unix_probes
+      - name: Unix supervision tests (SE2a.1)
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path ai/Cargo.toml --no-fail-fast --test se2a1_unix --test se2a1_unix_reclamation
+      - name: gev-ai targeted unit tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path ai/Cargo.toml --no-fail-fast --lib
