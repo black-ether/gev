@@ -418,3 +418,102 @@ fn concurrent_executions_return_descriptors_and_threads_to_baseline() {
         thread_count()
     );
 }
+
+// ---- SE2a.1-C2: final-drain panic regression ----
+
+/// Compile (once) the escapee helper: it setsids itself out of the
+/// leader's group, retains the inherited output pipe, sleeps
+/// briefly, prints FINALMARK and exits. Because it escaped the
+/// group, process cleanup completes while it still holds the
+/// pipe, so its bytes can only be delivered by a post-cleanup
+/// drain (the bounded final drain) — or, under scheduling delay,
+/// by a cleanup drain; both run inside the same unwind-custody
+/// region this test exercises.
+fn escapee_helper() -> &'static PathBuf {
+    static HELPER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    HELPER.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("gev-se2a1-escapee-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create escapee helper dir");
+        let source = dir.join("escapee.rs");
+        let binary = dir.join("escapee");
+        fs::write(
+            &source,
+            r#"
+extern "C" {
+    fn setsid() -> i32;
+}
+fn main() {
+    let pidfile = std::env::args().nth(1).expect("pidfile arg");
+    unsafe { setsid() };
+    std::fs::write(&pidfile, std::process::id().to_string()).expect("write pidfile");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    println!("FINALMARK");
+}
+"#,
+        )
+        .expect("write escapee source");
+        let status = std::process::Command::new("rustc")
+            .arg("-O")
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .status()
+            .expect("run rustc for escapee helper");
+        assert!(status.success(), "escapee helper must compile");
+        binary
+    })
+}
+
+#[test]
+fn panicking_consumer_in_final_drain_keeps_custody() {
+    let _serial = serial();
+    run_ok(0);
+    let fds_before = fd_count();
+    let threads_before = thread_count();
+
+    let dir = unwind_temp("panic-final-drain");
+    let leader_file = dir.join("leader.pid");
+    let escapee_file = dir.join("escapee.pid");
+    let script = format!(
+        "printf '%s' $$ > '{}'; {} '{}' & exit 0",
+        leader_file.display(),
+        escapee_helper().display(),
+        escapee_file.display()
+    );
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        execute_process(
+            UnixProcessSpec::new(
+                ExecutionId(502),
+                "/bin/sh",
+                vec![s("-c"), s(&script)],
+                temp_cwd(),
+                minimal_env(),
+                Duration::from_secs(10),
+            ),
+            ExecControl::new(),
+            |bytes| {
+                if bytes.windows(b"FINALMARK".len()).any(|w| w == b"FINALMARK") {
+                    panic!("consumer boom in final drain");
+                }
+            },
+        )
+    }));
+    assert!(result.is_err(), "the final-drain consumer panic must propagate");
+
+    let leader = read_pid_file(&leader_file);
+    assert_leader_reaped_by_library(leader);
+    // The escapee is not owned; it exits on its own. Wait for it so
+    // its pipe descriptor is gone before the baseline check.
+    let escapee = read_pid_file(&escapee_file);
+    assert!(
+        wait_pid_gone(escapee, Duration::from_secs(3)),
+        "escapee {escapee} must exit on its own"
+    );
+    assert!(
+        wait_counts_baseline(fds_before, threads_before),
+        "descriptors/threads reclaimed after final-drain panic: fds {} (want {fds_before}), threads {} (want {threads_before})",
+        fd_count(),
+        thread_count()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

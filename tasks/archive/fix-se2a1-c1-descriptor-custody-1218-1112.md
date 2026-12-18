@@ -54,3 +54,13 @@ Correct the two demonstrated SE2a.1 blockers from the Ether and Hana forensic ev
 - [x] Targeted Unix tests + repeated concurrency stress, persistent cache
 - [x] Affected AI regressions once on the consolidated correction
 - [x] Targeted CI (scope=unix-dev); scope=full once on the final candidate
+
+## Erratum (SE2a.1-C2, 2026-12-18)
+
+The B1 paragraph above contains a false mechanism claim, corrected here and in the code (the classification behaviour is unchanged):
+
+- The handshake (error-reporting) pipe is **separate** from the merged output pipe. Its write end is held by the pre-exec child as a standalone descriptor; it is **not** dup2'd onto the child's stderr (the *output* pipe is what is dup2'd onto stdout/stderr), and descendants of the leader never hold it. EOF on the handshake pipe can be delayed by sibling children of the supervisor process caught between fork and execve holding an inherited copy — not by stderr-inheriting descendants.
+- Zero drained record bytes after leader exit establish that **no failure record was delivered**, not that "execve succeeded". The exit is classified naturally because no failure was reported through the only pre-exec failure channel.
+- The unit test named in that paragraph was renamed in C2 to `leader_exit_with_no_record_delivered_classifies_naturally`.
+
+C1-E1 also found the C1 exceptional cleanup paths (Drop guard / custody thread) violated the leader-reaped-last ownership invariant; that correction is SE2a.1-C2 (`tasks/current/fix-se2a1-c2-unified-cleanup-1218-1315.md` at the time of writing).

@@ -56,14 +56,20 @@
 //!   created without CLOEXEC, plus the host's signal mask and
 //!   ignored dispositions. The residual host-wide window must be
 //!   resolved or explicitly accepted before host enablement.
-//! - Unwind custody (SE2a.1-C1/B2): supervision runs under
-//!   `catch_unwind`; a panic (including in the output consumer)
-//!   triggers emergency cleanup with a discarding sink — the
-//!   panicking consumer is never invoked again — and then
-//!   resumes. An `OwnedProcess` dropped unreaped makes a bounded
-//!   reclamation attempt and otherwise transfers custody to a
-//!   reclamation thread; it never signals an identity after the
-//!   leader was reaped or ownership was lost (`ECHILD`).
+//! - Unwind custody (SE2a.1-C1/B2, unified in SE2a.1-C2):
+//!   supervision runs under `catch_unwind`; a panic (including in
+//!   the output consumer) triggers emergency cleanup with a
+//!   discarding sink — the panicking consumer is never invoked
+//!   again — and then resumes. Every path (ordinary, emergency,
+//!   destructor, transferred) runs the same cleanup sequence:
+//!   observe the leader without reaping, signal the owned group,
+//!   escalate, confirm, reap the leader last. An `OwnedProcess`
+//!   dropped unreaped makes a bounded attempt with that sequence
+//!   and otherwise hands the still-unreaped leader to a
+//!   best-effort reclamation thread (not guaranteed custody; see
+//!   `OwnedProcess::drop_custody`). No path signals an identity
+//!   after the leader was reaped or ownership was lost
+//!   (`ECHILD`).
 //! - Output bytes are handed only to the supplied callback. This
 //!   slice does not retain, sanitise or redact output; the accepted
 //!   bounded collector is integrated in SE2a.3.
@@ -336,10 +342,7 @@ where
     // Identity recorded for the owned process: after setsid succeeds,
     // leader_pid is pid, process-group id and session id. The leader
     // remains unreaped while its group identity is used.
-    let mut owned = OwnedProcess {
-        leader_pid,
-        reaped: false,
-    };
+    let mut owned = OwnedProcess::new(leader_pid);
     let mut error_read = Some(pipes.err_read);
     let mut handshake = Handshake::Pending;
     let mut error_record = [0u8; 8];
@@ -480,126 +483,180 @@ struct OwnedProcess {
     /// After `setsid` succeeds this pid is also the process-group id
     /// and session id. It is never signaled after `waitpid` reaps it.
     leader_pid: i32,
-    /// Set once `waitpid` has reaped the leader (in `cleanup_owned`).
-    /// The Drop guard and the unwind path consult it before any
-    /// signal: after reaping, the identity may be recycled and must
-    /// never be signaled again (SE2a.1-C1/B2).
+    /// Set once `waitpid` has reaped the leader (in the cleanup
+    /// sequence). After reaping, the identity may be recycled and
+    /// must never be signaled again.
     reaped: bool,
+    /// Set when leader ownership was lost (the leader could not be
+    /// observed as our unreaped child, e.g. a foreign reaper took
+    /// it). Once set, no path signals the identity again
+    /// (SE2a.1-C2 ownership-loss ruling).
+    ownership_lost: bool,
+    /// Set when custody has been handed to a reclamation thread.
+    /// The receiving owner has `transferred` clear and
+    /// `transfer_allowed` unset, so custody chains cannot form.
+    transferred: bool,
+    /// Whether the Drop path may transfer custody to a thread.
+    /// Cleared on the instance handed to the reclamation thread.
+    transfer_allowed: bool,
 }
 
 impl OwnedProcess {
     fn pid(&self) -> i32 {
         self.leader_pid
     }
+
+    fn new(leader_pid: i32) -> Self {
+        OwnedProcess {
+            leader_pid,
+            reaped: false,
+            ownership_lost: false,
+            transferred: false,
+            transfer_allowed: true,
+        }
+    }
 }
 
-/// Backstop custody (SE2a.1-C1/B2). If an `OwnedProcess` is dropped
-/// while its leader was never reaped — a panic that escaped the
-/// emergency cleanup in `execute_process`, or a cleanup that could
-/// not confirm reclamation — the group must not be silently
-/// abandoned. The guard never blocks unconditionally and never
-/// panics: it makes a bounded non-blocking reclamation attempt and,
-/// if reclamation still cannot be confirmed, explicitly transfers
-/// custody to a dedicated reclamation thread.
+/// Bounded budget for the cleanup attempt inside `Drop`
+/// (SE2a.1-C2): long enough for a TERM-responsive group to be
+/// fully cleaned up by the unified sequence, short enough for a
+/// destructor.
+pub const DROP_CLEANUP_BUDGET: Duration = Duration::from_millis(750);
+
+/// Outcome of the Drop custody path, returned for tests and
+/// instrumentation; `Drop` itself ignores it (a destructor has no
+/// reporting channel — see the contract note in `drop_custody`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CustodyOutcome {
+    /// The unified cleanup sequence ran to a confirmed end state
+    /// (group handled and leader reaped, or ownership lost and
+    /// honestly reported inside the sequence's status).
+    Finished,
+    /// The bounded attempt could not finish; custody was handed to
+    /// a best-effort reclamation thread running the same sequence.
+    Transferred,
+    /// The bounded attempt could not finish and the transfer
+    /// failed; a final ownership-checked KILL was attempted and
+    /// the leader was deliberately left unreaped.
+    Unresolved,
+}
+
+/// Backstop custody (SE2a.1-C1/B2, unified in SE2a.1-C2). If an
+/// `OwnedProcess` is dropped while its leader was never reaped —
+/// a panic that escaped the emergency cleanup in `execute_process`,
+/// or a cleanup that could not confirm reclamation — the group
+/// must not be silently abandoned. The guard never blocks
+/// unconditionally and never panics.
 impl Drop for OwnedProcess {
     fn drop(&mut self) {
-        if !self.reaped {
-            emergency_reclaim(self.leader_pid);
-        }
-    }
-}
-
-/// Bounded, allocation-light emergency reclamation used by the
-/// `OwnedProcess` Drop guard. Ownership is established before any
-/// signal is sent: if the leader cannot be observed as our
-/// unreaped child (`ECHILD` — a foreign reaper took it, or it was
-/// already reaped), nothing is signaled.
-fn emergency_reclaim(pid: i32) {
-    match observe_leader(pid) {
-        // Ownership lost or unprovable: never signal.
-        Err(_) => return,
-        // Already exited and still unreaped: reap without blocking.
-        Ok(Some(_)) => {
-            let _ = poll_reap(pid, Duration::from_millis(100));
+        if self.reaped || self.transferred || self.ownership_lost {
             return;
         }
-        Ok(None) => {}
+        let _ = self.drop_custody(&spawn_custody_thread);
     }
-    // The leader is still our unreaped child, so its process-group
-    // identity cannot have been recycled: group signals are safe.
-    let _ = send_group_or_leader_signal(pid, libc::SIGTERM);
-    if poll_reap(pid, Duration::from_millis(150)) {
-        return;
+}
+
+impl OwnedProcess {
+    /// The Drop custody path, factored out so tests can drive it
+    /// with fault-injecting spawners.
+    ///
+    /// Contract note (SE2a.1-C2 §3): the accepted executor contract
+    /// gives a destructor no way to *return* an unresolved owned
+    /// process to the caller — `ExecResult`/`CleanupStatus` can
+    /// report failure but cannot transfer ownership of a live
+    /// process. Guaranteed custody transfer would require changing
+    /// that contract (e.g. an unresolved-process handle adopted by
+    /// the Session custody joiner). Within the current contract
+    /// the honest options are exactly the three outcomes below;
+    /// the reclamation thread is a best-effort attempt, not
+    /// guaranteed custody, and an `Unresolved` result leaves the
+    /// leader unreaped (identity retained while this process
+    /// lives) rather than silently discarding it.
+    fn drop_custody(
+        &mut self,
+        spawner: &dyn Fn(OwnedProcess) -> io::Result<std::thread::JoinHandle<()>>,
+    ) -> CustodyOutcome {
+        if self.reaped || self.transferred || self.ownership_lost {
+            return CustodyOutcome::Finished;
+        }
+        // Bounded attempt with the same unified cleanup sequence
+        // every other path uses: leader observed without reaping,
+        // group signaled and confirmed, leader reaped last.
+        let budget = Instant::now() + DROP_CLEANUP_BUDGET;
+        let mut discard = |_: &[u8]| {};
+        let mut reader = OutputReader {
+            fd: None,
+            eof: true,
+            error: None,
+            consumer: &mut discard,
+        };
+        let (_status, finished) =
+            cleanup_owned_with_budget(self, None, &mut reader, Some(budget));
+        if finished {
+            return CustodyOutcome::Finished;
+        }
+        if !self.transfer_allowed {
+            return CustodyOutcome::Unresolved;
+        }
+        // Transfer: hand a fresh owner to a best-effort
+        // reclamation thread. The leader is still unreaped at this
+        // point, so the group identity the thread works with is
+        // the same one this owner held — custody is transferred
+        // before any reap, never after.
+        let custody = OwnedProcess {
+            leader_pid: self.leader_pid,
+            reaped: false,
+            ownership_lost: false,
+            transferred: false,
+            transfer_allowed: false,
+        };
+        match spawner(custody) {
+            Ok(_handle) => {
+                self.transferred = true;
+                CustodyOutcome::Transferred
+            }
+            Err(_) => {
+                // Transfer failed. One last ownership-checked KILL
+                // (the leader is provably still our unreaped child
+                // if it can be observed at all), then stop: the
+                // leader is left unreaped and the outcome is
+                // reported as unresolved, never as reclaimed.
+                if observe_leader(self.leader_pid).is_ok() {
+                    let _ = send_group_or_leader_signal(self.leader_pid, libc::SIGKILL);
+                }
+                CustodyOutcome::Unresolved
+            }
+        }
     }
-    let _ = send_group_or_leader_signal(pid, libc::SIGKILL);
-    if poll_reap(pid, Duration::from_millis(250)) {
-        return;
-    }
-    // Reclamation could not be confirmed within the bounded
-    // attempt: transfer custody explicitly to a reclamation thread
-    // rather than abandoning the group. If even the transfer fails,
-    // one last KILL + non-blocking reap attempt is all a destructor
-    // may honestly do; the process remains in its own session and
-    // this failure mode requires SIGKILL to have been ignored by
-    // the kernel (uninterruptible sleep), not by the process.
-    let spawned = std::thread::Builder::new()
+}
+
+/// Spawn the best-effort reclamation thread used by the Drop
+/// custody transfer. Detached: completion is not signalled back,
+/// which is precisely why the transfer is described as
+/// best-effort rather than guaranteed custody.
+fn spawn_custody_thread(
+    owned: OwnedProcess,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
         .name("gev-exec-custody".to_string())
-        .spawn(move || custody_reclaim(pid));
-    if spawned.is_err() {
-        let _ = send_group_or_leader_signal(pid, libc::SIGKILL);
-        let _ = poll_reap(pid, Duration::from_millis(50));
-    }
+        .spawn(move || custody_thread_main(owned))
 }
 
-/// Poll `waitpid(WNOHANG)` for up to `budget`. Returns true when
-/// the leader is known reaped — by us, or by anyone (`ECHILD`:
-/// custody is resolved either way, and the identity must not be
-/// signaled again).
-fn poll_reap(pid: i32, budget: Duration) -> bool {
-    let deadline = Instant::now() + budget;
-    loop {
-        let mut status = 0 as libc::c_int;
-        let result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-        if result == pid {
-            return true;
-        }
-        if result < 0 {
-            let errno = last_errno();
-            if errno == libc::ECHILD {
-                return true;
-            }
-            if errno != libc::EINTR {
-                return false;
-            }
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+/// Reclamation-thread body: the full unified cleanup sequence
+/// with a discarding sink. The leader arrives unreaped (custody
+/// was transferred before any reap), so the sequence's ownership
+/// invariant holds on this thread exactly as on the supervisor.
+fn custody_thread_main(mut owned: OwnedProcess) {
+    let mut discard = |_: &[u8]| {};
+    let mut reader = OutputReader {
+        fd: None,
+        eof: true,
+        error: None,
+        consumer: &mut discard,
+    };
+    let _ = cleanup_owned(&mut owned, None, &mut reader);
 }
 
-/// Custody-thread reclamation: the full TERM -> grace -> KILL
-/// sequence with no output consumer, ending in a reap. Runs on its
-/// own thread, so its bounded waits do not block a destructor or a
-/// caller. The leader is our unreaped child throughout (transferred
-/// before any reap), so group identity cannot be recycled while
-/// this runs.
-fn custody_reclaim(pid: i32) {
-    let _ = send_group_or_leader_signal(pid, libc::SIGTERM);
-    if poll_reap(pid, TERM_GRACE) {
-        return;
-    }
-    let _ = send_group_or_leader_signal(pid, libc::SIGKILL);
-    if poll_reap(pid, KILL_SETTLE_BOUND) {
-        return;
-    }
-    // SIGKILL has been delivered; a blocking reap on this dedicated
-    // thread is bounded by the kernel completing the kill (a leader
-    // in uninterruptible sleep delays it, and this thread — not the
-    // host — waits).
-    let _ = reap_leader(pid);
-}
 
 enum Handshake {
     Pending,
@@ -633,21 +690,26 @@ fn resolve_handshake_after_exit(
         return Some(cause);
     }
     if matches!(handshake, Handshake::Pending) {
-        // SE2a.1-C1: EOF is the wrong completion condition here.
-        // The handshake write end is dup2'd onto the child's
-        // stderr, so EOF waits for the leader *and every descendant
-        // that inherited stderr* — and under concurrency it also
-        // waits for unrelated sibling children caught between fork
-        // and execve holding an inherited copy. The leader's exit
-        // itself is the completion proof: the child writes its
-        // failure record (one atomic 8-byte write) strictly before
-        // exiting, so once the leader is observed exited, any
-        // record it ever wrote is already in the pipe and was
-        // drained by the step above. Zero record bytes therefore
-        // proves the child passed the final pre-exec write point,
-        // i.e. execve succeeded — regardless of who still holds
-        // the write end. A partial record means the leader died
-        // mid-write: genuinely unresolved, reported Uncertain.
+        // SE2a.1-C1, terminology corrected in SE2a.1-C2: EOF is
+        // not the completion condition here. The handshake pipe is
+        // separate from the merged output pipe: its write end is
+        // held as a standalone descriptor by the pre-exec child
+        // (it is NOT duplicated onto stderr — the output pipe is
+        // what is dup2'd onto stdout/stderr), and sibling children
+        // of this process caught between fork and execve can hold
+        // an inherited copy, so EOF timing is not a reliable
+        // signal. What the leader's exit establishes is narrower:
+        // the child delivers its failure record (one atomic 8-byte
+        // write) strictly before exiting, so once the leader is
+        // observed exited, any record it sent is already in the
+        // pipe and was drained by the step above. Zero drained
+        // record bytes therefore establish that *no failure record
+        // was delivered* — and with no failure reported through
+        // the only pre-exec failure channel, the exit is
+        // classified naturally (by its exit code or signal). This
+        // does not by itself prove execve succeeded. A partial
+        // record means the leader died mid-write: genuinely
+        // unresolved, reported Uncertain.
         if *record_len == 0 {
             *handshake = Handshake::Succeeded;
             return None;
@@ -1470,14 +1532,46 @@ fn group_live_members(_pgid: i32, _exclude_leader: Option<i32>) -> Result<usize,
 
 fn cleanup_owned<F: FnMut(&[u8])>(
     owned: &mut OwnedProcess,
-    mut exit: Option<LeaderExit>,
+    exit: Option<LeaderExit>,
     output: &mut OutputReader<'_, F>,
 ) -> CleanupStatus {
+    cleanup_owned_with_budget(owned, exit, output, None).0
+}
+
+/// The one cleanup sequence used by every path (ordinary,
+/// emergency-unwind, Drop custody, transferred custody), so the
+/// ownership invariant — observe the leader without reaping,
+/// establish group state, signal members, escalate, confirm, reap
+/// the leader last — holds identically everywhere (SE2a.1-C2).
+///
+/// With `budget` set, the sequence's waits are capped at that
+/// instant and the returned flag is `false` if the budget cut the
+/// sequence short (cleanup unresolved, custody may be transferred);
+/// it is `true` when the sequence ran to its natural end, whatever
+/// the status. Ownership loss (the leader cannot be observed as
+/// our unreaped child, e.g. `ECHILD` from a foreign reaper) stops
+/// all signaling immediately and reports `Failed` (C2 ruling: an
+/// enumeration does not restore the lost identity guarantee).
+fn cleanup_owned_with_budget<F: FnMut(&[u8])>(
+    owned: &mut OwnedProcess,
+    mut exit: Option<LeaderExit>,
+    output: &mut OutputReader<'_, F>,
+    budget: Option<Instant>,
+) -> (CleanupStatus, bool) {
     // Already reaped (e.g. an earlier cleanup completed before a
     // later panic triggered the emergency path): the identity may
     // be recycled — never signal or wait on it again.
     if owned.reaped {
-        return CleanupStatus::Complete;
+        return (CleanupStatus::Complete, true);
+    }
+    if owned.ownership_lost {
+        return (
+            CleanupStatus::Failed(
+                "leader ownership was already lost; not signaling a possibly recycled identity"
+                    .to_string(),
+            ),
+            true,
+        );
     }
     let pid = owned.pid();
     let mut error: Option<String> = None;
@@ -1491,7 +1585,14 @@ fn cleanup_owned<F: FnMut(&[u8])>(
             Ok(Some(observed)) => exit = Some(observed),
             Ok(None) => {}
             Err(reason) => {
-                error.get_or_insert(reason);
+                // Ownership cannot be established: do not signal.
+                owned.ownership_lost = true;
+                return (
+                    CleanupStatus::Failed(format!(
+                        "leader ownership cannot be established: {reason}"
+                    )),
+                    true,
+                );
             }
         }
     }
@@ -1511,7 +1612,10 @@ fn cleanup_owned<F: FnMut(&[u8])>(
         if let Err(reason) = signal_with_confirmation(pid, libc::SIGTERM, &mut exit) {
             error.get_or_insert(reason);
         }
-        let grace_deadline = Instant::now() + TERM_GRACE;
+        let grace_deadline = match budget {
+            Some(b) => (Instant::now() + TERM_GRACE).min(b),
+            None => Instant::now() + TERM_GRACE,
+        };
         loop {
             output.drain_bounded();
             if exit.is_none() {
@@ -1519,7 +1623,11 @@ fn cleanup_owned<F: FnMut(&[u8])>(
                     Ok(Some(observed)) => exit = Some(observed),
                     Ok(None) => {}
                     Err(reason) => {
+                        // Ownership lost mid-sequence: stop
+                        // signaling (C2 ruling) and report.
                         error.get_or_insert(reason);
+                        owned.ownership_lost = true;
+                        break;
                     }
                 }
             }
@@ -1546,13 +1654,32 @@ fn cleanup_owned<F: FnMut(&[u8])>(
             }
         }
 
+        if owned.ownership_lost {
+            return (
+                CleanupStatus::Failed(
+                    error.unwrap_or_else(|| "leader ownership lost during cleanup".to_string()),
+                ),
+                true,
+            );
+        }
         let members_after_grace = group_live_members(pid, exit.map(|_| pid));
         let all_gone = exit.is_some() && matches!(members_after_grace, Ok(0));
+        if !all_gone && budget.is_some_and(|b| Instant::now() >= b) {
+            return (
+                CleanupStatus::Failed(
+                    "cleanup budget exhausted before owned-group cleanup completed".to_string(),
+                ),
+                false,
+            );
+        }
         if !all_gone {
             if let Err(reason) = signal_with_confirmation(pid, libc::SIGKILL, &mut exit) {
                 error.get_or_insert(reason);
             }
-            let settle_deadline = Instant::now() + KILL_SETTLE_BOUND;
+            let settle_deadline = match budget {
+                Some(b) => (Instant::now() + KILL_SETTLE_BOUND).min(b),
+                None => Instant::now() + KILL_SETTLE_BOUND,
+            };
             loop {
                 output.drain_bounded();
                 if exit.is_none() {
@@ -1561,6 +1688,8 @@ fn cleanup_owned<F: FnMut(&[u8])>(
                         Ok(None) => {}
                         Err(reason) => {
                             error.get_or_insert(reason);
+                            owned.ownership_lost = true;
+                            break;
                         }
                     }
                 }
@@ -1596,7 +1725,27 @@ fn cleanup_owned<F: FnMut(&[u8])>(
                     error.get_or_insert(reason);
                 }
             }
+            if budget.is_some_and(|b| Instant::now() >= b)
+                && !(exit.is_some()
+                    && matches!(group_live_members(pid, exit.map(|_| pid)), Ok(0)))
+            {
+                return (
+                    CleanupStatus::Failed(
+                        "cleanup budget exhausted during kill settlement".to_string(),
+                    ),
+                    false,
+                );
+            }
         }
+    }
+
+    if owned.ownership_lost {
+        return (
+            CleanupStatus::Failed(
+                error.unwrap_or_else(|| "leader ownership lost during cleanup".to_string()),
+            ),
+            true,
+        );
     }
 
     if exit.is_none() {
@@ -1604,12 +1753,29 @@ fn cleanup_owned<F: FnMut(&[u8])>(
             Ok(Some(observed)) => exit = Some(observed),
             Ok(None) => {}
             Err(reason) => {
-                error.get_or_insert(reason);
+                owned.ownership_lost = true;
+                return (
+                    CleanupStatus::Failed(format!(
+                        "leader ownership cannot be established: {reason}"
+                    )),
+                    true,
+                );
             }
         }
     }
 
-    if exit.is_some() {
+    if exit.is_none() && budget.is_some_and(|b| Instant::now() >= b) {
+        return (
+            CleanupStatus::Failed(
+                "cleanup budget exhausted before owned leader exit was confirmed".to_string(),
+            ),
+            false,
+        );
+    }
+
+    // Reap the leader last: only now, with the group confirmed
+    // handled, is its identity released.
+    let status = if exit.is_some() {
         match reap_leader(pid) {
             Ok(()) => owned.reaped = true,
             Err(reason) => {
@@ -1627,7 +1793,8 @@ fn cleanup_owned<F: FnMut(&[u8])>(
         let reason =
             error.unwrap_or_else(|| format!("owned leader pid {pid} state could not be confirmed"));
         CleanupStatus::Failed(reason)
-    }
+    };
+    (status, true)
 }
 
 #[cfg(test)]
@@ -1801,12 +1968,13 @@ mod tests {
     }
 
     #[test]
-    fn leader_exit_with_no_record_bytes_proves_spawn_succeeded() {
-        // SE2a.1-C1: the write end is still held open here (by this
-        // test), so EOF never arrives — but the leader's exit is
-        // itself the proof: a pre-exec failure record is written
+    fn leader_exit_with_no_record_delivered_classifies_naturally() {
+        // SE2a.1-C1, wording corrected in C2: the write end is
+        // still held open here (by this test), so EOF never
+        // arrives — but a pre-exec failure record is delivered
         // strictly before the child exits, so zero drained record
-        // bytes after the exit means execve succeeded.
+        // bytes after the exit establish that no failure record
+        // was delivered, and the exit classifies naturally.
         let (read, write) = make_pipe().expect("pipe");
         set_nonblock(read.raw()).expect("nonblocking handshake read");
 
@@ -1861,5 +2029,303 @@ mod tests {
             }
             other => panic!("expected Uncertain, got {other:?}"),
         }
+    }
+
+    // ---- SE2a.1-C2 custody fixtures and regression tests ----
+    //
+    // These drive the actual production cleanup mechanism
+    // (cleanup_owned_with_budget via OwnedProcess::drop_custody,
+    // and custody_thread_main via the real spawner) against real
+    // forked process groups — not replicas of the control flow.
+
+    struct GroupFixture {
+        leader: i32,
+        descendant: i32,
+    }
+
+    /// Fork a session leader with one descendant in its group.
+    /// The leader reports the descendant pid over a pipe. With
+    /// `leader_exits`, the leader exits immediately after the
+    /// report; otherwise it pauses (default TERM disposition).
+    /// The descendant pauses, optionally ignoring TERM.
+    fn spawn_group_fixture(leader_exits: bool, descendant_ignores_term: bool) -> GroupFixture {
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "fixture pipe");
+        // Separate readiness pipe: the descendant's byte must not
+        // interleave with the leader's pid report on the same pipe
+        // (observed flake: the byte landed inside the 4-byte pid
+        // and the parsed "descendant pid" was garbage).
+        let mut ready_fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(ready_fds.as_mut_ptr()) }, 0, "fixture ready pipe");
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fixture fork");
+        if pid == 0 {
+            // Leader (async-signal-safe calls only).
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(ready_fds[0]);
+                libc::setsid();
+                let d = libc::fork();
+                if d == 0 {
+                    // Descendant. Install the TERM disposition
+                    // first, then report readiness on the separate
+                    // pipe, so the parent cannot signal the group
+                    // before the fixture state is established.
+                    libc::close(fds[1]);
+                    if descendant_ignores_term {
+                        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                    }
+                    let ready = [1u8; 1];
+                    libc::write(ready_fds[1], ready.as_ptr() as *const libc::c_void, 1);
+                    loop {
+                        libc::pause();
+                    }
+                }
+                let bytes = d.to_ne_bytes();
+                let mut off = 0usize;
+                while off < bytes.len() {
+                    let n = libc::write(
+                        fds[1],
+                        bytes[off..].as_ptr() as *const libc::c_void,
+                        bytes.len() - off,
+                    );
+                    if n <= 0 {
+                        break;
+                    }
+                    off += n as usize;
+                }
+                libc::close(fds[1]);
+                if leader_exits {
+                    libc::_exit(0);
+                }
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        unsafe { libc::close(fds[1]) };
+        let mut buf = [0u8; 4];
+        let mut off = 0usize;
+        while off < buf.len() {
+            let n = unsafe {
+                libc::read(fds[0], buf[off..].as_mut_ptr() as *mut libc::c_void, buf.len() - off)
+            };
+            assert!(n > 0, "fixture leader must report descendant pid");
+            off += n as usize;
+        }
+        // One readiness byte from the descendant (its TERM
+        // disposition is installed before it is written).
+        unsafe { libc::close(ready_fds[1]) };
+        let mut ready = [0u8; 1];
+        let n = unsafe { libc::read(ready_fds[0], ready.as_mut_ptr() as *mut libc::c_void, 1) };
+        assert_eq!(n, 1, "fixture descendant must report readiness");
+        unsafe { libc::close(ready_fds[0]) };
+        unsafe { libc::close(fds[0]) };
+        GroupFixture {
+            leader: pid,
+            descendant: i32::from_ne_bytes(buf),
+        }
+    }
+
+    fn fixture_pid_alive(pid: i32) -> bool {
+        let rc = unsafe { libc::kill(pid, 0) };
+        rc == 0 || last_errno() == libc::EPERM
+    }
+
+    fn fixture_wait_dead(pid: i32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !fixture_pid_alive(pid) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Test-side reap probe: AlreadyReaped (ECHILD — the library
+    /// reaped it), WeReapedIt (it was left as a zombie), or
+    /// StillRunning.
+    #[derive(Debug, PartialEq, Eq)]
+    enum ReapProbe {
+        AlreadyReaped,
+        WeReapedIt,
+        StillRunning,
+    }
+
+    fn fixture_reap_probe(pid: i32) -> ReapProbe {
+        let mut status = 0 as libc::c_int;
+        let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if r == pid {
+            ReapProbe::WeReapedIt
+        } else if r < 0 && last_errno() == libc::ECHILD {
+            ReapProbe::AlreadyReaped
+        } else {
+            ReapProbe::StillRunning
+        }
+    }
+
+    fn fixture_cleanup(fx: &GroupFixture) {
+        unsafe {
+            libc::kill(fx.descendant, libc::SIGKILL);
+            libc::kill(fx.leader, libc::SIGKILL);
+        }
+        let _ = fixture_wait_dead(fx.descendant, Duration::from_secs(2));
+        // Reap the leader if it is still our zombie.
+        let mut status = 0 as libc::c_int;
+        unsafe { libc::waitpid(fx.leader, &mut status, libc::WNOHANG) };
+    }
+
+    /// A spawner that runs the real custody thread and signals its
+    /// completion over a channel.
+    fn channel_spawner() -> (
+        impl Fn(OwnedProcess) -> io::Result<std::thread::JoinHandle<()>>,
+        std::sync::mpsc::Receiver<()>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let spawner = move |owned: OwnedProcess| {
+            let tx = tx.clone();
+            std::thread::Builder::new()
+                .name("gev-exec-custody-test".to_string())
+                .spawn(move || {
+                    custody_thread_main(owned);
+                    let _ = tx.send(());
+                })
+        };
+        (spawner, rx)
+    }
+
+    #[test]
+    fn drop_custody_exited_leader_with_term_ignoring_descendant() {
+        // The C1 defect case: the leader has already exited and a
+        // TERM-ignoring descendant is alive. The bounded attempt
+        // must NOT reap the leader and return (abandoning the
+        // descendant); it must transfer with the leader still
+        // unreaped, and the transferred sequence must terminate
+        // the descendant and reap the leader last.
+        let fx = spawn_group_fixture(true, true);
+        // The leader is a zombie (exited, unreaped): still "alive"
+        // to kill(pid, 0); wait until it has actually exited by
+        // observing via the production observer.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match observe_leader(fx.leader) {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    assert!(Instant::now() < deadline, "fixture leader must exit");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("fixture leader observation failed: {e}"),
+            }
+        }
+        let mut owned = OwnedProcess::new(fx.leader);
+        let (spawner, done) = channel_spawner();
+        let outcome = owned.drop_custody(&spawner);
+        assert_eq!(outcome, CustodyOutcome::Transferred, "bounded attempt must transfer, not abandon");
+        assert!(!owned.reaped, "leader must not be reaped before transfer");
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("custody thread must finish");
+        assert!(
+            fixture_wait_dead(fx.descendant, Duration::from_secs(2)),
+            "transferred cleanup must terminate the TERM-ignoring descendant"
+        );
+        assert_eq!(
+            fixture_reap_probe(fx.leader),
+            ReapProbe::AlreadyReaped,
+            "custody thread must reap the leader last"
+        );
+        fixture_cleanup(&fx);
+    }
+
+    #[test]
+    fn drop_custody_leader_dies_on_term_before_descendant() {
+        // Transferred cleanup with leader-first termination: the
+        // leader dies on TERM, the TERM-ignoring descendant needs
+        // the KILL escalation from the transferred sequence.
+        let fx = spawn_group_fixture(false, true);
+        let mut owned = OwnedProcess::new(fx.leader);
+        let (spawner, done) = channel_spawner();
+        let outcome = owned.drop_custody(&spawner);
+        assert_eq!(outcome, CustodyOutcome::Transferred);
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("custody thread must finish");
+        assert!(fixture_wait_dead(fx.descendant, Duration::from_secs(2)));
+        assert_eq!(fixture_reap_probe(fx.leader), ReapProbe::AlreadyReaped);
+        fixture_cleanup(&fx);
+    }
+
+    #[test]
+    fn drop_custody_completes_when_group_dies_on_term() {
+        let fx = spawn_group_fixture(false, false);
+        let mut owned = OwnedProcess::new(fx.leader);
+        let (spawner, _done) = channel_spawner();
+        let outcome = owned.drop_custody(&spawner);
+        assert_eq!(outcome, CustodyOutcome::Finished);
+        assert!(owned.reaped, "bounded attempt must reap the leader last");
+        assert!(fixture_wait_dead(fx.descendant, Duration::from_secs(2)));
+        assert_eq!(fixture_reap_probe(fx.leader), ReapProbe::AlreadyReaped);
+        fixture_cleanup(&fx);
+    }
+
+    #[test]
+    fn drop_custody_ownership_loss_never_signals() {
+        // Foreign reaper: the test kills and reaps the leader
+        // itself before custody runs. Ownership can no longer be
+        // established, so no signal may be attempted against the
+        // (possibly recycled) identity: the descendant must still
+        // be alive afterwards.
+        let fx = spawn_group_fixture(false, false);
+        unsafe { libc::kill(fx.leader, libc::SIGKILL) };
+        assert_eq!(fixture_reap_probe(fx.leader), ReapProbe::StillRunning);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut status = 0 as libc::c_int;
+            let r = unsafe { libc::waitpid(fx.leader, &mut status, libc::WNOHANG) };
+            if r == fx.leader {
+                break;
+            }
+            assert!(Instant::now() < deadline, "test must reap the leader itself");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut owned = OwnedProcess::new(fx.leader);
+        let (spawner, _done) = channel_spawner();
+        let outcome = owned.drop_custody(&spawner);
+        assert_eq!(outcome, CustodyOutcome::Finished);
+        assert!(owned.ownership_lost, "ownership loss must be recorded");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            fixture_pid_alive(fx.descendant),
+            "no signal may be attempted after ownership loss"
+        );
+        fixture_cleanup(&fx);
+    }
+
+    #[test]
+    fn drop_custody_transfer_failure_is_unresolved() {
+        // Fault injection: the spawner always fails. The bounded
+        // attempt cannot finish (TERM-ignoring descendant), the
+        // transfer fails, and the path must end Unresolved: one
+        // final ownership-checked KILL, leader left unreaped —
+        // never a claim of reclamation.
+        let fx = spawn_group_fixture(false, true);
+        let mut owned = OwnedProcess::new(fx.leader);
+        let failing_spawner = |_owned: OwnedProcess| -> io::Result<std::thread::JoinHandle<()>> {
+            Err(io::Error::new(io::ErrorKind::Other, "injected spawn failure"))
+        };
+        let outcome = owned.drop_custody(&failing_spawner);
+        assert_eq!(outcome, CustodyOutcome::Unresolved);
+        assert!(!owned.reaped && !owned.transferred);
+        assert!(
+            fixture_wait_dead(fx.descendant, Duration::from_secs(2)),
+            "final KILL must terminate the descendant"
+        );
+        assert_eq!(
+            fixture_reap_probe(fx.leader),
+            ReapProbe::WeReapedIt,
+            "leader must be left unreaped (dead but still our zombie), not silently discarded"
+        );
+        fixture_cleanup(&fx);
     }
 }
