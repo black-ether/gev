@@ -963,6 +963,7 @@ fn main() {
 }
 
 type DIR = std::ffi::c_void;
+#[cfg(not(target_os = "macos"))]
 #[repr(C)]
 struct Dirent {
     d_ino: u64,
