@@ -26,6 +26,8 @@ pub mod collector;
 pub mod mock;
 #[cfg(unix)]
 pub mod unix;
+#[cfg(unix)]
+pub mod unix_shell;
 
 /// Identity: Session-minted per-session sequence (the
 /// `log_ret_seq` precedent), bound at minting to the completed

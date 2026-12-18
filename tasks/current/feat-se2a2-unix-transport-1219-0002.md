@@ -1,0 +1,34 @@
+# SE2a.2 Unix Shell Transport
+
+- Agent: Ether
+- Started: 2026-12-19 00:02 +0800
+- Completed: (pending)
+- Branch: `se2a2-unix-shell-transport`, baseline `575532d362d251bb79ebf48abcaab8b30f64a795` (= `origin/shell-execution`, fetched and verified)
+- Environment: this Linux VM, `~/workspace/rrg` (the native WSL checkout `/home/blacketherjojo/src/gev` does not exist here; reported, not used). Native Cargo cache preserved (no `cargo clean`).
+
+## Report
+
+- Outcome: in progress.
+- What changed: (pending)
+- Verification: (pending)
+- Left over: (pending)
+
+## Original prompt (scope, condensed from the SE2a.2 assignment)
+
+Implement SE2a.2 Unix shell transport on a separate branch from `origin/shell-execution` at `575532d`: (1) a Unix resolver returning the existing `ResolvedShell` (dialect + absolute executable) using the selected environment and a deterministic lookup policy — explicit unsupported selection (incl. pwsh) refuses, never silently substitutes; discovery prefers Bash, falls back to POSIX sh; preserve invocation identity where a symlink affects dialect. (2) Translate `PreparedExecRequest` into `UnixProcessSpec` and exercise it through `execute_process`: pinned execution ID, executable, effective absolute cwd, child environment, timeout and clamp metadata carried unchanged; recheck pinned executable/cwd at execution; never re-search PATH, retry another shell, or fall back to an ancestor; non-login non-interactive invocation without startup profiles; command text as one argument with correct option termination; no extra eval/interpolation/temp script/silent truncation. (3) Enforce representable transport sizes before spawn (argv, env, terminators, invocation overhead, per-string and aggregate platform limits); the 128 KiB proposal ceiling is separate from transport capacity; reject invalid input incl. embedded NUL with a failure exposing no command/env secrets; preserve proven pre-exec failure vs uncertainty vs actual shell exit; preserve the SE2a.1 supervisor handshake and cleanup invariants (no changes to group cleanup, custody, ownership-loss rules). (4) Environment/signal proof: reuse `build_child_environment`, policy above the executor, prepared env passed exactly; verify PATH, venv/Conda, PYTHONHOME, tool vars, non-UTF-8 values; prove BASH_ENV/ENV cannot trigger startup code; managed credentials excluded after additions; supervisor internals handled by name; preserve the pending GEV_TMP_DIR policy decision for SE2a.3 and record observed behaviour; synthetic secrets and owned `gev_ai::temp::TestDir` fixtures only. Define and test the child signal mask / ignored-disposition policy with an isolated helper parent (blocked and ignored SIGTERM, SIGPIPE, normal termination); preserve parent state; post-fork ops async-signal-safe; setup failures via the validated pre-exec handshake; retain the foreign-reaper exclusion. (5) Preserve 120 s default / 600 s ceiling / clamp reporting at the preparation layer; validate the effective request domain; test pre-spawn cancellation; record that callbacks can consume time outside supervisor waits (bounded consumer enforcement is SE2a.3). (6) CI: add Unix-gated integration target `ai/tests/se2a2_unix.rs`, included explicitly in `unix-dev` in `.github/workflows/test.yml` with the same failure visibility; preserve all existing targets/triggers/full-matrix jobs. Verify with the pinned cargo commands (full output to files, cargo's own exit codes), push the branch, dispatch `scope=unix-dev` during development and `scope=full` once on the final candidate, match run head SHA to the implementation commit, record links and stop polling. Leave the branch unmerged for Hana. No new crates, no release rebuild loop, no host attachment, no Windows implementation, no storage refactor, no unrelated documentation edits.
+
+## Interpretation recorded (per assignment §1)
+
+- This assignment scopes Unix transport to Bash and sh. The original A6/SE0 specification also mentions pwsh generally and assigns its transport proof to SE2b (SE0 final amended specification, Part A §A7/plan table: "PowerShell 7 … transport proven at SE2b"; SE2b is the Windows executor slice). No more specific repository ruling contradicting this scoping was found at the baseline: `ExecDialect::PowerShell7` exists in the pinned contract, and the amended spec's resolution order (explicit → Bash/Git Bash → pwsh, POSIX sh as Unix discovery fallback only, J-4) is preserved here by refusing explicit pwsh on Unix in this slice rather than substituting another dialect. Explicit PowerShell 5.1 execution remains refused as a deferred generation-only dialect (J-3).
+
+## Requirements checklist
+
+- [ ] Unix resolver (`ResolvedShell`): explicit valid/invalid, PATH ordering, missing/non-executable, relative/empty PATH entries, explicit unsupported (incl. pwsh) refuses, Bash preferred / sh fallback, symlink invocation identity preserved
+- [ ] `PreparedExecRequest` → `UnixProcessSpec` translation through `execute_process`: pinned fields unchanged, executable/cwd rechecked, no PATH re-search / retry / ancestor fallback, non-login non-interactive, command as one argument with option termination, no eval/temp script/truncation
+- [ ] Command fidelity: quotes, dollar signs, leading hyphens, multiline, Unicode, whitespace, native exit codes incl. genuine 127, signal termination, failing side-effect command runs exactly once
+- [ ] Transport size enforcement before spawn (per-string + aggregate, argv/env/terminators/overhead), boundaries + oversized env, 128 KiB proposal ceiling kept distinct, NUL/invalid rejection without leaking command/env content, pre-exec failure vs uncertainty vs shell exit preserved, SE2a.1 handshake/cleanup invariants unchanged
+- [ ] Environment proof: prepared env passed exactly (PATH, venv/Conda, PYTHONHOME, tool vars, non-UTF-8), BASH_ENV/ENV cannot trigger startup code, credentials excluded after additions, supervisor internals by name, GEV_TMP_DIR observed behaviour recorded (decision stays with SE2a.3)
+- [ ] Signal policy: child mask/ignored dispositions defined and tested via isolated helper parent (blocked/ignored SIGTERM, SIGPIPE, normal termination), parent state preserved, async-signal-safe post-fork setup, failures via pre-exec handshake, foreign-reaper exclusion retained
+- [ ] Timeout domain: 120 s default / 600 s ceiling / clamp reporting preserved at preparation, invalid/unrepresentable deadlines rejected, pre-spawn cancellation tested, callback-time-outside-supervisor-waits recorded (consumer enforcement = SE2a.3)
+- [ ] CI: `ai/tests/se2a2_unix.rs` added and included explicitly in `unix-dev`; existing targets/triggers/full jobs preserved; suite executes on each Unix runner
+- [ ] Verification commands run with full output captured and cargo's own exit codes; CI dispatched (unix-dev during development, full once on candidate), head SHA matched, links recorded, polling stopped; branch left unmerged for Hana

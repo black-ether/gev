@@ -51,7 +51,8 @@
 # Intermediate Unix corrections use scope=unix-dev; milestone
 # acceptance requires scope=full at the exact implementation
 # revision. The targeted Unix development lane runs only the SE2a.1
-# Unix probes and supervision tests on Ubuntu, Apple Silicon macOS
+# Unix probes and supervision tests and the SE2a.2 Unix shell
+# transport tests on Ubuntu, Apple Silicon macOS
 # and Intel macOS, with an OS/architecture/toolchain-isolated Cargo
 # cache; it skips release builds, installer and lifecycle tests.
 name: test
@@ -235,6 +236,9 @@ jobs:
       - name: Unix supervision tests (SE2a.1)
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path ai/Cargo.toml --no-fail-fast --test se2a1_unix --test se2a1_unix_reclamation
+      - name: Unix shell transport tests (SE2a.2)
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path ai/Cargo.toml --no-fail-fast --test se2a2_unix
       - name: gev-ai targeted unit tests
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path ai/Cargo.toml --no-fail-fast --lib
