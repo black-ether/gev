@@ -502,6 +502,14 @@ pub struct ExecResult {
     /// transitions are observed through
     /// [`ShellExecutor::custody_status`].
     pub custody_id: Option<CustodyId>,
+    /// Stream-capture accounting for the merged output pipe
+    /// (SE2a.3, obligation 7), when the executor can provide
+    /// it. Distinct from the excerpt's retention accounting:
+    /// `output.capture` says whether retention truncated the
+    /// excerpt; this report says whether the *stream* was
+    /// captured to EOF. `None` for executors with no pipe
+    /// (the mock) and for pre-spawn failures.
+    pub stream: Option<StreamCaptureReport>,
 }
 
 impl ExecResult {
@@ -516,8 +524,50 @@ impl ExecResult {
             redactions: 0,
             cleanup: CleanupStatus::Complete,
             custody_id: None,
+            stream: None,
         }
     }
+}
+
+/// What stopped stream capture during the final drain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamStop {
+    Eof,
+    Cap,
+    Deadline,
+    ReadError,
+}
+
+impl StreamStop {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StreamStop::Eof => "eof",
+            StreamStop::Cap => "cap",
+            StreamStop::Deadline => "deadline",
+            StreamStop::ReadError => "read_error",
+        }
+    }
+}
+
+/// Final-drain stream accounting (SE2a.3, obligation 7).
+/// Byte counts are exact for what the drain observed; when
+/// `unobserved_remaining_possible` is true they are lower
+/// bounds on the stream, never totals. `complete` is true
+/// only when the pipe reached EOF with no capture stop or
+/// read error — a retained excerpt can be retention-complete
+/// while the stream capture is incomplete, and vice versa;
+/// the two facts are reported separately on purpose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamCaptureReport {
+    /// Bytes handed to the collector during the final drain.
+    pub drain_handed_bytes: usize,
+    /// Bytes read during the final drain but discarded after
+    /// the drain cap (observed discarded tail only).
+    pub drain_discarded_observed_bytes: usize,
+    pub eof_reached: bool,
+    pub stop: StreamStop,
+    pub unobserved_remaining_possible: bool,
+    pub complete: bool,
 }
 
 /// Executor-issued custody identity (SE2a.3). Opaque and
@@ -854,7 +904,7 @@ pub const SUPERVISOR_INTERNAL_ENV_VARS: &[&str] = &["GEV_AI_LOG_DIR"];
 /// Deterministic additions permitted by J-1.
 pub const DETERMINISTIC_ENV_ADDITIONS: &[(&str, &str)] = &[("GIT_PAGER", "cat")];
 
-fn env_names_equal(a: &OsStr, b: &OsStr) -> bool {
+pub(crate) fn env_names_equal(a: &OsStr, b: &OsStr) -> bool {
     if cfg!(windows) {
         a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
     } else {
@@ -1239,6 +1289,11 @@ pub struct ExecHandle {
     /// collected against; truncated output is only trusted while
     /// the live secret set still has this revision.
     pub(crate) redaction_revision: u64,
+    /// The pinned executor that ran (or is running) this
+    /// dispatch (SE2a.3): lets custody observers query the
+    /// executor's registry for the dispatch's custody token
+    /// after the result is delivered.
+    pub(crate) executor: Option<Arc<dyn ShellExecutor>>,
 }
 
 impl ExecHandle {
@@ -1260,11 +1315,17 @@ impl ExecHandle {
             logger,
             turn_id,
             redaction_revision: 0,
+            executor: None,
         }
     }
 
     pub(crate) fn with_redaction_revision(mut self, revision: u64) -> ExecHandle {
         self.redaction_revision = revision;
+        self
+    }
+
+    pub(crate) fn with_executor(mut self, executor: Arc<dyn ShellExecutor>) -> ExecHandle {
+        self.executor = Some(executor);
         self
     }
 
@@ -1287,6 +1348,7 @@ fn parked_result(execution_id: ExecutionId, outcome: ExecOutcome, cleanup: Clean
         redactions: 0,
         cleanup,
         custody_id: None,
+        stream: None,
     }
 }
 
@@ -1306,6 +1368,7 @@ pub fn spawn_custody_joiner(handle: ExecHandle) -> CustodyWatch {
     let state = Arc::new(CustodyState {
         done: AtomicBool::new(false),
         cleanup_failed: AtomicBool::new(false),
+        custody: std::sync::Mutex::new(None),
     });
     let watch = CustodyWatch {
         state: state.clone(),
@@ -1325,6 +1388,18 @@ pub fn spawn_custody_joiner(handle: ExecHandle) -> CustodyWatch {
                 true,
             ),
         };
+        // SE2a.3: if the delivered result carries a custody
+        // token and the pinned executor is known, the barrier
+        // follows the *registry* from here: the joiner's
+        // cleanup-failed flag alone would hold the barrier
+        // forever even after the registry confirms reclamation.
+        if let (Some(custody_id), Some(executor)) = (result.custody_id, &handle.executor) {
+            *state
+                .custody
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                Some((executor.clone(), custody_id));
+        }
         write_execution_end(handle.logger.as_deref(), handle.turn_id, &result);
         state.cleanup_failed.store(cleanup_failed, Ordering::SeqCst);
         state.done.store(true, Ordering::SeqCst);
@@ -1338,6 +1413,11 @@ struct CustodyState {
     /// The worker panicked or reported cleanup other than Complete:
     /// reclamation is not confirmed, so the barrier stays held.
     cleanup_failed: AtomicBool,
+    /// SE2a.3 registry custody for the transferred dispatch,
+    /// learned when the worker's result is joined: while
+    /// present, the barrier follows the executor's custody
+    /// status for this token instead of the cleanup flag.
+    custody: std::sync::Mutex<Option<(Arc<dyn ShellExecutor>, CustodyId)>>,
 }
 
 /// Completion barrier for an execution transferred to custody: the
@@ -1351,7 +1431,25 @@ pub struct CustodyWatch {
 
 impl CustodyWatch {
     pub fn outstanding(&self) -> bool {
-        !self.state.done.load(Ordering::SeqCst) || self.state.cleanup_failed.load(Ordering::SeqCst)
+        if !self.state.done.load(Ordering::SeqCst) {
+            return true;
+        }
+        // SE2a.3: with a registry token, the executor's custody
+        // status decides (a missing entry is *not* treated as
+        // reclaimed — the barrier stays held, fail-closed).
+        let custody = self
+            .state
+            .custody
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some((executor, custody_id)) = custody {
+            return match executor.custody_status(custody_id) {
+                Some(report) => !report.phase.releases_barrier(),
+                None => true,
+            };
+        }
+        self.state.cleanup_failed.load(Ordering::SeqCst)
     }
 }
 

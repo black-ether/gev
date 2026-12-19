@@ -560,6 +560,31 @@ impl BoundedCollector {
         self.account(extra);
     }
 
+    /// A coalesced progress snapshot of what has been retained
+    /// so far (SE2a.3 mailbox): a complete, bounded, independently
+    /// sanitised display snapshot in the `OutputSnapshot`
+    /// representation — the retained text (head+tail when
+    /// truncated), never a delta. The retained text has already
+    /// passed the streaming redactor, so a secret split across
+    /// chunks cannot appear here whole; a trailing partial
+    /// secret is still inside the redactor, not in the retained
+    /// text. The Session additionally re-redacts and withholds
+    /// partial-secret suffixes at its boundary.
+    pub fn progress_snapshot(&self) -> super::OutputSnapshot {
+        let (text, truncated) = if self.truncated {
+            (format!("{}{}", self.head, self.tail), true)
+        } else {
+            (self.full.clone(), false)
+        };
+        super::OutputSnapshot {
+            text,
+            observed_bytes: self.raw_bytes_observed,
+            observed_lines: self.sanitised_lines_produced(),
+            truncated,
+            boundary_safe_redaction: self.boundary_safe_redaction,
+        }
+    }
+
     pub fn finish(self) -> OutputExcerpt {
         self.finish_with_redactions().0
     }

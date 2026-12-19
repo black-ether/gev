@@ -53,9 +53,10 @@ use super::client::{
 use super::context::{append_shell_layer, est_messages_tokens, system_content_configured};
 use super::exec::collector::normalize_excerpt;
 use super::exec::{
-    self, ApprovalRequest, CleanupStatus, CustodyWatch, ExecControl, ExecDialect, ExecHandle,
-    ExecOutcome, ExecResult, ExecScope, ExecutionId, ExecutionSink, NullSink, OutputLimits,
-    OutputSnapshot, PreparedExecRequest, RedactionConfig, ShellExecutor,
+    self, ApprovalRequest, CleanupStatus, CustodyId, CustodyReport, CustodyWatch, ExecControl,
+    ExecDialect, ExecHandle, ExecOutcome, ExecResult, ExecScope, ExecutionId, ExecutionSink,
+    NullSink, OutputLimits, OutputSnapshot, PreparedExecRequest, RedactionConfig, ShellExecutor,
+    ShutdownOutcome,
 };
 use super::retrieval::{fetch, HostDocument};
 
@@ -763,6 +764,28 @@ pub struct Session {
     /// outstanding execution until the joiner finishes and cleanup
     /// is confirmed complete.
     custody: Option<CustodyWatch>,
+    /// SE2a.3 registry custody barrier: set when a delivered
+    /// result carried a custody token whose registry phase has
+    /// not released the barrier. The Session barrier (send /
+    /// approval / attach / conflicting execution refusals) stays
+    /// held while this is present; `poll` refreshes it from the
+    /// executor's custody status without ever blocking on
+    /// cleanup. Distinct from `custody` above (the SE1 worker
+    /// joiner watch), which tracks a transferred *worker*; this
+    /// tracks *process custody* after the worker was joined and
+    /// the result delivered.
+    exec_custody: Option<(Arc<dyn ShellExecutor>, CustodyId)>,
+    /// The pinned executor of the live execution (SE2a.3):
+    /// custody queries and progress pulls for the in-flight
+    /// dispatch go through it, never through a later attachment.
+    live_executor: Option<Arc<dyn ShellExecutor>>,
+    /// Progress forwarding source for the live execution
+    /// (SE2a.3): (executor, execution id, redacting sink). On
+    /// `poll`, mailbox snapshots are pulled from the executor
+    /// and forwarded through the sink — so host sink code runs
+    /// on the host's poll thread, never on a supervisor or
+    /// worker thread.
+    exec_progress: Option<(Arc<dyn ShellExecutor>, ExecutionId, Arc<dyn ExecutionSink>)>,
     /// Terminal result channel from the live worker.
     exec_result_rx: Option<Receiver<ExecResult>>,
     /// Observation context (dialect + effective cwd) for the
@@ -842,6 +865,9 @@ impl Session {
             pending_approval: None,
             exec_handle: None,
             custody: None,
+            exec_custody: None,
+            live_executor: None,
+            exec_progress: None,
             exec_result_rx: None,
             exec_observation: None,
             deferred_outcomes: VecDeque::new(),
@@ -990,11 +1016,12 @@ impl Session {
         if self.exec_handle.is_some() || self.exec_result_rx.is_some() {
             return Some(LoggerAttachRefusal::ExecutionActive);
         }
-        if self
-            .custody
-            .as_ref()
-            .map(CustodyWatch::outstanding)
-            .unwrap_or(false)
+        if self.exec_custody.is_some()
+            || self
+                .custody
+                .as_ref()
+                .map(CustodyWatch::outstanding)
+                .unwrap_or(false)
         {
             return Some(LoggerAttachRefusal::CustodyOutstanding);
         }
@@ -1304,6 +1331,7 @@ impl Session {
     fn execution_active(&self) -> bool {
         self.exec_handle.is_some()
             || self.exec_result_rx.is_some()
+            || self.exec_custody.is_some()
             || self
                 .custody
                 .as_ref()
@@ -1648,6 +1676,22 @@ impl Session {
             summary,
             Self::format_duration(result.duration)
         );
+        // SE2a.3 stream accounting: an incomplete stream capture
+        // is stated next to the result, never folded into the
+        // retention-truncation line below (the two are different
+        // facts). Byte counts are drain-observed lower bounds
+        // when unobserved output may remain.
+        if let Some(stream) = &result.stream {
+            if !stream.complete {
+                out.push_str(&format!(
+                    "\n[output capture incomplete: final drain stopped at {} ({} bytes handed to the collector during the drain, {} observed bytes discarded after the drain cap, EOF {}); counts are lower bounds]",
+                    stream.stop.as_str(),
+                    stream.drain_handed_bytes,
+                    stream.drain_discarded_observed_bytes,
+                    if stream.eof_reached { "reached" } else { "not reached" },
+                ));
+            }
+        }
         if output_omitted_for_redaction {
             out.push_str(
                 "\n[output omitted: replacement executor did not provide boundary-safe redaction for registered secrets]",
@@ -1994,8 +2038,13 @@ impl Session {
         });
         let worker_control = control.clone();
         let worker_logger = logger.clone();
-        let worker_sink = sink;
+        let worker_sink = sink.clone();
         let worker_request = request.clone();
+        // SE2a.3: pin the executor for custody queries and
+        // mailbox progress pulls for this dispatch.
+        let pinned_executor = executor.clone();
+        self.live_executor = Some(pinned_executor.clone());
+        self.exec_progress = Some((pinned_executor.clone(), id, sink));
         self.exec_observation = Some((request.shell.dialect, request.cwd.clone()));
         let worker = std::thread::spawn(move || {
             // Committed execution dispatch: written at worker start,
@@ -2070,7 +2119,8 @@ impl Session {
                 logger,
                 origin.0,
             )
-            .with_redaction_revision(collection_revision),
+            .with_redaction_revision(collection_revision)
+            .with_executor(pinned_executor),
         );
         self.exec_result_rx = Some(rx);
         true
@@ -2146,6 +2196,72 @@ impl Session {
             return true;
         }
         false
+    }
+
+    /// SE2a.3: the custody report for the dispatch whose
+    /// unresolved custody currently holds this Session's
+    /// barrier, if any. Status inspection stays possible while
+    /// the barrier is held; this never blocks on cleanup.
+    pub fn custody_status(&self) -> Option<CustodyReport> {
+        let (executor, custody_id) = self.exec_custody.as_ref()?;
+        executor.custody_status(*custody_id)
+    }
+
+    /// SE2a.3: all outstanding custody reports from the
+    /// executor that owns this Session's held custody (or the
+    /// attached executor when nothing is held).
+    pub fn outstanding_custody(&self) -> Vec<CustodyReport> {
+        if let Some((executor, _)) = &self.exec_custody {
+            return executor.outstanding_custody();
+        }
+        if let Some(executor) = &self.live_executor {
+            return executor.outstanding_custody();
+        }
+        if let Some(executor) = &self.executor {
+            return executor.outstanding_custody();
+        }
+        Vec::new()
+    }
+
+    /// SE2a.3: bounded shutdown of the executor that owns this
+    /// Session's held custody (or the attached executor). Hosts
+    /// must call shutdown before process exit — abrupt exit
+    /// cannot guarantee descendant cleanup. Returns `None` when
+    /// no executor is known to this Session.
+    pub fn shutdown_executor(&self, deadline: Duration) -> Option<ShutdownOutcome> {
+        if let Some((executor, _)) = &self.exec_custody {
+            return Some(executor.shutdown(deadline));
+        }
+        if let Some(executor) = &self.live_executor {
+            return Some(executor.shutdown(deadline));
+        }
+        self.executor.as_ref().map(|e| e.shutdown(deadline))
+    }
+
+    /// SE2a.3: explicitly abandon the custody holding this
+    /// Session's barrier, through the executor's recorded
+    /// abandonment transition. This is the *only* way a failed
+    /// or unresolved custody barrier releases without confirmed
+    /// reclamation; the returned report states that remaining
+    /// resources are not reclaimed. No automatic abandonment
+    /// exists. Returns `None` when no custody is held.
+    pub fn abandon_custody(&mut self) -> Option<CustodyReport> {
+        let (executor, custody_id) = self.exec_custody.take()?;
+        let report = executor.abandon_custody(custody_id);
+        match &report {
+            Some(r) if r.phase.releases_barrier() => {}
+            Some(_) => {
+                // The transition has not published a releasing
+                // phase yet (e.g. the lease was still with the
+                // supervisor): the barrier stays held and the
+                // recorded request takes effect at transfer.
+                self.exec_custody = Some((executor, custody_id));
+            }
+            None => {
+                self.exec_custody = Some((executor, custody_id));
+            }
+        }
+        report
     }
 
     fn count_text_lines(text: &str) -> usize {
@@ -2253,6 +2369,7 @@ impl Session {
                     logger,
                     turn_id,
                     redaction_revision,
+                    executor: _,
                 } = handle;
                 let _ = worker.join();
                 (
@@ -2288,6 +2405,7 @@ impl Session {
                     logger,
                     turn_id,
                     redaction_revision,
+                    executor: _,
                 } = handle;
                 let joined = worker.join();
                 let result = match joined {
@@ -2315,6 +2433,35 @@ impl Session {
             }
             (Err(()), None) => return,
         };
+        // SE2a.3 custody barrier: the worker has been joined and
+        // the result is about to be delivered; if the result
+        // carries a custody token, the barrier now follows the
+        // registry. It releases only when the executor reports
+        // a barrier-releasing phase for the token (confirmed
+        // reclamation, or a recorded abandonment) — never merely
+        // because the command returned, and never on elapsed
+        // time. A missing entry is not treated as reclaimed.
+        self.exec_progress = None;
+        if let Some(custody_id) = result.custody_id {
+            if let Some(executor) = self.live_executor.take() {
+                let released = matches!(
+                    executor.custody_status(custody_id),
+                    Some(report) if report.phase.releases_barrier()
+                );
+                if !released {
+                    self.exec_custody = Some((executor, custody_id));
+                }
+            } else {
+                // No pinned executor to query (unreachable via
+                // approve, which pins it): the token cannot be
+                // confirmed reclaimed, so the result stands as
+                // delivered and no barrier is fabricated — the
+                // cleanup status in the result is the record.
+                self.live_executor = None;
+            }
+        } else {
+            self.live_executor = None;
+        }
         // Session-owned identity and clamp metadata; enforce output
         // limits and accounting at the replacement boundary.
         result.execution_id = exec_id;
@@ -2390,6 +2537,30 @@ impl Session {
     /// timer or thread of its own.
     pub fn poll(&mut self, doc: &dyn HostDocument) -> Vec<Outcome> {
         let mut outcomes = Vec::new();
+        // SE2a.3 progress forwarding: pull the live execution's
+        // latest mailbox snapshot (if its executor publishes
+        // through a mailbox) and forward it through the
+        // redacting sink here, on the host's poll thread — the
+        // executor never invoked this sink from its supervisor
+        // or worker thread. Non-blocking; a missing snapshot is
+        // a droppable progress hint, never a safety fact.
+        if let Some((executor, execution_id, sink)) = &self.exec_progress {
+            if let Some(snapshot) = executor.take_progress(*execution_id) {
+                sink.progress(&snapshot);
+            }
+        }
+        // SE2a.3 custody barrier refresh: if the registry now
+        // reports a barrier-releasing phase for the held token,
+        // the barrier clears. This only *queries* status —
+        // poll never waits on cleanup, and a missing entry is
+        // not treated as reclaimed.
+        if let Some((executor, custody_id)) = &self.exec_custody {
+            if let Some(report) = executor.custody_status(*custody_id) {
+                if report.phase.releases_barrier() {
+                    self.exec_custody = None;
+                }
+            }
+        }
         // Authorisation-decision outcomes produced outside poll
         // (deny etc.) drain first.
         outcomes.extend(self.deferred_outcomes.drain(..));

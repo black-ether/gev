@@ -61,15 +61,23 @@
 //! outside the supervisor's waits (documented on
 //! `execute_process`); bounded consumer enforcement is SE2a.3.
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use super::unix::{execute_process, transport_size_error, UnixProcessSpec};
+use super::collector::BoundedCollector;
+use super::unix::{
+    execute_process, execute_process_registered, transport_size_error, CustodyRegistry,
+    DrainReport, DrainStop, UnixProcessSpec,
+};
 use super::{
-    CleanupStatus, ExecControl, ExecDialect, ExecOutcome, ExecResult, OutputExcerpt,
-    PreparedExecRequest, ResolvedShell, MAX_SHELL_TIMEOUT_S,
+    build_child_environment, env_names_equal, CleanupStatus, CustodyId, CustodyReport,
+    ExecControl, ExecDialect, ExecOutcome, ExecResult, ExecutionId, ExecutionSink, OutputExcerpt,
+    OutputSnapshot, PreparedExecRequest, ResolvedShell, ShellExecutor, ShutdownOutcome,
+    StreamCaptureReport, StreamStop, MAX_SHELL_TIMEOUT_S,
 };
 
 /// How the shell was selected for resolution.
@@ -302,11 +310,51 @@ fn recheck_pinned(req: &PreparedExecRequest) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate a directly constructed prepared environment
+/// (SE2a.3 spec §5): every name must be nonempty and free of
+/// `=` and NUL, every value free of NUL, and no two names may
+/// collide under the platform's comparison
+/// ([`env_names_equal`] — case-insensitive on Windows, exact on
+/// Unix). Session preparation canonicalises its environments,
+/// so a violation here means the request was constructed
+/// outside preparation. Failures are content-free: they name
+/// the entry index and the defect class, never a name or value.
+pub fn validate_prepared_env(env: &[(OsString, OsString)]) -> Result<(), String> {
+    for (i, (name, value)) in env.iter().enumerate() {
+        let name_bytes = name.as_os_str().as_bytes();
+        if name_bytes.is_empty() {
+            return Err(format!(
+                "prepared environment entry {i} has an empty name; refusing before spawn"
+            ));
+        }
+        if name_bytes.contains(&b'=') || name_bytes.contains(&0) {
+            return Err(format!(
+                "prepared environment entry {i} has an unrepresentable name; refusing before spawn"
+            ));
+        }
+        if value.as_os_str().as_bytes().contains(&0) {
+            return Err(format!(
+                "prepared environment entry {i} has an unrepresentable value; refusing before spawn"
+            ));
+        }
+        for (j, (other, _)) in env.iter().enumerate().skip(i + 1) {
+            if env_names_equal(name, other) {
+                return Err(format!(
+                    "prepared environment entries {i} and {j} duplicate a name under the \
+                     platform comparison; refusing before spawn"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Translate a prepared request into the supervisor's spec.
 /// Every pinned field is carried through unchanged; translation
 /// failures are proven pre-exec failures (the caller maps them to
 /// `ExecOutcome::SpawnFailed`, the only safely retryable outcome).
 pub fn spec_from_prepared(req: &PreparedExecRequest) -> Result<UnixProcessSpec, String> {
+    validate_prepared_env(&req.env)?;
     match req.shell.dialect {
         ExecDialect::Bash | ExecDialect::Sh => {}
         ExecDialect::PowerShell7 => {
@@ -396,6 +444,7 @@ where
         redactions: 0,
         cleanup: CleanupStatus::Complete,
         custody_id: None,
+        stream: None,
     };
     if control.is_cancelled() {
         return ExecResult {
@@ -407,11 +456,220 @@ where
             redactions: 0,
             cleanup: CleanupStatus::Complete,
             custody_id: None,
+            stream: None,
         };
     }
     match spec_from_prepared(req) {
         Ok(spec) => execute_process(spec, control, on_output),
         Err(reason) => failed(reason),
+    }
+}
+
+/// The product of the SE2a.3 preparation helper (§5): a
+/// resolved shell and the canonical prepared child environment,
+/// produced together so the two are always checked against the
+/// same inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedShellEnv {
+    pub shell: ResolvedShell,
+    pub env: Vec<(OsString, OsString)>,
+}
+
+/// Preparation helper for future hosts (SE2a.3 spec §5),
+/// exposed **unattached**: no host in this slice calls it. It
+/// builds the child environment under the J-1/SE2a.3 policy
+/// from the host's environment source and resolves the shell
+/// against *that prepared environment* — so the PATH used for
+/// resolution is exactly the PATH the child receives, and the
+/// resolved shell is validated together with the environment
+/// it will run with. A host enabling execution later must
+/// still pass the §5 enablement gates (descriptor audit,
+/// foreign-reaper exclusion, barrier/shutdown handling,
+/// approval/recording flow) — this helper discharges none of
+/// them.
+pub fn prepare_shell_and_env(
+    selection: ShellSelection<'_>,
+    source_env: &[(OsString, OsString)],
+    credential_vars: &[OsString],
+    additions: &[(&str, &str)],
+) -> Result<PreparedShellEnv, String> {
+    let env = build_child_environment(source_env, credential_vars, additions);
+    let shell = resolve_unix_shell(selection, &env)?;
+    Ok(PreparedShellEnv { shell, env })
+}
+
+fn stream_report(drain: &DrainReport) -> StreamCaptureReport {
+    StreamCaptureReport {
+        drain_handed_bytes: drain.handed_to_consumer,
+        drain_discarded_observed_bytes: drain.discarded_observed,
+        eof_reached: drain.eof_reached,
+        stop: match drain.stop {
+            DrainStop::Eof => StreamStop::Eof,
+            DrainStop::Cap => StreamStop::Cap,
+            DrainStop::Deadline => StreamStop::Deadline,
+            DrainStop::ReadError => StreamStop::ReadError,
+        },
+        unobserved_remaining_possible: drain.unobserved_remaining_possible,
+        complete: drain.is_complete(),
+    }
+}
+
+/// The integrating Unix executor (SE2a.3): implements the SE1
+/// [`ShellExecutor`] contract over the accepted supervisor,
+/// the bounded collector, the progress mailbox and the custody
+/// registry. Not attached by any host in this slice.
+///
+/// Progress: the supervisor callback only pushes a bounded
+/// chunk into the collector and publishes a coalesced snapshot
+/// to a bounded (single-slot, replaceable) mailbox — arbitrary
+/// `ExecutionSink` code never runs on the supervisor/worker
+/// thread, and no forwarding thread exists. The Session pulls
+/// snapshots via `take_progress` and forwards them through its
+/// redaction boundary on `poll()`. The `sink` argument of
+/// `execute` is therefore deliberately not called by this
+/// executor.
+pub struct UnixShellExecutor {
+    registry: CustodyRegistry,
+    mailboxes: Arc<Mutex<HashMap<ExecutionId, Arc<Mutex<Option<OutputSnapshot>>>>>>,
+}
+
+impl UnixShellExecutor {
+    pub fn new() -> UnixShellExecutor {
+        UnixShellExecutor::with_registry(CustodyRegistry::new())
+    }
+
+    pub fn with_registry(registry: CustodyRegistry) -> UnixShellExecutor {
+        UnixShellExecutor {
+            registry,
+            mailboxes: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// A handle to this executor's custody registry. The
+    /// registry outlives this facade while entries remain.
+    pub fn registry(&self) -> CustodyRegistry {
+        self.registry.clone()
+    }
+}
+
+impl Default for UnixShellExecutor {
+    fn default() -> UnixShellExecutor {
+        UnixShellExecutor::new()
+    }
+}
+
+impl ShellExecutor for UnixShellExecutor {
+    fn execute(
+        &self,
+        req: PreparedExecRequest,
+        control: ExecControl,
+        _sink: Arc<dyn ExecutionSink>,
+    ) -> ExecResult {
+        let started = Instant::now();
+        let failed = |reason: String| ExecResult {
+            execution_id: req.execution_id,
+            outcome: ExecOutcome::SpawnFailed(reason),
+            duration: started.elapsed(),
+            timeout_clamped: req.timeout_clamped,
+            output: OutputExcerpt::empty(),
+            redactions: 0,
+            cleanup: CleanupStatus::Complete,
+            custody_id: None,
+            stream: None,
+        };
+        if control.is_cancelled() {
+            let mut r = failed(String::new());
+            r.outcome = ExecOutcome::Cancelled;
+            return r;
+        }
+        // Translation and rechecks are pre-fork; a reservation
+        // is only taken once the request is executable, and is
+        // always taken before the fork (inside
+        // execute_process_registered).
+        let spec = match spec_from_prepared(&req) {
+            Ok(spec) => spec,
+            Err(reason) => return failed(reason),
+        };
+        let reservation = match self.registry.reserve(req.execution_id, control.clone()) {
+            Ok(reservation) => reservation,
+            Err(reason) => return failed(reason),
+        };
+        let collector = Arc::new(Mutex::new(BoundedCollector::with_redaction(
+            req.output_limits,
+            req.redaction.secrets(),
+        )));
+        let mailbox: Arc<Mutex<Option<OutputSnapshot>>> = Arc::new(Mutex::new(None));
+        self.mailboxes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req.execution_id, mailbox.clone());
+        let cb_collector = collector.clone();
+        let cb_mailbox = mailbox.clone();
+        let (mut result, drain) = execute_process_registered(
+            spec,
+            control,
+            move |chunk: &[u8]| {
+                // Supervisor-thread callback contract (spec §4):
+                // push a bounded chunk, publish a coalesced
+                // snapshot. Nothing else — no sink, no I/O, no
+                // host code.
+                let mut c = cb_collector.lock().unwrap_or_else(|e| e.into_inner());
+                c.push(chunk);
+                let snapshot = c.progress_snapshot();
+                *cb_mailbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+            },
+            reservation,
+        );
+        self.mailboxes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&req.execution_id);
+        let collector = match Arc::try_unwrap(collector) {
+            Ok(mutex) => mutex.into_inner().unwrap_or_else(|e| e.into_inner()),
+            Err(arc) => {
+                // A callback clone cannot outlive the call
+                // (execute_process_registered has returned), so
+                // this is unreachable; fall back to an empty
+                // excerpt rather than panicking in an executor.
+                let _ = arc;
+                BoundedCollector::new(req.output_limits)
+            }
+        };
+        let (excerpt, redactions) = collector.finish_with_redactions();
+        result.output = excerpt;
+        result.redactions = redactions;
+        result.stream = drain.as_ref().map(stream_report);
+        result
+    }
+
+    fn custody_status(&self, id: CustodyId) -> Option<CustodyReport> {
+        self.registry.status(id)
+    }
+
+    fn outstanding_custody(&self) -> Vec<CustodyReport> {
+        self.registry.outstanding()
+    }
+
+    fn shutdown(&self, deadline: Duration) -> ShutdownOutcome {
+        self.registry.shutdown(deadline)
+    }
+
+    fn abandon_custody(&self, id: CustodyId) -> Option<CustodyReport> {
+        self.registry.abandon(id)
+    }
+
+    fn take_progress(&self, execution_id: ExecutionId) -> Option<OutputSnapshot> {
+        let mailbox = self
+            .mailboxes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&execution_id)
+            .cloned()?;
+        let snapshot = mailbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        snapshot
     }
 }
 
