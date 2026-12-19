@@ -2,12 +2,13 @@
 
 - Agent: pi (DeepSeek-V4.1-Flash-1214 via moyu)
 - Started: 2026-12-20 00:43 +0800
-- Completed: pending (set immediately before closing commit / final report)
+- Completed: 2026-12-20 01:05 +0800
 - Branch: `se2a3-unix-integration-custody`
 - Accepted baseline: `20e87b4312b4bb1090d3f56f9c0d1b28710a4bc9`
 - C1 implementation: `171477c972fd49ef1afe210190c6ceac438a084a`
 - C1 task-only tip: `bb677df1ec8eae6debfb2a15e02fe4bfa5a41e40`
-- C2 implementation revision: recorded in final tail / report below
+- **C2 implementation revision: `dd5aab55980e8ccf40fdef7758b8cac3635785f2`**
+  (superseded on tip only by this task record tail)
 
 ## Report
 
@@ -38,8 +39,11 @@
   `cargo test --manifest-path ai/Cargo.toml --all-targets` **591 passed / 0
   failed / 1 ignored** (compile 14.03 s, execution 96.92 s sum). Separate
   focused timings below. `git diff --check` clean.
-- CI: dispatched at the final locally verified implementation SHA only (run IDs
-  recorded in the final tail; polling stopped).
+- CI: dispatched at exact implementation SHA
+  `dd5aab55980e8ccf40fdef7758b8cac3635785f2` (branch ref while tip was
+  exactly that SHA): `scope=unix-dev` run **50514888051** and `scope=full`
+  run **50514891878** — queued/in-progress at submission; polling stopped,
+  outcomes UNVERIFIED here.
 - Left over: targeted Hana re-evaluation; CI outcomes unverified here; deferred
   host gates below. No SE2b work, no production host enablement, no background
   jobs, no dynamic deadline extension, no new dependencies, no automatic
@@ -266,7 +270,11 @@ Broader regression: `cargo test --manifest-path ai/Cargo.toml --all-targets`
 (once): compile 14.03 s, execution 96.92 s summed across targets, **591 passed
 / 0 failed / 1 ignored**, all green. `git diff --check` clean.
 
-CI run IDs at exact implementation revision: filled in final tail.
+CI run IDs at exact implementation revision
+`dd5aab55980e8ccf40fdef7758b8cac3635785f2`: `scope=unix-dev`
+**50514888051**, `scope=full` **50514891878** (dispatched by branch ref while
+its tip was exactly `dd5aab5`; queued/in-progress at submission, outcomes
+UNVERIFIED — polling stopped).
 
 ## Updated deferred limitations and host gates
 
@@ -308,4 +316,6 @@ CI run IDs at exact implementation revision: filled in final tail.
 - Implemented N1–N4 + associated corrections; targeted probes converted; local
   lib/se2a3 runs and original Hana probes green.
 - Consolidated focused matrix and `--all-targets` green; obligations record
-  updated; implementation commit + CI dispatch recorded in final tail.
+  updated; implementation committed and pushed unmerged at `dd5aab5`; CI
+  dispatched at that exact SHA (IDs above, polling stopped); task record
+  archived in task-only tail.
