@@ -53,10 +53,10 @@ use super::client::{
 use super::context::{append_shell_layer, est_messages_tokens, system_content_configured};
 use super::exec::collector::normalize_excerpt;
 use super::exec::{
-    self, ApprovalRequest, CleanupStatus, CustodyId, CustodyReport, CustodyWatch, ExecControl,
-    ExecDialect, ExecHandle, ExecOutcome, ExecResult, ExecScope, ExecutionId, ExecutionSink,
-    NullSink, OutputLimits, OutputSnapshot, PreparedExecRequest, RedactionConfig, ShellExecutor,
-    ShutdownOutcome,
+    self, ApprovalRequest, CleanupFailure, CleanupStatus, CustodyId, CustodyReport, CustodyWatch,
+    DispatchId, ExecControl, ExecDialect, ExecHandle, ExecOutcome, ExecResult, ExecScope,
+    ExecutionId, ExecutionSink, NullSink, OutputLimits, OutputSnapshot, PreparedExecRequest,
+    RedactionConfig, ShellExecutor, ShutdownOutcome, StreamCaptureReport,
 };
 use super::retrieval::{fetch, HostDocument};
 
@@ -299,6 +299,14 @@ pub struct ExecResultSummary {
     pub retained_lines: usize,
     pub omitted_lines: usize,
     pub capture: String,
+    /// Structured cleanup failure detail when cleanup is not
+    /// confirmed complete (SE2a.3-C1).
+    #[serde(default)]
+    pub cleanup_failure: Option<CleanupFailure>,
+    /// Stream-capture accounting for the merged output pipe
+    /// (SE2a.3-C1, obligation 7), when the executor provides it.
+    #[serde(default)]
+    pub stream: Option<StreamCaptureReport>,
 }
 
 impl ExecResultSummary {
@@ -321,6 +329,8 @@ impl ExecResultSummary {
             retained_lines: result.output.retained_lines,
             omitted_lines: result.output.omitted_lines,
             capture: result.output.capture.as_str().to_string(),
+            cleanup_failure: result.cleanup.failure().cloned(),
+            stream: result.stream,
         }
     }
 }
@@ -600,6 +610,36 @@ impl ExecutionSink for RedactingSink {
     }
 }
 
+/// Bounded single-slot replaceable mailbox handed to every executor
+/// (including the mock) as its `ExecutionSink` (SE2a.3-C1). Its
+/// `progress` only stores non-blockingly on the executor/supervisor
+/// thread — arbitrary host sink code never runs there. `Session::poll`
+/// drains the mailbox and forwards through [`RedactingSink`] on the
+/// host's poll thread.
+struct MailboxSink {
+    mailbox: Arc<std::sync::Mutex<Option<OutputSnapshot>>>,
+}
+
+impl ExecutionSink for MailboxSink {
+    fn progress(&self, snapshot: &OutputSnapshot) {
+        if let Ok(mut slot) = self.mailbox.try_lock() {
+            *slot = Some(snapshot.clone());
+        }
+    }
+}
+
+struct ExecProgress {
+    executor: Arc<dyn ShellExecutor>,
+    dispatch_id: DispatchId,
+    mailbox: Arc<std::sync::Mutex<Option<OutputSnapshot>>>,
+    sink: Arc<dyn ExecutionSink>,
+}
+
+struct UnconfirmedCustody {
+    executor: Arc<dyn ShellExecutor>,
+    dispatch_id: DispatchId,
+}
+
 /// One AI conversation's engine-owned state. Exactly
 /// one authoritative copy of each field lives here;
 /// the host keeps no shadow of any of them.
@@ -780,12 +820,17 @@ pub struct Session {
     /// dispatch go through it, never through a later attachment.
     live_executor: Option<Arc<dyn ShellExecutor>>,
     /// Progress forwarding source for the live execution
-    /// (SE2a.3): (executor, execution id, redacting sink). On
-    /// `poll`, mailbox snapshots are pulled from the executor
-    /// and forwarded through the sink — so host sink code runs
-    /// on the host's poll thread, never on a supervisor or
-    /// worker thread.
-    exec_progress: Option<(Arc<dyn ShellExecutor>, ExecutionId, Arc<dyn ExecutionSink>)>,
+    /// (SE2a.3-C1): executor, dispatch identity, bounded session
+    /// mailbox (populated by the MailboxSink handed to every
+    /// executor including the mock), and the redacting host sink.
+    /// On `poll`, snapshots are pulled and forwarded through the
+    /// redacting sink — so host sink code runs on the host's poll
+    /// thread, never on a supervisor or worker thread.
+    exec_progress: Option<ExecProgress>,
+    /// Non-Complete live result delivered without any custody token
+    /// or recoverable per-dispatch report (SE2a.3-C1). Keeps the
+    /// barrier fail-closed instead of silently releasing it.
+    exec_unconfirmed: Option<UnconfirmedCustody>,
     /// Terminal result channel from the live worker.
     exec_result_rx: Option<Receiver<ExecResult>>,
     /// Observation context (dialect + effective cwd) for the
@@ -866,6 +911,7 @@ impl Session {
             exec_handle: None,
             custody: None,
             exec_custody: None,
+            exec_unconfirmed: None,
             live_executor: None,
             exec_progress: None,
             exec_result_rx: None,
@@ -1017,6 +1063,7 @@ impl Session {
             return Some(LoggerAttachRefusal::ExecutionActive);
         }
         if self.exec_custody.is_some()
+            || self.exec_unconfirmed.is_some()
             || self
                 .custody
                 .as_ref()
@@ -1089,26 +1136,74 @@ impl Session {
         self.store = Some(store);
     }
 
+    /// Refusal for executor/scope/sink replacement while an
+    /// execution is live or its custody is unresolved (SE2a.3-C1,
+    /// B13; decision 1). Pending approvals remain replaceable
+    /// because the approved executor/scope/request are already
+    /// pinned.
+    fn execution_attachment_refusal(&self) -> Option<LoggerAttachRefusal> {
+        if self.exec_handle.is_some() || self.exec_result_rx.is_some() {
+            return Some(LoggerAttachRefusal::ExecutionActive);
+        }
+        if self.exec_custody.is_some()
+            || self.exec_unconfirmed.is_some()
+            || self
+                .custody
+                .as_ref()
+                .map(CustodyWatch::outstanding)
+                .unwrap_or(false)
+        {
+            return Some(LoggerAttachRefusal::CustodyOutstanding);
+        }
+        None
+    }
+
     /// Attach the replaceable shell executor (SE1): the
     /// `attach_logger`/`attach_store` pattern. An enabled
     /// shell capability with no executor refuses explicitly.
-    pub fn attach_executor(&mut self, exec: Arc<dyn ShellExecutor>) {
+    /// Refuses while an execution is live or its custody is
+    /// unresolved (SE2a.3-C1).
+    pub fn attach_executor(
+        &mut self,
+        exec: Arc<dyn ShellExecutor>,
+    ) -> Result<(), LoggerAttachRefusal> {
+        self.refresh_custody_hold();
+        if let Some(refusal) = self.execution_attachment_refusal() {
+            return Err(refusal);
+        }
         self.executor = Some(exec);
+        Ok(())
     }
 
     /// Attach the host-supplied execution scope (base cwd,
     /// pinned shell resolution, environment source and the
     /// host-managed credential variable names). Session never
     /// resolves a shell executable and never reads the process
-    /// environment itself.
-    pub fn attach_exec_scope(&mut self, scope: ExecScope) {
+    /// environment itself. Refuses while an execution is live or
+    /// its custody is unresolved (SE2a.3-C1).
+    pub fn attach_exec_scope(&mut self, scope: ExecScope) -> Result<(), LoggerAttachRefusal> {
+        self.refresh_custody_hold();
+        if let Some(refusal) = self.execution_attachment_refusal() {
+            return Err(refusal);
+        }
         self.exec_scope = Some(scope);
+        Ok(())
     }
 
     /// Attach the host sink for live execution progress
-    /// (sanitised snapshots only; never terminal results).
-    pub fn attach_execution_sink(&mut self, sink: Arc<dyn ExecutionSink>) {
+    /// (sanitised snapshots only; never terminal results). Refuses
+    /// while an execution is live or its custody is unresolved, so
+    /// the host sink cannot change mid-dispatch (SE2a.3-C1).
+    pub fn attach_execution_sink(
+        &mut self,
+        sink: Arc<dyn ExecutionSink>,
+    ) -> Result<(), LoggerAttachRefusal> {
+        self.refresh_custody_hold();
+        if let Some(refusal) = self.execution_attachment_refusal() {
+            return Err(refusal);
+        }
         self.exec_sink = sink;
+        Ok(())
     }
 
     /// The installed credential store, when one is
@@ -1337,10 +1432,25 @@ impl Session {
     /// confirms it — never on elapsed time, and a missing entry
     /// is never treated as reclaimed.
     fn refresh_custody_hold(&mut self) {
-        if let Some((executor, custody_id)) = &self.exec_custody {
-            if let Some(report) = executor.custody_status(*custody_id) {
+        if let Some((executor, custody_id)) = self.exec_custody.clone() {
+            if let Some(report) = executor.custody_status(custody_id) {
                 if report.phase.releases_barrier() {
+                    executor.acknowledge_custody(custody_id);
                     self.exec_custody = None;
+                }
+            }
+        }
+        if let Some(unconfirmed) = &self.exec_unconfirmed {
+            if let Some(report) =
+                exec::recover_dispatch_custody(&unconfirmed.executor, unconfirmed.dispatch_id)
+            {
+                let executor = unconfirmed.executor.clone();
+                if report.phase.releases_barrier() {
+                    executor.acknowledge_custody(report.custody_id);
+                    self.exec_unconfirmed = None;
+                } else {
+                    self.exec_custody = Some((executor, report.custody_id));
+                    self.exec_unconfirmed = None;
                 }
             }
         }
@@ -1350,6 +1460,7 @@ impl Session {
         self.exec_handle.is_some()
             || self.exec_result_rx.is_some()
             || self.exec_custody.is_some()
+            || self.exec_unconfirmed.is_some()
             || self
                 .custody
                 .as_ref()
@@ -1683,8 +1794,8 @@ impl Session {
             CleanupStatus::SurvivorsPossible => {
                 summary.push_str(", cleanup survivors possible")
             }
-            CleanupStatus::Failed(reason) => {
-                summary.push_str(&format!(", cleanup failed: {reason}"));
+            CleanupStatus::Failed(failure) => {
+                summary.push_str(&format!(", cleanup failed: {}", failure.reason));
             }
         }
         let mut out = format!(
@@ -1725,16 +1836,38 @@ impl Session {
             if !out.ends_with('\n') {
                 out.push('\n');
             }
-            out.push_str(&format!(
-                "[output truncated: {} raw bytes observed; sanitised UTF-8 {} bytes produced ({} retained, {} omitted); {} lines produced ({} retained, {} omitted)]",
-                result.output.raw_bytes_observed,
-                result.output.sanitised_bytes_produced,
-                result.output.retained_bytes,
-                result.output.omitted_bytes,
-                result.output.sanitised_lines_produced,
-                result.output.retained_lines,
-                result.output.omitted_lines
-            ));
+            let stream_incomplete = result
+                .stream
+                .as_ref()
+                .is_some_and(|s| !s.complete || s.unobserved_remaining_possible);
+            if stream_incomplete {
+                out.push_str(&format!(
+                    "[output truncated: at least {} raw bytes observed (lower bound; stream capture incomplete); sanitised UTF-8 at least {} bytes produced ({} retained, {} omitted observed); at least {} lines produced ({} retained, {} omitted observed); stream stop {}]",
+                    result.output.raw_bytes_observed,
+                    result.output.sanitised_bytes_produced,
+                    result.output.retained_bytes,
+                    result.output.omitted_bytes,
+                    result.output.sanitised_lines_produced,
+                    result.output.retained_lines,
+                    result.output.omitted_lines,
+                    result
+                        .stream
+                        .as_ref()
+                        .map(|s| s.stop.as_str())
+                        .unwrap_or("unknown")
+                ));
+            } else {
+                out.push_str(&format!(
+                    "[output truncated: {} raw bytes observed; sanitised UTF-8 {} bytes produced ({} retained, {} omitted); {} lines produced ({} retained, {} omitted)]",
+                    result.output.raw_bytes_observed,
+                    result.output.sanitised_bytes_produced,
+                    result.output.retained_bytes,
+                    result.output.omitted_bytes,
+                    result.output.sanitised_lines_produced,
+                    result.output.retained_lines,
+                    result.output.omitted_lines
+                ));
+            }
         }
         out
     }
@@ -1831,6 +1964,7 @@ impl Session {
         if let Some(handle) = self.exec_handle.take() {
             handle.control.cancel();
             self.exec_result_rx = None;
+            self.exec_progress = None;
             self.exec_observation = None;
             self.custody = Some(exec::spawn_custody_joiner(handle));
         }
@@ -1978,6 +2112,7 @@ impl Session {
         let (secret_snapshot, secret_revision) = self.secrets.snapshot_with_revision();
         let request = PreparedExecRequest {
             execution_id,
+            dispatch_id: DispatchId::mint(),
             command: parsed.command,
             shell: scope.shell.clone(),
             cwd,
@@ -2055,15 +2190,24 @@ impl Session {
             secrets: self.secrets.clone(),
             collection_revision,
         });
+        let mailbox: Arc<std::sync::Mutex<Option<OutputSnapshot>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let worker_sink: Arc<dyn ExecutionSink> = Arc::new(MailboxSink {
+            mailbox: mailbox.clone(),
+        });
         let worker_control = control.clone();
         let worker_logger = logger.clone();
-        let worker_sink = sink.clone();
         let worker_request = request.clone();
-        // SE2a.3: pin the executor for custody queries and
-        // mailbox progress pulls for this dispatch.
+        // SE2a.3-C1: pin the executor and dispatch identity for
+        // custody queries and progress pulls for this dispatch.
         let pinned_executor = executor.clone();
         self.live_executor = Some(pinned_executor.clone());
-        self.exec_progress = Some((pinned_executor.clone(), id, sink));
+        self.exec_progress = Some(ExecProgress {
+            executor: pinned_executor.clone(),
+            dispatch_id: request.dispatch_id,
+            mailbox,
+            sink,
+        });
         self.exec_observation = Some((request.shell.dialect, request.cwd.clone()));
         let worker = std::thread::spawn(move || {
             // Committed execution dispatch: written at worker start,
@@ -2116,7 +2260,9 @@ impl Session {
                         );
                         r.duration = started.elapsed();
                         r.timeout_clamped = timeout_clamped;
-                        r.cleanup = CleanupStatus::SurvivorsPossible;
+                        r.cleanup = CleanupStatus::Failed(CleanupFailure::new(
+                            "executor panicked; custody preserved for registry observation",
+                        ));
                         r
                     }
                 }
@@ -2139,7 +2285,8 @@ impl Session {
                 origin.0,
             )
             .with_redaction_revision(collection_revision)
-            .with_executor(pinned_executor),
+            .with_executor(pinned_executor)
+            .with_dispatch_id(request.dispatch_id),
         );
         self.exec_result_rx = Some(rx);
         true
@@ -2222,8 +2369,16 @@ impl Session {
     /// barrier, if any. Status inspection stays possible while
     /// the barrier is held; this never blocks on cleanup.
     pub fn custody_status(&self) -> Option<CustodyReport> {
-        let (executor, custody_id) = self.exec_custody.as_ref()?;
-        executor.custody_status(*custody_id)
+        if let Some((executor, custody_id)) = &self.exec_custody {
+            return executor.custody_status(*custody_id);
+        }
+        if let Some(unconfirmed) = &self.exec_unconfirmed {
+            return exec::recover_dispatch_custody(
+                &unconfirmed.executor,
+                unconfirmed.dispatch_id,
+            );
+        }
+        self.custody.as_ref()?.custody_report()
     }
 
     /// SE2a.3: all outstanding custody reports from the
@@ -2233,7 +2388,13 @@ impl Session {
         if let Some((executor, _)) = &self.exec_custody {
             return executor.outstanding_custody();
         }
+        if let Some(unconfirmed) = &self.exec_unconfirmed {
+            return unconfirmed.executor.outstanding_custody();
+        }
         if let Some(executor) = &self.live_executor {
+            return executor.outstanding_custody();
+        }
+        if let Some(executor) = self.custody.as_ref().and_then(CustodyWatch::executor) {
             return executor.outstanding_custody();
         }
         if let Some(executor) = &self.executor {
@@ -2251,7 +2412,13 @@ impl Session {
         if let Some((executor, _)) = &self.exec_custody {
             return Some(executor.shutdown(deadline));
         }
+        if let Some(unconfirmed) = &self.exec_unconfirmed {
+            return Some(unconfirmed.executor.shutdown(deadline));
+        }
         if let Some(executor) = &self.live_executor {
+            return Some(executor.shutdown(deadline));
+        }
+        if let Some(executor) = self.custody.as_ref().and_then(CustodyWatch::executor) {
             return Some(executor.shutdown(deadline));
         }
         self.executor.as_ref().map(|e| e.shutdown(deadline))
@@ -2265,22 +2432,47 @@ impl Session {
     /// resources are not reclaimed. No automatic abandonment
     /// exists. Returns `None` when no custody is held.
     pub fn abandon_custody(&mut self) -> Option<CustodyReport> {
-        let (executor, custody_id) = self.exec_custody.take()?;
-        let report = executor.abandon_custody(custody_id);
-        match &report {
-            Some(r) if r.phase.releases_barrier() => {}
-            Some(_) => {
-                // The transition has not published a releasing
-                // phase yet (e.g. the lease was still with the
-                // supervisor): the barrier stays held and the
-                // recorded request takes effect at transfer.
-                self.exec_custody = Some((executor, custody_id));
+        if let Some((executor, custody_id)) = self.exec_custody.take() {
+            let report = executor.abandon_custody(custody_id);
+            match &report {
+                Some(r) if r.phase.releases_barrier() => {
+                    executor.acknowledge_custody(custody_id);
+                }
+                Some(_) => {
+                    // The transition has not published a releasing
+                    // phase yet (e.g. the lease was still with the
+                    // supervisor): the barrier stays held and the
+                    // recorded request takes effect at transfer.
+                    self.exec_custody = Some((executor, custody_id));
+                }
+                None => {
+                    self.exec_custody = Some((executor, custody_id));
+                }
             }
-            None => {
-                self.exec_custody = Some((executor, custody_id));
-            }
+            return report;
         }
-        report
+        if let Some(unconfirmed) = self.exec_unconfirmed.take() {
+            let recovered = exec::recover_dispatch_custody(
+                &unconfirmed.executor,
+                unconfirmed.dispatch_id,
+            );
+            if let Some(report) = recovered {
+                let result = unconfirmed.executor.abandon_custody(report.custody_id);
+                match &result {
+                    Some(r) if r.phase.releases_barrier() => {
+                        unconfirmed.executor.acknowledge_custody(report.custody_id);
+                    }
+                    _ => {
+                        self.exec_custody =
+                            Some((unconfirmed.executor.clone(), report.custody_id));
+                    }
+                }
+                return result;
+            }
+            self.exec_unconfirmed = Some(unconfirmed);
+            return None;
+        }
+        self.custody.as_ref()?.abandon_custody()
     }
 
     fn count_text_lines(text: &str) -> usize {
@@ -2326,10 +2518,13 @@ impl Session {
             other => other.clone(),
         };
         result.cleanup = match &result.cleanup {
-            CleanupStatus::Failed(reason) => {
-                let (clean, n) = redact_with(secrets, reason);
+            CleanupStatus::Failed(failure) => {
+                let (clean, n) = redact_with(secrets, &failure.reason);
                 extra += n;
-                CleanupStatus::Failed(clean)
+                CleanupStatus::Failed(CleanupFailure {
+                    reason: clean,
+                    ..failure.clone()
+                })
             }
             other => other.clone(),
         };
@@ -2375,8 +2570,17 @@ impl Session {
         let Some(received) = received else { return };
         self.exec_result_rx = None;
         let handle = self.exec_handle.take();
-        let (mut result, logger, turn_id, exec_id, timeout_clamped, limits, collection_revision) =
-            match (received, handle)
+        let (
+            mut result,
+            logger,
+            turn_id,
+            exec_id,
+            timeout_clamped,
+            limits,
+            collection_revision,
+            mut result_executor,
+            dispatch_id,
+        ) = match (received, handle)
         {
             (Ok(result), Some(handle)) => {
                 let ExecHandle {
@@ -2388,7 +2592,8 @@ impl Session {
                     logger,
                     turn_id,
                     redaction_revision,
-                    executor: _,
+                    executor,
+                    dispatch_id,
                 } = handle;
                 let _ = worker.join();
                 (
@@ -2399,6 +2604,8 @@ impl Session {
                     timeout_clamped,
                     output_limits,
                     redaction_revision,
+                    executor,
+                    dispatch_id,
                 )
             }
             (Ok(result), None) => {
@@ -2412,6 +2619,8 @@ impl Session {
                     clamped,
                     OutputLimits::default(),
                     u64::MAX,
+                    None,
+                    DispatchId(0),
                 )
             }
             (Err(()), Some(handle)) => {
@@ -2424,7 +2633,8 @@ impl Session {
                     logger,
                     turn_id,
                     redaction_revision,
-                    executor: _,
+                    executor,
+                    dispatch_id,
                 } = handle;
                 let joined = worker.join();
                 let result = match joined {
@@ -2436,7 +2646,9 @@ impl Session {
                                 "execution worker terminated unexpectedly".to_string(),
                             ),
                         );
-                        r.cleanup = CleanupStatus::SurvivorsPossible;
+                        r.cleanup = CleanupStatus::Failed(CleanupFailure::new(
+                            "execution worker terminated unexpectedly; custody preserved for registry observation",
+                        ));
                         r
                     }
                 };
@@ -2448,38 +2660,50 @@ impl Session {
                     timeout_clamped,
                     output_limits,
                     redaction_revision,
+                    executor,
+                    dispatch_id,
                 )
             }
             (Err(()), None) => return,
         };
-        // SE2a.3 custody barrier: the worker has been joined and
-        // the result is about to be delivered; if the result
-        // carries a custody token, the barrier now follows the
-        // registry. It releases only when the executor reports
-        // a barrier-releasing phase for the token (confirmed
-        // reclamation, or a recorded abandonment) — never merely
-        // because the command returned, and never on elapsed
-        // time. A missing entry is not treated as reclaimed.
-        self.exec_progress = None;
-        if let Some(custody_id) = result.custody_id {
-            if let Some(executor) = self.live_executor.take() {
+        // SE2a.3-C1 custody barrier: the worker has been joined and
+        // the result is about to be delivered. A non-Complete result
+        // with no token recovers custody by the globally unique
+        // dispatch identity; with no recoverable evidence it keeps a
+        // fail-closed unconfirmed barrier rather than silently
+        // releasing. A token follows the registry until a
+        // barrier-releasing phase (Confirmed Reclaimed or recorded
+        // Abandoned) is observed.
+        let previous_progress = self.exec_progress.take();
+        if result_executor.is_none() {
+            result_executor = previous_progress
+                .as_ref()
+                .map(|p| p.executor.clone())
+                .or_else(|| self.live_executor.take());
+        }
+        self.live_executor = None;
+        if let Some(executor) = result_executor {
+            if result.custody_id.is_none() && result.cleanup != CleanupStatus::Complete {
+                if let Some(report) = exec::recover_dispatch_custody(&executor, dispatch_id) {
+                    result.custody_id = Some(report.custody_id);
+                } else {
+                    self.exec_unconfirmed = Some(UnconfirmedCustody {
+                        executor: executor.clone(),
+                        dispatch_id,
+                    });
+                }
+            }
+            if let Some(custody_id) = result.custody_id {
                 let released = matches!(
                     executor.custody_status(custody_id),
                     Some(report) if report.phase.releases_barrier()
                 );
-                if !released {
+                if released {
+                    executor.acknowledge_custody(custody_id);
+                } else {
                     self.exec_custody = Some((executor, custody_id));
                 }
-            } else {
-                // No pinned executor to query (unreachable via
-                // approve, which pins it): the token cannot be
-                // confirmed reclaimed, so the result stands as
-                // delivered and no barrier is fabricated — the
-                // cleanup status in the result is the record.
-                self.live_executor = None;
             }
-        } else {
-            self.live_executor = None;
         }
         // Session-owned identity and clamp metadata; enforce output
         // limits and accounting at the replacement boundary.
@@ -2556,16 +2780,23 @@ impl Session {
     /// timer or thread of its own.
     pub fn poll(&mut self, doc: &dyn HostDocument) -> Vec<Outcome> {
         let mut outcomes = Vec::new();
-        // SE2a.3 progress forwarding: pull the live execution's
-        // latest mailbox snapshot (if its executor publishes
-        // through a mailbox) and forward it through the
-        // redacting sink here, on the host's poll thread — the
-        // executor never invoked this sink from its supervisor
-        // or worker thread. Non-blocking; a missing snapshot is
-        // a droppable progress hint, never a safety fact.
-        if let Some((executor, execution_id, sink)) = &self.exec_progress {
-            if let Some(snapshot) = executor.take_progress(*execution_id) {
-                sink.progress(&snapshot);
+        // SE2a.3-C1 progress forwarding: pull the latest snapshot
+        // from the session mailbox (populated by MailboxSink for
+        // every executor, including the mock) or the executor's
+        // dispatch-keyed mailbox, and forward it through the
+        // redacting sink here, on the host's poll thread — host sink
+        // code never runs on a supervisor or worker thread.
+        if let Some(progress) = &self.exec_progress {
+            let from_mailbox = progress
+                .mailbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let snapshot = from_mailbox.or_else(|| {
+                progress.executor.take_progress(progress.dispatch_id)
+            });
+            if let Some(snapshot) = snapshot {
+                progress.sink.progress(&snapshot);
             }
         }
         // SE2a.3 custody barrier refresh: if the registry now
@@ -2941,6 +3172,7 @@ mod b1_guard_tests {
         session.exec_result_rx = Some(rx);
         let request = PreparedExecRequest {
             execution_id: ExecutionId(2),
+            dispatch_id: DispatchId::mint(),
             command: "echo x".to_string(),
             shell: ResolvedShell {
                 dialect: ExecDialect::Bash,

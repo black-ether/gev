@@ -42,6 +42,7 @@ fn resolved_bash() -> ResolvedShell {
 fn request(command: &str, cwd: &Path, env: Vec<(OsString, OsString)>) -> PreparedExecRequest {
     PreparedExecRequest {
         execution_id: ExecutionId(1001),
+        dispatch_id: gev_ai::exec::DispatchId::mint(),
         command: command.to_string(),
         shell: resolved_bash(),
         cwd: cwd.to_path_buf(),

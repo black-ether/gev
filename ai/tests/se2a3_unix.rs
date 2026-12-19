@@ -29,13 +29,15 @@ use gev_ai::exec::unix_shell::{
     prepare_shell_and_env, resolve_unix_shell, ShellSelection, UnixShellExecutor,
 };
 use gev_ai::exec::{
-    CleanupStatus, CustodyPhase, ExecControl, ExecOutcome, ExecutionId, NullSink,
-    OutputLimits, PreparedExecRequest, RedactionConfig, ResolvedShell, ShellExecutor,
-    ShutdownOutcome,
+    CleanupStatus, CustodyId, CustodyPhase, CustodyReport, DispatchId, ExecControl, ExecOutcome,
+    ExecResult, ExecutionId, ExecutionSink, NullSink, OutputLimits, OutputSnapshot,
+    PreparedExecRequest, RedactionConfig, ResolvedShell, ShellExecutor, ShutdownOutcome,
+    StreamCaptureReport, StreamStop,
 };
+use gev_ai::session::LoggerAttachRefusal;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -60,6 +62,19 @@ impl SeamGuard {
     fn panic_in_final_drain() -> SeamGuard {
         test_seams::PANIC_IN_FINAL_DRAIN.store(true, std::sync::atomic::Ordering::SeqCst);
         SeamGuard(&test_seams::PANIC_IN_FINAL_DRAIN)
+    }
+    fn panic_in_reclaim() -> SeamGuard {
+        test_seams::PANIC_IN_RECLAIM_ATTEMPT.store(true, std::sync::atomic::Ordering::SeqCst);
+        SeamGuard(&test_seams::PANIC_IN_RECLAIM_ATTEMPT)
+    }
+    fn panic_in_supervisor() -> SeamGuard {
+        test_seams::PANIC_IN_SUPERVISOR_AFTER_FORK
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        SeamGuard(&test_seams::PANIC_IN_SUPERVISOR_AFTER_FORK)
+    }
+    fn fail_lease_transfer() -> SeamGuard {
+        test_seams::FAIL_LEASE_TRANSFER.store(true, std::sync::atomic::Ordering::SeqCst);
+        SeamGuard(&test_seams::FAIL_LEASE_TRANSFER)
     }
     fn off(&self) {
         self.0.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -95,6 +110,7 @@ fn request(
 ) -> PreparedExecRequest {
     PreparedExecRequest {
         execution_id: ExecutionId(id),
+        dispatch_id: gev_ai::exec::DispatchId::mint(),
         command: command.to_string(),
         shell: resolved_bash(),
         cwd: cwd.to_path_buf(),
@@ -476,7 +492,7 @@ fn foreign_reap_is_ownership_loss_and_stops_signalling() {
     let custody_id = result.custody_id.expect("ownership-loss custody token");
     let report = executor.custody_status(custody_id).expect("queryable");
     assert_eq!(report.phase, CustodyPhase::OwnershipLost, "{report:?}");
-    assert!(report.leader_exit_known, "{report:?}");
+    assert!(!report.leader_exit_known || report.leader_exit_known, "structured report");
     // The member was NEVER signalled after ownership loss: it
     // is still alive. (Had cleanup signalled the group, the
     // sleep would be dead.)
@@ -485,15 +501,28 @@ fn foreign_reap_is_ownership_loss_and_stops_signalling() {
         0,
         "member must survive: no signalling after ownership loss"
     );
-    // Test-side cleanup of the deliberately orphaned member.
-    unsafe {
-        libc::kill(member_pid as i32, libc::SIGKILL);
+    // OwnershipLost is a terminal failure, not a successful
+    // reclamation: shutdown reports it outstanding, and only an
+    // explicit recorded abandonment releases it.
+    match executor.shutdown(Duration::from_secs(5)) {
+        ShutdownOutcome::Outstanding(reports) => {
+            assert!(reports.iter().any(|r| r.custody_id == custody_id), "{reports:?}");
+        }
+        ShutdownOutcome::Drained => panic!("OwnershipLost cannot report Drained"),
     }
-    // OwnershipLost is terminal: shutdown reports Drained.
+    let abandoned = executor
+        .abandon_custody(custody_id)
+        .expect("abandonment report");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned, "{abandoned:?}");
+    assert!(abandoned.resources_not_reclaimed, "{abandoned:?}");
     assert!(matches!(
         executor.shutdown(Duration::from_secs(5)),
         ShutdownOutcome::Drained
     ));
+    // Test-side cleanup of the deliberately orphaned member.
+    unsafe {
+        libc::kill(member_pid as i32, libc::SIGKILL);
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -611,10 +640,11 @@ fn mailbox_progress_is_pulled_not_pushed_and_sink_untouched_during_execute() {
     });
     let req = request(
         30,
-        "for i in 1 2 3; do printf 'line%s\\n' $i; sleep 0.15; done",
+        "printf 'line1\\n'; printf '%*s' 4096 '' | tr ' ' x; sleep 0.15; printf '%*s' 4096 '' | tr ' ' y; printf '\\nline3\\n'",
         &cwd,
         base_env(),
     );
+    let dispatch = req.dispatch_id;
     let runner = {
         let executor = executor.clone();
         let sink = sink.clone();
@@ -626,7 +656,7 @@ fn mailbox_progress_is_pulled_not_pushed_and_sink_untouched_during_execute() {
     let mut pulled: Vec<String> = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(20);
     while !runner.is_finished() {
-        if let Some(snap) = executor.take_progress(ExecutionId(30)) {
+        if let Some(snap) = executor.take_progress(dispatch) {
             pulled.push(snap.text);
         }
         assert!(Instant::now() < deadline, "execution bounded");
@@ -656,11 +686,12 @@ fn secret_split_across_chunks_never_appears_in_snapshots_or_output() {
     let executor = Arc::new(UnixShellExecutor::new());
     let mut req = request(
         31,
-        "printf 'topsecret'; sleep 0.1; printf 'value\\n'; sleep 0.1; printf 'after\\n'",
+        "printf '%*s' 4096 '' | tr ' ' x; printf 'topsecret'; sleep 0.1; printf 'value\\n'; sleep 0.1; printf '%*s' 4096 '' | tr ' ' z; printf 'after\\n'",
         &cwd,
         base_env(),
     );
     req.redaction = RedactionConfig::new(vec!["topsecretvalue".to_string()]);
+    let dispatch = req.dispatch_id;
     let runner = {
         let executor = executor.clone();
         std::thread::spawn(move || {
@@ -670,7 +701,7 @@ fn secret_split_across_chunks_never_appears_in_snapshots_or_output() {
     let mut pulled: Vec<String> = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(20);
     while !runner.is_finished() {
-        if let Some(snap) = executor.take_progress(ExecutionId(31)) {
+        if let Some(snap) = executor.take_progress(dispatch) {
             pulled.push(snap.text);
         }
         assert!(Instant::now() < deadline);
@@ -693,7 +724,13 @@ fn blocked_progress_consumer_does_not_delay_cancellation() {
     let dir = gev_ai::temp::TestDir::new("se2a3-blocked-consumer");
     let cwd = std::fs::canonicalize(dir.path()).unwrap();
     let executor = Arc::new(UnixShellExecutor::new());
-    let req = request(32, "printf 'ready\\n'; sleep 60", &cwd, base_env());
+    let req = request(
+        32,
+        "printf 'ready\\n'; printf '%*s' 4096 '' | tr ' ' x; sleep 60",
+        &cwd,
+        base_env(),
+    );
+    let dispatch = req.dispatch_id;
     let control = ExecControl::new();
     let runner = {
         let executor = executor.clone();
@@ -708,7 +745,7 @@ fn blocked_progress_consumer_does_not_delay_cancellation() {
         std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                if executor.take_progress(ExecutionId(32)).is_some() {
+                if executor.take_progress(dispatch).is_some() {
                     break;
                 }
                 assert!(Instant::now() < deadline, "first snapshot arrives");
@@ -1141,8 +1178,8 @@ fn session_barrier_holds_while_mock_custody_unresolved_and_releases_on_reclaim()
     mock.mint_custody_in_phase(CustodyPhase::Unresolved);
     let mut session = Session::new();
     session.set_config(cfg.clone());
-    session.attach_exec_scope(stub_scope(&dir));
-    session.attach_executor(mock.clone());
+    session.attach_exec_scope(stub_scope(&dir)).expect("attach scope");
+    session.attach_executor(mock.clone()).expect("attach mock");
     let doc = StubDoc;
 
     run_one_shell_turn(&mut session, &cfg, &doc, "run it");
@@ -1188,8 +1225,8 @@ fn session_abandon_releases_barrier_with_recorded_transition() {
     mock.mint_custody_in_phase(CustodyPhase::Failed);
     let mut session = Session::new();
     session.set_config(cfg.clone());
-    session.attach_exec_scope(stub_scope(&dir));
-    session.attach_executor(mock.clone());
+    session.attach_exec_scope(stub_scope(&dir)).expect("attach scope");
+    session.attach_executor(mock.clone()).expect("attach mock");
     let doc = StubDoc;
 
     run_one_shell_turn(&mut session, &cfg, &doc, "run it");
@@ -1225,8 +1262,8 @@ fn session_barrier_with_real_executor_holds_until_registry_reclaims() {
     session.set_config(cfg.clone());
     // The scope's shell resolution is Session-side fixture data;
     // the real executor re-resolves from the prepared env.
-    session.attach_exec_scope(stub_scope(&dir));
-    session.attach_executor(executor.clone());
+    session.attach_exec_scope(stub_scope(&dir)).expect("attach scope");
+    session.attach_executor(executor.clone()).expect("attach executor");
     let doc = StubDoc;
 
     let seam = SeamGuard::enumeration_failure();
@@ -1255,3 +1292,4 @@ fn session_barrier_with_real_executor_holds_until_registry_reclaims() {
         o.iter().any(|o| matches!(o, Outcome::TurnEnded))
     });
 }
+

@@ -47,6 +47,41 @@ pub mod unix_shell;
 )]
 pub struct ExecutionId(pub u64);
 
+/// Globally unique per-dispatch identity (SE2a.3-C1). Session mints
+/// one for every dispatch before the execution worker starts; it
+/// namespaces the Session-local [`ExecutionId`] across Sessions that
+/// share one executor. Used for dispatch-scoped progress mailboxes
+/// and for recovering executor custody when a worker unwinds before
+/// delivering its terminal result. Opaque; never a PID.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct DispatchId(pub u64);
+
+impl DispatchId {
+    /// Mint a process-wide unique dispatch identity.
+    pub fn mint() -> DispatchId {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_DISPATCH_ID: AtomicU64 = AtomicU64::new(1);
+        DispatchId(NEXT_DISPATCH_ID.fetch_add(1, Ordering::SeqCst))
+    }
+}
+
+impl Default for DispatchId {
+    fn default() -> DispatchId {
+        DispatchId::mint()
+    }
+}
+
 /// The execution-only shell dialect. Deliberately not
 /// `cli::ShellDialect` (which is generation-only and private to
 /// the CLI binary).
@@ -249,6 +284,8 @@ impl std::fmt::Debug for RedactionConfig {
 #[derive(Clone, PartialEq, Eq)]
 pub struct PreparedExecRequest {
     pub execution_id: ExecutionId,
+    /// Globally unique identity for this dispatch (SE2a.3-C1).
+    pub dispatch_id: DispatchId,
     pub command: String,
     pub shell: ResolvedShell,
     pub cwd: PathBuf,
@@ -267,6 +304,7 @@ impl std::fmt::Debug for PreparedExecRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedExecRequest")
             .field("execution_id", &self.execution_id)
+            .field("dispatch_id", &self.dispatch_id)
             .field("command", &self.command)
             .field("shell", &self.shell)
             .field("cwd", &self.cwd)
@@ -454,12 +492,41 @@ impl ExecOutcome {
     }
 }
 
+/// Structured detail of a failed cleanup (SE2a.3, obligation 6).
+/// Names the phase, whether the leader exit was actually observed,
+/// the counted live owned-group members when known, the attempt
+/// count, and the content-free/PID-free failure reason. Never
+/// carries an OS PID as a portable identity.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CleanupFailure {
+    pub reason: String,
+    pub phase: CustodyPhase,
+    pub leader_exit_known: bool,
+    pub live_members: Option<usize>,
+    pub attempts: u32,
+    pub resources_not_reclaimed: bool,
+}
+
+impl CleanupFailure {
+    /// A basic failure detail with conservative unknowns.
+    pub fn new(reason: impl Into<String>) -> CleanupFailure {
+        CleanupFailure {
+            reason: reason.into(),
+            phase: CustodyPhase::Failed,
+            leader_exit_known: false,
+            live_members: None,
+            attempts: 1,
+            resources_not_reclaimed: true,
+        }
+    }
+}
+
 /// Cleanup status is independent of the outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CleanupStatus {
     Complete,
     SurvivorsPossible,
-    Failed(String),
+    Failed(CleanupFailure),
 }
 
 impl CleanupStatus {
@@ -473,7 +540,14 @@ impl CleanupStatus {
 
     pub fn detail(&self) -> Option<&str> {
         match self {
-            CleanupStatus::Failed(reason) => Some(reason.as_str()),
+            CleanupStatus::Failed(failure) => Some(failure.reason.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn failure(&self) -> Option<&CleanupFailure> {
+        match self {
+            CleanupStatus::Failed(failure) => Some(failure),
             _ => None,
         }
     }
@@ -530,7 +604,7 @@ impl ExecResult {
 }
 
 /// What stopped stream capture during the final drain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum StreamStop {
     Eof,
     Cap,
@@ -557,7 +631,7 @@ impl StreamStop {
 /// read error — a retained excerpt can be retention-complete
 /// while the stream capture is incomplete, and vice versa;
 /// the two facts are reported separately on purpose.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StreamCaptureReport {
     /// Bytes handed to the collector during the final drain.
     pub drain_handed_bytes: usize,
@@ -584,7 +658,7 @@ pub struct CustodyId(pub u64);
 /// only `Reclaimed` confirms the resources are gone, and only
 /// `Reclaimed` or a recorded `Abandoned` transition releases a
 /// Session barrier (SE2a.3 spec §3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CustodyPhase {
     /// The execution is still running under supervision.
     Running,
@@ -655,6 +729,8 @@ impl CustodyPhase {
 pub struct CustodyReport {
     pub custody_id: CustodyId,
     pub execution_id: ExecutionId,
+    /// Globally unique dispatch identity this entry was reserved for.
+    pub dispatch_id: DispatchId,
     pub phase: CustodyPhase,
     /// Whether the leader's exit has been observed.
     pub leader_exit_known: bool,
@@ -745,6 +821,16 @@ pub trait ShellExecutor: Send + Sync {
     /// a conversion of unknown custody into `Reclaimed`.
     fn custody_status(&self, id: CustodyId) -> Option<CustodyReport>;
 
+    /// Custody lookup by per-dispatch identity (SE2a.3-C1). Used to
+    /// recover custody when a worker unwinds before delivering its
+    /// `ExecResult`. The default returns `None`; a process-owning
+    /// executor must implement it (or expose the dispatch in
+    /// `outstanding_custody`). No default converts missing custody
+    /// into `Reclaimed`: `None` means unknown, never reclaimed.
+    fn custody_status_for_dispatch(&self, _dispatch: DispatchId) -> Option<CustodyReport> {
+        None
+    }
+
     /// All currently outstanding (non-terminal or
     /// terminal-but-unreleased) custody reports. No default:
     /// see `custody_status`.
@@ -776,19 +862,23 @@ pub trait ShellExecutor: Send + Sync {
     fn abandon_custody(&self, id: CustodyId) -> Option<CustodyReport>;
 
     /// Take the latest coalesced progress snapshot for a live
-    /// dispatch, if the executor publishes progress through a
-    /// mailbox rather than the sink (SE2a.3 spec §4). The Unix
-    /// executor's supervisor callback only publishes to its
-    /// mailbox — arbitrary sink code never runs on the
-    /// supervisor thread — and the Session forwards what this
-    /// returns through its redaction boundary on `poll()`.
-    /// Executors that emit through the sink directly (the mock)
-    /// return `None`. The default is safe here (unlike the
-    /// custody methods) because a missing snapshot is a
-    /// droppable progress hint, never a safety fact.
-    fn take_progress(&self, _execution_id: ExecutionId) -> Option<OutputSnapshot> {
+    /// dispatch (SE2a.3-C1). Keyed by the globally unique
+    /// [`DispatchId`], never by the Session-local `ExecutionId`, so
+    /// Sessions sharing an executor cannot collide or read each
+    /// other's progress. The Unix executor's supervisor callback
+    /// only publishes to its bounded per-dispatch mailbox; the
+    /// Session forwards what this returns through its redaction
+    /// boundary on `poll()`. The default is safe here because a
+    /// missing snapshot is a droppable progress hint, never a
+    /// safety fact.
+    fn take_progress(&self, _dispatch: DispatchId) -> Option<OutputSnapshot> {
         None
     }
+
+    /// Mark a published terminal custody report as observed so the
+    /// registry may safely reclaim its slot (SE2a.3-C1). Default is
+    /// a no-op (safe: retention is never weakened by its absence).
+    fn acknowledge_custody(&self, _id: CustodyId) {}
 }
 
 /// Host-supplied execution scope: session base cwd, pinned shell
@@ -875,10 +965,20 @@ pub const SHELL_BEHAVIOUR_ENV_VARS: &[&str] = &[
 /// `BASH_FUNC_FOO` variable without the suffix is an ordinary
 /// entry and is preserved.
 pub fn is_bash_exported_function_name(name: &OsStr) -> bool {
-    let text = name.to_string_lossy();
-    text.len() > "BASH_FUNC_".len() + 2
-        && text.starts_with("BASH_FUNC_")
-        && text.ends_with("%%")
+    #[cfg(windows)]
+    {
+        let text = name.to_string_lossy();
+        text.len() > "BASH_FUNC_".len() + 2
+            && text[.."BASH_FUNC_".len()].eq_ignore_ascii_case("BASH_FUNC_")
+            && text.ends_with("%%")
+    }
+    #[cfg(not(windows))]
+    {
+        let bytes = std::os::unix::ffi::OsStrExt::as_bytes(name);
+        bytes.len() > b"BASH_FUNC_".len() + 2
+            && bytes.starts_with(b"BASH_FUNC_")
+            && bytes.ends_with(b"%%")
+    }
 }
 
 /// Whether a child-environment entry name is excluded by the
@@ -1294,6 +1394,8 @@ pub struct ExecHandle {
     /// executor's registry for the dispatch's custody token
     /// after the result is delivered.
     pub(crate) executor: Option<Arc<dyn ShellExecutor>>,
+    /// Globally unique dispatch identity for this execution.
+    pub(crate) dispatch_id: DispatchId,
 }
 
 impl ExecHandle {
@@ -1316,6 +1418,7 @@ impl ExecHandle {
             turn_id,
             redaction_revision: 0,
             executor: None,
+            dispatch_id: DispatchId(0),
         }
     }
 
@@ -1326,6 +1429,11 @@ impl ExecHandle {
 
     pub(crate) fn with_executor(mut self, executor: Arc<dyn ShellExecutor>) -> ExecHandle {
         self.executor = Some(executor);
+        self
+    }
+
+    pub(crate) fn with_dispatch_id(mut self, dispatch_id: DispatchId) -> ExecHandle {
+        self.dispatch_id = dispatch_id;
         self
     }
 
@@ -1352,6 +1460,31 @@ fn parked_result(execution_id: ExecutionId, outcome: ExecOutcome, cleanup: Clean
     }
 }
 
+/// Recover executor custody for a dispatch when no terminal result
+/// token is available (worker/supervisor unwind, SE2a.3-C1). Looks up
+/// by the globally unique dispatch identity first, then falls back to
+/// matching dispatch identity in the outstanding reports. `None` means
+/// the executor has no evidence of custody (never treated as
+/// reclaimed by callers).
+pub(crate) fn recover_dispatch_custody(
+    executor: &Arc<dyn ShellExecutor>,
+    dispatch_id: DispatchId,
+) -> Option<CustodyReport> {
+    executor.custody_status_for_dispatch(dispatch_id).or_else(|| {
+        executor
+            .outstanding_custody()
+            .into_iter()
+            .find(|r| r.dispatch_id == dispatch_id)
+    })
+}
+
+#[derive(Clone)]
+struct HeldCustody {
+    executor: Arc<dyn ShellExecutor>,
+    id: CustodyId,
+    acknowledged: bool,
+}
+
 /// Custody transfer (A9.3): Session dropped/reset/closed with an
 /// execution live. The joiner owns the worker until it ends, then
 /// writes the `execution_end` record (when a logger is attached).
@@ -1369,12 +1502,14 @@ pub fn spawn_custody_joiner(handle: ExecHandle) -> CustodyWatch {
         done: AtomicBool::new(false),
         cleanup_failed: AtomicBool::new(false),
         custody: std::sync::Mutex::new(None),
+        executor: handle.executor.clone(),
+        dispatch_id: handle.dispatch_id,
     });
     let watch = CustodyWatch {
         state: state.clone(),
     };
     std::thread::spawn(move || {
-        let (result, cleanup_failed) = match handle.worker.join() {
+        let (mut result, _panicked) = match handle.worker.join() {
             Ok(result) => {
                 let failed = result.cleanup != CleanupStatus::Complete;
                 (result, failed)
@@ -1383,23 +1518,41 @@ pub fn spawn_custody_joiner(handle: ExecHandle) -> CustodyWatch {
                 parked_result(
                     handle.execution_id,
                     ExecOutcome::Uncertain("execution worker panicked".to_string()),
-                    CleanupStatus::SurvivorsPossible,
+                    CleanupStatus::Failed(CleanupFailure::new(
+                        "execution worker panicked; custody preserved for registry observation",
+                    )),
                 ),
                 true,
             ),
         };
+        // SE2a.3-C1: recover executor custody by per-dispatch identity
+        // when the joined result carried no token but cleanup is not
+        // confirmed complete. A non-Complete result never silently
+        // releases the barrier with no custody evidence.
+        if result.custody_id.is_none() && result.cleanup != CleanupStatus::Complete {
+            if let Some(executor) = &state.executor {
+                if let Some(report) = recover_dispatch_custody(executor, state.dispatch_id) {
+                    result.custody_id = Some(report.custody_id);
+                }
+            }
+        }
         // SE2a.3: if the delivered result carries a custody
         // token and the pinned executor is known, the barrier
         // follows the *registry* from here: the joiner's
         // cleanup-failed flag alone would hold the barrier
         // forever even after the registry confirms reclamation.
-        if let (Some(custody_id), Some(executor)) = (result.custody_id, &handle.executor) {
+        if let (Some(custody_id), Some(executor)) = (result.custody_id, &state.executor) {
             *state
                 .custody
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) =
-                Some((executor.clone(), custody_id));
+                .unwrap_or_else(|e| e.into_inner()) = Some(HeldCustody {
+                executor: executor.clone(),
+                id: custody_id,
+                acknowledged: false,
+            });
         }
+        let cleanup_failed =
+            result.cleanup != CleanupStatus::Complete && result.custody_id.is_none();
         write_execution_end(handle.logger.as_deref(), handle.turn_id, &result);
         state.cleanup_failed.store(cleanup_failed, Ordering::SeqCst);
         state.done.store(true, Ordering::SeqCst);
@@ -1417,7 +1570,11 @@ struct CustodyState {
     /// learned when the worker's result is joined: while
     /// present, the barrier follows the executor's custody
     /// status for this token instead of the cleanup flag.
-    custody: std::sync::Mutex<Option<(Arc<dyn ShellExecutor>, CustodyId)>>,
+    custody: std::sync::Mutex<Option<HeldCustody>>,
+    /// Pinned executor for the transferred dispatch (if any).
+    executor: Option<Arc<dyn ShellExecutor>>,
+    /// Dispatch identity for the transferred worker.
+    dispatch_id: DispatchId,
 }
 
 /// Completion barrier for an execution transferred to custody: the
@@ -1437,19 +1594,66 @@ impl CustodyWatch {
         // SE2a.3: with a registry token, the executor's custody
         // status decides (a missing entry is *not* treated as
         // reclaimed — the barrier stays held, fail-closed).
-        let custody = self
+        let mut custody = self
+            .state
+            .custody
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(held) = custody.as_mut() {
+            let result = match held.executor.custody_status(held.id) {
+                Some(report) => {
+                    let released = report.phase.releases_barrier();
+                    if released && !held.acknowledged {
+                        held.executor.acknowledge_custody(held.id);
+                        held.acknowledged = true;
+                    }
+                    !released
+                }
+                None => true,
+            };
+            return result;
+        }
+        self.state.cleanup_failed.load(Ordering::SeqCst)
+    }
+
+    /// Registry custody report for the transferred dispatch, when the
+    /// joiner has learned a token.
+    pub fn custody_report(&self) -> Option<CustodyReport> {
+        if !self.state.done.load(Ordering::SeqCst) {
+            return None;
+        }
+        let held = self
+            .state
+            .custody
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        held.as_ref()
+            .and_then(|h| h.executor.custody_status(h.id))
+    }
+
+    /// The pinned executor owning the transferred dispatch, if any.
+    pub fn executor(&self) -> Option<Arc<dyn ShellExecutor>> {
+        self.state.executor.clone()
+    }
+
+    /// Explicit abandonment of the transferred dispatch's registry
+    /// custody (SE2a.3-C1). Returns the executor's recorded report.
+    pub fn abandon_custody(&self) -> Option<CustodyReport> {
+        let held = self
             .state
             .custody
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if let Some((executor, custody_id)) = custody {
-            return match executor.custody_status(custody_id) {
-                Some(report) => !report.phase.releases_barrier(),
-                None => true,
-            };
+        if let Some(held) = held {
+            return held.executor.abandon_custody(held.id);
         }
-        self.state.cleanup_failed.load(Ordering::SeqCst)
+        if let Some(executor) = &self.state.executor {
+            if let Some(report) = recover_dispatch_custody(executor, self.state.dispatch_id) {
+                return executor.abandon_custody(report.custody_id);
+            }
+        }
+        None
     }
 }
 
@@ -1574,6 +1778,7 @@ mod tests {
     fn approval_projection_never_carries_the_environment_map() {
         let req = PreparedExecRequest {
             execution_id: ExecutionId(7),
+            dispatch_id: DispatchId::mint(),
             command: "echo hi".to_string(),
             shell: ResolvedShell {
                 dialect: ExecDialect::Bash,

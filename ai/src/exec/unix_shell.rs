@@ -74,8 +74,8 @@ use super::unix::{
     DrainReport, DrainStop, UnixProcessSpec,
 };
 use super::{
-    build_child_environment, env_names_equal, CleanupStatus, CustodyId, CustodyReport,
-    ExecControl, ExecDialect, ExecOutcome, ExecResult, ExecutionId, ExecutionSink, OutputExcerpt,
+    build_child_environment, env_names_equal, CleanupStatus, CustodyId, CustodyReport, DispatchId,
+    ExecControl, ExecDialect, ExecOutcome, ExecResult, ExecutionSink, OutputExcerpt,
     OutputSnapshot, PreparedExecRequest, ResolvedShell, ShellExecutor, ShutdownOutcome,
     StreamCaptureReport, StreamStop, MAX_SHELL_TIMEOUT_S,
 };
@@ -514,6 +514,27 @@ fn stream_report(drain: &DrainReport) -> StreamCaptureReport {
     }
 }
 
+/// Minimum interval between published progress snapshots.
+pub const SNAPSHOT_MIN_INTERVAL: Duration = Duration::from_millis(100);
+/// Minimum new raw output bytes before another snapshot is published.
+pub const SNAPSHOT_MIN_NEW_BYTES: usize = 4096;
+
+/// Removes the per-dispatch mailbox on every return/unwind path once
+/// execution finishes.
+struct ProgressMailboxGuard {
+    map: Arc<Mutex<HashMap<DispatchId, Arc<Mutex<Option<OutputSnapshot>>>>>>,
+    dispatch_id: DispatchId,
+}
+
+impl Drop for ProgressMailboxGuard {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.dispatch_id);
+    }
+}
+
 /// The integrating Unix executor (SE2a.3): implements the SE1
 /// [`ShellExecutor`] contract over the accepted supervisor,
 /// the bounded collector, the progress mailbox and the custody
@@ -521,7 +542,10 @@ fn stream_report(drain: &DrainReport) -> StreamCaptureReport {
 ///
 /// Progress: the supervisor callback only pushes a bounded
 /// chunk into the collector and publishes a coalesced snapshot
-/// to a bounded (single-slot, replaceable) mailbox — arbitrary
+/// to a bounded (single-slot, replaceable) mailbox keyed by the
+/// globally unique [`DispatchId`], throttled to at most one
+/// snapshot per [`SNAPSHOT_MIN_INTERVAL`] and only after at least
+/// [`SNAPSHOT_MIN_NEW_BYTES`] new raw output. Arbitrary
 /// `ExecutionSink` code never runs on the supervisor/worker
 /// thread, and no forwarding thread exists. The Session pulls
 /// snapshots via `take_progress` and forwards them through its
@@ -530,7 +554,7 @@ fn stream_report(drain: &DrainReport) -> StreamCaptureReport {
 /// executor.
 pub struct UnixShellExecutor {
     registry: CustodyRegistry,
-    mailboxes: Arc<Mutex<HashMap<ExecutionId, Arc<Mutex<Option<OutputSnapshot>>>>>>,
+    mailboxes: Arc<Mutex<HashMap<DispatchId, Arc<Mutex<Option<OutputSnapshot>>>>>>,
 }
 
 impl UnixShellExecutor {
@@ -590,7 +614,10 @@ impl ShellExecutor for UnixShellExecutor {
             Ok(spec) => spec,
             Err(reason) => return failed(reason),
         };
-        let reservation = match self.registry.reserve(req.execution_id, control.clone()) {
+        let reservation = match self
+            .registry
+            .reserve(req.dispatch_id, req.execution_id, control.clone())
+        {
             Ok(reservation) => reservation,
             Err(reason) => return failed(reason),
         };
@@ -602,28 +629,47 @@ impl ShellExecutor for UnixShellExecutor {
         self.mailboxes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(req.execution_id, mailbox.clone());
+            .insert(req.dispatch_id, mailbox.clone());
+        let _mailbox_guard = ProgressMailboxGuard {
+            map: self.mailboxes.clone(),
+            dispatch_id: req.dispatch_id,
+        };
         let cb_collector = collector.clone();
         let cb_mailbox = mailbox.clone();
+        let mut last_snapshot_at: Option<Instant> = None;
+        let mut last_snapshot_raw = 0usize;
         let (mut result, drain) = execute_process_registered(
             spec,
             control,
             move |chunk: &[u8]| {
                 // Supervisor-thread callback contract (spec §4):
-                // push a bounded chunk, publish a coalesced
-                // snapshot. Nothing else — no sink, no I/O, no
-                // host code.
-                let mut c = cb_collector.lock().unwrap_or_else(|e| e.into_inner());
-                c.push(chunk);
-                let snapshot = c.progress_snapshot();
-                *cb_mailbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+                // push a bounded chunk and publish a throttled,
+                // coalesced snapshot to the bounded mailbox.
+                // Nothing else — no sink, no I/O, no host code.
+                let snapshot = {
+                    let mut c = cb_collector.lock().unwrap_or_else(|e| e.into_inner());
+                    c.push(chunk);
+                    let raw = c.raw_bytes_observed();
+                    if raw.saturating_sub(last_snapshot_raw) >= SNAPSHOT_MIN_NEW_BYTES
+                        && last_snapshot_at
+                            .map_or(true, |at| at.elapsed() >= SNAPSHOT_MIN_INTERVAL)
+                    {
+                        last_snapshot_at = Some(Instant::now());
+                        last_snapshot_raw = raw;
+                        Some(c.progress_snapshot())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snapshot) = snapshot {
+                    if let Ok(mut slot) = cb_mailbox.try_lock() {
+                        *slot = Some(snapshot);
+                    }
+                }
             },
             reservation,
         );
-        self.mailboxes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&req.execution_id);
+        drop(_mailbox_guard);
         let collector = match Arc::try_unwrap(collector) {
             Ok(mutex) => mutex.into_inner().unwrap_or_else(|e| e.into_inner()),
             Err(arc) => {
@@ -646,6 +692,10 @@ impl ShellExecutor for UnixShellExecutor {
         self.registry.status(id)
     }
 
+    fn custody_status_for_dispatch(&self, dispatch: DispatchId) -> Option<CustodyReport> {
+        self.registry.status_for_dispatch(dispatch)
+    }
+
     fn outstanding_custody(&self) -> Vec<CustodyReport> {
         self.registry.outstanding()
     }
@@ -658,12 +708,16 @@ impl ShellExecutor for UnixShellExecutor {
         self.registry.abandon(id)
     }
 
-    fn take_progress(&self, execution_id: ExecutionId) -> Option<OutputSnapshot> {
+    fn acknowledge_custody(&self, id: CustodyId) {
+        self.registry.acknowledge(id);
+    }
+
+    fn take_progress(&self, dispatch: DispatchId) -> Option<OutputSnapshot> {
         let mailbox = self
             .mailboxes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&execution_id)
+            .get(&dispatch)
             .cloned()?;
         let snapshot = mailbox
             .lock()
@@ -700,6 +754,7 @@ mod tests {
     fn prepared(command: &str) -> PreparedExecRequest {
         PreparedExecRequest {
             execution_id: ExecutionId(42),
+            dispatch_id: DispatchId::mint(),
             command: command.to_string(),
             shell: ResolvedShell {
                 dialect: ExecDialect::Bash,

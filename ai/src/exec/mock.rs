@@ -5,14 +5,14 @@
 //! `CleanupStatus::Complete` for that reason (A9.1's return
 //! obligation is honoured trivially).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{
-    CleanupStatus, CustodyId, CustodyPhase, CustodyReport, ExecControl, ExecOutcome, ExecResult,
-    ExecutionSink, OutputExcerpt, OutputSnapshot, PreparedExecRequest, ShellExecutor,
+    CleanupStatus, CustodyId, CustodyPhase, CustodyReport, DispatchId, ExecControl, ExecOutcome,
+    ExecResult, ExecutionSink, OutputExcerpt, OutputSnapshot, PreparedExecRequest, ShellExecutor,
     ShutdownOutcome,
 };
 
@@ -29,7 +29,8 @@ struct MockInner {
     /// set, `execute` returns its result with a fresh custody
     /// token and registers a report in that phase; tests then
     /// drive transitions with `set_custody_phase`.
-    custody: Mutex<std::collections::HashMap<CustodyId, CustodyReport>>,
+    custody: Mutex<HashMap<CustodyId, CustodyReport>>,
+    dispatch_custody: Mutex<HashMap<DispatchId, CustodyId>>,
     custody_seq: AtomicUsize,
     mint_custody_phase: Mutex<Option<CustodyPhase>>,
     shutdown_calls: AtomicUsize,
@@ -247,12 +248,26 @@ impl ShellExecutor for MockExecutor {
             .mint_custody_phase
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(phase) = mint {
+        let needs_evidence = result.custody_id.is_none()
+            && result.cleanup != CleanupStatus::Complete;
+        let phase_to_mint = mint.or_else(|| {
+            if needs_evidence {
+                Some(match result.cleanup {
+                    CleanupStatus::SurvivorsPossible => CustodyPhase::Reclaimed,
+                    CleanupStatus::Failed(_) => CustodyPhase::Failed,
+                    CleanupStatus::Complete => CustodyPhase::Reclaimed,
+                })
+            } else {
+                None
+            }
+        });
+        if let Some(phase) = phase_to_mint {
             let seq = self.inner.custody_seq.fetch_add(1, Ordering::SeqCst) as u64 + 1;
             let id = CustodyId(seq);
             let report = CustodyReport {
                 custody_id: id,
                 execution_id: req.execution_id,
+                dispatch_id: req.dispatch_id,
                 phase,
                 leader_exit_known: true,
                 live_members: if phase == CustodyPhase::Unresolved {
@@ -265,7 +280,13 @@ impl ShellExecutor for MockExecutor {
                 last_error: if phase.releases_barrier() {
                     None
                 } else {
-                    Some("mock unresolved custody".to_string())
+                    Some(
+                        result
+                            .cleanup
+                            .detail()
+                            .unwrap_or("mock unresolved custody")
+                            .to_string(),
+                    )
                 },
                 resources_not_reclaimed: phase == CustodyPhase::Abandoned,
             };
@@ -274,9 +295,16 @@ impl ShellExecutor for MockExecutor {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(id, report);
+            self.inner
+                .dispatch_custody
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(req.dispatch_id, id);
             result.custody_id = Some(id);
-            if !phase.releases_barrier() {
-                result.cleanup = CleanupStatus::Failed("mock unresolved custody".to_string());
+            if !phase.releases_barrier() && result.cleanup == CleanupStatus::Complete {
+                result.cleanup = CleanupStatus::Failed(super::CleanupFailure::new(
+                    "mock unresolved custody",
+                ));
             }
         }
         result
@@ -289,6 +317,17 @@ impl ShellExecutor for MockExecutor {
             .unwrap_or_else(|e| e.into_inner())
             .get(&id)
             .cloned()
+    }
+
+    fn custody_status_for_dispatch(&self, dispatch: DispatchId) -> Option<CustodyReport> {
+        let custody = self.inner.custody.lock().unwrap_or_else(|e| e.into_inner());
+        let dispatch_map = self
+            .inner
+            .dispatch_custody
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let id = dispatch_map.get(&dispatch)?;
+        custody.get(id).cloned()
     }
 
     fn outstanding_custody(&self) -> Vec<CustodyReport> {
@@ -313,10 +352,30 @@ impl ShellExecutor for MockExecutor {
     }
 
     fn abandon_custody(&self, id: CustodyId) -> Option<CustodyReport> {
-        // Mirror the real contract: one recorded terminal
-        // transition, resources explicitly not reclaimed.
-        self.set_custody_phase(id, CustodyPhase::Abandoned);
-        self.custody_status(id)
+        // Mirror the real contract: already-released entries are
+        // returned unchanged; unresolved/failed entries receive one
+        // recorded terminal Abandoned transition with the latest
+        // failure retained and resources explicitly not reclaimed.
+        let current = self.custody_status(id)?;
+        if current.phase.releases_barrier() {
+            return Some(current);
+        }
+        let mut map = self
+            .inner
+            .custody
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(report) = map.get_mut(&id) {
+            report.phase = CustodyPhase::Abandoned;
+            report.resources_not_reclaimed = true;
+            if report.last_error.is_none() {
+                report.last_error = Some(
+                    "custody abandoned by host; remaining resources not reclaimed".to_string(),
+                );
+            }
+        }
+        let report = map.get(&id).cloned();
+        report
     }
 }
 
@@ -330,6 +389,7 @@ mod tests {
     fn request(id: u64) -> PreparedExecRequest {
         PreparedExecRequest {
             execution_id: super::super::ExecutionId(id),
+            dispatch_id: DispatchId::mint(),
             command: "echo hi".to_string(),
             shell: ResolvedShell {
                 dialect: ExecDialect::Bash,
