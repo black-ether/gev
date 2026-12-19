@@ -747,10 +747,10 @@ fn prepared_environment_is_passed_exactly_with_policy_applied_above() {
     assert!(!names.contains(&OsStr::new("ENV")), "ENV removed by policy");
     assert!(!names.contains(&OsStr::new("GEV_AI_LOG_DIR")), "supervisor internal removed by name");
     assert!(!names.contains(&OsStr::new("SYNTHETIC_API_KEY")), "credential excluded last");
-    // GEV_TMP_DIR observed behaviour (SE2a.2 records, SE2a.3
-    // decides): the J-1 policy does NOT remove it today, so it is
-    // carried into the child environment unchanged.
-    assert!(names.contains(&OsStr::new("GEV_TMP_DIR")), "GEV_TMP_DIR currently passes through (pending SE2a.3 decision)");
+    // GEV_TMP_DIR: SE2a.2 recorded it passing through with the
+    // decision pending; SE2a.3 decision 6 resolves it as
+    // REMOVAL from the prepared child environment.
+    assert!(!names.contains(&OsStr::new("GEV_TMP_DIR")), "GEV_TMP_DIR removed by SE2a.3 decision 6");
 
     let req = request("exec /usr/bin/env", &cwd, env);
     let (result, out) = capture(&req, ExecControl::new());
@@ -763,10 +763,13 @@ fn prepared_environment_is_passed_exactly_with_policy_applied_above() {
         "PYTHONHOME=/opt/python",
         "MY_TOOL_HOME=/opt/tool",
         "GIT_PAGER=cat",
-        "GEV_TMP_DIR=/tmp/gev-tmp-observed",
     ] {
         assert!(text.lines().any(|l| l == expected), "missing exact env line {expected:?} in:\n{text}");
     }
+    assert!(
+        !text.lines().any(|l| l.starts_with("GEV_TMP_DIR=")),
+        "GEV_TMP_DIR must not reach the child (SE2a.3 decision 6):\n{text}"
+    );
     for absent in ["BASH_ENV", "GEV_AI_LOG_DIR", "SYNTHETIC_API_KEY", "synthetic-secret-value"] {
         assert!(!text.contains(absent), "child env must not contain {absent:?}");
     }

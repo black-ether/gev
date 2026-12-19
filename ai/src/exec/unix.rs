@@ -129,9 +129,13 @@ use std::io;
 use std::mem;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use super::{CleanupStatus, ExecControl, ExecOutcome, ExecResult, ExecutionId, OutputExcerpt};
+use super::{
+    CleanupStatus, CustodyId, CustodyPhase, CustodyReport, ExecControl, ExecOutcome, ExecResult,
+    ExecutionId, OutputExcerpt, ShutdownOutcome,
+};
 
 /// Maximum `poll` wait between supervision checks (10 ms).
 pub const SUPERVISOR_POLL_SLICE: Duration = Duration::from_millis(10);
@@ -153,6 +157,41 @@ const READ_CHUNKS_PER_TURN: usize = 16;
 /// only; never acquired after `fork` in the child.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 static SPAWN_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Deterministic fault seams for SE2a.3 tests. Each flag is
+/// inert in production: nothing outside tests sets them, and
+/// each one simulates exactly one hard-to-reach failure, named
+/// at its use site. They exist so custody/failure behaviour can
+/// be regression-tested without staging kernel-level faults
+/// (an unenumerable process group, a thread-spawn failure)
+/// that a test process cannot produce on demand.
+pub mod test_seams {
+    use std::sync::atomic::AtomicBool;
+
+    /// When set, process-group liveness enumeration fails with
+    /// an error. Simulates an enumeration failure at settlement
+    /// (e.g. a hidepid `/proc`, a platform enumeration error) —
+    /// the condition under which custody must stay unresolved
+    /// and the leader must stay unreaped.
+    pub static FAIL_GROUP_ENUMERATION: AtomicBool = AtomicBool::new(false);
+
+    /// When set, spawning the custody registry's reclaimer
+    /// thread fails. Simulates reclaimer startup failure, which
+    /// must refuse execution before fork.
+    pub static FAIL_RECLAIMER_START: AtomicBool = AtomicBool::new(false);
+
+    /// When set, the next `final_drain` entry delivers
+    /// [`super::FINAL_DRAIN_HOOK_MARKER`] to the output consumer
+    /// once, immediately after entry. Simulates a consumer whose
+    /// panic is staged *inside* the final drain (the older
+    /// pipe-holder staging could not distinguish the cleanup
+    /// drain from the final drain — obligations debt 10).
+    pub static PANIC_IN_FINAL_DRAIN: AtomicBool = AtomicBool::new(false);
+}
+
+/// Marker bytes delivered to the output consumer by the
+/// final-drain test hook (see `test_seams::PANIC_IN_FINAL_DRAIN`).
+pub const FINAL_DRAIN_HOOK_MARKER: &[u8] = b"\x00gev-se2a3-final-drain-hook\x00";
 
 const STAGE_SIGNAL: i32 = 7;
 const STAGE_SETSID: i32 = 1;
@@ -226,8 +265,89 @@ impl UnixProcessSpec {
 pub fn execute_process<F>(
     spec: UnixProcessSpec,
     control: ExecControl,
-    mut on_output: F,
+    on_output: F,
 ) -> ExecResult
+where
+    F: FnMut(&[u8]),
+{
+    execute_process_inner(spec, control, on_output, None).0
+}
+
+/// Like [`execute_process`], but also returns the final drain's
+/// accounting (SE2a.3, obligation 7) when a drain ran.
+pub fn execute_process_full<F>(
+    spec: UnixProcessSpec,
+    control: ExecControl,
+    on_output: F,
+) -> (ExecResult, Option<DrainReport>)
+where
+    F: FnMut(&[u8]),
+{
+    execute_process_inner(spec, control, on_output, None)
+}
+
+/// Execute with a custody reservation (SE2a.3): the caller has
+/// reserved registry capacity and reclaimer availability
+/// *before* this call (hence before fork). If cleanup cannot
+/// confirm settlement, the unreaped lease is transferred to
+/// the registry's reclaimer instead of dropping through the
+/// `OwnedProcess` destructor, and the result carries the
+/// custody token. Used by the integrating executor
+/// (`super::unix_shell::UnixShellExecutor`).
+pub(crate) fn execute_process_registered<F>(
+    spec: UnixProcessSpec,
+    control: ExecControl,
+    on_output: F,
+    reservation: CustodyReservation,
+) -> (ExecResult, Option<DrainReport>)
+where
+    F: FnMut(&[u8]),
+{
+    execute_process_inner(spec, control, on_output, Some(reservation))
+}
+
+/// Host SIGCHLD prerequisite check (SE2a.3, obligation 3): the
+/// executor establishes ownership by observing the leader as
+/// its own unreaped child, which a host destroys by ignoring
+/// SIGCHLD or setting `SA_NOCLDWAIT` (children are auto-reaped
+/// and can never be observed). Such a host is refused before
+/// fork with a proven pre-spawn failure; a foreign reaper that
+/// acts *later* is handled by the ownership-loss path, not
+/// here. Content-free: the reason names the disposition class,
+/// never any host data.
+fn sigchld_disposition_supported() -> Result<(), String> {
+    unsafe {
+        let mut old: libc::sigaction = mem::zeroed();
+        if libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old) != 0 {
+            return Err(format!(
+                "host SIGCHLD disposition could not be established: {}",
+                errno_text(last_errno())
+            ));
+        }
+        if old.sa_sigaction == libc::SIG_IGN {
+            return Err(
+                "host SIGCHLD disposition is unsupported: SIGCHLD is ignored, so executed \
+                 children would be auto-reaped and ownership could never be established"
+                    .to_string(),
+            );
+        }
+        if old.sa_flags & libc::SA_NOCLDWAIT != 0 {
+            return Err(
+                "host SIGCHLD disposition is unsupported: SA_NOCLDWAIT is set, so executed \
+                 children would be auto-reaped and ownership could never be established"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn execute_process_inner<F>(
+    spec: UnixProcessSpec,
+    control: ExecControl,
+    mut on_output: F,
+    reservation: Option<CustodyReservation>,
+) -> (ExecResult, Option<DrainReport>)
 where
     F: FnMut(&[u8]),
 {
@@ -242,12 +362,24 @@ where
         cleanup,
         custody_id: None,
     };
-    let finish =
-        |outcome: ExecOutcome, cleanup: CleanupStatus| result(outcome, cleanup, started.elapsed());
+    let finish = |outcome: ExecOutcome, cleanup: CleanupStatus| {
+        (result(outcome, cleanup, started.elapsed()), None)
+    };
+    // A reservation is released without creating custody on any
+    // pre-fork return (the guard's Drop cancels it); once the
+    // fork succeeds the guard is disarmed and custody is settled
+    // explicitly at the end of supervision.
+    let mut reservation_guard = ReservationGuard { reservation };
 
     // Cancellation before any spawn work prevents execution entirely.
     if control.is_cancelled() {
         return finish(ExecOutcome::Cancelled, CleanupStatus::Complete);
+    }
+
+    // SE2a.3 (obligation 3): refuse a host SIGCHLD disposition
+    // that would make ownership unestablishable, before fork.
+    if let Err(reason) = sigchld_disposition_supported() {
+        return finish(ExecOutcome::SpawnFailed(reason), CleanupStatus::Complete);
     }
 
     // SE2a.1-C1: reject a timeout that cannot be represented as a
@@ -317,6 +449,12 @@ where
             CleanupStatus::Complete,
         );
     }
+    let mut reservation: Option<CustodyReservation> = None;
+    if leader_pid > 0 {
+        // The fork succeeded: custody is now settled explicitly,
+        // never by the reservation guard's release path.
+        reservation = reservation_guard.disarm();
+    }
     if leader_pid == 0 {
         // Child: only async-signal-safe libc calls until execve/_exit.
         unsafe {
@@ -357,6 +495,7 @@ where
         eof: false,
         error: None,
         consumer: &mut on_output,
+        drain_report: None,
     };
     let deadline = started.checked_add(spec.timeout);
     let mut observed_exit: Option<LeaderExit> = None;
@@ -468,20 +607,106 @@ where
                 eof: true,
                 error: None,
                 consumer: &mut discard,
+                drain_report: None,
             };
             if !owned.reaped {
                 let _ = cleanup_owned(&mut owned, None, &mut discard_reader);
+            }
+            // SE2a.3: even on the unwind path, a registered
+            // lease is settled explicitly — transferred to the
+            // registry if still unresolved, never left to the
+            // destructor as the primary custody story.
+            if let Some(reservation) = reservation.take() {
+                settle_reservation(reservation, &mut owned, None);
             }
             drop(error_read);
             drop(prepared);
             std::panic::resume_unwind(payload);
         }
     };
+    let drain_report = output.drain_report;
     output.close();
     drop(error_read);
     drop(prepared);
 
-    result(outcome, cleanup, started.elapsed())
+    let mut final_result = result(outcome, cleanup, started.elapsed());
+    if let Some(reservation) = reservation.take() {
+        let custody_id = settle_reservation(
+            reservation,
+            &mut owned,
+            final_result.cleanup.detail().map(str::to_string),
+        );
+        final_result.custody_id = custody_id;
+    }
+    (final_result, drain_report)
+}
+
+/// Settle a custody reservation against the final owned-process
+/// state (SE2a.3). Returns the custody token to publish in the
+/// result when custody remains observable after delivery:
+///
+/// - leader reaped → the entry is marked `Reclaimed` (terminal
+///   report published before the slot is released) and no
+///   token is published;
+/// - ownership lost → the entry is marked `OwnershipLost`
+///   (terminal) and the token is published (the barrier stays
+///   held; abandonment is the only release);
+/// - otherwise → the unreaped lease is transferred to the
+///   registry reclaimer *without* dropping it through the
+///   `OwnedProcess` destructor: the source owner is marked
+///   transferred (Drop becomes inert) and a fresh owner with
+///   transfer-to-thread disabled moves into the registry. If
+///   the transfer itself fails (reclaimer gone), the entry is
+///   marked `Failed`, the token is published, and the source
+///   owner is left untouched so the accepted Drop backstop —
+///   not a hidden registry attempt — remains the fallback,
+///   exactly as documented for that fault.
+fn settle_reservation(
+    reservation: CustodyReservation,
+    owned: &mut OwnedProcess,
+    last_error: Option<String>,
+) -> Option<CustodyId> {
+    if owned.reaped {
+        reservation.mark_reclaimed();
+        return None;
+    }
+    if owned.ownership_lost {
+        reservation.mark_terminal(
+            CustodyPhase::OwnershipLost,
+            last_error.or_else(|| Some("leader ownership lost".to_string())),
+            true,
+        );
+        return Some(reservation.id());
+    }
+    let fresh = OwnedProcess {
+        leader_pid: owned.leader_pid,
+        reaped: false,
+        ownership_lost: false,
+        transferred: false,
+        transfer_allowed: false,
+    };
+    match reservation.transfer(fresh) {
+        Ok(()) => {
+            owned.transferred = true;
+            Some(reservation.id())
+        }
+        Err(returned) => {
+            // Transfer failed: the fresh owner is dropped here
+            // (its leader was never observed by it; dropping it
+            // would run the Drop backstop against an identity
+            // the source owner still holds — prevent that by
+            // forgetting it), the entry records the failure,
+            // and the source owner keeps custody through the
+            // accepted Drop path.
+            std::mem::forget(returned);
+            reservation.mark_terminal(
+                CustodyPhase::Failed,
+                Some("custody transfer to the registry reclaimer failed".to_string()),
+                true,
+            );
+            Some(reservation.id())
+        }
+    }
 }
 
 struct OwnedProcess {
@@ -533,10 +758,14 @@ pub const DROP_CLEANUP_BUDGET: Duration = Duration::from_millis(750);
 /// reporting channel — see the contract note in `drop_custody`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CustodyOutcome {
-    /// The unified cleanup sequence ran to a confirmed end state
-    /// (group handled and leader reaped, or ownership lost and
-    /// honestly reported inside the sequence's status).
-    Finished,
+    /// The unified cleanup sequence ran to a settled end
+    /// state — *including failed settlement* (SE2a.3, debt 9:
+    /// the previous name `Finished` was documented as a
+    /// "confirmed end state" although it also covers sequences
+    /// that ended `Failed`, e.g. ownership lost). "Settled"
+    /// means the sequence is over, not that it succeeded; the
+    /// sequence's `CleanupStatus` carries the outcome.
+    Settled,
     /// The bounded attempt could not finish; custody was handed to
     /// a best-effort reclamation thread running the same sequence.
     Transferred,
@@ -582,7 +811,7 @@ impl OwnedProcess {
         spawner: &dyn Fn(OwnedProcess) -> io::Result<std::thread::JoinHandle<()>>,
     ) -> CustodyOutcome {
         if self.reaped || self.transferred || self.ownership_lost {
-            return CustodyOutcome::Finished;
+            return CustodyOutcome::Settled;
         }
         // Bounded attempt with the same unified cleanup sequence
         // every other path uses: leader observed without reaping,
@@ -594,11 +823,12 @@ impl OwnedProcess {
             eof: true,
             error: None,
             consumer: &mut discard,
+            drain_report: None,
         };
         let (_status, finished) =
             cleanup_owned_with_budget(self, None, &mut reader, Some(budget));
         if finished {
-            return CustodyOutcome::Finished;
+            return CustodyOutcome::Settled;
         }
         if !self.transfer_allowed {
             return CustodyOutcome::Unresolved;
@@ -658,10 +888,734 @@ fn custody_thread_main(mut owned: OwnedProcess) {
         eof: true,
         error: None,
         consumer: &mut discard,
+        drain_report: None,
     };
     let _ = cleanup_owned(&mut owned, None, &mut reader);
 }
 
+
+// -----------------------------------------------------
+// Custody registry (SE2a.3, obligations 4–6)
+// -----------------------------------------------------
+//
+// The executor-owned registry replaces the SE2a.1 Drop-custody
+// story for the integrating path:
+//
+// - One entry per dispatch, keyed by a registry-issued
+//   [`CustodyId`] (unique across Sessions sharing the
+//   executor; never a PID).
+// - Capacity and reclaimer availability are reserved *before
+//   fork* (`CustodyRegistry::reserve`); failure refuses the
+//   execution pre-spawn.
+// - An unresolved lease is transferred to the registry's
+//   single reclaimer thread without dropping through the
+//   `OwnedProcess` destructor (the source owner is marked
+//   transferred, making its Drop inert). The reclaimer runs
+//   only the one accepted cleanup algorithm,
+//   `cleanup_owned_with_budget`, in bounded attempts,
+//   round-robin so one stubborn entry cannot starve others.
+// - The registry's ownership (an `Arc`) outlives any dropped
+//   executor facade while entries remain: the reclaimer holds
+//   the entries' shared state, and status stays queryable
+//   through any remaining registry handle.
+// - Terminal status is published into the entry *before* the
+//   lease is removed from the reclaimer's pending set, so a
+//   slot is never released ahead of its report.
+// - No registry lock is held across I/O, waits, signals,
+//   cleanup or callbacks: entry state is locked only to read
+//   or publish fields.
+// - Abrupt host exit cannot guarantee descendant cleanup:
+//   when the last registry handle drops, the reclaimer
+//   forgets (never drops) its unreaped leases and exits —
+//   the zombies remain for init, honestly unreclaimed, and
+//   no hidden cleanup attempt runs. Hosts must call
+//   `shutdown` before exit (SE3/SE4 gate).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{mpsc, Arc, Mutex};
+
+/// Default registry capacity (concurrent unresolved entries).
+pub const CUSTODY_REGISTRY_CAPACITY: usize = 64;
+/// Bounded budget for one reclaimer attempt on one entry.
+const RECLAIM_ATTEMPT_BUDGET: Duration = Duration::from_millis(750);
+/// Delay before a still-unresolved entry is attempted again.
+const RECLAIM_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+#[derive(Clone)]
+struct EntryShared {
+    state: Arc<Mutex<EntryState>>,
+}
+
+struct EntryState {
+    execution_id: ExecutionId,
+    phase: CustodyPhase,
+    leader_exit_known: bool,
+    live_members: Option<usize>,
+    attempts: u32,
+    started: Instant,
+    last_error: Option<String>,
+    resources_not_reclaimed: bool,
+    abandon_requested: bool,
+    control: Option<ExecControl>,
+}
+
+impl EntryShared {
+    fn new(execution_id: ExecutionId, control: ExecControl) -> EntryShared {
+        EntryShared {
+            state: Arc::new(Mutex::new(EntryState {
+                execution_id,
+                phase: CustodyPhase::Running,
+                leader_exit_known: false,
+                live_members: None,
+                attempts: 0,
+                started: Instant::now(),
+                last_error: None,
+                resources_not_reclaimed: false,
+                abandon_requested: false,
+                control: Some(control),
+            })),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, EntryState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn phase(&self) -> CustodyPhase {
+        self.lock().phase
+    }
+
+    fn report(&self, id: CustodyId) -> CustodyReport {
+        let s = self.lock();
+        CustodyReport {
+            custody_id: id,
+            execution_id: s.execution_id,
+            phase: s.phase,
+            leader_exit_known: s.leader_exit_known,
+            live_members: s.live_members,
+            attempts: s.attempts,
+            age: s.started.elapsed(),
+            last_error: s.last_error.clone(),
+            resources_not_reclaimed: s.resources_not_reclaimed,
+        }
+    }
+}
+
+enum ReclaimMsg {
+    Lease {
+        id: CustodyId,
+        owned: OwnedProcess,
+        shared: EntryShared,
+    },
+    Abandon {
+        id: CustodyId,
+    },
+}
+
+/// The executor-owned custody registry. Cloneable: every clone
+/// names the same registry, whose state outlives any one
+/// executor facade while entries remain.
+#[derive(Clone)]
+pub struct CustodyRegistry {
+    inner: Arc<RegistryInner>,
+}
+
+struct RegistryInner {
+    capacity: usize,
+    next_id: AtomicU64,
+    closed: AtomicBool,
+    entries: Mutex<HashMap<CustodyId, EntryShared>>,
+    reclaimer_tx: Mutex<Option<mpsc::Sender<ReclaimMsg>>>,
+}
+
+impl CustodyRegistry {
+    pub fn new() -> CustodyRegistry {
+        CustodyRegistry::with_capacity(CUSTODY_REGISTRY_CAPACITY)
+    }
+
+    pub fn with_capacity(capacity: usize) -> CustodyRegistry {
+        CustodyRegistry {
+            inner: Arc::new(RegistryInner {
+                capacity: capacity.max(1),
+                next_id: AtomicU64::new(1),
+                closed: AtomicBool::new(false),
+                entries: Mutex::new(HashMap::new()),
+                reclaimer_tx: Mutex::new(None),
+            }),
+        }
+    }
+
+    fn entries_lock(&self) -> std::sync::MutexGuard<'_, HashMap<CustodyId, EntryShared>> {
+        self.inner
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ensure the single reclaimer thread exists. Called at
+    /// reserve time (before fork); a startup failure refuses
+    /// the execution pre-spawn.
+    fn ensure_reclaimer(&self) -> Result<(), String> {
+        let mut tx_slot = self
+            .inner
+            .reclaimer_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if tx_slot.is_some() {
+            return Ok(());
+        }
+        if test_seams::FAIL_RECLAIMER_START.load(Ordering::SeqCst) {
+            return Err(
+                "custody reclaimer startup failed (test seam: FAIL_RECLAIMER_START)"
+                    .to_string(),
+            );
+        }
+        let (tx, rx) = mpsc::channel::<ReclaimMsg>();
+        let spawned = std::thread::Builder::new()
+            .name("gev-exec-reclaimer".to_string())
+            .spawn(move || reclaimer_main(rx));
+        match spawned {
+            Ok(_handle) => {
+                // The handle is deliberately detached *under
+                // registry ownership*: the thread is tracked by
+                // this registry (it exits when the last sender
+                // drops, i.e. when the last registry handle is
+                // gone) — it is not an untracked detached
+                // reclamation thread of the SE2a.1 kind, whose
+                // per-process spawns had no registry, no
+                // reporting and no shutdown path at all.
+                *tx_slot = Some(tx);
+                Ok(())
+            }
+            Err(e) => Err(format!("custody reclaimer startup failed: {e}")),
+        }
+    }
+
+    /// Reserve bounded capacity and reclaimer availability
+    /// before fork. On success the returned reservation must be
+    /// settled by exactly one of: `cancel_no_spawn` (no child
+    /// was created), the registered execution path, or its Drop
+    /// (which cancels an unsettled reservation the same way).
+    pub fn reserve(
+        &self,
+        execution_id: ExecutionId,
+        control: ExecControl,
+    ) -> Result<CustodyReservation, String> {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(
+                "custody registry is shut down; execution refused before spawn".to_string(),
+            );
+        }
+        self.ensure_reclaimer()?;
+        let mut entries = self.entries_lock();
+        // Evict the oldest terminal entries under capacity
+        // pressure before refusing: terminal reports are
+        // retained for query, but they never block new work
+        // once twice the capacity of them has accumulated.
+        if entries.len() >= self.inner.capacity * 2 {
+            let mut terminal: Vec<(CustodyId, Instant)> = entries
+                .iter()
+                .filter(|(_, s)| s.phase().is_terminal())
+                .map(|(id, s)| (*id, s.lock().started))
+                .collect();
+            terminal.sort_by_key(|(_, started)| *started);
+            for (id, _) in terminal
+                .into_iter()
+                .take(entries.len() - self.inner.capacity)
+            {
+                entries.remove(&id);
+            }
+        }
+        let active = entries
+            .values()
+            .filter(|s| !s.phase().is_terminal())
+            .count();
+        if active >= self.inner.capacity {
+            return Err(format!(
+                "custody registry capacity exhausted ({active} unresolved entries); \
+                 execution refused before spawn"
+            ));
+        }
+        let id = CustodyId(self.inner.next_id.fetch_add(1, Ordering::SeqCst));
+        let shared = EntryShared::new(execution_id, control);
+        entries.insert(id, shared.clone());
+        Ok(CustodyReservation {
+            id,
+            shared,
+            registry: self.clone(),
+            settled: std::cell::Cell::new(false),
+        })
+    }
+
+    /// Status of one entry, if the registry holds it.
+    pub fn status(&self, id: CustodyId) -> Option<CustodyReport> {
+        self.entries_lock().get(&id).map(|s| s.report(id))
+    }
+
+    /// All entries whose phase does not release a barrier
+    /// (running, cleaning, unresolved, and the terminal
+    /// failure/ownership-loss states a barrier still waits on).
+    pub fn outstanding(&self) -> Vec<CustodyReport> {
+        self.entries_lock()
+            .iter()
+            .map(|(id, s)| s.report(*id))
+            .filter(|r| !r.phase.releases_barrier())
+            .collect()
+    }
+
+    /// Bounded shutdown (spec §3): close admission first,
+    /// cancel active work, then wait — without ever blocking
+    /// past `deadline` — for custody to drain. The reclaimer
+    /// thread is *not* joined (a join could exceed the
+    /// deadline); it exits when the last registry handle
+    /// drops. Returns `Drained` only when no entry remains
+    /// outstanding.
+    pub fn shutdown(&self, deadline: Duration) -> ShutdownOutcome {
+        self.inner.closed.store(true, Ordering::SeqCst);
+        let until = Instant::now() + deadline;
+        // Cancel active work: every non-terminal entry's
+        // execution control is cancelled; supervisors and the
+        // reclaimer drive the one cleanup algorithm from there.
+        {
+            let entries = self.entries_lock();
+            for shared in entries.values() {
+                let mut s = shared.lock();
+                if !s.phase.is_terminal() {
+                    if let Some(control) = &s.control {
+                        control.cancel();
+                    }
+                }
+            }
+        }
+        loop {
+            let outstanding = self.outstanding();
+            if outstanding.is_empty() {
+                return ShutdownOutcome::Drained;
+            }
+            if Instant::now() >= until {
+                return ShutdownOutcome::Outstanding(outstanding);
+            }
+            std::thread::sleep(Duration::from_millis(5).min(until.saturating_duration_since(Instant::now())));
+        }
+    }
+
+    /// Recorded abandonment (spec §1.5/§3): ask the reclaimer
+    /// for one final ownership-checked, budgeted attempt and
+    /// the terminal `Abandoned` transition. Bounded wait for
+    /// the transition when the lease is already with the
+    /// reclaimer; when the lease is still with a supervisor,
+    /// the request is recorded on the entry and takes effect
+    /// at transfer (the returned report then still shows the
+    /// pre-transition phase — callers observe the transition
+    /// through `status`). Ownership loss never gets another
+    /// attempt against the lost identity.
+    pub fn abandon(&self, id: CustodyId) -> Option<CustodyReport> {
+        let shared = self.entries_lock().get(&id).cloned()?;
+        {
+            let mut s = shared.lock();
+            if s.phase.releases_barrier() {
+                return Some(shared.report(id));
+            }
+            s.abandon_requested = true;
+        }
+        let tx = self
+            .inner
+            .reclaimer_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(tx) = tx {
+            let _ = tx.send(ReclaimMsg::Abandon { id });
+        }
+        // Bounded wait for the reclaimer to publish the
+        // transition (it needs at most one budgeted attempt).
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let report = shared.report(id);
+            if report.phase == CustodyPhase::Abandoned
+                || report.phase == CustodyPhase::Reclaimed
+            {
+                return Some(report);
+            }
+            if Instant::now() >= until {
+                return Some(report);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// A pre-fork registry reservation. See
+/// [`CustodyRegistry::reserve`].
+pub struct CustodyReservation {
+    id: CustodyId,
+    shared: EntryShared,
+    registry: CustodyRegistry,
+    settled: std::cell::Cell<bool>,
+}
+
+impl CustodyReservation {
+    pub fn id(&self) -> CustodyId {
+        self.id
+    }
+
+    /// No child was created: release the entry without any
+    /// custody history.
+    pub fn cancel_no_spawn(self) {
+        self.settled.set(true);
+        self.registry.entries_lock().remove(&self.id);
+    }
+
+    /// The leader was reaped after confirmed settlement:
+    /// publish the terminal `Reclaimed` report *before* the
+    /// slot is released (slot accounting reads the phase, so
+    /// publishing is the release).
+    fn mark_reclaimed(&self) {
+        self.settled.set(true);
+        let mut s = self.shared.lock();
+        s.phase = CustodyPhase::Reclaimed;
+        s.leader_exit_known = true;
+        s.live_members = Some(0);
+        s.control = None;
+    }
+
+    /// Publish a terminal phase (ownership loss, transfer
+    /// failure) with its latest error.
+    fn mark_terminal(&self, phase: CustodyPhase, error: Option<String>, leader_exit_known: bool) {
+        self.settled.set(true);
+        let mut s = self.shared.lock();
+        s.phase = phase;
+        s.leader_exit_known = leader_exit_known;
+        if error.is_some() {
+            s.last_error = error;
+        }
+        s.control = None;
+    }
+
+    /// Transfer the unreaped lease to the reclaimer. On
+    /// failure the lease is handed back to the caller, which
+    /// keeps custody through the accepted Drop backstop.
+    fn transfer(&self, owned: OwnedProcess) -> Result<(), OwnedProcess> {
+        let tx = self
+            .registry
+            .inner
+            .reclaimer_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(tx) = tx else {
+            return Err(owned);
+        };
+        match tx.send(ReclaimMsg::Lease {
+            id: self.id,
+            owned,
+            shared: self.shared.clone(),
+        }) {
+            Ok(()) => {
+                self.settled.set(true);
+                let mut s = self.shared.lock();
+                s.phase = CustodyPhase::Cleaning;
+                s.leader_exit_known = true;
+                Ok(())
+            }
+            Err(mpsc::SendError(msg)) => match msg {
+                ReclaimMsg::Lease { owned, .. } => Err(owned),
+                ReclaimMsg::Abandon { .. } => {
+                    unreachable!("the message just sent was a lease")
+                }
+            },
+        }
+    }
+}
+
+impl Drop for CustodyReservation {
+    fn drop(&mut self) {
+        if !self.settled.get() {
+            // An unsettled reservation whose execution never
+            // settled custody explicitly (a pre-fork return):
+            // release the entry like `cancel_no_spawn`.
+            self.registry.entries_lock().remove(&self.id);
+        }
+    }
+}
+
+/// Guard used inside the registered execution path: pre-fork
+/// returns drop the guard, releasing the reservation; after a
+/// successful fork the guard is disarmed and custody is
+/// settled explicitly.
+struct ReservationGuard {
+    reservation: Option<CustodyReservation>,
+}
+
+impl ReservationGuard {
+    fn disarm(&mut self) -> Option<CustodyReservation> {
+        self.reservation.take()
+    }
+}
+
+impl Drop for ReservationGuard {
+    fn drop(&mut self) {
+        if let Some(reservation) = self.reservation.take() {
+            reservation.cancel_no_spawn();
+        }
+    }
+}
+
+struct PendingLease {
+    id: CustodyId,
+    owned: OwnedProcess,
+    shared: EntryShared,
+    next_attempt: Instant,
+}
+
+/// The registry's single reclaimer thread. Owns the pending
+/// leases; runs only `cleanup_owned_with_budget`; publishes
+/// terminal status before removing a lease from the pending
+/// set. Exits when the channel disconnects (last registry
+/// handle gone), forgetting — never dropping — unreaped
+/// leases so no hidden cleanup attempt runs at exit.
+fn reclaimer_main(rx: mpsc::Receiver<ReclaimMsg>) {
+    let mut pending: Vec<PendingLease> = Vec::new();
+    let mut quarantine: Vec<(CustodyId, OwnedProcess)> = Vec::new();
+    let mut abandon_pending: std::collections::HashSet<CustodyId> = Default::default();
+    'run: loop {
+        // Collect any waiting messages without blocking long.
+        loop {
+            match rx.try_recv() {
+                Ok(ReclaimMsg::Lease { id, owned, shared }) => {
+                    let abandon = shared.lock().abandon_requested;
+                    if abandon {
+                        abandon_pending.insert(id);
+                    }
+                    pending.push(PendingLease {
+                        id,
+                        owned,
+                        shared,
+                        next_attempt: Instant::now(),
+                    });
+                }
+                Ok(ReclaimMsg::Abandon { id }) => {
+                    abandon_pending.insert(id);
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break 'run,
+            }
+        }
+        let now = Instant::now();
+        // Abandonment first: it is a terminal host decision.
+        if let Some(id) = abandon_pending.iter().next().copied() {
+            abandon_pending.remove(&id);
+            if let Some(pos) = pending.iter().position(|p| p.id == id) {
+                let mut lease = pending.remove(pos);
+                reclaim_abandon(&mut lease);
+                // After reclaim_abandon the lease value is
+                // always safe to drop: reaped, ownership-lost,
+                // or replaced by a reaped placeholder with the
+                // real value forgotten (never dropped through
+                // a cleanup destructor).
+                drop(lease);
+                continue 'run;
+            }
+            if let Some(pos) = quarantine.iter().position(|(qid, _)| *qid == id) {
+                let (qid, owned) = quarantine.remove(pos);
+                let _ = qid;
+                // A quarantined lease cannot be attempted again
+                // safely (its attempt panicked); abandonment
+                // records the transition without touching it,
+                // and the value is forgotten, not dropped.
+                std::mem::forget(owned);
+                continue 'run;
+            }
+            // Lease not with the reclaimer (still supervised or
+            // already terminal): the abandon_requested flag on
+            // the entry carries the request to transfer time.
+            continue 'run;
+        }
+        // Round-robin: attempt the first due entry, then move
+        // it to the back if it stays unresolved (fairness).
+        if let Some(pos) = pending.iter().position(|p| p.next_attempt <= now) {
+            let mut lease = pending.remove(pos);
+            match reclaim_attempt(&mut lease) {
+                ReclaimOutcome::Settled => drop(lease),
+                ReclaimOutcome::Retry => {
+                    lease.next_attempt = Instant::now() + RECLAIM_RETRY_DELAY;
+                    pending.push(lease);
+                }
+                ReclaimOutcome::Quarantine => {
+                    // A panicked attempt: quarantine the lease —
+                    // queryable, never retried, never dropped
+                    // through a cleanup destructor. The owned
+                    // value moves into the quarantine vec; the
+                    // rest of the lease (an Arc and timestamps)
+                    // drops inertly.
+                    let PendingLease { id, owned, .. } = lease;
+                    quarantine.push((id, owned));
+                }
+            }
+            continue 'run;
+        }
+        // Nothing due: wait briefly for a message or a due time.
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(ReclaimMsg::Lease { id, owned, shared }) => {
+                let abandon = shared.lock().abandon_requested;
+                if abandon {
+                    abandon_pending.insert(id);
+                }
+                pending.push(PendingLease {
+                    id,
+                    owned,
+                    shared,
+                    next_attempt: Instant::now(),
+                });
+            }
+            Ok(ReclaimMsg::Abandon { id }) => {
+                abandon_pending.insert(id);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break 'run,
+        }
+    }
+    // Channel disconnected: the last registry handle is gone.
+    // Forget every unreaped lease — dropping one would run the
+    // Drop custody backstop, a hidden cleanup attempt this
+    // registry exists to replace. The zombies stay for init,
+    // honestly unreclaimed (documented host-exit policy).
+    for lease in pending {
+        if !lease.owned.reaped {
+            std::mem::forget(lease.owned);
+        }
+    }
+    for (_, owned) in quarantine {
+        std::mem::forget(owned);
+    }
+}
+
+/// What the reclaimer does with a lease after an attempt.
+enum ReclaimOutcome {
+    /// Terminal phase published; the lease value may drop
+    /// (reaped or ownership-lost — both make its Drop inert).
+    Settled,
+    /// Still unresolved; attempt again after the retry delay.
+    Retry,
+    /// The attempt panicked; quarantine the lease value.
+    Quarantine,
+}
+
+/// One bounded reclaimer attempt on a lease, using the one
+/// cleanup algorithm. Publishes phase/member/error facts into
+/// the entry before returning.
+fn reclaim_attempt(lease: &mut PendingLease) -> ReclaimOutcome {
+    {
+        let mut s = lease.shared.lock();
+        s.phase = CustodyPhase::Cleaning;
+        s.attempts += 1;
+    }
+    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut discard = |_: &[u8]| {};
+        let mut reader = OutputReader {
+            fd: None,
+            eof: true,
+            error: None,
+            consumer: &mut discard,
+            drain_report: None,
+        };
+        let budget = Instant::now() + RECLAIM_ATTEMPT_BUDGET;
+        cleanup_owned_with_budget(&mut lease.owned, None, &mut reader, Some(budget))
+    }));
+    match attempt {
+        Ok((status, _finished)) => {
+            let mut s = lease.shared.lock();
+            if lease.owned.reaped {
+                s.phase = CustodyPhase::Reclaimed;
+                s.leader_exit_known = true;
+                s.live_members = Some(0);
+                s.control = None;
+                ReclaimOutcome::Settled
+            } else if lease.owned.ownership_lost {
+                s.phase = CustodyPhase::OwnershipLost;
+                s.leader_exit_known = true;
+                s.last_error = status.detail().map(str::to_string).or_else(|| {
+                    Some("leader ownership lost during reclamation".to_string())
+                });
+                s.control = None;
+                ReclaimOutcome::Settled
+            } else {
+                s.phase = CustodyPhase::Unresolved;
+                s.leader_exit_known = true;
+                s.last_error = status.detail().map(str::to_string);
+                s.live_members = group_live_members(
+                    lease.owned.leader_pid,
+                    Some(lease.owned.leader_pid),
+                )
+                .ok();
+                ReclaimOutcome::Retry
+            }
+        }
+        Err(_) => {
+            // A panicked cleanup attempt: the lease stays
+            // queryable as terminally Failed — never reclaimed
+            // by default, never retried (recovery cannot safely
+            // resume inside a possibly inconsistent sequence),
+            // and the barrier stays held. The caller quarantines
+            // the lease value.
+            let mut s = lease.shared.lock();
+            s.phase = CustodyPhase::Failed;
+            s.last_error = Some(
+                "reclamation attempt panicked; custody retained, not reclaimed".to_string(),
+            );
+            s.control = None;
+            ReclaimOutcome::Quarantine
+        }
+    }
+}
+
+/// The abandonment attempt (spec §1.5): one final
+/// ownership-checked, budgeted run of the one cleanup
+/// algorithm, then the recorded terminal transition. If the
+/// attempt genuinely reclaims, the phase is `Reclaimed`
+/// (truthful); otherwise the phase becomes `Abandoned` with
+/// `resources_not_reclaimed` set, and an unreaped lease value
+/// is forgotten — never dropped through a cleanup destructor.
+fn reclaim_abandon(lease: &mut PendingLease) {
+    if lease.owned.ownership_lost {
+        let mut s = lease.shared.lock();
+        s.phase = CustodyPhase::Abandoned;
+        s.resources_not_reclaimed = true;
+        s.control = None;
+        // ownership_lost makes the value's Drop inert.
+        return;
+    }
+    let _ = reclaim_attempt(lease);
+    let phase = lease.shared.phase();
+    if phase == CustodyPhase::Reclaimed {
+        return;
+    }
+    {
+        let mut s = lease.shared.lock();
+        s.phase = CustodyPhase::Abandoned;
+        s.resources_not_reclaimed = true;
+        s.control = None;
+    }
+    if !lease.owned.reaped {
+        // Give up the value without a destructor cleanup
+        // attempt: take the pid-only shell of the owner by
+        // forgetting the real one and replacing it with a
+        // reaped marker is not possible (fields are private
+        // to this module and we are inside it) — construct the
+        // replacement directly.
+        let pid = lease.owned.leader_pid;
+        let placeholder = OwnedProcess {
+            leader_pid: pid,
+            reaped: true,
+            ownership_lost: false,
+            transferred: false,
+            transfer_allowed: false,
+        };
+        let old = std::mem::replace(&mut lease.owned, placeholder);
+        std::mem::forget(old);
+    }
+}
 
 enum Handshake {
     Pending,
@@ -1426,11 +2380,67 @@ fn step_handshake(
     }
 }
 
+/// Why a final drain stopped (SE2a.3, obligation 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainStop {
+    /// The pipe reached EOF: capture is complete.
+    Eof,
+    /// The final-drain byte cap stopped capture.
+    Cap,
+    /// The final-drain time bound stopped capture.
+    Deadline,
+    /// A read error stopped capture.
+    ReadError,
+}
+
+/// Accounting for one final drain (SE2a.3, obligation 7).
+/// Counts are exact for what the drain itself observed; when
+/// `unobserved_remaining_possible` is true the byte counts are
+/// lower bounds on the stream, never totals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainReport {
+    /// Bytes handed to the consumer during the final drain.
+    pub handed_to_consumer: usize,
+    /// Bytes read from the pipe during the final drain but not
+    /// handed over because the cap had been reached (observed
+    /// discarded tail — bytes still in the pipe are *not*
+    /// counted here; they are unobserved, see below).
+    pub discarded_observed: usize,
+    /// Whether the pipe reached EOF during the drain.
+    pub eof_reached: bool,
+    /// What stopped the drain.
+    pub stop: DrainStop,
+    /// Whether output may remain that the drain never observed
+    /// (cap/deadline/read-error stops, or an escaped pipe
+    /// holder). `Complete` capture may only be claimed when
+    /// this is false and `eof_reached` is true.
+    pub unobserved_remaining_possible: bool,
+}
+
+impl DrainReport {
+    /// Capture is complete only on EOF with no capture stop.
+    pub fn is_complete(&self) -> bool {
+        self.eof_reached && self.stop == DrainStop::Eof && !self.unobserved_remaining_possible
+    }
+
+    fn already_eof() -> DrainReport {
+        DrainReport {
+            handed_to_consumer: 0,
+            discarded_observed: 0,
+            eof_reached: true,
+            stop: DrainStop::Eof,
+            unobserved_remaining_possible: false,
+        }
+    }
+}
+
 struct OutputReader<'a, F: FnMut(&[u8])> {
     fd: Option<Fd>,
     eof: bool,
     error: Option<String>,
     consumer: &'a mut F,
+    /// Report of the most recent final drain, if one ran.
+    drain_report: Option<DrainReport>,
 }
 
 impl<'a, F: FnMut(&[u8])> OutputReader<'a, F> {
@@ -1466,53 +2476,84 @@ impl<'a, F: FnMut(&[u8])> OutputReader<'a, F> {
     }
 
     fn final_drain(&mut self) {
+        // Test hook (obligations debt 10): when armed, deliver
+        // the marker immediately after entry so a consumer can
+        // stage a panic that is provably inside the final drain,
+        // not the cleanup drain.
+        if test_seams::PANIC_IN_FINAL_DRAIN.swap(false, Ordering::SeqCst) {
+            (self.consumer)(FINAL_DRAIN_HOOK_MARKER);
+        }
         if self.eof {
+            self.drain_report = Some(DrainReport::already_eof());
             return;
         }
+        let mut report = DrainReport {
+            handed_to_consumer: 0,
+            discarded_observed: 0,
+            eof_reached: false,
+            stop: DrainStop::Deadline,
+            unobserved_remaining_possible: true,
+        };
         let deadline = Instant::now() + FINAL_DRAIN_BOUND;
-        let mut delivered = 0usize;
         let mut buf = [0u8; OUTPUT_READ_CHUNK];
-        loop {
+        'outer: loop {
             let Some(fd) = self.fd.as_ref() else {
                 self.eof = true;
-                return;
+                report.eof_reached = true;
+                report.stop = DrainStop::Eof;
+                report.unobserved_remaining_possible = false;
+                break 'outer;
             };
             let fd = fd.raw();
-            while delivered < FINAL_DRAIN_MAX_BYTES {
+            while report.handed_to_consumer < FINAL_DRAIN_MAX_BYTES {
                 match read_once(fd, &mut buf) {
                     ReadOnce::Data(n) => {
-                        let take = n.min(FINAL_DRAIN_MAX_BYTES - delivered);
+                        let take = n.min(FINAL_DRAIN_MAX_BYTES - report.handed_to_consumer);
                         if take > 0 {
                             (self.consumer)(&buf[..take]);
-                            delivered += take;
+                            report.handed_to_consumer += take;
                         }
                         if take < n {
-                            return;
+                            // The remainder of this chunk was
+                            // read but cannot be handed over:
+                            // observed discarded tail. Anything
+                            // still in the pipe is unobserved.
+                            report.discarded_observed += n - take;
+                            report.stop = DrainStop::Cap;
+                            break 'outer;
                         }
                     }
                     ReadOnce::WouldBlock => break,
                     ReadOnce::Eof => {
                         self.eof = true;
-                        return;
+                        report.eof_reached = true;
+                        report.stop = DrainStop::Eof;
+                        report.unobserved_remaining_possible = false;
+                        break 'outer;
                     }
                     ReadOnce::Error(_) => {
                         self.eof = true;
-                        return;
+                        report.stop = DrainStop::ReadError;
+                        break 'outer;
                     }
                 }
             }
-            if delivered >= FINAL_DRAIN_MAX_BYTES {
-                return;
+            if report.handed_to_consumer >= FINAL_DRAIN_MAX_BYTES {
+                report.stop = DrainStop::Cap;
+                break 'outer;
             }
             let now = Instant::now();
             if now >= deadline {
-                return;
+                report.stop = DrainStop::Deadline;
+                break 'outer;
             }
             let wait = (deadline - now).min(SUPERVISOR_POLL_SLICE);
             if poll_readable(Some(fd), None, wait).is_err() {
-                return;
+                report.stop = DrainStop::ReadError;
+                break 'outer;
             }
         }
+        self.drain_report = Some(report);
     }
 
     fn close(&mut self) {
@@ -1729,7 +2770,7 @@ fn signal_with_confirmation(
 /// has been observed with `WNOWAIT`, its pid is explicitly excluded
 /// so the unreaped zombie leader is never mistaken for a live member.
 #[cfg(target_os = "linux")]
-fn group_live_members(pgid: i32, exclude_leader: Option<i32>) -> Result<usize, String> {
+fn group_live_members_impl(pgid: i32, exclude_leader: Option<i32>) -> Result<usize, String> {
     use std::fs;
     let entries = fs::read_dir("/proc").map_err(|e| format!("read /proc failed: {e}"))?;
     let mut live = 0usize;
@@ -1769,7 +2810,7 @@ fn group_live_members(pgid: i32, exclude_leader: Option<i32>) -> Result<usize, S
 }
 
 #[cfg(target_os = "macos")]
-fn group_live_members(pgid: i32, exclude_leader: Option<i32>) -> Result<usize, String> {
+fn group_live_members_impl(pgid: i32, exclude_leader: Option<i32>) -> Result<usize, String> {
     unsafe {
         let mut slots = 512usize;
         loop {
@@ -1828,8 +2869,20 @@ fn group_live_members(pgid: i32, exclude_leader: Option<i32>) -> Result<usize, S
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn group_live_members(_pgid: i32, _exclude_leader: Option<i32>) -> Result<usize, String> {
+fn group_live_members_impl(_pgid: i32, _exclude_leader: Option<i32>) -> Result<usize, String> {
     Err("process-group liveness enumeration is unsupported on this Unix platform".to_string())
+}
+
+/// Group liveness enumeration, with the SE2a.3 test seam
+/// applied uniformly (see `test_seams::FAIL_GROUP_ENUMERATION`).
+fn group_live_members(pgid: i32, exclude_leader: Option<i32>) -> Result<usize, String> {
+    if test_seams::FAIL_GROUP_ENUMERATION.load(Ordering::SeqCst) {
+        return Err(
+            "process-group enumeration unavailable (test seam: FAIL_GROUP_ENUMERATION)"
+                .to_string(),
+        );
+    }
+    group_live_members_impl(pgid, exclude_leader)
 }
 
 fn cleanup_owned<F: FnMut(&[u8])>(
@@ -1877,7 +2930,12 @@ fn cleanup_owned_with_budget<F: FnMut(&[u8])>(
     }
     let pid = owned.pid();
     let mut error: Option<String> = None;
-    let mut survivors_possible = false;
+    // SE2a.3 settlement facts: set only by the final KILL-settle
+    // enumeration (see the settle loop). Either one makes the
+    // outcome unresolved custody — the leader is NOT reaped and
+    // the caller retains/transfers the lease.
+    let mut counted_members_remaining: Option<usize> = None;
+    let mut settle_enumeration_failed = false;
     // Observe a leader that exited after the main loop chose a cause
     // (notably a spawn-failure child that wrote its handshake record
     // and exited before cleanup started) so cleanup does not signal an
@@ -2003,8 +3061,19 @@ fn cleanup_owned_with_budget<F: FnMut(&[u8])>(
                 if now >= settle_deadline {
                     match members {
                         Ok(0) => {}
-                        Ok(_) => survivors_possible = true,
+                        Ok(n) => {
+                            // SE2a.3 mapping (spec §2): counted
+                            // live members remaining after the
+                            // KILL settlement window are
+                            // UNRESOLVED custody, never
+                            // `SurvivorsPossible` (that label is
+                            // reserved for a group confirmed
+                            // empty). The leader stays unreaped
+                            // below so the lease can be retained.
+                            counted_members_remaining = Some(n);
+                        }
                         Err(reason) => {
+                            settle_enumeration_failed = true;
                             error.get_or_insert(format!(
                                 "process-group liveness check failed: {reason}"
                             ));
@@ -2050,6 +3119,37 @@ fn cleanup_owned_with_budget<F: FnMut(&[u8])>(
         );
     }
 
+    // SE2a.3 unresolved settlement: counted live members remain
+    // after the KILL settlement window, or the settlement
+    // enumeration itself failed. The group was NOT confirmed
+    // empty, so the leader must not be reaped (reaping would
+    // release the only identity that still names the group) and
+    // the status is `Failed`, never `SurvivorsPossible`. The
+    // `false` flag tells bounded callers (Drop custody, the
+    // registry) the sequence did not settle custody: the lease
+    // is retained/transferred, not discarded.
+    if let Some(n) = counted_members_remaining {
+        return (
+            CleanupStatus::Failed(format!(
+                "owned group still has {n} counted live member(s) after SIGKILL settlement; \
+                 leader retained unreaped as unresolved custody"
+            )),
+            false,
+        );
+    }
+    if settle_enumeration_failed {
+        return (
+            CleanupStatus::Failed(
+                error.unwrap_or_else(|| {
+                    "process-group liveness could not be established at settlement; \
+                     leader retained unreaped as unresolved custody"
+                        .to_string()
+                }),
+            ),
+            false,
+        );
+    }
+
     if exit.is_none() {
         match observe_leader(pid) {
             Ok(Some(observed)) => exit = Some(observed),
@@ -2086,9 +3186,14 @@ fn cleanup_owned_with_budget<F: FnMut(&[u8])>(
         }
         if let Some(reason) = error {
             CleanupStatus::Failed(reason)
-        } else if survivors_possible {
-            CleanupStatus::SurvivorsPossible
         } else {
+            // The group was confirmed empty and the leader is
+            // reaped: `Complete`. `SurvivorsPossible` is never
+            // produced here any more (SE2a.3): it is reserved
+            // for a group confirmed empty where escapees outside
+            // it cannot be excluded, a judgement this sequence
+            // does not make — counted survivors and failed
+            // enumeration return `Failed` above, before any reap.
             CleanupStatus::Complete
         }
     } else {
@@ -2615,7 +3720,7 @@ mod tests {
         let mut owned = OwnedProcess::new(fx.leader);
         let (spawner, _done) = channel_spawner();
         let outcome = owned.drop_custody(&spawner);
-        assert_eq!(outcome, CustodyOutcome::Finished);
+        assert_eq!(outcome, CustodyOutcome::Settled);
         assert!(owned.reaped, "bounded attempt must reap the leader last");
         assert!(fixture_wait_dead(fx.descendant, Duration::from_secs(2)));
         assert_eq!(fixture_reap_probe(fx.leader), ReapProbe::AlreadyReaped);
@@ -2645,7 +3750,7 @@ mod tests {
         let mut owned = OwnedProcess::new(fx.leader);
         let (spawner, _done) = channel_spawner();
         let outcome = owned.drop_custody(&spawner);
-        assert_eq!(outcome, CustodyOutcome::Finished);
+        assert_eq!(outcome, CustodyOutcome::Settled);
         assert!(owned.ownership_lost, "ownership loss must be recorded");
         std::thread::sleep(Duration::from_millis(300));
         assert!(
