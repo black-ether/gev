@@ -239,6 +239,9 @@ jobs:
       - name: Unix shell transport tests (SE2a.2)
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path ai/Cargo.toml --no-fail-fast --test se2a2_unix
+      - name: Unix integration and custody tests (SE2a.3)
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path ai/Cargo.toml --no-fail-fast --test se2a3_unix
       - name: gev-ai targeted unit tests
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path ai/Cargo.toml --no-fail-fast --lib
