@@ -60,3 +60,67 @@ in `tasks/archive/fix-se2a3-c1-corrections-1219-2311.md`.
 | 9 | DONE (retained) | `CustodyOutcome::Settled`. |
 | 10 | DONE (retained + extended) | Deterministic final-drain panic hook retained; registered supervisor/reclaimer panic seams/tests added. |
 | 11 | PARTIAL / remainder deferred | Linux `/proc` enumeration now fails closed except ENOENT/ESRCH disappearance; macOS fallback overcount and pidfd identity pinning remain deferred host/reliability debt. |
+
+## SE2a.3-C2 update (2026-12-20)
+
+The targeted corrective round after Hana's SE2A3-C1-E1 evaluation resolved
+N1–N4 and the associated P4/P5/attempt-count/assertion/doc corrections:
+
+- **N1 (acknowledgment/eviction):** holder acknowledgment is the only way a
+  terminal report becomes evictable; producer completion (inline reclamation,
+  abandonment) never marks recovery evidence holder-observed. Released
+  watches clear their held state and executor reference so report eviction
+  cannot resurrect a Session barrier. Session acknowledges terminal reports
+  it consumes; direct-executor hosts must acknowledge per the trait contract,
+  and unacknowledged reports retain bounded slots via pre-fork refusal at
+  `2 * capacity`.
+- **N2 (unconfirmed custody escape):** explicit Session-side recorded
+  abandonment identifies the affected dispatch, states reclamation was not
+  confirmed, preserves the distinction from successful reclamation, and
+  releases the barrier only after recording. Before abandonment the barrier
+  stays fail-closed; Session-wide shutdown reports Outstanding while it
+  remains (even if the executor-local shutdown reports Drained).
+- **N3 (Linux enumeration):** `/proc/<pid>/stat` is read/parsed as bytes, so
+  arbitrary non-UTF-8 `comm` bytes never poison enumeration; genuine read
+  errors, malformed required fields and enumeration uncertainty stay
+  fail-closed, and only established disappearance is skipped.
+- **N4 (stream capture):** a read failure before final drain remains a
+  distinct terminal capture state (`ReadError`, incomplete,
+  `unobserved_remaining_possible`); taking the error text does not erase it.
+- **Associated:** P4 keeps confirmed settlement truthful (`Complete`/`Reclaimed`,
+  `resources_not_reclaimed: false`) while preserving transient errors as
+  historical `last_error`; P5 clamps unrepresentable shutdown deadlines; Windows
+  `BASH_FUNC_*%%` matching is byte-safe; stale executor references are cleared
+  after transferred custody settles; logger attachment refreshes custody first;
+  stale registered-Drop fallback docs are removed; weak/tautological assertions
+  are replaced; `CleanupFailure.attempts` (per-failure attempt) and
+  `CustodyReport.attempts` (cumulative entry attempts) are documented and
+  reported consistently.
+- **Verification:** targeted local tests, consolidated focused matrix, affected
+  AI suites and independent Hana P1–P7 probes all pass at the C2 implementation
+  revision (see the C2 task record for exact SHAs, commands, timings and CI
+  run IDs).
+
+### Updated deferred limitations and host gates
+
+- Host-wide descriptor isolation (obligation 2) and foreign-reaper exclusion
+  remain host enablement gates. No production host is enabled; no SE2b work
+  was started; no new dependencies were added.
+- **Permanent retention limitation:** if an irrecoverable custody failure
+  (`Failed`/`OwnershipLost`/quarantined lease) remains barrier-held and every
+  external executor/registry handle is dropped, the registry core and its
+  reclaimer thread are intentionally retained rather than silently discarding
+  custody. This is a known limitation, not permission to drop custody.
+- **Required host ownership policy before enablement:** a host must retain an
+  executor/registry handle (or Session with access to it) for at least as long
+  as any unresolved custody entry exists; at shutdown it must call
+  `shutdown(deadline)`, inspect `Outstanding` reports, and apply an explicit,
+  recorded abandonment/ownership policy before dropping the final handle. A
+  host must not assume a Drained executor-local result clears an unconfirmed
+  Session barrier, and direct-executor hosts must acknowledge consumed terminal
+  reports to avoid bounded-retention admission refusal.
+- Production recording of stream and structured cleanup-failure fields remains
+  an SE3 requirement; no automatic abandonment exists; no background jobs or
+  dynamic deadline extension were added.
+- macOS enumeration overcount and pidfd identity pinning remain deferred debt
+  (obligation 11); Linux GNU and macOS only, musl unclaimed.

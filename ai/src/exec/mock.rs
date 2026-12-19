@@ -275,7 +275,11 @@ impl ShellExecutor for MockExecutor {
                 } else {
                     Some(0)
                 },
-                attempts: 1,
+                // The mock models one settling attempt for every
+                // post-running scripted phase; a Running entry has had
+                // no cleanup attempt yet (matching CustodyReport
+                // attempt-count semantics).
+                attempts: if phase == CustodyPhase::Running { 0 } else { 1 },
                 age: Duration::ZERO,
                 last_error: if phase.releases_barrier() {
                     None

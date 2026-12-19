@@ -15,7 +15,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::ailog::{
     AiLogger, ExecutionAttemptRecord, ExecutionEndRecord, ExecutionStartRecord,
@@ -497,6 +497,14 @@ impl ExecOutcome {
 /// the counted live owned-group members when known, the attempt
 /// count, and the content-free/PID-free failure reason. Never
 /// carries an OS PID as a portable identity.
+///
+/// Attempt-count semantics: `attempts` is the number of cleanup
+/// attempts represented by this particular failure report — `1` when
+/// it comes from one invocation of the unified cleanup sequence
+/// (inline/emergency/direct executor path), `0` when it is synthesized
+/// without running a cleanup attempt (for example a Session-side
+/// worker or executor panic). The cumulative per-dispatch count across
+/// inline, reclaimer and abandonment attempts is `CustodyReport.attempts`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CleanupFailure {
     pub reason: String,
@@ -508,7 +516,8 @@ pub struct CleanupFailure {
 }
 
 impl CleanupFailure {
-    /// A basic failure detail with conservative unknowns.
+    /// A basic failure detail for one cleanup attempt that failed,
+    /// with conservative unknowns (`attempts: 1`).
     pub fn new(reason: impl Into<String>) -> CleanupFailure {
         CleanupFailure {
             reason: reason.into(),
@@ -517,6 +526,16 @@ impl CleanupFailure {
             live_members: None,
             attempts: 1,
             resources_not_reclaimed: true,
+        }
+    }
+
+    /// A synthesized failure where no cleanup attempt was run by this
+    /// reporter (for example a worker/executor panic before custody
+    /// evidence could be recovered). `attempts` is therefore `0`.
+    pub fn unattempted(reason: impl Into<String>) -> CleanupFailure {
+        CleanupFailure {
+            attempts: 0,
+            ..CleanupFailure::new(reason)
         }
     }
 }
@@ -647,7 +666,10 @@ pub struct StreamCaptureReport {
 /// Executor-issued custody identity (SE2a.3). Opaque and
 /// portable: it names a registry entry, not an OS process. A
 /// future Windows executor issues the same token shape over its
-/// own containment mechanism.
+/// own containment mechanism. Registry-issued IDs start at 1;
+/// `CustodyId(0)` is reserved for a Session-recorded unconfirmed
+/// custody entry for which no executor registry entry could be
+/// recovered (never issued by a registry).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -736,7 +758,13 @@ pub struct CustodyReport {
     pub leader_exit_known: bool,
     /// Live owned-group members at last enumeration, if known.
     pub live_members: Option<usize>,
-    /// Cleanup attempts made against this entry so far.
+    /// Cleanup attempts made against this entry so far: one for the
+    /// inline supervisor attempt when cleanup began, plus one for each
+    /// reclaimer attempt (including the single final attempt made by
+    /// abandonment while a lease is still held). Direct terminal
+    /// transitions that perform no cleanup (ownership loss before an
+    /// attempt, transfer failure, quarantined abandonment) do not
+    /// increment it.
     pub attempts: u32,
     /// Age of the entry (time since dispatch reservation).
     pub age: Duration,
@@ -745,6 +773,36 @@ pub struct CustodyReport {
     /// True only for the `Abandoned` phase: the recorded
     /// statement that remaining resources are not reclaimed.
     pub resources_not_reclaimed: bool,
+}
+
+pub(crate) const UNCONFIRMED_CUSTODY_ID: CustodyId = CustodyId(0);
+
+/// Build the Session/transfer-side report for unconfirmed custody with
+/// no recovered registry entry. The absence of a registry entry is
+/// explicitly not treated as proof that no process exists; the report
+/// identifies the affected dispatch and records that reclamation was
+/// not confirmed. Producer completion does not make this a reclaimed
+/// report; only explicit Session abandonment records `Abandoned` with
+/// `resources_not_reclaimed: true`.
+pub(crate) fn unconfirmed_custody_report(
+    execution_id: ExecutionId,
+    dispatch_id: DispatchId,
+    started: Instant,
+    phase: CustodyPhase,
+    last_error: String,
+) -> CustodyReport {
+    CustodyReport {
+        custody_id: UNCONFIRMED_CUSTODY_ID,
+        execution_id,
+        dispatch_id,
+        phase,
+        leader_exit_known: false,
+        live_members: None,
+        attempts: 0,
+        age: started.elapsed(),
+        last_error: Some(last_error),
+        resources_not_reclaimed: phase == CustodyPhase::Abandoned,
+    }
 }
 
 /// Outcome of a bounded executor shutdown (SE2a.3 spec §3).
@@ -875,9 +933,19 @@ pub trait ShellExecutor: Send + Sync {
         None
     }
 
-    /// Mark a published terminal custody report as observed so the
-    /// registry may safely reclaim its slot (SE2a.3-C1). Default is
-    /// a no-op (safe: retention is never weakened by its absence).
+    /// Mark a published terminal custody report as holder-observed so
+    /// the registry may safely reclaim its slot (SE2a.3-C1/C2). This
+    /// is the only transition that sets holder observation: producer
+    /// completion (inline reclamation or abandonment) does not. Default
+    /// is a no-op (retention is never weakened by its absence), but
+    /// acknowledgment is part of the host contract: a direct-executor
+    /// host that never acknowledges a terminal report will eventually
+    /// hit pre-fork admission refusal when unacknowledged reports fill
+    /// `2 * capacity` (the bounded-retention backpressure). `Session`
+    /// acknowledges automatically when it consumes a terminal report or
+    /// observes a transferred watch release; direct-executor hosts must
+    /// query by dispatch identity if they need the token and acknowledge
+    /// it themselves. Documented as an SE3 host requirement.
     fn acknowledge_custody(&self, _id: CustodyId) {}
 }
 
@@ -965,18 +1033,23 @@ pub const SHELL_BEHAVIOUR_ENV_VARS: &[&str] = &[
 /// `BASH_FUNC_FOO` variable without the suffix is an ordinary
 /// entry and is preserved.
 pub fn is_bash_exported_function_name(name: &OsStr) -> bool {
+    const PREFIX: &[u8] = b"BASH_FUNC_";
     #[cfg(windows)]
     {
+        // Compare the ASCII prefix/suffix on bytes so a multi-byte
+        // character straddling the prefix boundary can never panic a
+        // string slice on Windows.
         let text = name.to_string_lossy();
-        text.len() > "BASH_FUNC_".len() + 2
-            && text[.."BASH_FUNC_".len()].eq_ignore_ascii_case("BASH_FUNC_")
-            && text.ends_with("%%")
+        let bytes = text.as_bytes();
+        bytes.len() > PREFIX.len() + 2
+            && bytes[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+            && bytes.ends_with(b"%%")
     }
     #[cfg(not(windows))]
     {
         let bytes = std::os::unix::ffi::OsStrExt::as_bytes(name);
-        bytes.len() > b"BASH_FUNC_".len() + 2
-            && bytes.starts_with(b"BASH_FUNC_")
+        bytes.len() > PREFIX.len() + 2
+            && bytes.starts_with(PREFIX)
             && bytes.ends_with(b"%%")
     }
 }
@@ -1498,12 +1571,16 @@ struct HeldCustody {
 /// reported through the `execution_end` record) rather than being
 /// treated as successfully reclaimed.
 pub fn spawn_custody_joiner(handle: ExecHandle) -> CustodyWatch {
+    let started = Instant::now();
     let state = Arc::new(CustodyState {
         done: AtomicBool::new(false),
         cleanup_failed: AtomicBool::new(false),
         custody: std::sync::Mutex::new(None),
-        executor: handle.executor.clone(),
+        executor: std::sync::Mutex::new(handle.executor.clone()),
+        execution_id: handle.execution_id,
         dispatch_id: handle.dispatch_id,
+        started,
+        unconfirmed_abandoned: std::sync::Mutex::new(None),
     });
     let watch = CustodyWatch {
         state: state.clone(),
@@ -1518,21 +1595,38 @@ pub fn spawn_custody_joiner(handle: ExecHandle) -> CustodyWatch {
                 parked_result(
                     handle.execution_id,
                     ExecOutcome::Uncertain("execution worker panicked".to_string()),
-                    CleanupStatus::Failed(CleanupFailure::new(
+                    CleanupStatus::Failed(CleanupFailure::unattempted(
                         "execution worker panicked; custody preserved for registry observation",
                     )),
                 ),
                 true,
             ),
         };
+        let pinned_executor = state
+            .executor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         // SE2a.3-C1: recover executor custody by per-dispatch identity
         // when the joined result carried no token but cleanup is not
         // confirmed complete. A non-Complete result never silently
         // releases the barrier with no custody evidence.
         if result.custody_id.is_none() && result.cleanup != CleanupStatus::Complete {
-            if let Some(executor) = &state.executor {
+            if let Some(executor) = &pinned_executor {
                 if let Some(report) = recover_dispatch_custody(executor, state.dispatch_id) {
                     result.custody_id = Some(report.custody_id);
+                }
+            }
+        }
+        // A clean result with no token still consumed a terminal report
+        // when the executor reclaimed inline; acknowledge that holder
+        // observation now so bounded retention stays usable.
+        if result.custody_id.is_none() && result.cleanup == CleanupStatus::Complete {
+            if let Some(executor) = &pinned_executor {
+                if let Some(report) = recover_dispatch_custody(executor, state.dispatch_id) {
+                    if report.phase.releases_barrier() {
+                        executor.acknowledge_custody(report.custody_id);
+                    }
                 }
             }
         }
@@ -1541,7 +1635,7 @@ pub fn spawn_custody_joiner(handle: ExecHandle) -> CustodyWatch {
         // follows the *registry* from here: the joiner's
         // cleanup-failed flag alone would hold the barrier
         // forever even after the registry confirms reclamation.
-        if let (Some(custody_id), Some(executor)) = (result.custody_id, &state.executor) {
+        if let (Some(custody_id), Some(executor)) = (result.custody_id, &pinned_executor) {
             *state
                 .custody
                 .lock()
@@ -1571,10 +1665,17 @@ struct CustodyState {
     /// present, the barrier follows the executor's custody
     /// status for this token instead of the cleanup flag.
     custody: std::sync::Mutex<Option<HeldCustody>>,
-    /// Pinned executor for the transferred dispatch (if any).
-    executor: Option<Arc<dyn ShellExecutor>>,
+    /// Pinned executor for the transferred dispatch. Cleared once the
+    /// transferred custody settles so stale executor references do not
+    /// survive completion.
+    executor: std::sync::Mutex<Option<Arc<dyn ShellExecutor>>>,
+    execution_id: ExecutionId,
     /// Dispatch identity for the transferred worker.
     dispatch_id: DispatchId,
+    started: Instant,
+    /// Recorded Session-side abandonment when no registry entry could
+    /// be recovered for the transferred dispatch (unconfirmed custody).
+    unconfirmed_abandoned: std::sync::Mutex<Option<CustodyReport>>,
 }
 
 /// Completion barrier for an execution transferred to custody: the
@@ -1587,57 +1688,129 @@ pub struct CustodyWatch {
 }
 
 impl CustodyWatch {
+    fn clear_settled_executor(&self) {
+        *self
+            .state
+            .executor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     pub fn outstanding(&self) -> bool {
         if !self.state.done.load(Ordering::SeqCst) {
             return true;
         }
         // SE2a.3: with a registry token, the executor's custody
         // status decides (a missing entry is *not* treated as
-        // reclaimed — the barrier stays held, fail-closed).
+        // reclaimed — the barrier stays held, fail-closed). Once the
+        // terminal report is observed released, acknowledge it and
+        // clear the held watch so later report eviction cannot
+        // resurrect the barrier.
         let mut custody = self
             .state
             .custody
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(held) = custody.as_mut() {
-            let result = match held.executor.custody_status(held.id) {
-                Some(report) => {
-                    let released = report.phase.releases_barrier();
-                    if released && !held.acknowledged {
+            return match held.executor.custody_status(held.id) {
+                Some(report) if report.phase.releases_barrier() => {
+                    if !held.acknowledged {
                         held.executor.acknowledge_custody(held.id);
                         held.acknowledged = true;
                     }
-                    !released
+                    *custody = None;
+                    drop(custody);
+                    self.clear_settled_executor();
+                    false
                 }
+                Some(_) => true,
                 None => true,
             };
-            return result;
         }
-        self.state.cleanup_failed.load(Ordering::SeqCst)
+        drop(custody);
+        if self
+            .state
+            .unconfirmed_abandoned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            self.clear_settled_executor();
+            return false;
+        }
+        if self.state.cleanup_failed.load(Ordering::SeqCst) {
+            return true;
+        }
+        // Clean completion with no token: the holder has consumed the
+        // result, so acknowledge any inline terminal report and clear
+        // the pinned executor reference.
+        if let Some(executor) = self.executor() {
+            if let Some(report) = recover_dispatch_custody(&executor, self.state.dispatch_id) {
+                if report.phase.releases_barrier() {
+                    executor.acknowledge_custody(report.custody_id);
+                }
+            }
+        }
+        self.clear_settled_executor();
+        false
     }
 
-    /// Registry custody report for the transferred dispatch, when the
-    /// joiner has learned a token.
+    /// Registry custody report for the transferred dispatch, when a
+    /// token was learned or recoverable by dispatch identity. Also
+    /// reports Session-side unconfirmed custody truthfully when no
+    /// registry entry exists (never as `Reclaimed`).
     pub fn custody_report(&self) -> Option<CustodyReport> {
-        if !self.state.done.load(Ordering::SeqCst) {
-            return None;
-        }
         let held = self
             .state
             .custody
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        held.as_ref()
-            .and_then(|h| h.executor.custody_status(h.id))
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(held) = held {
+            return held.executor.custody_status(held.id);
+        }
+        if let Some(record) = self
+            .state
+            .unconfirmed_abandoned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Some(record);
+        }
+        let executor = self.executor()?;
+        if let Some(report) = recover_dispatch_custody(&executor, self.state.dispatch_id) {
+            return Some(report);
+        }
+        if self.state.done.load(Ordering::SeqCst)
+            && self.state.cleanup_failed.load(Ordering::SeqCst)
+        {
+            return Some(unconfirmed_custody_report(
+                self.state.execution_id,
+                self.state.dispatch_id,
+                self.state.started,
+                CustodyPhase::Failed,
+                "custody could not be confirmed: no registry entry was recovered; \
+                 absence of an entry does not prove absence of a process"
+                    .to_string(),
+            ));
+        }
+        None
     }
 
     /// The pinned executor owning the transferred dispatch, if any.
     pub fn executor(&self) -> Option<Arc<dyn ShellExecutor>> {
-        self.state.executor.clone()
+        self.state
+            .executor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
-    /// Explicit abandonment of the transferred dispatch's registry
-    /// custody (SE2a.3-C1). Returns the executor's recorded report.
+    /// Explicit abandonment of the transferred dispatch's custody
+    /// (SE2a.3-C1/C2). Returns the executor's recorded report, or the
+    /// Session-side recorded unconfirmed abandonment when no registry
+    /// entry can be recovered.
     pub fn abandon_custody(&self) -> Option<CustodyReport> {
         let held = self
             .state
@@ -1648,12 +1821,51 @@ impl CustodyWatch {
         if let Some(held) = held {
             return held.executor.abandon_custody(held.id);
         }
-        if let Some(executor) = &self.state.executor {
-            if let Some(report) = recover_dispatch_custody(executor, self.state.dispatch_id) {
+        if let Some(executor) = self.executor() {
+            if let Some(report) = recover_dispatch_custody(&executor, self.state.dispatch_id) {
                 return executor.abandon_custody(report.custody_id);
             }
         }
-        None
+        self.abandon_unconfirmed()
+    }
+
+    fn abandon_unconfirmed(&self) -> Option<CustodyReport> {
+        if !self.state.done.load(Ordering::SeqCst) {
+            return None;
+        }
+        if let Some(existing) = self
+            .state
+            .unconfirmed_abandoned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Some(existing);
+        }
+        if !self.state.cleanup_failed.load(Ordering::SeqCst) {
+            return None;
+        }
+        // Record the transition before releasing the barrier: the
+        // absence of a registry entry was never taken as proof that no
+        // process exists, and this is explicitly an abandonment, not a
+        // successful reclamation.
+        let report = unconfirmed_custody_report(
+            self.state.execution_id,
+            self.state.dispatch_id,
+            self.state.started,
+            CustodyPhase::Abandoned,
+            "unconfirmed custody abandoned by explicit Session request: \
+             no registry entry was recovered and reclamation was not confirmed"
+                .to_string(),
+        );
+        *self
+            .state
+            .unconfirmed_abandoned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
+        self.state.cleanup_failed.store(false, Ordering::SeqCst);
+        self.clear_settled_executor();
+        Some(report)
     }
 }
 
@@ -1867,6 +2079,10 @@ mod tests {
         assert!(!is_bash_exported_function_name(OsStr::new("BASH_FUNC_%%")));
         assert!(!is_bash_exported_function_name(OsStr::new("BASH_FUNC_x")));
         assert!(!is_bash_exported_function_name(OsStr::new("XBASH_FUNC_x%%")));
+        // A multi-byte character straddling the ASCII prefix boundary
+        // must not panic (Windows byte-safe matching).
+        assert!(!is_bash_exported_function_name(OsStr::new("BASH_FUN\u{00e9}_FUNC%%")));
+        assert!(is_bash_exported_function_name(OsStr::new("BASH_FUNC_\u{00e9}%%")));
     }
 
     #[test]

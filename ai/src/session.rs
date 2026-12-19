@@ -53,8 +53,9 @@ use super::client::{
 use super::context::{append_shell_layer, est_messages_tokens, system_content_configured};
 use super::exec::collector::normalize_excerpt;
 use super::exec::{
-    self, ApprovalRequest, CleanupFailure, CleanupStatus, CustodyId, CustodyReport, CustodyWatch,
-    DispatchId, ExecControl, ExecDialect, ExecHandle, ExecOutcome, ExecResult, ExecScope,
+    self, ApprovalRequest, CleanupFailure, CleanupStatus, CustodyId, CustodyPhase, CustodyReport,
+    CustodyWatch, DispatchId, ExecControl, ExecDialect, ExecHandle, ExecOutcome, ExecResult,
+    ExecScope,
     ExecutionId, ExecutionSink, NullSink, OutputLimits, OutputSnapshot, PreparedExecRequest,
     RedactionConfig, ShellExecutor, ShutdownOutcome, StreamCaptureReport,
 };
@@ -635,9 +636,12 @@ struct ExecProgress {
     sink: Arc<dyn ExecutionSink>,
 }
 
+#[derive(Clone)]
 struct UnconfirmedCustody {
     executor: Arc<dyn ShellExecutor>,
     dispatch_id: DispatchId,
+    execution_id: ExecutionId,
+    started: Instant,
 }
 
 /// One AI conversation's engine-owned state. Exactly
@@ -1032,6 +1036,10 @@ impl Session {
     /// On success, previously registered Session
     /// secrets join the logger's shared secret set.
     pub fn attach_logger(&mut self, log: Arc<AiLogger>) -> Result<(), LoggerAttachRefusal> {
+        // Refresh registry custody before deciding refusal: a report
+        // that has already reached a releasing phase must not refuse
+        // logger attachment merely because no other entry point ran.
+        self.refresh_custody_hold();
         if let Some(refusal) = self.logger_attach_refusal() {
             return Err(refusal);
         }
@@ -1454,6 +1462,55 @@ impl Session {
                 }
             }
         }
+        if let Some(watch) = self.custody.clone() {
+            if !watch.outstanding() {
+                // The transferred watch is settled (including an
+                // acknowledged report that was later evicted). Clear
+                // the settled Session watch so it cannot resurrect the
+                // barrier or retain a stale executor reference.
+                self.custody = None;
+            }
+        }
+    }
+
+    fn custody_owner_executor(&self) -> Option<Arc<dyn ShellExecutor>> {
+        if let Some((executor, _)) = &self.exec_custody {
+            return Some(executor.clone());
+        }
+        if let Some(unconfirmed) = &self.exec_unconfirmed {
+            return Some(unconfirmed.executor.clone());
+        }
+        if let Some(executor) = &self.live_executor {
+            return Some(executor.clone());
+        }
+        if let Some(executor) = self.custody.as_ref().and_then(CustodyWatch::executor) {
+            return Some(executor);
+        }
+        self.executor.clone()
+    }
+
+    fn unconfirmed_pending_report(unconfirmed: &UnconfirmedCustody) -> CustodyReport {
+        exec::unconfirmed_custody_report(
+            unconfirmed.execution_id,
+            unconfirmed.dispatch_id,
+            unconfirmed.started,
+            CustodyPhase::Failed,
+            "custody could not be confirmed: no registry entry was recovered; \
+             absence of an entry does not prove absence of a process"
+                .to_string(),
+        )
+    }
+
+    fn unconfirmed_abandonment_report(unconfirmed: &UnconfirmedCustody) -> CustodyReport {
+        exec::unconfirmed_custody_report(
+            unconfirmed.execution_id,
+            unconfirmed.dispatch_id,
+            unconfirmed.started,
+            CustodyPhase::Abandoned,
+            "unconfirmed custody abandoned by explicit Session request: \
+             no registry entry was recovered and reclamation was not confirmed"
+                .to_string(),
+        )
     }
 
     fn execution_active(&self) -> bool {
@@ -1966,6 +2023,9 @@ impl Session {
             self.exec_result_rx = None;
             self.exec_progress = None;
             self.exec_observation = None;
+            // The joiner/watch now owns the pinned executor; do not
+            // leave a stale live_executor on the Session after transfer.
+            self.live_executor = None;
             self.custody = Some(exec::spawn_custody_joiner(handle));
         }
     }
@@ -2260,7 +2320,7 @@ impl Session {
                         );
                         r.duration = started.elapsed();
                         r.timeout_clamped = timeout_clamped;
-                        r.cleanup = CleanupStatus::Failed(CleanupFailure::new(
+                        r.cleanup = CleanupStatus::Failed(CleanupFailure::unattempted(
                             "executor panicked; custody preserved for registry observation",
                         ));
                         r
@@ -2373,106 +2433,157 @@ impl Session {
             return executor.custody_status(*custody_id);
         }
         if let Some(unconfirmed) = &self.exec_unconfirmed {
-            return exec::recover_dispatch_custody(
-                &unconfirmed.executor,
-                unconfirmed.dispatch_id,
-            );
+            if let Some(report) =
+                exec::recover_dispatch_custody(&unconfirmed.executor, unconfirmed.dispatch_id)
+            {
+                return Some(report);
+            }
+            return Some(Self::unconfirmed_pending_report(unconfirmed));
         }
         self.custody.as_ref()?.custody_report()
     }
 
     /// SE2a.3: all outstanding custody reports from the
     /// executor that owns this Session's held custody (or the
-    /// attached executor when nothing is held).
+    /// attached executor when nothing is held), including any
+    /// Session-side unconfirmed entry that has no registry record.
     pub fn outstanding_custody(&self) -> Vec<CustodyReport> {
-        if let Some((executor, _)) = &self.exec_custody {
-            return executor.outstanding_custody();
-        }
+        let mut reports = self
+            .custody_owner_executor()
+            .map(|executor| executor.outstanding_custody())
+            .unwrap_or_default();
+        let push_unique = |reports: &mut Vec<CustodyReport>, report: CustodyReport| {
+            if !reports.iter().any(|r| {
+                r.custody_id == report.custody_id && r.dispatch_id == report.dispatch_id
+            }) {
+                reports.push(report);
+            }
+        };
         if let Some(unconfirmed) = &self.exec_unconfirmed {
-            return unconfirmed.executor.outstanding_custody();
+            if let Some(report) =
+                exec::recover_dispatch_custody(&unconfirmed.executor, unconfirmed.dispatch_id)
+            {
+                if !report.phase.releases_barrier() {
+                    push_unique(&mut reports, report);
+                }
+            } else {
+                push_unique(&mut reports, Self::unconfirmed_pending_report(unconfirmed));
+            }
         }
-        if let Some(executor) = &self.live_executor {
-            return executor.outstanding_custody();
+        if let Some(watch) = &self.custody {
+            if let Some(report) = watch.custody_report() {
+                if !report.phase.releases_barrier() {
+                    push_unique(&mut reports, report);
+                }
+            }
         }
-        if let Some(executor) = self.custody.as_ref().and_then(CustodyWatch::executor) {
-            return executor.outstanding_custody();
+        if let Some((executor, custody_id)) = &self.exec_custody {
+            if let Some(report) = executor.custody_status(*custody_id) {
+                if !report.phase.releases_barrier() {
+                    push_unique(&mut reports, report);
+                }
+            }
         }
-        if let Some(executor) = &self.executor {
-            return executor.outstanding_custody();
-        }
-        Vec::new()
+        reports
     }
 
     /// SE2a.3: bounded shutdown of the executor that owns this
-    /// Session's held custody (or the attached executor). Hosts
-    /// must call shutdown before process exit — abrupt exit
-    /// cannot guarantee descendant cleanup. Returns `None` when
-    /// no executor is known to this Session.
+    /// Session's held custody (or the attached executor), reported as
+    /// a Session-wide outcome. An executor-local `Drained` is never
+    /// returned as `Drained` while this Session still holds an
+    /// outstanding or unconfirmed custody barrier; the local outcome
+    /// supplies the executor's entries and Session state contributes
+    /// any unconfirmed entry the executor cannot know about. Hosts
+    /// must call shutdown before process exit — abrupt exit cannot
+    /// guarantee descendant cleanup. Returns `None` when no executor
+    /// is known to this Session.
     pub fn shutdown_executor(&self, deadline: Duration) -> Option<ShutdownOutcome> {
-        if let Some((executor, _)) = &self.exec_custody {
-            return Some(executor.shutdown(deadline));
+        let executor = self.custody_owner_executor()?;
+        let local = executor.shutdown(deadline);
+        let mut outstanding = match local {
+            ShutdownOutcome::Drained => Vec::new(),
+            ShutdownOutcome::Outstanding(reports) => reports,
+        };
+        for report in self.outstanding_custody() {
+            if !outstanding.iter().any(|r| {
+                r.custody_id == report.custody_id && r.dispatch_id == report.dispatch_id
+            }) {
+                outstanding.push(report);
+            }
         }
-        if let Some(unconfirmed) = &self.exec_unconfirmed {
-            return Some(unconfirmed.executor.shutdown(deadline));
+        if outstanding.is_empty() {
+            Some(ShutdownOutcome::Drained)
+        } else {
+            Some(ShutdownOutcome::Outstanding(outstanding))
         }
-        if let Some(executor) = &self.live_executor {
-            return Some(executor.shutdown(deadline));
-        }
-        if let Some(executor) = self.custody.as_ref().and_then(CustodyWatch::executor) {
-            return Some(executor.shutdown(deadline));
-        }
-        self.executor.as_ref().map(|e| e.shutdown(deadline))
     }
 
     /// SE2a.3: explicitly abandon the custody holding this
     /// Session's barrier, through the executor's recorded
-    /// abandonment transition. This is the *only* way a failed
-    /// or unresolved custody barrier releases without confirmed
-    /// reclamation; the returned report states that remaining
-    /// resources are not reclaimed. No automatic abandonment
-    /// exists. Returns `None` when no custody is held.
+    /// abandonment transition or, when no registry entry can be
+    /// recovered, a Session-side recorded unconfirmed abandonment
+    /// identifying the affected dispatch and stating that reclamation
+    /// was not confirmed. This is the *only* way a failed or
+    /// unresolved custody barrier releases without confirmed
+    /// reclamation; the returned report preserves the distinction from
+    /// successful reclamation. No automatic abandonment exists.
+    /// Returns `None` when no custody is held.
     pub fn abandon_custody(&mut self) -> Option<CustodyReport> {
-        if let Some((executor, custody_id)) = self.exec_custody.take() {
+        if let Some((executor, custody_id)) = self.exec_custody.clone() {
             let report = executor.abandon_custody(custody_id);
             match &report {
                 Some(r) if r.phase.releases_barrier() => {
                     executor.acknowledge_custody(custody_id);
+                    self.exec_custody = None;
                 }
-                Some(_) => {
+                _ => {
                     // The transition has not published a releasing
                     // phase yet (e.g. the lease was still with the
                     // supervisor): the barrier stays held and the
                     // recorded request takes effect at transfer.
-                    self.exec_custody = Some((executor, custody_id));
-                }
-                None => {
-                    self.exec_custody = Some((executor, custody_id));
                 }
             }
             return report;
         }
-        if let Some(unconfirmed) = self.exec_unconfirmed.take() {
-            let recovered = exec::recover_dispatch_custody(
+        if let Some(unconfirmed) = self.exec_unconfirmed.clone() {
+            if let Some(report) = exec::recover_dispatch_custody(
                 &unconfirmed.executor,
                 unconfirmed.dispatch_id,
-            );
-            if let Some(report) = recovered {
+            ) {
                 let result = unconfirmed.executor.abandon_custody(report.custody_id);
                 match &result {
                     Some(r) if r.phase.releases_barrier() => {
                         unconfirmed.executor.acknowledge_custody(report.custody_id);
+                        self.exec_unconfirmed = None;
                     }
-                    _ => {
+                    Some(_) => {
+                        self.exec_unconfirmed = None;
                         self.exec_custody =
                             Some((unconfirmed.executor.clone(), report.custody_id));
+                    }
+                    None => {
+                        // Keep the fail-closed unconfirmed barrier when
+                        // the executor could not record abandonment.
                     }
                 }
                 return result;
             }
-            self.exec_unconfirmed = Some(unconfirmed);
-            return None;
+            // No registry entry can be recovered. Record the explicit
+            // Session-side abandonment (identified by dispatch, stating
+            // reclamation was not confirmed) and only then release the
+            // barrier by consuming exec_unconfirmed.
+            let report = Self::unconfirmed_abandonment_report(&unconfirmed);
+            self.exec_unconfirmed = None;
+            return Some(report);
         }
-        self.custody.as_ref()?.abandon_custody()
+        let watch = self.custody.clone()?;
+        let report = watch.abandon_custody();
+        if let Some(report) = &report {
+            if report.phase.releases_barrier() {
+                self.refresh_custody_hold();
+            }
+        }
+        report
     }
 
     fn count_text_lines(text: &str) -> usize {
@@ -2646,7 +2757,7 @@ impl Session {
                                 "execution worker terminated unexpectedly".to_string(),
                             ),
                         );
-                        r.cleanup = CleanupStatus::Failed(CleanupFailure::new(
+                        r.cleanup = CleanupStatus::Failed(CleanupFailure::unattempted(
                             "execution worker terminated unexpectedly; custody preserved for registry observation",
                         ));
                         r
@@ -2683,14 +2794,28 @@ impl Session {
         }
         self.live_executor = None;
         if let Some(executor) = result_executor {
-            if result.custody_id.is_none() && result.cleanup != CleanupStatus::Complete {
-                if let Some(report) = exec::recover_dispatch_custody(&executor, dispatch_id) {
-                    result.custody_id = Some(report.custody_id);
-                } else {
-                    self.exec_unconfirmed = Some(UnconfirmedCustody {
-                        executor: executor.clone(),
-                        dispatch_id,
-                    });
+            if result.custody_id.is_none() {
+                if result.cleanup != CleanupStatus::Complete {
+                    if let Some(report) = exec::recover_dispatch_custody(&executor, dispatch_id) {
+                        result.custody_id = Some(report.custody_id);
+                    } else {
+                        self.exec_unconfirmed = Some(UnconfirmedCustody {
+                            executor: executor.clone(),
+                            dispatch_id,
+                            execution_id: exec_id,
+                            started: Instant::now(),
+                        });
+                    }
+                } else if let Some(report) =
+                    exec::recover_dispatch_custody(&executor, dispatch_id)
+                {
+                    // The holder consumed a clean result whose terminal
+                    // report was reclaimed inline; acknowledge it so
+                    // bounded retention cannot fill with observed
+                    // completions.
+                    if report.phase.releases_barrier() {
+                        executor.acknowledge_custody(report.custody_id);
+                    }
                 }
             }
             if let Some(custody_id) = result.custody_id {

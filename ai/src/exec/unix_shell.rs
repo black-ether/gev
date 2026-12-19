@@ -70,7 +70,7 @@ use std::time::{Duration, Instant};
 
 use super::collector::BoundedCollector;
 use super::unix::{
-    execute_process, execute_process_registered, transport_size_error, CustodyRegistry,
+    execute_process, execute_process_registered, test_seams, transport_size_error, CustodyRegistry,
     DrainReport, DrainStop, UnixProcessSpec,
 };
 use super::{
@@ -662,6 +662,8 @@ impl ShellExecutor for UnixShellExecutor {
                     }
                 };
                 if let Some(snapshot) = snapshot {
+                    test_seams::PROGRESS_SNAPSHOTS_PUBLISHED
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     if let Ok(mut slot) = cb_mailbox.try_lock() {
                         *slot = Some(snapshot);
                     }

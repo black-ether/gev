@@ -166,7 +166,7 @@ static SPAWN_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// (an unenumerable process group, a thread-spawn failure)
 /// that a test process cannot produce on demand.
 pub mod test_seams {
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     /// When set, process-group liveness enumeration fails with
     /// an error. Simulates an enumeration failure at settlement
@@ -205,6 +205,12 @@ pub mod test_seams {
     /// lease must be quarantined as a terminal failure and no hidden
     /// Drop cleanup or untracked thread may run.
     pub static FAIL_LEASE_TRANSFER: AtomicBool = AtomicBool::new(false);
+
+    /// Test-observable count of progress snapshots that passed the
+    /// executor's throttle decision and were published (or attempted)
+    /// to the bounded mailbox. Inert in production; lets tests assert
+    /// throttling without depending on mailbox coalescing timing.
+    pub static PROGRESS_SNAPSHOTS_PUBLISHED: AtomicUsize = AtomicUsize::new(0);
 }
 
 /// Marker bytes delivered to the output consumer by the
@@ -513,6 +519,7 @@ where
     let mut output = OutputReader {
         fd: Some(pipes.out_read),
         eof: false,
+        capture_failed: false,
         error: None,
         consumer: &mut on_output,
         drain_report: None,
@@ -635,6 +642,7 @@ where
             let mut discard_reader = OutputReader {
                 fd: None,
                 eof: true,
+                capture_failed: false,
                 error: None,
                 consumer: &mut discard,
                 drain_report: None,
@@ -705,11 +713,11 @@ where
 ///   `OwnedProcess` destructor: the source owner is marked
 ///   transferred (Drop becomes inert) and a fresh owner with
 ///   transfer-to-thread disabled moves into the registry. If
-///   the transfer itself fails (reclaimer gone), the entry is
-///   marked `Failed`, the token is published, and the source
-///   owner is left untouched so the accepted Drop backstop —
-///   not a hidden registry attempt — remains the fallback,
-///   exactly as documented for that fault.
+///   the transfer itself fails (reclaimer gone), the fresh lease
+///   is quarantined under registry ownership (inert on Drop, no
+///   hidden cleanup attempt and no untracked thread), the entry
+///   is marked `Failed`, and the token is published so explicit
+///   abandonment — not a destructor fallback — is the exit path.
 fn settle_reservation(
     reservation: CustodyReservation,
     owned: &mut OwnedProcess,
@@ -719,7 +727,7 @@ fn settle_reservation(
     if owned.reaped {
         owned.deposit = None;
         owned.transferred = true;
-        reservation.mark_reclaimed(true);
+        reservation.mark_reclaimed(owned.historical_error.clone());
         return None;
     }
     if owned.ownership_lost {
@@ -741,6 +749,7 @@ fn settle_reservation(
         transfer_allowed: false,
         leader_exit_known,
         deposit: None,
+        historical_error: owned.historical_error.clone(),
     };
     owned.deposit = None;
     match reservation.transfer(fresh, last_error, live_members) {
@@ -792,6 +801,10 @@ struct OwnedProcess {
     /// before explicit settlement deposits the lease in the registry
     /// quarantine instead of running the hidden Drop cleanup.
     deposit: Option<CustodyDeposit>,
+    /// Non-fatal errors observed during cleanup, preserved separately
+    /// from the final status when settlement is nevertheless confirmed
+    /// (the leader was reaped after the group was confirmed empty).
+    historical_error: Option<String>,
 }
 
 impl OwnedProcess {
@@ -808,6 +821,7 @@ impl OwnedProcess {
             transfer_allowed: true,
             leader_exit_known: false,
             deposit: None,
+            historical_error: None,
         }
     }
 
@@ -864,6 +878,7 @@ impl Drop for OwnedProcess {
                 transfer_allowed: false,
                 leader_exit_known: self.leader_exit_known,
                 deposit: None,
+                historical_error: self.historical_error.clone(),
             };
             let old = std::mem::replace(self, replacement);
             deposit.on_owned_drop(old);
@@ -907,6 +922,7 @@ impl OwnedProcess {
         let mut reader = OutputReader {
             fd: None,
             eof: true,
+            capture_failed: false,
             error: None,
             consumer: &mut discard,
             drain_report: None,
@@ -932,6 +948,7 @@ impl OwnedProcess {
             transfer_allowed: false,
             leader_exit_known: self.leader_exit_known,
             deposit: None,
+            historical_error: self.historical_error.clone(),
         };
         match spawner(custody) {
             Ok(_handle) => {
@@ -975,6 +992,7 @@ fn custody_thread_main(mut owned: OwnedProcess) {
     let mut reader = OutputReader {
         fd: None,
         eof: true,
+        capture_failed: false,
         error: None,
         consumer: &mut discard,
         drain_report: None,
@@ -1018,9 +1036,13 @@ fn custody_thread_main(mut owned: OwnedProcess) {
 //   lease is removed from the reclaimer's pending set, and transfer
 //   publishes `Cleaning` before waking the reclaimer, so a reclaimer
 //   terminal publication can never be overwritten.
-// - Terminal reports are retained until observed: barrier-holding
-//   failures are never evicted, and released entries are evicted
-//   under capacity pressure only after explicit acknowledgment.
+// - Terminal reports are retained until the holder acknowledges
+//   consuming them: producer-side completion (inline reclamation or
+//   abandonment) never marks recovery evidence holder-observed.
+//   Barrier-holding failures are never evicted, and released entries
+//   are evicted under capacity pressure only after explicit
+//   acknowledgment by the relevant holder (admission backpressure at
+//   `2 * capacity` preserves the bound when callers never acknowledge).
 // - No registry lock is held across I/O, waits, signals,
 //   cleanup or callbacks: entry state is locked only to read
 //   or publish fields.
@@ -1056,9 +1078,11 @@ struct EntryState {
     resources_not_reclaimed: bool,
     abandon_requested: bool,
     control: Option<ExecControl>,
-    /// Whether a session/host has observed this terminal report, so
-    /// its slot may be reclaimed under capacity pressure.
-    observed: bool,
+    /// Whether the relevant holder has acknowledged consuming this
+    /// terminal report, so its slot may be reclaimed under capacity
+    /// pressure. Set only by [`CustodyRegistry::acknowledge`], never
+    /// by producer-side completion.
+    holder_observed: bool,
 }
 
 impl EntryShared {
@@ -1076,7 +1100,7 @@ impl EntryShared {
                 resources_not_reclaimed: false,
                 abandon_requested: false,
                 control: Some(control),
-                observed: false,
+                holder_observed: false,
             })),
         }
     }
@@ -1280,8 +1304,10 @@ impl CustodyRegistry {
                     .to_string(),
             );
         }
-        // Evict only released, explicitly observed terminal reports so
-        // outstanding status and Session observation remain correct.
+        // Evict only released, explicitly holder-acknowledged terminal
+        // reports so outstanding status and Session observation remain
+        // correct. Unacknowledged reports stay bounded by pre-fork
+        // admission refusal at 2 * capacity.
         loop {
             if map.entries.len() < self.inner.capacity.saturating_mul(2) {
                 break;
@@ -1291,7 +1317,7 @@ impl CustodyRegistry {
                 .iter()
                 .filter_map(|(id, s)| {
                     let st = s.lock();
-                    if st.phase.releases_barrier() && st.observed {
+                    if st.phase.releases_barrier() && st.holder_observed {
                         Some((*id, st.started))
                     } else {
                         None
@@ -1388,7 +1414,11 @@ impl CustodyRegistry {
                 }
             }
         }
-        let until = Instant::now() + deadline;
+        // A very large deadline (for example Duration::MAX) cannot be
+        // added to an Instant: treat an unrepresentable deadline as no
+        // effective finite deadline rather than panicking after admission
+        // has already been closed.
+        let until = Instant::now().checked_add(deadline);
         loop {
             let outstanding = self.outstanding();
             if outstanding.is_empty() {
@@ -1401,11 +1431,17 @@ impl CustodyRegistry {
                 return ShutdownOutcome::Outstanding(outstanding);
             }
             let now = Instant::now();
-            if now >= until {
+            if until.is_some_and(|until| now >= until) {
                 return ShutdownOutcome::Outstanding(outstanding);
             }
-            let remaining = until.saturating_duration_since(now);
-            std::thread::sleep(Duration::from_millis(5).min(remaining));
+            let wait = match until {
+                Some(until) => {
+                    let remaining = until.saturating_duration_since(now);
+                    Duration::from_millis(5).min(remaining)
+                }
+                None => Duration::from_millis(5),
+            };
+            std::thread::sleep(wait);
         }
     }
 
@@ -1495,7 +1531,8 @@ impl CustodyRegistry {
         s.resources_not_reclaimed = true;
         s.abandon_requested = false;
         s.control = None;
-        s.observed = true;
+        // Holder observation is recorded only by acknowledge(); an
+        // abandonment is producer-side completion, not consumption.
         if s.last_error.is_none() {
             s.last_error = Some(if was_ownership_lost {
                 "leader ownership lost; custody abandoned, resources not reclaimed".to_string()
@@ -1508,11 +1545,12 @@ impl CustodyRegistry {
         Some(shared.report(id))
     }
 
-    /// Mark a terminal report observed so its slot may be reclaimed
-    /// under capacity pressure.
+    /// Mark a published terminal report holder-observed so its slot
+    /// may be reclaimed under capacity pressure. This is the only
+    /// transition that sets `holder_observed`.
     pub fn acknowledge(&self, id: CustodyId) {
         if let Some(shared) = self.map_lock().entries.get(&id).cloned() {
-            shared.lock().observed = true;
+            shared.lock().holder_observed = true;
         }
     }
 
@@ -1527,7 +1565,9 @@ impl CustodyRegistry {
                 s.leader_exit_known = true;
                 s.live_members = Some(0);
                 s.control = None;
-                s.observed = true;
+                if owned.historical_error.is_some() {
+                    s.last_error = owned.historical_error.clone();
+                }
             }
             return;
         }
@@ -1610,9 +1650,12 @@ impl CustodyReservation {
     }
 
     /// The leader was reaped after confirmed settlement: publish the
-    /// terminal `Reclaimed` report. `observed` is true when no token
-    /// was published to a caller (inline reclamation).
-    fn mark_reclaimed(&self, observed: bool) {
+    /// terminal `Reclaimed` report. Producer-side completion never
+    /// marks the report holder-observed; the holder must call
+    /// `acknowledge` after consuming the evidence. A non-fatal
+    /// historical cleanup error is preserved in `last_error` while the
+    /// final resource status remains `Reclaimed`.
+    fn mark_reclaimed(&self, historical_error: Option<String>) {
         self.settled.set(true);
         let mut s = self.shared.lock();
         s.phase = CustodyPhase::Reclaimed;
@@ -1620,7 +1663,9 @@ impl CustodyReservation {
         s.live_members = Some(0);
         s.control = None;
         s.abandon_requested = false;
-        s.observed |= observed;
+        if historical_error.is_some() {
+            s.last_error = historical_error;
+        }
     }
 
     /// Publish `OwnershipLost` with its actual exit-known fact.
@@ -1849,7 +1894,6 @@ fn reclaimer_main(rx: mpsc::Receiver<ReclaimMsg>, core: Arc<RegistryInner>) {
                         s.resources_not_reclaimed = true;
                         s.abandon_requested = false;
                         s.control = None;
-                        s.observed = true;
                         if s.last_error.is_none() {
                             s.last_error = Some(
                                 "custody abandoned after quarantined failure; resources not reclaimed"
@@ -1874,7 +1918,6 @@ fn reclaimer_main(rx: mpsc::Receiver<ReclaimMsg>, core: Arc<RegistryInner>) {
                         s.resources_not_reclaimed = true;
                         s.abandon_requested = false;
                         s.control = None;
-                        s.observed = true;
                         if s.last_error.is_none() {
                             s.last_error = Some(if was_ownership_lost {
                                 "leader ownership lost; custody abandoned, resources not reclaimed"
@@ -2019,6 +2062,7 @@ fn reclaim_attempt(lease: &mut PendingLease) -> ReclaimOutcome {
         let mut reader = OutputReader {
             fd: None,
             eof: true,
+            capture_failed: false,
             error: None,
             consumer: &mut discard,
             drain_report: None,
@@ -2035,6 +2079,9 @@ fn reclaim_attempt(lease: &mut PendingLease) -> ReclaimOutcome {
                 s.live_members = Some(0);
                 s.control = None;
                 s.abandon_requested = false;
+                if lease.owned.historical_error.is_some() {
+                    s.last_error = lease.owned.historical_error.clone();
+                }
                 ReclaimOutcome::Settled
             } else if lease.owned.ownership_lost {
                 s.phase = CustodyPhase::OwnershipLost;
@@ -2087,7 +2134,6 @@ fn reclaim_abandon(lease: &mut PendingLease) {
         s.resources_not_reclaimed = true;
         s.abandon_requested = false;
         s.control = None;
-        s.observed = true;
         if s.last_error.is_none() {
             s.last_error = Some(
                 "leader ownership lost; custody abandoned, resources not reclaimed".to_string(),
@@ -2102,7 +2148,6 @@ fn reclaim_abandon(lease: &mut PendingLease) {
     {
         let mut s = lease.shared.lock();
         s.abandon_requested = false;
-        s.observed = true;
         s.control = None;
         if reaped {
             // reclaim_attempt published Reclaimed truthfully.
@@ -2942,6 +2987,11 @@ impl DrainReport {
 struct OutputReader<'a, F: FnMut(&[u8])> {
     fd: Option<Fd>,
     eof: bool,
+    /// A read failure ended capture before (or during) the final drain.
+    /// Kept separate from `eof` and from the takeable `error` text so
+    /// reporting or taking the diagnostic never erases the terminal
+    /// capture state: final drain must report `ReadError`, never EOF.
+    capture_failed: bool,
     error: Option<String>,
     consumer: &'a mut F,
     /// Report of the most recent final drain, if one ran.
@@ -2973,6 +3023,7 @@ impl<'a, F: FnMut(&[u8])> OutputReader<'a, F> {
                 }
                 ReadOnce::Error(errno) => {
                     self.eof = true;
+                    self.capture_failed = true;
                     self.error = Some(format!("output pipe read failed: {}", errno_text(errno)));
                     break;
                 }
@@ -2987,6 +3038,16 @@ impl<'a, F: FnMut(&[u8])> OutputReader<'a, F> {
         // not the cleanup drain.
         if test_seams::PANIC_IN_FINAL_DRAIN.swap(false, Ordering::SeqCst) {
             (self.consumer)(FINAL_DRAIN_HOOK_MARKER);
+        }
+        if self.capture_failed {
+            self.drain_report = Some(DrainReport {
+                handed_to_consumer: 0,
+                discarded_observed: 0,
+                eof_reached: false,
+                stop: DrainStop::ReadError,
+                unobserved_remaining_possible: true,
+            });
+            return;
         }
         if self.eof {
             self.drain_report = Some(DrainReport::already_eof());
@@ -3037,8 +3098,9 @@ impl<'a, F: FnMut(&[u8])> OutputReader<'a, F> {
                         break 'outer;
                     }
                     ReadOnce::Error(_) => {
-                        self.eof = true;
+                        self.capture_failed = true;
                         report.stop = DrainStop::ReadError;
+                        report.unobserved_remaining_possible = true;
                         break 'outer;
                     }
                 }
@@ -3054,7 +3116,9 @@ impl<'a, F: FnMut(&[u8])> OutputReader<'a, F> {
             }
             let wait = (deadline - now).min(SUPERVISOR_POLL_SLICE);
             if poll_readable(Some(fd), None, wait).is_err() {
+                self.capture_failed = true;
                 report.stop = DrainStop::ReadError;
+                report.unobserved_remaining_possible = true;
                 break 'outer;
             }
         }
@@ -3329,11 +3393,13 @@ fn signal_with_confirmation(
 /// has been observed with `WNOWAIT`, its pid is explicitly excluded
 /// so the unreaped zombie leader is never mistaken for a live member.
 ///
-/// Fail-closed (SE2a.3-C1 B11): only disappearance during enumeration
-/// (`ENOENT`) is skippable. Any unreadable entry, unexpected read
-/// error or malformed `/proc/<pid>/stat` record returns an error so
-/// settlement treats the group as unresolved rather than falsely
-/// confirming it empty.
+/// Fail-closed (SE2a.3-C1 B11/N3): only established disappearance
+/// during enumeration (`ENOENT`/`ESRCH`) is skippable. Any unreadable
+/// entry, unexpected read error or malformed `/proc/<pid>/stat` record
+/// returns an error so settlement treats the group as unresolved
+/// rather than falsely confirming it empty. `/proc/<pid>/stat` is read
+/// and parsed as bytes: the process name (`comm`) is arbitrary bytes
+/// and is never required to be UTF-8.
 #[cfg(target_os = "linux")]
 fn group_live_members_in(
     proc_root: &std::path::Path,
@@ -3341,11 +3407,28 @@ fn group_live_members_in(
     exclude_leader: Option<i32>,
 ) -> Result<usize, String> {
     use std::io::ErrorKind;
+    fn is_disappearance(error: &std::io::Error) -> bool {
+        error.kind() == ErrorKind::NotFound
+            || matches!(
+                error.raw_os_error(),
+                Some(code) if code == libc::ENOENT || code == libc::ESRCH
+            )
+    }
+    fn parse_stat_i32(field: &[u8], what: &str) -> Result<i32, String> {
+        std::str::from_utf8(field)
+            .ok()
+            .and_then(|text| text.parse::<i32>().ok())
+            .ok_or_else(|| format!("malformed process stat: invalid {what}"))
+    }
     let entries = std::fs::read_dir(proc_root)
         .map_err(|e| format!("read process root failed: {e}"))?;
     let mut live = 0usize;
     for entry in entries {
-        let entry = entry.map_err(|e| format!("read process entry failed: {e}"))?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if is_disappearance(&error) => continue,
+            Err(error) => return Err(format!("read process entry failed: {error}")),
+        };
         let name = entry.file_name();
         let name_bytes = name.as_bytes();
         if name_bytes.is_empty() || !name_bytes.iter().all(|b| b.is_ascii_digit()) {
@@ -3359,37 +3442,34 @@ fn group_live_members_in(
             continue;
         }
         let path = entry.path().join("stat");
-        let stat = match std::fs::read_to_string(&path) {
+        let stat = match std::fs::read(&path) {
             Ok(stat) => stat,
-            Err(error)
-                if error.kind() == ErrorKind::NotFound
-                    || matches!(
-                        error.raw_os_error(),
-                        Some(code) if code == libc::ENOENT || code == libc::ESRCH
-                    ) =>
-            {
-                continue;
-            }
+            Err(error) if is_disappearance(&error) => continue,
             Err(error) => return Err(format!("read process stat failed: {error}")),
         };
-        let Some(close) = stat.rfind(')') else {
+        let Some(close) = stat.iter().rposition(|&byte| byte == b')') else {
             return Err("malformed process stat: missing command terminator".to_string());
         };
         let rest = &stat[close + 1..];
-        let mut fields = rest.split_whitespace();
+        let mut fields = rest
+            .split(|byte| byte.is_ascii_whitespace())
+            .filter(|field| !field.is_empty());
         let Some(state) = fields.next() else {
             return Err("malformed process stat: missing state".to_string());
         };
-        let _ppid = fields
+        if state.len() != 1 || !state[0].is_ascii() {
+            return Err("malformed process stat: invalid state".to_string());
+        }
+        let ppid = fields
             .next()
             .ok_or_else(|| "malformed process stat: missing parent".to_string())?;
-        let Some(pgrp) = fields.next() else {
-            return Err("malformed process stat: missing process group".to_string());
-        };
-        let pgrp = pgrp
-            .parse::<i32>()
-            .map_err(|_| "malformed process stat: invalid process group".to_string())?;
-        if pgrp == pgid && state != "Z" && state != "X" && state != "x" {
+        parse_stat_i32(ppid, "parent")?;
+        let pgrp = fields.next().ok_or_else(|| {
+            "malformed process stat: missing process group".to_string()
+        })?;
+        let pgrp = parse_stat_i32(pgrp, "process group")?;
+        let zombie = matches!(state, b"Z" | b"X" | b"x");
+        if pgrp == pgid && !zombie {
             live += 1;
         }
     }
@@ -3928,27 +4008,31 @@ fn cleanup_owned_with_budget<F: FnMut(&[u8])>(
                 true,
             );
         }
-        if let Some(reason) = error {
-            return (
-                cleanup_failure(
-                    reason,
-                    if owned.reaped {
-                        CustodyPhase::Failed
-                    } else {
-                        CustodyPhase::Unresolved
-                    },
-                    owned.leader_exit_known,
-                    last_members,
-                ),
-                true,
-            );
-        }
         if owned.reaped {
             // The group was confirmed empty and the leader is reaped:
             // `Complete`. `SurvivorsPossible` is never produced here
             // any more (SE2a.3): it is reserved for a group confirmed
             // empty where escapees outside it cannot be excluded.
+            // Earlier transient cleanup errors (for example an
+            // enumeration glitch while the group settled) are
+            // historical information, not a claim that resources
+            // remain unreclaimed: preserve them separately on the
+            // owner so the custody report can carry them while the
+            // final resource status is truthful.
+            if error.is_some() {
+                owned.historical_error = error;
+            }
             (CleanupStatus::Complete, true)
+        } else if let Some(reason) = error {
+            return (
+                cleanup_failure(
+                    reason,
+                    CustodyPhase::Unresolved,
+                    owned.leader_exit_known,
+                    last_members,
+                ),
+                true,
+            );
         } else {
             (
                 cleanup_failure(
@@ -4010,6 +4094,7 @@ mod tests {
         let mut reader = OutputReader {
             fd: Some(read),
             eof: false,
+            capture_failed: false,
             error: None,
             consumer: &mut consumer,
             drain_report: None,
@@ -4120,6 +4205,42 @@ mod tests {
         assert!(!report.eof_reached);
         assert!(report.unobserved_remaining_possible);
         assert!(!report.is_complete());
+    }
+
+    #[test]
+    fn read_error_before_final_drain_is_not_reported_as_eof() {
+        let _g = drain_serial();
+        // Deterministic error-before-final-drain staging: a directory
+        // descriptor fails read() with EISDIR during a bounded drain.
+        // Taking/reporting the diagnostic must not erase the terminal
+        // capture state, so the later final drain reports ReadError
+        // (incomplete, lower-bound accounting), never Eof/complete.
+        let raw = unsafe {
+            libc::open(c"/tmp".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC)
+        };
+        assert!(raw >= 0, "open /tmp");
+        let mut got: Vec<u8> = Vec::new();
+        let mut consumer = |chunk: &[u8]| got.extend_from_slice(chunk);
+        let mut reader = OutputReader {
+            fd: Some(Fd(raw)),
+            eof: false,
+            capture_failed: false,
+            error: None,
+            consumer: &mut consumer,
+            drain_report: None,
+        };
+        reader.drain_bounded();
+        assert!(reader.take_error().is_some(), "initial read error reported once");
+        assert!(reader.take_error().is_none(), "diagnostic was consumed");
+        reader.final_drain();
+        let report = reader.drain_report.expect("final drain report");
+        assert!(got.is_empty());
+        assert_eq!(report.stop, DrainStop::ReadError, "{report:?}");
+        assert!(!report.eof_reached, "{report:?}");
+        assert_eq!(report.handed_to_consumer, 0);
+        assert_eq!(report.discarded_observed, 0);
+        assert!(report.unobserved_remaining_possible, "{report:?}");
+        assert!(!report.is_complete(), "{report:?}");
     }
 
     fn write_bytes(fd: &Fd, bytes: &[u8]) {
@@ -4719,8 +4840,8 @@ mod tests {
         assert_eq!(group_live_members_in(root, 4242, None).unwrap(), 0);
         // A malformed stat record fails closed rather than being
         // silently counted as zero live members.
-        std::fs::create_dir(root.join("4243")).unwrap();
-        std::fs::write(root.join("4243/stat"), "malformed").unwrap();
+        std::fs::create_dir(root.join("4244")).unwrap();
+        std::fs::write(root.join("4244/stat"), "malformed").unwrap();
         assert!(group_live_members_in(root, 4242, None).is_err());
         // A non-ENOENT read error (here a directory where stat is
         // expected) also fails closed.
@@ -4742,6 +4863,53 @@ mod tests {
             group_live_members_in(dir3.path(), 777, Some(777)).unwrap(),
             0
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn group_enumeration_parses_stat_bytes_with_arbitrary_comm_bytes() {
+        // N3: /proc/<pid>/stat is parsed as bytes; a non-UTF-8
+        // process name (including embedded whitespace/parentheses)
+        // neither poisons enumeration nor changes field positions
+        // after the last `)`.
+        let dir = crate::temp::TestDir::new("se2a3-proc-enum-bytes");
+        let root = dir.path();
+        std::fs::create_dir(root.join("888")).unwrap();
+        std::fs::write(
+            root.join("888/stat"),
+            b"888 (\xff\xfe\xfd) S 1 888 888 0 0 0".as_slice(),
+        )
+        .unwrap();
+        assert_eq!(group_live_members_in(root, 888, None).unwrap(), 1);
+        assert_eq!(
+            group_live_members_in(root, 888, Some(888)).unwrap(),
+            0
+        );
+        // A comm containing an inner `)` is legal; fields are taken
+        // after the last `)`.
+        std::fs::create_dir(root.join("889")).unwrap();
+        std::fs::write(
+            root.join("889/stat"),
+            b"889 (a)\xff) S 1 889 889 0 0 0".as_slice(),
+        )
+        .unwrap();
+        assert_eq!(group_live_members_in(root, 889, None).unwrap(), 1);
+        // A zombie member is not counted even with non-UTF-8 comm.
+        std::fs::create_dir(root.join("890")).unwrap();
+        std::fs::write(
+            root.join("890/stat"),
+            b"890 (\xff) Z 1 890 890 0 0 0".as_slice(),
+        )
+        .unwrap();
+        assert_eq!(group_live_members_in(root, 890, None).unwrap(), 0);
+        // Required numeric fields are still validated (fail-closed).
+        std::fs::create_dir(root.join("891")).unwrap();
+        std::fs::write(
+            root.join("891/stat"),
+            b"891 (\xff) S not-a-pid 891 891".as_slice(),
+        )
+        .unwrap();
+        assert!(group_live_members_in(root, 891, None).is_err());
     }
 
     #[test]

@@ -492,7 +492,17 @@ fn foreign_reap_is_ownership_loss_and_stops_signalling() {
     let custody_id = result.custody_id.expect("ownership-loss custody token");
     let report = executor.custody_status(custody_id).expect("queryable");
     assert_eq!(report.phase, CustodyPhase::OwnershipLost, "{report:?}");
-    assert!(!report.leader_exit_known || report.leader_exit_known, "structured report");
+    assert!(
+        !report.resources_not_reclaimed,
+        "ownership loss is not an abandonment record: {report:?}"
+    );
+    assert!(
+        report
+            .last_error
+            .as_deref()
+            .is_some_and(|reason| reason.to_ascii_lowercase().contains("ownership")),
+        "structured ownership-loss detail required: {report:?}"
+    );
     // The member was NEVER signalled after ownership loss: it
     // is still alive. (Had cleanup signalled the group, the
     // sleep would be dead.)
@@ -1399,23 +1409,51 @@ fn terminal_report_retained_until_acknowledged_and_evicts_only_after() {
     assert_eq!(reclaimed.phase, CustodyPhase::Reclaimed);
     assert!(executor.custody_status(first_id).is_some());
 
-    let second = run(&executor, &request(905, "exit 0", &cwd, base_env()));
+    let second_req = request(905, "exit 0", &cwd, base_env());
+    let second = run(&executor, &second_req);
     assert!(matches!(second.outcome, ExecOutcome::Exited(0)), "{second:?}");
-    let third = run(&executor, &request(906, "exit 0", &cwd, base_env()));
-    assert!(matches!(third.outcome, ExecOutcome::Exited(0)), "{third:?}");
-    assert!(
-        executor.custody_status(first_id).is_some(),
-        "unobserved terminal report must survive capacity pressure"
+    let second_id = executor
+        .custody_status_for_dispatch(second_req.dispatch_id)
+        .expect("inline terminal report retained")
+        .custody_id;
+    assert_ne!(first_id, second_id);
+    // Both reports are released but not holder-acknowledged: the
+    // bounded retention cap refuses the next dispatch pre-fork rather
+    // than evicting evidence (admission backpressure).
+    let marker = dir.path().join("backpressure-must-not-run");
+    let third = run(
+        &executor,
+        &request(
+            906,
+            &format!("touch {}", marker.display()),
+            &cwd,
+            base_env(),
+        ),
     );
-    // Explicit acknowledgment permits reclamation of the slot under a
-    // subsequent capacity-pressure eviction.
-    executor.acknowledge_custody(first_id);
+    assert!(matches!(third.outcome, ExecOutcome::SpawnFailed(_)), "{third:?}");
+    assert!(!marker.exists(), "refused dispatch must not fork");
+    assert!(executor.custody_status(first_id).is_some());
+    assert!(executor.custody_status(second_id).is_some());
+    // Acknowledging only the second report permits only that slot to be
+    // evicted under capacity pressure; the unacknowledged first report
+    // survives.
+    executor.acknowledge_custody(second_id);
     let fourth = run(&executor, &request(907, "exit 0", &cwd, base_env()));
     assert!(matches!(fourth.outcome, ExecOutcome::Exited(0)), "{fourth:?}");
     assert!(
-        executor.custody_status(first_id).is_none(),
+        executor.custody_status(first_id).is_some(),
+        "unacknowledged terminal report must survive capacity pressure"
+    );
+    assert!(
+        executor.custody_status(second_id).is_none(),
         "acknowledged released terminal report may be evicted under pressure"
     );
+    // Acknowledging the first report permits its eviction on the next
+    // admission.
+    executor.acknowledge_custody(first_id);
+    let fifth = run(&executor, &request(908, "exit 0", &cwd, base_env()));
+    assert!(matches!(fifth.outcome, ExecOutcome::Exited(0)), "{fifth:?}");
+    assert!(executor.custody_status(first_id).is_none());
 }
 
 #[test]
@@ -2029,8 +2067,10 @@ fn snapshot_emission_is_throttled() {
     let cwd = std::fs::canonicalize(dir.path()).unwrap();
     let executor = Arc::new(UnixShellExecutor::new());
 
-    // Burst: many chunks in one short burst produce at most the first
-    // 4 KiB-threshold snapshot (never one snapshot per read chunk).
+    // Burst: count throttle decisions directly (not just coalesced
+    // mailbox observations) so an unthrottled implementation cannot
+    // pass by overwriting the single-slot mailbox between polls.
+    test_seams::PROGRESS_SNAPSHOTS_PUBLISHED.store(0, std::sync::atomic::Ordering::SeqCst);
     let req_burst = request(910, "printf '%*s' 200000 '' | tr ' ' x", &cwd, base_env());
     let dispatch_burst = req_burst.dispatch_id;
     let runner = {
@@ -2058,9 +2098,16 @@ fn snapshot_emission_is_throttled() {
     if let Some(first) = burst_snaps.first() {
         assert!(first.observed_bytes >= 4096, "{first:?}");
     }
+    let burst_published =
+        test_seams::PROGRESS_SNAPSHOTS_PUBLISHED.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        (1..=4).contains(&burst_published),
+        "200000-byte burst must publish only throttled snapshots, got {burst_published}"
+    );
 
     // Two bursts separated by >100 ms: a first snapshot at >=4 KiB and a
     // second after the interval with >=4 KiB new output.
+    test_seams::PROGRESS_SNAPSHOTS_PUBLISHED.store(0, std::sync::atomic::Ordering::SeqCst);
     let req_paced = request(
         911,
         "printf '%*s' 4096 '' | tr ' ' x; sleep 0.3; printf '%*s' 4096 '' | tr ' ' y; sleep 0.3",
@@ -2094,6 +2141,12 @@ fn snapshot_emission_is_throttled() {
         paced.last().is_some_and(|s| s.text.contains('y')),
         "later snapshot sees new output"
     );
+    let paced_published =
+        test_seams::PROGRESS_SNAPSHOTS_PUBLISHED.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        (2..=3).contains(&paced_published),
+        "paced 4 KiB bursts publish one snapshot per interval, got {paced_published}"
+    );
 }
 
 #[test]
@@ -2102,18 +2155,34 @@ fn failed_cleanup_is_structured_attempt_counted_and_pid_free() {
     let dir = gev_ai::temp::TestDir::new("c1-structured-failure");
     let cwd = std::fs::canonicalize(dir.path()).unwrap();
     let executor = UnixShellExecutor::new();
+    let pid_file = dir.path().join("leader.pid");
+    let command = format!("printf '%s' $$ > {}; exit 0", pid_file.display());
     let seam = SeamGuard::enumeration_failure();
-    let result = run(&executor, &request(912, "exit 0", &cwd, base_env()));
+    let result = run(&executor, &request(912, &command, &cwd, base_env()));
     let failure = result
         .cleanup
         .failure()
         .expect("structured CleanupFailure payload");
+    let leader_pid = std::fs::read_to_string(&pid_file)
+        .expect("leader pid marker")
+        .trim()
+        .to_string();
     assert_eq!(failure.phase, CustodyPhase::Unresolved, "{failure:?}");
     assert!(failure.leader_exit_known, "exit was observed before cleanup: {failure:?}");
     assert_eq!(failure.live_members, None, "enumeration failed: {failure:?}");
-    assert!(failure.attempts >= 1, "{failure:?}");
+    assert_eq!(failure.attempts, 1, "one inline cleanup attempt: {failure:?}");
     assert!(failure.resources_not_reclaimed, "{failure:?}");
-    assert!(!failure.reason.to_ascii_lowercase().contains("pid "), "{}", failure.reason);
+    assert!(
+        !failure.reason.contains(&leader_pid),
+        "failure reason must not contain the OS pid {leader_pid}: {}",
+        failure.reason
+    );
+    let lower = failure.reason.to_ascii_lowercase();
+    assert!(
+        !lower.contains("pid ") && !lower.contains("pid=") && !lower.contains("pid:"),
+        "failure reason must stay PID-free: {}",
+        failure.reason
+    );
     let custody_id = result.custody_id.expect("custody token");
     let report = wait_phase(
         &executor,
@@ -2366,5 +2435,571 @@ fn attach_operations_refuse_while_active_or_custody_held() {
     let report = session2.abandon_custody().expect("abandonment report");
     assert_eq!(report.phase, CustodyPhase::Abandoned);
     assert!(session2.attach_executor(Arc::new(MockExecutor::new())).is_ok());
+}
+
+// =====================================================================
+// SE2a.3-C2 targeted corrections (Hana P1-P7, associated fixes)
+
+#[test]
+fn watch_ack_then_evict_does_not_resurrect_session_barrier() {
+    // Converted P1 at capacity 1: a released custody watch whose
+    // acknowledged report is later evicted must stay released.
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c2-p1-watch-evict");
+    let marker = dir.path().join("started");
+    let command = format!("touch {}; sleep 0.5; exit 0", marker.display());
+    let stub = start_stub(vec![
+        shell_reply(&command),
+        sse_reply("final answer"),
+        sse_reply("later"),
+    ]);
+    let cfg = stub_config(&dir, &stub);
+    let executor = Arc::new(UnixShellExecutor::with_registry(
+        gev_ai::exec::unix::CustodyRegistry::with_capacity(1),
+    ));
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_exec_scope(stub_scope(&dir)).expect("scope");
+    session.attach_executor(executor.clone()).expect("executor");
+    let doc = StubDoc;
+    let seam = SeamGuard::enumeration_failure();
+    assert!(matches!(
+        send_question(&mut session, &cfg, "run it"),
+        SendOutcome::Dispatched
+    ));
+    let outcomes = drive_until(&mut session, &doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::ApprovalRequested { .. }))
+    });
+    let id = outcomes
+        .iter()
+        .find_map(|o| match o {
+            Outcome::ApprovalRequested { execution_id, .. } => Some(*execution_id),
+            _ => None,
+        })
+        .expect("approval");
+    assert!(session.approve(id));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "command never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    session.reset();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let report = loop {
+        let _ = session.poll(&doc);
+        if let Some(report) = session.custody_status() {
+            break report;
+        }
+        assert!(Instant::now() < deadline, "transferred custody never observable");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(!report.phase.releases_barrier(), "{report:?}");
+    let abandoned = session.abandon_custody().expect("abandon report");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned, "{abandoned:?}");
+    assert!(abandoned.resources_not_reclaimed, "{abandoned:?}");
+    let abandoned_id = abandoned.custody_id;
+    seam.off();
+    // First consultation after abandonment acknowledges the released
+    // report via the watch and releases the Session barrier.
+    let next = send_question(&mut session, &cfg, "again");
+    assert!(matches!(next, SendOutcome::Dispatched), "{next:?}");
+    drive_until(&mut session, &doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::TurnEnded))
+    });
+    // Capacity pressure: filler dispatches evict the acknowledged
+    // abandoned report; unacknowledged fillers then hit pre-fork
+    // admission backpressure (bounded retention).
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let mut refused = 0usize;
+    for i in 0..4u64 {
+        let r = run(&executor, &request(100 + i, "exit 0", &cwd, base_env()));
+        if matches!(r.outcome, ExecOutcome::SpawnFailed(_)) {
+            refused += 1;
+        }
+    }
+    assert!(
+        refused >= 1,
+        "unacknowledged filler reports must hit bounded admission backpressure"
+    );
+    assert!(executor.custody_status(abandoned_id).is_none());
+    assert!(session.custody_status().is_none());
+    assert!(session.abandon_custody().is_none());
+    let later = send_question(&mut session, &cfg, "later");
+    assert!(
+        matches!(later, SendOutcome::Dispatched),
+        "barrier resurrected after ack+evict: {later:?}"
+    );
+    drive_until(&mut session, &doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::TurnEnded))
+    });
+}
+
+#[test]
+fn abandoned_report_retained_until_holder_acknowledges() {
+    // Converted P6 at capacity 1: producer-side abandonment does not
+    // mark the recovery report holder-observed.
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c2-p6-abandon-retain");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = UnixShellExecutor::with_registry(
+        gev_ai::exec::unix::CustodyRegistry::with_capacity(1),
+    );
+    let seam = SeamGuard::enumeration_failure();
+    let result = run(&executor, &request(203, "exit 0", &cwd, base_env()));
+    let id = result.custody_id.expect("token");
+    let abandoned = executor.abandon_custody(id).expect("abandon");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+    assert!(abandoned.resources_not_reclaimed);
+    seam.off();
+    let mut refused = 0usize;
+    for i in 0..4u64 {
+        let r = run(&executor, &request(210 + i, "exit 0", &cwd, base_env()));
+        if matches!(r.outcome, ExecOutcome::SpawnFailed(_)) {
+            refused += 1;
+        }
+    }
+    assert!(
+        refused >= 1,
+        "unacknowledged abandoned report must apply admission backpressure"
+    );
+    assert!(
+        executor.custody_status(id).is_some(),
+        "abandoned report evicted before holder observation/ack"
+    );
+    // Explicit acknowledgment permits its slot to be evicted later.
+    executor.acknowledge_custody(id);
+    let _ = run(&executor, &request(220, "exit 0", &cwd, base_env()));
+    assert!(executor.custody_status(id).is_none());
+}
+
+#[test]
+fn panic_after_reclaimed_recovery_evidence_retained_until_ack() {
+    // Converted P7 at capacity 1: inline reclamation does not mark the
+    // recovery-bearing report holder-observed.
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c2-p7-panic-reclaimed");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = Arc::new(UnixShellExecutor::with_registry(
+        gev_ai::exec::unix::CustodyRegistry::with_capacity(1),
+    ));
+    let seam = SeamGuard::panic_in_supervisor();
+    let req = request(221, "exit 0", &cwd, base_env());
+    let dispatch = req.dispatch_id;
+    let ex = executor.clone();
+    let joined = std::thread::spawn(move || {
+        ex.execute(req, ExecControl::new(), Arc::new(NullSink))
+    })
+    .join();
+    drop(seam);
+    assert!(joined.is_err(), "injected supervisor panic propagated");
+    let report = executor
+        .custody_status_for_dispatch(dispatch)
+        .expect("reclaimed recovery report retained");
+    assert_eq!(report.phase, CustodyPhase::Reclaimed, "{report:?}");
+    assert!(!report.resources_not_reclaimed, "{report:?}");
+    let report_id = report.custody_id;
+    let mut refused = 0usize;
+    for i in 0..4u64 {
+        let r = run(&executor, &request(230 + i, "exit 0", &cwd, base_env()));
+        if matches!(r.outcome, ExecOutcome::SpawnFailed(_)) {
+            refused += 1;
+        }
+    }
+    assert!(
+        refused >= 1,
+        "unobserved recovery evidence must apply admission backpressure"
+    );
+    assert!(
+        executor.custody_status_for_dispatch(dispatch).is_some(),
+        "recovery evidence evicted before Session could observe it"
+    );
+    executor.acknowledge_custody(report_id);
+    let _ = run(&executor, &request(240, "exit 0", &cwd, base_env()));
+    assert!(executor.custody_status_for_dispatch(dispatch).is_none());
+}
+
+#[test]
+fn transient_enumeration_failure_settles_reclaimed_with_historical_error() {
+    // Converted P4: once group settlement and leader reap are
+    // confirmed, the final resource status is Complete/Reclaimed and
+    // the transient error is kept only as historical detail.
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c2-p4-transient");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = UnixShellExecutor::new();
+    let seam = SeamGuard::enumeration_failure();
+    let disarmer = std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(300));
+        test_seams::FAIL_GROUP_ENUMERATION.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+    let req = request(202, "(trap '' TERM; exec sleep 30) & exit 0", &cwd, base_env());
+    let dispatch = req.dispatch_id;
+    let result = run(&executor, &req);
+    let _ = disarmer.join();
+    seam.off();
+    assert!(matches!(result.outcome, ExecOutcome::Exited(0)), "{result:?}");
+    assert_eq!(
+        result.cleanup,
+        CleanupStatus::Complete,
+        "confirmed settlement must not be reported unreclaimed: {result:?}"
+    );
+    assert!(result.custody_id.is_none());
+    let report = executor
+        .custody_status_for_dispatch(dispatch)
+        .expect("terminal report retained");
+    assert_eq!(report.phase, CustodyPhase::Reclaimed, "{report:?}");
+    assert!(!report.resources_not_reclaimed, "{report:?}");
+    assert_eq!(report.attempts, 1, "{report:?}");
+    assert!(
+        report
+            .last_error
+            .as_deref()
+            .is_some_and(|reason| reason.contains("liveness check failed")),
+        "historical transient error preserved separately: {report:?}"
+    );
+    executor.acknowledge_custody(report.custody_id);
+}
+
+#[test]
+fn shutdown_huge_deadline_does_not_overflow_or_panic() {
+    // Converted P5: an unrepresentable deadline must not panic after
+    // admission closed.
+    let _g = serial();
+    let executor = UnixShellExecutor::new();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        executor.shutdown(Duration::MAX)
+    }));
+    match outcome {
+        Ok(ShutdownOutcome::Drained) => {}
+        other => panic!("shutdown(Duration::MAX) must not panic: {other:?}"),
+    }
+}
+
+struct PanicBeforeRegistration {
+    dispatch: Arc<Mutex<Option<DispatchId>>>,
+    entered: Arc<std::sync::atomic::AtomicBool>,
+    release: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl ShellExecutor for PanicBeforeRegistration {
+    fn execute(
+        &self,
+        req: PreparedExecRequest,
+        _control: ExecControl,
+        _sink: Arc<dyn ExecutionSink>,
+    ) -> ExecResult {
+        *self.dispatch.lock().unwrap_or_else(|e| e.into_inner()) = Some(req.dispatch_id);
+        self.entered
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(release) = &self.release {
+            while !release.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        panic!("injected panic before registration/fork");
+    }
+    fn custody_status(&self, _id: CustodyId) -> Option<CustodyReport> {
+        None
+    }
+    fn outstanding_custody(&self) -> Vec<CustodyReport> {
+        Vec::new()
+    }
+    fn shutdown(&self, _deadline: Duration) -> ShutdownOutcome {
+        ShutdownOutcome::Drained
+    }
+    fn abandon_custody(&self, _id: CustodyId) -> Option<CustodyReport> {
+        None
+    }
+}
+
+#[test]
+fn panic_before_registration_has_recorded_session_abandonment_and_shutdown() {
+    // Converted P2: panic before registration preserves the fail-closed
+    // barrier, reports Session-wide shutdown outstanding, and records an
+    // explicit Session-side abandonment identifying the dispatch.
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c2-p2-panic-pre");
+    let stub = start_stub(vec![
+        shell_reply("exit 0"),
+        sse_reply("first answer"),
+        sse_reply("second answer"),
+    ]);
+    let cfg = stub_config(&dir, &stub);
+    let dispatch = Arc::new(Mutex::new(None));
+    let wrapper: Arc<dyn ShellExecutor> = Arc::new(PanicBeforeRegistration {
+        dispatch: dispatch.clone(),
+        entered: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        release: None,
+    });
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_exec_scope(stub_scope(&dir)).expect("scope");
+    session.attach_executor(wrapper).expect("executor");
+    let doc = StubDoc;
+    run_one_shell_turn(&mut session, &cfg, &doc, "run it");
+    let affected = dispatch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .expect("dispatch recorded before panic");
+    match send_question(&mut session, &cfg, "again") {
+        SendOutcome::Refused(Refusal::ExecutionActive) => {}
+        other => panic!("unconfirmed custody must stay fail-closed before abandonment: {other:?}"),
+    }
+    let status = session.custody_status().expect("unconfirmed status visible");
+    assert_eq!(status.dispatch_id, affected, "{status:?}");
+    assert_eq!(status.phase, CustodyPhase::Failed, "{status:?}");
+    assert!(!status.phase.releases_barrier(), "{status:?}");
+    assert!(
+        status
+            .last_error
+            .as_deref()
+            .is_some_and(|reason| reason.contains("does not prove")),
+        "absence of registry entry must not prove absence of process: {status:?}"
+    );
+    assert!(session
+        .outstanding_custody()
+        .iter()
+        .any(|r| r.dispatch_id == affected));
+    match session.shutdown_executor(Duration::from_secs(2)) {
+        Some(ShutdownOutcome::Outstanding(reports)) => assert!(
+            reports.iter().any(|r| r.dispatch_id == affected),
+            "Session-wide shutdown must report unconfirmed barrier: {reports:?}"
+        ),
+        other => panic!("Session shutdown must not claim Drained while unconfirmed: {other:?}"),
+    }
+    let abandoned = session.abandon_custody().expect("recorded abandonment");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned, "{abandoned:?}");
+    assert_eq!(abandoned.dispatch_id, affected, "{abandoned:?}");
+    assert!(abandoned.resources_not_reclaimed, "{abandoned:?}");
+    assert!(
+        abandoned
+            .last_error
+            .as_deref()
+            .is_some_and(|reason| reason.contains("not confirmed")),
+        "abandonment must record unconfirmed reclamation: {abandoned:?}"
+    );
+    assert!(session.abandon_custody().is_none(), "repeated abandonment is a no-op");
+    assert!(
+        matches!(
+            session.shutdown_executor(Duration::from_secs(2)),
+            Some(ShutdownOutcome::Drained)
+        ),
+        "after recorded abandonment no Session barrier remains"
+    );
+    let next = send_question(&mut session, &cfg, "again");
+    assert!(matches!(next, SendOutcome::Dispatched), "{next:?}");
+    drive_until(&mut session, &doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::TurnEnded))
+    });
+}
+
+#[test]
+fn reset_panic_before_registration_is_abandonable() {
+    // Reset during a pre-registration panic transfers an unconfirmed
+    // watch: fail-closed until explicit recorded abandonment.
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c2-reset-unconfirmed");
+    let stub = start_stub(vec![
+        shell_reply("exit 0"),
+        sse_reply("after reset"),
+    ]);
+    let cfg = stub_config(&dir, &stub);
+    let dispatch = Arc::new(Mutex::new(None));
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wrapper: Arc<dyn ShellExecutor> = Arc::new(PanicBeforeRegistration {
+        dispatch: dispatch.clone(),
+        entered: entered.clone(),
+        release: Some(release.clone()),
+    });
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_exec_scope(stub_scope(&dir)).expect("scope");
+    session.attach_executor(wrapper).expect("executor");
+    let doc = StubDoc;
+    assert!(matches!(
+        send_question(&mut session, &cfg, "run it"),
+        SendOutcome::Dispatched
+    ));
+    let outcomes = drive_until(&mut session, &doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::ApprovalRequested { .. }))
+    });
+    let id = outcomes
+        .iter()
+        .find_map(|o| match o {
+            Outcome::ApprovalRequested { execution_id, .. } => Some(*execution_id),
+            _ => None,
+        })
+        .expect("approval");
+    assert!(session.approve(id));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !entered.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "wrapper never entered execute");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Transfer the live execution to custody while the wrapper is still
+    // inside execute; then let the pre-registration panic happen.
+    session.reset();
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
+    let affected = dispatch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .expect("dispatch recorded before panic");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let report = loop {
+        let _ = session.poll(&doc);
+        if let Some(report) = session.custody_status() {
+            break report;
+        }
+        assert!(Instant::now() < deadline, "transferred unconfirmed custody never visible");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(report.dispatch_id, affected, "{report:?}");
+    assert_eq!(report.phase, CustodyPhase::Failed, "{report:?}");
+    match session.shutdown_executor(Duration::from_secs(1)) {
+        Some(ShutdownOutcome::Outstanding(reports)) => assert!(
+            reports.iter().any(|r| r.dispatch_id == affected),
+            "{reports:?}"
+        ),
+        other => panic!("reset unconfirmed barrier must be Outstanding: {other:?}"),
+    }
+    let abandoned = session.abandon_custody().expect("recorded abandonment");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned, "{abandoned:?}");
+    assert_eq!(abandoned.dispatch_id, affected, "{abandoned:?}");
+    assert!(abandoned.resources_not_reclaimed, "{abandoned:?}");
+    let next = send_question(&mut session, &cfg, "again");
+    assert!(matches!(next, SendOutcome::Dispatched), "{next:?}");
+    drive_until(&mut session, &doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::TurnEnded))
+    });
+}
+
+#[test]
+fn session_abandon_after_registration_panic_records_registry_abandonment() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c2-panic-after-reg");
+    let stub = start_stub(vec![
+        shell_reply("exit 0"),
+        sse_reply("first answer"),
+        sse_reply("second answer"),
+    ]);
+    let cfg = stub_config(&dir, &stub);
+    let inner = Arc::new(UnixShellExecutor::new());
+    let wrapper: Arc<dyn ShellExecutor> = Arc::new(PanicAfterReal { inner });
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_exec_scope(stub_scope(&dir)).expect("scope");
+    session.attach_executor(wrapper).expect("wrapper");
+    let doc = StubDoc;
+    let seam = SeamGuard::enumeration_failure();
+    run_one_shell_turn(&mut session, &cfg, &doc, "run it");
+    let report = session.custody_status().expect("recovered registry report");
+    assert_ne!(report.custody_id, CustodyId(0), "{report:?}");
+    assert!(!report.phase.releases_barrier(), "{report:?}");
+    let abandoned = session.abandon_custody().expect("registry abandonment");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned, "{abandoned:?}");
+    assert_eq!(abandoned.dispatch_id, report.dispatch_id, "{abandoned:?}");
+    assert!(abandoned.resources_not_reclaimed, "{abandoned:?}");
+    assert!(session.abandon_custody().is_none(), "repeated abandonment is a no-op");
+    let next = send_question(&mut session, &cfg, "again");
+    assert!(matches!(next, SendOutcome::Dispatched), "{next:?}");
+    drive_until(&mut session, &doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::TurnEnded))
+    });
+    seam.off();
+}
+
+#[test]
+fn attach_logger_refreshes_settled_custody_before_refusal() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c2-logger-refresh");
+    let stub = start_stub(vec![
+        shell_reply("echo hi"),
+        sse_reply("answer"),
+    ]);
+    let cfg = stub_config(&dir, &stub);
+    let mock = Arc::new(MockExecutor::new());
+    mock.script_result(ExecResult::new(ExecutionId(0), ExecOutcome::Exited(0)));
+    mock.mint_custody_in_phase(CustodyPhase::Failed);
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_exec_scope(stub_scope(&dir)).expect("scope");
+    session.attach_executor(mock.clone()).expect("mock");
+    let doc = StubDoc;
+    run_one_shell_turn(&mut session, &cfg, &doc, "run it");
+    let custody_id = mock.last_custody_id().expect("custody minted");
+    assert!(matches!(
+        session.attach_logger({
+            let base = dir.path().join("logs");
+            std::fs::create_dir_all(&base).unwrap();
+            gev_ai::ailog::AiLogger::create(&base).expect("logger")
+        }),
+        Err(LoggerAttachRefusal::CustodyOutstanding)
+    ));
+    mock.set_custody_phase(custody_id, CustodyPhase::Reclaimed);
+    let base = dir.path().join("logs-ok");
+    std::fs::create_dir_all(&base).unwrap();
+    let logger = gev_ai::ailog::AiLogger::create(&base).expect("logger");
+    assert!(
+        session.attach_logger(logger).is_ok(),
+        "logger attach must refresh custody state before refusal"
+    );
+}
+
+#[test]
+fn transferred_custody_settlement_clears_stale_executor_references() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c2-stale-executor");
+    let marker = dir.path().join("started");
+    let command = format!("touch {}; sleep 0.2; exit 0", marker.display());
+    let stub = start_stub(vec![shell_reply(&command), sse_reply("unused")]);
+    let cfg = stub_config(&dir, &stub);
+    let old_executor = Arc::new(UnixShellExecutor::new());
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_exec_scope(stub_scope(&dir)).expect("scope");
+    session.attach_executor(old_executor.clone()).expect("old executor");
+    let doc = StubDoc;
+    assert!(matches!(
+        send_question(&mut session, &cfg, "run it"),
+        SendOutcome::Dispatched
+    ));
+    let outcomes = drive_until(&mut session, &doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::ApprovalRequested { .. }))
+    });
+    let id = outcomes
+        .iter()
+        .find_map(|o| match o {
+            Outcome::ApprovalRequested { execution_id, .. } => Some(*execution_id),
+            _ => None,
+        })
+        .expect("approval");
+    assert!(session.approve(id));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "command never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    session.reset();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let _ = session.poll(&doc);
+        if session.custody_status().is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "transferred custody never settled");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let new_mock = Arc::new(MockExecutor::new());
+    session.attach_executor(new_mock.clone()).expect("reattach executor");
+    match session.shutdown_executor(Duration::from_secs(1)) {
+        Some(ShutdownOutcome::Drained) => {}
+        other => panic!("settled session should drain: {other:?}"),
+    }
+    assert_eq!(
+        new_mock.shutdown_calls(),
+        1,
+        "shutdown must target the re-attached executor, not a stale live_executor"
+    );
 }
 
