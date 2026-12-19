@@ -3226,28 +3226,57 @@ mod tests {
 
     // ---- SE2a.3 final-drain accounting (direct, prefilled pipes) ----
 
-    fn drain_collect(reader: &mut OutputReader) -> (Vec<u8>, DrainReport) {
-        let mut got = Vec::new();
-        let report = final_drain(reader, &mut |chunk: &[u8]| {
-            got.extend_from_slice(chunk);
-            Ok(())
-        })
-        .expect("drain runs");
+    /// The drain tests share pipe/descriptor state only with
+    /// each other; serialise them among themselves so fd-number
+    /// reuse can never cross-contaminate two drains.
+    fn drain_serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn drain_collect(read: Fd) -> (Vec<u8>, DrainReport) {
+        drain_collect_inner(read, true)
+    }
+
+    fn drain_collect_inner(read: Fd, nonblock: bool) -> (Vec<u8>, DrainReport) {
+        // Production invariant: the supervisor's read ends are
+        // nonblocking (SpawnPipes applies set_nonblock); the
+        // drain's bounded-wait logic relies on it. Mirror it
+        // here — a blocking fd would hang the drain's first
+        // read past its deadline. (The read-error test passes
+        // nonblock=false: its descriptor is already closed, so
+        // setting flags on it would fail before the drain's
+        // own read error can be observed.)
+        if nonblock {
+            set_nonblock(read.raw()).expect("read end nonblocking");
+        }
+        let mut got: Vec<u8> = Vec::new();
+        let mut consumer = |chunk: &[u8]| got.extend_from_slice(chunk);
+        let mut reader = OutputReader {
+            fd: Some(read),
+            eof: false,
+            error: None,
+            consumer: &mut consumer,
+            drain_report: None,
+        };
+        reader.final_drain();
+        let report = reader.drain_report.expect("drain report recorded");
+        drop(reader);
         (got, report)
     }
 
     #[test]
     fn final_drain_reports_complete_on_clean_eof() {
-        let (read, write) = pipe_cloexec().expect("pipe");
+        let _g = drain_serial();
+        let (read, write) = make_pipe().expect("pipe");
         let bytes = b"drain-eof-bytes";
         let n = unsafe { libc::write(write.raw(), bytes.as_ptr().cast(), bytes.len()) };
         assert_eq!(n, bytes.len() as isize);
         drop(write);
-        let mut reader = OutputReader::new(read);
-        let (got, report) = drain_collect(&mut reader);
+        let (got, report) = drain_collect(read);
         assert_eq!(got, bytes);
-        assert_eq!(report.handed_bytes, bytes.len() as u64);
-        assert_eq!(report.discarded_observed_bytes, 0);
+        assert_eq!(report.handed_to_consumer, bytes.len());
+        assert_eq!(report.discarded_observed, 0);
         assert!(report.eof_reached);
         assert_eq!(report.stop, DrainStop::Eof);
         assert!(!report.unobserved_remaining_possible);
@@ -3256,10 +3285,10 @@ mod tests {
 
     #[test]
     fn final_drain_reports_deadline_when_writer_holds_pipe_open() {
-        let (read, write) = pipe_cloexec().expect("pipe");
-        let mut reader = OutputReader::new(read);
+        let _g = drain_serial();
+        let (read, write) = make_pipe().expect("pipe");
         let started = Instant::now();
-        let (got, report) = drain_collect(&mut reader);
+        let (got, report) = drain_collect(read);
         let elapsed = started.elapsed();
         drop(write);
         assert!(got.is_empty());
@@ -3267,59 +3296,75 @@ mod tests {
         assert!(!report.eof_reached);
         assert!(report.unobserved_remaining_possible);
         assert!(!report.is_complete());
-        // The drain is bounded by FINAL_DRAIN_BUDGET (100 ms);
+        // The drain is bounded by FINAL_DRAIN_BOUND (100 ms);
         // allow generous scheduling slack, but it must terminate.
         assert!(elapsed < Duration::from_secs(5), "elapsed {elapsed:?}");
     }
 
     #[test]
     fn final_drain_cap_counts_handed_and_observed_discarded() {
-        let (read, write) = pipe_cloexec().expect("pipe");
+        let _g = drain_serial();
+        let (read, write) = make_pipe().expect("pipe");
         // A writer thread keeps the pipe full well past the cap.
-        let writer = std::thread::spawn(move || {
-            let chunk = [b'x'; 8192];
-            let mut written = 0usize;
-            while written < FINAL_DRAIN_MAX_BYTES * 2 {
-                let n = unsafe { libc::write(write.raw(), chunk.as_ptr().cast(), chunk.len()) };
-                if n <= 0 {
-                    break;
+        // It starts before the drain and fills the pipe first
+        // (the written counter reaching the pipe's capacity
+        // means the writer is blocked on a full pipe), so the
+        // drain's 100 ms bound is spent transferring, not
+        // waiting for a cold writer thread to be scheduled.
+        let written_counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer = {
+            let written_counter = written_counter.clone();
+            std::thread::spawn(move || {
+                let chunk = [b'x'; 65536];
+                let mut written = 0usize;
+                while written < FINAL_DRAIN_MAX_BYTES * 2 {
+                    let n = unsafe {
+                        libc::write(write.raw(), chunk.as_ptr().cast(), chunk.len())
+                    };
+                    if n <= 0 {
+                        break;
+                    }
+                    written += n as usize;
+                    written_counter.store(written, std::sync::atomic::Ordering::SeqCst);
                 }
-                written += n as usize;
-            }
-            drop(write);
-        });
-        let mut reader = OutputReader::new(read);
-        let (got, report) = drain_collect(&mut reader);
+                drop(write);
+            })
+        };
+        let fill_deadline = Instant::now() + Duration::from_secs(10);
+        while written_counter.load(std::sync::atomic::Ordering::SeqCst) < 65536 {
+            assert!(Instant::now() < fill_deadline, "writer fills the pipe");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (got, report) = drain_collect(read);
         let _ = writer.join();
         assert_eq!(got.len(), FINAL_DRAIN_MAX_BYTES);
-        assert_eq!(report.handed_bytes, FINAL_DRAIN_MAX_BYTES as u64);
+        assert_eq!(report.handed_to_consumer, FINAL_DRAIN_MAX_BYTES);
         assert_eq!(report.stop, DrainStop::Cap);
-        // The remainder of the chunk that crossed the cap was
-        // read and observed, so it is counted as discarded.
-        assert!(report.discarded_observed_bytes > 0);
+        // The writer still had ~1 MiB to write when the cap
+        // stopped the drain: unobserved output remains possible.
+        // (discarded_observed counts only a chunk remainder that
+        // straddles the cap; with a chunk-aligned cap it is 0 —
+        // the counts are lower bounds, never totals.)
+        assert!(report.unobserved_remaining_possible);
         assert!(!report.is_complete());
     }
 
     #[test]
     fn final_drain_reports_read_error() {
-        let (read, write) = pipe_cloexec().expect("pipe");
-        drop(write);
-        // Close the read descriptor underneath the reader: the
-        // drain's read fails (EBADF) instead of reaching EOF.
-        let raw = read.raw();
-        std::mem::forget(read);
-        assert_eq!(unsafe { libc::close(raw) }, 0);
-        let mut reader = OutputReader::new(Fd(raw));
-        let mut consumer = |chunk: &[u8]| -> Result<(), String> {
-            let _ = chunk;
-            Ok(())
+        let _g = drain_serial();
+        // A directory descriptor: read() on it fails (EISDIR)
+        // deterministically, with no closed-fd-number reuse
+        // hazard against parallel tests.
+        let raw = unsafe {
+            libc::open(c"/tmp".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC)
         };
-        let report = final_drain(&mut reader, &mut consumer).expect("drain reports, not errs");
+        assert!(raw >= 0, "open /tmp");
+        let (got, report) = drain_collect_inner(Fd(raw), false);
+        assert!(got.is_empty());
         assert_eq!(report.stop, DrainStop::ReadError);
         assert!(!report.eof_reached);
         assert!(report.unobserved_remaining_possible);
         assert!(!report.is_complete());
-        std::mem::forget(reader);
     }
 
     fn write_bytes(fd: &Fd, bytes: &[u8]) {

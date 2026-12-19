@@ -1657,11 +1657,11 @@ mod tests {
         assert_eq!(env_get(&env, "KEEP_ME"), Some(OsStr::new("yes")));
         assert_eq!(env_get(&env, "ADDED_OK"), Some(OsStr::new("1")));
         // The matcher itself: exact exported-function form only.
-        assert!(is_bash_exported_function_name("BASH_FUNC_x%%"));
-        assert!(!is_bash_exported_function_name("BASH_FUNC_x%"));
-        assert!(!is_bash_exported_function_name("BASH_FUNC_%%"));
-        assert!(!is_bash_exported_function_name("BASH_FUNC_x"));
-        assert!(!is_bash_exported_function_name("XBASH_FUNC_x%%"));
+        assert!(is_bash_exported_function_name(OsStr::new("BASH_FUNC_x%%")));
+        assert!(!is_bash_exported_function_name(OsStr::new("BASH_FUNC_x%")));
+        assert!(!is_bash_exported_function_name(OsStr::new("BASH_FUNC_%%")));
+        assert!(!is_bash_exported_function_name(OsStr::new("BASH_FUNC_x")));
+        assert!(!is_bash_exported_function_name(OsStr::new("XBASH_FUNC_x%%")));
     }
 
     #[test]
