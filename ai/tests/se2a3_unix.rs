@@ -1,0 +1,1257 @@
+#![cfg(unix)]
+
+//! SE2a.3 Unix execution integration and custody tests:
+//! `UnixShellExecutor` (SE2a.2 transport + SE2a.1 supervisor +
+//! BoundedCollector + custody registry) and the Session
+//! custody barrier, against real processes.
+//!
+//! Fault injection uses the documented test-only seams in
+//! `gev_ai::exec::unix::test_seams` (inert in production):
+//! - `FAIL_GROUP_ENUMERATION` simulates a failing owned-group
+//!   enumeration (as if the platform membership query errored
+//!   on every call) so the unresolved-custody path is reached
+//!   deterministically without an unkillable process.
+//! - `FAIL_RECLAIMER_START` simulates reclaimer thread spawn
+//!   failure, which must refuse the dispatch before fork.
+//! - `PANIC_IN_FINAL_DRAIN` + `FINAL_DRAIN_HOOK_MARKER` stage a
+//!   panic *after* entry into final drain.
+//!
+//! Because the seams are process-global, every test in this
+//! binary takes the `serial` lock. The SIGCHLD tests run in an
+//! isolated helper parent (this binary re-invoked with
+//! `GEV_SE2A3_SIGCHLD_HELPER` set) so the harness process's own
+//! SIGCHLD disposition is never modified.
+
+use gev_ai::exec::mock::MockExecutor;
+use gev_ai::exec::unix::test_seams;
+use gev_ai::exec::unix::{execute_process, UnixProcessSpec};
+use gev_ai::exec::unix_shell::{
+    prepare_shell_and_env, resolve_unix_shell, ShellSelection, UnixShellExecutor,
+};
+use gev_ai::exec::{
+    CleanupStatus, CustodyPhase, ExecControl, ExecOutcome, ExecutionId, NullSink,
+    OutputLimits, PreparedExecRequest, RedactionConfig, ResolvedShell, ShellExecutor,
+    ShutdownOutcome,
+};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+fn serial() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// RAII seam control: a failing assertion must never leak an
+/// enabled fault seam into the next test in this binary.
+struct SeamGuard(&'static std::sync::atomic::AtomicBool);
+
+impl SeamGuard {
+    fn enumeration_failure() -> SeamGuard {
+        test_seams::FAIL_GROUP_ENUMERATION.store(true, std::sync::atomic::Ordering::SeqCst);
+        SeamGuard(&test_seams::FAIL_GROUP_ENUMERATION)
+    }
+    fn reclaimer_start_failure() -> SeamGuard {
+        test_seams::FAIL_RECLAIMER_START.store(true, std::sync::atomic::Ordering::SeqCst);
+        SeamGuard(&test_seams::FAIL_RECLAIMER_START)
+    }
+    fn panic_in_final_drain() -> SeamGuard {
+        test_seams::PANIC_IN_FINAL_DRAIN.store(true, std::sync::atomic::Ordering::SeqCst);
+        SeamGuard(&test_seams::PANIC_IN_FINAL_DRAIN)
+    }
+    fn off(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for SeamGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn s(text: &str) -> OsString {
+    OsString::from(text)
+}
+
+fn resolved_bash() -> ResolvedShell {
+    let env = vec![(s("PATH"), s("/usr/bin:/bin"))];
+    resolve_unix_shell(ShellSelection::Explicit("bash"), &env)
+        .or_else(|_| resolve_unix_shell(ShellSelection::Auto, &env))
+        .expect("a bash or sh must be resolvable on the test host")
+}
+
+fn base_env() -> Vec<(OsString, OsString)> {
+    vec![(s("PATH"), s("/usr/bin:/bin"))]
+}
+
+fn request(
+    id: u64,
+    command: &str,
+    cwd: &Path,
+    env: Vec<(OsString, OsString)>,
+) -> PreparedExecRequest {
+    PreparedExecRequest {
+        execution_id: ExecutionId(id),
+        command: command.to_string(),
+        shell: resolved_bash(),
+        cwd: cwd.to_path_buf(),
+        env,
+        timeout: Duration::from_secs(30),
+        timeout_clamped: false,
+        output_limits: OutputLimits::default(),
+        redaction: RedactionConfig::default(),
+    }
+}
+
+fn run(
+    executor: &UnixShellExecutor,
+    req: &PreparedExecRequest,
+) -> gev_ai::exec::ExecResult {
+    executor.execute(req.clone(), ExecControl::new(), Arc::new(NullSink))
+}
+
+fn wait_phase(
+    executor: &UnixShellExecutor,
+    id: gev_ai::exec::CustodyId,
+    want: CustodyPhase,
+    budget: Duration,
+) -> gev_ai::exec::CustodyReport {
+    let deadline = Instant::now() + budget;
+    loop {
+        let report = executor
+            .custody_status(id)
+            .expect("custody entry remains queryable");
+        if report.phase == want {
+            return report;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "custody phase stuck at {:?}, wanted {want:?} (report: {report:?})",
+            report.phase
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// ---------------------------------------------------------------------
+// Basic integration: collector output, complete stream, no custody
+// ---------------------------------------------------------------------
+
+#[test]
+fn executor_runs_command_with_collector_output_and_complete_stream() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("se2a3-basic");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = UnixShellExecutor::new();
+    let result = run(
+        &executor,
+        &request(1, "printf 'hello-se2a3'", &cwd, base_env()),
+    );
+    assert!(matches!(result.outcome, ExecOutcome::Exited(0)), "{result:?}");
+    assert_eq!(result.cleanup, CleanupStatus::Complete);
+    assert_eq!(result.custody_id, None, "settled inline: no custody token");
+    let output = &result.output;
+    assert!(output.text.contains("hello-se2a3"), "{output:?}");
+    let stream = result.stream.expect("stream report present");
+    assert!(stream.complete, "clean EOF: {stream:?}");
+    assert!(executor.outstanding_custody().is_empty());
+    assert!(matches!(
+        executor.shutdown(Duration::from_secs(5)),
+        ShutdownOutcome::Drained
+    ));
+}
+
+#[test]
+fn term_ignoring_descendant_is_killed_and_reclaimed_inline() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("se2a3-termignore");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = UnixShellExecutor::new();
+    // The descendant subshell ignores TERM (the disposition is
+    // inherited across its exec of sleep); the leader exits at
+    // once. Cleanup must escalate TERM → grace → KILL and reap
+    // everything inline: no unresolved custody.
+    let started = Instant::now();
+    let result = run(
+        &executor,
+        &request(
+            2,
+            "(trap '' TERM; exec sleep 30) & exit 0",
+            &cwd,
+            base_env(),
+        ),
+    );
+    assert!(matches!(result.outcome, ExecOutcome::Exited(0)), "{result:?}");
+    assert_eq!(result.cleanup, CleanupStatus::Complete, "{result:?}");
+    assert_eq!(result.custody_id, None);
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "cleanup bounded: {:?}",
+        started.elapsed()
+    );
+}
+
+// ---------------------------------------------------------------------
+// Unresolved custody: failed enumeration, then library-side reclaim
+// ---------------------------------------------------------------------
+
+#[test]
+fn failed_enumeration_leaves_unresolved_custody_then_reclaimer_reclaims() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("se2a3-unresolved");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = UnixShellExecutor::new();
+
+    let seam = SeamGuard::enumeration_failure();
+    let result = run(&executor, &request(3, "exit 0", &cwd, base_env()));
+    // The command exited, but settlement could not be confirmed:
+    // the leader is deliberately NOT reaped, the result reports
+    // Failed (never SurvivorsPossible), and custody is visible.
+    assert!(matches!(result.outcome, ExecOutcome::Exited(0)), "{result:?}");
+    assert!(
+        matches!(result.cleanup, CleanupStatus::Failed(_)),
+        "{result:?}"
+    );
+    let custody_id = result.custody_id.expect("unresolved custody token");
+    // The reclaimer may be mid-attempt (Cleaning) at any given
+    // instant; between attempts the entry must read Unresolved.
+    let report = wait_phase(
+        &executor,
+        custody_id,
+        CustodyPhase::Unresolved,
+        Duration::from_secs(15),
+    );
+    assert!(report.leader_exit_known, "{report:?}");
+    assert_eq!(report.live_members, None, "enumeration failing: {report:?}");
+    assert!(!executor.outstanding_custody().is_empty());
+
+    // Enumeration recovers: the registry's reclaimer — not a
+    // second attempt hidden inside the first call — settles and
+    // reaps the leader, and the entry reaches Reclaimed.
+    seam.off();
+    let report = wait_phase(&executor, custody_id, CustodyPhase::Reclaimed, Duration::from_secs(15));
+    assert!(report.attempts >= 1, "{report:?}");
+    assert!(matches!(
+        executor.shutdown(Duration::from_secs(5)),
+        ShutdownOutcome::Drained
+    ));
+}
+
+#[test]
+fn abandon_records_not_reclaimed_and_is_terminal() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("se2a3-abandon");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = UnixShellExecutor::new();
+    let seam = SeamGuard::enumeration_failure();
+    let result = run(&executor, &request(4, "exit 0", &cwd, base_env()));
+    let custody_id = result.custody_id.expect("unresolved custody token");
+    // Abandonment performs one final budgeted attempt (which
+    // also fails here) and then records Abandoned — explicitly
+    // NOT reclaimed. The leader stays unreaped (this test
+    // process's zombie child is reaped when the test binary
+    // exits); nothing pretends otherwise.
+    let report = executor
+        .abandon_custody(custody_id)
+        .expect("abandonment report");
+    assert_eq!(report.phase, CustodyPhase::Abandoned, "{report:?}");
+    assert!(report.resources_not_reclaimed, "{report:?}");
+    assert!(report.last_error.is_some(), "{report:?}");
+    seam.off();
+    // Terminal: shutdown drains (abandoned is a recorded
+    // terminal state, not outstanding custody).
+    assert!(matches!(
+        executor.shutdown(Duration::from_secs(5)),
+        ShutdownOutcome::Drained
+    ));
+}
+
+#[test]
+fn capacity_exhaustion_refuses_before_fork() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("se2a3-capacity");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = UnixShellExecutor::with_registry(gev_ai::exec::unix::CustodyRegistry::with_capacity(1));
+    let seam = SeamGuard::enumeration_failure();
+    let first = run(&executor, &request(5, "exit 0", &cwd, base_env()));
+    let custody_id = first.custody_id.expect("first entry occupies the registry");
+    // The single slot is held by unresolved custody: the next
+    // dispatch is refused *before fork* — its marker never runs.
+    let marker = dir.path().join("second-ran");
+    let second = run(
+        &executor,
+        &request(
+            6,
+            &format!("touch {}", marker.display()),
+            &cwd,
+            base_env(),
+        ),
+    );
+    assert!(
+        matches!(second.outcome, ExecOutcome::SpawnFailed(_)),
+        "{second:?}"
+    );
+    assert!(!marker.exists(), "refused dispatch must not fork");
+    // Clean up the held entry so the registry thread can exit.
+    seam.off();
+    wait_phase(&executor, custody_id, CustodyPhase::Reclaimed, Duration::from_secs(15));
+}
+
+#[test]
+fn reclaimer_start_failure_refuses_before_fork() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("se2a3-reclaimer-fail");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = UnixShellExecutor::new();
+    let marker = dir.path().join("must-not-run");
+    let _seam = SeamGuard::reclaimer_start_failure();
+    let result = run(
+        &executor,
+        &request(
+            7,
+            &format!("touch {}", marker.display()),
+            &cwd,
+            base_env(),
+        ),
+    );
+    match &result.outcome {
+        ExecOutcome::SpawnFailed(message) => {
+            assert!(message.contains("reclaimer"), "{message}")
+        }
+        other => panic!("expected pre-fork reclaimer refusal, got {other:?}"),
+    }
+    assert!(!marker.exists(), "refused dispatch must not fork");
+}
+
+#[test]
+fn shutdown_reports_outstanding_within_deadline_and_closes_admission() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("se2a3-shutdown");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = UnixShellExecutor::new();
+    let seam = SeamGuard::enumeration_failure();
+    let result = run(&executor, &request(8, "exit 0", &cwd, base_env()));
+    let custody_id = result.custody_id.expect("unresolved custody token");
+
+    let started = Instant::now();
+    let outcome = executor.shutdown(Duration::from_millis(400));
+    let elapsed = started.elapsed();
+    match outcome {
+        ShutdownOutcome::Outstanding(reports) => {
+            assert_eq!(reports.len(), 1, "{reports:?}");
+            assert_eq!(reports[0].custody_id, custody_id);
+        }
+        ShutdownOutcome::Drained => panic!("unresolved custody cannot report Drained"),
+    }
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "shutdown must respect its deadline: {elapsed:?}"
+    );
+    // Admission is closed: a later dispatch refuses pre-fork.
+    let marker = dir.path().join("after-shutdown");
+    let late = run(
+        &executor,
+        &request(9, &format!("touch {}", marker.display()), &cwd, base_env()),
+    );
+    assert!(matches!(late.outcome, ExecOutcome::SpawnFailed(_)), "{late:?}");
+    assert!(!marker.exists());
+    seam.off();
+}
+
+#[test]
+fn registry_outlives_facade_drop_while_entries_remain() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("se2a3-outlive");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = UnixShellExecutor::new();
+    let keeper = UnixShellExecutor::with_registry(executor.registry());
+    let seam = SeamGuard::enumeration_failure();
+    let result = run(&executor, &request(11, "exit 0", &cwd, base_env()));
+    let custody_id = result.custody_id.expect("unresolved custody token");
+    drop(executor);
+    // The dropped facade was the dispatching value; the
+    // registry (shared by clones) still owns the lease and the
+    // entry stays queryable and reclaimable.
+    let report = wait_phase(
+        &keeper,
+        custody_id,
+        CustodyPhase::Unresolved,
+        Duration::from_secs(15),
+    );
+    assert_eq!(report.phase, CustodyPhase::Unresolved);
+    seam.off();
+    wait_phase(&keeper, custody_id, CustodyPhase::Reclaimed, Duration::from_secs(15));
+}
+
+// ---------------------------------------------------------------------
+// Ownership loss: a foreign reap ends signalling forever
+// ---------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+fn children_of(pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Ok(child) = name.parse::<u32>() else { continue };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{child}/stat")) else {
+            continue;
+        };
+        // comm may contain spaces/parens; ppid follows the last ')'.
+        let Some(close) = stat.rfind(')') else { continue };
+        let rest: Vec<&str> = stat[close + 2..].split(' ').collect();
+        if rest.len() > 1 && rest[1].parse::<u32>() == Ok(pid) {
+            out.push(child);
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn foreign_reap_is_ownership_loss_and_stops_signalling() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("se2a3-foreign-reap");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let member_file = dir.path().join("member.pid");
+    // The leader starts a TERM-ignoring member and exits at
+    // once, leaving a zombie for the supervisor to reap. The
+    // member ignores TERM so the cleanup's TERM phase cannot
+    // kill it; ownership loss is detected at the reap attempt
+    // that precedes any KILL, so the member must still be
+    // alive afterwards — proving no KILL was signalled after
+    // the loss.
+    let command = format!(
+        "(trap '' TERM; exec sleep 60) & echo $! > {}",
+        member_file.display()
+    );
+    let executor = Arc::new(UnixShellExecutor::new());
+    let req = request(20, &command, &cwd, base_env());
+    let runner = {
+        let executor = executor.clone();
+        std::thread::spawn(move || run(&executor, &req))
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let member_pid: u32 = loop {
+        if let Ok(text) = std::fs::read_to_string(&member_file) {
+            if let Ok(pid) = text.trim().parse() {
+                break pid;
+            }
+        }
+        assert!(Instant::now() < deadline, "member never started");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    // Foreign reap: poll this process's children with WNOHANG
+    // and reap the (exited) leader ourselves. The supervisor
+    // only ever observes with WNOWAIT, so it never reaps; the
+    // test's reap is the foreign one.
+    let me = std::process::id();
+    let mut status: libc::c_int = 0;
+    loop {
+        let mut reaped_any = false;
+        for kid in children_of(me) {
+            let reaped = unsafe { libc::waitpid(kid as i32, &mut status, libc::WNOHANG) };
+            if reaped == kid as i32 {
+                reaped_any = true;
+            }
+        }
+        if reaped_any {
+            break;
+        }
+        assert!(Instant::now() < deadline, "leader never became reapable");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let result = runner.join().expect("execution thread");
+    assert!(
+        matches!(result.cleanup, CleanupStatus::Failed(_)),
+        "{result:?}"
+    );
+    let custody_id = result.custody_id.expect("ownership-loss custody token");
+    let report = executor.custody_status(custody_id).expect("queryable");
+    assert_eq!(report.phase, CustodyPhase::OwnershipLost, "{report:?}");
+    assert!(report.leader_exit_known, "{report:?}");
+    // The member was NEVER signalled after ownership loss: it
+    // is still alive. (Had cleanup signalled the group, the
+    // sleep would be dead.)
+    assert_eq!(
+        unsafe { libc::kill(member_pid as i32, 0) },
+        0,
+        "member must survive: no signalling after ownership loss"
+    );
+    // Test-side cleanup of the deliberately orphaned member.
+    unsafe {
+        libc::kill(member_pid as i32, libc::SIGKILL);
+    }
+    // OwnershipLost is terminal: shutdown reports Drained.
+    assert!(matches!(
+        executor.shutdown(Duration::from_secs(5)),
+        ShutdownOutcome::Drained
+    ));
+}
+
+// ---------------------------------------------------------------------
+// Panic behaviour: supervisor consumer panic, final-drain panic
+// ---------------------------------------------------------------------
+
+fn direct_spec(command: &str, cwd: &Path) -> UnixProcessSpec {
+    UnixProcessSpec::new(
+        ExecutionId(77),
+        "/bin/bash",
+        vec![s("-c"), s(command)],
+        cwd.to_path_buf(),
+        base_env(),
+        Duration::from_secs(30),
+    )
+}
+
+#[test]
+fn panicking_consumer_still_cleans_up_the_group() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("se2a3-consumer-panic");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let pgid_file = dir.path().join("pgid");
+    let command = format!(
+        "printf '%s' $$ > {}; printf 'PANIC-MARKER\\n'; sleep 60",
+        pgid_file.display()
+    );
+    let spec = direct_spec(&command, &cwd);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        execute_process(spec, ExecControl::new(), |chunk: &[u8]| {
+            if chunk.windows(12).any(|w| w == b"PANIC-MARKER") {
+                panic!("consumer panics on marker");
+            }
+        })
+    }));
+    assert!(outcome.is_err(), "the consumer panic must propagate");
+    let pgid: i32 = std::fs::read_to_string(&pgid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // Emergency cleanup ran despite the panic: the process
+    // group (including the 60 s sleep) is gone.
+    let probe = unsafe { libc::kill(-pgid, 0) };
+    assert_eq!(probe, -1, "group must be cleaned up after panic");
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+}
+
+#[test]
+fn panic_after_final_drain_entry_preserves_reaped_custody() {
+    // Debt item 10: this test deterministically stages the
+    // panic *after* entry into final drain (the drain hook
+    // fires a marker chunk into the consumer, which panics) —
+    // unlike the older phase-blind supervisor-panic test, it
+    // proves the panic occurred in the drain phase.
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("se2a3-drain-panic");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let pid_file = dir.path().join("leader.pid");
+    let command = format!("printf '%s' $$ > {}; exit 0", pid_file.display());
+    let spec = direct_spec(&command, &cwd);
+    let _seam = SeamGuard::panic_in_final_drain();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        execute_process(spec, ExecControl::new(), |chunk: &[u8]| {
+            if chunk
+                .windows(gev_ai::exec::unix::FINAL_DRAIN_HOOK_MARKER.len())
+                .any(|w| w == gev_ai::exec::unix::FINAL_DRAIN_HOOK_MARKER)
+            {
+                panic!("consumer panics inside final drain");
+            }
+        })
+    }));
+    assert!(outcome.is_err(), "the drain-phase panic must propagate");
+    // Custody was settled before the drain: the leader was
+    // already reaped by the supervisor, so a test-side waitpid
+    // finds nothing (ECHILD) and no zombie remains.
+    let leader: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let mut status: libc::c_int = 0;
+    let reaped = unsafe { libc::waitpid(leader, &mut status, libc::WNOHANG) };
+    assert_eq!(reaped, -1, "leader already reaped by the supervisor");
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
+    assert_eq!(unsafe { libc::kill(leader, 0) }, -1, "no zombie leader");
+}
+
+// ---------------------------------------------------------------------
+// Collector / mailbox: progress never invokes the host sink from the
+// supervisor; secrets split across chunks stay withheld
+// ---------------------------------------------------------------------
+
+struct RecordingSink {
+    snapshots: Mutex<Vec<String>>,
+}
+
+impl gev_ai::exec::ExecutionSink for RecordingSink {
+    fn progress(&self, snapshot: &gev_ai::exec::OutputSnapshot) {
+        self.snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(snapshot.text.clone());
+    }
+}
+
+#[test]
+fn mailbox_progress_is_pulled_not_pushed_and_sink_untouched_during_execute() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("se2a3-mailbox");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = Arc::new(UnixShellExecutor::new());
+    let sink = Arc::new(RecordingSink {
+        snapshots: Mutex::new(Vec::new()),
+    });
+    let req = request(
+        30,
+        "for i in 1 2 3; do printf 'line%s\\n' $i; sleep 0.15; done",
+        &cwd,
+        base_env(),
+    );
+    let runner = {
+        let executor = executor.clone();
+        let sink = sink.clone();
+        std::thread::spawn(move || {
+            executor.execute(req, ExecControl::new(), sink)
+        })
+    };
+    // While execution runs, pull progress snapshots.
+    let mut pulled: Vec<String> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !runner.is_finished() {
+        if let Some(snap) = executor.take_progress(ExecutionId(30)) {
+            pulled.push(snap.text);
+        }
+        assert!(Instant::now() < deadline, "execution bounded");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let result = runner.join().expect("execution thread");
+    assert!(matches!(result.outcome, ExecOutcome::Exited(0)), "{result:?}");
+    // The host sink was NEVER invoked by the executor: progress
+    // only moved when this thread pulled the mailbox.
+    assert!(
+        sink.snapshots.lock().unwrap().is_empty(),
+        "executor must not call the host sink"
+    );
+    assert!(
+        pulled.iter().any(|t| t.contains("line1")),
+        "mailbox delivered progress: {pulled:?}"
+    );
+    let output = &result.output;
+    assert!(output.text.contains("line3"), "{output:?}");
+}
+
+#[test]
+fn secret_split_across_chunks_never_appears_in_snapshots_or_output() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("se2a3-secret-split");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = Arc::new(UnixShellExecutor::new());
+    let mut req = request(
+        31,
+        "printf 'topsecret'; sleep 0.1; printf 'value\\n'; sleep 0.1; printf 'after\\n'",
+        &cwd,
+        base_env(),
+    );
+    req.redaction = RedactionConfig::new(vec!["topsecretvalue".to_string()]);
+    let runner = {
+        let executor = executor.clone();
+        std::thread::spawn(move || {
+            executor.execute(req, ExecControl::new(), Arc::new(NullSink))
+        })
+    };
+    let mut pulled: Vec<String> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !runner.is_finished() {
+        if let Some(snap) = executor.take_progress(ExecutionId(31)) {
+            pulled.push(snap.text);
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let result = runner.join().expect("execution thread");
+    for snap in &pulled {
+        assert!(!snap.contains("topsecretvalue"), "secret in snapshot: {snap}");
+        assert!(!snap.contains("topsecret"), "secret prefix in snapshot: {snap}");
+    }
+    let output = &result.output;
+    assert!(!output.text.contains("topsecretvalue"), "{output:?}");
+    assert!(!output.text.contains("topsecret"), "{output:?}");
+    assert!(output.text.contains("after"), "{output:?}");
+}
+
+#[test]
+fn blocked_progress_consumer_does_not_delay_cancellation() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("se2a3-blocked-consumer");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = Arc::new(UnixShellExecutor::new());
+    let req = request(32, "printf 'ready\\n'; sleep 60", &cwd, base_env());
+    let control = ExecControl::new();
+    let runner = {
+        let executor = executor.clone();
+        let control = control.clone();
+        std::thread::spawn(move || executor.execute(req, control, Arc::new(NullSink)))
+    };
+    // A host consumer that pulls one snapshot and then blocks
+    // for ~3 s (the slow-host case). It holds no executor lock
+    // while blocked: take_progress returns an owned snapshot.
+    let consumer = {
+        let executor = executor.clone();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if executor.take_progress(ExecutionId(32)).is_some() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "first snapshot arrives");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_secs(3));
+        })
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    let cancel_at = Instant::now();
+    control.cancel();
+    let result = runner.join().expect("execution thread");
+    let cancel_to_outcome = cancel_at.elapsed();
+    // Measured (printed for the record): cancellation completed
+    // while the consumer was still blocked.
+    println!("blocked-consumer cancel-to-outcome: {cancel_to_outcome:?}");
+    assert!(matches!(result.outcome, ExecOutcome::Cancelled), "{result:?}");
+    assert!(
+        cancel_to_outcome < Duration::from_millis(2500),
+        "cancel must not wait for the blocked consumer: {cancel_to_outcome:?}"
+    );
+    let _ = consumer.join();
+}
+
+// ---------------------------------------------------------------------
+// Environment: decision-6 observable effects, invalid prepared env,
+// preparation helper
+// ---------------------------------------------------------------------
+
+#[test]
+fn decision6_exclusions_have_observable_shell_effects() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("se2a3-env-effects");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = UnixShellExecutor::new();
+
+    // The prepared environment is what a host builds through
+    // build_child_environment (policy lives there; the
+    // executor transports the prepared env exactly, SE2a.2).
+    let prepare = |extra: Vec<(OsString, OsString)>| {
+        let mut source = base_env();
+        source.extend(extra);
+        gev_ai::exec::build_child_environment(
+            &source,
+            &[],
+            gev_ai::exec::DETERMINISTIC_ENV_ADDITIONS,
+        )
+    };
+    // BASH_FUNC_hello%%: with the exported function present the
+    // shell would define `hello`; the prepared policy removes
+    // it, so the call must fail (127) instead of printing.
+    let env = prepare(vec![(s("BASH_FUNC_hello%%"), s("() { printf 'PWNED'; }"))]);
+    let result = run(&executor, &request(40, "hello", &cwd, env));
+    assert!(matches!(result.outcome, ExecOutcome::Exited(127)), "{result:?}");
+
+    // CDPATH: with CDPATH=<dir> `cd sub` would resolve into
+    // <dir>/sub from anywhere; removed, the same cd fails.
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join("target-dir")).unwrap();
+    let env = prepare(vec![(s("CDPATH"), s(elsewhere.to_str().unwrap()))]);
+    let result = run(
+        &executor,
+        &request(41, "cd target-dir", &cwd, env),
+    );
+    assert!(
+        !matches!(result.outcome, ExecOutcome::Exited(0)),
+        "CDPATH must not resolve the cd: {result:?}"
+    );
+
+    // GEV_TMP_DIR / SHELLOPTS / PROMPT_COMMAND / PS4: absent
+    // from the child's own environment dump.
+    let env = prepare(vec![
+        (s("GEV_TMP_DIR"), s("/tmp/gev-tmp-should-not-appear")),
+        (s("SHELLOPTS"), s("xtrace")),
+        (s("PROMPT_COMMAND"), s("evil")),
+        (s("PS4"), s("evil")),
+        (s("KEEP_THIS"), s("kept")),
+    ]);
+    let result = run(
+        &executor,
+        &request(42, "exec /usr/bin/env", &cwd, env),
+    );
+    let output = &result.output;
+    for name in ["GEV_TMP_DIR", "SHELLOPTS", "PROMPT_COMMAND", "PS4"] {
+        assert!(
+            !output.text.lines().any(|l| l.starts_with(&format!("{name}="))),
+            "{name} reached the child: {}",
+            output.text
+        );
+    }
+    assert!(output.text.contains("KEEP_THIS=kept"), "{}", output.text);
+    assert!(output.text.contains("PATH=/usr/bin:/bin"), "{}", output.text);
+}
+
+#[test]
+fn invalid_direct_prepared_env_is_rejected_before_fork() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("se2a3-invalid-env");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = UnixShellExecutor::new();
+    let marker = dir.path().join("must-not-run");
+    let command = format!("touch {}", marker.display());
+
+    let cases: Vec<Vec<(OsString, OsString)>> = vec![
+        // Duplicate name.
+        vec![(s("PATH"), s("/usr/bin:/bin")), (s("PATH"), s("/bin"))],
+        // Name containing '='.
+        vec![(s("BAD=NAME"), s("x"))],
+        // Empty name.
+        vec![(s(""), s("x"))],
+        // Value containing NUL.
+        vec![(s("OK"), OsString::from_vec(vec![b'a', 0, b'b']))],
+    ];
+    for (i, env) in cases.into_iter().enumerate() {
+        let result = run(
+            &executor,
+            &request(50 + i as u64, &command, &cwd, env),
+        );
+        match &result.outcome {
+            ExecOutcome::SpawnFailed(message) => {
+                assert!(
+                    message.contains("prepared environment"),
+                    "content-free rejection: {message}"
+                );
+            }
+            other => panic!("case {i}: expected SpawnFailed, got {other:?}"),
+        }
+    }
+    assert!(!marker.exists(), "invalid env must never fork");
+}
+
+#[test]
+fn prepare_shell_and_env_checks_resolution_against_prepared_env() {
+    let _g = serial();
+    // A fixture tool dir with a `bash` that is a tiny script
+    // printer is not needed: use the real bash found through a
+    // prepared PATH that excludes the default locations' order.
+    let source = vec![
+        (s("PATH"), s("/usr/bin:/bin")),
+        (s("BASH_ENV"), s("/evil.sh")),
+        (s("GEV_TMP_DIR"), s("/tmp/gev")),
+        (s("MY_CREDENTIAL"), s("secret")),
+    ];
+    let prepared = prepare_shell_and_env(
+        ShellSelection::Explicit("bash"),
+        &source,
+        &[s("MY_CREDENTIAL")],
+        gev_ai::exec::DETERMINISTIC_ENV_ADDITIONS,
+    )
+    .expect("preparation succeeds");
+    // The resolved shell is a real bash reached via the prepared
+    // PATH, and the prepared env is exactly what a child would
+    // receive: exclusions applied, PATH preserved verbatim.
+    assert!(prepared.shell.executable.ends_with("bash"));
+    let names: Vec<&std::ffi::OsStr> = prepared.env.iter().map(|(k, _)| k.as_os_str()).collect();
+    assert!(!names.contains(&std::ffi::OsStr::new("BASH_ENV")));
+    assert!(!names.contains(&std::ffi::OsStr::new("GEV_TMP_DIR")));
+    assert!(!names.contains(&std::ffi::OsStr::new("MY_CREDENTIAL")));
+    assert!(prepared
+        .env
+        .iter()
+        .any(|(k, v)| k == "PATH" && v == "/usr/bin:/bin"));
+}
+
+// ---------------------------------------------------------------------
+// Pre-spawn SIGCHLD disposition check (isolated helper parent)
+// ---------------------------------------------------------------------
+
+/// Helper-parent body. Runs only when re-invoked by
+/// `unsupported_sigchld_disposition_is_refused_before_fork` with
+/// `GEV_SE2A3_SIGCHLD_HELPER=<mode>`; in a normal run it returns
+/// immediately.
+#[test]
+fn sigchld_helper_parent() {
+    let Ok(mode) = std::env::var("GEV_SE2A3_SIGCHLD_HELPER") else {
+        return;
+    };
+    unsafe {
+        match mode.as_str() {
+            "ignore" => {
+                libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+            }
+            "nocldwait" => {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = libc::SIG_DFL;
+                action.sa_flags = libc::SA_NOCLDWAIT;
+                libc::sigemptyset(&mut action.sa_mask);
+                assert_eq!(
+                    libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()),
+                    0
+                );
+            }
+            other => panic!("unknown helper mode {other}"),
+        }
+    }
+    let dir = gev_ai::temp::TestDir::new("se2a3-sigchld-helper");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = UnixShellExecutor::new();
+    let marker = dir.path().join("must-not-run");
+    let result = run(
+        &executor,
+        &request(
+            60,
+            &format!("touch {}", marker.display()),
+            &cwd,
+            base_env(),
+        ),
+    );
+    match &result.outcome {
+        ExecOutcome::SpawnFailed(message) => {
+            assert!(message.contains("SIGCHLD"), "{message}");
+        }
+        other => panic!("expected SIGCHLD pre-spawn refusal, got {other:?}"),
+    }
+    assert!(!marker.exists(), "refused dispatch must not fork");
+    println!("sigchld-helper-{mode}-ok");
+}
+
+#[test]
+fn unsupported_sigchld_disposition_is_refused_before_fork() {
+    let _g = serial();
+    if std::env::var_os("GEV_SE2A3_SIGCHLD_HELPER").is_some() {
+        return; // helper body above handles this mode
+    }
+    let exe = std::env::current_exe().expect("test binary path");
+    for mode in ["ignore", "nocldwait"] {
+        let output = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "sigchld_helper_parent",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("GEV_SE2A3_SIGCHLD_HELPER", mode)
+            .output()
+            .expect("sigchld helper spawns");
+        assert!(
+            output.status.success(),
+            "sigchld helper ({mode}) failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+// ---------------------------------------------------------------------
+// Session barrier: mock custody states and the real Unix executor
+// ---------------------------------------------------------------------
+
+use gev_ai::ailog::TargetInfo;
+use gev_ai::client::{AiConfig, AiProviders, Capabilities, ChatMessage};
+use gev_ai::context::system_content;
+use gev_ai::exec::ExecScope;
+use gev_ai::retrieval::HostDocument;
+use gev_ai::session::{Outcome, Refusal, SendOutcome, Session};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn start_stub(script: Vec<String>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for response in script {
+            let (mut stream, _) = listener.accept().expect("stub accept");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut body_at = None;
+            while body_at.is_none() {
+                let n = stream.read(&mut chunk).expect("stub read head");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+                    body_at = Some(pos + 4);
+                }
+            }
+            let Some(body_at) = body_at else { continue };
+            let head = String::from_utf8_lossy(&buf[..body_at]).to_string();
+            let len: usize = head
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse().ok())
+                })
+                .unwrap_or(0);
+            while buf.len() < body_at + len {
+                let n = stream.read(&mut chunk).expect("stub read body");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+    format!("http://{addr}/v1")
+}
+
+fn sse_reply(text: &str) -> String {
+    let event = serde_json::json!({"choices": [{"delta": {"content": text}}]});
+    let usage = serde_json::json!({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 2}});
+    let body = format!("data: {event}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+fn shell_reply(command: &str) -> String {
+    let inner = serde_json::to_string(&serde_json::json!({"command": command})).unwrap();
+    sse_reply(&format!("<:SHELL_Start:>\n{inner}\n<:SHELL_End:>"))
+}
+
+struct StubDoc;
+
+impl HostDocument for StubDoc {
+    fn source_lines(&self) -> &[String] {
+        &[]
+    }
+    fn section_entries(&self) -> Vec<gev_ai::retrieval::SectionEntry> {
+        Vec::new()
+    }
+    fn find_match_lines(&self, _term: &str) -> Vec<usize> {
+        Vec::new()
+    }
+}
+
+fn stub_config(dir: &gev_ai::temp::TestDir, base_url: &str) -> AiConfig {
+    let path = dir.path().join("ai.toml");
+    std::fs::write(
+        &path,
+        format!("base_url = \"{base_url}\"\nmodel = \"stub/model\"\napi_key_env = \"\"\n"),
+    )
+    .unwrap();
+    let mut cfg = AiProviders::load_from(&path).resolve(None, None);
+    cfg.capabilities = Capabilities {
+        need: true,
+        shell: true,
+    };
+    cfg
+}
+
+fn stub_scope(dir: &gev_ai::temp::TestDir) -> ExecScope {
+    // The real resolved bash: the mock tests never execute it,
+    // and the real-executor test needs a genuine shell because
+    // the executor transports the scope's pinned resolution.
+    ExecScope::new(
+        dir.path().to_path_buf(),
+        resolved_bash(),
+        vec![(s("PATH"), s("/usr/bin:/bin"))],
+    )
+}
+
+fn drive_until(
+    session: &mut Session,
+    doc: &dyn HostDocument,
+    mut stop: impl FnMut(&[Outcome]) -> bool,
+) -> Vec<Outcome> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut out = Vec::new();
+    loop {
+        out.extend(session.poll(doc));
+        if stop(&out) {
+            return out;
+        }
+        assert!(Instant::now() < deadline, "drive timed out: {out:?}");
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
+
+fn send_question(session: &mut Session, cfg: &AiConfig, question: &str) -> SendOutcome {
+    let mut messages = vec![ChatMessage::system(system_content(cfg))];
+    messages.extend(session.history().iter().cloned());
+    messages.push(ChatMessage::user(question.to_string()));
+    let target = TargetInfo {
+        kind: "document",
+        ranges: Vec::new(),
+        breadcrumb: String::new(),
+    };
+    session.send(question, messages, &target)
+}
+
+fn run_one_shell_turn(
+    session: &mut Session,
+    cfg: &AiConfig,
+    doc: &dyn HostDocument,
+    question: &str,
+) {
+    let outcome = send_question(session, cfg, question);
+    assert!(matches!(outcome, SendOutcome::Dispatched), "send: {outcome:?}");
+    let outcomes = drive_until(session, doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::ApprovalRequested { .. }))
+    });
+    let id = outcomes
+        .iter()
+        .find_map(|o| match o {
+            Outcome::ApprovalRequested { execution_id, .. } => Some(*execution_id),
+            _ => None,
+        })
+        .expect("approval requested");
+    assert!(session.approve(id), "approve succeeds");
+    drive_until(session, doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::TurnEnded))
+    });
+}
+
+#[test]
+fn session_barrier_holds_while_mock_custody_unresolved_and_releases_on_reclaim() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("se2a3-session-mock");
+    let stub = start_stub(vec![
+        shell_reply("echo hi"),
+        sse_reply("first answer"),
+        sse_reply("second answer"),
+    ]);
+    let cfg = stub_config(&dir, &stub);
+    let mock = Arc::new(MockExecutor::new());
+    mock.script_result(gev_ai::exec::ExecResult::new(
+        ExecutionId(0),
+        ExecOutcome::Exited(0),
+    ));
+    mock.mint_custody_in_phase(CustodyPhase::Unresolved);
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_exec_scope(stub_scope(&dir));
+    session.attach_executor(mock.clone());
+    let doc = StubDoc;
+
+    run_one_shell_turn(&mut session, &cfg, &doc, "run it");
+    // The result was delivered and the turn ended — but custody
+    // is unresolved, so the barrier is STILL held: a new send
+    // is refused, and elapsed time alone changes nothing.
+    let custody_id = mock.last_custody_id().expect("custody minted");
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = session.poll(&doc);
+    match send_question(&mut session, &cfg, "again") {
+        SendOutcome::Refused(Refusal::ExecutionActive) => {}
+        other => panic!("expected ExecutionActive refusal, got {other:?}"),
+    }
+    let report = session.custody_status().expect("held custody visible");
+    assert_eq!(report.phase, CustodyPhase::Unresolved);
+    // Status inspection and shutdown stay usable while held.
+    assert!(!session.outstanding_custody().is_empty());
+    // The registry confirms reclamation: the next poll releases
+    // the barrier and a new turn runs.
+    mock.set_custody_phase(custody_id, CustodyPhase::Reclaimed);
+    let outcome = send_question(&mut session, &cfg, "again");
+    assert!(matches!(outcome, SendOutcome::Dispatched), "{outcome:?}");
+    drive_until(&mut session, &doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::TurnEnded))
+    });
+}
+
+#[test]
+fn session_abandon_releases_barrier_with_recorded_transition() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("se2a3-session-abandon");
+    let stub = start_stub(vec![
+        shell_reply("echo hi"),
+        sse_reply("first answer"),
+        sse_reply("second answer"),
+    ]);
+    let cfg = stub_config(&dir, &stub);
+    let mock = Arc::new(MockExecutor::new());
+    mock.script_result(gev_ai::exec::ExecResult::new(
+        ExecutionId(0),
+        ExecOutcome::Exited(0),
+    ));
+    mock.mint_custody_in_phase(CustodyPhase::Failed);
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_exec_scope(stub_scope(&dir));
+    session.attach_executor(mock.clone());
+    let doc = StubDoc;
+
+    run_one_shell_turn(&mut session, &cfg, &doc, "run it");
+    match send_question(&mut session, &cfg, "again") {
+        SendOutcome::Refused(Refusal::ExecutionActive) => {}
+        other => panic!("expected ExecutionActive refusal, got {other:?}"),
+    }
+    // Explicit abandonment: recorded terminal transition, the
+    // report states resources are NOT reclaimed, and only then
+    // does the barrier release.
+    let report = session.abandon_custody().expect("abandonment report");
+    assert_eq!(report.phase, CustodyPhase::Abandoned);
+    assert!(report.resources_not_reclaimed);
+    let outcome = send_question(&mut session, &cfg, "again");
+    assert!(matches!(outcome, SendOutcome::Dispatched), "{outcome:?}");
+    drive_until(&mut session, &doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::TurnEnded))
+    });
+}
+
+#[test]
+fn session_barrier_with_real_executor_holds_until_registry_reclaims() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("se2a3-session-real");
+    let stub = start_stub(vec![
+        shell_reply("exit 0"),
+        sse_reply("first answer"),
+        sse_reply("second answer"),
+    ]);
+    let cfg = stub_config(&dir, &stub);
+    let executor = Arc::new(UnixShellExecutor::new());
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    // The scope's shell resolution is Session-side fixture data;
+    // the real executor re-resolves from the prepared env.
+    session.attach_exec_scope(stub_scope(&dir));
+    session.attach_executor(executor.clone());
+    let doc = StubDoc;
+
+    let seam = SeamGuard::enumeration_failure();
+    run_one_shell_turn(&mut session, &cfg, &doc, "run it");
+    // Result delivered, turn ended, custody unresolved: held.
+    match send_question(&mut session, &cfg, "again") {
+        SendOutcome::Refused(Refusal::ExecutionActive) => {}
+        other => panic!("expected ExecutionActive refusal, got {other:?}"),
+    }
+    assert!(session.custody_status().is_some());
+    // Enumeration recovers; the reclaimer settles custody and
+    // polling the Session releases the barrier.
+    seam.off();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let _ = session.poll(&doc);
+        if session.custody_status().is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "custody never reclaimed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let outcome = send_question(&mut session, &cfg, "again");
+    assert!(matches!(outcome, SendOutcome::Dispatched), "{outcome:?}");
+    drive_until(&mut session, &doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::TurnEnded))
+    });
+}

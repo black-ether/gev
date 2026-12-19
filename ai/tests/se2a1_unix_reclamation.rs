@@ -477,8 +477,18 @@ fn main() {
     }
 }
 
+/// SE2a.3 debt-10 rename: this test was previously named
+/// `panicking_consumer_in_final_drain_keeps_custody`, claiming
+/// the panic occurred in final drain. It cannot prove that —
+/// the marker bytes may reach the consumer during the main
+/// read loop, before cleanup and drain begin (the test is
+/// phase-blind). What it does prove: a panicking output
+/// consumer, at whatever phase, leaves custody settled with no
+/// descriptor or thread leak. The deterministic
+/// panic-after-final-drain-entry staging lives in
+/// `se2a3_unix::panic_after_final_drain_entry_preserves_reaped_custody`.
 #[test]
-fn panicking_consumer_in_final_drain_keeps_custody() {
+fn panicking_consumer_keeps_custody_settled() {
     let _serial = serial();
     run_ok(0);
     let fds_before = fd_count();

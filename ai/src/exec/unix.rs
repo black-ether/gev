@@ -361,6 +361,7 @@ where
         redactions: 0,
         cleanup,
         custody_id: None,
+        stream: None,
     };
     let finish = |outcome: ExecOutcome, cleanup: CleanupStatus| {
         (result(outcome, cleanup, started.elapsed()), None)
@@ -1180,7 +1181,7 @@ impl CustodyRegistry {
         {
             let entries = self.entries_lock();
             for shared in entries.values() {
-                let mut s = shared.lock();
+                let s = shared.lock();
                 if !s.phase.is_terminal() {
                     if let Some(control) = &s.control {
                         control.cancel();
@@ -1189,7 +1190,18 @@ impl CustodyRegistry {
             }
         }
         loop {
-            let outstanding = self.outstanding();
+            // Drained means no *unresolved* custody remains:
+            // every entry has reached a terminal phase
+            // (Reclaimed, Failed, OwnershipLost, Abandoned).
+            // Terminal failure states still hold a Session
+            // barrier until abandonment, but shutdown can do no
+            // more for them — they are not outstanding here.
+            let outstanding: Vec<CustodyReport> = self
+                .entries_lock()
+                .iter()
+                .map(|(id, s)| s.report(*id))
+                .filter(|r| !r.phase.is_terminal())
+                .collect();
             if outstanding.is_empty() {
                 return ShutdownOutcome::Drained;
             }
@@ -1439,6 +1451,10 @@ fn reclaimer_main(rx: mpsc::Receiver<ReclaimMsg>) {
             match reclaim_attempt(&mut lease) {
                 ReclaimOutcome::Settled => drop(lease),
                 ReclaimOutcome::Retry => {
+                    // Between attempts the entry is *unresolved*,
+                    // not cleaning: publish that honestly (the
+                    // attempt itself set Cleaning while it ran).
+                    lease.shared.lock().phase = CustodyPhase::Unresolved;
                     lease.next_attempt = Instant::now() + RECLAIM_RETRY_DELAY;
                     pending.push(lease);
                 }
@@ -3207,6 +3223,104 @@ fn cleanup_owned_with_budget<F: FnMut(&[u8])>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- SE2a.3 final-drain accounting (direct, prefilled pipes) ----
+
+    fn drain_collect(reader: &mut OutputReader) -> (Vec<u8>, DrainReport) {
+        let mut got = Vec::new();
+        let report = final_drain(reader, &mut |chunk: &[u8]| {
+            got.extend_from_slice(chunk);
+            Ok(())
+        })
+        .expect("drain runs");
+        (got, report)
+    }
+
+    #[test]
+    fn final_drain_reports_complete_on_clean_eof() {
+        let (read, write) = pipe_cloexec().expect("pipe");
+        let bytes = b"drain-eof-bytes";
+        let n = unsafe { libc::write(write.raw(), bytes.as_ptr().cast(), bytes.len()) };
+        assert_eq!(n, bytes.len() as isize);
+        drop(write);
+        let mut reader = OutputReader::new(read);
+        let (got, report) = drain_collect(&mut reader);
+        assert_eq!(got, bytes);
+        assert_eq!(report.handed_bytes, bytes.len() as u64);
+        assert_eq!(report.discarded_observed_bytes, 0);
+        assert!(report.eof_reached);
+        assert_eq!(report.stop, DrainStop::Eof);
+        assert!(!report.unobserved_remaining_possible);
+        assert!(report.is_complete());
+    }
+
+    #[test]
+    fn final_drain_reports_deadline_when_writer_holds_pipe_open() {
+        let (read, write) = pipe_cloexec().expect("pipe");
+        let mut reader = OutputReader::new(read);
+        let started = Instant::now();
+        let (got, report) = drain_collect(&mut reader);
+        let elapsed = started.elapsed();
+        drop(write);
+        assert!(got.is_empty());
+        assert_eq!(report.stop, DrainStop::Deadline);
+        assert!(!report.eof_reached);
+        assert!(report.unobserved_remaining_possible);
+        assert!(!report.is_complete());
+        // The drain is bounded by FINAL_DRAIN_BUDGET (100 ms);
+        // allow generous scheduling slack, but it must terminate.
+        assert!(elapsed < Duration::from_secs(5), "elapsed {elapsed:?}");
+    }
+
+    #[test]
+    fn final_drain_cap_counts_handed_and_observed_discarded() {
+        let (read, write) = pipe_cloexec().expect("pipe");
+        // A writer thread keeps the pipe full well past the cap.
+        let writer = std::thread::spawn(move || {
+            let chunk = [b'x'; 8192];
+            let mut written = 0usize;
+            while written < FINAL_DRAIN_MAX_BYTES * 2 {
+                let n = unsafe { libc::write(write.raw(), chunk.as_ptr().cast(), chunk.len()) };
+                if n <= 0 {
+                    break;
+                }
+                written += n as usize;
+            }
+            drop(write);
+        });
+        let mut reader = OutputReader::new(read);
+        let (got, report) = drain_collect(&mut reader);
+        let _ = writer.join();
+        assert_eq!(got.len(), FINAL_DRAIN_MAX_BYTES);
+        assert_eq!(report.handed_bytes, FINAL_DRAIN_MAX_BYTES as u64);
+        assert_eq!(report.stop, DrainStop::Cap);
+        // The remainder of the chunk that crossed the cap was
+        // read and observed, so it is counted as discarded.
+        assert!(report.discarded_observed_bytes > 0);
+        assert!(!report.is_complete());
+    }
+
+    #[test]
+    fn final_drain_reports_read_error() {
+        let (read, write) = pipe_cloexec().expect("pipe");
+        drop(write);
+        // Close the read descriptor underneath the reader: the
+        // drain's read fails (EBADF) instead of reaching EOF.
+        let raw = read.raw();
+        std::mem::forget(read);
+        assert_eq!(unsafe { libc::close(raw) }, 0);
+        let mut reader = OutputReader::new(Fd(raw));
+        let mut consumer = |chunk: &[u8]| -> Result<(), String> {
+            let _ = chunk;
+            Ok(())
+        };
+        let report = final_drain(&mut reader, &mut consumer).expect("drain reports, not errs");
+        assert_eq!(report.stop, DrainStop::ReadError);
+        assert!(!report.eof_reached);
+        assert!(report.unobserved_remaining_possible);
+        assert!(!report.is_complete());
+        std::mem::forget(reader);
+    }
 
     fn write_bytes(fd: &Fd, bytes: &[u8]) {
         let mut written = 0usize;

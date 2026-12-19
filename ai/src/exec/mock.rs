@@ -144,6 +144,16 @@ impl MockExecutor {
             .unwrap_or_else(|e| e.into_inner()) = Some(phase);
     }
 
+    /// The most recently minted custody id, if any (test control).
+    pub fn last_custody_id(&self) -> Option<CustodyId> {
+        let map = self
+            .inner
+            .custody
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.keys().max_by_key(|id| id.0).copied()
+    }
+
     /// Drive a minted entry to a new phase (simulating the
     /// reclaimer confirming settlement, a terminal failure, …).
     pub fn set_custody_phase(&self, id: CustodyId, phase: CustodyPhase) {

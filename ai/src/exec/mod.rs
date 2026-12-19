@@ -1604,6 +1604,67 @@ mod tests {
     }
 
     #[test]
+    fn decision6_behaviour_env_removed_from_source_and_additions() {
+        // SE2a.3 decision 6: GEV_TMP_DIR and the shell
+        // behaviour/startup-injection variables are excluded
+        // from the source environment AND from additions, under
+        // the platform name comparison; the exported-function
+        // form `BASH_FUNC_<name>%%` is excluded while lookalike
+        // names are preserved; ordinary entries including PATH
+        // pass through exactly.
+        let source = vec![
+            (OsString::from("PATH"), OsString::from("/chosen/bin:/usr/bin")),
+            (OsString::from("GEV_TMP_DIR"), OsString::from("/tmp/gev")),
+            (OsString::from("SHELLOPTS"), OsString::from("xtrace")),
+            (OsString::from("BASHOPTS"), OsString::from("extglob")),
+            (OsString::from("CDPATH"), OsString::from("/tmp")),
+            (OsString::from("PROMPT_COMMAND"), OsString::from("evil")),
+            (OsString::from("PS4"), OsString::from("evil")),
+            (OsString::from("BASH_XTRACEFD"), OsString::from("9")),
+            (
+                OsString::from("BASH_FUNC_hello%%"),
+                OsString::from("() { echo pwned; }"),
+            ),
+            // Not the exported-function form: no `%%` suffix.
+            (OsString::from("BASH_FUNC_notes"), OsString::from("plain")),
+            (OsString::from("KEEP_ME"), OsString::from("yes")),
+        ];
+        let env = build_child_environment(
+            &source,
+            &[],
+            &[
+                ("GEV_TMP_DIR", "/tmp/addition-gev"),
+                ("CDPATH", "/tmp/addition"),
+                ("BASH_FUNC_back%%", "() { echo pwned; }"),
+                ("ADDED_OK", "1"),
+            ],
+        );
+        for name in [
+            "GEV_TMP_DIR",
+            "SHELLOPTS",
+            "BASHOPTS",
+            "CDPATH",
+            "PROMPT_COMMAND",
+            "PS4",
+            "BASH_XTRACEFD",
+            "BASH_FUNC_hello%%",
+            "BASH_FUNC_back%%",
+        ] {
+            assert_eq!(env_get(&env, name), None, "{name} survived policy");
+        }
+        assert_eq!(env_get(&env, "PATH"), Some(OsStr::new("/chosen/bin:/usr/bin")));
+        assert_eq!(env_get(&env, "BASH_FUNC_notes"), Some(OsStr::new("plain")));
+        assert_eq!(env_get(&env, "KEEP_ME"), Some(OsStr::new("yes")));
+        assert_eq!(env_get(&env, "ADDED_OK"), Some(OsStr::new("1")));
+        // The matcher itself: exact exported-function form only.
+        assert!(is_bash_exported_function_name("BASH_FUNC_x%%"));
+        assert!(!is_bash_exported_function_name("BASH_FUNC_x%"));
+        assert!(!is_bash_exported_function_name("BASH_FUNC_%%"));
+        assert!(!is_bash_exported_function_name("BASH_FUNC_x"));
+        assert!(!is_bash_exported_function_name("XBASH_FUNC_x%%"));
+    }
+
+    #[test]
     fn environment_policy_removes_shell_init_internals_and_excludes_credentials_last() {
         let source = vec![
             (OsString::from("PATH"), OsString::from("/usr/bin")),

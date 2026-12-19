@@ -1192,6 +1192,7 @@ impl Session {
         let Some(cfg) = self.config.clone() else {
             return SendOutcome::Refused(Refusal::NoConfig);
         };
+        self.refresh_custody_hold();
         // B1 (policy ruling 5): a new turn is refused while an
         // execution remains active, without mutating the active
         // turn's history, identity, budgets, provider receiver or
@@ -1326,6 +1327,23 @@ impl Session {
                 &self.system_prompt,
                 Some((_, crate::context::HostPromptKind::CliCommand))
             )
+    }
+
+    /// SE2a.3: refresh the registry custody hold from the
+    /// executor's current status (non-blocking). Called from
+    /// `poll` and from the `&mut self` entry points that consult
+    /// the barrier (`send`, `approve`), so a barrier release is
+    /// observed at the first consultation after the registry
+    /// confirms it — never on elapsed time, and a missing entry
+    /// is never treated as reclaimed.
+    fn refresh_custody_hold(&mut self) {
+        if let Some((executor, custody_id)) = &self.exec_custody {
+            if let Some(report) = executor.custody_status(*custody_id) {
+                if report.phase.releases_barrier() {
+                    self.exec_custody = None;
+                }
+            }
+        }
     }
 
     fn execution_active(&self) -> bool {
@@ -2002,6 +2020,7 @@ impl Session {
     /// guard: an approval never overwrites a live execution handle or
     /// result receiver.
     pub fn approve(&mut self, id: ExecutionId) -> bool {
+        self.refresh_custody_hold();
         if self.execution_active() {
             return false;
         }
@@ -2552,15 +2571,8 @@ impl Session {
         // SE2a.3 custody barrier refresh: if the registry now
         // reports a barrier-releasing phase for the held token,
         // the barrier clears. This only *queries* status —
-        // poll never waits on cleanup, and a missing entry is
-        // not treated as reclaimed.
-        if let Some((executor, custody_id)) = &self.exec_custody {
-            if let Some(report) = executor.custody_status(*custody_id) {
-                if report.phase.releases_barrier() {
-                    self.exec_custody = None;
-                }
-            }
-        }
+        // poll never waits on cleanup.
+        self.refresh_custody_hold();
         // Authorisation-decision outcomes produced outside poll
         // (deny etc.) drain first.
         outcomes.extend(self.deferred_outcomes.drain(..));
