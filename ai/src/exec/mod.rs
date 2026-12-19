@@ -26,6 +26,8 @@ pub mod collector;
 pub mod mock;
 #[cfg(unix)]
 pub mod unix;
+#[cfg(unix)]
+pub mod unix_shell;
 
 /// Identity: Session-minted per-session sequence (the
 /// `log_ret_seq` precedent), bound at minting to the completed
@@ -654,6 +656,10 @@ fn set_env(env: &mut Vec<(OsString, OsString)>, key: OsString, value: OsString) 
 /// injection variables and supervisor internals, apply the
 /// deterministic additions, then apply the credential exclusions
 /// **last** so no addition can restore an excluded credential.
+/// The shell-init / supervisor-internal exclusion applies to the
+/// additions too (SE2a.2 correction B4): an addition naming one
+/// of those variables is dropped, never applied, so no addition
+/// can restore what the policy removed from the source.
 pub fn build_child_environment(
     source: &[(OsString, OsString)],
     credential_vars: &[OsString],
@@ -671,6 +677,22 @@ pub fn build_child_environment(
         set_env(&mut env, k.clone(), v.clone());
     }
     for (k, v) in additions {
+        // SE2a.2-C1 correction B4-R: this filter must use the
+        // same `env_names_equal` comparison as the source filter
+        // above and the credential removal below. The original B4
+        // fix used exact `contains` on the name lists, which
+        // diverges on Windows (where environment names compare
+        // case-insensitively): a mixed-case addition naming an
+        // excluded variable slipped past and restored it.
+        if SHELL_INIT_ENV_VARS
+            .iter()
+            .any(|n| env_names_equal(OsStr::new(k), OsStr::new(n)))
+            || SUPERVISOR_INTERNAL_ENV_VARS
+                .iter()
+                .any(|n| env_names_equal(OsStr::new(k), OsStr::new(n)))
+        {
+            continue;
+        }
         set_env(
             &mut env,
             OsString::from(k),
@@ -1275,6 +1297,119 @@ mod tests {
             &[("ADDED_CREDENTIAL", "from-addition")],
         );
         assert_eq!(env_get(&env, "ADDED_CREDENTIAL"), None);
+    }
+
+    #[test]
+    fn environment_additions_cannot_restore_shell_init_or_internals() {
+        // SE2a.2 correction B4: the exclusion of shell-init
+        // variables and supervisor internals applies to the
+        // deterministic additions as well as to the source — an
+        // addition naming one of them must be dropped, never
+        // applied — while ordinary additions still land and
+        // credential exclusions remain last.
+        let source = vec![(OsString::from("PATH"), OsString::from("/usr/bin"))];
+        let env = build_child_environment(
+            &source,
+            &[OsString::from("SYNTHETIC_CREDENTIAL")],
+            &[
+                ("BASH_ENV", "/tmp/addition-evil.sh"),
+                ("ENV", "/tmp/addition-evil2.sh"),
+                ("GEV_AI_LOG_DIR", "/tmp/addition-logs"),
+                ("SYNTHETIC_CREDENTIAL", "from-addition"),
+                ("GIT_PAGER", "cat"),
+            ],
+        );
+        assert_eq!(env_get(&env, "BASH_ENV"), None, "addition restored BASH_ENV");
+        assert_eq!(env_get(&env, "ENV"), None, "addition restored ENV");
+        assert_eq!(
+            env_get(&env, "GEV_AI_LOG_DIR"),
+            None,
+            "addition restored a supervisor internal"
+        );
+        assert_eq!(
+            env_get(&env, "SYNTHETIC_CREDENTIAL"),
+            None,
+            "credential exclusion must remain last"
+        );
+        assert_eq!(env_get(&env, "GIT_PAGER"), Some(OsStr::new("cat")));
+        assert_eq!(env_get(&env, "PATH"), Some(OsStr::new("/usr/bin")));
+    }
+
+    #[test]
+    fn environment_addition_exclusions_follow_platform_name_comparison() {
+        // SE2a.2-C1 correction B4-R: the deterministic-addition
+        // exclusion must use the same `env_names_equal` comparison
+        // as every other policy site (source filtering, credential
+        // removal) — case-insensitive on Windows, exact on Unix.
+        // The original B4 fix compared addition names with an exact
+        // `contains` on the exclusion lists, which diverges from
+        // `env_names_equal` on Windows: a mixed-case addition
+        // naming an excluded variable slipped past the filter and
+        // restored it under Windows environment semantics.
+        //
+        // This test is platform-appropriate by construction: on
+        // Windows it proves mixed-case additions cannot restore
+        // excluded variables (exercised by the Windows CI leg); on
+        // Unix it proves the existing case-sensitive semantics are
+        // retained — a differently-cased name is a genuinely
+        // different variable there and is preserved. (`env_get`
+        // itself compares with `env_names_equal`, so lookups here
+        // follow the platform semantics too.)
+        let env = build_child_environment(
+            &[],
+            &[OsString::from("Synthetic_Credential")],
+            &[
+                ("bash_env", "/tmp/mixed-case.sh"),
+                ("Env", "/tmp/mixed-case2.sh"),
+                ("gev_ai_log_dir", "/tmp/mixed-case-logs"),
+                ("synthetic_credential", "from-addition"),
+                ("GIT_PAGER", "cat"),
+            ],
+        );
+        if cfg!(windows) {
+            assert_eq!(
+                env_get(&env, "bash_env"),
+                None,
+                "mixed-case addition restored BASH_ENV under Windows comparison"
+            );
+            assert_eq!(
+                env_get(&env, "Env"),
+                None,
+                "mixed-case addition restored ENV under Windows comparison"
+            );
+            assert_eq!(
+                env_get(&env, "gev_ai_log_dir"),
+                None,
+                "mixed-case addition restored a supervisor internal under Windows comparison"
+            );
+            assert_eq!(
+                env_get(&env, "synthetic_credential"),
+                None,
+                "credential exclusion (applied last) must follow the platform comparison too"
+            );
+        } else {
+            assert_eq!(
+                env_get(&env, "bash_env"),
+                Some(OsStr::new("/tmp/mixed-case.sh")),
+                "Unix is case-sensitive: bash_env is a different variable from BASH_ENV"
+            );
+            assert_eq!(
+                env_get(&env, "Env"),
+                Some(OsStr::new("/tmp/mixed-case2.sh")),
+                "Unix is case-sensitive: Env is a different variable from ENV"
+            );
+            assert_eq!(
+                env_get(&env, "gev_ai_log_dir"),
+                Some(OsStr::new("/tmp/mixed-case-logs")),
+                "Unix is case-sensitive: gev_ai_log_dir is a different variable"
+            );
+            assert_eq!(
+                env_get(&env, "synthetic_credential"),
+                Some(OsStr::new("from-addition")),
+                "Unix is case-sensitive: the credential exclusion names a different variable"
+            );
+        }
+        assert_eq!(env_get(&env, "GIT_PAGER"), Some(OsStr::new("cat")));
     }
 
     #[test]

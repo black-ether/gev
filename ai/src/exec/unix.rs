@@ -53,9 +53,12 @@
 //!   fork performed by unrelated host code can still capture a
 //!   not-yet-CLOEXEC descriptor on non-atomic platforms, and the
 //!   child still inherits any unrelated host descriptors the host
-//!   created without CLOEXEC, plus the host's signal mask and
-//!   ignored dispositions. The residual host-wide window must be
-//!   resolved or explicitly accepted before host enablement.
+//!   created without CLOEXEC. The residual host-wide descriptor
+//!   window must be resolved or explicitly accepted before host
+//!   enablement. (Signal state is handled separately: since
+//!   SE2a.2 the pre-exec child resets its signal mask to empty
+//!   and inherited `SIG_IGN` dispositions to the default — see
+//!   `reset_child_signal_state`.)
 //! - Unwind custody (SE2a.1-C1/B2, unified in SE2a.1-C2):
 //!   supervision runs under `catch_unwind`; a panic (including in
 //!   the output consumer) triggers emergency cleanup with a
@@ -151,6 +154,7 @@ const READ_CHUNKS_PER_TURN: usize = 16;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 static SPAWN_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+const STAGE_SIGNAL: i32 = 7;
 const STAGE_SETSID: i32 = 1;
 const STAGE_DUP_STDOUT: i32 = 2;
 const STAGE_DUP_STDERR: i32 = 3;
@@ -747,6 +751,7 @@ enum TerminalCause {
 
 fn stage_name(stage: i32) -> &'static str {
     match stage {
+        STAGE_SIGNAL => "signal state setup",
         STAGE_SETSID => "setsid",
         STAGE_DUP_STDOUT => "dup2 stdout",
         STAGE_DUP_STDERR => "dup2 stderr",
@@ -905,6 +910,180 @@ fn make_pipe() -> Result<(Fd, Fd), String> {
     Ok((read, write))
 }
 
+/// Per-string transport limit, **including** the NUL terminator:
+/// Linux `MAX_ARG_STRLEN`, defined by the kernel as 32 pages —
+/// 131,072 bytes on the 4 KiB-page platforms this code runs on.
+/// What this module *measures* is each string's byte length plus
+/// one terminator byte; the limit it is compared against is that
+/// derived constant. It is applied on every Unix platform as a
+/// conservative policy bound (other platforms' own per-string
+/// kernel limits differ — e.g. macOS has no identical constant —
+/// so this is a deliberate conservative choice, not a claim that
+/// every platform's kernel enforces exactly this value).
+pub(crate) const MAX_ARG_STRING_BYTES: usize = 131_072;
+
+/// The compiled-in aggregate figure: on Linux the kernel's
+/// hard cap for argv+environment (2 MiB), used as the **cap** on
+/// derived limits — never as a fallback value in its own right
+/// (SE2a.2-C1 correction B2-R: the original B2 code fell back to
+/// this constant when `sysconf` failed, which overstates
+/// capacity whenever `RLIMIT_STACK` is reduced, since the real
+/// kernel limit is one quarter of the stack limit). On other
+/// Unix platforms this is the platform's fixed figure (macOS
+/// `ARG_MAX` is a genuine fixed 256 KiB limit, not a fallback).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) const TRANSPORT_AGGREGATE_LIMIT: usize = 2_097_152;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) const TRANSPORT_AGGREGATE_LIMIT: usize = 262_144;
+
+/// Where the aggregate transport limit came from. Reported
+/// honestly in refusal messages: a derived or fixed value is
+/// never presented as a runtime-queried one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransportLimitSource {
+    /// `sysconf(_SC_ARG_MAX)` returned a positive value.
+    Sysconf,
+    /// Derived from `getrlimit(RLIMIT_STACK)` after the sysconf
+    /// query failed (B2-R).
+    StackDerived,
+    /// The platform's fixed compiled-in figure (non-Linux Unix).
+    /// Constructed only on non-Linux Unix; on Linux the variant
+    /// exists so the source reporting in `transport_size_error`
+    /// is exhaustive across platforms.
+    #[allow(dead_code)]
+    FixedPlatform,
+    /// No source could establish a capacity; the request must
+    /// be refused before spawn.
+    Unavailable,
+}
+
+/// Derive the aggregate limit from a stack rlimit (B2-R): the
+/// Linux kernel allows argv+environment up to one quarter of
+/// the stack limit. `RLIM_INFINITY` is substituted with the
+/// kernel's default stack bound (`_STK_LIM`, 8 MiB), matching
+/// the kernel's own substitution, and the result is capped at
+/// the kernel's 2 MiB hard cap. A zero rlimit establishes
+/// nothing and yields `None`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn stack_derived_aggregate_limit(rlim_cur: libc::rlim_t) -> Option<usize> {
+    if rlim_cur == 0 {
+        return None;
+    }
+    let stack = if rlim_cur == libc::RLIM_INFINITY {
+        8 * 1024 * 1024
+    } else {
+        rlim_cur
+    };
+    let derived = (stack / 4).min(TRANSPORT_AGGREGATE_LIMIT as libc::rlim_t);
+    usize::try_from(derived).ok()
+}
+
+/// The aggregate argv+environment transport limit in force and
+/// its source. On Linux the kernel's limit is coupled to
+/// `RLIMIT_STACK` (one quarter of the stack limit, capped), so
+/// the limit is obtained at runtime via `sysconf(_SC_ARG_MAX)`
+/// (SE2a.2 correction B2). If that query fails or returns an
+/// indeterminate/non-positive value, the limit is **derived**
+/// from `getrlimit(RLIMIT_STACK)` (correction B2-R) — the flat
+/// 2 MiB constant is not a safe fallback under a reduced stack
+/// limit, as a forced sysconf failure under a 1 MiB stack
+/// demonstrated (the request was spawned and died at `execve`
+/// with E2BIG instead of being refused before fork). If neither
+/// source yields a value above the overhead reserve, the source
+/// is `Unavailable` and the caller must refuse before spawn:
+/// capacity that cannot be established is not capacity. Other
+/// Unix platforms use their fixed platform figure directly.
+pub(crate) fn aggregate_transport_limit() -> (Option<usize>, TransportLimitSource) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let value = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
+        if value > 0 {
+            return (Some(value as usize), TransportLimitSource::Sysconf);
+        }
+        let mut rl: libc::rlimit = unsafe { mem::zeroed() };
+        if unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut rl) } == 0 {
+            if let Some(derived) = stack_derived_aggregate_limit(rl.rlim_cur) {
+                if derived > TRANSPORT_OVERHEAD_RESERVE {
+                    return (Some(derived), TransportLimitSource::StackDerived);
+                }
+            }
+        }
+        (None, TransportLimitSource::Unavailable)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        (
+            Some(TRANSPORT_AGGREGATE_LIMIT),
+            TransportLimitSource::FixedPlatform,
+        )
+    }
+}
+
+/// Bytes of the aggregate limit reserved for invocation and
+/// kernel overhead (argv/env pointer vectors, auxiliary vector
+/// and stack headroom), never offered to caller data.
+pub(crate) const TRANSPORT_OVERHEAD_RESERVE: usize = 32_768;
+
+/// Validate the transport representation sizes before spawn
+/// (SE2a.2). `argv` and `env` are the exact byte strings that will
+/// be handed to `execve` (environment entries already joined as
+/// `name=value`), without their terminators. Returns a
+/// content-free description of the violated limit (sizes only —
+/// never argument or environment content) or `None` when the
+/// representation fits. This capacity is a property of the
+/// transport, distinct from the 128 KiB proposal ceiling on the
+/// model-facing command source (`MAX_SHELL_COMMAND_BYTES`).
+pub(crate) fn transport_size_error(argv: &[&[u8]], env: &[&[u8]]) -> Option<String> {
+    for bytes in argv.iter().chain(env.iter()) {
+        if bytes.len() + 1 > MAX_ARG_STRING_BYTES {
+            return Some(format!(
+                "transport size: one argument/environment string is {} bytes including its terminator, exceeding the per-string limit of {} bytes",
+                bytes.len() + 1,
+                MAX_ARG_STRING_BYTES
+            ));
+        }
+    }
+    let strings: usize = argv
+        .iter()
+        .chain(env.iter())
+        .map(|b| b.len() + 1)
+        .sum();
+    let pointers = (argv.len() + env.len() + 2) * std::mem::size_of::<*const libc::c_char>();
+    let total = strings + pointers;
+    let (aggregate_limit, source) = aggregate_transport_limit();
+    let Some(aggregate_limit) = aggregate_limit else {
+        // B2-R: capacity could not be established from any
+        // source — refuse before spawn rather than guess.
+        return Some(
+            "transport size: aggregate argv+environment capacity could not be established \
+             (sysconf(_SC_ARG_MAX) failed and no valid limit could be derived from \
+             getrlimit(RLIMIT_STACK)); refusing before spawn"
+                .to_string(),
+        );
+    };
+    let usable = aggregate_limit.saturating_sub(TRANSPORT_OVERHEAD_RESERVE);
+    if total > usable {
+        let limit_source = match source {
+            TransportLimitSource::Sysconf => {
+                "runtime aggregate limit from sysconf(_SC_ARG_MAX)"
+            }
+            TransportLimitSource::StackDerived => {
+                "aggregate limit derived from getrlimit(RLIMIT_STACK) \
+                 (one quarter of the stack limit, capped)"
+            }
+            TransportLimitSource::FixedPlatform => "platform aggregate limit",
+            TransportLimitSource::Unavailable => {
+                unreachable!("Unavailable carries no limit value")
+            }
+        };
+        return Some(format!(
+            "transport size: argv+environment occupy {total} bytes (strings, terminators and pointer vectors), exceeding the usable transport capacity of {usable} bytes ({limit_source} {aggregate_limit} minus {} bytes reserved for invocation overhead)",
+            TRANSPORT_OVERHEAD_RESERVE
+        ));
+    }
+    None
+}
+
 struct PreparedExec {
     executable: CString,
     _argv_strings: Vec<CString>,
@@ -959,6 +1138,20 @@ impl PreparedExec {
         let cwd = CString::new(spec.cwd.as_os_str().as_bytes())
             .map_err(|_| "working directory path contains NUL".to_string())?;
 
+        // SE2a.2: enforce representable transport sizes before any
+        // spawn work, so an oversized representation is a proven
+        // pre-exec failure (`SpawnFailed`), never an execve E2BIG
+        // discovered after the fork.
+        {
+            let argv_refs: Vec<&[u8]> =
+                argv_strings.iter().map(|c| c.as_bytes()).collect();
+            let env_refs: Vec<&[u8]> =
+                env_strings.iter().map(|c| c.as_bytes()).collect();
+            if let Some(reason) = transport_size_error(&argv_refs, &env_refs) {
+                return Err(reason);
+            }
+        }
+
         Ok(PreparedExec {
             executable,
             _argv_strings: argv_strings,
@@ -1000,6 +1193,108 @@ unsafe fn write_child_error(error_fd: i32, stage: i32, errno: i32) -> ! {
     libc::_exit(127)
 }
 
+/// The highest signal number sanitised in the child: on Linux
+/// the full range through `SIGRTMAX` (64), covering the realtime
+/// signals; elsewhere the portable range through 31.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn max_signal_number() -> i32 {
+    libc::SIGRTMAX()
+}
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn max_signal_number() -> i32 {
+    31
+}
+
+/// Child signal-state policy (SE2a.2, integration obligation 1;
+/// correction B3): the executed program starts with an **empty
+/// signal mask** and with every signal that the host process was
+/// *ignoring* reset to its default disposition, across the full
+/// supported signal range — on Linux including the realtime
+/// signals `SIGRTMIN..=SIGRTMAX`. Dispositions the host set to a
+/// handler cannot survive `execve` anyway (the kernel resets
+/// caught signals to the default), so the only inherited state
+/// that can leak into the child is the mask and `SIG_IGN`
+/// dispositions — both are sanitised here.
+///
+/// Ordering: dispositions are restored **first**, while the
+/// inherited mask still blocks any signal whose disposition is
+/// being changed; the mask is cleared **last**, so no sanitised
+/// signal is ever observable in a half-restored state. This runs
+/// after `setsid` (see `exec_child`): the child's independent
+/// session is established before the sanitised state can be
+/// exposed to anything.
+///
+/// Reserved-signal query failures are handled explicitly and
+/// narrowly (SE2a.2-C1 correction B3-R): a query failure is
+/// **skipped** only when it is the recognised reserved-signal
+/// failure — on Linux/glibc, signals 32 and 33 (reserved by
+/// glibc for NPTL; the kernel rejects disposition queries for
+/// them) failing with `EINVAL`. Those two are never claimed as
+/// covered. **Any other** query failure is an unexpected setup
+/// failure and is reported through the validated pre-exec
+/// handshake (stage `STAGE_SIGNAL`) carrying the actual error
+/// number, exactly like a signal that was successfully queried
+/// as ignored but cannot be reset. `pthread_sigmask`
+/// returns its error number directly (it does not set `errno`);
+/// that returned value is what is reported. Only
+/// async-signal-safe calls are used (`sigaction`, `sigemptyset`,
+/// `pthread_sigmask`). The parent's own mask and dispositions are
+/// never touched: this runs in the forked child only.
+/// Whether a `sigaction` query failure is the recognised
+/// reserved-signal failure that may be skipped (B3-R): on
+/// Linux/glibc exactly signals 32 and 33 — the pair glibc
+/// reserves for NPTL, below `SIGRTMIN` (34) — failing with
+/// `EINVAL`. No reserved pair is known on other Unix platforms,
+/// so there no query failure is recognised and every failure is
+/// reported. Matching is on the signal number **and** the error
+/// number: an `EIO` (or any other error) on those signals, or an
+/// `EINVAL` on any other signal, is unexpected and must not be
+/// silently skipped.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn is_recognised_reserved_signal_failure(sig: i32, err: i32) -> bool {
+    (sig == 32 || sig == 33) && err == libc::EINVAL
+}
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn is_recognised_reserved_signal_failure(_sig: i32, _err: i32) -> bool {
+    false
+}
+
+unsafe fn reset_child_signal_state(error_write: i32) {
+    let max_sig = max_signal_number();
+    let mut sig = 1;
+    while sig <= max_sig {
+        if sig != libc::SIGKILL && sig != libc::SIGSTOP {
+            let mut old: libc::sigaction = mem::zeroed();
+            if libc::sigaction(sig, std::ptr::null(), &mut old) != 0 {
+                // Query failed. Only the recognised reserved
+                // signals may be skipped (see the policy above);
+                // anything else is a proven setup failure and is
+                // reported with its actual error number.
+                let err = child_errno();
+                if !is_recognised_reserved_signal_failure(sig, err) {
+                    write_child_error(error_write, STAGE_SIGNAL, err);
+                }
+            } else if old.sa_sigaction == libc::SIG_IGN {
+                let mut act: libc::sigaction = mem::zeroed();
+                act.sa_sigaction = libc::SIG_DFL;
+                libc::sigemptyset(&mut act.sa_mask);
+                if libc::sigaction(sig, &act, std::ptr::null_mut()) != 0 {
+                    write_child_error(error_write, STAGE_SIGNAL, child_errno());
+                }
+            }
+        }
+        sig += 1;
+    }
+    // Unblock last: restore dispositions before exposing the
+    // child to delivery under the sanitised state.
+    let mut empty: libc::sigset_t = mem::zeroed();
+    libc::sigemptyset(&mut empty);
+    let rc = libc::pthread_sigmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+    if rc != 0 {
+        write_child_error(error_write, STAGE_SIGNAL, rc);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn exec_child(
     executable: *const libc::c_char,
@@ -1015,9 +1310,14 @@ unsafe fn exec_child(
     libc::close(error_read);
     libc::close(output_read);
 
+    // The child's independent session is established first
+    // (correction B3): only then is the signal state sanitised,
+    // so the sanitised behaviour is never exposed before the
+    // session exists.
     if libc::setsid() < 0 {
         write_child_error(error_write, STAGE_SETSID, child_errno());
     }
+    reset_child_signal_state(error_write);
     if libc::dup2(output_write, libc::STDOUT_FILENO) < 0 {
         write_child_error(error_write, STAGE_DUP_STDOUT, child_errno());
     }
@@ -1077,7 +1377,8 @@ fn step_handshake(
                 // never a fabricated SpawnFailed.
                 let valid_stage = matches!(
                     stage,
-                    STAGE_SETSID
+                    STAGE_SIGNAL
+                        | STAGE_SETSID
                         | STAGE_DUP_STDOUT
                         | STAGE_DUP_STDERR
                         | STAGE_DUP_STDIN
@@ -1824,6 +2125,57 @@ mod tests {
             )
         };
         write_bytes(fd, bytes);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn stack_derived_aggregate_limit_matches_kernel_rule() {
+        // B2-R: one quarter of the stack limit, capped at the
+        // kernel's 2 MiB hard cap; RLIM_INFINITY substitutes the
+        // 8 MiB default stack bound; zero establishes nothing.
+        assert_eq!(stack_derived_aggregate_limit(1024 * 1024), Some(262_144));
+        assert_eq!(
+            stack_derived_aggregate_limit(8 * 1024 * 1024),
+            Some(2_097_152)
+        );
+        assert_eq!(
+            stack_derived_aggregate_limit(1024 * 1024 * 1024),
+            Some(2_097_152)
+        );
+        assert_eq!(
+            stack_derived_aggregate_limit(libc::RLIM_INFINITY),
+            Some(2_097_152)
+        );
+        assert_eq!(stack_derived_aggregate_limit(0), None);
+    }
+
+    #[test]
+    fn reserved_signal_failure_recognition_is_exact() {
+        // B3-R: only the recognised reserved-signal failure may
+        // be skipped — signal number AND error number must both
+        // match. (On non-Linux Unix nothing is recognised.)
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            assert!(is_recognised_reserved_signal_failure(32, libc::EINVAL));
+            assert!(is_recognised_reserved_signal_failure(33, libc::EINVAL));
+            assert!(!is_recognised_reserved_signal_failure(32, libc::EIO));
+            assert!(!is_recognised_reserved_signal_failure(
+                libc::SIGTERM,
+                libc::EINVAL
+            ));
+            assert!(!is_recognised_reserved_signal_failure(
+                libc::SIGTERM,
+                libc::EIO
+            ));
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            assert!(!is_recognised_reserved_signal_failure(32, libc::EINVAL));
+            assert!(!is_recognised_reserved_signal_failure(
+                libc::SIGTERM,
+                libc::EIO
+            ));
+        }
     }
 
     #[test]
