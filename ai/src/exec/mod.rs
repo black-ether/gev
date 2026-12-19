@@ -936,8 +936,12 @@ pub trait ShellExecutor: Send + Sync {
     /// Mark a published terminal custody report as holder-observed so
     /// the registry may safely reclaim its slot (SE2a.3-C1/C2). This
     /// is the only transition that sets holder observation: producer
-    /// completion (inline reclamation or abandonment) does not. Default
-    /// is a no-op (retention is never weakened by its absence), but
+    /// completion (inline reclamation or abandonment) does not.
+    /// Acknowledgment applies only to barrier-releasing phases
+    /// (`Reclaimed` or recorded `Abandoned`); an early acknowledgment
+    /// while custody is still running/unresolved/failed is ignored and
+    /// cannot make the future terminal report evictable. Default is a
+    /// no-op (retention is never weakened by its absence), but
     /// acknowledgment is part of the host contract: a direct-executor
     /// host that never acknowledges a terminal report will eventually
     /// hit pre-fork admission refusal when unacknowledged reports fill
@@ -1574,6 +1578,7 @@ pub fn spawn_custody_joiner(handle: ExecHandle) -> CustodyWatch {
     let started = Instant::now();
     let state = Arc::new(CustodyState {
         done: AtomicBool::new(false),
+        settled: AtomicBool::new(false),
         cleanup_failed: AtomicBool::new(false),
         custody: std::sync::Mutex::new(None),
         executor: std::sync::Mutex::new(handle.executor.clone()),
@@ -1657,6 +1662,11 @@ pub fn spawn_custody_joiner(handle: ExecHandle) -> CustodyWatch {
 struct CustodyState {
     /// The joiner finished joining the worker and recorded its end.
     done: AtomicBool,
+    /// Confirmed settlement was observed (or a recorded abandonment
+    /// released the barrier): repeated observation is idempotently
+    /// released and must never fall back to the cleanup-failed state or
+    /// fabricate an unconfirmed abandonment record.
+    settled: AtomicBool,
     /// The worker panicked or reported cleanup other than Complete:
     /// reclamation is not confirmed, so the barrier stays held.
     cleanup_failed: AtomicBool,
@@ -1700,6 +1710,10 @@ impl CustodyWatch {
         if !self.state.done.load(Ordering::SeqCst) {
             return true;
         }
+        if self.state.settled.load(Ordering::SeqCst) {
+            self.clear_settled_executor();
+            return false;
+        }
         // SE2a.3: with a registry token, the executor's custody
         // status decides (a missing entry is *not* treated as
         // reclaimed — the barrier stays held, fail-closed). Once the
@@ -1719,6 +1733,8 @@ impl CustodyWatch {
                         held.acknowledged = true;
                     }
                     *custody = None;
+                    self.state.cleanup_failed.store(false, Ordering::SeqCst);
+                    self.state.settled.store(true, Ordering::SeqCst);
                     drop(custody);
                     self.clear_settled_executor();
                     false
@@ -1735,6 +1751,7 @@ impl CustodyWatch {
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
         {
+            self.state.settled.store(true, Ordering::SeqCst);
             self.clear_settled_executor();
             return false;
         }
@@ -1751,6 +1768,7 @@ impl CustodyWatch {
                 }
             }
         }
+        self.state.settled.store(true, Ordering::SeqCst);
         self.clear_settled_executor();
         false
     }
@@ -1781,6 +1799,9 @@ impl CustodyWatch {
         let executor = self.executor()?;
         if let Some(report) = recover_dispatch_custody(&executor, self.state.dispatch_id) {
             return Some(report);
+        }
+        if self.state.settled.load(Ordering::SeqCst) {
+            return None;
         }
         if self.state.done.load(Ordering::SeqCst)
             && self.state.cleanup_failed.load(Ordering::SeqCst)
@@ -1842,6 +1863,9 @@ impl CustodyWatch {
         {
             return Some(existing);
         }
+        if self.state.settled.load(Ordering::SeqCst) {
+            return None;
+        }
         if !self.state.cleanup_failed.load(Ordering::SeqCst) {
             return None;
         }
@@ -1864,6 +1888,7 @@ impl CustodyWatch {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
         self.state.cleanup_failed.store(false, Ordering::SeqCst);
+        self.state.settled.store(true, Ordering::SeqCst);
         self.clear_settled_executor();
         Some(report)
     }
@@ -1977,6 +2002,65 @@ mod tests {
         assert!(err.contains("duplicate"), "{err}");
         assert!(reject_duplicate_json_fields("{\"a\":[{\"b\":1,\"b\":2}]}").is_err());
         assert!(reject_duplicate_json_fields("{\"a\":1,\"b\":2}").is_ok());
+    }
+
+    #[test]
+    fn custody_watch_outstanding_is_idempotent_after_confirmed_settlement() {
+        let mock = Arc::new(mock::MockExecutor::new());
+        mock.mint_custody_in_phase(CustodyPhase::Reclaimed);
+        let req = PreparedExecRequest {
+            execution_id: ExecutionId(7),
+            dispatch_id: DispatchId::mint(),
+            command: "true".to_string(),
+            shell: ResolvedShell {
+                dialect: ExecDialect::Bash,
+                executable: PathBuf::from("/bin/bash"),
+            },
+            cwd: PathBuf::from("/tmp"),
+            env: Vec::new(),
+            timeout: Duration::from_secs(30),
+            timeout_clamped: false,
+            output_limits: OutputLimits::default(),
+            redaction: RedactionConfig::default(),
+        };
+        let result = mock.execute(req, ExecControl::new(), Arc::new(NullSink));
+        let id = result.custody_id.expect("mock custody token");
+        let executor: Arc<dyn ShellExecutor> = mock.clone();
+        let state = Arc::new(CustodyState {
+            done: AtomicBool::new(true),
+            settled: AtomicBool::new(false),
+            // The reported defect state: a stale cleanup-failed flag must
+            // not survive confirmed token settlement.
+            cleanup_failed: AtomicBool::new(true),
+            custody: std::sync::Mutex::new(Some(HeldCustody {
+                executor: executor.clone(),
+                id,
+                acknowledged: false,
+            })),
+            executor: std::sync::Mutex::new(Some(executor)),
+            execution_id: ExecutionId(7),
+            dispatch_id: DispatchId::mint(),
+            started: Instant::now(),
+            unconfirmed_abandoned: std::sync::Mutex::new(None),
+        });
+        let watch = CustodyWatch { state };
+        assert!(!watch.outstanding(), "first observation sees confirmed settlement");
+        assert!(
+            !watch.outstanding(),
+            "repeated observation must not resurrect the barrier"
+        );
+        assert!(
+            watch.custody_report().is_none(),
+            "settled watch must not synthesize custody evidence"
+        );
+        assert!(
+            watch.abandon_custody().is_none(),
+            "settled watch must not fabricate an unconfirmed abandonment record"
+        );
+        assert!(
+            mock.custody_acknowledged(id),
+            "confirmed settlement acknowledged the releasing report"
+        );
     }
 
     #[test]

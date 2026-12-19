@@ -5,7 +5,7 @@
 //! `CleanupStatus::Complete` for that reason (A9.1's return
 //! obligation is honoured trivially).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,6 +31,7 @@ struct MockInner {
     /// drive transitions with `set_custody_phase`.
     custody: Mutex<HashMap<CustodyId, CustodyReport>>,
     dispatch_custody: Mutex<HashMap<DispatchId, CustodyId>>,
+    custody_acknowledged: Mutex<HashSet<CustodyId>>,
     custody_seq: AtomicUsize,
     mint_custody_phase: Mutex<Option<CustodyPhase>>,
     shutdown_calls: AtomicUsize,
@@ -169,6 +170,17 @@ impl MockExecutor {
                 report.resources_not_reclaimed = true;
             }
         }
+    }
+
+    /// Whether the mock has recorded holder acknowledgment for a
+    /// barrier-releasing custody report (mirrors the real contract:
+    /// early acknowledgment of a non-releasing phase is ignored).
+    pub fn custody_acknowledged(&self, id: CustodyId) -> bool {
+        self.inner
+            .custody_acknowledged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&id)
     }
 
     /// Number of `shutdown` calls observed.
@@ -381,6 +393,21 @@ impl ShellExecutor for MockExecutor {
         let report = map.get(&id).cloned();
         report
     }
+
+    fn acknowledge_custody(&self, id: CustodyId) {
+        let map = self
+            .inner
+            .custody
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.get(&id).is_some_and(|r| r.phase.releases_barrier()) {
+            self.inner
+                .custody_acknowledged
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -442,6 +469,33 @@ mod tests {
         assert_eq!(result.outcome, ExecOutcome::Cancelled);
         assert_eq!(mock.cancelled_at_entry(), 1);
         assert_eq!(mock.calls(), 1);
+    }
+
+    #[test]
+    fn acknowledgment_is_restricted_to_barrier_releasing_phases() {
+        let mock = MockExecutor::new();
+        mock.mint_custody_in_phase(CustodyPhase::Unresolved);
+        let result = mock.execute(
+            request(5),
+            ExecControl::new(),
+            Arc::new(super::super::NullSink),
+        );
+        let id = result.custody_id.expect("custody token");
+        mock.acknowledge_custody(id);
+        assert!(
+            !mock.custody_acknowledged(id),
+            "early acknowledgment of Unresolved must be ignored"
+        );
+        mock.set_custody_phase(id, CustodyPhase::Abandoned);
+        assert!(
+            !mock.custody_acknowledged(id),
+            "early acknowledgment must not carry into the terminal report"
+        );
+        mock.acknowledge_custody(id);
+        assert!(
+            mock.custody_acknowledged(id),
+            "barrier-releasing acknowledgment must be recorded"
+        );
     }
 
     #[test]

@@ -1547,10 +1547,16 @@ impl CustodyRegistry {
 
     /// Mark a published terminal report holder-observed so its slot
     /// may be reclaimed under capacity pressure. This is the only
-    /// transition that sets `holder_observed`.
+    /// transition that sets `holder_observed`, and it applies only to
+    /// barrier-releasing phases: an early acknowledgment while custody
+    /// is still unresolved/failed is ignored and cannot make the later
+    /// terminal report evictable.
     pub fn acknowledge(&self, id: CustodyId) {
         if let Some(shared) = self.map_lock().entries.get(&id).cloned() {
-            shared.lock().holder_observed = true;
+            let mut s = shared.lock();
+            if s.phase.releases_barrier() {
+                s.holder_observed = true;
+            }
         }
     }
 

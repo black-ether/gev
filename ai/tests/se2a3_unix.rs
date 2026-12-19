@@ -2535,6 +2535,53 @@ fn watch_ack_then_evict_does_not_resurrect_session_barrier() {
 }
 
 #[test]
+fn early_ack_while_unresolved_does_not_make_abandoned_report_evictable() {
+    // Converted Hana X1: early acknowledgment while custody is not
+    // barrier-releasing is ignored; only acknowledgment of the
+    // recorded Abandoned report permits its slot to be evicted.
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c2-x1-early-ack");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = UnixShellExecutor::with_registry(
+        gev_ai::exec::unix::CustodyRegistry::with_capacity(1),
+    );
+    let seam = SeamGuard::enumeration_failure();
+    let result = run(&executor, &request(301, "exit 0", &cwd, base_env()));
+    let id = result.custody_id.expect("token");
+    let before = executor.custody_status(id).expect("custody report");
+    assert!(
+        !before.phase.releases_barrier(),
+        "early ack probe needs a non-releasing phase: {before:?}"
+    );
+    executor.acknowledge_custody(id);
+    let abandoned = executor.abandon_custody(id).expect("abandon report");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned, "{abandoned:?}");
+    assert!(abandoned.resources_not_reclaimed, "{abandoned:?}");
+    seam.off();
+    for i in 0..4u64 {
+        let req = request(310 + i, "exit 0", &cwd, base_env());
+        let r = run(&executor, &req);
+        assert!(matches!(r.outcome, ExecOutcome::Exited(0)), "{r:?}");
+        if let Some(report) = executor.custody_status_for_dispatch(req.dispatch_id) {
+            if report.phase.releases_barrier() {
+                executor.acknowledge_custody(report.custody_id);
+            }
+        }
+    }
+    assert!(
+        executor.custody_status(id).is_some(),
+        "early acknowledgment must not make the later Abandoned report evictable"
+    );
+    // Acknowledging the releasing report now permits its eviction.
+    executor.acknowledge_custody(id);
+    let _ = run(&executor, &request(320, "exit 0", &cwd, base_env()));
+    assert!(
+        executor.custody_status(id).is_none(),
+        "barrier-releasing acknowledgment permits eviction under pressure"
+    );
+}
+
+#[test]
 fn abandoned_report_retained_until_holder_acknowledges() {
     // Converted P6 at capacity 1: producer-side abandonment does not
     // mark the recovery report holder-observed.
