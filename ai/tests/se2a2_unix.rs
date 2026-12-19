@@ -221,13 +221,23 @@ fn reduced_stack_child() {
     let dir = gev_ai::temp::TestDir::new("se2a2-b2-stack");
     let cwd = std::fs::canonicalize(dir.path()).unwrap();
     let marker = cwd.join("reduced-stack-ran");
+    // Fallback mode (B2-R): an LD_PRELOAD interposition forces
+    // `sysconf(_SC_ARG_MAX)` to fail; the transport limit must
+    // then be derived from this reduced stack limit (or the
+    // request refused), never the old flat 2 MiB constant.
+    let fallback_mode = std::env::var_os("GEV_SE2A2_STACK_FALLBACK").is_some();
     unsafe {
         let mut rl: libc::rlimit = std::mem::zeroed();
         assert_eq!(libc::getrlimit(libc::RLIMIT_STACK, &mut rl), 0);
         rl.rlim_cur = 1024 * 1024;
         assert_eq!(libc::setrlimit(libc::RLIMIT_STACK, &rl), 0);
-        // Sanity: the runtime query now reports the reduced limit.
-        assert_eq!(libc::sysconf(libc::_SC_ARG_MAX), 262_144);
+        if fallback_mode {
+            // Sanity: the interposition is really in force.
+            assert_eq!(libc::sysconf(libc::_SC_ARG_MAX), -1);
+        } else {
+            // Sanity: the runtime query now reports the reduced limit.
+            assert_eq!(libc::sysconf(libc::_SC_ARG_MAX), 262_144);
+        }
     }
     // ~512 KiB of environment: fits the static 2 MiB aggregate
     // (the faulty implementation ran it), exceeds the runtime
@@ -242,6 +252,12 @@ fn reduced_stack_child() {
     match &result.outcome {
         ExecOutcome::SpawnFailed(reason) => {
             assert!(reason.contains("transport size"), "reason: {reason}");
+            if fallback_mode {
+                assert!(
+                    reason.contains("getrlimit"),
+                    "fallback path must name its getrlimit-derived source: {reason}"
+                );
+            }
         }
         other => panic!("oversized-for-runtime-limit request must be SpawnFailed, got {other:?}"),
     }
@@ -268,6 +284,119 @@ fn transport_limit_uses_runtime_arg_max_under_reduced_stack() {
     );
 }
 
+/// Fault-injection interposition library (SE2a.2-C1 corrections
+/// B2-R / B3-R), loaded into a helper copy of this test binary via
+/// `LD_PRELOAD`. It reproduces Hana's injections without any
+/// production-code seam:
+///
+/// - `GEV_SE2A2_FORCE_SYSCONF_FAIL` set → `sysconf(_SC_ARG_MAX)`
+///   returns -1/EINVAL (B2-R).
+/// - `GEV_SE2A2_INJECT_SIGACTION="<signo>:<errno>"` set → a
+///   *query* (`oldact` only) for that signal fails with that errno
+///   (B3-R); installs and all other queries pass through.
+///
+/// All decisions are captured once in the constructor (which also
+/// resolves the real symbols via `dlsym`), so the wrappers
+/// themselves only read plain globals and call the real function —
+/// nothing non-async-signal-safe is introduced into the forked
+/// supervisor child's calls.
+#[cfg(target_os = "linux")]
+const INTERPOSE_C: &str = r#"
+#define _GNU_SOURCE
+#include <unistd.h>
+#include <signal.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef long (*sysconf_fn)(int);
+typedef int (*sigaction_fn)(int, const struct sigaction *, struct sigaction *);
+
+static sysconf_fn real_sysconf_fn;
+static sigaction_fn real_sigaction_fn;
+static int force_sysconf_fail;
+static int inj_signo = -1;
+static int inj_errno;
+
+__attribute__((constructor)) static void se2a2_interpose_init(void) {
+    real_sysconf_fn = (sysconf_fn)dlsym(RTLD_NEXT, "sysconf");
+    real_sigaction_fn = (sigaction_fn)dlsym(RTLD_NEXT, "sigaction");
+    force_sysconf_fail = getenv("GEV_SE2A2_FORCE_SYSCONF_FAIL") != NULL;
+    const char *inj = getenv("GEV_SE2A2_INJECT_SIGACTION");
+    if (inj) {
+        const char *colon = strchr(inj, ':');
+        if (colon) {
+            inj_signo = (int)strtol(inj, NULL, 10);
+            inj_errno = (int)strtol(colon + 1, NULL, 10);
+        }
+    }
+}
+
+long sysconf(int name) {
+    if (force_sysconf_fail && name == _SC_ARG_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    return real_sysconf_fn(name);
+}
+
+int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact) {
+    if (act == NULL && signum == inj_signo) {
+        errno = inj_errno;
+        return -1;
+    }
+    return real_sigaction_fn(signum, act, oldact);
+}
+"#;
+
+#[cfg(target_os = "linux")]
+fn compile_interpose_lib(dir: &Path) -> PathBuf {
+    let source = dir.join("se2a2_interpose.c");
+    let lib = dir.join("se2a2_interpose.so");
+    std::fs::write(&source, INTERPOSE_C).unwrap();
+    let status = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&lib)
+        .arg(&source)
+        .arg("-ldl")
+        .status()
+        .expect("cc must be available to build the fault-injection library");
+    assert!(status.success(), "fault-injection library must compile");
+    lib
+}
+
+/// B2-R: with `sysconf(_SC_ARG_MAX)` forced to fail and the stack
+/// limit reduced to 1 MiB, the old flat 2 MiB fallback overstated
+/// capacity and a ~512 KiB request was spawned. The corrected
+/// fallback derives the limit from `getrlimit(RLIMIT_STACK)`
+/// (1 MiB / 4 = 256 KiB) and rejects the request before fork,
+/// naming the derived source.
+#[cfg(target_os = "linux")]
+#[test]
+fn transport_limit_fallback_derives_from_stack_when_sysconf_fails() {
+    if std::env::var_os("GEV_SE2A2_STACK_HELPER").is_some() {
+        return;
+    }
+    let dir = gev_ai::temp::TestDir::new("se2a2-b2r-fallback");
+    let so = compile_interpose_lib(dir.path());
+    let exe = std::env::current_exe().expect("test binary path");
+    let output = std::process::Command::new(&exe)
+        .args(["--exact", "reduced_stack_child", "--nocapture", "--test-threads=1"])
+        .env("GEV_SE2A2_STACK_HELPER", "1")
+        .env("GEV_SE2A2_STACK_FALLBACK", "1")
+        .env("GEV_SE2A2_FORCE_SYSCONF_FAIL", "1")
+        .env("LD_PRELOAD", &so)
+        .output()
+        .expect("fallback helper spawns");
+    assert!(
+        output.status.success(),
+        "fallback helper failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// Unprivileged-access helper body (B5). Runs only when
 /// re-invoked under `setpriv` as `nobody` by
 /// `resolver_access_check_skips_unusable_first_candidate_unprivileged`,
@@ -285,10 +414,37 @@ fn access_helper_body() {
     let expected = PathBuf::from(
         std::env::var("GEV_SE2A2_ACCESS_EXPECTED").expect("expected resolved path"),
     );
-    let env = vec![(s("PATH"), s(&path_env))];
+    assert_unusable_candidate_rejected(&path_env, &unusable, &expected);
+}
+
+/// The B5/B5-R assertions, shared by the root-owned `nobody`
+/// helper and the self-owned mode-011 regression: the candidate
+/// at `unusable` has at least one execute *bit* set (so a
+/// bits-only check would accept it) but `access(2)` refuses it
+/// for the executing identity. Discovery must skip it, explicit
+/// selection must refuse it, and a pinned request must be
+/// refused with no substitution — while the usable candidate
+/// resolves and executes.
+fn assert_unusable_candidate_rejected(path_env: &str, unusable: &Path, expected: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    // Fixture premise, verified for the executing identity: the
+    // bits claim "executable", access(2) disagrees.
+    let mode = std::fs::metadata(unusable).unwrap().permissions().mode();
+    assert_ne!(
+        mode & 0o111,
+        0,
+        "fixture premise: candidate must carry an execute bit (mode {mode:o})"
+    );
+    let c_path = std::ffi::CString::new(unusable.as_os_str().as_encoded_bytes()).unwrap();
+    let access_rc = unsafe { libc::access(c_path.as_ptr(), libc::X_OK) };
+    assert_eq!(
+        access_rc, -1,
+        "fixture premise: access(X_OK) must refuse the candidate for this identity"
+    );
+
+    let env = vec![(s("PATH"), s(path_env))];
     // Discovery skips the candidate this process cannot execute
-    // (owner-only execute bit, owned by root; we are nobody) and
-    // resolves the usable second candidate.
+    // and resolves the usable second candidate.
     let resolved = resolve_unix_shell(ShellSelection::Auto, &env)
         .expect("discovery must fall back to the usable candidate");
     assert_eq!(resolved.executable, expected, "discovery must skip the unusable candidate");
@@ -307,11 +463,11 @@ fn access_helper_body() {
     let mut req = request(
         "printf ok",
         Path::new("/tmp"),
-        vec![(s("PATH"), s(&path_env))],
+        vec![(s("PATH"), s(path_env))],
     );
     req.shell = ResolvedShell {
         dialect: ExecDialect::Bash,
-        executable: unusable,
+        executable: unusable.to_path_buf(),
     };
     let (result, _out) = capture(&req, ExecControl::new());
     assert!(
@@ -323,7 +479,7 @@ fn access_helper_body() {
     let mut req = request(
         "printf ok",
         Path::new("/tmp"),
-        vec![(s("PATH"), s(&path_env))],
+        vec![(s("PATH"), s(path_env))],
     );
     req.shell = resolved;
     let (result, out) = capture(&req, ExecControl::new());
@@ -399,6 +555,108 @@ fn resolver_access_check_skips_unusable_first_candidate_unprivileged() {
     assert!(
         output.status.success(),
         "unprivileged access helper failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// B5-R: a non-vacuous permission regression for ordinary
+/// unprivileged CI runners. The old B5 test needed root +
+/// setpriv to become `nobody`, so on a normal runner it printed
+/// a skip line and still reported `ok` — exercising nothing.
+///
+/// The fixture here is a **self-owned** candidate with mode
+/// `0o011` (`---x--x--x`): the permission bits carry execute
+/// bits (group/other), so a bits-only check accepts the file —
+/// but `access(2)` decides by the *owner* class for the file's
+/// owner, and the owner bits are `---`, so the owner gets
+/// EACCES. That bits-vs-access divergence is exercisable by the
+/// file's own owner with no privileges at all:
+///
+/// - unprivileged (the ordinary CI case): the assertions run
+///   in-process — no skip;
+/// - root (this development VM): root's `access(2)` answers by
+///   a different rule (any execute bit suffices), so the
+///   fixture is chowned to `nobody` and the same assertions run
+///   in the setpriv helper, where `nobody` is the owner;
+/// - root without setpriv: prints its skip reason — the only
+///   remaining skip path, and it is reported as a skip, never
+///   as coverage.
+#[test]
+fn resolver_access_check_self_owned_mode011_candidate() {
+    if std::env::var_os("GEV_SE2A2_ACCESS_PATH").is_some() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let base = std::env::temp_dir().join(format!("se2a2-b5r-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir1 = base.join("first");
+    let dir2 = base.join("second");
+    std::fs::create_dir_all(&dir1).unwrap();
+    std::fs::create_dir_all(&dir2).unwrap();
+    for d in [&base, &dir1, &dir2] {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // First candidate: self-owned, mode 011 — execute bits set
+    // for group/other, no permissions at all for the owner.
+    let unusable = dir1.join("bash");
+    std::fs::write(&unusable, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&unusable, std::fs::Permissions::from_mode(0o011)).unwrap();
+    // Second candidate: usable by everyone.
+    let usable = dir2.join("bash");
+    std::os::unix::fs::symlink("/bin/bash", &usable).unwrap();
+    let path_env = format!("{}:{}", dir1.display(), dir2.display());
+
+    let euid = unsafe { libc::geteuid() };
+    if euid != 0 {
+        // Ordinary unprivileged runner: we own the candidate,
+        // the owner class decides, the divergence holds here.
+        assert_unusable_candidate_rejected(&path_env, &unusable, &usable);
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    }
+    if !Path::new("/usr/bin/setpriv").exists() {
+        eprintln!(
+            "B5-R self-owned test skipped: running as root without setpriv \
+             cannot reproduce the owner-class access answer"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    }
+    // Root: hand the fixture to `nobody` so the helper process
+    // is the file's owner, then run the shared assertions there
+    // via the existing helper-body protocol.
+    let c_unusable =
+        std::ffi::CString::new(unusable.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(
+        unsafe { libc::chown(c_unusable.as_ptr(), 65534, 65534) },
+        0,
+        "chown of the mode-011 fixture to nobody must succeed as root"
+    );
+    let helper = base.join("se2a2-access-helper");
+    std::fs::copy(std::env::current_exe().unwrap(), &helper).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = std::process::Command::new("/usr/bin/setpriv")
+        .args([
+            "--reuid=65534",
+            "--regid=65534",
+            "--clear-groups",
+            helper.to_str().unwrap(),
+            "--exact",
+            "access_helper_body",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("GEV_SE2A2_ACCESS_PATH", &path_env)
+        .env("GEV_SE2A2_ACCESS_UNUSABLE", unusable.to_str().unwrap())
+        .env("GEV_SE2A2_ACCESS_EXPECTED", usable.to_str().unwrap())
+        .env("HOME", "/tmp")
+        .output()
+        .expect("setpriv helper spawns");
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(
+        output.status.success(),
+        "self-owned mode-011 helper failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -675,6 +933,16 @@ fn signal_helper_parent() {
                 libc::signal(libc::SIGTERM, libc::SIG_IGN);
                 libc::signal(libc::SIGPIPE, libc::SIG_IGN);
             }
+            "eio" => {
+                // SE2a.2-C1 correction B3-R: SIGTERM is ignored
+                // here, and an LD_PRELOAD interposition (see the
+                // parent test) makes the supervisor child's
+                // *query* of SIGTERM fail with EIO. SIGTERM is not
+                // a reserved signal, so the corrected child must
+                // report the failure through the stage-7 handshake
+                // instead of silently skipping the signal.
+                libc::signal(libc::SIGTERM, libc::SIG_IGN);
+            }
             "rt" => {
                 // SE2a.2 correction B3: realtime signals must be
                 // sanitised too — the faulty implementation only
@@ -704,6 +972,44 @@ fn signal_helper_parent() {
             }
             other => panic!("unknown helper mode {other}"),
         }
+    }
+
+    // Injected-EIO mode (B3-R, Linux): the spawn must fail
+    // through the handshake with the actual error number, and the
+    // command must never execute (its side-effect marker proves
+    // it). The faulty implementation skipped the failed query, so
+    // the command ran with SIGTERM still ignored.
+    #[cfg(target_os = "linux")]
+    if mode == "eio" {
+        let marker = cwd.join("eio-command-ran");
+        let command = format!("printf ran > {}", marker.display());
+        let req = request(&command, &cwd, base_env());
+        let (result, _out) = capture(&req, ExecControl::new());
+        match &result.outcome {
+            ExecOutcome::SpawnFailed(reason) => {
+                assert!(
+                    reason.contains("signal state setup"),
+                    "failure must come through the stage-7 handshake: {reason}"
+                );
+                assert!(
+                    reason.contains("errno 5"),
+                    "handshake must carry the actual error number (EIO = 5): {reason}"
+                );
+            }
+            other => panic!(
+                "injected EIO on the SIGTERM query must be SpawnFailed, got {other:?}"
+            ),
+        }
+        assert!(
+            !marker.exists(),
+            "command must never execute after a proven signal setup failure"
+        );
+        // Parent state preserved: SIGTERM is still ignored here.
+        // (`signal` returns the previous handler and is not the
+        // interposed query path.)
+        let prev = unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+        assert_eq!(prev, libc::SIG_IGN, "parent SIGTERM disposition changed");
+        return;
     }
 
     // Realtime mode has its own child/parent assertions (Linux).
@@ -840,4 +1146,44 @@ fn child_signal_state_is_sanitised_and_parent_state_preserved() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+/// B3-R: Hana's injected EIO on the SIGTERM disposition query.
+/// Only the recognised reserved-signal failures (Linux/glibc
+/// 32/33 with EINVAL — exercised implicitly by every successful
+/// spawn, whose sanitisation loop queries them) may be skipped;
+/// an unexpected EIO on SIGTERM must fail the spawn through the
+/// stage-7 handshake with errno 5, and the command must not run.
+/// Reproduced via the LD_PRELOAD interposition library above —
+/// no production-code seam.
+#[cfg(target_os = "linux")]
+#[test]
+fn signal_query_unexpected_failure_fails_spawn_via_handshake() {
+    if std::env::var_os("GEV_SE2A2_SIGNAL_HELPER").is_some() {
+        return;
+    }
+    let dir = gev_ai::temp::TestDir::new("se2a2-b3r-eio");
+    let so = compile_interpose_lib(dir.path());
+    let exe = std::env::current_exe().expect("test binary path");
+    let output = std::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "signal_helper_parent",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("GEV_SE2A2_SIGNAL_HELPER", "eio")
+        .env(
+            "GEV_SE2A2_INJECT_SIGACTION",
+            format!("{}:{}", libc::SIGTERM, libc::EIO),
+        )
+        .env("LD_PRELOAD", &so)
+        .output()
+        .expect("eio helper spawns");
+    assert!(
+        output.status.success(),
+        "eio signal helper failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
