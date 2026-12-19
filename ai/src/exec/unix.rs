@@ -3895,12 +3895,19 @@ mod tests {
         // be alive afterwards.
         let fx = spawn_group_fixture(false, false);
         unsafe { libc::kill(fx.leader, libc::SIGKILL) };
-        assert_eq!(fixture_reap_probe(fx.leader), ReapProbe::StillRunning);
+        // Reap the leader exactly once, here in the wait loop: a
+        // WNOHANG probe before this loop is destructive (it reaps
+        // the leader when the leader has already exited) and races
+        // the leader's exit after SIGKILL.
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let mut status = 0 as libc::c_int;
             let r = unsafe { libc::waitpid(fx.leader, &mut status, libc::WNOHANG) };
             if r == fx.leader {
+                assert!(
+                    libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL,
+                    "leader must have terminated by SIGKILL, status={status}"
+                );
                 break;
             }
             assert!(Instant::now() < deadline, "test must reap the leader itself");
