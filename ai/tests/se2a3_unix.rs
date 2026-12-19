@@ -1942,3 +1942,429 @@ fn grace_window_foreign_reap_stops_before_kill() {
     }
 }
 
+// SE2a.3-C1 checkpoint D regressions
+
+#[test]
+fn dispatch_keyed_progress_mailboxes_isolate_same_execution_id() {
+    // Converted Probe 3: two dispatches with the same Session-local
+    // ExecutionId must not collide when sharing one executor.
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c1-b7-mailbox");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = Arc::new(UnixShellExecutor::new());
+    let req_a = request(
+        903,
+        "printf 'A1\\n'; printf '%*s' 4096 '' | tr ' ' x; sleep 0.25; printf 'A2\\n'",
+        &cwd,
+        base_env(),
+    );
+    let req_b = request(
+        903,
+        "printf 'B1\\n'; printf '%*s' 4096 '' | tr ' ' y; sleep 0.4; printf '%*s' 4096 '' | tr ' ' z; printf 'B2\\n'; sleep 0.5",
+        &cwd,
+        base_env(),
+    );
+    let dispatch_a = req_a.dispatch_id;
+    let dispatch_b = req_b.dispatch_id;
+    assert_ne!(dispatch_a, dispatch_b);
+    let ea = executor.clone();
+    let a = std::thread::spawn(move || ea.execute(req_a, ExecControl::new(), Arc::new(NullSink)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut a_snaps = Vec::new();
+    while a_snaps.is_empty() {
+        if let Some(snap) = executor.take_progress(dispatch_a) {
+            a_snaps.push(snap.text);
+        }
+        assert!(Instant::now() < deadline, "A snapshot never seen");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(a_snaps.iter().any(|t| t.contains("A1")));
+    assert!(!a_snaps.iter().any(|t| t.contains("B1")));
+
+    let eb = executor.clone();
+    let b = std::thread::spawn(move || eb.execute(req_b, ExecControl::new(), Arc::new(NullSink)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut b_snaps = Vec::new();
+    while b_snaps.is_empty() {
+        if let Some(snap) = executor.take_progress(dispatch_b) {
+            b_snaps.push(snap);
+        }
+        assert!(Instant::now() < deadline, "B snapshot never seen");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(b_snaps.iter().any(|s| s.text.contains("B1")));
+    assert!(!b_snaps.iter().any(|s| s.text.contains("A1")));
+    let b_first_observed = b_snaps[0].observed_bytes;
+
+    let ra = a.join().unwrap();
+    assert!(matches!(ra.outcome, ExecOutcome::Exited(0)), "{ra:?}");
+    // A's completion must not delete B's mailbox even though both used
+    // ExecutionId(903).
+    std::thread::sleep(Duration::from_millis(450));
+    let b_after = loop {
+        if let Some(snap) = executor.take_progress(dispatch_b) {
+            break Some(snap);
+        }
+        if b.is_finished() {
+            break executor.take_progress(dispatch_b);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let snap = b_after.expect("B mailbox survives A completion");
+    assert!(
+        snap.observed_bytes > b_first_observed,
+        "B progressed after A completed: first={b_first_observed} after={} text={}",
+        snap.observed_bytes,
+        &snap.text[..snap.text.len().min(120)]
+    );
+    assert!(!snap.text.contains("A1"));
+    let rb = b.join().unwrap();
+    assert!(matches!(rb.outcome, ExecOutcome::Exited(0)), "{rb:?}");
+}
+
+#[test]
+fn snapshot_emission_is_throttled() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c1-throttle");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = Arc::new(UnixShellExecutor::new());
+
+    // Burst: many chunks in one short burst produce at most the first
+    // 4 KiB-threshold snapshot (never one snapshot per read chunk).
+    let req_burst = request(910, "printf '%*s' 200000 '' | tr ' ' x", &cwd, base_env());
+    let dispatch_burst = req_burst.dispatch_id;
+    let runner = {
+        let executor = executor.clone();
+        std::thread::spawn(move || executor.execute(req_burst, ExecControl::new(), Arc::new(NullSink)))
+    };
+    let mut burst_snaps = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !runner.is_finished() {
+        if let Some(snap) = executor.take_progress(dispatch_burst) {
+            burst_snaps.push(snap);
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let _ = runner.join().unwrap();
+    while let Some(snap) = executor.take_progress(dispatch_burst) {
+        burst_snaps.push(snap);
+    }
+    assert!(
+        burst_snaps.len() <= 3,
+        "burst output must be throttled, got {} snapshots",
+        burst_snaps.len()
+    );
+    if let Some(first) = burst_snaps.first() {
+        assert!(first.observed_bytes >= 4096, "{first:?}");
+    }
+
+    // Two bursts separated by >100 ms: a first snapshot at >=4 KiB and a
+    // second after the interval with >=4 KiB new output.
+    let req_paced = request(
+        911,
+        "printf '%*s' 4096 '' | tr ' ' x; sleep 0.3; printf '%*s' 4096 '' | tr ' ' y; sleep 0.3",
+        &cwd,
+        base_env(),
+    );
+    let dispatch_paced = req_paced.dispatch_id;
+    let runner = {
+        let executor = executor.clone();
+        std::thread::spawn(move || executor.execute(req_paced, ExecControl::new(), Arc::new(NullSink)))
+    };
+    let mut paced = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !runner.is_finished() {
+        if let Some(snap) = executor.take_progress(dispatch_paced) {
+            paced.push(snap);
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = runner.join().unwrap();
+    while let Some(snap) = executor.take_progress(dispatch_paced) {
+        paced.push(snap);
+    }
+    assert!(
+        paced.len() >= 2 && paced.len() <= 3,
+        "paced bursts produce one snapshot per >=100 ms / >=4 KiB step: {}",
+        paced.len()
+    );
+    assert!(
+        paced.last().is_some_and(|s| s.text.contains('y')),
+        "later snapshot sees new output"
+    );
+}
+
+#[test]
+fn failed_cleanup_is_structured_attempt_counted_and_pid_free() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c1-structured-failure");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = UnixShellExecutor::new();
+    let seam = SeamGuard::enumeration_failure();
+    let result = run(&executor, &request(912, "exit 0", &cwd, base_env()));
+    let failure = result
+        .cleanup
+        .failure()
+        .expect("structured CleanupFailure payload");
+    assert_eq!(failure.phase, CustodyPhase::Unresolved, "{failure:?}");
+    assert!(failure.leader_exit_known, "exit was observed before cleanup: {failure:?}");
+    assert_eq!(failure.live_members, None, "enumeration failed: {failure:?}");
+    assert!(failure.attempts >= 1, "{failure:?}");
+    assert!(failure.resources_not_reclaimed, "{failure:?}");
+    assert!(!failure.reason.to_ascii_lowercase().contains("pid "), "{}", failure.reason);
+    let custody_id = result.custody_id.expect("custody token");
+    let report = wait_phase(
+        &executor,
+        custody_id,
+        CustodyPhase::Unresolved,
+        Duration::from_secs(15),
+    );
+    assert!(report.attempts >= 2, "inline attempt plus reclaimer attempt: {report:?}");
+    seam.off();
+    let report = wait_phase(
+        &executor,
+        custody_id,
+        CustodyPhase::Reclaimed,
+        Duration::from_secs(15),
+    );
+    assert!(report.attempts >= 2, "{report:?}");
+}
+
+#[test]
+fn host_summary_carries_stream_completeness_and_lower_bound_wording() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c1-host-stream");
+    let stub = start_stub(vec![
+        shell_reply("printf long"),
+        sse_reply("answer"),
+    ]);
+    let cfg = stub_config(&dir, &stub);
+    let mock = Arc::new(MockExecutor::new());
+    let mut result = ExecResult::new(ExecutionId(0), ExecOutcome::Exited(0));
+    result.output = gev_ai::exec::OutputExcerpt {
+        text: "HEAD...TAIL".to_string(),
+        raw_bytes_observed: 1000,
+        sanitised_bytes_produced: 100,
+        retained_bytes: 11,
+        omitted_bytes: 89,
+        sanitised_lines_produced: 20,
+        retained_lines: 1,
+        omitted_lines: 19,
+        capture: gev_ai::exec::CaptureStatus::Truncated,
+        boundary_safe_redaction: false,
+    };
+    result.stream = Some(StreamCaptureReport {
+        drain_handed_bytes: 12,
+        drain_discarded_observed_bytes: 3,
+        eof_reached: false,
+        stop: StreamStop::Deadline,
+        unobserved_remaining_possible: true,
+        complete: false,
+    });
+    let expected_stream = result.stream;
+    mock.script_result(result);
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_exec_scope(stub_scope(&dir)).expect("attach scope");
+    session.attach_executor(mock).expect("attach mock");
+    let doc = StubDoc;
+    assert!(matches!(
+        send_question(&mut session, &cfg, "run it"),
+        SendOutcome::Dispatched
+    ));
+    let outcomes = drive_until(&mut session, &doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::ApprovalRequested { .. }))
+    });
+    let id = outcomes
+        .iter()
+        .find_map(|o| match o {
+            Outcome::ApprovalRequested { execution_id, .. } => Some(*execution_id),
+            _ => None,
+        })
+        .expect("approval");
+    assert!(session.approve(id));
+    let outcomes = drive_until(&mut session, &doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::TurnEnded))
+    });
+    let summary = outcomes
+        .iter()
+        .find_map(|o| match o {
+            Outcome::ExecutionCompleted { result, .. } => Some(result),
+            _ => None,
+        })
+        .expect("completion summary");
+    assert_eq!(summary.stream, expected_stream, "{summary:?}");
+    let obs: Vec<String> = session
+        .history()
+        .iter()
+        .filter(|m| m.content.starts_with("[gev executed:"))
+        .map(|m| m.content.clone())
+        .collect();
+    assert_eq!(obs.len(), 1, "{obs:?}");
+    assert!(
+        obs[0].contains("at least 1000 raw bytes observed (lower bound; stream capture incomplete)"),
+        "{}",
+        obs[0]
+    );
+    assert!(obs[0].contains("stream stop deadline"), "{}", obs[0]);
+    assert!(obs[0].contains("[output capture incomplete"), "{}", obs[0]);
+}
+
+struct ThreadRecordingSink {
+    thread: Mutex<Option<std::thread::ThreadId>>,
+    snapshots: Mutex<Vec<String>>,
+}
+
+impl ExecutionSink for ThreadRecordingSink {
+    fn progress(&self, snapshot: &OutputSnapshot) {
+        *self.thread.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(std::thread::current().id());
+        self.snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(snapshot.text.clone());
+    }
+}
+
+#[test]
+fn mock_progress_is_forwarded_on_poll_thread_not_worker_thread() {
+    // Converted Probe 7: Session hands a MailboxSink to every executor
+    // including the mock; host sink code runs only on poll's thread.
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c1-b12-mock-mailbox");
+    let stub = start_stub(vec![
+        shell_reply("echo hi"),
+        sse_reply("answer"),
+    ]);
+    let cfg = stub_config(&dir, &stub);
+    let mock = Arc::new(MockExecutor::new());
+    mock.script_result(ExecResult::new(ExecutionId(0), ExecOutcome::Exited(0)));
+    mock.script_progress(OutputSnapshot {
+        text: "mock-progress".to_string(),
+        observed_bytes: 13,
+        observed_lines: 1,
+        truncated: false,
+        boundary_safe_redaction: true,
+    });
+    let sink = Arc::new(ThreadRecordingSink {
+        thread: Mutex::new(None),
+        snapshots: Mutex::new(Vec::new()),
+    });
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_exec_scope(stub_scope(&dir)).expect("attach scope");
+    session.attach_executor(mock).expect("attach mock");
+    session
+        .attach_execution_sink(sink.clone())
+        .expect("attach sink");
+    let doc = StubDoc;
+    let main_thread = std::thread::current().id();
+    run_one_shell_turn(&mut session, &cfg, &doc, "run it");
+    let sink_thread = sink.thread.lock().unwrap().expect("sink called");
+    let snapshots = sink.snapshots.lock().unwrap().clone();
+    assert_eq!(snapshots, vec!["mock-progress".to_string()]);
+    assert_eq!(
+        sink_thread, main_thread,
+        "host sink must run on the poll thread, never the worker thread"
+    );
+}
+
+#[test]
+fn attach_operations_refuse_while_active_or_custody_held() {
+    let _g = serial();
+    // Live execution refusal (and no mutation).
+    let dir = gev_ai::temp::TestDir::new("c1-b13-live");
+    let stub = start_stub(vec![
+        shell_reply("echo hi"),
+        sse_reply("answer"),
+    ]);
+    let cfg = stub_config(&dir, &stub);
+    let mock = Arc::new(MockExecutor::new());
+    mock.set_blocking_until_cancelled();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    let scope = stub_scope(&dir);
+    session.attach_exec_scope(scope.clone()).expect("attach scope");
+    session.attach_executor(mock.clone()).expect("attach mock");
+    let doc = StubDoc;
+    assert!(matches!(
+        send_question(&mut session, &cfg, "go"),
+        SendOutcome::Dispatched
+    ));
+    let outcomes = drive_until(&mut session, &doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::ApprovalRequested { .. }))
+    });
+    let id = outcomes
+        .iter()
+        .find_map(|o| match o {
+            Outcome::ApprovalRequested { execution_id, .. } => Some(*execution_id),
+            _ => None,
+        })
+        .expect("approval");
+    // While pending approval, replacement is still allowed (the
+    // approved executor/scope are pinned).
+    let replacement = Arc::new(MockExecutor::new());
+    assert!(session.attach_executor(replacement.clone()).is_ok());
+    assert!(session.attach_exec_scope(scope.clone()).is_ok());
+    assert!(session
+        .attach_execution_sink(Arc::new(NullSink))
+        .is_ok());
+    assert!(session.approve(id));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mock.calls() == 0 {
+        assert!(Instant::now() < deadline, "mock never entered execute");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        session.attach_executor(replacement.clone()),
+        Err(LoggerAttachRefusal::ExecutionActive)
+    );
+    assert_eq!(
+        session.attach_exec_scope(scope.clone()),
+        Err(LoggerAttachRefusal::ExecutionActive)
+    );
+    assert_eq!(
+        session.attach_execution_sink(Arc::new(NullSink)),
+        Err(LoggerAttachRefusal::ExecutionActive)
+    );
+    assert!(session.cancel_execution(id));
+    drive_until(&mut session, &doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::TurnEnded))
+    });
+
+    // Custody-held refusal.
+    let dir2 = gev_ai::temp::TestDir::new("c1-b13-custody");
+    let stub2 = start_stub(vec![
+        shell_reply("echo hi"),
+        sse_reply("answer"),
+    ]);
+    let cfg2 = stub_config(&dir2, &stub2);
+    let mock2 = Arc::new(MockExecutor::new());
+    mock2.script_result(ExecResult::new(ExecutionId(0), ExecOutcome::Exited(0)));
+    mock2.mint_custody_in_phase(CustodyPhase::Failed);
+    let mut session2 = Session::new();
+    session2.set_config(cfg2.clone());
+    session2
+        .attach_exec_scope(stub_scope(&dir2))
+        .expect("attach scope");
+    session2.attach_executor(mock2.clone()).expect("attach mock");
+    run_one_shell_turn(&mut session2, &cfg2, &StubDoc, "run it");
+    assert_eq!(
+        session2.attach_executor(Arc::new(MockExecutor::new())),
+        Err(LoggerAttachRefusal::CustodyOutstanding)
+    );
+    assert_eq!(
+        session2.attach_exec_scope(stub_scope(&dir2)),
+        Err(LoggerAttachRefusal::CustodyOutstanding)
+    );
+    assert_eq!(
+        session2.attach_execution_sink(Arc::new(NullSink)),
+        Err(LoggerAttachRefusal::CustodyOutstanding)
+    );
+    let report = session2.abandon_custody().expect("abandonment report");
+    assert_eq!(report.phase, CustodyPhase::Abandoned);
+    assert!(session2.attach_executor(Arc::new(MockExecutor::new())).is_ok());
+}
+
