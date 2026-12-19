@@ -1858,3 +1858,87 @@ fn repeated_unresolved_transfers_do_not_leave_cleaning_phase_stuck() {
     ));
 }
 
+// SE2a.3-C1 checkpoint C regressions
+
+#[cfg(target_os = "linux")]
+#[test]
+fn grace_window_foreign_reap_stops_before_kill() {
+    // Converted Probe 9: a foreign reap during the TERM grace window
+    // must stop signalling before SIGKILL; the TERM-ignoring member
+    // survives because ownership loss was observed at revalidation.
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c1-b4-grace-reap");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let leader_file = dir.path().join("leader.pid");
+    let member_file = dir.path().join("member.pid");
+    let command = format!(
+        "printf '%s' $$ > {}; (trap '' TERM; exec sleep 60) & echo $! > {}; exit 0",
+        leader_file.display(),
+        member_file.display()
+    );
+    let executor = Arc::new(UnixShellExecutor::new());
+    let req = request(903, &command, &cwd, base_env());
+    let runner = {
+        let executor = executor.clone();
+        std::thread::spawn(move || run(&executor, &req))
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let parse_pid = |path: &Path| -> Option<i32> {
+        std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    };
+    let leader_pid = loop {
+        if let Some(pid) = parse_pid(&leader_file) {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "leader pid never written");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let member_pid = loop {
+        if let Some(pid) = parse_pid(&member_file) {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "member pid never written");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                leader_pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        assert_eq!(rc, 0, "waitid observe");
+        if unsafe { info.si_pid() } == leader_pid {
+            break;
+        }
+        assert!(Instant::now() < deadline, "leader never exited");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let mut status: libc::c_int = 0;
+    let reaped = unsafe { libc::waitpid(leader_pid, &mut status, libc::WNOHANG) };
+    assert_eq!(reaped, leader_pid, "foreign reap must succeed");
+    let result = runner.join().expect("execution thread");
+    assert!(matches!(result.cleanup, CleanupStatus::Failed(_)), "{result:?}");
+    let report = result
+        .custody_id
+        .and_then(|id| executor.custody_status(id))
+        .expect("custody report");
+    assert_eq!(report.phase, CustodyPhase::OwnershipLost, "{report:?}");
+    assert!(
+        report.leader_exit_known,
+        "leader exit was observed before the foreign reap: {report:?}"
+    );
+    assert_eq!(
+        unsafe { libc::kill(member_pid, 0) },
+        0,
+        "no SIGKILL may be sent after ownership loss during grace"
+    );
+    unsafe {
+        libc::kill(member_pid, libc::SIGKILL);
+    }
+}
+
