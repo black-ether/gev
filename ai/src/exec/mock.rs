@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{
-    CleanupStatus, ExecControl, ExecOutcome, ExecResult, ExecutionSink, OutputExcerpt,
-    OutputSnapshot, PreparedExecRequest, ShellExecutor,
+    CleanupStatus, CustodyId, CustodyPhase, CustodyReport, ExecControl, ExecOutcome, ExecResult,
+    ExecutionSink, OutputExcerpt, OutputSnapshot, PreparedExecRequest, ShellExecutor,
+    ShutdownOutcome,
 };
 
 #[derive(Default)]
@@ -24,6 +25,14 @@ struct MockInner {
     controls: Mutex<Vec<ExecControl>>,
     blocking: AtomicBool,
     cancelled_at_entry: AtomicUsize,
+    /// SE2a.3 custody scripting: when `mint_custody_phase` is
+    /// set, `execute` returns its result with a fresh custody
+    /// token and registers a report in that phase; tests then
+    /// drive transitions with `set_custody_phase`.
+    custody: Mutex<std::collections::HashMap<CustodyId, CustodyReport>>,
+    custody_seq: AtomicUsize,
+    mint_custody_phase: Mutex<Option<CustodyPhase>>,
+    shutdown_calls: AtomicUsize,
 }
 
 /// A cloneable mock executor; clones share all state so a test
@@ -120,6 +129,41 @@ impl MockExecutor {
     /// The mock's cleanup statement: it owns no reader.
     pub const OWNS_NO_READER: &'static str =
         "mock executor owns no reader; cleanup Complete means nothing was left unreclaimed";
+
+    /// SE2a.3: make subsequent `execute` calls mint a custody
+    /// token whose report starts in `phase` (e.g. `Unresolved`
+    /// for Session barrier tests). The result's cleanup is set
+    /// to `Failed` for non-reclaimed phases so the pair
+    /// (result, custody token) matches a real executor's
+    /// unresolved return.
+    pub fn mint_custody_in_phase(&self, phase: CustodyPhase) {
+        *self
+            .inner
+            .mint_custody_phase
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(phase);
+    }
+
+    /// Drive a minted entry to a new phase (simulating the
+    /// reclaimer confirming settlement, a terminal failure, …).
+    pub fn set_custody_phase(&self, id: CustodyId, phase: CustodyPhase) {
+        let mut map = self
+            .inner
+            .custody
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(report) = map.get_mut(&id) {
+            report.phase = phase;
+            if phase == CustodyPhase::Abandoned {
+                report.resources_not_reclaimed = true;
+            }
+        }
+    }
+
+    /// Number of `shutdown` calls observed.
+    pub fn shutdown_calls(&self) -> usize {
+        self.inner.shutdown_calls.load(Ordering::SeqCst)
+    }
 }
 
 impl ShellExecutor for MockExecutor {
@@ -186,7 +230,83 @@ impl ShellExecutor for MockExecutor {
         if result.duration.is_zero() {
             result.duration = start.elapsed();
         }
+        // SE2a.3 custody scripting: mint a token + report when
+        // the test asked for one.
+        let mint = *self
+            .inner
+            .mint_custody_phase
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(phase) = mint {
+            let seq = self.inner.custody_seq.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+            let id = CustodyId(seq);
+            let report = CustodyReport {
+                custody_id: id,
+                execution_id: req.execution_id,
+                phase,
+                leader_exit_known: true,
+                live_members: if phase == CustodyPhase::Unresolved {
+                    Some(1)
+                } else {
+                    Some(0)
+                },
+                attempts: 1,
+                age: Duration::ZERO,
+                last_error: if phase.releases_barrier() {
+                    None
+                } else {
+                    Some("mock unresolved custody".to_string())
+                },
+                resources_not_reclaimed: phase == CustodyPhase::Abandoned,
+            };
+            self.inner
+                .custody
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, report);
+            result.custody_id = Some(id);
+            if !phase.releases_barrier() {
+                result.cleanup = CleanupStatus::Failed("mock unresolved custody".to_string());
+            }
+        }
         result
+    }
+
+    fn custody_status(&self, id: CustodyId) -> Option<CustodyReport> {
+        self.inner
+            .custody
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned()
+    }
+
+    fn outstanding_custody(&self) -> Vec<CustodyReport> {
+        self.inner
+            .custody
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|r| !r.phase.releases_barrier())
+            .cloned()
+            .collect()
+    }
+
+    fn shutdown(&self, _deadline: Duration) -> ShutdownOutcome {
+        self.inner.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+        let outstanding = self.outstanding_custody();
+        if outstanding.is_empty() {
+            ShutdownOutcome::Drained
+        } else {
+            ShutdownOutcome::Outstanding(outstanding)
+        }
+    }
+
+    fn abandon_custody(&self, id: CustodyId) -> Option<CustodyReport> {
+        // Mirror the real contract: one recorded terminal
+        // transition, resources explicitly not reclaimed.
+        self.set_custody_phase(id, CustodyPhase::Abandoned);
+        self.custody_status(id)
     }
 }
 

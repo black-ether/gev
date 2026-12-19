@@ -240,6 +240,7 @@ where
         output: OutputExcerpt::empty(),
         redactions: 0,
         cleanup,
+        custody_id: None,
     };
     let finish =
         |outcome: ExecOutcome, cleanup: CleanupStatus| result(outcome, cleanup, started.elapsed());

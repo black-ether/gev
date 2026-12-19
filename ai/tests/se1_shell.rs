@@ -1289,6 +1289,22 @@ struct FlagExecutor {
 }
 
 impl ShellExecutor for FlagExecutor {
+    fn custody_status(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
+    fn outstanding_custody(&self) -> Vec<gev_ai::exec::CustodyReport> {
+        Vec::new()
+    }
+
+    fn shutdown(&self, _deadline: Duration) -> gev_ai::exec::ShutdownOutcome {
+        gev_ai::exec::ShutdownOutcome::Drained
+    }
+
+    fn abandon_custody(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
     fn execute(
         &self,
         req: PreparedExecRequest,
@@ -1776,6 +1792,22 @@ struct SecondExecutor {
 }
 
 impl ShellExecutor for SecondExecutor {
+    fn custody_status(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
+    fn outstanding_custody(&self) -> Vec<gev_ai::exec::CustodyReport> {
+        Vec::new()
+    }
+
+    fn shutdown(&self, _deadline: Duration) -> gev_ai::exec::ShutdownOutcome {
+        gev_ai::exec::ShutdownOutcome::Drained
+    }
+
+    fn abandon_custody(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
     fn execute(
         &self,
         req: PreparedExecRequest,
@@ -1877,6 +1909,22 @@ struct OrderCheckingExecutor {
 }
 
 impl ShellExecutor for OrderCheckingExecutor {
+    fn custody_status(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
+    fn outstanding_custody(&self) -> Vec<gev_ai::exec::CustodyReport> {
+        Vec::new()
+    }
+
+    fn shutdown(&self, _deadline: Duration) -> gev_ai::exec::ShutdownOutcome {
+        gev_ai::exec::ShutdownOutcome::Drained
+    }
+
+    fn abandon_custody(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
     fn execute(
         &self,
         req: PreparedExecRequest,
@@ -2547,6 +2595,22 @@ fn se1_executor_attachment_changes_do_not_alter_approved_execution() {
 struct BadMetadataExecutor;
 
 impl ShellExecutor for BadMetadataExecutor {
+    fn custody_status(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
+    fn outstanding_custody(&self) -> Vec<gev_ai::exec::CustodyReport> {
+        Vec::new()
+    }
+
+    fn shutdown(&self, _deadline: Duration) -> gev_ai::exec::ShutdownOutcome {
+        gev_ai::exec::ShutdownOutcome::Drained
+    }
+
+    fn abandon_custody(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
     fn execute(
         &self,
         req: PreparedExecRequest,
@@ -2740,6 +2804,22 @@ impl CustodyExecutor {
 }
 
 impl ShellExecutor for CustodyExecutor {
+    fn custody_status(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
+    fn outstanding_custody(&self) -> Vec<gev_ai::exec::CustodyReport> {
+        Vec::new()
+    }
+
+    fn shutdown(&self, _deadline: Duration) -> gev_ai::exec::ShutdownOutcome {
+        gev_ai::exec::ShutdownOutcome::Drained
+    }
+
+    fn abandon_custody(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
     fn execute(
         &self,
         req: PreparedExecRequest,
@@ -3072,6 +3152,22 @@ struct GateProgressExecutor {
 }
 
 impl ShellExecutor for GateProgressExecutor {
+    fn custody_status(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
+    fn outstanding_custody(&self) -> Vec<gev_ai::exec::CustodyReport> {
+        Vec::new()
+    }
+
+    fn shutdown(&self, _deadline: Duration) -> gev_ai::exec::ShutdownOutcome {
+        gev_ai::exec::ShutdownOutcome::Drained
+    }
+
+    fn abandon_custody(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
     fn execute(
         &self,
         req: PreparedExecRequest,
@@ -3321,6 +3417,22 @@ struct LateSeamExecutor {
 }
 
 impl ShellExecutor for LateSeamExecutor {
+    fn custody_status(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
+    fn outstanding_custody(&self) -> Vec<gev_ai::exec::CustodyReport> {
+        Vec::new()
+    }
+
+    fn shutdown(&self, _deadline: Duration) -> gev_ai::exec::ShutdownOutcome {
+        gev_ai::exec::ShutdownOutcome::Drained
+    }
+
+    fn abandon_custody(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
     fn execute(
         &self,
         req: PreparedExecRequest,
@@ -3500,6 +3612,22 @@ struct UnchangedSeamsExecutor {
 }
 
 impl ShellExecutor for UnchangedSeamsExecutor {
+    fn custody_status(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
+    fn outstanding_custody(&self) -> Vec<gev_ai::exec::CustodyReport> {
+        Vec::new()
+    }
+
+    fn shutdown(&self, _deadline: Duration) -> gev_ai::exec::ShutdownOutcome {
+        gev_ai::exec::ShutdownOutcome::Drained
+    }
+
+    fn abandon_custody(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
     fn execute(
         &self,
         req: PreparedExecRequest,
@@ -3593,6 +3721,22 @@ struct GatedHanaExecutor {
 }
 
 impl ShellExecutor for GatedHanaExecutor {
+    fn custody_status(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
+    fn outstanding_custody(&self) -> Vec<gev_ai::exec::CustodyReport> {
+        Vec::new()
+    }
+
+    fn shutdown(&self, _deadline: Duration) -> gev_ai::exec::ShutdownOutcome {
+        gev_ai::exec::ShutdownOutcome::Drained
+    }
+
+    fn abandon_custody(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
     fn execute(
         &self,
         req: PreparedExecRequest,

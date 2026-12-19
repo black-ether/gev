@@ -395,6 +395,7 @@ where
         output: OutputExcerpt::empty(),
         redactions: 0,
         cleanup: CleanupStatus::Complete,
+        custody_id: None,
     };
     if control.is_cancelled() {
         return ExecResult {
@@ -405,6 +406,7 @@ where
             output: OutputExcerpt::empty(),
             redactions: 0,
             cleanup: CleanupStatus::Complete,
+            custody_id: None,
         };
     }
     match spec_from_prepared(req) {

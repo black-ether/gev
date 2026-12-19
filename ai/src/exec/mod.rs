@@ -489,6 +489,19 @@ pub struct ExecResult {
     pub output: OutputExcerpt,
     pub redactions: usize,
     pub cleanup: CleanupStatus,
+    /// Custody token for unresolved process custody at the
+    /// moment this result is delivered (SE2a.3): `Some` only
+    /// when the executor's registry still holds the dispatch's
+    /// lease. The token is an executor-issued, globally unique
+    /// identity (unique across Sessions sharing the executor) —
+    /// never a PID and never a process handle. `None` means the
+    /// executor holds no unresolved custody for this dispatch:
+    /// either cleanup completed, or the executor never created
+    /// custody (e.g. the mock, or a proven pre-spawn failure).
+    /// Once delivered, this result never changes; later custody
+    /// transitions are observed through
+    /// [`ShellExecutor::custody_status`].
+    pub custody_id: Option<CustodyId>,
 }
 
 impl ExecResult {
@@ -502,8 +515,121 @@ impl ExecResult {
             output: OutputExcerpt::empty(),
             redactions: 0,
             cleanup: CleanupStatus::Complete,
+            custody_id: None,
         }
     }
+}
+
+/// Executor-issued custody identity (SE2a.3). Opaque and
+/// portable: it names a registry entry, not an OS process. A
+/// future Windows executor issues the same token shape over its
+/// own containment mechanism.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub struct CustodyId(pub u64);
+
+/// The phase of one registry custody entry. Terminal phases are
+/// `Reclaimed`, `Failed`, `OwnershipLost` and `Abandoned`;
+/// only `Reclaimed` confirms the resources are gone, and only
+/// `Reclaimed` or a recorded `Abandoned` transition releases a
+/// Session barrier (SE2a.3 spec §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustodyPhase {
+    /// The execution is still running under supervision.
+    Running,
+    /// The command has returned; the unified cleanup sequence
+    /// is in progress (supervisor or reclaimer attempt).
+    Cleaning,
+    /// Cleanup has not confirmed settlement; the lease is
+    /// retained and reclamation attempts continue.
+    Unresolved,
+    /// Leader reaped after group settlement was confirmed.
+    /// Terminal.
+    Reclaimed,
+    /// A cleanup attempt ended in terminal failure (including a
+    /// supervisor/reclaimer panic whose recovery could not
+    /// safely resume). Resources are **not** reclaimed.
+    /// Terminal.
+    Failed,
+    /// The leader stopped being observable as our unreaped
+    /// child (foreign reaper or equivalent). That identity is
+    /// never signalled again and custody can never be retried
+    /// or represented as reclaimed. Terminal.
+    OwnershipLost,
+    /// A host explicitly abandoned the entry through
+    /// [`ShellExecutor::abandon_custody`]: a terminal recorded
+    /// transition stating the remaining resources are **not**
+    /// reclaimed. Terminal.
+    Abandoned,
+}
+
+impl CustodyPhase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CustodyPhase::Running => "running",
+            CustodyPhase::Cleaning => "cleaning",
+            CustodyPhase::Unresolved => "unresolved",
+            CustodyPhase::Reclaimed => "reclaimed",
+            CustodyPhase::Failed => "failed",
+            CustodyPhase::OwnershipLost => "ownership_lost",
+            CustodyPhase::Abandoned => "abandoned",
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            CustodyPhase::Reclaimed
+                | CustodyPhase::Failed
+                | CustodyPhase::OwnershipLost
+                | CustodyPhase::Abandoned
+        )
+    }
+
+    /// Whether this phase releases a Session custody barrier:
+    /// confirmed reclamation, or the recorded abandonment
+    /// transition. Every other phase — including terminal
+    /// failure and ownership loss — keeps the barrier held.
+    pub fn releases_barrier(&self) -> bool {
+        matches!(self, CustodyPhase::Reclaimed | CustodyPhase::Abandoned)
+    }
+}
+
+/// Structured custody report for one dispatch (SE2a.3,
+/// obligation 6): what remains, in what phase, without exposing
+/// a PID as the portable key. `live_members` is `None` when
+/// enumeration could not establish a count — never a guessed
+/// number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustodyReport {
+    pub custody_id: CustodyId,
+    pub execution_id: ExecutionId,
+    pub phase: CustodyPhase,
+    /// Whether the leader's exit has been observed.
+    pub leader_exit_known: bool,
+    /// Live owned-group members at last enumeration, if known.
+    pub live_members: Option<usize>,
+    /// Cleanup attempts made against this entry so far.
+    pub attempts: u32,
+    /// Age of the entry (time since dispatch reservation).
+    pub age: Duration,
+    /// Last failure detail, content-free of command/env data.
+    pub last_error: Option<String>,
+    /// True only for the `Abandoned` phase: the recorded
+    /// statement that remaining resources are not reclaimed.
+    pub resources_not_reclaimed: bool,
+}
+
+/// Outcome of a bounded executor shutdown (SE2a.3 spec §3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShutdownOutcome {
+    /// Admission closed and no unresolved custody remains.
+    Drained,
+    /// The deadline was reached (or shutdown could not confirm
+    /// drainage) with these entries still outstanding. Never
+    /// reported alongside unresolved custody as `Drained`.
+    Outstanding(Vec<CustodyReport>),
 }
 
 /// The replaceable execution boundary. `execute` blocks on a
@@ -550,6 +676,69 @@ pub trait ShellExecutor: Send + Sync {
         control: ExecControl,
         sink: Arc<dyn ExecutionSink>,
     ) -> ExecResult;
+
+    /// Custody status for one dispatch (SE2a.3). Returns `None`
+    /// when the executor holds no entry under this token (an
+    /// unknown or already-evicted token). `None` is **not** a
+    /// synonym for reclaimed: a caller holding a token from a
+    /// delivered result must treat a missing entry as
+    /// unresolved unless the executor's contract for that token
+    /// says the entry was evicted after a terminal report was
+    /// published (the Unix registry publishes the terminal
+    /// report before releasing the slot, and retains terminal
+    /// reports for query until eviction at shutdown or capacity
+    /// pressure from newer terminal entries only — never before
+    /// a barrier holder could observe them; see the registry
+    /// documentation). There is deliberately **no default
+    /// implementation**: an executor that cannot report custody
+    /// must say so in its own implementation rather than inherit
+    /// a conversion of unknown custody into `Reclaimed`.
+    fn custody_status(&self, id: CustodyId) -> Option<CustodyReport>;
+
+    /// All currently outstanding (non-terminal or
+    /// terminal-but-unreleased) custody reports. No default:
+    /// see `custody_status`.
+    fn outstanding_custody(&self) -> Vec<CustodyReport>;
+
+    /// Bounded shutdown (SE2a.3 spec §3): close admission
+    /// first (later `execute` calls refuse before any spawn),
+    /// request cancellation of active work, drive or await the
+    /// existing cleanup sequence until `deadline`, and return
+    /// `Drained` only when no unresolved custody remains. Must
+    /// not exceed the deadline in a blocking join. Hosts must
+    /// call this before process exit: abrupt host exit cannot
+    /// guarantee descendant cleanup. No default: see
+    /// `custody_status`.
+    fn shutdown(&self, deadline: Duration) -> ShutdownOutcome;
+
+    /// Recorded abandonment of one unresolved entry (SE2a.3
+    /// spec §1.5/§3): makes one final ownership-checked,
+    /// budgeted cleanup attempt, then records the terminal
+    /// `Abandoned` transition with the latest failure, stating
+    /// that remaining resources are **not** reclaimed. Returns
+    /// the entry's report after the transition, or `None` for
+    /// an unknown token. Ownership loss is terminal: abandoning
+    /// an `OwnershipLost` entry records `Abandoned` without any
+    /// further attempt against that identity. No host calls
+    /// this in SE2a.3; it exists for the SE3/SE4 host contract
+    /// and is exercised only in tests. No default: see
+    /// `custody_status`.
+    fn abandon_custody(&self, id: CustodyId) -> Option<CustodyReport>;
+
+    /// Take the latest coalesced progress snapshot for a live
+    /// dispatch, if the executor publishes progress through a
+    /// mailbox rather than the sink (SE2a.3 spec §4). The Unix
+    /// executor's supervisor callback only publishes to its
+    /// mailbox — arbitrary sink code never runs on the
+    /// supervisor thread — and the Session forwards what this
+    /// returns through its redaction boundary on `poll()`.
+    /// Executors that emit through the sink directly (the mock)
+    /// return `None`. The default is safe here (unlike the
+    /// custody methods) because a missing snapshot is a
+    /// droppable progress hint, never a safety fact.
+    fn take_progress(&self, _execution_id: ExecutionId) -> Option<OutputSnapshot> {
+        None
+    }
 }
 
 /// Host-supplied execution scope: session base cwd, pinned shell
@@ -604,6 +793,57 @@ impl ExecScope {
 /// Shell-init injection variables removed from the child
 /// environment (A7).
 pub const SHELL_INIT_ENV_VARS: &[&str] = &["BASH_ENV", "ENV"];
+
+/// Shell startup/behaviour controls removed from the prepared
+/// child environment (SE2a.3, decision 6): each of these lets an
+/// inherited or added entry change how the pinned shell parses or
+/// executes the approved command text (startup files, option
+/// presets, `cd`/prompt hooks, xtrace redirection) without
+/// appearing in the command itself. `GEV_TMP_DIR` is removed by
+/// the same decision: the child must not inherit the host's
+/// gev scratch-root override (the pending SE2a.3 policy question
+/// is resolved as *removal*; the host's own runtime use of
+/// `GEV_TMP_DIR` is unaffected — only the prepared child
+/// environment is filtered).
+pub const SHELL_BEHAVIOUR_ENV_VARS: &[&str] = &[
+    "SHELLOPTS",
+    "BASHOPTS",
+    "CDPATH",
+    "PROMPT_COMMAND",
+    "PS4",
+    "BASH_XTRACEFD",
+    "GEV_TMP_DIR",
+];
+
+/// Whether `name` is a Bash exported-function entry in the actual
+/// environment form, `BASH_FUNC_<name>%%` (the form Bash itself
+/// writes into the environment of its children). Such an entry
+/// defines a shell function in a child Bash without appearing in
+/// the command text, so preparation removes it (SE2a.3,
+/// decision 6). The match is on the real pattern — the
+/// `BASH_FUNC_` prefix *and* the `%%` suffix; a plain
+/// `BASH_FUNC_FOO` variable without the suffix is an ordinary
+/// entry and is preserved.
+pub fn is_bash_exported_function_name(name: &OsStr) -> bool {
+    let text = name.to_string_lossy();
+    text.len() > "BASH_FUNC_".len() + 2
+        && text.starts_with("BASH_FUNC_")
+        && text.ends_with("%%")
+}
+
+/// Whether a child-environment entry name is excluded by the
+/// preparation policy (shell-init, shell-behaviour controls,
+/// supervisor internals are checked separately by the caller, and
+/// exported-function names). All comparisons go through
+/// [`env_names_equal`], so Windows applies its case-insensitive
+/// rule to every exclusion (SE2a.2-C1 B4-R consistency).
+fn env_name_policy_excluded(name: &OsStr) -> bool {
+    SHELL_INIT_ENV_VARS
+        .iter()
+        .chain(SHELL_BEHAVIOUR_ENV_VARS.iter())
+        .any(|n| env_names_equal(name, OsStr::new(n)))
+        || is_bash_exported_function_name(name)
+}
 
 /// Exact gev/supervisor internal variable names removed from the
 /// child environment. The full list is pinned at SE2 preparation;
@@ -667,7 +907,7 @@ pub fn build_child_environment(
 ) -> Vec<(OsString, OsString)> {
     let mut env: Vec<(OsString, OsString)> = Vec::new();
     for (k, v) in source {
-        if SHELL_INIT_ENV_VARS.iter().any(|n| env_names_equal(k, OsStr::new(n)))
+        if env_name_policy_excluded(k)
             || SUPERVISOR_INTERNAL_ENV_VARS
                 .iter()
                 .any(|n| env_names_equal(k, OsStr::new(n)))
@@ -684,9 +924,7 @@ pub fn build_child_environment(
         // diverges on Windows (where environment names compare
         // case-insensitively): a mixed-case addition naming an
         // excluded variable slipped past and restored it.
-        if SHELL_INIT_ENV_VARS
-            .iter()
-            .any(|n| env_names_equal(OsStr::new(k), OsStr::new(n)))
+        if env_name_policy_excluded(OsStr::new(k))
             || SUPERVISOR_INTERNAL_ENV_VARS
                 .iter()
                 .any(|n| env_names_equal(OsStr::new(k), OsStr::new(n)))
@@ -1048,6 +1286,7 @@ fn parked_result(execution_id: ExecutionId, outcome: ExecOutcome, cleanup: Clean
         output: OutputExcerpt::empty(),
         redactions: 0,
         cleanup,
+        custody_id: None,
     }
 }
 
