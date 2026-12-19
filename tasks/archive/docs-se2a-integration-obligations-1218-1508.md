@@ -40,3 +40,23 @@ Recorded for completeness; not blocking integration design, to be addressed when
 ## Scope note
 
 This record creates obligations for future integration work only. Nothing in it was implemented during the SE2a.1 consolidation, and it does not initiate a corrective cycle for SE2a.1, which is closed by the C2-E2 acceptance.
+
+## SE2a.3-C1 update (2026-12-19, implementation `171477c`)
+
+After the independent SE2A3-E1 evaluation rejected `84d8dcf`, C1 corrected the
+integration obligations. Detailed code references and regression evidence are
+in `tasks/archive/fix-se2a3-c1-corrections-1219-2311.md`.
+
+| # | Status at SE2a.3-C1 | Note |
+|---|---|---|
+| 1 | RESOLVED for integration | MailboxSink for all executors incl. mock; throttled Unix callback; bounded consumer measured previously. |
+| 2 | REMAINS PER-HOST GATE | Host-wide CLOEXEC/descriptor audit required at SE3/SE4; no host-wide claim. |
+| 3 | RESOLVED at executor level | Pre-spawn SIGCHLD refusal retained; pre-signal ownership revalidation incl. KILL after cached exit (B4); host must still exclude foreign reapers/reaping; PID-reuse race narrowed not eliminated. |
+| 4 | RESOLVED | DispatchId/CustodyId/report/trait surface, panic recovery, explicit abandonment, mock/real parity (B1/B3/B5). |
+| 5 | RESOLVED in library | Registry lifetime independent of facade, explicit state machine, shutdown Outstanding for Failed/OwnershipLost, atomic closure, recorded abandonment; hosts must call shutdown before abrupt exit. |
+| 6 | RESOLVED | Structured PID-free `CleanupFailure` + accurate exit-known/live-members/attempts; `CustodyReport`; tests assert. |
+| 7 | RESOLVED | StreamCaptureReport + host ExecResultSummary.stream + lower-bound wording; Complete only on clean EOF. |
+| 8 | RESOLVED for registered path | Deposit quarantine/inert transfer failure/abandon; no hidden Drop or untracked thread; post-fork reservation preserved; unregistered path keeps SE2a.1 backstop. |
+| 9 | DONE (retained) | `CustodyOutcome::Settled`. |
+| 10 | DONE (retained + extended) | Deterministic final-drain panic hook retained; registered supervisor/reclaimer panic seams/tests added. |
+| 11 | PARTIAL / remainder deferred | Linux `/proc` enumeration now fails closed except ENOENT/ESRCH disappearance; macOS fallback overcount and pidfd identity pinning remain deferred host/reliability debt. |

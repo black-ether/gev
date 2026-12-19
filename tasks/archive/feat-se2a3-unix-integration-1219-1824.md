@@ -187,3 +187,12 @@ per-host enablement gates for SE3/SE4.
    mailbox + registry), prepared-env validation, preparation helper.
 4. Session barrier integration.
 5. Tests (se2a3_unix, unit tests, debt-10 rename), CI, verification.
+
+## SE2a.3-C1 corrective follow-up
+
+The independent SE2A3-E1 evaluation rejected `84d8dcf` (B1–B13 and obligation
+closure gaps). The authoritative corrective record, state-transition design,
+B1–B13 closure table, updated obligation closure table and verification evidence
+are in `tasks/archive/fix-se2a3-c1-corrections-1219-2311.md`; final
+implementation revision `171477c972fd49ef1afe210190c6ceac438a084a`, left
+unmerged for independent re-evaluation.
