@@ -1293,3 +1293,568 @@ fn session_barrier_with_real_executor_holds_until_registry_reclaims() {
     });
 }
 
+// =====================================================================
+// SE2a.3-C1 corrections
+#[test]
+fn dropped_facade_without_keeper_keeps_custody_and_reclaims() {
+    // Converted Probe 2: dropping the only executor facade must not
+    // destroy unresolved custody. The reclaimer owns the registry core
+    // until the entry resolves; no keeper clone is retained.
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c1-b1-facade-drop");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let pid_file = dir.path().join("leader.pid");
+    let command = format!("printf '%s' $$ > {}; exit 0", pid_file.display());
+    let executor = UnixShellExecutor::new();
+    let seam = SeamGuard::enumeration_failure();
+    let result = run(&executor, &request(902, &command, &cwd, base_env()));
+    assert!(matches!(result.outcome, ExecOutcome::Exited(0)), "{result:?}");
+    assert!(matches!(result.cleanup, CleanupStatus::Failed(_)), "{result:?}");
+    let custody_id = result.custody_id.expect("unresolved custody token");
+    let before = executor.custody_status(custody_id).expect("queryable");
+    assert!(!before.phase.releases_barrier(), "{before:?}");
+    let leader: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    drop(executor);
+    std::thread::sleep(Duration::from_millis(250));
+    // Still unreaped while enumeration fails: the zombie remains our
+    // child (kill(pid, 0) succeeds for a zombie).
+    assert_eq!(
+        unsafe { libc::kill(leader, 0) },
+        0,
+        "leader must remain owned while unresolved"
+    );
+    seam.off();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let probe = unsafe { libc::kill(leader, 0) };
+        let errno = std::io::Error::last_os_error();
+        if probe == -1 && errno.raw_os_error() == Some(libc::ESRCH) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reclaimer with no keeper did not reap leader (probe={probe} errno={errno:?})"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut status: libc::c_int = 0;
+    let reaped = unsafe { libc::waitpid(leader, &mut status, libc::WNOHANG) };
+    assert_eq!(reaped, -1, "leader already reaped by the surviving registry");
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+}
+
+#[test]
+fn reserve_and_shutdown_admission_are_atomic() {
+    // Converted Probe 5: a reserve that races shutdown can never insert
+    // after shutdown returned Drained. Either the entry is inserted
+    // before closure (shutdown reports Outstanding) or reserve refuses.
+    let _g = serial();
+    let mut violations = 0usize;
+    for i in 0..200u64 {
+        let registry = gev_ai::exec::unix::CustodyRegistry::with_capacity(8);
+        let reg_a = registry.clone();
+        let handle = std::thread::spawn(move || {
+            reg_a.reserve(DispatchId::mint(), ExecutionId(950 + i), ExecControl::new())
+        });
+        std::thread::sleep(Duration::from_micros((i % 100) * 2));
+        let outcome = registry.shutdown(Duration::ZERO);
+        let reserved = handle.join().expect("reserve thread");
+        if reserved.is_ok() && matches!(outcome, ShutdownOutcome::Drained) {
+            violations += 1;
+        }
+        drop(reserved);
+    }
+    assert_eq!(
+        violations, 0,
+        "reserve succeeded after shutdown returned Drained"
+    );
+}
+
+#[test]
+fn terminal_report_retained_until_acknowledged_and_evicts_only_after() {
+    // Converted Probe 4: a terminal report is not evicted under capacity
+    // pressure before observation/acknowledgment.
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c1-b8-retention");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor =
+        UnixShellExecutor::with_registry(gev_ai::exec::unix::CustodyRegistry::with_capacity(1));
+    let seam = SeamGuard::enumeration_failure();
+    let first = run(&executor, &request(904, "exit 0", &cwd, base_env()));
+    let first_id = first.custody_id.expect("unresolved token");
+    seam.off();
+    let reclaimed = wait_phase(
+        &executor,
+        first_id,
+        CustodyPhase::Reclaimed,
+        Duration::from_secs(15),
+    );
+    assert_eq!(reclaimed.phase, CustodyPhase::Reclaimed);
+    assert!(executor.custody_status(first_id).is_some());
+
+    let second = run(&executor, &request(905, "exit 0", &cwd, base_env()));
+    assert!(matches!(second.outcome, ExecOutcome::Exited(0)), "{second:?}");
+    let third = run(&executor, &request(906, "exit 0", &cwd, base_env()));
+    assert!(matches!(third.outcome, ExecOutcome::Exited(0)), "{third:?}");
+    assert!(
+        executor.custody_status(first_id).is_some(),
+        "unobserved terminal report must survive capacity pressure"
+    );
+    // Explicit acknowledgment permits reclamation of the slot under a
+    // subsequent capacity-pressure eviction.
+    executor.acknowledge_custody(first_id);
+    let fourth = run(&executor, &request(907, "exit 0", &cwd, base_env()));
+    assert!(matches!(fourth.outcome, ExecOutcome::Exited(0)), "{fourth:?}");
+    assert!(
+        executor.custody_status(first_id).is_none(),
+        "acknowledged released terminal report may be evicted under pressure"
+    );
+}
+
+#[test]
+fn reclaimer_panic_quarantines_lease_and_abandon_records_not_reclaimed() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c1-reclaimer-panic");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let pid_file = dir.path().join("leader.pid");
+    let command = format!("printf '%s' $$ > {}; exit 0", pid_file.display());
+    let executor = UnixShellExecutor::new();
+    let seam = SeamGuard::enumeration_failure();
+    let panic_seam = SeamGuard::panic_in_reclaim();
+    let result = run(&executor, &request(908, &command, &cwd, base_env()));
+    assert!(matches!(result.outcome, ExecOutcome::Exited(0)), "{result:?}");
+    let custody_id = result.custody_id.expect("custody token");
+    let report = wait_phase(
+        &executor,
+        custody_id,
+        CustodyPhase::Failed,
+        Duration::from_secs(15),
+    );
+    assert!(
+        report.attempts >= 2,
+        "inline supervisor attempt + panicked reclaimer attempt counted: {report:?}"
+    );
+    assert!(report.leader_exit_known, "{report:?}");
+    assert!(report.last_error.as_deref().unwrap_or("").contains("panicked"), "{report:?}");
+    assert!(
+        matches!(
+            executor.shutdown(Duration::from_millis(50)),
+            ShutdownOutcome::Outstanding(ref reports) if reports.iter().any(|r| r.custody_id == custody_id)
+        ),
+        "quarantined Failed entry must be Outstanding"
+    );
+    let leader: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::kill(leader, 0) },
+        0,
+        "quarantined lease remains unreaped/owned"
+    );
+    let attempts_before = report.attempts;
+    let abandoned = executor
+        .abandon_custody(custody_id)
+        .expect("abandonment report");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned, "{abandoned:?}");
+    assert!(abandoned.resources_not_reclaimed, "{abandoned:?}");
+    assert_eq!(
+        abandoned.attempts, attempts_before,
+        "quarantined abandonment records the transition without a hidden new attempt"
+    );
+    assert!(matches!(
+        executor.shutdown(Duration::from_secs(1)),
+        ShutdownOutcome::Drained
+    ));
+    drop(panic_seam);
+    drop(seam);
+    // Test-side reap of the deliberately unreclaimed zombie child.
+    let mut status: libc::c_int = 0;
+    loop {
+        let r = unsafe { libc::waitpid(leader, &mut status, libc::WNOHANG) };
+        if r == leader || (r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn abandon_still_supervised_entry_cancels_and_records_abandoned() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c1-abandon-running");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = Arc::new(UnixShellExecutor::new());
+    let seam = SeamGuard::enumeration_failure();
+    let req = request(909, "sleep 60", &cwd, base_env());
+    let runner = {
+        let executor = executor.clone();
+        std::thread::spawn(move || {
+            executor.execute(req, ExecControl::new(), Arc::new(NullSink))
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let custody_id = loop {
+        if let Some(report) = executor.outstanding_custody().into_iter().next() {
+            break report.custody_id;
+        }
+        assert!(Instant::now() < deadline, "running entry never appeared");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let report = executor
+        .abandon_custody(custody_id)
+        .expect("abandonment report");
+    assert_eq!(report.phase, CustodyPhase::Abandoned, "{report:?}");
+    assert!(report.resources_not_reclaimed, "{report:?}");
+    assert!(report.attempts >= 2, "{report:?}");
+    let result = runner.join().expect("execution thread");
+    assert!(matches!(result.cleanup, CleanupStatus::Failed(_)), "{result:?}");
+    seam.off();
+}
+
+struct PanicAfterReal {
+    inner: Arc<UnixShellExecutor>,
+}
+
+impl ShellExecutor for PanicAfterReal {
+    fn execute(
+        &self,
+        req: PreparedExecRequest,
+        control: ExecControl,
+        sink: Arc<dyn ExecutionSink>,
+    ) -> ExecResult {
+        let result = self.inner.execute(req, control, sink);
+        let custody = result.custody_id;
+        panic!("injected executor panic after unresolved result (custody={custody:?})");
+    }
+    fn custody_status(&self, id: CustodyId) -> Option<CustodyReport> {
+        self.inner.custody_status(id)
+    }
+    fn outstanding_custody(&self) -> Vec<CustodyReport> {
+        self.inner.outstanding_custody()
+    }
+    fn shutdown(&self, deadline: Duration) -> ShutdownOutcome {
+        self.inner.shutdown(deadline)
+    }
+    fn abandon_custody(&self, id: CustodyId) -> Option<CustodyReport> {
+        self.inner.abandon_custody(id)
+    }
+}
+
+#[test]
+fn session_panic_after_unresolved_result_keeps_barrier() {
+    // Converted Probe 6: a Session worker panic after the real executor
+    // produced unresolved custody must recover the entry by its
+    // globally unique dispatch identity and keep the barrier held.
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c1-b5-session-panic");
+    let stub = start_stub(vec![
+        shell_reply("exit 0"),
+        sse_reply("first answer"),
+        sse_reply("second answer"),
+    ]);
+    let cfg = stub_config(&dir, &stub);
+    let inner = Arc::new(UnixShellExecutor::new());
+    let keeper = inner.clone();
+    let wrapper: Arc<dyn ShellExecutor> = Arc::new(PanicAfterReal { inner });
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_exec_scope(stub_scope(&dir)).expect("attach scope");
+    session.attach_executor(wrapper).expect("attach wrapper");
+    let doc = StubDoc;
+    let seam = SeamGuard::enumeration_failure();
+    run_one_shell_turn(&mut session, &cfg, &doc, "run it");
+    let outstanding = keeper.outstanding_custody();
+    assert!(!outstanding.is_empty(), "registry entry preserved: {outstanding:?}");
+    let reported = session.custody_status().expect("Session recovered custody report");
+    assert!(!reported.phase.releases_barrier(), "{reported:?}");
+    assert!(session
+        .outstanding_custody()
+        .iter()
+        .any(|r| r.custody_id == outstanding[0].custody_id));
+    match send_question(&mut session, &cfg, "again") {
+        SendOutcome::Refused(Refusal::ExecutionActive) => {}
+        other => panic!("barrier released while registry custody unresolved: {other:?}"),
+    }
+    seam.off();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let _ = session.poll(&doc);
+        if session.custody_status().is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "custody never observed reclaimed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let next = send_question(&mut session, &cfg, "again");
+    assert!(matches!(next, SendOutcome::Dispatched), "{next:?}");
+    drive_until(&mut session, &doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::TurnEnded))
+    });
+}
+
+#[test]
+fn registered_supervisor_panic_preserves_custody_and_barrier() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c1-supervisor-panic");
+    let stub = start_stub(vec![
+        shell_reply("exit 0"),
+        sse_reply("first answer"),
+        sse_reply("second answer"),
+    ]);
+    let cfg = stub_config(&dir, &stub);
+    let executor = Arc::new(UnixShellExecutor::new());
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_exec_scope(stub_scope(&dir)).expect("attach scope");
+    session.attach_executor(executor.clone()).expect("attach executor");
+    let doc = StubDoc;
+    let enum_seam = SeamGuard::enumeration_failure();
+    let panic_seam = SeamGuard::panic_in_supervisor();
+    run_one_shell_turn(&mut session, &cfg, &doc, "run it");
+    assert!(
+        !executor.outstanding_custody().is_empty(),
+        "supervisor panic must settle/transfer custody into the registry"
+    );
+    let reported = session.custody_status().expect("recovered custody report");
+    assert!(!reported.phase.releases_barrier(), "{reported:?}");
+    match send_question(&mut session, &cfg, "again") {
+        SendOutcome::Refused(Refusal::ExecutionActive) => {}
+        other => panic!("barrier released after supervisor panic: {other:?}"),
+    }
+    drop(panic_seam);
+    enum_seam.off();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let _ = session.poll(&doc);
+        if session.custody_status().is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "custody never reclaimed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let next = send_question(&mut session, &cfg, "again");
+    assert!(matches!(next, SendOutcome::Dispatched), "{next:?}");
+    drive_until(&mut session, &doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::TurnEnded))
+    });
+}
+
+#[test]
+fn transferred_custody_is_observable_and_abandonable_through_session() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c1-transferred-abandon");
+    let marker = dir.path().join("started");
+    let command = format!("touch {}; sleep 0.5; exit 0", marker.display());
+    let stub = start_stub(vec![
+        shell_reply(&command),
+        sse_reply("final answer"),
+    ]);
+    let cfg = stub_config(&dir, &stub);
+    let executor = Arc::new(UnixShellExecutor::new());
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_exec_scope(stub_scope(&dir)).expect("attach scope");
+    session.attach_executor(executor.clone()).expect("attach executor");
+    let doc = StubDoc;
+    let seam = SeamGuard::enumeration_failure();
+    assert!(matches!(
+        send_question(&mut session, &cfg, "run it"),
+        SendOutcome::Dispatched
+    ));
+    let outcomes = drive_until(&mut session, &doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::ApprovalRequested { .. }))
+    });
+    let id = outcomes
+        .iter()
+        .find_map(|o| match o {
+            Outcome::ApprovalRequested { execution_id, .. } => Some(*execution_id),
+            _ => None,
+        })
+        .expect("approval");
+    assert!(session.approve(id));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "command never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    session.reset();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let report = loop {
+        let _ = session.poll(&doc);
+        if let Some(report) = session.custody_status() {
+            break report;
+        }
+        assert!(Instant::now() < deadline, "transferred custody never became observable");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(!report.phase.releases_barrier(), "{report:?}");
+    assert!(session
+        .outstanding_custody()
+        .iter()
+        .any(|r| r.custody_id == report.custody_id));
+    match send_question(&mut session, &cfg, "again") {
+        SendOutcome::Refused(Refusal::ExecutionActive) => {}
+        other => panic!("expected ExecutionActive refusal, got {other:?}"),
+    }
+    let abandoned = session
+        .abandon_custody()
+        .expect("transferred custody abandonment report");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned, "{abandoned:?}");
+    assert!(abandoned.resources_not_reclaimed, "{abandoned:?}");
+    let next = send_question(&mut session, &cfg, "again");
+    assert!(matches!(next, SendOutcome::Dispatched), "{next:?}");
+    drive_until(&mut session, &doc, |o| {
+        o.iter().any(|o| matches!(o, Outcome::TurnEnded))
+    });
+    seam.off();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reclaimer_thread_exits_after_facade_drop_and_drain() {
+    fn thread_count() -> usize {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix("Threads:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0)
+    }
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c1-thread-baseline");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let baseline = thread_count();
+    {
+        let executor = UnixShellExecutor::new();
+        let seam = SeamGuard::enumeration_failure();
+        let result = run(&executor, &request(913, "exit 0", &cwd, base_env()));
+        let custody_id = result.custody_id.expect("token");
+        seam.off();
+        wait_phase(
+            &executor,
+            custody_id,
+            CustodyPhase::Reclaimed,
+            Duration::from_secs(15),
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if thread_count() <= baseline {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reclaimer thread did not exit after facade drop and drain ({} > {})",
+            thread_count(),
+            baseline
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn lease_transfer_failure_quarantines_without_hidden_drop_cleanup() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c1-b9-transfer-fail");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let pid_file = dir.path().join("leader.pid");
+    let command = format!("printf '%s' $$ > {}; exit 0", pid_file.display());
+    let executor = UnixShellExecutor::new();
+    let enum_seam = SeamGuard::enumeration_failure();
+    let transfer_seam = SeamGuard::fail_lease_transfer();
+    let result = run(&executor, &request(914, &command, &cwd, base_env()));
+    assert!(matches!(result.outcome, ExecOutcome::Exited(0)), "{result:?}");
+    let failure = result.cleanup.failure().expect("structured failure");
+    assert_eq!(failure.phase, CustodyPhase::Unresolved, "{failure:?}");
+    let custody_id = result.custody_id.expect("custody token");
+    let report = executor.custody_status(custody_id).expect("queryable");
+    assert_eq!(report.phase, CustodyPhase::Failed, "{report:?}");
+    assert!(
+        report
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("transfer"),
+        "{report:?}"
+    );
+    assert_eq!(
+        report.attempts, 1,
+        "transfer failure does not run a hidden second cleanup attempt: {report:?}"
+    );
+    let leader: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    drop(transfer_seam);
+    enum_seam.off();
+    // If the old hidden Drop/untracked-thread path ran, it would now
+    // reap this quarantined zombie. The fixed path keeps it unreaped
+    // until an explicit cleanup/abandonment.
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(
+        unsafe { libc::kill(leader, 0) },
+        0,
+        "quarantined lease must stay unreaped: no hidden Drop cleanup/thread"
+    );
+    let still = executor.custody_status(custody_id).expect("still queryable");
+    assert_eq!(still.phase, CustodyPhase::Failed, "{still:?}");
+    assert_eq!(still.attempts, 1, "{still:?}");
+    let abandoned = executor
+        .abandon_custody(custody_id)
+        .expect("abandonment report");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned, "{abandoned:?}");
+    assert!(abandoned.resources_not_reclaimed);
+    assert_eq!(abandoned.attempts, 1, "abandonment is not another attempt");
+    // Test-side reap of the deliberately unreclaimed zombie child.
+    let mut status: libc::c_int = 0;
+    loop {
+        let r = unsafe { libc::waitpid(leader, &mut status, libc::WNOHANG) };
+        if r == leader
+            || (r == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn repeated_unresolved_transfers_do_not_leave_cleaning_phase_stuck() {
+    let _g = serial();
+    let dir = gev_ai::temp::TestDir::new("c1-b10-transfer-order");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let executor = UnixShellExecutor::new();
+    for i in 0..5u64 {
+        let seam = SeamGuard::enumeration_failure();
+        let result = run(&executor, &request(920 + i, "exit 0", &cwd, base_env()));
+        let custody_id = result.custody_id.expect("custody token");
+        seam.off();
+        let report = wait_phase(
+            &executor,
+            custody_id,
+            CustodyPhase::Reclaimed,
+            Duration::from_secs(15),
+        );
+        assert_eq!(report.phase, CustodyPhase::Reclaimed, "{report:?}");
+        assert!(report.attempts >= 2, "{report:?}");
+        assert!(report.leader_exit_known, "{report:?}");
+    }
+    assert!(matches!(
+        executor.shutdown(Duration::from_secs(5)),
+        ShutdownOutcome::Drained
+    ));
+}
+
