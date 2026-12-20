@@ -242,6 +242,9 @@ jobs:
       - name: Unix integration and custody tests (SE2a.3)
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path ai/Cargo.toml --no-fail-fast --test se2a3_unix
+      - name: Unix abandonment concurrency regressions (SE2-H2)
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path ai/Cargo.toml --no-fail-fast --test se2h2_unix -- --test-threads=1
       - name: gev-ai targeted unit tests
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path ai/Cargo.toml --no-fail-fast --lib
