@@ -22,6 +22,7 @@ use super::ailog::{
 };
 
 pub mod collector;
+pub(crate) mod custody;
 #[cfg(any(test, feature = "test-support"))]
 pub mod mock;
 #[cfg(unix)]
