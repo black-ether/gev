@@ -1664,6 +1664,12 @@ fn reclaimer_main<B: CustodyBackend>(
     rx: mpsc::Receiver<ReclaimMsg<B>>,
     core: Arc<RegistryInner<B>>,
 ) {
+    #[cfg(all(test, windows))]
+    let _test_reclaimer_guard = if std::any::type_name::<B>().contains("WindowsBackend") {
+        Some(crate::exec::windows::test_fixture_support::ReclaimerGuard::enter())
+    } else {
+        None
+    };
     let mut pending: Vec<PendingLease<B>> = Vec::new();
     let mut abandon_pending: HashSet<CustodyId> = Default::default();
     'run: loop {

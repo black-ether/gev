@@ -417,6 +417,70 @@ pub(crate) mod test_seams {
         GLOBAL_CLOSE_ATTEMPTS.store(0, Ordering::SeqCst);
         CHILD_HANDLES_CLOSED.store(false, Ordering::SeqCst);
     }
+
+    /// Reset every process-wide seam, switch, barrier and counter before a
+    /// fixture starts. Tests are internally serialized by `fixture_guard`, so
+    /// no unrelated test can arm, consume or reset another test's state.
+    pub(crate) fn reset_fixture_state() {
+        PANIC_BEFORE_ACQUISITION.store(false, Ordering::SeqCst);
+        PANIC_AFTER_ACQUISITION_SUCCESS.store(false, Ordering::SeqCst);
+        PANIC_AFTER_PUBLICATION.store(false, Ordering::SeqCst);
+        CAPTURE_SPAWN_ARMED.store(false, Ordering::SeqCst);
+        CANCEL_STAGE.store(0, Ordering::SeqCst);
+        PRE_RESUME_BARRIER_ARMED.store(false, Ordering::SeqCst);
+        PRE_RESUME_BARRIER_ENTERED.store(false, Ordering::SeqCst);
+        PRE_RESUME_BARRIER_RELEASED.store(true, Ordering::SeqCst);
+        FORCE_ASSIGNMENT_UNKNOWN.store(false, Ordering::SeqCst);
+        CHILD_HANDLES_CLOSED.store(false, Ordering::SeqCst);
+        *FORCED_ASSIGNMENT_FAILURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *FORCED_RESUME.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *JOB_QUERY_FAILURE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *CAPTURED_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        ASSIGN_CALLS.store(0, Ordering::SeqCst);
+        RESUME_CALLS.store(0, Ordering::SeqCst);
+        TERMINATE_JOB_CALLS.store(0, Ordering::SeqCst);
+        TERMINATE_PROCESS_CALLS.store(0, Ordering::SeqCst);
+        GLOBAL_CLOSE_ATTEMPTS.store(0, Ordering::SeqCst);
+        CLOSE_ATTEMPTS.with(|count| count.set(0));
+    }
+}
+
+/// Test-only accounting of Windows reclaimer threads so serialized fixtures
+/// cannot leak reclaimer activity into the next fixture's process-wide seams.
+#[cfg(test)]
+pub(crate) mod test_fixture_support {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    static ACTIVE_RECLAIMERS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) struct ReclaimerGuard;
+
+    impl ReclaimerGuard {
+        pub(crate) fn enter() -> ReclaimerGuard {
+            ACTIVE_RECLAIMERS.fetch_add(1, Ordering::SeqCst);
+            ReclaimerGuard
+        }
+    }
+
+    impl Drop for ReclaimerGuard {
+        fn drop(&mut self) {
+            ACTIVE_RECLAIMERS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn wait_reclaimers_idle() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ACTIVE_RECLAIMERS.load(Ordering::SeqCst) != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "previous Windows reclaimer did not exit before next fixture"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 fn close_handle_once(raw: HANDLE) -> Result<(), HandleCloseError> {
@@ -2755,6 +2819,7 @@ mod tests {
 
     #[test]
     fn valid_disposable_handle_acquisition_and_release() {
+        let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
         let event = create_event_handle();
         let raw = event.raw().expect("valid handle has raw value");
@@ -2767,6 +2832,7 @@ mod tests {
 
     #[test]
     fn invalid_handle_sentinels_are_rejected_per_acquisition_api() {
+        let _fixture = fixture_guard();
         assert_eq!(
             match OwnedHandle::from_null_on_failure(ptr::null_mut()) {
                 Ok(_) => panic!("NULL must be rejected for a NULL-failure API"),
@@ -2801,6 +2867,7 @@ mod tests {
 
     #[test]
     fn ownership_transfer_moves_resource_owner_without_copy() {
+        let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
         let raw = create_event_raw();
         let disposable = OwnedHandle::from_null_on_failure(raw).expect("valid event handle");
@@ -2820,6 +2887,7 @@ mod tests {
 
     #[test]
     fn exactly_once_disposal_closes_only_once() {
+        let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
         let event = create_event_handle();
         let raw = event.raw().expect("raw handle");
@@ -2832,6 +2900,7 @@ mod tests {
 
     #[test]
     fn reservation_rollback_when_no_resource_acquired() {
+        let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
         let registry = WindowsOwnershipRegistry::new();
         let dispatch = fresh_dispatch();
@@ -2854,6 +2923,7 @@ mod tests {
 
     #[test]
     fn explicit_acquisition_failure_ignores_undefined_outputs_and_rolls_back() {
+        let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
         let registry = WindowsOwnershipRegistry::new();
         let dispatch = fresh_dispatch();
@@ -2888,6 +2958,7 @@ mod tests {
 
     #[test]
     fn panic_before_arming_rolls_back_without_fabricating_ownership() {
+        let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
         let registry = WindowsOwnershipRegistry::new();
         let dispatch = fresh_dispatch();
@@ -2910,6 +2981,7 @@ mod tests {
 
     #[test]
     fn panic_after_arming_before_acquisition_rolls_back_without_fabricating_ownership() {
+        let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
         let registry = WindowsOwnershipRegistry::new();
         let dispatch = fresh_dispatch();
@@ -2935,6 +3007,7 @@ mod tests {
 
     #[test]
     fn unknown_acquisition_outcome_retains_entry_without_adopting_outputs() {
+        let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
         let registry = WindowsOwnershipRegistry::new();
         let dispatch = fresh_dispatch();
@@ -2991,6 +3064,7 @@ mod tests {
 
     #[test]
     fn panic_after_confirmed_acquisition_success_retains_handles_in_quarantine() {
+        let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
         let registry = WindowsOwnershipRegistry::new();
         let dispatch = fresh_dispatch();
@@ -3039,6 +3113,7 @@ mod tests {
 
     #[test]
     fn panic_after_publication_deposits_accountable_lease_without_closing() {
+        let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
         let registry = WindowsOwnershipRegistry::new();
         let dispatch = fresh_dispatch();
@@ -3090,6 +3165,7 @@ mod tests {
 
     #[test]
     fn recorded_abandonment_disposes_quarantined_handles_exactly_once() {
+        let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
         let registry = WindowsOwnershipRegistry::new();
         let dispatch = fresh_dispatch();
@@ -3136,6 +3212,7 @@ mod tests {
 
     #[test]
     fn unresolved_resource_owner_drop_is_non_destructive() {
+        let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
         let raw = create_event_raw();
         let owner = OwnedHandle::from_null_on_failure(raw).expect("valid event handle");
@@ -3154,6 +3231,7 @@ mod tests {
 
     #[test]
     fn simulated_acquisition_success_preserves_accountable_ownership() {
+        let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
         let registry = WindowsOwnershipRegistry::new();
         let dispatch = fresh_dispatch();
@@ -3693,8 +3771,44 @@ fn main() {
         test_seams::reset_pre_resume_barrier();
     }
 
+    /// Serialize fixtures that share process-wide seams and counters. The
+    /// guard is held for the whole test, preserving concurrency inside each
+    /// test between its supervisor/observer threads and the test thread.
+    fn fixture_guard() -> std::sync::MutexGuard<'static, ()> {
+        static FIXTURE_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+        let guard = FIXTURE_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        test_fixture_support::wait_reclaimers_idle();
+        test_seams::reset_fixture_state();
+        guard
+    }
+
+    #[test]
+    fn parallel_fixture_isolation_serializes_interacting_fixtures() {
+        let _fixture = fixture_guard();
+        let (release_tx, release_rx) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let _waiter_fixture = fixture_guard();
+            let _ = release_tx.send(());
+        });
+        assert!(
+            release_rx
+                .recv_timeout(Duration::from_millis(50))
+                .is_err(),
+            "second fixture acquired process-wide seam state while the first was held"
+        );
+        drop(_fixture);
+        release_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second fixture did not proceed after the first released");
+        waiter.join().expect("waiter fixture joined");
+    }
+
     #[test]
     fn normal_process_exit_is_reclaimed_with_complete_cleanup() {
+        let _fixture = fixture_guard();
         reset_process_seams();
         let registry = Arc::new(WindowsOwnershipRegistry::new());
         let dispatch = fresh_dispatch();
@@ -3723,6 +3837,7 @@ fn main() {
 
     #[test]
     fn normal_leader_exit_terminates_surviving_descendant_and_proves_empty_job() {
+        let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_capture_spawn();
         let registry = Arc::new(WindowsOwnershipRegistry::new());
@@ -3781,6 +3896,7 @@ fn main() {
 
     #[test]
     fn explicit_cancellation_observes_running_leader_and_reclaims_job() {
+        let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_capture_spawn();
         let registry = Arc::new(WindowsOwnershipRegistry::new());
@@ -3825,6 +3941,7 @@ fn main() {
 
     #[test]
     fn timeout_is_bounded_and_terminates_owned_job() {
+        let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_capture_spawn();
         let registry = Arc::new(WindowsOwnershipRegistry::new());
@@ -3867,6 +3984,7 @@ fn main() {
 
     #[test]
     fn nested_job_member_is_terminated_by_owned_outer_job() {
+        let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_capture_spawn();
         let registry = Arc::new(WindowsOwnershipRegistry::new());
@@ -3914,6 +4032,7 @@ fn main() {
 
     #[test]
     fn restrictive_parent_job_refuses_creation_in_isolated_process() {
+        let _fixture = fixture_guard();
         let exe = std::env::current_exe().expect("test executable");
         let mut child = Command::new(exe)
             .arg("--exact")
@@ -3938,6 +4057,7 @@ fn main() {
 
     #[test]
     fn restrictive_parent_helper_body() {
+        let _fixture = fixture_guard();
         if std::env::var_os("GEV_SE2B1B_RESTRICTIVE_PARENT_JOB").is_none() {
             return;
         }
@@ -4002,6 +4122,7 @@ fn main() {
 
     #[test]
     fn assignment_failure_with_intact_suspension_never_resumes_and_reclaims() {
+        let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_assignment_failure(1816);
         let registry = Arc::new(WindowsOwnershipRegistry::new());
@@ -4039,6 +4160,7 @@ fn main() {
 
     #[test]
     fn cancellation_after_creation_before_assignment_prevents_assignment_and_resume() {
+        let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_cancel_at(test_seams::STAGE_AFTER_CREATION);
         let registry = Arc::new(WindowsOwnershipRegistry::new());
@@ -4076,6 +4198,7 @@ fn main() {
 
     #[test]
     fn cancellation_after_assignment_and_at_final_pre_resume_boundary_prevents_resume() {
+        let _fixture = fixture_guard();
         for stage in [
             test_seams::STAGE_AFTER_ASSIGNMENT,
             test_seams::STAGE_BEFORE_FINAL_PRE_RESUME,
@@ -4118,6 +4241,7 @@ fn main() {
 
     #[test]
     fn ambiguous_assignment_and_resume_outcomes_retain_truthful_classification() {
+        let _fixture = fixture_guard();
         // Ambiguous assignment: never resume; settle both unassigned process
         // and private job.
         reset_process_seams();
@@ -4213,6 +4337,7 @@ fn main() {
 
     #[test]
     fn native_exit_code_bits_include_259_and_high_bit() {
+        let _fixture = fixture_guard();
         let cases = [("259", 259i32), ("3735928559", 0xdead_beef_u32 as i32)];
         for (arg, expected) in cases {
             reset_process_seams();
@@ -4238,6 +4363,7 @@ fn main() {
 
     #[test]
     fn restricted_inheritance_lists_only_two_child_handles_and_closes_parent_copies() {
+        let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_capture_spawn();
         let registry = Arc::new(WindowsOwnershipRegistry::new());
@@ -4340,6 +4466,7 @@ fn main() {
 
     #[test]
     fn external_leader_termination_is_natural_exit_and_cleans_descendant() {
+        let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_capture_spawn();
         let registry = Arc::new(WindowsOwnershipRegistry::new());
@@ -4387,6 +4514,7 @@ fn main() {
 
     #[test]
     fn transient_query_failure_does_not_suppress_job_termination_and_rechecks_proof() {
+        let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_capture_spawn();
         let registry = Arc::new(WindowsOwnershipRegistry::new());
@@ -4436,6 +4564,7 @@ fn main() {
 
     #[test]
     fn genuine_ownership_loss_stops_job_operations_and_is_not_retargeted() {
+        let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_capture_spawn();
         test_seams::arm_job_query_failure(ERROR_INVALID_HANDLE, usize::MAX);
@@ -4506,6 +4635,7 @@ fn main() {
 
     #[test]
     fn panic_after_confirmed_acquisition_emergency_cleanup_settles_suspended_process() {
+        let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_capture_spawn();
         test_seams::arm_panic_after_acquisition_success();
@@ -4578,6 +4708,7 @@ fn main() {
 
     #[test]
     fn unresolved_process_custody_is_retained_then_proven_by_reclaimer() {
+        let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_capture_spawn();
         test_seams::arm_job_query_failure(5, usize::MAX);
@@ -4653,6 +4784,7 @@ fn main() {
 
     #[test]
     fn safely_settled_resources_are_disposed_exactly_once() {
+        let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_capture_spawn();
         let registry = Arc::new(WindowsOwnershipRegistry::new());
