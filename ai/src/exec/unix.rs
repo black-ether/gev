@@ -211,6 +211,39 @@ pub mod test_seams {
     /// to the bounded mailbox. Inert in production; lets tests assert
     /// throttling without depending on mailbox coalescing timing.
     pub static PROGRESS_SNAPSHOTS_PUBLISHED: AtomicUsize = AtomicUsize::new(0);
+
+    /// Deterministic handoff seam for the transferred-lease quarantine
+    /// path: when armed, the thread that inserted the lease into the
+    /// registry quarantine pauses between that ownership transfer and
+    /// terminal report publication. Inert in production.
+    static QUARANTINE_BEFORE_PUBLISH_ARMED: AtomicBool = AtomicBool::new(false);
+    pub static QUARANTINE_BEFORE_PUBLISH_ENTERED: AtomicBool = AtomicBool::new(false);
+    pub static QUARANTINE_BEFORE_PUBLISH_RELEASED: AtomicBool = AtomicBool::new(false);
+
+    pub fn arm_quarantine_before_publish() {
+        QUARANTINE_BEFORE_PUBLISH_ENTERED
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        QUARANTINE_BEFORE_PUBLISH_RELEASED
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        QUARANTINE_BEFORE_PUBLISH_ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn release_quarantine_before_publish() {
+        QUARANTINE_BEFORE_PUBLISH_RELEASED
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn maybe_block_quarantine_before_publish() {
+        use std::sync::atomic::Ordering;
+        if QUARANTINE_BEFORE_PUBLISH_ARMED.load(Ordering::SeqCst)
+            && QUARANTINE_BEFORE_PUBLISH_ARMED.swap(false, Ordering::SeqCst)
+        {
+            QUARANTINE_BEFORE_PUBLISH_ENTERED.store(true, Ordering::SeqCst);
+            while !QUARANTINE_BEFORE_PUBLISH_RELEASED.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+        }
+    }
 }
 
 /// Marker bytes delivered to the output consumer by the
@@ -1035,7 +1068,12 @@ fn custody_thread_main(mut owned: OwnedProcess) {
 // - Terminal status is published into the entry *before* the
 //   lease is removed from the reclaimer's pending set, and transfer
 //   publishes `Cleaning` before waking the reclaimer, so a reclaimer
-//   terminal publication can never be overwritten.
+//   terminal publication can never be overwritten. Quarantine
+//   ownership transfer and terminal publication are serialized through
+//   the entry state: publication never overwrites a barrier-releasing
+//   report, and abandonment removes the quarantined lease only while
+//   recording the terminal transition under that entry lock (dropping
+//   the inert lease after both locks are released).
 // - Terminal reports are retained until the holder acknowledges
 //   consuming them: producer-side completion (inline reclamation or
 //   abandonment) never marks recovery evidence holder-observed.
@@ -1115,6 +1153,10 @@ impl EntryShared {
 
     fn report(&self, id: CustodyId) -> CustodyReport {
         let s = self.lock();
+        Self::report_locked(id, &s)
+    }
+
+    fn report_locked(id: CustodyId, s: &EntryState) -> CustodyReport {
         CustodyReport {
             custody_id: id,
             execution_id: s.execution_id,
@@ -1182,14 +1224,21 @@ struct RegistryInner {
 }
 
 impl RegistryInner {
-    fn quarantine_lease(&self, id: CustodyId, shared: &EntryShared, mut owned: OwnedProcess) {
+    /// Lock order: registry map -> entry state -> quarantine. No path
+    /// holds the quarantine lock while acquiring an entry lock.
+    fn quarantine_lease(&self, id: CustodyId, mut owned: OwnedProcess) {
         owned.make_inert();
         self.quarantine
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, owned);
-        // Keep the entry type unambiguously tied to the stored lease.
-        let _ = shared;
+    }
+
+    fn take_quarantine(&self, id: CustodyId) -> Option<OwnedProcess> {
+        self.quarantine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id)
     }
 
     fn shared_for_entry(&self, id: CustodyId) -> Option<EntryShared> {
@@ -1457,15 +1506,20 @@ impl CustodyRegistry {
     /// transition.
     pub fn abandon(&self, id: CustodyId) -> Option<CustodyReport> {
         let shared = self.map_lock().entries.get(&id).cloned()?;
-        {
+        let existing = {
             let mut s = shared.lock();
             if s.phase.releases_barrier() {
-                return Some(shared.report(id));
+                Some(EntryShared::report_locked(id, &s))
+            } else {
+                s.abandon_requested = true;
+                if let Some(control) = &s.control {
+                    control.cancel();
+                }
+                None
             }
-            s.abandon_requested = true;
-            if let Some(control) = &s.control {
-                control.cancel();
-            }
+        };
+        if let Some(report) = existing {
+            return Some(report);
         }
         if let Some(report) = self.try_direct_abandon(id, &shared) {
             return Some(report);
@@ -1504,45 +1558,34 @@ impl CustodyRegistry {
     /// against the identity is permitted). Returns None if the entry
     /// is still owned by a live supervisor/retry path.
     fn try_direct_abandon(&self, id: CustodyId, shared: &EntryShared) -> Option<CustodyReport> {
-        {
-            let s = shared.lock();
+        // Remove any quarantined lease and record the abandonment under
+        // the same entry lock, then dispose of the inert lease only
+        // after both registry locks are released. This serializes with
+        // quarantine ownership transfer and stale Failed publication.
+        let (report, lease) = {
+            let mut s = shared.lock();
             if !matches!(s.phase, CustodyPhase::Failed | CustodyPhase::OwnershipLost) {
                 return None;
             }
-        }
-        // Remove any quarantined lease without running cleanup/drop.
-        let lease = self
-            .inner
-            .quarantine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
-        let mut s = shared.lock();
-        if s.phase.releases_barrier() {
-            drop(s);
-            drop(lease);
-            return Some(shared.report(id));
-        }
-        if !matches!(s.phase, CustodyPhase::Failed | CustodyPhase::OwnershipLost) {
-            return None;
-        }
-        let was_ownership_lost = s.phase == CustodyPhase::OwnershipLost;
-        s.phase = CustodyPhase::Abandoned;
-        s.resources_not_reclaimed = true;
-        s.abandon_requested = false;
-        s.control = None;
-        // Holder observation is recorded only by acknowledge(); an
-        // abandonment is producer-side completion, not consumption.
-        if s.last_error.is_none() {
-            s.last_error = Some(if was_ownership_lost {
-                "leader ownership lost; custody abandoned, resources not reclaimed".to_string()
-            } else {
-                "custody abandoned; remaining resources not reclaimed".to_string()
-            });
-        }
-        drop(s);
+            let lease = self.inner.take_quarantine(id);
+            let was_ownership_lost = s.phase == CustodyPhase::OwnershipLost;
+            s.phase = CustodyPhase::Abandoned;
+            s.resources_not_reclaimed = true;
+            s.abandon_requested = false;
+            s.control = None;
+            // Holder observation is recorded only by acknowledge(); an
+            // abandonment is producer-side completion, not consumption.
+            if s.last_error.is_none() {
+                s.last_error = Some(if was_ownership_lost {
+                    "leader ownership lost; custody abandoned, resources not reclaimed".to_string()
+                } else {
+                    "custody abandoned; remaining resources not reclaimed".to_string()
+                });
+            }
+            (EntryShared::report_locked(id, &s), lease)
+        };
         drop(lease);
-        Some(shared.report(id))
+        Some(report)
     }
 
     /// Mark a published terminal report holder-observed so its slot
@@ -1592,20 +1635,26 @@ impl CustodyRegistry {
             return;
         }
         let leader_exit_known = owned.leader_exit_known;
-        self.inner.quarantine_lease(id, shared, owned);
-        let mut s = shared.lock();
-        if !s.phase.releases_barrier() {
-            s.phase = CustodyPhase::Failed;
-            s.leader_exit_known = leader_exit_known;
-            s.control = None;
-            s.abandon_requested = false;
-            if s.last_error.is_none() {
-                s.last_error = Some(
-                    "custody settlement interrupted by unwind; lease quarantined, not reclaimed"
-                        .to_string(),
-                );
+        self.inner.quarantine_lease(id, owned);
+        let lease_to_dispose = {
+            let mut s = shared.lock();
+            if s.phase.releases_barrier() {
+                self.inner.take_quarantine(id)
+            } else {
+                s.phase = CustodyPhase::Failed;
+                s.leader_exit_known = leader_exit_known;
+                s.control = None;
+                s.abandon_requested = false;
+                if s.last_error.is_none() {
+                    s.last_error = Some(
+                        "custody settlement interrupted by unwind; lease quarantined, not reclaimed"
+                            .to_string(),
+                    );
+                }
+                None
             }
-        }
+        };
+        drop(lease_to_dispose);
     }
 }
 
@@ -1758,15 +1807,37 @@ impl CustodyReservation {
         live_members: Option<usize>,
     ) -> Option<CustodyId> {
         self.settled.set(true);
-        self.registry
-            .inner
-            .quarantine_lease(self.id, &self.shared, owned);
-        let mut s = self.shared.lock();
-        s.phase = CustodyPhase::Failed;
-        s.leader_exit_known = leader_exit_known;
-        s.live_members = live_members;
-        s.last_error = Some(error);
-        s.control = None;
+        let mut owned = owned;
+        owned.make_inert();
+        let already_released = {
+            let s = self.shared.lock();
+            s.phase.releases_barrier()
+        };
+        if already_released {
+            drop(owned);
+            return Some(self.id);
+        }
+        self.registry.inner.quarantine_lease(self.id, owned);
+        // Deterministic handoff seam (outside all registry locks): the
+        // lease is now in quarantine but Failed is not yet published.
+        test_seams::maybe_block_quarantine_before_publish();
+        // Serialize publication with abandonment: if the queued
+        // abandonment already removed the lease and recorded Abandoned
+        // during the handoff window, do not overwrite that report.
+        let lease_to_dispose = {
+            let mut s = self.shared.lock();
+            if s.phase.releases_barrier() {
+                self.registry.inner.take_quarantine(self.id)
+            } else {
+                s.phase = CustodyPhase::Failed;
+                s.leader_exit_known = leader_exit_known;
+                s.live_members = live_members;
+                s.last_error = Some(error);
+                s.control = None;
+                None
+            }
+        };
+        drop(lease_to_dispose);
         Some(self.id)
     }
 }
@@ -1887,54 +1958,53 @@ fn reclaimer_main(rx: mpsc::Receiver<ReclaimMsg>, core: Arc<RegistryInner>) {
                 drop(lease);
                 continue 'run;
             }
-            let quarantined = core
-                .quarantine
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
-            if quarantined.is_some() {
-                if let Some(shared) = core.shared_for_entry(id) {
+            if let Some(shared) = core.shared_for_entry(id) {
+                // Serialize quarantine removal and terminal publication
+                // under the entry lock (entry -> quarantine order), and
+                // dispose of any inert lease only after the report is
+                // recorded and all locks are released.
+                let lease_to_dispose = {
                     let mut s = shared.lock();
-                    if !s.phase.releases_barrier() {
-                        s.phase = CustodyPhase::Abandoned;
-                        s.resources_not_reclaimed = true;
-                        s.abandon_requested = false;
-                        s.control = None;
-                        if s.last_error.is_none() {
-                            s.last_error = Some(
-                                "custody abandoned after quarantined failure; resources not reclaimed"
-                                    .to_string(),
-                            );
+                    if s.phase.releases_barrier() {
+                        core.take_quarantine(id)
+                    } else {
+                        let quarantined = core.take_quarantine(id);
+                        if quarantined.is_some()
+                            || matches!(
+                                s.phase,
+                                CustodyPhase::Failed | CustodyPhase::OwnershipLost
+                            )
+                        {
+                            let was_ownership_lost =
+                                s.phase == CustodyPhase::OwnershipLost;
+                            let was_quarantined = quarantined.is_some();
+                            s.phase = CustodyPhase::Abandoned;
+                            s.resources_not_reclaimed = true;
+                            s.abandon_requested = false;
+                            s.control = None;
+                            if s.last_error.is_none() {
+                                s.last_error = Some(if was_ownership_lost {
+                                    "leader ownership lost; custody abandoned, resources not reclaimed"
+                                        .to_string()
+                                } else if was_quarantined {
+                                    "custody abandoned after quarantined failure; resources not reclaimed"
+                                        .to_string()
+                                } else {
+                                    "custody abandoned; remaining resources not reclaimed"
+                                        .to_string()
+                                });
+                            }
+                            quarantined
+                        } else {
+                            None
                         }
                     }
-                }
-                drop(quarantined);
+                };
+                drop(lease_to_dispose);
                 continue 'run;
             }
-            if let Some(shared) = core.shared_for_entry(id) {
-                let needs_direct = {
-                    let s = shared.lock();
-                    matches!(s.phase, CustodyPhase::Failed | CustodyPhase::OwnershipLost)
-                };
-                if needs_direct {
-                    let mut s = shared.lock();
-                    if !s.phase.releases_barrier() {
-                        let was_ownership_lost = s.phase == CustodyPhase::OwnershipLost;
-                        s.phase = CustodyPhase::Abandoned;
-                        s.resources_not_reclaimed = true;
-                        s.abandon_requested = false;
-                        s.control = None;
-                        if s.last_error.is_none() {
-                            s.last_error = Some(if was_ownership_lost {
-                                "leader ownership lost; custody abandoned, resources not reclaimed"
-                                    .to_string()
-                            } else {
-                                "custody abandoned; remaining resources not reclaimed".to_string()
-                            });
-                        }
-                    }
-                }
-            }
+            let orphan = core.take_quarantine(id);
+            drop(orphan);
             // Lease not with the reclaimer (still supervised or
             // already terminal): the abandon_requested flag on the
             // entry carries the request to transfer time, or the
@@ -1971,12 +2041,18 @@ fn reclaimer_main(rx: mpsc::Receiver<ReclaimMsg>, core: Arc<RegistryInner>) {
                         shared,
                         ..
                     } = lease;
-                    core.quarantine_lease(id, &shared, owned);
-                    let mut s = shared.lock();
-                    if !s.phase.releases_barrier() {
-                        s.phase = CustodyPhase::Failed;
-                        s.control = None;
-                    }
+                    core.quarantine_lease(id, owned);
+                    let lease_to_dispose = {
+                        let mut s = shared.lock();
+                        if s.phase.releases_barrier() {
+                            core.take_quarantine(id)
+                        } else {
+                            s.phase = CustodyPhase::Failed;
+                            s.control = None;
+                            None
+                        }
+                    };
+                    drop(lease_to_dispose);
                 }
             }
             continue 'run;
