@@ -1,14 +1,13 @@
 #![allow(dead_code)]
-//! Native Windows resource ownership and process supervision (SE2b.1a/1b).
+//! Native Windows resource ownership, process supervision and output reader.
 //!
 //! This module owns native Windows handle primitives, the durable
 //! pre-creation custody boundary, suspended `CreateProcessW` containment in a
 //! private kill-on-close Job Object, assignment/resume state separation,
 //! cancellation/deadline supervision, and process/job termination proof.
-//! Named pipes, the overlapped output reader, combined process/reader
-//! supervision, shell argument encoding and host enablement remain later
-//! slices; this module intentionally has no named-pipe or overlapped-reader
-//! implementation.
+//! The private [reader] owns a verified pipe pair separately from process
+//! supervision. Combined supervision, shell encoding and host enablement
+//! remain later work.
 //!
 //! # Ownership types
 //!
@@ -63,9 +62,10 @@
 //!   surrounding supervisor catches the unwind for emergency cleanup.
 //!
 //! [`WindowsBackend::attempt`] runs the same bounded process/job termination
-//! and settlement proof as the supervisor. The reader is SE2b.1c work,
-//! combined supervision is SE2b.1d and full custody/resource stability is
-//! SE2b.1e.
+//! and settlement proof as the supervisor. Combined supervision is SE2b.1d
+//! and full custody/resource stability is SE2b.1e.
+
+mod reader;
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -4804,7 +4804,7 @@ fn main() {
         block
     }
 
-    fn create_pipe_pair() -> (OwnedHandle, OwnedHandle) {
+    pub(super) fn create_pipe_pair() -> (OwnedHandle, OwnedHandle) {
         let mut read = ptr::null_mut();
         let mut write = ptr::null_mut();
         // SAFETY: both output pointers are valid and attributes are null.
@@ -4814,6 +4814,34 @@ fn main() {
             OwnedHandle::from_null_on_failure(read).expect("valid pipe read handle"),
             OwnedHandle::from_null_on_failure(write).expect("valid pipe write handle"),
         )
+    }
+
+    // Separate process competing for the first connection. Use the accepted
+    // registered supervisor and its own independent stdio for the witness.
+    pub(super) fn with_pipe_client(name: &str, check: impl FnOnce(u32)) {
+        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("foreign-pipe-client");
+        let (stdin, input) = create_pipe_pair();
+        let (output, stdout) = create_pipe_pair();
+        input.close().unwrap();
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &std::env::current_exe().unwrap(),
+            &["--exact".into(), "exec::windows::reader::tests::native_foreign_first_client".into()],
+            &dir,
+            &[("GEV_TEST_PIPE_CLIENT", name)],
+            Duration::from_secs(8),
+            WindowsChildStdio::new(stdin, stdout),
+        );
+        let (rx, worker) = spawn_supervisor(registry.clone(), dispatch, spec, ExecControl::new());
+        let pid = read_pid(&dir.join("ready"));
+        check(pid);
+        fs::write(dir.join("release"), "done").unwrap();
+        let run = await_supervisor(rx, worker, Duration::from_secs(5));
+        output.close().unwrap();
+        assert_eq!(run.result.outcome, ExecOutcome::Exited(0));
+        assert_eq!(run.result.cleanup, CleanupStatus::Complete);
     }
 
     fn test_child_stdio() -> WindowsChildStdio {
@@ -5059,7 +5087,7 @@ fn main() {
     /// Serialize fixtures that share process-wide seams and counters. The
     /// guard is held for the whole test, preserving concurrency inside each
     /// test between its supervisor/observer threads and the test thread.
-    struct FixtureGuard {
+    pub(super) struct FixtureGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 
@@ -5084,7 +5112,7 @@ fn main() {
 
     static FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn fixture_guard() -> FixtureGuard {
+    pub(super) fn fixture_guard() -> FixtureGuard {
         let guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
             test_fixture_support::wait_workers_idle(),

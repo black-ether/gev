@@ -76,9 +76,9 @@ libc = "=0.2.191"
 # one sanctioned platform dependency, target-gated to
 # Windows: non-Windows builds never compile it. The
 # version and feature set are gev's; the added JobObjects feature
-# supports SE2b process containment and Pipes provides test-only
-# anonymous standard-handle pipes (no named-pipe implementation).
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
+# supports SE2b containment. Pipes and IO support overlapped output.
+# Cryptography supplies BCryptGenRandom for unpredictable pipe names.
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
 
 [dev-dependencies]
 # Self-reference (the standard pattern, not a new
