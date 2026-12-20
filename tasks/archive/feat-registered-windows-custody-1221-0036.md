@@ -1,8 +1,22 @@
 # SE2b.1e registered custody and resource stability
 
-Outcome pending verification.
+**Done.** SE2b.1e and SE2b-R1 are implemented at `7869a27` on
+`feat/se2b1e-registered-custody`, unmerged. One charge follows each dispatch
+through setup, recovery and retention. Acknowledgement, eviction and abandonment
+cannot erase retained ownership.
 
-Agent Codex. Started 2026-12-21T00:36:11+08:00.
+Windows passed all 120 focused tests three times in parallel and once serially,
+25 custody tests, 527 library tests, 44 SE1 tests and all-targets compilation.
+WSL passed 439 library, 44 SE1 and 103 Unix supervision and custody tests,
+including all seven H1/H2 tests. All five 64-iteration campaigns returned to
+the warmed baseline. Two deliberately retained leases filled a two-slot fixture
+and blocked 64 further admissions.
+
+Git checks passed. AI-wide rustfmt still reports pre-existing differences.
+Changed Rust files have no new formatting differences. Full CI was intentionally
+deferred. Host enablement and reverse-inheritance protection remain separate.
+
+Agent Codex. Started 2026-12-21T00:36:11+08:00. Completed 2026-12-21T06:39:50+08:00.
 Clean shell-execution baseline 12608172cdf064080a15b1d737ca00988856cab8.
 git merge-base --is-ancestor passed for aa942bac220763c241094c499c28b3982f082285,
 de517d7166d05bcec96ff0065d7e240a307854bb, 916962bcd6798156ed6a6a31af0bbbb5733cc215
@@ -10,14 +24,14 @@ and feb348dfe31ff127ff4aa00972bc77ca2e676931.
 
 - [x] A. Bound registered ownership and expose retained terminal leases
 - [x] B. Register Windows setup, emergency retention and recovery
-- [ ] C. Verify mixed native resource stability and final regressions
+- [x] C. Verify mixed native resource stability and final regressions
 
-## Ownership and capacity contract before implementation
+## Ownership and capacity contract established before implementation
 
 One entry for one dispatch and custody ID (D throughout), including all handles and pinned storage.
 64 charges, up to 128 ordinary reports. Report metadata owns nothing.
 Map → entry → owner storage. No backend work, waits or callbacks under these locks.
-A charge ends only on empty rollback or both released barrier and successful safe disposal.
+A charge ends only on empty rollback or after both barrier release and successful safe disposal.
 Unknown creation has no invented owner. It stays fail-closed. Windows needs one durable
 registry across facade lifetimes so recreating a facade cannot reset the budget.
 
@@ -43,7 +57,7 @@ registry across facade lifetimes so recreating a facade cannot reset the budget.
 
 ToolHelp test feature on pinned windows-sys is needed for owner-filtered OS thread counts.
 Baseline Windows x64 MSVC rustc 1.100.0, cargo build --release --manifest-path ai/Cargo.toml --lib,
-libgev_ai.rlib 9,862,162 bytes (no host executable in scope).
+libgev_ai.rlib 9,862,162 bytes before and 9,863,300 after (no host executable in scope).
 
 ## Evidence
 
@@ -55,7 +69,7 @@ Windows cargo test --manifest-path ai/Cargo.toml --lib exec::custody:: passed 23
 
 A SHA 2aa9503abf1e145090db18e316f5727f4afb7aa7. At A the ext4 linked worktree passed
 23 custody and 17+5+5+18 Unix supervision tests. WSL inherited HTTP_PROXY and no
-NO_PROXY. The localhost stub tests failed in the original run. Excluding loopback
+NO_PROXY. 15 localhost stub tests failed in the original run with HTTP 500. Excluding loopback
 passed all 51 se2a3_unix and 7 se2h2_unix tests. The pre-existing dirty native
 checkout was preserved. B shared source blob 7a1b36c186a8b2ff4fa4cd6c7e16494f0f456b46
 matched in WSL and passed 23 custody tests. Windows --lib exec:: passed 171.
@@ -112,6 +126,93 @@ witnesses and worker exit. Consulted the implementation specification, design
 evaluation and the custody and 1d carry-forward evaluation excerpts. No optional
 historical records needed. First production edit about five minutes after start,
 excluding the later usage interruption.
+
+## Final implementation and reproduction
+
+Checkpoint C correction and tested implementation 7869a2732c964987834383959ddab4226afc23d3.
+The follow-up archive commit changes only this record and measurement data.
+The Windows platform was Windows 11 Home build 26300.10251, x86_64-pc-windows-msvc,
+rustc 1.100.0. WSL Debian used Linux 6.6.87.2-microsoft-standard-WSL2 and rustc 1.98.1.
+The persistent /home/blacketherjojo/src/gev checkout contained edits in custody.rs
+and unix.rs, so the tests used its detached ext4 worktree /home/blacketherjojo/src/gev-se2b1e
+and CARGO_TARGET_DIR=/home/blacketherjojo/src/gev/target. The first revision selector
+for the last WSL run was empty and Git refused it. The retry used the full SHA above.
+Loopback proxy exclusion used localhost,127.0.0.1,::1 for the local stub servers.
+
+### Verification at the tested SHA
+
+Commands used `--manifest-path ai/Cargo.toml`. Windows `cargo test --lib exec::windows::`
+ran three times with default parallelism and once with `-- --test-threads=1`.
+Also ran `cargo test --lib exec::custody::`, `cargo test --lib`, `cargo test --test se1_shell`
+and `cargo check --all-targets`. WSL ran the default library and serial integration
+targets se1_shell, se2a1_unix, se2a1_unix_probes, se2a1_unix_reclamation, se2a2_unix,
+se2a3_unix and se2h2_unix (44, 17, 5, 5, 18, 51 and 7). Existing unused-result
+warnings in se1_shell and unused test helpers in custody remain.
+`cargo fmt -- --check` on the AI manifest failed on existing formatting starting in
+ailog.rs. Compared rustfmt 2021 output on each edited file to the original
+1260817 formatting hunks with child recursion disabled. Both new modules passed
+rustfmt --check. No unrelated files reformatted. `git diff --check` passed.
+
+### Mixed campaign
+
+Run `cargo test --manifest-path ai/Cargo.toml --lib warmed_mixed_resource_stability -- --nocapture`.
+The killable child in ai/src/exec/windows/tests/{registered,stability}.rs runs
+eight independent fixture warmups, eight registry warmups and 64 measured iterations
+under a 120 s watchdog. [Raw records](se2b1e-stability-7869a27.jsonl) contain the
+SE2B1E JSON payloads grouped by verification run. The first parallel run is
+the primary campaign. Other suites repeat it in separate processes. All times are
+monotonic microseconds from the start of each execution. The 700 ms policy
+bound has a 1 s scheduling allowance for concurrent process creation, Windows
+wait rounding and test load. Expiry and external writer drain have lower bounds.
+The return snapshot includes independently held witness handles. The fixture
+releases these before checking the warmed baseline within two seconds.
+
+| Primary cohort | Count | Evidence |
+|---|---:|---|
+| Success, cancellation, timeout, assignment failure, 1 MiB flood, silent external writer | 48 | Eight each, one attempt, settled inline |
+| Native missing executable | 8 | No child, no invented witness, empty rollback |
+| Completion observation withheld then released | 8 | Reader-only reclaimer with zero job members, seven with two total attempts, one with three |
+| Unexpected growth | 0 | 496 execution handles closed, including 192 reader handles, 1,096 issued reads retired, zero pending allocations, quarantines or charges at baseline |
+| Terminal hook panic, separate cohort | 1 | Real event retained, interrupted close, no second invocation |
+| Explicit abandonment with pending I/O, separate cohort | 1 | Real server, event, writer and one stable allocation retained |
+
+All 56 created leaders were live before release or forced assignment refusal.
+Post-assignment membership was verified for 48. Leader handles signaled and
+independent job queries returned zero at return in all 56. No claim is made
+about unowned processes. The assignment refusal and withheld completion
+are controlled seams. Native creation failure, pipe I/O, leader and job queries,
+cancellation, timeout, exit and external writer observations are real. The
+primary warm baseline was 129 handles and six threads, including one reclaimer
+and no supervisor workers or joiners. Each sample returned to that baseline.
+The post-drop count was 128 handles and five threads. Maximum execution return
+was 272.080 ms, decision-to-return 201.321 ms, observed final settlement
+603.751 ms including witness sampling. In the separate two-slot fixture
+dispatches 81 and 82 took the charge to 2/2 and handles from 129 to 133.
+All 64 further reservations were refused. Only the fixture used positive
+test knowledge to close/reap after recording retention. It returned to 128/5.
+
+### Residual inventory and limits
+
+- The caller holds a resource-free specification. Admitted setup holds the
+  stdin pair, verified pipe, pinned reader and private job until release
+  or transfer. Before confirmed success the raw output slot is never an owner.
+- Acquisition and published guards, then the protected core, own the same
+  handle set. Deferred reader observation never replays the consumer.
+  Cached process proof avoids stale job access. Attempt counts cover actual
+  inline, emergency, retry and final cleanup. A direct terminal hook adds zero.
+- Quarantine and the protected queue retain one charge per dispatch.
+  Quarantine has no automatic retry. Retryable custody rotates with 750 ms
+  attempts and 250 ms delay. Acknowledgement can evict a report only after
+  release. The retained owner remains indexed. No eviction releases a charge.
+- SE2b-R1 is covered by neutral release and disposal panic tests, concurrent
+  admission and eviction, and native retained-owner probes. Terminal failure
+  diagnostics include the operation and panic text independently of phase.
+  No automatic abandonment, terminal disposal retry or destructor cleanup.
+  Process-lifetime retention costs a bounded slot until exit. Shutdown closes
+  the shared Windows registry for the process. No durable crash recovery,
+  Windows shell transport, host enablement or reverse-inheritance gate is included.
+  Full CI and other Windows editions are outside this local verification.
+
 
 ## Original prompt
 
