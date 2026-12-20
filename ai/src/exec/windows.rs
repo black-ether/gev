@@ -160,6 +160,7 @@ pub(crate) mod test_seams {
     static FORCED_JOB_CREATION_FAILURE: Mutex<Option<u32>> = Mutex::new(None);
     static FORCED_JOB_CONFIGURATION_FAILURE: Mutex<Option<u32>> = Mutex::new(None);
     static FORCED_ATTRIBUTE_LIST_FAILURE: Mutex<Option<u32>> = Mutex::new(None);
+    static CLEANUP_PANIC_MESSAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
     static CAPTURED_SPAWN: Mutex<Option<CapturedSpawn>> = Mutex::new(None);
 
     static ASSIGN_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -366,6 +367,29 @@ pub(crate) mod test_seams {
             .take()
     }
 
+    pub(crate) fn arm_cleanup_panic(message: &str) {
+        CLEANUP_PANIC_MESSAGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(message.to_string());
+    }
+
+    pub(crate) fn maybe_panic_in_cleanup() {
+        let message = {
+            let mut messages = CLEANUP_PANIC_MESSAGES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if messages.is_empty() {
+                None
+            } else {
+                Some(messages.remove(0))
+            }
+        };
+        if let Some(message) = message {
+            panic!("{message}");
+        }
+    }
+
     pub(crate) fn take_assignment_failure() -> Option<u32> {
         FORCED_ASSIGNMENT_FAILURE
             .lock()
@@ -500,6 +524,10 @@ pub(crate) mod test_seams {
         *FORCED_ATTRIBUTE_LIST_FAILURE
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        CLEANUP_PANIC_MESSAGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         *CAPTURED_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
         ASSIGN_CALLS.store(0, Ordering::SeqCst);
         RESUME_CALLS.store(0, Ordering::SeqCst);
@@ -1416,6 +1444,46 @@ impl AcquisitionGuard {
             reservation: self.reservation.take(),
         }
     }
+
+    /// Deposit actual residual ownership without running active cleanup.
+    fn deposit_residual(&mut self, lease: WindowsLease) {
+        match self.deposit.take() {
+            Some(deposit) => {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    deposit.on_owned_drop(lease)
+                }));
+            }
+            None => std::mem::forget(lease),
+        }
+    }
+
+    /// Protected emergency cleanup for a confirmed acquisition that unwound
+    /// before publication. The guard still owns the actual lease outside the
+    /// catch boundary; a secondary cleanup panic deposits that residual
+    /// ownership without replacing the original unwind payload.
+    fn handle_confirmed_success_unwind(&mut self) {
+        let Some(mut lease) = self.lease.take() else {
+            return;
+        };
+        let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cleanup_windows_lease(&mut lease, TERMINATION_SETTLEMENT_BOUND)
+        }));
+        let reclaimed = matches!(
+            cleanup,
+            Ok(ref attempt) if attempt.disposition == BackendDisposition::Reclaimed
+        );
+        if reclaimed {
+            let _ = self.deposit.take();
+            if let Some(reservation) = self.reservation.take() {
+                let _ = reservation.settle(lease, None, None);
+            } else {
+                std::mem::forget(lease);
+            }
+        } else {
+            self.deposit_residual(lease);
+        }
+        self.state = AcquisitionState::Published;
+    }
 }
 
 impl Drop for AcquisitionGuard {
@@ -1446,26 +1514,11 @@ impl Drop for AcquisitionGuard {
                 }
             }
             AcquisitionState::ConfirmedSuccess => {
-                // Confirmed success owns actual handles in the lease. Run the
-                // unified bounded cleanup as the emergency unwind path while
-                // the process is still suspended and unassigned. A confirmed
-                // settlement is released truthfully through the reservation;
-                // an unconfirmed settlement is deposited into quarantine.
-                if let Some(mut lease) = self.lease.take() {
-                    let attempt = cleanup_windows_lease(&mut lease, TERMINATION_SETTLEMENT_BOUND);
-                    if attempt.disposition == BackendDisposition::Reclaimed {
-                        let _ = self.deposit.take();
-                        if let Some(reservation) = self.reservation.take() {
-                            let _ = reservation.settle(lease, None, None);
-                        } else {
-                            std::mem::forget(lease);
-                        }
-                    } else {
-                        match self.deposit.take() {
-                            Some(deposit) => deposit.on_owned_drop(lease),
-                            None => std::mem::forget(lease),
-                        }
-                    }
+                // A destructor may deposit actual residual ownership into the
+                // prearranged custody sink, but must not run active process /
+                // Job Object supervision while unwinding.
+                if let Some(lease) = self.lease.take() {
+                    self.deposit_residual(lease);
                 }
             }
             AcquisitionState::Published => {}
@@ -1539,7 +1592,15 @@ impl ArmedProcessOutputSlot {
                 lease.child_stdout_raw().map(|h| h as usize),
             );
             // This seam runs only after successful ownership is accountable.
-            test_seams::maybe_panic_after_acquisition_success();
+            let seam = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                test_seams::maybe_panic_after_acquisition_success();
+            }));
+            if let Err(payload) = seam {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.guard.handle_confirmed_success_unwind();
+                }));
+                std::panic::resume_unwind(payload);
+            }
         }
         let guard = self.guard;
         Ok(guard.into_published())
@@ -1607,7 +1668,11 @@ impl Drop for PublishedProcess {
             return;
         };
         match self.deposit.take() {
-            Some(deposit) => deposit.on_owned_drop(lease),
+            Some(deposit) => {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    deposit.on_owned_drop(lease)
+                }));
+            }
             None => {
                 // No arranged deposit owner: retain rather than close or run
                 // any hidden destructive destructor.
@@ -2012,6 +2077,8 @@ fn pre_spawn_run(
 /// Unified process/job cleanup and settlement proof. Used by the supervisor,
 /// emergency unwind path and custody backend reclaimer/abandonment path.
 fn cleanup_windows_lease(lease: &mut WindowsLease, budget: Duration) -> BackendAttempt {
+    #[cfg(test)]
+    test_seams::maybe_panic_in_cleanup();
     if lease.process_settled {
         return BackendAttempt {
             disposition: BackendDisposition::Reclaimed,
@@ -2875,14 +2942,25 @@ pub(crate) fn execute_process(
     let supervision = match supervised {
         Ok(supervision) => supervision,
         Err(payload) => {
-            let (attempt, assignment_state, resume_state, leader_exit_known) =
-                published.emergency_cleanup();
-            let last_error = attempt.last_error.clone();
-            let live_members = attempt.live_members;
-            let _ = assignment_state;
-            let _ = resume_state;
-            let _ = leader_exit_known;
-            let _ = published.settle(last_error, live_members);
+            let emergency = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                published.emergency_cleanup()
+            }));
+            match emergency {
+                Ok((attempt, assignment_state, resume_state, leader_exit_known)) => {
+                    let last_error = attempt.last_error.clone();
+                    let live_members = attempt.live_members;
+                    let _ = assignment_state;
+                    let _ = resume_state;
+                    let _ = leader_exit_known;
+                    let _ = published.settle(last_error, live_members);
+                }
+                Err(_secondary) => {
+                    // Emergency cleanup unwound. The published owner still
+                    // holds the actual lease; deposit it without running
+                    // active supervision, then preserve the original payload.
+                    drop(published);
+                }
+            }
             std::panic::resume_unwind(payload);
         }
     };
@@ -4168,6 +4246,238 @@ fn main() {
         close_manual(stdin_raw);
         close_manual(stdout_raw);
         assert_eq!(test_seams::global_close_attempts(), 3);
+    }
+
+    fn test_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+        if let Some(message) = payload.downcast_ref::<&str>() {
+            (*message).to_string()
+        } else if let Some(message) = payload.downcast_ref::<String>() {
+            message.clone()
+        } else {
+            "non-string panic payload".to_string()
+        }
+    }
+
+    #[test]
+    fn confirmed_acquisition_unresolved_panic_deposits_actual_residual() {
+        let _fixture = fixture_guard();
+        test_seams::arm_capture_spawn();
+        test_seams::arm_panic_after_acquisition_success();
+        test_seams::arm_job_query_failure(5, usize::MAX);
+        let registry = WindowsOwnershipRegistry::new();
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("confirmed-panic-unresolved");
+        let marker = dir.join("ran");
+        let pid_file = dir.join("pid");
+        let ready = dir.join("ready");
+        let exe = helper_exe();
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &exe,
+            &[
+                "marker_run".to_string(),
+                marker.to_string_lossy().into_owned(),
+                pid_file.to_string_lossy().into_owned(),
+                ready.to_string_lossy().into_owned(),
+                "30000".to_string(),
+            ],
+            &dir,
+            &simple_env(),
+            Duration::from_secs(5),
+            test_child_stdio(),
+        );
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = execute_process(&registry, dispatch, spec, ExecControl::new());
+        }));
+        let payload = panic.expect_err("confirmed acquisition seam must unwind");
+        assert!(test_payload_message(payload.as_ref()).contains("after confirmed acquisition success"));
+        let captured = test_seams::captured_spawn().expect("captured confirmed spawn");
+        assert!(!marker.exists());
+        let report = registry
+            .status_for_dispatch(dispatch)
+            .expect("dispatch retained after confirmed acquisition panic");
+        assert_eq!(report.phase, CustodyPhase::Failed);
+        assert!(report.last_error.is_some());
+        assert!(handle_is_open(captured.process as HANDLE));
+        assert!(handle_is_open(captured.job as HANDLE));
+        assert_eq!(test_seams::terminate_process_calls(), 1);
+        assert!(wait_process_handle(captured.process as HANDLE, 0).unwrap());
+        let kills = test_seams::terminate_process_calls();
+        let kills_job = test_seams::terminate_job_calls();
+        let abandoned = registry
+            .abandon(report.custody_id)
+            .expect("abandon residual confirmed custody");
+        assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+        assert!(abandoned.resources_not_reclaimed);
+        assert_eq!(test_seams::terminate_process_calls(), kills);
+        assert_eq!(test_seams::terminate_job_calls(), kills_job);
+    }
+
+    #[test]
+    fn post_publication_cleanup_panic_preserves_original_payload_and_lease() {
+        let _fixture = fixture_guard();
+        test_seams::arm_capture_spawn();
+        test_seams::arm_cleanup_panic("original publication cleanup panic");
+        test_seams::arm_cleanup_panic("secondary emergency cleanup panic");
+        let registry = WindowsOwnershipRegistry::new();
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("publication-panic");
+        let exe = helper_exe();
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &exe,
+            &["exit".to_string(), "0".to_string()],
+            &dir,
+            &simple_env(),
+            Duration::from_secs(5),
+            test_child_stdio(),
+        );
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = execute_process(&registry, dispatch, spec, ExecControl::new());
+        }));
+        let payload = panic.expect_err("supervision cleanup seam must unwind");
+        assert!(
+            test_payload_message(payload.as_ref()).contains("original publication cleanup panic"),
+            "original panic payload was replaced"
+        );
+        let captured = test_seams::captured_spawn().expect("captured published spawn");
+        let report = registry
+            .status_for_dispatch(dispatch)
+            .expect("dispatch retained after publication panic");
+        assert_eq!(report.phase, CustodyPhase::Failed);
+        assert!(handle_is_open(captured.process as HANDLE));
+        assert!(handle_is_open(captured.job as HANDLE));
+        let abandoned = registry
+            .abandon(report.custody_id)
+            .expect("abandon residual published custody");
+        assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+        assert!(abandoned.resources_not_reclaimed);
+    }
+
+    #[test]
+    fn secondary_cleanup_panic_does_not_abort_isolated_process() {
+        let _fixture = fixture_guard();
+        let exe = std::env::current_exe().expect("test executable");
+        let mut child = Command::new(exe)
+            .arg("--exact")
+            .arg("exec::windows::tests::panic_cleanup_helper_body")
+            .arg("--nocapture")
+            .env("GEV_SE2B1B_PANIC_CLEANUP", "1")
+            .spawn()
+            .expect("spawn isolated panic-cleanup helper");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll panic helper") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("panic-cleanup helper did not finish within watchdog");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(status.success(), "isolated panic-cleanup helper failed: {status:?}");
+    }
+
+    #[test]
+    fn panic_cleanup_helper_body() {
+        let _fixture = fixture_guard();
+        if std::env::var_os("GEV_SE2B1B_PANIC_CLEANUP").is_none() {
+            return;
+        }
+        let exe = helper_exe();
+        // Confirmed acquisition unwind with a secondary cleanup panic.
+        {
+            test_seams::arm_capture_spawn();
+            test_seams::arm_panic_after_acquisition_success();
+            test_seams::arm_cleanup_panic("secondary confirmed acquisition cleanup panic");
+            let registry = WindowsOwnershipRegistry::new();
+            let dispatch = fresh_dispatch();
+            let dir = temp_dir("isolated-confirmed-panic");
+            let marker = dir.join("ran");
+            let spec = make_spec(
+                ExecutionId(dispatch.0),
+                &exe,
+                &[
+                    "marker_run".to_string(),
+                    marker.to_string_lossy().into_owned(),
+                    dir.join("pid").to_string_lossy().into_owned(),
+                    dir.join("ready").to_string_lossy().into_owned(),
+                    "30000".to_string(),
+                ],
+                &dir,
+                &simple_env(),
+                Duration::from_secs(5),
+                test_child_stdio(),
+            );
+            let panic = catch_unwind(AssertUnwindSafe(|| {
+                let _ = execute_process(&registry, dispatch, spec, ExecControl::new());
+            }));
+            let payload = panic.expect_err("confirmed acquisition panic must survive");
+            assert!(
+                test_payload_message(payload.as_ref()).contains("after confirmed acquisition success")
+            );
+            let captured = test_seams::captured_spawn().expect("captured spawn");
+            assert!(!marker.exists());
+            let report = registry
+                .status_for_dispatch(dispatch)
+                .expect("dispatch retained");
+            assert_eq!(report.phase, CustodyPhase::Failed);
+            assert!(handle_is_open(captured.process as HANDLE));
+            assert!(handle_is_open(captured.job as HANDLE));
+            let raw = unsafe {
+                OpenProcess(
+                    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                    0,
+                    captured.process_id,
+                )
+            };
+            assert!(!raw.is_null(), "reopen suspended process for teardown");
+            assert_ne!(unsafe { TerminateProcess(raw, 0x7fff_fffe) }, 0);
+            assert!(wait_process_handle(raw, 2000).unwrap());
+            close_manual(raw);
+            let abandoned = registry.abandon(report.custody_id).expect("abandon");
+            assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+            assert!(abandoned.resources_not_reclaimed);
+        }
+        test_fixture_support::wait_reclaimers_idle();
+        test_seams::reset_fixture_state();
+        // Post-publication original panic preserved across a secondary
+        // emergency-cleanup panic.
+        {
+            test_seams::arm_capture_spawn();
+            test_seams::arm_cleanup_panic("original isolated publication panic");
+            test_seams::arm_cleanup_panic("secondary isolated emergency panic");
+            let registry = WindowsOwnershipRegistry::new();
+            let dispatch = fresh_dispatch();
+            let dir = temp_dir("isolated-publication-panic");
+            let spec = make_spec(
+                ExecutionId(dispatch.0),
+                &exe,
+                &["exit".to_string(), "0".to_string()],
+                &dir,
+                &simple_env(),
+                Duration::from_secs(5),
+                test_child_stdio(),
+            );
+            let panic = catch_unwind(AssertUnwindSafe(|| {
+                let _ = execute_process(&registry, dispatch, spec, ExecControl::new());
+            }));
+            let payload = panic.expect_err("publication cleanup panic must survive");
+            assert!(
+                test_payload_message(payload.as_ref()).contains("original isolated publication panic")
+            );
+            let captured = test_seams::captured_spawn().expect("captured spawn");
+            let report = registry
+                .status_for_dispatch(dispatch)
+                .expect("dispatch retained");
+            assert_eq!(report.phase, CustodyPhase::Failed);
+            assert!(handle_is_open(captured.process as HANDLE));
+            assert!(handle_is_open(captured.job as HANDLE));
+            let abandoned = registry.abandon(report.custody_id).expect("abandon");
+            assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+            assert!(abandoned.resources_not_reclaimed);
+        }
     }
 
     #[test]
