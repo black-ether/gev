@@ -789,6 +789,16 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
         if tx_slot.is_some() {
             return Ok(());
         }
+        // Account for the worker before it can escape fixture ownership, and
+        // roll the accounting back on startup/spawn failure. The guard lives
+        // until after reclaimer_main returns.
+        #[cfg(all(test, windows))]
+        let test_reclaimer_guard =
+            if std::any::type_name::<B>().contains("WindowsBackend") {
+                Some(crate::exec::windows::test_fixture_support::ReclaimerGuard::enter())
+            } else {
+                None
+            };
         if test_seams::FAIL_RECLAIMER_START.load(Ordering::SeqCst) {
             return Err(
                 "custody reclaimer startup failed (test seam: FAIL_RECLAIMER_START)"
@@ -799,7 +809,13 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
         let core = self.inner.clone();
         let spawned = std::thread::Builder::new()
             .name("gev-exec-reclaimer".to_string())
-            .spawn(move || reclaimer_main(rx, core));
+            .spawn(move || {
+                #[cfg(all(test, windows))]
+                let guard = test_reclaimer_guard;
+                reclaimer_main(rx, core);
+                #[cfg(all(test, windows))]
+                drop(guard);
+            });
         match spawned {
             Ok(handle) => {
                 // The reclaimer holds an Arc to the registry core while
@@ -1664,12 +1680,6 @@ fn reclaimer_main<B: CustodyBackend>(
     rx: mpsc::Receiver<ReclaimMsg<B>>,
     core: Arc<RegistryInner<B>>,
 ) {
-    #[cfg(all(test, windows))]
-    let _test_reclaimer_guard = if std::any::type_name::<B>().contains("WindowsBackend") {
-        Some(crate::exec::windows::test_fixture_support::ReclaimerGuard::enter())
-    } else {
-        None
-    };
     let mut pending: Vec<PendingLease<B>> = Vec::new();
     let mut abandon_pending: HashSet<CustodyId> = Default::default();
     'run: loop {
