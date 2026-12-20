@@ -200,6 +200,8 @@ pub(crate) mod test_seams {
     static PANIC_BEFORE_ACQUISITION: AtomicBool = AtomicBool::new(false);
     static PANIC_AFTER_ACQUISITION_SUCCESS: AtomicBool = AtomicBool::new(false);
     static PANIC_AFTER_PUBLICATION: AtomicBool = AtomicBool::new(false);
+    pub(super) static ABANDONED_JOB: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static PANIC_BEFORE_RESERVE: AtomicBool = AtomicBool::new(false);
     static PANIC_BEFORE_ARMING: AtomicBool = AtomicBool::new(false);
     static PANIC_BEFORE_CLOSE: AtomicBool = AtomicBool::new(false);
     static CAPTURE_SPAWN_ARMED: AtomicBool = AtomicBool::new(false);
@@ -553,6 +555,8 @@ pub(crate) mod test_seams {
         PANIC_BEFORE_ACQUISITION.store(false, Ordering::SeqCst);
         PANIC_AFTER_ACQUISITION_SUCCESS.store(false, Ordering::SeqCst);
         PANIC_AFTER_PUBLICATION.store(false, Ordering::SeqCst);
+        ABANDONED_JOB.store(0, Ordering::SeqCst);
+        PANIC_BEFORE_RESERVE.store(false, Ordering::SeqCst);
         PANIC_BEFORE_ARMING.store(false, Ordering::SeqCst);
         PANIC_BEFORE_CLOSE.store(false, Ordering::SeqCst);
         PANIC_ON_CAPTURED_PROCESS_CLOSE.store(false, Ordering::SeqCst);
@@ -707,6 +711,8 @@ pub(crate) mod test_seams {
         PANIC_BEFORE_ACQUISITION.store(false, Ordering::SeqCst);
         PANIC_AFTER_ACQUISITION_SUCCESS.store(false, Ordering::SeqCst);
         PANIC_AFTER_PUBLICATION.store(false, Ordering::SeqCst);
+        ABANDONED_JOB.store(0, Ordering::SeqCst);
+        PANIC_BEFORE_RESERVE.store(false, Ordering::SeqCst);
         PANIC_BEFORE_ARMING.store(false, Ordering::SeqCst);
         PANIC_BEFORE_CLOSE.store(false, Ordering::SeqCst);
         CAPTURE_SPAWN_ARMED.store(false, Ordering::SeqCst);
@@ -1277,7 +1283,7 @@ impl WindowsChildStdio {
         }
     }
 
-    fn dispose_in_place(&mut self) -> Option<String> {
+    pub(crate) fn dispose_in_place(&mut self) -> Option<String> {
         let mut errors: Vec<String> = Vec::new();
         let stdin = self.stdin.try_close_in_place();
         if let Some(message) = disposal_residual_message("supplied child stdin disposal", stdin) {
@@ -1316,24 +1322,23 @@ fn unwind_panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 struct PrelaunchFailure {
     cleanup: CleanupStatus,
     custody_id: Option<CustodyId>,
-    residual: Option<WindowsSetupResidual>,
 }
 
 /// Narrow pre-spawn ownership guard for supplied child standard handles, the
 /// optional admitted reservation/deposit, and the proven-idle setup Job Object.
 /// Once setup is transferred into the armed lease this guard is disarmed; it
 /// never owns an unresolved process or Job Object after creation.
-struct PrelaunchSetup {
-    stdio: Option<WindowsChildStdio>,
+struct PrelaunchSetup<'a> {
+    stdio: &'a mut Option<WindowsChildStdio>,
     job: Option<OwnedHandle>,
     admission: Option<PreCreationOwnership>,
     finished: bool,
 }
 
-impl PrelaunchSetup {
-    fn new(stdio: WindowsChildStdio) -> PrelaunchSetup {
+impl<'a> PrelaunchSetup<'a> {
+    fn new(stdio: &'a mut Option<WindowsChildStdio>) -> Self {
         PrelaunchSetup {
-            stdio: Some(stdio),
+            stdio,
             job: None,
             admission: None,
             finished: false,
@@ -1344,6 +1349,7 @@ impl PrelaunchSetup {
         self.stdio.as_ref().expect("prelaunch stdio still owned")
     }
 
+    #[cfg(test)]
     fn install_job(&mut self, job: OwnedHandle) {
         assert!(self.job.replace(job).is_none(), "setup job installed once");
     }
@@ -1413,7 +1419,7 @@ impl PrelaunchSetup {
                 errors.push(message);
             }
             if !stdio.has_residual_handles() {
-                self.stdio = None;
+                *self.stdio = None;
             }
         }
         if errors.is_empty() && !self.has_residual() {
@@ -1445,24 +1451,14 @@ impl PrelaunchSetup {
         if self.has_residual() {
             let reason = reason
                 .unwrap_or_else(|| "prelaunch setup cleanup left unresolved resources".to_string());
-            let lease = self
-                .take_residual_lease()
-                .expect("residual setup produces a lease");
-            let admission = self.admission.take();
+            let custody_id = self.admission.take().map(|admission| {
+                let lease = self.take_residual_lease().expect("residual setup");
+                admission.deposit_setup_residual(lease)
+            });
             self.finished = true;
-            if let Some(admission) = admission {
-                let custody_id = admission.deposit_setup_residual(lease);
-                PrelaunchFailure {
-                    cleanup: CleanupStatus::Failed(CleanupFailure::new(reason)),
-                    custody_id: Some(custody_id),
-                    residual: None,
-                }
-            } else {
-                PrelaunchFailure {
-                    cleanup: CleanupStatus::Failed(CleanupFailure::new(reason.clone())),
-                    custody_id: None,
-                    residual: Some(WindowsSetupResidual::new(lease, Some(reason))),
-                }
+            PrelaunchFailure {
+                cleanup: CleanupStatus::Failed(CleanupFailure::new(reason)),
+                custody_id,
             }
         } else {
             if let Some(admission) = self.admission.take() {
@@ -1476,13 +1472,12 @@ impl PrelaunchSetup {
             PrelaunchFailure {
                 cleanup,
                 custody_id: None,
-                residual: None,
             }
         }
     }
 }
 
-impl Drop for PrelaunchSetup {
+impl Drop for PrelaunchSetup<'_> {
     fn drop(&mut self) {
         if self.finished {
             return;
@@ -1529,7 +1524,6 @@ fn finish_prelaunch_run(
         resolution.cleanup,
     );
     run.result.custody_id = resolution.custody_id;
-    run.setup_residual = resolution.residual;
     run
 }
 
@@ -1866,69 +1860,6 @@ impl WindowsLease {
     }
 }
 
-/// Explicit caller-owned residual setup ownership returned when no custody
-/// reservation exists (for example registry admission refusal or an early
-/// pre-reservation failure whose disposal could not finish). The owner is a
-/// plain value moved into `WindowsProcessRun`: bounded one per invocation,
-/// no hidden global collection, no fabricated reservation, inert Drop, and
-/// explicit recovery through `dispose`. A failed `dispose` keeps the actual
-/// handles in place for later recovery.
-pub(crate) struct WindowsSetupResidual {
-    lease: WindowsLease,
-    last_error: Option<String>,
-}
-
-impl WindowsSetupResidual {
-    fn new(lease: WindowsLease, last_error: Option<String>) -> WindowsSetupResidual {
-        WindowsSetupResidual { lease, last_error }
-    }
-
-    pub(crate) fn has_residual(&self) -> bool {
-        self.lease.has_residual_ownership()
-    }
-
-    pub(crate) fn last_error(&self) -> Option<&str> {
-        self.last_error.as_deref()
-    }
-
-    pub(crate) fn job_raw(&self) -> Option<HANDLE> {
-        self.lease.job_raw()
-    }
-
-    pub(crate) fn child_stdin_raw(&self) -> Option<HANDLE> {
-        self.lease.child_stdin_raw()
-    }
-
-    pub(crate) fn child_stdout_raw(&self) -> Option<HANDLE> {
-        self.lease.child_stdout_raw()
-    }
-
-    pub(crate) fn dispose(&mut self) -> Result<(), String> {
-        let residual = self.lease.dispose_no_process_setup();
-        if residual {
-            let reason = self.lease.last_error.clone().unwrap_or_else(|| {
-                "caller-owned setup residual disposal incomplete".to_string()
-            });
-            self.last_error = Some(reason.clone());
-            Err(reason)
-        } else {
-            self.last_error = None;
-            Ok(())
-        }
-    }
-}
-
-impl std::fmt::Debug for WindowsSetupResidual {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WindowsSetupResidual")
-            .field("job", &self.lease.job_raw())
-            .field("child_stdin", &self.lease.child_stdin_raw())
-            .field("child_stdout", &self.lease.child_stdout_raw())
-            .field("last_error", &self.last_error)
-            .finish()
-    }
-}
-
 /// Native Windows custody backend carrying real process/job settlement proof.
 pub(crate) struct WindowsBackend;
 
@@ -1961,6 +1892,10 @@ impl CustodyBackend for WindowsBackend {
     }
 
     fn dispose_abandoned(&self, lease: &mut WindowsLease) {
+        #[cfg(test)]
+        if let Some(job) = lease.job_raw() {
+            test_seams::ABANDONED_JOB.store(job as usize, std::sync::atomic::Ordering::SeqCst);
+        }
         if let Err(reason) = lease.close_terminal(TerminalTransition::Abandoned) {
             panic!("Windows terminal disposal incomplete: {reason}");
         }
@@ -2591,7 +2526,9 @@ pub(crate) struct WindowsProcessSpec {
     pub environment_block: Vec<u16>,
     pub timeout: Duration,
     pub timeout_clamped: bool,
-    pub stdio: WindowsChildStdio,
+    /// One-shot caller slot. Retain across errors and unwind until empty or
+    /// explicitly disposed. Only admitted setup may transfer into custody.
+    pub stdio: Option<WindowsChildStdio>,
 }
 
 /// Result of one supervised process together with the truthful state/proof
@@ -2603,10 +2540,6 @@ pub(crate) struct WindowsProcessRun {
     pub(crate) resume_state: ResumeState,
     pub(crate) leader_exit_known: bool,
     pub(crate) live_members: Option<usize>,
-    /// Explicit caller-owned residual setup ownership when no custody
-    /// reservation exists to retain it (for example admission refusal with a
-    /// rejected setup close). No hidden global fallback or fabricated entry.
-    pub(crate) setup_residual: Option<WindowsSetupResidual>,
 }
 
 fn validate_absolute_path(path: &Path) -> Result<Vec<u16>, String> {
@@ -2748,21 +2681,8 @@ impl Drop for ProcThreadAttributeList {
     }
 }
 
-struct JobSetupFailure {
-    reason: String,
-    residual: Option<OwnedHandle>,
-}
-
-impl std::fmt::Debug for JobSetupFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("JobSetupFailure")
-            .field("reason", &self.reason)
-            .field("residual_job", &self.residual.as_ref().and_then(OwnedHandle::raw))
-            .finish()
-    }
-}
-
-fn create_private_job_raw() -> Result<OwnedHandle, String> {
+fn install_private_job(setup: &mut PrelaunchSetup<'_>) -> Result<(), String> {
+    assert!(setup.job.is_none());
     #[cfg(test)]
     if let Some(code) = test_seams::take_job_creation_failure() {
         return Err(format!(
@@ -2772,14 +2692,18 @@ fn create_private_job_raw() -> Result<OwnedHandle, String> {
     // SAFETY: null attributes make the job handle non-inheritable; null name
     // creates an unnamed private job. The call has no other preconditions.
     let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
-    let job = OwnedHandle::from_null_on_failure(raw)
-        .map_err(|error| format!("private Job Object creation failed ({error:?})"))?;
+    if raw.is_null() {
+        let code = unsafe { GetLastError() };
+        return Err(format!("private Job Object creation failed (Win32 error {code})"));
+    }
+    setup.job = Some(OwnedHandle::from_successful_output(raw));
     #[cfg(test)]
     {
-        test_seams::note_setup_job(job.raw().expect("new job handle"));
-        test_seams::maybe_protect_setup_job(job.raw().expect("new job handle"));
+        test_seams::note_handle_open(raw);
+        test_seams::note_setup_job(raw);
+        test_seams::maybe_protect_setup_job(raw);
     }
-    Ok(job)
+    configure_private_job(setup.job.as_ref().unwrap())
 }
 
 fn configure_private_job(job: &OwnedHandle) -> Result<(), String> {
@@ -2811,25 +2735,12 @@ fn configure_private_job(job: &OwnedHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn create_private_job() -> Result<OwnedHandle, JobSetupFailure> {
-    let mut job = create_private_job_raw().map_err(|reason| JobSetupFailure {
-        reason,
-        residual: None,
-    })?;
-    if let Err(reason) = configure_private_job(&job) {
-        let outcome = job.try_close_in_place();
-        return match disposal_residual_message("private Job Object cleanup", outcome) {
-            None => Err(JobSetupFailure {
-                reason,
-                residual: None,
-            }),
-            Some(message) => Err(JobSetupFailure {
-                reason: format!("{reason}; {message}"),
-                residual: Some(job),
-            }),
-        };
-    }
-    Ok(job)
+#[cfg(test)]
+fn create_private_job() -> Result<OwnedHandle, String> {
+    let mut slot = None;
+    let mut setup = PrelaunchSetup::new(&mut slot);
+    install_private_job(&mut setup)?;
+    Ok(setup.job.take().unwrap())
 }
 
 fn query_job_active_processes(job: HANDLE) -> Result<u32, u32> {
@@ -3030,7 +2941,6 @@ fn pre_spawn_run(
         resume_state: ResumeState::NotAttempted,
         leader_exit_known: false,
         live_members: None,
-        setup_residual: None,
     }
 }
 
@@ -3693,23 +3603,25 @@ impl PublishedProcess {
 pub(crate) fn execute_process(
     registry: &WindowsOwnershipRegistry,
     dispatch_id: DispatchId,
-    spec: WindowsProcessSpec,
+    spec: &mut WindowsProcessSpec,
     control: ExecControl,
 ) -> WindowsProcessRun {
+    // A residual is disposal-only. Never put interrupted or ambiguous
+    // handles back into the inheritance list on accidental spec reuse.
+    assert!(spec.stdio.as_ref().is_some_and(|io|
+        io.stdin.close_state == HandleCloseState::Open
+            && io.stdout.close_state == HandleCloseState::Open
+            && io.stdin_raw().is_some() && io.stdout_raw().is_some()
+    ), "execution requires fresh child stdio");
+    let mut setup = PrelaunchSetup::new(&mut spec.stdio);
     let started = Instant::now();
-    let WindowsProcessSpec {
-        execution_id,
-        application,
-        mut command_line,
-        cwd,
-        environment_block,
-        timeout,
-        timeout_clamped,
-        stdio,
-    } = spec;
-    // Supplied child standard handles are owned from entry, before any
-    // validation, reservation or launch can return or unwind.
-    let mut setup = PrelaunchSetup::new(stdio);
+    let execution_id = spec.execution_id;
+    let timeout_clamped = spec.timeout_clamped;
+    let timeout = spec.timeout;
+    let application = &spec.application;
+    let cwd = &spec.cwd;
+    let command_line = &mut spec.command_line;
+    let environment_block = &spec.environment_block;
     let deadline = match started.checked_add(timeout) {
         Some(deadline) => deadline,
         None => {
@@ -3725,7 +3637,7 @@ pub(crate) fn execute_process(
         }
     };
 
-    let application_wide = match validate_absolute_path(&application) {
+    let application_wide = match validate_absolute_path(application) {
         Ok(wide) => wide,
         Err(reason) => {
             return finish_prelaunch_run(
@@ -3737,7 +3649,7 @@ pub(crate) fn execute_process(
             );
         }
     };
-    let cwd_wide = match validate_absolute_path(&cwd) {
+    let cwd_wide = match validate_absolute_path(cwd) {
         Ok(wide) => wide,
         Err(reason) => {
             return finish_prelaunch_run(
@@ -3749,7 +3661,7 @@ pub(crate) fn execute_process(
             );
         }
     };
-    if let Err(reason) = validate_command_line(&command_line) {
+    if let Err(reason) = validate_command_line(command_line) {
         return finish_prelaunch_run(
             &mut setup,
             execution_id,
@@ -3758,7 +3670,7 @@ pub(crate) fn execute_process(
             ExecOutcome::SpawnFailed(reason),
         );
     }
-    if let Err(reason) = validate_environment_block(&environment_block) {
+    if let Err(reason) = validate_environment_block(environment_block) {
         return finish_prelaunch_run(
             &mut setup,
             execution_id,
@@ -3787,6 +3699,10 @@ pub(crate) fn execute_process(
         );
     }
 
+    #[cfg(test)]
+    if test_seams::PANIC_BEFORE_RESERVE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        panic!("pre-reservation");
+    }
     let pre = match registry.reserve_pre_creation(dispatch_id, execution_id, control.clone()) {
         Ok(pre) => pre,
         Err(reason) => {
@@ -3801,20 +3717,17 @@ pub(crate) fn execute_process(
     };
     setup.install_admission(pre);
 
-    match create_private_job() {
-        Ok(job) => setup.install_job(job),
-        Err(JobSetupFailure { reason, residual }) => {
-            if let Some(job) = residual {
-                setup.install_job(job);
-            }
-            return finish_prelaunch_run(
-                &mut setup,
-                execution_id,
-                timeout_clamped,
-                started,
-                ExecOutcome::SpawnFailed(reason),
-            );
+    if let Err(mut reason) = install_private_job(&mut setup) {
+        // Keep the job in its guarded slot even if the first close unwinds.
+        if let Some(message) = disposal_residual_message(
+            "private Job Object cleanup", close_optional_owned(&mut setup.job),
+        ) {
+            reason.push_str("; ");
+            reason.push_str(&message);
         }
+        return finish_prelaunch_run(
+            &mut setup, execution_id, timeout_clamped, started, ExecOutcome::SpawnFailed(reason),
+        );
     }
     if let Err(code) = setup.stdio().make_inheritable() {
         return finish_prelaunch_run(
@@ -3999,7 +3912,6 @@ pub(crate) fn execute_process(
         resume_state: supervision.resume_state,
         leader_exit_known: supervision.leader_exit_known,
         live_members: supervision.attempt.live_members,
-        setup_residual: None,
     }
 }
 
@@ -4927,14 +4839,14 @@ fn main() {
             environment_block: environment_block(env),
             timeout,
             timeout_clamped: false,
-            stdio,
+            stdio: Some(stdio),
         }
     }
 
     fn spawn_supervisor(
         registry: Arc<WindowsOwnershipRegistry>,
         dispatch: DispatchId,
-        spec: WindowsProcessSpec,
+        mut spec: WindowsProcessSpec,
         control: ExecControl,
     ) -> (mpsc::Receiver<WindowsProcessRun>, thread::JoinHandle<()>) {
         let (tx, rx) = mpsc::channel();
@@ -4943,7 +4855,7 @@ fn main() {
             .name("gev-windows-test-supervisor".to_string())
             .spawn(move || {
                 let _worker = worker;
-                let run = execute_process(&registry, dispatch, spec, control);
+                let run = execute_process(&registry, dispatch, &mut spec, control);
                 let _ = tx.send(run);
                 drop(registry);
             })
@@ -5206,8 +5118,8 @@ fn main() {
                 Duration::from_secs(5),
                 WindowsChildStdio::new(stdin_read, stdout_write),
             );
-            let stdin_raw = spec.stdio.stdin_raw().expect("stdin raw");
-            let stdout_write_raw = spec.stdio.stdout_raw().expect("stdout raw");
+            let stdin_raw = spec.stdio.as_ref().unwrap().stdin_raw().expect("stdin raw");
+            let stdout_write_raw = spec.stdio.as_ref().unwrap().stdout_raw().expect("stdout raw");
             let stdout_read_raw = stdout_read.raw().expect("stdout read raw");
             match mode {
                 "cancel" => control.cancel(),
@@ -5227,7 +5139,7 @@ fn main() {
                 _ => unreachable!(),
             }
             test_seams::reset_close_attempts();
-            let run = execute_process(&registry, dispatch, spec, control);
+            let run = execute_process(&registry, dispatch, &mut spec, control);
             assert_eq!(run.result.cleanup, CleanupStatus::Complete, "{mode}");
             match mode {
                 "cancel" => assert_eq!(run.result.outcome, ExecOutcome::Cancelled),
@@ -5277,7 +5189,7 @@ fn main() {
         let (stdin_read, stdin_write) = create_pipe_pair();
         let _ = stdin_write.close();
         let (stdout_read, stdout_write) = create_pipe_pair();
-        let spec = make_spec(
+        let mut spec = make_spec(
             ExecutionId(dispatch.0),
             &exe,
             &["marker_run".to_string(), "unused".to_string()],
@@ -5286,13 +5198,13 @@ fn main() {
             Duration::from_secs(5),
             WindowsChildStdio::new(stdin_read, stdout_write),
         );
-        let stdin_raw = spec.stdio.stdin_raw().expect("stdin raw");
-        let stdout_write_raw = spec.stdio.stdout_raw().expect("stdout raw");
+        let stdin_raw = spec.stdio.as_ref().unwrap().stdin_raw().expect("stdin raw");
+        let stdout_write_raw = spec.stdio.as_ref().unwrap().stdout_raw().expect("stdout raw");
         let stdout_read_raw = stdout_read.raw().expect("stdout read raw");
         test_seams::reset_close_attempts();
         test_seams::arm_panic_before_arming();
         let panic = catch_unwind(AssertUnwindSafe(|| {
-            let _ = execute_process(&registry, dispatch, spec, ExecControl::new());
+            let _ = execute_process(&registry, dispatch, &mut spec, ExecControl::new());
         }));
         let payload = panic.expect_err("pre-arming seam must unwind");
         let message = payload
@@ -5329,7 +5241,8 @@ fn main() {
         let stdio = test_child_stdio();
         let stdin_raw = stdio.stdin_raw().expect("stdin raw");
         let stdout_raw = stdio.stdout_raw().expect("stdout raw");
-        let mut setup = PrelaunchSetup::new(stdio);
+        let mut slot = Some(stdio);
+        let mut setup = PrelaunchSetup::new(&mut slot);
         setup.install_job(job);
         let (job, stdio) = setup.take_armed_setup();
         assert!(setup.job.is_none() && setup.stdio.is_none());
@@ -5380,7 +5293,7 @@ fn main() {
         let pid_file = dir.join("pid");
         let ready = dir.join("ready");
         let exe = helper_exe();
-        let spec = make_spec(
+        let mut spec = make_spec(
             ExecutionId(dispatch.0),
             &exe,
             &[
@@ -5396,7 +5309,7 @@ fn main() {
             test_child_stdio(),
         );
         let panic = catch_unwind(AssertUnwindSafe(|| {
-            let _ = execute_process(&registry, dispatch, spec, ExecControl::new());
+            let _ = execute_process(&registry, dispatch, &mut spec, ExecControl::new());
         }));
         let payload = panic.expect_err("confirmed acquisition seam must unwind");
         assert!(test_payload_message(payload.as_ref()).contains("after confirmed acquisition success"));
@@ -5432,7 +5345,7 @@ fn main() {
         let dispatch = fresh_dispatch();
         let dir = temp_dir("publication-panic");
         let exe = helper_exe();
-        let spec = make_spec(
+        let mut spec = make_spec(
             ExecutionId(dispatch.0),
             &exe,
             &["exit".to_string(), "0".to_string()],
@@ -5442,7 +5355,7 @@ fn main() {
             test_child_stdio(),
         );
         let panic = catch_unwind(AssertUnwindSafe(|| {
-            let _ = execute_process(&registry, dispatch, spec, ExecControl::new());
+            let _ = execute_process(&registry, dispatch, &mut spec, ExecControl::new());
         }));
         let payload = panic.expect_err("supervision cleanup seam must unwind");
         assert!(
@@ -5504,7 +5417,7 @@ fn main() {
             let dispatch = fresh_dispatch();
             let dir = temp_dir("isolated-confirmed-panic");
             let marker = dir.join("ran");
-            let spec = make_spec(
+            let mut spec = make_spec(
                 ExecutionId(dispatch.0),
                 &exe,
                 &[
@@ -5520,7 +5433,7 @@ fn main() {
                 test_child_stdio(),
             );
             let panic = catch_unwind(AssertUnwindSafe(|| {
-                let _ = execute_process(&registry, dispatch, spec, ExecControl::new());
+                let _ = execute_process(&registry, dispatch, &mut spec, ExecControl::new());
             }));
             let payload = panic.expect_err("confirmed acquisition panic must survive");
             assert!(
@@ -5560,7 +5473,7 @@ fn main() {
             let registry = WindowsOwnershipRegistry::new();
             let dispatch = fresh_dispatch();
             let dir = temp_dir("isolated-publication-panic");
-            let spec = make_spec(
+            let mut spec = make_spec(
                 ExecutionId(dispatch.0),
                 &exe,
                 &["exit".to_string(), "0".to_string()],
@@ -5570,7 +5483,7 @@ fn main() {
                 test_child_stdio(),
             );
             let panic = catch_unwind(AssertUnwindSafe(|| {
-                let _ = execute_process(&registry, dispatch, spec, ExecControl::new());
+                let _ = execute_process(&registry, dispatch, &mut spec, ExecControl::new());
             }));
             let payload = panic.expect_err("publication cleanup panic must survive");
             assert!(
@@ -5824,7 +5737,7 @@ fn main() {
         let stdio = test_child_stdio();
         let raw_stdout = stdio.stdout_raw().expect("stdout raw");
         protect_handle(raw_stdout, true);
-        let spec = make_spec(
+        let mut spec = make_spec(
             ExecutionId(dispatch.0),
             &exe,
             &["exit".to_string(), "0".to_string()],
@@ -5833,7 +5746,7 @@ fn main() {
             Duration::from_secs(5),
             stdio,
         );
-        let run = execute_process(&registry, dispatch, spec, control);
+        let run = execute_process(&registry, dispatch, &mut spec, control);
         assert_eq!(run.result.outcome, ExecOutcome::Cancelled);
         assert!(
             matches!(run.result.cleanup, CleanupStatus::Failed(_)),
@@ -5842,7 +5755,7 @@ fn main() {
         );
         assert!(handle_is_open(raw_stdout));
         protect_handle(raw_stdout, false);
-        close_manual(raw_stdout);
+        assert_eq!(spec.stdio.as_mut().unwrap().dispose_in_place(), None);
     }
 
     #[test]
@@ -5865,7 +5778,7 @@ fn main() {
             stdio,
         );
         spec.application = dir.join("absent.exe");
-        let run = execute_process(&registry, dispatch, spec, ExecControl::new());
+        let run = execute_process(&registry, dispatch, &mut spec, ExecControl::new());
         assert!(matches!(run.result.outcome, ExecOutcome::SpawnFailed(_)));
         assert!(
             matches!(run.result.cleanup, CleanupStatus::Failed(_)),
@@ -6162,7 +6075,7 @@ fn main() {
             ready.to_string_lossy().into_owned(),
             "30000".to_string(),
         ];
-        let spec = make_spec(
+        let mut spec = make_spec(
             ExecutionId(dispatch.0),
             &exe,
             &args,
@@ -6171,7 +6084,7 @@ fn main() {
             Duration::from_secs(2),
             test_child_stdio(),
         );
-        let run = execute_process(&registry, dispatch, spec, ExecControl::new());
+        let run = execute_process(&registry, dispatch, &mut spec, ExecControl::new());
         assert!(
             matches!(run.result.outcome, ExecOutcome::SpawnFailed(_)),
             "restrictive parent must fail closed, got {:?}",
@@ -6733,7 +6646,7 @@ fn main() {
             ready.to_string_lossy().into_owned(),
             "30000".to_string(),
         ];
-        let spec = make_spec(
+        let mut spec = make_spec(
             ExecutionId(dispatch.0),
             &exe,
             &args,
@@ -6743,7 +6656,7 @@ fn main() {
             test_child_stdio(),
         );
         let panic = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let _ = execute_process(&registry, dispatch, spec, ExecControl::new());
+            let _ = execute_process(&registry, dispatch, &mut spec, ExecControl::new());
         }));
         assert!(
             panic.is_err(),
@@ -6954,7 +6867,7 @@ fn main() {
         let stdout_raw = stdout_write.raw().expect("stdout raw");
         let stdout_read_raw = stdout_read.raw().expect("stdout read raw");
         protect_handle(stdout_raw, true);
-        let spec = make_spec(
+        let mut spec = make_spec(
             ExecutionId(dispatch.0),
             &exe,
             &["exit".to_string(), "0".to_string()],
@@ -6965,7 +6878,7 @@ fn main() {
         );
         let _ = registry.shutdown(Duration::ZERO);
         test_seams::reset_close_attempts();
-        let mut run = execute_process(&registry, dispatch, spec, ExecControl::new());
+        let run = execute_process(&registry, dispatch, &mut spec, ExecControl::new());
         assert!(matches!(run.result.outcome, ExecOutcome::SpawnFailed(_)));
         assert!(matches!(run.result.cleanup, CleanupStatus::Failed(_)));
         assert!(run.result.custody_id.is_none());
@@ -6984,18 +6897,11 @@ fn main() {
             )
         } != 0;
         assert!(alive, "writer remained functional behind protected handle");
-        let residual = run
-            .setup_residual
-            .as_mut()
-            .expect("caller-owned residual returned on admission refusal");
-        assert!(residual.has_residual());
-        assert_eq!(residual.child_stdout_raw(), Some(stdout_raw));
-        assert!(residual.last_error().is_some());
+        let residual = spec.stdio.as_mut().expect("caller retains refused setup");
+        assert_eq!(residual.stdout_raw(), Some(stdout_raw));
         protect_handle(stdout_raw, false);
-        residual
-            .dispose()
-            .expect("caller-owned residual closes after unprotect");
-        assert!(!residual.has_residual());
+        assert_eq!(residual.dispose_in_place(), None);
+        assert!(!residual.has_residual_handles());
         assert!(test_seams::handle_was_closed(stdout_raw));
         let peek = unsafe {
             PeekNamedPipe(
@@ -7027,7 +6933,7 @@ fn main() {
         protect_handle(stdout_raw, true);
         test_seams::arm_capture_setup_job();
         test_seams::arm_attribute_list_failure(5);
-        let spec = make_spec(
+        let mut spec = make_spec(
             ExecutionId(dispatch.0),
             &exe,
             &["exit".to_string(), "0".to_string()],
@@ -7036,7 +6942,7 @@ fn main() {
             Duration::from_secs(5),
             WindowsChildStdio::new(stdin_read, stdout_write),
         );
-        let run = execute_process(&registry, dispatch, spec, ExecControl::new());
+        let run = execute_process(&registry, dispatch, &mut spec, ExecControl::new());
         let job_raw = test_seams::setup_job_raw().expect("setup job captured") as HANDLE;
         assert!(matches!(run.result.outcome, ExecOutcome::SpawnFailed(_)));
         assert!(matches!(run.result.cleanup, CleanupStatus::Failed(_)));
@@ -7068,6 +6974,62 @@ fn main() {
     }
 
     #[test]
+    fn setup_panics_keep_actual_owners_on_both_sides_of_admission() {
+        let _fixture = fixture_guard();
+        for (admitted, secondary) in [(false, false), (false, true), (true, false)] {
+            let registry = WindowsOwnershipRegistry::new();
+            let dispatch = fresh_dispatch();
+            let io = test_child_stdio();
+            let a = io.stdin_raw().unwrap();
+            let b = io.stdout_raw().unwrap();
+            let mut spec = make_spec(
+                ExecutionId(dispatch.0), &helper_exe(), &[], &temp_dir("setup-owner"),
+                &simple_env(), Duration::from_secs(5), io,
+            );
+            if admitted {
+                test_seams::arm_capture_setup_job();
+                test_seams::arm_job_configuration_failure(5);
+            } else {
+                protect_handle(b, true);
+                test_seams::PANIC_BEFORE_RESERVE.store(true, Ordering::SeqCst);
+            }
+            if secondary || admitted {
+                test_seams::arm_panic_before_close();
+            }
+            let err = catch_unwind(AssertUnwindSafe(|| {
+                execute_process(&registry, dispatch, &mut spec, ExecControl::new())
+            })).unwrap_err();
+            let message = test_payload_message(err.as_ref());
+            if admitted {
+                assert!(message.contains("before native CloseHandle"));
+                let j = test_seams::setup_job_raw().unwrap();
+                let report = registry.status_for_dispatch(dispatch).unwrap();
+                assert_eq!(report.phase, CustodyPhase::Failed);
+                assert_eq!(query_job_active_processes(j as HANDLE), Ok(0));
+                assert!(spec.stdio.is_none());
+                assert_eq!(registry.abandon(report.custody_id).unwrap().phase, CustodyPhase::Abandoned);
+                assert_eq!(test_seams::ABANDONED_JOB.load(Ordering::SeqCst), j);
+                assert!(handle_is_open(j as HANDLE));
+                close_manual(j as HANDLE); // seam interrupted before the actual syscall
+            } else {
+                assert_eq!(message, "pre-reservation");
+                assert!(registry.status_for_dispatch(dispatch).is_none());
+                let owner = spec.stdio.as_mut().unwrap();
+                assert_eq!(owner.stdin_raw(), secondary.then_some(a));
+                assert_eq!(owner.stdout_raw(), Some(b));
+                assert!(handle_is_open(b));
+                protect_handle(b, false);
+                assert_eq!(owner.dispose_in_place().is_some(), secondary);
+                assert!(owner.stdout_raw().is_none());
+                if secondary {
+                    assert!(handle_is_open(a));
+                    close_manual(a);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn job_configuration_failure_with_rejected_disposal_retains_job() {
         let _fixture = fixture_guard();
         let registry = WindowsOwnershipRegistry::new();
@@ -7077,7 +7039,7 @@ fn main() {
         test_seams::arm_capture_setup_job();
         test_seams::arm_protect_next_setup_job();
         test_seams::arm_job_configuration_failure(5);
-        let spec = make_spec(
+        let mut spec = make_spec(
             ExecutionId(dispatch.0),
             &exe,
             &["exit".to_string(), "0".to_string()],
@@ -7086,7 +7048,7 @@ fn main() {
             Duration::from_secs(5),
             test_child_stdio(),
         );
-        let run = execute_process(&registry, dispatch, spec, ExecControl::new());
+        let run = execute_process(&registry, dispatch, &mut spec, ExecControl::new());
         let job_raw = test_seams::setup_job_raw().expect("setup job captured") as HANDLE;
         let outcome = match &run.result.outcome {
             ExecOutcome::SpawnFailed(reason) => reason,
@@ -7119,7 +7081,7 @@ fn main() {
         let stdio = test_child_stdio();
         let stdin_raw = stdio.stdin_raw().expect("stdin raw");
         let stdout_raw = stdio.stdout_raw().expect("stdout raw");
-        let spec = make_spec(
+        let mut spec = make_spec(
             ExecutionId(dispatch.0),
             &exe,
             &["exit".to_string(), "0".to_string()],
@@ -7132,7 +7094,7 @@ fn main() {
         test_seams::arm_panic_before_arming();
         test_seams::arm_panic_before_close();
         let panic = catch_unwind(AssertUnwindSafe(|| {
-            let _ = execute_process(&registry, dispatch, spec, ExecControl::new());
+            let _ = execute_process(&registry, dispatch, &mut spec, ExecControl::new());
         }));
         let payload = panic.expect_err("pre-arming panic must be preserved");
         assert!(test_payload_message(payload.as_ref()).contains("before arming"));
@@ -7180,7 +7142,7 @@ fn main() {
         test_seams::arm_panic_before_close();
         test_seams::reset_close_attempts();
         let panic = catch_unwind(AssertUnwindSafe(|| {
-            let _ = execute_process(&registry, dispatch, spec, ExecControl::new());
+            let _ = execute_process(&registry, dispatch, &mut spec, ExecControl::new());
         }));
         let payload = panic.expect_err("disposal panic must be preserved");
         assert!(test_payload_message(payload.as_ref()).contains("before native CloseHandle"));
@@ -7219,7 +7181,7 @@ fn main() {
             } else {
                 "emergency-published"
             });
-            let spec = make_spec(
+            let mut spec = make_spec(
                 ExecutionId(dispatch.0),
                 &exe,
                 &["exit".to_string(), "0".to_string()],
@@ -7229,7 +7191,7 @@ fn main() {
                 test_child_stdio(),
             );
             let panic = catch_unwind(AssertUnwindSafe(|| {
-                let _ = execute_process(&registry, dispatch, spec, ExecControl::new());
+                let _ = execute_process(&registry, dispatch, &mut spec, ExecControl::new());
             }));
             let payload = panic.expect_err("original panic must be resumed");
             let message = test_payload_message(payload.as_ref());
@@ -7411,14 +7373,11 @@ fn main() {
         wait_pre_resume_barrier_entered();
         assert!(test_fixture_support::active_supervisors() >= 1);
         drop(fixture);
-        assert_eq!(
-            test_fixture_support::active_supervisors(),
-            0,
-            "fixture teardown must observe supervisor completion"
-        );
-        let run = rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("supervisor completed before fixture teardown returned");
+        // Reproduce another fixture entering before this test checks its worker.
+        let _next = fixture_guard();
+        let _other = test_fixture_support::SupervisorGuard::enter(ExecControl::new());
+        assert_eq!(test_fixture_support::active_supervisors(), 1);
+        let run = rx.try_recv().expect("previous supervisor sent before fixture release");
         handle.join().expect("supervisor thread joined");
         assert_eq!(run.result.outcome, ExecOutcome::Cancelled);
         assert_eq!(run.result.cleanup, CleanupStatus::Complete);
