@@ -1,10 +1,112 @@
 # SE2b.1a — Windows Ownership Foundation
 
+## Report
+
+- Outcome: done (reviewed addendum and native Windows ownership
+  foundation implemented, locally verified on native Windows, pushed
+  unmerged; no focused Windows CI scope exists, and the full matrix was
+  not dispatched because no shared change warrants it).
+- Baseline and implementation SHAs:
+  - Baseline `shell-execution` HEAD before branch creation:
+    `07dfa6cf65b281ef5223e79cd3a82c670ed9f6d5`.
+  - Verified ancestors before editing: accepted SE2b.0 implementation
+    `aa942bac220763c241094c499c28b3982f082285` and documentation
+    closeout `07dfa6c`.
+  - **Implementation revision:
+    `2a7ae1d05b39e15cee12a0e8f8530f0492c62485`** (`feat: add SE2b.1a
+    Windows ownership foundation`). This task-record archive commit is
+    documentation-only after the implementation revision.
+- Specification addendum location:
+  `docs/SE2B1-IMPLEMENTATION-SPEC.md`. It records the reviewed Codex
+  amendments covering durable pre-creation ownership, assignment/resume
+  separation, cancellation/deadline precedence, owned-job cleanup proof,
+  restricted inheritance and reverse-inheritance host gates, named-pipe
+  security and endpoint verification, stable overlapped ownership,
+  independent process/reader settlement, bounded observation/cleanup/drain
+  policies, terminal-retention obligation SE2b-R1, and the five slices
+  1a–1e.
+- Ownership primitives and guarantees (`ai/src/exec/windows.rs`, new
+  private `#[cfg(windows)]` module; `ai/src/exec/mod.rs` declares it):
+  - `OwnedHandle` owns exactly one valid closeable native handle, is
+    move-only (no `Clone`/`Copy`), rejects the API-specific failure
+    sentinel via separate `from_null_on_failure` and
+    `from_invalid_value_on_failure` constructors, closes exactly once
+    through explicit consumption, and has an inert `Drop` (no hidden
+    close; leaks rather than destructively cleans up on unwind).
+    `SettlementHandle` is a distinct move-only type for resources needing
+    confirmed settlement and exposes no ordinary close; only backend
+    terminal paths close it after reclamation, ownership loss or recorded
+    abandonment.
+  - `WindowsLease` owns the settlement-required process handle and
+    disposable thread handle from a simulated successful creation; its
+    `Drop` is inert. `WindowsBackend` implements the accepted
+    `CustodyBackend`/`Lease` contract. In 1a `attempt` honestly quarantines
+    residual ownership without claiming cleanup proof; `observe`,
+    `disarm_drop` (no-op) and terminal release/abandonment paths are
+    implemented and exercised through the accepted registry settle,
+    quarantine, reclaimer and abandonment flow. `OwnedHandle` has a
+    documented `unsafe impl Send` for unique cross-thread ownership.
+  - Pre-creation ownership: `WindowsOwnershipRegistry` reserves through
+    the accepted registry before creation and exposes caller-visible
+    `status_for_dispatch` lookup. `PreCreationOwnership::arm_process_output_slot`
+    hands ownership to `ArmedProcessOutputSlot`, which owns zeroed
+    `PROCESS_INFORMATION` storage for future API outputs.
+    `publish_success` commits process/thread handles and post-create status
+    infallibly without allocation/validation/callback/test hooks;
+    `fail_no_spawn` ignores undefined failure outputs completely and rolls
+    back the reservation. Unwind before publication rolls back as no-spawn
+    via the reservation's own `Drop`; unwind after publication deposits
+    the actual lease into registry quarantine/failure without closing
+    handles. `CreateProcessW` is not called in this slice.
+  - Tests use real disposable Windows event handles, inspect open/closed
+    state with `GetHandleInformation`, and use deterministic test seams for
+    panic before/after publication and close-attempt accounting.
+- Verification (native Windows, existing Cargo cache):
+  - Focused native ownership tests
+    (`cargo test --manifest-path ai/Cargo.toml --lib exec::windows --
+    --test-threads=1`): **10 passed / 0 failed**.
+  - Neutral custody contract tests (`--lib custody::tests --
+    --test-threads=1`): **20 passed / 0 failed**.
+  - AI library (`--lib -- --test-threads=1`): **412 passed / 0 failed**.
+  - `se1_shell`: **44 passed / 0 failed** (pre-existing unrelated
+    `unused_must_use` warnings in that test target).
+  - `cargo check --manifest-path ai/Cargo.toml --all-targets`: passed
+    (same pre-existing unrelated test warnings).
+  - `git diff --check`: clean.
+  - Shared custody code was not modified, so affected Unix custody
+    regressions were not required by scope; no new dependency or manifest
+    change was made.
+- CI: no CI run ID. The existing workflow exposes only `scope=unix-dev`
+  and `scope=full`; there is no suitable focused Windows scope. The full
+  cross-platform matrix was not dispatched because no shared change
+  warrants it, per the assignment.
+- Remaining obligations for SE2b.1b: replace the placeholder Windows
+  `attempt` with real native process supervision — suspended
+  `CreateProcessW` using absolute application/cwd, mutable command line,
+  explicit Unicode environment, correctly sized `STARTUPINFOEXW` and
+  restricted handle list with only stdin-read and merged stdout/stderr
+  write inheritable; private unnamed non-inheritable kill-on-close Job
+  Object with no breakaway flag and fail-closed nesting/assignment; separate
+  assignment and resume state with the pinned `ResumeThread` table;
+  pre-launch/post-create/pre-resume cancellation and deadline safepoints;
+  unified cleanup and Windows proof requiring signaled leader plus fresh
+  successful `ActiveProcesses == 0` query plus settled reader/closed
+  handles; transient query, ownership-loss, panic/deposit/quarantine and
+  deterministic native tests. Named-pipe/overlapped reader owns SE2b.1c;
+  combined process/reader supervision owns SE2b.1d; full custody
+  integration, resource-stability baselines and SE2b-R1 terminal-retention
+  accounting own SE2b.1e. Host enablement gates (including reverse handle
+  inheritance and named-pipe security/endpoint verification) remain as
+  recorded in the addendum.
+- Left over: CI limitation above; independent evaluation of the
+  implementation revision pending; later supervision slices intentionally
+  not implemented.
+
 ## Task record
 
 - Agent: Pi
 - Started: 2026-12-20 15:20:42 +0800
-- Completed: pending
+- Completed: 2026-12-20 15:27:46 +0800
 
 ## Original prompt
 
@@ -165,9 +267,10 @@ Stop after the ownership foundation is implemented and verified.
 - [x] Implement pre-creation reservation/dispatch lookup and armed ownership publication seam without CreateProcessW.
 - [x] Add native Windows ownership tests for all required cases.
 - [x] Run verification (Windows ownership tests, custody contract tests, AI library compile/regressions, `git diff --check`, Unix regressions if shared custody changes).
-- [ ] Dispatch focused Windows CI if suitable scope exists; otherwise record limitation.
-- [ ] Archive task record with baseline/implementation SHA, spec location, guarantees, test results, CI ID, remaining SE2b.1b obligations.
-- [ ] Commit and push unmerged.
+- [x] Dispatch focused Windows CI if suitable scope exists; otherwise record limitation.
+  - No suitable focused Windows workflow scope exists; full matrix not dispatched; recorded in report.
+- [x] Archive task record with baseline/implementation SHA, spec location, guarantees, test results, CI ID, remaining SE2b.1b obligations.
+- [x] Commit and push unmerged.
 
 ## Plan / log
 
