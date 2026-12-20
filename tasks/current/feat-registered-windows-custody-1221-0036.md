@@ -9,7 +9,7 @@ de517d7166d05bcec96ff0065d7e240a307854bb, 916962bcd6798156ed6a6a31af0bbbb5733cc2
 and feb348dfe31ff127ff4aa00972bc77ca2e676931.
 
 - [x] A. Bound registered ownership and expose retained terminal leases
-- [ ] B. Register Windows setup, emergency retention and recovery
+- [x] B. Register Windows setup, emergency retention and recovery
 - [ ] C. Verify mixed native resource stability and final regressions
 
 ## Ownership and capacity contract before implementation
@@ -52,6 +52,27 @@ owner location and report eviction. Preallocated quarantine and terminal storage
 actual leases. Delivery protects messages and pending work through disconnect or unwind.
 The concurrent boundary regression admitted two instead of one before the fix.
 Windows cargo test --manifest-path ai/Cargo.toml --lib exec::custody:: passed 23/23.
+
+A SHA 2aa9503abf1e145090db18e316f5727f4afb7aa7. At A the ext4 linked worktree passed
+23 custody and 17+5+5+18 Unix supervision tests. WSL inherited HTTP_PROXY and no
+NO_PROXY. The localhost stub tests failed in the original run. Excluding loopback
+passed all 51 se2a3_unix and 7 se2h2_unix tests. The pre-existing dirty native
+checkout was preserved. B shared source blob 7a1b36c186a8b2ff4fa4cd6c7e16494f0f456b46
+matched in WSL and passed 23 custody tests. Windows --lib exec:: passed 171.
+
+B. In windows.rs production setup now acquires stdin and the verified reader inside
+the reservation. Pre-opened stdio is confined to component tests. The armed and
+published guards deposit through the same identity. Unknown API outputs stay
+uninterpreted. reader.rs has no global deposit. An emergency reader link targets its
+own reservation until the core takes the whole lease. The single process registry
+outlives facades, preserves shutdown and releases its idle worker. Tests in
+windows/tests/registered.rs use a killable child to prove actual pending event,
+pinned address and interrupted native close ownership survive facade and worker loss.
+Only fixture code can extract retained owners after assertions. Terminal panic
+retains payload, text, operation and charge without retry. A successful abandonment
+hook can separately report unresolved I/O and keep the whole lease. Both appear in
+resource snapshots and ShutdownOutcome::Outstanding. outstanding() stays the H1
+barrier view. No host API or Unix adapter changed.
 
 ## Original prompt
 

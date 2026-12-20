@@ -5,7 +5,7 @@
 //! leader together, check control between turns, then final_drain once and
 //! cancel_and_reap under the outer attempt cutoff. Freeze delivered output.
 //! Require both io_settled and explicit disposal proof before release.
-//! 1e must keep residuals reachable by dispatch through failed transfers,
+//! Custody keeps residuals reachable by dispatch through failed transfers,
 //! quarantine and terminal retention. Retry only the unsettled component,
 //! never an old consumer. No job proof authorizes reader release.
 
@@ -16,7 +16,6 @@ use std::mem::{size_of, size_of_val};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::ptr;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_BROKEN_PIPE, ERROR_INVALID_DATA, ERROR_INVALID_HANDLE, ERROR_IO_INCOMPLETE,
@@ -278,53 +277,73 @@ struct Reader {
     secondary_panic: Option<Box<dyn std::any::Any + Send>>,
     #[cfg(test)]
     faults: Faults,
-    next: Option<Box<Reader>>,
 }
 
-// Allocation-free emergency deposit only. Ordinary failures and caught
-// panics stay in the caller's lease. Never run user code under this lock.
-// A lost outer slot must not free kernel memory even in this private slice.
-static DEPOSITS: Mutex<Option<Box<Reader>>> = Mutex::new(None);
-
+// The ordinary transfer unit is the entire WindowsLease. Before issue
+// the reader also has an emergency link to that same reservation. It
+// can deposit a standalone interrupted setup without allocating a new
+// owner slot. Registry handoff disarms the link to avoid a core cycle.
 #[must_use]
-pub(super) struct ReaderLease(Option<Box<Reader>>);
+pub(super) struct ReaderLease(
+    Option<Box<Reader>>,
+    Option<super::CustodyDeposit<super::WindowsBackend>>,
+);
 
 impl Drop for ReaderLease {
     fn drop(&mut self) {
-        if let Some(mut reader) = self.0.take() {
-            if reader.ends.live() || reader.phase != Phase::Idle {
-                let mut head = DEPOSITS.lock().unwrap_or_else(|e| e.into_inner());
-                reader.next = head.take();
-                *head = Some(reader);
+        if let Some(deposit) = self.1.take() {
+            if self.residual() || !self.io_settled() {
+                let mut lease = super::WindowsLease::empty();
+                lease.reader = Some(Self(self.0.take(), None));
+                deposit.on_owned_drop(lease);
             }
         }
     }
 }
 
 impl ReaderLease {
-    pub(super) fn new() -> Self {
-        Self(Some(Box::new(Reader {
-            storage: Storage::new(),
-            ends: Endpoints::default(),
-            attempted: false,
-            ready: false,
-            disposal: Disposal::default(),
-            phase: Phase::Idle,
-            signalled: false,
-            evidence: Evidence::default(),
-            draining: false,
-            secondary_panic: None,
-            #[cfg(test)]
-            faults: Faults::default(),
-            next: None,
-        })))
+    pub(super) fn registered(
+        reservation: &super::CustodyReservation<super::WindowsBackend>,
+    ) -> Self {
+        let mut lease = Self::new();
+        lease.attach(reservation);
+        lease
     }
 
-    pub(super) fn recover_deposit() -> Option<Self> {
-        let mut head = DEPOSITS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut reader = head.take()?;
-        *head = reader.next.take();
-        Some(Self(Some(reader)))
+    pub(super) fn attach(
+        &mut self,
+        reservation: &super::CustodyReservation<super::WindowsBackend>,
+    ) {
+        self.1 = Some(reservation.deposit_handle());
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.1 = None;
+    }
+
+    fn new() -> Self {
+        Self(
+            Some(Box::new(Reader {
+                storage: Storage::new(),
+                ends: Endpoints::default(),
+                attempted: false,
+                ready: false,
+                disposal: Disposal::default(),
+                phase: Phase::Idle,
+                signalled: false,
+                evidence: Evidence::default(),
+                draining: false,
+                secondary_panic: None,
+                #[cfg(test)]
+                faults: Faults::default(),
+            })),
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture() -> Self {
+        Self::new()
     }
 
     fn reader(&mut self) -> &mut Reader {
@@ -755,6 +774,11 @@ impl ReaderLease {
     }
 
     /// Borrow for 1d's bounded wait with the leader. Never reset or close.
+    #[cfg(test)]
+    pub(super) fn allocation(&self) -> usize {
+        self.0.as_ref().unwrap().storage.operation as usize
+    }
+
     pub(super) fn pending_event(&self) -> Option<HANDLE> {
         let r = self.0.as_ref().unwrap();
         if r.phase == Phase::Pending {

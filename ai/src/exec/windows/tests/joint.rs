@@ -37,7 +37,7 @@ fn complete(run: &WindowsProcessRun) {
 fn merged_eof_and_exact_exit_with_pending_data_at_natural_exit() {
     let _fixture = fixture_guard();
     for defer in [false, true] {
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let mut spec = captured(dispatch, &["merged"]);
         faults(&mut spec).hold_until_drain = defer;
@@ -72,7 +72,7 @@ fn merged_eof_and_exact_exit_with_pending_data_at_natural_exit() {
 fn silent_exit_and_many_turns_preserve_stream_vs_retention() {
     let _fixture = fixture_guard();
     for (args, bytes) in [(["silent", "60"], 0), (["flood", "48"], 48 * 8192)] {
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let run = execute_process(
             &registry,
@@ -105,7 +105,7 @@ impl ExecutionSink for CancelOnFourth {
 fn continuous_output_checks_control_inside_turn_and_preserves_final_drain() {
     let _fixture = fixture_guard();
     for cancel in [true, false] {
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let mut spec = captured(dispatch, &["flood", "1000000"]);
         let control = ExecControl::new();
@@ -152,7 +152,7 @@ fn failed_read_stops_live_leader_without_preventing_cleanup() {
     let dispatch = fresh_dispatch();
     let mut spec = captured(dispatch, &["silent", "30000"]);
     faults(&mut spec).query_error = Some(5);
-    let registry = WindowsOwnershipRegistry::new();
+    let registry = WindowsOwnershipRegistry::fixture();
     let run = execute_process(&registry, dispatch, &mut spec, ExecControl::new());
     complete(&run);
     assert!(matches!(run.result.outcome, ExecOutcome::Uncertain(_)));
@@ -167,7 +167,7 @@ fn cancellation_and_assignment_failure_prevent_release() {
     let _fixture = fixture_guard();
     for cancel in [true, false] {
         let dispatch = fresh_dispatch();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         if cancel {
             test_seams::arm_cancel_at(test_seams::STAGE_BEFORE_FINAL_PRE_RESUME);
         } else {
@@ -250,7 +250,7 @@ fn query_calls() -> usize {
 #[test]
 fn external_writer_drain_deadline_and_real_cancellation_allow_complete_cleanup() {
     let _fixture = fixture_guard();
-    let registry = WindowsOwnershipRegistry::new();
+    let registry = WindowsOwnershipRegistry::fixture();
     let dispatch = fresh_dispatch();
     let (mut published, writer) = external_writer(&registry, dispatch);
     let lease = published.lease.as_mut().unwrap();
@@ -275,7 +275,7 @@ fn external_writer_drain_deadline_and_real_cancellation_allow_complete_cleanup()
 fn zero_members_and_real_pending_io_retain_storage_then_discard_late_data_or_eof() {
     let _fixture = fixture_guard();
     for data in [true, false] {
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let (mut published, writer) = external_writer(&registry, dispatch);
         let lease = published.lease.as_mut().unwrap();
@@ -338,7 +338,7 @@ fn withheld_native_completion_transfers_once_at_zero_or_unknown_members() {
     let _fixture = fixture_guard();
     for both in [false, true] {
         reset_process_seams();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let mut spec = captured(dispatch, &["merged"]);
         let gate = Arc::new(AtomicBool::new(true));
@@ -388,7 +388,7 @@ fn withheld_native_completion_transfers_once_at_zero_or_unknown_members() {
 #[test]
 fn process_only_retry_keeps_reader_proof_and_frozen_cancellation() {
     let _fixture = fixture_guard();
-    let registry = WindowsOwnershipRegistry::new();
+    let registry = WindowsOwnershipRegistry::fixture();
     let dispatch = fresh_dispatch();
     let mut spec = captured(dispatch, &["flood", "1000000"]);
     let observations = Arc::new(AtomicUsize::new(0));
@@ -428,7 +428,7 @@ fn process_only_retry_keeps_reader_proof_and_frozen_cancellation() {
 #[test]
 fn rejected_reader_disposal_is_independent_of_positive_proofs() {
     let _fixture = fixture_guard();
-    let registry = WindowsOwnershipRegistry::new();
+    let registry = WindowsOwnershipRegistry::fixture();
     let dispatch = fresh_dispatch();
     let (mut published, writer) = external_writer(&registry, dispatch);
     writer.close().unwrap();
@@ -485,7 +485,7 @@ fn acquisition_and_publication_unwind_keep_reader_with_process() {
             true,
         ),
     ] {
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let mut spec = captured(dispatch, &["merged"]);
         test_seams::reset_close_attempts();
@@ -521,7 +521,7 @@ fn reader_panic_runs_one_published_emergency_attempt() {
         "before observation",
         "after observation",
     ] {
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let mut spec = captured(dispatch, &["silent", "30000"]);
         faults(&mut spec).panic_at = Some(at);
@@ -552,7 +552,7 @@ fn running_and_final_drain_consumer_panics_never_replay_or_repeat_process_proof(
     let _fixture = fixture_guard();
     for drain in [false, true] {
         reset_process_seams();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let mut spec = if drain {
             captured(dispatch, &["merged"])
@@ -588,7 +588,7 @@ fn running_and_final_drain_consumer_panics_never_replay_or_repeat_process_proof(
 #[test]
 fn secondary_process_cleanup_panic_quarantines_both_actual_owners_until_explicit_release() {
     let _fixture = fixture_guard();
-    let registry = WindowsOwnershipRegistry::new();
+    let registry = WindowsOwnershipRegistry::fixture();
     let dispatch = fresh_dispatch();
     let mut spec = captured(dispatch, &["silent", "30000"]);
     let gate = Arc::new(AtomicBool::new(true));
@@ -609,26 +609,45 @@ fn secondary_process_cleanup_panic_quarantines_both_actual_owners_until_explicit
     assert!(!report.phase.releases_barrier());
     assert!(handle_is_open(saved.job as HANDLE) && handle_is_open(saved.process as HANDLE));
     assert_eq!(test_seams::global_close_attempts(), 3);
-    assert!(ReaderLease::recover_deposit().is_none());
+    assert_eq!(
+        registry.resources()[0].owner,
+        crate::exec::custody::ResourceState::Quarantined
+    );
     let abandoned = registry.abandon(report.custody_id).unwrap();
     assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
     assert_eq!(abandoned.attempts, report.attempts);
     assert!(test_seams::handle_was_closed(saved.job as HANDLE));
-    // Abandonment is the only transition permitting the private 1c fallback.
-    let mut reader = ReaderLease::recover_deposit().unwrap();
+    let row = &registry.resources()[0];
+    assert!(row.charged && row.report.resources_not_reclaimed);
+    assert!(matches!(
+        row.owner,
+        crate::exec::custody::ResourceState::Retained {
+            panicked: false,
+            ..
+        }
+    ));
+    let mut reader = registry
+        .registry
+        .take_fixture_lease(report.custody_id)
+        .unwrap()
+        .reader
+        .unwrap();
     assert!(!reader.io_settled());
     assert!(reader.pending_event().is_some());
     gate.store(false, Ordering::SeqCst);
     assert!(reader.cancel_and_reap(Instant::now() + Duration::from_secs(1)));
     reader.dispose();
     assert!(!reader.residual());
-    assert!(ReaderLease::recover_deposit().is_none());
+    assert!(registry
+        .registry
+        .take_fixture_lease(report.custody_id)
+        .is_none());
 }
 
 #[test]
 fn secondary_cancel_panic_keeps_original_payload_and_pending_storage() {
     let _fixture = fixture_guard();
-    let registry = WindowsOwnershipRegistry::new();
+    let registry = WindowsOwnershipRegistry::fixture();
     let dispatch = fresh_dispatch();
     let mut spec = captured(dispatch, &["silent", "30000"]);
     let f = faults(&mut spec);
@@ -644,10 +663,27 @@ fn secondary_cancel_panic_keeps_original_payload_and_pending_storage() {
     assert_eq!(report.phase, CustodyPhase::Failed);
     assert_eq!(report.attempts, 1);
     assert_eq!(test_seams::global_close_attempts(), 5);
-    assert!(ReaderLease::recover_deposit().is_none());
+    assert_eq!(
+        registry.resources()[0].owner,
+        crate::exec::custody::ResourceState::Quarantined
+    );
     let before = query_calls();
     assert_eq!(registry.abandon(report.custody_id).unwrap().attempts, 1);
-    let mut reader = ReaderLease::recover_deposit().unwrap();
+    let row = &registry.resources()[0];
+    assert!(row.charged && row.report.resources_not_reclaimed);
+    assert!(matches!(
+        row.owner,
+        crate::exec::custody::ResourceState::Retained {
+            panicked: false,
+            ..
+        }
+    ));
+    let mut reader = registry
+        .registry
+        .take_fixture_lease(report.custody_id)
+        .unwrap()
+        .reader
+        .unwrap();
     assert!(reader.pending_event().is_some());
     assert!(reader.cancel_and_reap(Instant::now() + Duration::from_secs(1)));
     reader.dispose();
@@ -658,7 +694,7 @@ fn secondary_cancel_panic_keeps_original_payload_and_pending_storage() {
 #[test]
 fn lost_leader_does_not_consume_independent_reader_or_retry_lost_identity() {
     let _fixture = fixture_guard();
-    let registry = WindowsOwnershipRegistry::new();
+    let registry = WindowsOwnershipRegistry::fixture();
     let dispatch = fresh_dispatch();
     let (mut published, writer) = external_writer(&registry, dispatch);
     let lease = published.lease.as_mut().unwrap();
@@ -701,7 +737,7 @@ fn lost_leader_does_not_consume_independent_reader_or_retry_lost_identity() {
 fn combined_turn_drain_cap_and_cap_plus_one_count_only_observed_tail() {
     let _fixture = fixture_guard();
     for excess in [0, 1] {
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let (mut published, writer) = external_writer(&registry, dispatch);
         let lease = published.lease.as_mut().unwrap();
@@ -750,7 +786,7 @@ fn combined_turn_drain_cap_and_cap_plus_one_count_only_observed_tail() {
 #[test]
 fn one_short_outer_cutoff_bounds_both_outstanding_components() {
     let _fixture = fixture_guard();
-    let registry = WindowsOwnershipRegistry::new();
+    let registry = WindowsOwnershipRegistry::fixture();
     let dispatch = fresh_dispatch();
     let (mut published, writer) = external_writer(&registry, dispatch);
     let lease = published.lease.as_mut().unwrap();
@@ -786,7 +822,7 @@ fn one_short_outer_cutoff_bounds_both_outstanding_components() {
 fn lost_disposal_identity_cannot_be_reported_as_a_successful_close() {
     let _fixture = fixture_guard();
     for event in [true, false] {
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let (mut published, writer) = external_writer(&registry, dispatch);
         writer.close().unwrap();
@@ -842,7 +878,7 @@ fn lost_disposal_identity_cannot_be_reported_as_a_successful_close() {
 #[test]
 fn confirmed_create_failure_retains_unproved_reader_setup_disposal() {
     let _fixture = fixture_guard();
-    let registry = WindowsOwnershipRegistry::new();
+    let registry = WindowsOwnershipRegistry::fixture();
     let dispatch = fresh_dispatch();
     let mut io = captured(dispatch, &["merged"]).stdio.take().unwrap();
     io.prepare_output().unwrap();
@@ -867,7 +903,7 @@ fn confirmed_create_failure_retains_unproved_reader_setup_disposal() {
 #[test]
 fn real_leader_signal_beats_cancel_and_expiry_with_a_pending_read() {
     let _fixture = fixture_guard();
-    let registry = WindowsOwnershipRegistry::new();
+    let registry = WindowsOwnershipRegistry::fixture();
     let dispatch = fresh_dispatch();
     let (mut published, writer) = external_writer(&registry, dispatch);
     let lease = published.lease.as_mut().unwrap();

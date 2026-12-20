@@ -26,6 +26,22 @@ fn pair() -> ReaderLease {
     lease
 }
 
+fn register_reader(
+    lease: &mut ReaderLease,
+) -> (
+    super::super::WindowsOwnershipRegistry,
+    super::super::PreCreationOwnership,
+) {
+    use crate::exec::{DispatchId, ExecControl, ExecutionId};
+    let registry = super::super::WindowsOwnershipRegistry::with_capacity(1);
+    let pre = registry
+        .reserve_pre_creation(DispatchId::mint(), ExecutionId(1), ExecControl::new())
+        .unwrap();
+    lease.attach(&pre.reservation);
+    pre.reservation.mark_post_fork();
+    (registry, pre)
+}
+
 fn addresses(lease: &mut ReaderLease) -> (usize, usize) {
     let storage = &lease.reader().storage;
     (storage.operation as usize, storage.bytes as usize)
@@ -240,13 +256,20 @@ fn native_protected_close_revalidates_and_unwind_deposits_actual_owner() {
     ));
     assert!(lease.residual());
     assert_eq!(test_seams::close_attempts(), 3);
+    let (registry, pre) = register_reader(&mut lease);
+    let id = pre.custody_id();
     let panic = catch_unwind(AssertUnwindSafe(move || {
         let _owner = lease;
         panic!("caller lost");
     }))
     .unwrap_err();
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"caller lost"));
-    let mut recovered = ReaderLease::recover_deposit().unwrap();
+    let mut recovered = registry
+        .registry
+        .take_quarantined_fixture(id)
+        .unwrap()
+        .reader
+        .unwrap();
     assert_eq!(addresses(&mut recovered), original);
     assert_eq!(raw(&recovered.reader().ends.server), Some(server));
     checked(unsafe { SetHandleInformation(server, protect, 0) }).unwrap();
@@ -635,8 +658,15 @@ fn injected_cancel_failure_withheld_through_budget_deposit_then_native_recovery(
         lease.turn(limit(), || false, |_| unreachable!()),
         Turn::Stopped
     );
+    let (registry, pre) = register_reader(&mut lease);
+    let id = pre.custody_id();
     drop(lease);
-    let mut lease = ReaderLease::recover_deposit().unwrap();
+    let mut lease = registry
+        .registry
+        .take_quarantined_fixture(id)
+        .unwrap()
+        .reader
+        .unwrap();
     assert_eq!(addresses(&mut lease), original);
     assert_eq!(lease.pending_event(), Some(event));
     assert_eq!(raw(&lease.reader().ends.server), server);

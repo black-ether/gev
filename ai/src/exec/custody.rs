@@ -665,6 +665,7 @@ enum ReclaimMsg<B: CustodyBackend> {
 }
 
 struct RegistryInner<B: CustodyBackend> {
+    anchored: bool,
     backend: B,
     capacity: usize,
     next_id: AtomicU64,
@@ -894,10 +895,20 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
         CustodyRegistry::with_backend_capacity(backend, CUSTODY_REGISTRY_CAPACITY)
     }
 
+    /// One durable Windows registry is the process lifetime root. The
+    /// anchor preserves owners and lookup without pinning an idle worker.
+    #[cfg(windows)]
+    pub(crate) fn anchored(backend: B) -> Self {
+        let mut registry = Self::new_with_backend(backend);
+        Arc::get_mut(&mut registry.inner).unwrap().anchored = true;
+        registry
+    }
+
     /// Construct a registry with an explicit backend and capacity.
     pub fn with_backend_capacity(backend: B, capacity: usize) -> CustodyRegistry<B> {
         CustodyRegistry {
             inner: Arc::new(RegistryInner {
+                anchored: false,
                 backend,
                 capacity: capacity.max(1),
                 next_id: AtomicU64::new(1),
@@ -1086,6 +1097,21 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
         rows
     }
 
+    #[cfg(all(test, windows))]
+    pub(crate) fn take_quarantined_fixture(&self, id: CustodyId) -> Option<B::Lease> {
+        self.inner.take_quarantine(id)?.take()
+    }
+
+    /// Test fixtures alone can examine real native owners. Return the
+    /// owner outside the lock for explicit fixture cleanup after evidence.
+    #[cfg(all(test, windows))]
+    pub(crate) fn take_fixture_lease(&self, id: CustodyId) -> Option<B::Lease> {
+        let mut retained = self.inner.terminal_retained.lock().unwrap();
+        let pos = retained.iter().position(|r| r.id == id)?;
+        retained.swap_remove(pos).lease.take()
+    }
+
+    #[cfg(windows)]
     pub(crate) fn capacity(&self) -> usize {
         self.inner.capacity
     }
@@ -1409,12 +1435,10 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
                             s.leader_exit_known = leader_exit_known;
                             s.control = None;
                             s.abandon_requested = false;
-                            if s.last_error.is_none() {
-                                s.last_error = Some(
-                                    "custody settlement interrupted by unwind; lease quarantined, not reclaimed"
-                                        .to_string(),
-                                );
-                            }
+                            s.live_members = observation.live_members.or(s.live_members);
+                            let reason = observation.last_error.unwrap_or_else(||
+                                "custody settlement interrupted by unwind; lease quarantined, not reclaimed".to_owned());
+                            s.last_error = Some(merge_error(s.last_error.take(), reason));
                             if let Some(disarm) = disarm_panic {
                                 s.last_error =
                                     Some(merge_error(s.last_error.take(), disarm));
@@ -1479,12 +1503,14 @@ impl<B: CustodyBackend> CustodyReservation<B> {
     /// dispatch lookup are retained; no lease is invented or closed, and
     /// explicit recorded abandonment remains the only path that releases
     /// the barrier.
+    #[cfg(windows)]
     pub(crate) fn note_unknown_acquisition(&self) {
         let mut s = self.shared.lock();
         s.acquisition_unknown = true;
         s.last_error = Some("process acquisition outcome unknown during unwind".to_owned());
     }
 
+    #[cfg(windows)]
     pub(crate) fn fail_unwound_without_lease(self, error: &str) {
         self.settled.set(true);
         let mut s = self.shared.lock();
@@ -1856,7 +1882,22 @@ pub(crate) struct CustodyDeposit<B: CustodyBackend> {
     shared: EntryShared,
 }
 
+impl<B: CustodyBackend> Clone for CustodyDeposit<B> {
+    fn clone(&self) -> Self {
+        Self {
+            registry: self.registry.clone(),
+            id: self.id,
+            shared: self.shared.clone(),
+        }
+    }
+}
+
 impl<B: CustodyBackend> CustodyDeposit<B> {
+    #[cfg(windows)]
+    pub(crate) fn id(&self) -> CustodyId {
+        self.id
+    }
+
     pub(crate) fn on_owned_drop(&self, lease: B::Lease) {
         self.registry.finish_unwound(self.id, &self.shared, lease);
     }
@@ -2086,6 +2127,15 @@ fn reclaimer_main<B: CustodyBackend>(
         }
         // Exit only when no external registry handle remains and no
         // pending/quarantined or barrier-holding entry needs owning.
+        if core.anchored && pending.is_empty() && Arc::strong_count(&core) == 2 {
+            // Serialize with startup. A racing facade either prevents
+            // exit or sees the vacant sender and starts a new worker.
+            let mut tx = core.reclaimer_tx.lock().unwrap_or_else(|e| e.into_inner());
+            if Arc::strong_count(&core) == 2 {
+                *tx = None;
+                break 'run;
+            }
+        }
         if Arc::strong_count(&core) <= 1 {
             let has_quarantine = !core
                 .quarantine

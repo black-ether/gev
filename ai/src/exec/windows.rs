@@ -62,8 +62,8 @@
 //!   surrounding supervisor catches the unwind for emergency cleanup.
 //!
 //! [`WindowsBackend::attempt`] runs the same bounded process/job termination
-//! and reader settlement proof as the supervisor. Full registered custody
-//! and resource stability remain SE2b.1e.
+//! and reader settlement proof as the supervisor. The registered owner remains charged
+//! through terminal disposal, including any retained native resources.
 
 mod combined;
 mod reader;
@@ -1238,6 +1238,7 @@ pub(crate) struct WindowsChildStdio {
 }
 
 impl WindowsChildStdio {
+    #[cfg(test)]
     pub(crate) fn new(stdin: OwnedHandle, stdout: OwnedHandle) -> WindowsChildStdio {
         WindowsChildStdio {
             stdin,
@@ -1247,11 +1248,12 @@ impl WindowsChildStdio {
     }
 
     /// Caller supplies the read end of stdin with its writer already closed.
+    #[cfg(test)]
     pub(crate) fn capture(stdin: OwnedHandle) -> Self {
         Self {
             stdin,
             stdout: None,
-            reader: Some(ReaderLease::new()),
+            reader: Some(ReaderLease::fixture()),
         }
     }
 
@@ -1403,6 +1405,49 @@ impl<'a> PrelaunchSetup<'a> {
         );
     }
 
+    /// Only test fixtures can inject external endpoints. Real setup
+    /// acquires both pipe ends inside the admitted guard. Use the spare
+    /// output slot for the stdin writer until EOF is established, so
+    /// even interrupted closure has a prearranged residual owner.
+    fn prepare_stdio(&mut self) -> Result<(), String> {
+        let reservation = &self.admission.as_ref().expect("admitted setup").reservation;
+        if self.stdio.is_none() {
+            let reader = ReaderLease::registered(reservation);
+            let mut input = ptr::null_mut();
+            let mut writer = ptr::null_mut();
+            // SAFETY: distinct writable slots, default non-inheritable handles.
+            if unsafe {
+                windows_sys::Win32::System::Pipes::CreatePipe(
+                    &mut input,
+                    &mut writer,
+                    ptr::null(),
+                    0,
+                )
+            } == 0
+            {
+                return Err(format!("stdin pipe creation failed: {}", unsafe {
+                    GetLastError()
+                }));
+            }
+            *self.stdio = Some(WindowsChildStdio {
+                stdin: OwnedHandle::from_successful_output(input),
+                stdout: Some(OwnedHandle::from_successful_output(writer)),
+                reader: Some(reader),
+            });
+            let io = self.stdio.as_mut().unwrap();
+            let closed = close_optional_owned(&mut io.stdout);
+            if closed != HandleCloseOutcome::Closed {
+                return Err(format!("stdin writer disposal failed: {closed:?}"));
+            }
+        }
+        let stdio = self.stdio.as_mut().unwrap();
+        #[cfg(test)]
+        if let Some(reader) = &mut stdio.reader {
+            reader.attach(reservation);
+        }
+        stdio.prepare_output()
+    }
+
     fn job_raw(&self) -> Option<HANDLE> {
         self.job.as_ref().and_then(OwnedHandle::raw)
     }
@@ -1494,7 +1539,8 @@ impl<'a> PrelaunchSetup<'a> {
             let reason = reason
                 .unwrap_or_else(|| "prelaunch setup cleanup left unresolved resources".to_string());
             let custody_id = self.admission.take().map(|admission| {
-                let lease = self.take_residual_lease().expect("residual setup");
+                let mut lease = self.take_residual_lease().expect("residual setup");
+                lease.last_error = Some(reason.clone());
                 admission.deposit_setup_residual(lease)
             });
             self.finished = true;
@@ -1817,10 +1863,8 @@ impl WindowsLease {
     fn close_terminal(&mut self, transition: TerminalTransition) -> Result<(), String> {
         let process = self.close_process_handles(transition);
         if let Some(reader) = &mut self.reader {
-            // No cancel, wait or new attempt in a terminal hook. If recorded
-            // abandonment leaves an outstanding operation, the existing 1c
-            // deposit retains the pinned allocation, server and event. Never
-            // split a lease with process residuals (the core retains it).
+            // No cancel, wait or new attempt here. On abandonment the
+            // backend returns the unresolved reader in the same lease.
             if reader.io_settled() {
                 reader.dispose();
                 if reader.residual() {
@@ -1914,7 +1958,7 @@ impl WindowsLease {
     /// Observe already-established lease facts without initiating cleanup.
     fn observe(&self) -> BackendObservation {
         let lost = self.ownership_lost || self.disposal_loss().is_some();
-        if !lost && self.process_settled && !self.has_reader_resources() {
+        if !lost && self.process_settled && !self.has_residual_ownership() {
             return BackendObservation {
                 state: BackendObservedState::Reclaimed,
                 leader_exit_known: true,
@@ -1964,9 +2008,12 @@ impl CustodyBackend for WindowsBackend {
         lease.observe()
     }
 
-    fn disarm_drop(&self, _lease: &mut WindowsLease) {
-        // WindowsLease's destructor is already inert; there is no hidden
-        // cleanup to disarm.
+    fn disarm_drop(&self, lease: &mut WindowsLease) {
+        // The core now owns the whole lease through LeaseOwner. Break
+        // the emergency reader link before quarantine or queue delivery.
+        if let Some(reader) = &mut lease.reader {
+            reader.disarm();
+        }
     }
 
     fn release_reclaimed(&self, lease: &mut WindowsLease) {
@@ -1979,6 +2026,12 @@ impl CustodyBackend for WindowsBackend {
         if let Err(reason) = lease.close_terminal(TerminalTransition::OwnershipLost) {
             panic!("Windows terminal disposal incomplete: {reason}");
         }
+    }
+
+    fn abandoned_residual(&self, lease: &WindowsLease) -> Option<&'static str> {
+        lease
+            .has_reader_resources()
+            .then_some("reader completion unknown, pinned operation and endpoints retained")
     }
 
     fn dispose_abandoned(&self, lease: &mut WindowsLease) {
@@ -1996,19 +2049,45 @@ impl CustodyBackend for WindowsBackend {
 /// ownership.
 pub(crate) struct WindowsOwnershipRegistry {
     registry: CustodyRegistry<WindowsBackend>,
+    #[cfg(test)]
+    isolated_fixture: bool,
 }
 
 impl WindowsOwnershipRegistry {
+    /// Production facades share the actual bounded registry. Recreating
+    /// a facade cannot reset a charge, lose dispatch lookup or bypass
+    /// shutdown. The process anchor owns no additional resource pool.
     pub(crate) fn new() -> WindowsOwnershipRegistry {
+        static CORE: std::sync::OnceLock<CustodyRegistry<WindowsBackend>> =
+            std::sync::OnceLock::new();
         WindowsOwnershipRegistry {
-            registry: CustodyRegistry::new_with_backend(WindowsBackend),
+            registry: CORE
+                .get_or_init(|| CustodyRegistry::anchored(WindowsBackend))
+                .clone(),
+            #[cfg(test)]
+            isolated_fixture: false,
         }
     }
 
-    pub(crate) fn with_capacity(capacity: usize) -> WindowsOwnershipRegistry {
-        WindowsOwnershipRegistry {
+    #[cfg(test)]
+    fn fixture() -> Self {
+        Self::with_capacity(super::custody::CUSTODY_REGISTRY_CAPACITY)
+    }
+
+    #[cfg(test)]
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
             registry: CustodyRegistry::with_backend_capacity(WindowsBackend, capacity),
+            isolated_fixture: true,
         }
+    }
+
+    pub(crate) fn resources(&self) -> Vec<super::custody::ResourceStatus> {
+        self.registry.resources()
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.registry.capacity()
     }
 
     /// Reserve registry capacity and reclaimer availability before any
@@ -2060,6 +2139,9 @@ impl WindowsOwnershipRegistry {
 #[cfg(test)]
 impl Drop for WindowsOwnershipRegistry {
     fn drop(&mut self) {
+        if !self.isolated_fixture {
+            return;
+        }
         // Test-only fixture teardown: a failed fixture must not leave a
         // detached reclaimer retaining quarantine or barrier-held entries.
         // Explicit recorded abandonment is the ordinary accountable release;
@@ -2218,7 +2300,7 @@ struct ConfirmedFailureRollback {
 /// output fields or running hidden destructive cleanup.
 struct AcquisitionGuard {
     reservation: Option<CustodyReservation<WindowsBackend>>,
-    deposit: Option<CustodyDeposit<WindowsBackend>>,
+    deposit: CustodyDeposit<WindowsBackend>,
     lease: Option<WindowsLease>,
     state: AcquisitionState,
 }
@@ -2231,7 +2313,7 @@ impl AcquisitionGuard {
     ) -> AcquisitionGuard {
         AcquisitionGuard {
             reservation: Some(reservation),
-            deposit: Some(deposit),
+            deposit,
             lease: Some(lease),
             state: AcquisitionState::NotAttempted,
         }
@@ -2256,7 +2338,6 @@ impl AcquisitionGuard {
             if let Some(reservation) = self.reservation.take() {
                 reservation.cancel_no_spawn();
             }
-            let _ = self.deposit.take();
             self.state = AcquisitionState::Published;
             return ConfirmedFailureRollback {
                 cleanup_error: None,
@@ -2294,7 +2375,6 @@ impl AcquisitionGuard {
         if let Some(reservation) = self.reservation.take() {
             reservation.cancel_no_spawn();
         }
-        let _ = self.deposit.take();
         self.state = AcquisitionState::Published;
         ConfirmedFailureRollback {
             cleanup_error: None,
@@ -2319,7 +2399,7 @@ impl AcquisitionGuard {
         self.state = AcquisitionState::Published;
         PublishedProcess {
             lease: self.lease.take(),
-            deposit: self.deposit.take(),
+            deposit: self.deposit.clone(),
             reservation: self.reservation.take(),
         }
     }
@@ -2328,10 +2408,7 @@ impl AcquisitionGuard {
     fn deposit_residual(&mut self, lease: WindowsLease) {
         // on_owned_drop installs the shared LeaseOwner before any backend
         // hook. Do not move the sole lease into a catch_unwind closure.
-        self.deposit
-            .as_ref()
-            .expect("armed custody deposit")
-            .on_owned_drop(lease);
+        self.deposit.on_owned_drop(lease);
     }
 
     /// Confirm the complete pre-arm/no-spawn disposal and settlement while
@@ -2350,6 +2427,11 @@ impl AcquisitionGuard {
             Err(_) => self.lease.is_some(),
         };
         if residual {
+            if attempted_unknown {
+                if let Some(reservation) = &self.reservation {
+                    reservation.note_unknown_acquisition();
+                }
+            }
             if let Some(lease) = self.lease.take() {
                 if let Some(reservation) = self.reservation.as_ref() {
                     reservation.mark_post_fork();
@@ -2367,12 +2449,10 @@ impl AcquisitionGuard {
                      API output fields not interpreted and no handle ownership recorded",
                 );
             }
-            let _ = self.deposit.take();
         } else {
             if let Some(reservation) = self.reservation.take() {
                 reservation.cancel_no_spawn();
             }
-            let _ = self.deposit.take();
         }
         self.state = AcquisitionState::Published;
     }
@@ -2393,7 +2473,6 @@ impl AcquisitionGuard {
         }));
         if matches!(protected, Ok(true)) {
             if let Some(lease) = self.lease.take() {
-                let _ = self.deposit.take();
                 if let Some(reservation) = self.reservation.take() {
                     let _ = reservation.settle(lease, None, None);
                 } else {
@@ -2533,7 +2612,7 @@ impl ArmedProcessOutputSlot {
 /// cleanup or closing handles.
 pub(crate) struct PublishedProcess {
     lease: Option<WindowsLease>,
-    deposit: Option<CustodyDeposit<WindowsBackend>>,
+    deposit: CustodyDeposit<WindowsBackend>,
     reservation: Option<CustodyReservation<WindowsBackend>>,
 }
 
@@ -2556,14 +2635,12 @@ impl PublishedProcess {
         live_members: Option<usize>,
     ) -> Option<CustodyId> {
         let lease = self.lease.take();
-        drop(self.deposit.take());
         let reservation = self.reservation.take();
         match (lease, reservation) {
             (Some(lease), Some(reservation)) => reservation.settle(lease, last_error, live_members),
             (Some(lease), None) => {
-                // No accountable reservation: never run destructive cleanup.
-                std::mem::forget(lease);
-                None
+                self.deposit.on_owned_drop(lease);
+                Some(self.deposit.id())
             }
             (None, Some(reservation)) => {
                 let id = reservation.id();
@@ -2583,14 +2660,7 @@ impl PublishedProcess {
         let Some(lease) = self.lease.take() else {
             return;
         };
-        match self.deposit.take() {
-            Some(deposit) => deposit.on_owned_drop(lease),
-            None => {
-                // No arranged deposit owner: retain rather than close or run
-                // any hidden destructive destructor.
-                std::mem::forget(lease);
-            }
-        }
+        self.deposit.on_owned_drop(lease);
     }
 }
 
@@ -2606,7 +2676,7 @@ impl Drop for PublishedProcess {
 ///
 /// The caller supplies already prepared absolute executable/cwd paths, a
 /// mutable NUL-terminated UTF-16 command line, a double-NUL-terminated UTF-16
-/// environment block and one-shot standard handles. No shell encoding.
+/// environment block. Native standard handles are prepared after admission.
 pub(crate) struct WindowsProcessSpec {
     pub execution_id: ExecutionId,
     pub application: PathBuf,
@@ -2615,9 +2685,9 @@ pub(crate) struct WindowsProcessSpec {
     pub environment_block: Vec<u16>,
     pub timeout: Duration,
     pub timeout_clamped: bool,
-    /// One-shot caller slot. Retain across errors and unwind until empty or
-    /// explicitly disposed. Only admitted setup may transfer into custody.
-    pub stdio: Option<WindowsChildStdio>,
+    /// Only component tests supply their own independently owned endpoints.
+    #[cfg(test)]
+    stdio: Option<WindowsChildStdio>,
 }
 
 /// Result of one supervised process together with the truthful state/proof
@@ -3724,7 +3794,7 @@ pub(crate) fn execute_process(
     )
 }
 
-/// Capture is selected by WindowsChildStdio::capture. No consumer or secret
+/// Capture uses the admitted private pipe. No consumer or secret
 /// reference is ever transferred to custody.
 pub(crate) fn execute_with_output(
     registry: &WindowsOwnershipRegistry,
@@ -3738,20 +3808,27 @@ pub(crate) fn execute_with_output(
     let started = Instant::now();
     // A residual is disposal-only. Never put interrupted or ambiguous
     // handles back into the inheritance list on accidental spec reuse.
-    assert!(
-        spec.stdio
-            .as_ref()
-            .is_some_and(|io| io.stdin.close_state == HandleCloseState::Open
-                && io.stdin_raw().is_some()
-                && match (&io.stdout, &io.reader) {
-                    (Some(writer), None) =>
-                        writer.close_state == HandleCloseState::Open && writer.raw().is_some(),
-                    (None, Some(reader)) => !reader.residual() && reader.io_settled(),
-                    _ => false,
-                }),
-        "execution requires fresh child stdio"
-    );
-    let mut setup = PrelaunchSetup::new(&mut spec.stdio);
+    #[cfg(test)]
+    if spec.stdio.is_some() {
+        assert!(
+            spec.stdio
+                .as_ref()
+                .is_some_and(|io| io.stdin.close_state == HandleCloseState::Open
+                    && io.stdin_raw().is_some()
+                    && match (&io.stdout, &io.reader) {
+                        (Some(writer), None) =>
+                            writer.close_state == HandleCloseState::Open && writer.raw().is_some(),
+                        (None, Some(reader)) => !reader.residual() && reader.io_settled(),
+                        _ => false,
+                    }),
+            "execution requires fresh child stdio"
+        );
+    }
+    #[cfg(test)]
+    let stdio = &mut spec.stdio;
+    #[cfg(not(test))]
+    let stdio = &mut None;
+    let mut setup = PrelaunchSetup::new(stdio);
     let execution_id = spec.execution_id;
     let timeout_clamped = spec.timeout_clamped;
     let timeout = spec.timeout;
@@ -3867,7 +3944,7 @@ pub(crate) fn execute_with_output(
         );
     }
     let mut capture = Capture::new(limits, secrets, sink);
-    if let Err(reason) = setup.stdio.as_mut().unwrap().prepare_output() {
+    if let Err(reason) = setup.prepare_stdio() {
         return finish_prelaunch_run(
             &mut setup, execution_id, timeout_clamped, started, ExecOutcome::SpawnFailed(reason),
         );
@@ -4073,6 +4150,7 @@ pub(crate) fn execute_with_output(
 #[cfg(test)]
 mod tests {
     mod joint;
+    mod registered;
 
     use super::super::CustodyPhase;
     use super::*;
@@ -4257,7 +4335,7 @@ mod tests {
     fn reservation_rollback_when_no_resource_acquired() {
         let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let execution = ExecutionId(1);
         let pre = registry
@@ -4280,7 +4358,7 @@ mod tests {
     fn explicit_acquisition_failure_ignores_undefined_outputs_and_rolls_back() {
         let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let pre = registry
             .reserve_pre_creation(dispatch, ExecutionId(2), ExecControl::new())
@@ -4315,7 +4393,7 @@ mod tests {
     fn panic_before_arming_rolls_back_without_fabricating_ownership() {
         let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let pre = registry
             .reserve_pre_creation(dispatch, ExecutionId(3), ExecControl::new())
@@ -4338,7 +4416,7 @@ mod tests {
     fn panic_after_arming_before_acquisition_rolls_back_without_fabricating_ownership() {
         let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let pre = registry
             .reserve_pre_creation(dispatch, ExecutionId(4), ExecControl::new())
@@ -4364,7 +4442,7 @@ mod tests {
     fn unknown_acquisition_outcome_retains_entry_without_adopting_outputs() {
         let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let pre = registry
             .reserve_pre_creation(dispatch, ExecutionId(5), ExecControl::new())
@@ -4385,6 +4463,12 @@ mod tests {
         let report = registry
             .status_for_dispatch(dispatch)
             .expect("dispatch lookup must survive unknown acquisition unwind");
+        let row = &registry.resources()[0];
+        assert!(row.acquisition_unknown && row.charged);
+        assert_eq!(
+            row.owner,
+            crate::exec::custody::ResourceState::UnknownAcquisition
+        );
         assert_eq!(report.custody_id, id);
         assert_eq!(report.phase, CustodyPhase::Failed);
         let error = report
@@ -4421,7 +4505,7 @@ mod tests {
     fn panic_after_confirmed_acquisition_success_retains_handles_in_quarantine() {
         let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let pre = registry
             .reserve_pre_creation(dispatch, ExecutionId(6), ExecControl::new())
@@ -4470,7 +4554,7 @@ mod tests {
     fn panic_after_publication_deposits_accountable_lease_without_closing() {
         let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let pre = registry
             .reserve_pre_creation(dispatch, ExecutionId(7), ExecControl::new())
@@ -4522,7 +4606,7 @@ mod tests {
     fn recorded_abandonment_disposes_quarantined_handles_exactly_once() {
         let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let pre = registry
             .reserve_pre_creation(dispatch, ExecutionId(8), ExecControl::new())
@@ -4588,7 +4672,7 @@ mod tests {
     fn simulated_acquisition_success_preserves_accountable_ownership() {
         let _fixture = fixture_guard();
         test_seams::reset_close_attempts();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let pre = registry
             .reserve_pre_creation(dispatch, ExecutionId(9), ExecControl::new())
@@ -4958,7 +5042,7 @@ fn main() {
     // Separate process competing for the first connection. Use the accepted
     // registered supervisor and its own independent stdio for the witness.
     pub(super) fn with_pipe_client(name: &str, check: impl FnOnce(u32)) {
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("foreign-pipe-client");
         let (stdin, input) = create_pipe_pair();
@@ -4986,7 +5070,7 @@ fn main() {
     // The helper writes less than one pipe buffer. Finish process-only
     // supervision before starting any reads.
     pub(super) fn run_pipe_writer(lease: &mut reader::ReaderLease, excluded: HANDLE) {
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("named-writer");
         let trigger = dir.join("trigger");
@@ -5352,7 +5436,7 @@ fn main() {
         for (mode, expected_closes) in cases {
             test_seams::reset_operation_counters();
             test_seams::reset_close_attempts();
-            let registry = WindowsOwnershipRegistry::new();
+            let registry = WindowsOwnershipRegistry::fixture();
             let dispatch = fresh_dispatch();
             let control = ExecControl::new();
             let dir = temp_dir(&format!("prelaunch-{mode}"));
@@ -5433,7 +5517,7 @@ fn main() {
     fn prelaunch_panic_before_arming_closes_setup_and_rolls_back() {
         let _fixture = fixture_guard();
         let exe = helper_exe();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let dir = temp_dir("prelaunch-panic");
         let (stdin_read, stdin_write) = create_pipe_pair();
@@ -5536,7 +5620,7 @@ fn main() {
         test_seams::arm_capture_spawn();
         test_seams::arm_panic_after_acquisition_success();
         test_seams::arm_job_query_failure(5, usize::MAX);
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let dir = temp_dir("confirmed-panic-unresolved");
         let marker = dir.join("ran");
@@ -5593,7 +5677,7 @@ fn main() {
         test_seams::arm_capture_spawn();
         test_seams::arm_cleanup_panic("original publication cleanup panic");
         test_seams::arm_cleanup_panic("secondary emergency cleanup panic");
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let dir = temp_dir("publication-panic");
         let exe = helper_exe();
@@ -5667,7 +5751,7 @@ fn main() {
             test_seams::arm_capture_spawn();
             test_seams::arm_panic_after_acquisition_success();
             test_seams::arm_cleanup_panic("secondary confirmed acquisition cleanup panic");
-            let registry = WindowsOwnershipRegistry::new();
+            let registry = WindowsOwnershipRegistry::fixture();
             let dispatch = fresh_dispatch();
             let dir = temp_dir("isolated-confirmed-panic");
             let marker = dir.join("ran");
@@ -5724,7 +5808,7 @@ fn main() {
             test_seams::arm_capture_spawn();
             test_seams::arm_cleanup_panic("original isolated publication panic");
             test_seams::arm_cleanup_panic("secondary isolated emergency panic");
-            let registry = WindowsOwnershipRegistry::new();
+            let registry = WindowsOwnershipRegistry::fixture();
             let dispatch = fresh_dispatch();
             let dir = temp_dir("isolated-publication-panic");
             let mut spec = make_spec(
@@ -5759,7 +5843,7 @@ fn main() {
     #[test]
     fn protected_supplied_stdio_close_failure_blocks_completion_and_reclamation() {
         let _fixture = fixture_guard();
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("protected-stdio");
         let exe = helper_exe();
@@ -5801,7 +5885,7 @@ fn main() {
         let _fixture = fixture_guard();
         test_seams::arm_capture_spawn();
         test_seams::arm_pre_resume_barrier();
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("protected-job");
         let exe = helper_exe();
@@ -5845,7 +5929,7 @@ fn main() {
         let _fixture = fixture_guard();
         test_seams::arm_capture_spawn();
         test_seams::arm_pre_resume_barrier();
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("recovery-no-ret");
         let exe = helper_exe();
@@ -5902,7 +5986,7 @@ fn main() {
     #[test]
     fn panic_immediately_before_native_close_retains_actual_lease_ownership() {
         let _fixture = fixture_guard();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let mut published = suspended_process_for_test(
             &registry,
             fresh_dispatch(),
@@ -5982,7 +6066,7 @@ fn main() {
     #[test]
     fn early_exit_setup_close_failure_does_not_report_complete() {
         let _fixture = fixture_guard();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let control = ExecControl::new();
         control.cancel();
@@ -6015,7 +6099,7 @@ fn main() {
     #[test]
     fn native_creation_failure_with_protected_setup_retains_custody_and_fails_cleanup() {
         let _fixture = fixture_guard();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let dir = temp_dir("creation-close-failure");
         let exe = helper_exe();
@@ -6057,7 +6141,7 @@ fn main() {
     fn normal_process_exit_is_reclaimed_with_complete_cleanup() {
         let _fixture = fixture_guard();
         reset_process_seams();
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("normal-exit");
         let exe = helper_exe();
@@ -6087,7 +6171,7 @@ fn main() {
         let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_capture_spawn();
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("leader-descendant");
         let leader_pid_file = dir.join("leader.pid");
@@ -6146,7 +6230,7 @@ fn main() {
         let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_capture_spawn();
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("cancellation");
         let marker = dir.join("ran");
@@ -6191,7 +6275,7 @@ fn main() {
         let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_capture_spawn();
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("timeout");
         let pid_file = dir.join("pid");
@@ -6234,7 +6318,7 @@ fn main() {
         let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_capture_spawn();
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("nested-job");
         let leader_pid_file = dir.join("leader.pid");
@@ -6316,7 +6400,7 @@ fn main() {
         // already charged makes CreateProcessW refuse creation with 1816.
         let assigned = unsafe { AssignProcessToJobObject(job.raw().expect("job raw"), current) };
         assert_ne!(assigned, 0, "assign current process to restrictive job");
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("restrictive-parent");
         let marker = dir.join("ran");
@@ -6372,7 +6456,7 @@ fn main() {
         let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_assignment_failure(1816);
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("assignment-failure");
         let marker = dir.join("ran");
@@ -6410,7 +6494,7 @@ fn main() {
         let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_cancel_at(test_seams::STAGE_AFTER_CREATION);
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("cancel-after-create");
         let marker = dir.join("ran");
@@ -6452,7 +6536,7 @@ fn main() {
         ] {
             reset_process_seams();
             test_seams::arm_cancel_at(stage);
-            let registry = Arc::new(WindowsOwnershipRegistry::new());
+            let registry = Arc::new(WindowsOwnershipRegistry::fixture());
             let dispatch = fresh_dispatch();
             let dir = temp_dir("cancel-pre-resume");
             let marker = dir.join("ran");
@@ -6493,7 +6577,7 @@ fn main() {
         // and private job.
         reset_process_seams();
         test_seams::arm_assignment_unknown();
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("ambiguous-assignment");
         let marker = dir.join("ran");
@@ -6533,7 +6617,7 @@ fn main() {
         ] {
             reset_process_seams();
             test_seams::arm_forced_resume(raw, last_error);
-            let registry = Arc::new(WindowsOwnershipRegistry::new());
+            let registry = Arc::new(WindowsOwnershipRegistry::fixture());
             let dispatch = fresh_dispatch();
             let dir = temp_dir("ambiguous-resume");
             let marker = dir.join("ran");
@@ -6588,7 +6672,7 @@ fn main() {
         let cases = [("259", 259i32), ("3735928559", 0xdead_beef_u32 as i32)];
         for (arg, expected) in cases {
             reset_process_seams();
-            let registry = Arc::new(WindowsOwnershipRegistry::new());
+            let registry = Arc::new(WindowsOwnershipRegistry::fixture());
             let dispatch = fresh_dispatch();
             let dir = temp_dir("exit-bits");
             let exe = helper_exe();
@@ -6613,7 +6697,7 @@ fn main() {
         let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_capture_spawn();
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("inheritance");
         let ready = dir.join("ready");
@@ -6716,7 +6800,7 @@ fn main() {
         let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_capture_spawn();
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("external-kill");
         let leader_pid_file = dir.join("leader.pid");
@@ -6764,7 +6848,7 @@ fn main() {
         let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_capture_spawn();
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("query-failure");
         let leader_pid_file = dir.join("leader.pid");
@@ -6812,7 +6896,7 @@ fn main() {
     #[test]
     fn missing_or_empty_published_lease_cannot_release_dispatch_without_proof() {
         let _fixture = fixture_guard();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         for missing in [true, false] {
             let dispatch = fresh_dispatch();
             let pre = registry
@@ -6827,7 +6911,7 @@ fn main() {
             let published = PublishedProcess {
                 lease: (!missing).then_some(pre.lease),
                 reservation: Some(pre.reservation),
-                deposit: Some(pre.deposit),
+                deposit: pre.deposit,
             };
             assert_eq!(published.settle(None, None), Some(id));
             let report = wait_for_phase(&registry, dispatch, CustodyPhase::Failed);
@@ -6841,7 +6925,7 @@ fn main() {
     #[test]
     fn cached_settlement_observation_never_starts_an_attempt() {
         let _fixture = fixture_guard();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let mut pre = registry
             .reserve_pre_creation(dispatch, ExecutionId(1), ExecControl::new())
@@ -6875,7 +6959,7 @@ fn main() {
     fn unassigned_leader_needs_independent_signal_and_exit_code() {
         let _fixture = fixture_guard();
         for live in [true, false] {
-            let registry = WindowsOwnershipRegistry::new();
+            let registry = WindowsOwnershipRegistry::fixture();
             let dispatch = fresh_dispatch();
             test_seams::arm_assignment_failure(5);
             test_seams::DENY_TERMINATE.store(live, Ordering::SeqCst);
@@ -6905,7 +6989,7 @@ fn main() {
     #[test]
     fn lost_job_still_uses_unassigned_exact_leader_once() {
         let _fixture = fixture_guard();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         test_seams::arm_capture_spawn();
         test_seams::arm_cancel_at(test_seams::STAGE_AFTER_CREATION);
@@ -6933,7 +7017,7 @@ fn main() {
     #[test]
     fn persistent_accounting_failure_paces_and_counts_authorized_final_attempt() {
         let _fixture = fixture_guard();
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         test_seams::arm_job_query_failure(5, usize::MAX);
         let (rx, worker) = spawn_supervisor(
@@ -6970,7 +7054,7 @@ fn main() {
         reset_process_seams();
         test_seams::arm_capture_spawn();
         test_seams::arm_job_query_failure(ERROR_INVALID_HANDLE, usize::MAX);
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("ownership-loss");
         let marker = dir.join("ran");
@@ -7041,7 +7125,7 @@ fn main() {
         reset_process_seams();
         test_seams::arm_capture_spawn();
         test_seams::arm_panic_after_acquisition_success();
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("panic-acquisition");
         let marker = dir.join("ran");
@@ -7115,7 +7199,7 @@ fn main() {
         reset_process_seams();
         test_seams::arm_capture_spawn();
         test_seams::arm_job_query_failure(5, usize::MAX);
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("unresolved-custody");
         let marker = dir.join("ran");
@@ -7196,7 +7280,7 @@ fn main() {
         let _fixture = fixture_guard();
         reset_process_seams();
         test_seams::arm_capture_spawn();
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("exactly-once");
         let exe = helper_exe();
@@ -7273,7 +7357,7 @@ fn main() {
     #[test]
     fn admission_refusal_returns_caller_owned_setup_residual() {
         let _fixture = fixture_guard();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let dir = temp_dir("admission-refusal-residual");
         let exe = helper_exe();
@@ -7338,7 +7422,7 @@ fn main() {
     #[test]
     fn setup_failure_after_reservation_deposits_residual_custody() {
         let _fixture = fixture_guard();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let dir = temp_dir("setup-reservation-residual");
         let exe = helper_exe();
@@ -7394,7 +7478,7 @@ fn main() {
     fn setup_panics_keep_actual_owners_on_both_sides_of_admission() {
         let _fixture = fixture_guard();
         for (admitted, secondary) in [(false, false), (false, true), (true, false)] {
-            let registry = WindowsOwnershipRegistry::new();
+            let registry = WindowsOwnershipRegistry::fixture();
             let dispatch = fresh_dispatch();
             let io = test_child_stdio();
             let a = io.stdin_raw().unwrap();
@@ -7449,7 +7533,7 @@ fn main() {
     #[test]
     fn job_configuration_failure_with_rejected_disposal_retains_job() {
         let _fixture = fixture_guard();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let dir = temp_dir("job-config-residual");
         let exe = helper_exe();
@@ -7491,7 +7575,7 @@ fn main() {
     #[test]
     fn prearm_panic_with_disposal_panic_preserves_original_and_residuals() {
         let _fixture = fixture_guard();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let dir = temp_dir("prearm-double");
         let exe = helper_exe();
@@ -7539,7 +7623,7 @@ fn main() {
     #[test]
     fn native_creation_failure_with_disposal_panic_retains_residual() {
         let _fixture = fixture_guard();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         let dir = temp_dir("creation-disposal-panic");
         let exe = helper_exe();
@@ -7591,7 +7675,7 @@ fn main() {
                 test_seams::arm_cleanup_panic("original published panic");
             }
             test_seams::arm_panic_on_captured_process_close();
-            let registry = WindowsOwnershipRegistry::new();
+            let registry = WindowsOwnershipRegistry::fixture();
             let dispatch = fresh_dispatch();
             let dir = temp_dir(if confirmed {
                 "emergency-confirmed"
@@ -7734,7 +7818,7 @@ fn main() {
     #[test]
     fn reclaimer_startup_accounting_and_spawn_failure_rollback() {
         let _fixture = fixture_guard();
-        let registry = WindowsOwnershipRegistry::new();
+        let registry = WindowsOwnershipRegistry::fixture();
         let dispatch = fresh_dispatch();
         super::super::custody::test_seams::FAIL_RECLAIMER_START.store(true, Ordering::SeqCst);
         let refused = registry.reserve_pre_creation(
@@ -7765,7 +7849,7 @@ fn main() {
     #[test]
     fn fixture_teardown_cancels_and_joins_active_supervisors() {
         let fixture = fixture_guard();
-        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
         let dispatch = fresh_dispatch();
         let dir = temp_dir("fixture-teardown");
         let marker = dir.join("ran");
