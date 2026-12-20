@@ -2,7 +2,7 @@
 
 - Agent: Pi
 - Started: 2026-12-20 16:36:24 +0800
-- Completed: pending closing commit
+- Completed: 2026-12-20 16:59:41 +0800
 
 ## Report
 
@@ -19,8 +19,10 @@
     `9f5356d`, and accepted shared custody implementation
     `aa942bac220763c241094c499c28b3982f082285`.
   - Branch: `feat/se2b1b-windows-process-supervision`.
-  - Implementation revision: pending commit (recorded in the documentation
-    closeout commit together with the exact archive path).
+  - Implementation revision:
+    `5dcec3b2755f68b5213d1aacbe39a4e30086f7ec` (`feat: add SE2b.1b
+    Windows process supervision`). The archive closeout commit is
+    documentation-only after this implementation revision.
 - What changed:
   - `ai/src/exec/windows.rs`: extended the SE2b.1a ownership foundation with
     native process specification/validation, private Job Object creation
@@ -426,9 +428,9 @@ Stop after process supervision is implemented and verified.
 - [x] Handle inheritance constraints and reverse-inheritance host gate preserved.
 - [x] Cover all 16 native Windows test scenarios and verify descendant membership/liveness.
 - [x] Run required native Windows verification, git diff --check, and Unix regressions if shared custody changes.
-- [ ] Archive task record with required deliverables, commit, and push unmerged.
+- [x] Archive task record with required deliverables, commit, and push unmerged.
 
 ## Log
 
 - 2026-12-20 16:36:24 +0800: Created task record before any repository inspection or implementation.
-- 2026-12-20 16:59 +0800: Verified baseline ancestry and created branch; implemented native process supervision and tests; native Windows verification passed (33 windows, 20 custody, 435 lib, 44 se1_shell, all-targets check, diff check); task record finalized for implementation commit.
+- 2026-12-20 16:59 +0800: Verified baseline ancestry and created branch; implemented native process supervision and tests; native Windows verification passed (33 windows, 20 custody, 435 lib, 44 se1_shell, all-targets check, diff check); implementation committed as `5dcec3b2755f68b5213d1aacbe39a4e30086f7ec`; archiving task record and pushing unmerged.
