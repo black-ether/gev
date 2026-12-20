@@ -1,13 +1,13 @@
 # SE2b.1d combined Windows supervision
 
-**Partly done.** A passed. B recovery, panic and disposal work and the final regression cycle remain.
+**Partly done.** Checkpoints A and B passed focused verification. Final regression, archive and push remain.
 
 Agent Codex. Started 2026-12-20 23:18:42 +08:00.
 
 Baseline `2f05b3678d0bbf4c2ee596f25ff91851a1ae5277` on shell-execution. Confirmed 1b de517d7, 1c 916962b and closeout d5f382a are ancestors. Working on `feat/se2b1d-windows-combined-supervision`.
 
 - [x] A. Combine Windows acquisition, observation and bounded capture
-- [ ] B. Verify independent Windows settlement, recovery and panic safety
+- [x] B. Verify independent Windows settlement, recovery and panic safety
 - [ ] Run final regressions and archive SE2b.1d verification
 
 ## Ownership transitions established before editing
@@ -23,7 +23,9 @@ Baseline `2f05b3678d0bbf4c2ee596f25ff91851a1ae5277` on shell-execution. Confirme
 
 ## Checkpoint evidence
 
-A passed 98/98 Windows tests under the archived 1c watchdog, including 27 accepted reader tests. Combined runs exercised merged writes, EOF stdin, exact exit 259, deferred observation through final drain, 48 blocks, silent exit, continuous-output cancellation and timeout. Controlled cases covered concurrent observations, pre-release cancellation, assignment failure and read observation error. Release AI test binary baseline 11,225,600 bytes.
+A `b788f83e8871c1cdbbea0fca9d0297b3dcae12e4` passed 98/98 Windows tests under the archived 1c watchdog, including 27 accepted reader tests. Combined runs exercised merged writes, EOF stdin, exact exit 259, deferred observation through final drain, 48 blocks, silent exit, continuous-output cancellation and timeout. Controlled cases covered concurrent observations, pre-release cancellation, assignment failure and read observation error. Release AI test binary baseline 11,225,600 bytes.
+
+B passed 114/114 Windows tests. Reproduced and fixed the retained parent writer after leader loss and false Reclaimed after Job Object disposal identity loss. Tests verify joint ownership during unwind, reader-only and process-only recovery, real pending I/O after process proof, accounting and exact outer cutoffs. The implementation is Windows-only. Full regression remains pending.
 
 ## Original prompt
 

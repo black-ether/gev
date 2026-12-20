@@ -296,7 +296,7 @@ fn write(lease: &mut ReaderLease, data: &[u8]) {
     write_to(raw(&lease.reader().ends.writer).unwrap(), data);
 }
 
-fn write_to(writer: HANDLE, data: &[u8]) {
+pub(in crate::exec::windows) fn write_to(writer: HANDLE, data: &[u8]) {
     use windows_sys::Win32::Storage::FileSystem::WriteFile;
     let mut n = 0;
     checked(unsafe {

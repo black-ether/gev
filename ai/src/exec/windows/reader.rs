@@ -367,6 +367,13 @@ impl ReaderLease {
         self.0.as_ref().unwrap().ends.live()
     }
 
+    pub(super) fn disposal_lost(&self) -> bool {
+        let d = self.disposal();
+        [d.writer, d.server, d.event]
+            .into_iter()
+            .any(|outcome| matches!(outcome, Some(HandleCloseOutcome::IdentityLost { .. })))
+    }
+
     pub(super) fn disposal(&self) -> Disposal {
         self.0.as_ref().unwrap().disposal
     }
@@ -481,9 +488,11 @@ impl Evidence {
 pub(super) struct Faults {
     pub hold_until_drain: bool,
     pub panic_at: Option<&'static str>,
-    panic_cancel: bool,
-    cancel_result: Option<Cancellation>,
-    hide_result: bool,
+    pub panic_cancel: bool,
+    pub cancel_result: Option<Cancellation>,
+    pub hide_result: bool,
+    pub gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub observations: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     pub query_error: Option<u32>,
     wait_error: Option<u32>,
     // Complete without entering the kernel, only from idle.
@@ -555,6 +564,17 @@ impl Reader {
         #[cfg(test)]
         {
             self.faults.hook("before observation");
+            if let Some(counter) = &self.faults.observations {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            if self
+                .faults
+                .gate
+                .as_ref()
+                .is_some_and(|gate| gate.load(std::sync::atomic::Ordering::SeqCst))
+            {
+                return;
+            }
             if self.faults.hide_result || (self.faults.hold_until_drain && !self.draining) {
                 return;
             }
@@ -755,6 +775,27 @@ impl ReaderLease {
         self.reader().work(None, &mut stop, &mut consume)
     }
 
+    #[cfg(test)]
+    pub(super) fn identities(&self) -> (HANDLE, HANDLE, usize, usize) {
+        let r = self.0.as_ref().unwrap();
+        (
+            raw(&r.ends.server).unwrap(),
+            raw(&r.ends.event).unwrap(),
+            r.storage.operation as usize,
+            r.storage.bytes as usize,
+        )
+    }
+
+    pub(super) fn stop_after_panic(&mut self) {
+        let e = &mut self.reader().evidence;
+        e.capture_failed = true;
+        e.stop.get_or_insert(Stop::ReadError);
+    }
+
+    pub(super) fn wait_failed(&mut self, code: u32) {
+        self.reader().evidence.fail(code);
+    }
+
     pub(super) fn wait_event(&self) -> Option<HANDLE> {
         self.pending_event()
             .filter(|_| !self.0.as_ref().unwrap().signalled)
@@ -771,9 +812,7 @@ impl ReaderLease {
         match catch_unwind(AssertUnwindSafe(|| work(self.reader()))) {
             Ok(value) => value,
             Err(original) => {
-                let r = self.reader();
-                r.evidence.capture_failed = true;
-                r.evidence.stop.get_or_insert(Stop::ReadError);
+                self.stop_after_panic();
                 if let Err(secondary) =
                     catch_unwind(AssertUnwindSafe(|| self.cancel_and_reap(outer)))
                 {
@@ -895,4 +934,4 @@ impl Reader {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

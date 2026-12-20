@@ -136,10 +136,11 @@ pub(super) fn supervise_running_leader(
                 return terminal(lease, process, winner);
             }
             if reader.evidence().capture_failed {
-                return TerminalCause::Uncertain(format!(
-                    "output capture failed (Win32 error {:?})",
-                    reader.take_diagnostic()
-                ));
+                let reason = match reader.take_diagnostic() {
+                    Some(code) => format!("output capture failed (Win32 error {code})"),
+                    None => "output capture failed".into(),
+                };
+                return TerminalCause::Uncertain(reason);
             }
             if turn == Turn::Yield {
                 continue;
@@ -166,6 +167,7 @@ pub(super) fn supervise_running_leader(
                 value if value == WAIT_OBJECT_0 + 1 => lease.reader.as_mut().unwrap().note_signal(),
                 _ => {
                     let code = unsafe { GetLastError() };
+                    lease.reader.as_mut().unwrap().wait_failed(code);
                     // A joint wait failure doesn't identify a lost process.
                     // The process cleanup path checks that identity separately.
                     return TerminalCause::Uncertain(format!(
@@ -198,7 +200,10 @@ pub(super) fn finish_reader(
         reader.drain_owned(outer, |bytes| capture.push(bytes));
     }
     if !reader.io_settled() {
-        reader.cancel_and_reap(outer);
+        let until = *lease
+            .reap_cutoff
+            .get_or_insert_with(|| outer.min(Instant::now() + reader::REAP_BOUND));
+        reader.cancel_and_reap(until);
     }
     reader.dispose();
     let reason = if !reader.io_settled() {
