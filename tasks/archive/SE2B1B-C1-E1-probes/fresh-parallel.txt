@@ -1,0 +1,234 @@
+
+running 48 tests
+test exec::windows::tests::ambiguous_assignment_and_resume_outcomes_retain_truthful_classification ... ok
+test exec::windows::tests::assignment_failure_with_intact_suspension_never_resumes_and_reclaims ... ok
+test exec::windows::tests::cancellation_after_assignment_and_at_final_pre_resume_boundary_prevents_resume ... ok
+test exec::windows::tests::exactly_once_disposal_closes_only_once ... ok
+test exec::windows::tests::confirmed_acquisition_unresolved_panic_deposits_actual_residual ... ok
+test exec::windows::tests::disposal_recovery_after_process_proof_does_not_repeat_termination ... ok
+test exec::windows::tests::early_exit_setup_close_failure_does_not_report_complete ... ok
+test exec::windows::tests::cancellation_after_creation_before_assignment_prevents_assignment_and_resume ... ok
+test exec::windows::tests::explicit_acquisition_failure_ignores_undefined_outputs_and_rolls_back ... ok
+test exec::windows::tests::explicit_cancellation_observes_running_leader_and_reclaims_job ... ok
+test exec::windows::tests::external_leader_termination_is_natural_exit_and_cleans_descendant ... ok
+test exec::windows::tests::genuine_ownership_loss_stops_job_operations_and_is_not_retargeted ... ok
+test exec::windows::tests::invalid_handle_sentinels_are_rejected_per_acquisition_api ... ok
+test exec::windows::tests::native_creation_failure_with_protected_setup_retains_custody_and_fails_cleanup ... ok
+test exec::windows::tests::native_exit_code_bits_include_259_and_high_bit ... ok
+test exec::windows::tests::nested_job_member_is_terminated_by_owned_outer_job ... ok
+test exec::windows::tests::normal_leader_exit_terminates_surviving_descendant_and_proves_empty_job ... ok
+test exec::windows::tests::normal_process_exit_is_reclaimed_with_complete_cleanup ... ok
+test exec::windows::tests::ownership_transfer_moves_resource_owner_without_copy ... ok
+test exec::windows::tests::panic_after_arming_before_acquisition_rolls_back_without_fabricating_ownership ... ok
+test exec::windows::tests::panic_after_confirmed_acquisition_emergency_cleanup_settles_suspended_process ... ok
+test exec::windows::tests::panic_after_confirmed_acquisition_success_retains_handles_in_quarantine ... ok
+test exec::windows::tests::panic_after_publication_deposits_accountable_lease_without_closing ... ok
+test exec::windows::tests::panic_before_arming_rolls_back_without_fabricating_ownership ... ok
+test exec::windows::tests::panic_cleanup_helper_body ... ok
+test exec::windows::tests::panic_immediately_before_native_close_retains_actual_lease_ownership ... ok
+test exec::windows::tests::post_publication_cleanup_panic_preserves_original_payload_and_lease ... ok
+test exec::windows::tests::prelaunch_early_exits_close_supplied_standard_handles_exactly_once ... ok
+test exec::windows::tests::prelaunch_panic_before_arming_closes_setup_and_rolls_back ... ok
+test exec::windows::tests::prelaunch_setup_ownership_transfers_once_into_armed_lease ... ok
+test exec::windows::tests::protected_handle_close_rejection_retains_then_recovers_after_identity_check ... ok
+test exec::windows::tests::protected_job_close_failure_blocks_reclamation_and_retains_actual_handle ... ok
+test exec::windows::tests::protected_supplied_stdio_close_failure_blocks_completion_and_reclamation ... ok
+test exec::windows::tests::recorded_abandonment_disposes_quarantined_handles_exactly_once ... ok
+test exec::windows::tests::reservation_rollback_when_no_resource_acquired ... ok
+test exec::windows::tests::restricted_inheritance_lists_only_two_child_handles_and_closes_parent_copies ... ok
+test exec::windows::tests::restrictive_parent_helper_body ... ok
+test exec::windows::tests::parallel_fixture_isolation_serializes_interacting_fixtures ... ok
+
+running 1 test
+test exec::windows::tests::restrictive_parent_helper_body ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 449 filtered out; finished in 0.71s
+
+test exec::windows::tests::restrictive_parent_job_refuses_creation_in_isolated_process ... ok
+test exec::windows::tests::safely_settled_resources_are_disposed_exactly_once ... ok
+
+running 1 test
+
+thread 'exec::windows::tests::panic_cleanup_helper_body' (2976) panicked at src\exec\windows.rs:279:13:
+ownership test seam: panic after confirmed acquisition success before publication
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'exec::windows::tests::panic_cleanup_helper_body' (2976) panicked at src\exec\windows.rs:444:13:
+secondary confirmed acquisition cleanup panic
+
+thread 'exec::windows::tests::panic_cleanup_helper_body' (2976) panicked at src\exec\windows.rs:444:13:
+original isolated publication panic
+
+thread 'exec::windows::tests::panic_cleanup_helper_body' (2976) panicked at src\exec\windows.rs:444:13:
+secondary isolated emergency panic
+test exec::windows::tests::panic_cleanup_helper_body ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 449 filtered out; finished in 0.77s
+
+test exec::windows::tests::secondary_cleanup_panic_does_not_abort_isolated_process ... ok
+test exec::windows::tests::simulated_acquisition_success_preserves_accountable_ownership ... ok
+test exec::windows::tests::timeout_is_bounded_and_terminates_owned_job ... ok
+test exec::windows::tests::transient_query_failure_does_not_suppress_job_termination_and_rechecks_proof ... ok
+test exec::windows::tests::unknown_acquisition_outcome_retains_entry_without_adopting_outputs ... ok
+test exec::windows::tests::unresolved_process_custody_is_retained_then_proven_by_reclaimer ... ok
+test exec::windows::tests::unresolved_resource_owner_drop_is_non_destructive ... ok
+test exec::windows::tests::valid_disposable_handle_acquisition_and_release ... ok
+
+test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 402 filtered out; finished in 5.12s
+
+
+running 48 tests
+test exec::windows::tests::ambiguous_assignment_and_resume_outcomes_retain_truthful_classification ... ok
+test exec::windows::tests::cancellation_after_assignment_and_at_final_pre_resume_boundary_prevents_resume ... ok
+test exec::windows::tests::confirmed_acquisition_unresolved_panic_deposits_actual_residual ... ok
+test exec::windows::tests::cancellation_after_creation_before_assignment_prevents_assignment_and_resume ... ok
+test exec::windows::tests::exactly_once_disposal_closes_only_once ... ok
+test exec::windows::tests::disposal_recovery_after_process_proof_does_not_repeat_termination ... ok
+test exec::windows::tests::early_exit_setup_close_failure_does_not_report_complete ... ok
+test exec::windows::tests::assignment_failure_with_intact_suspension_never_resumes_and_reclaims ... ok
+test exec::windows::tests::explicit_acquisition_failure_ignores_undefined_outputs_and_rolls_back ... ok
+test exec::windows::tests::explicit_cancellation_observes_running_leader_and_reclaims_job ... ok
+test exec::windows::tests::external_leader_termination_is_natural_exit_and_cleans_descendant ... ok
+test exec::windows::tests::genuine_ownership_loss_stops_job_operations_and_is_not_retargeted ... ok
+test exec::windows::tests::invalid_handle_sentinels_are_rejected_per_acquisition_api ... ok
+test exec::windows::tests::native_creation_failure_with_protected_setup_retains_custody_and_fails_cleanup ... ok
+test exec::windows::tests::native_exit_code_bits_include_259_and_high_bit ... ok
+test exec::windows::tests::nested_job_member_is_terminated_by_owned_outer_job ... ok
+test exec::windows::tests::normal_leader_exit_terminates_surviving_descendant_and_proves_empty_job ... ok
+test exec::windows::tests::normal_process_exit_is_reclaimed_with_complete_cleanup ... ok
+test exec::windows::tests::ownership_transfer_moves_resource_owner_without_copy ... ok
+test exec::windows::tests::panic_after_arming_before_acquisition_rolls_back_without_fabricating_ownership ... ok
+test exec::windows::tests::panic_after_confirmed_acquisition_emergency_cleanup_settles_suspended_process ... ok
+test exec::windows::tests::panic_after_confirmed_acquisition_success_retains_handles_in_quarantine ... ok
+test exec::windows::tests::panic_after_publication_deposits_accountable_lease_without_closing ... ok
+test exec::windows::tests::panic_before_arming_rolls_back_without_fabricating_ownership ... ok
+test exec::windows::tests::panic_cleanup_helper_body ... ok
+test exec::windows::tests::panic_immediately_before_native_close_retains_actual_lease_ownership ... ok
+test exec::windows::tests::post_publication_cleanup_panic_preserves_original_payload_and_lease ... ok
+test exec::windows::tests::prelaunch_early_exits_close_supplied_standard_handles_exactly_once ... ok
+test exec::windows::tests::prelaunch_panic_before_arming_closes_setup_and_rolls_back ... ok
+test exec::windows::tests::prelaunch_setup_ownership_transfers_once_into_armed_lease ... ok
+test exec::windows::tests::protected_handle_close_rejection_retains_then_recovers_after_identity_check ... ok
+test exec::windows::tests::protected_job_close_failure_blocks_reclamation_and_retains_actual_handle ... ok
+test exec::windows::tests::protected_supplied_stdio_close_failure_blocks_completion_and_reclamation ... ok
+test exec::windows::tests::recorded_abandonment_disposes_quarantined_handles_exactly_once ... ok
+test exec::windows::tests::reservation_rollback_when_no_resource_acquired ... ok
+test exec::windows::tests::restricted_inheritance_lists_only_two_child_handles_and_closes_parent_copies ... ok
+test exec::windows::tests::restrictive_parent_helper_body ... ok
+test exec::windows::tests::parallel_fixture_isolation_serializes_interacting_fixtures ... ok
+
+running 1 test
+test exec::windows::tests::restrictive_parent_helper_body ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 449 filtered out; finished in 0.71s
+
+test exec::windows::tests::restrictive_parent_job_refuses_creation_in_isolated_process ... ok
+test exec::windows::tests::safely_settled_resources_are_disposed_exactly_once ... ok
+
+running 1 test
+
+thread 'exec::windows::tests::panic_cleanup_helper_body' (29724) panicked at src\exec\windows.rs:279:13:
+ownership test seam: panic after confirmed acquisition success before publication
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'exec::windows::tests::panic_cleanup_helper_body' (29724) panicked at src\exec\windows.rs:444:13:
+secondary confirmed acquisition cleanup panic
+
+thread 'exec::windows::tests::panic_cleanup_helper_body' (29724) panicked at src\exec\windows.rs:444:13:
+original isolated publication panic
+
+thread 'exec::windows::tests::panic_cleanup_helper_body' (29724) panicked at src\exec\windows.rs:444:13:
+secondary isolated emergency panic
+test exec::windows::tests::panic_cleanup_helper_body ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 449 filtered out; finished in 0.76s
+
+test exec::windows::tests::secondary_cleanup_panic_does_not_abort_isolated_process ... ok
+test exec::windows::tests::simulated_acquisition_success_preserves_accountable_ownership ... ok
+test exec::windows::tests::timeout_is_bounded_and_terminates_owned_job ... ok
+test exec::windows::tests::transient_query_failure_does_not_suppress_job_termination_and_rechecks_proof ... ok
+test exec::windows::tests::unknown_acquisition_outcome_retains_entry_without_adopting_outputs ... ok
+test exec::windows::tests::unresolved_process_custody_is_retained_then_proven_by_reclaimer ... ok
+test exec::windows::tests::unresolved_resource_owner_drop_is_non_destructive ... ok
+test exec::windows::tests::valid_disposable_handle_acquisition_and_release ... ok
+
+test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 402 filtered out; finished in 5.30s
+
+
+running 48 tests
+test exec::windows::tests::ambiguous_assignment_and_resume_outcomes_retain_truthful_classification ... ok
+test exec::windows::tests::cancellation_after_creation_before_assignment_prevents_assignment_and_resume ... ok
+test exec::windows::tests::cancellation_after_assignment_and_at_final_pre_resume_boundary_prevents_resume ... ok
+test exec::windows::tests::assignment_failure_with_intact_suspension_never_resumes_and_reclaims ... ok
+test exec::windows::tests::confirmed_acquisition_unresolved_panic_deposits_actual_residual ... ok
+test exec::windows::tests::disposal_recovery_after_process_proof_does_not_repeat_termination ... ok
+test exec::windows::tests::early_exit_setup_close_failure_does_not_report_complete ... ok
+test exec::windows::tests::exactly_once_disposal_closes_only_once ... ok
+test exec::windows::tests::explicit_acquisition_failure_ignores_undefined_outputs_and_rolls_back ... ok
+test exec::windows::tests::explicit_cancellation_observes_running_leader_and_reclaims_job ... ok
+test exec::windows::tests::external_leader_termination_is_natural_exit_and_cleans_descendant ... ok
+test exec::windows::tests::genuine_ownership_loss_stops_job_operations_and_is_not_retargeted ... ok
+test exec::windows::tests::invalid_handle_sentinels_are_rejected_per_acquisition_api ... ok
+test exec::windows::tests::native_creation_failure_with_protected_setup_retains_custody_and_fails_cleanup ... ok
+test exec::windows::tests::native_exit_code_bits_include_259_and_high_bit ... ok
+test exec::windows::tests::nested_job_member_is_terminated_by_owned_outer_job ... ok
+test exec::windows::tests::normal_leader_exit_terminates_surviving_descendant_and_proves_empty_job ... ok
+test exec::windows::tests::normal_process_exit_is_reclaimed_with_complete_cleanup ... ok
+test exec::windows::tests::ownership_transfer_moves_resource_owner_without_copy ... ok
+test exec::windows::tests::panic_after_arming_before_acquisition_rolls_back_without_fabricating_ownership ... ok
+test exec::windows::tests::panic_after_confirmed_acquisition_emergency_cleanup_settles_suspended_process ... ok
+test exec::windows::tests::panic_after_confirmed_acquisition_success_retains_handles_in_quarantine ... ok
+test exec::windows::tests::panic_after_publication_deposits_accountable_lease_without_closing ... ok
+test exec::windows::tests::panic_before_arming_rolls_back_without_fabricating_ownership ... ok
+test exec::windows::tests::panic_cleanup_helper_body ... ok
+test exec::windows::tests::panic_immediately_before_native_close_retains_actual_lease_ownership ... ok
+test exec::windows::tests::post_publication_cleanup_panic_preserves_original_payload_and_lease ... ok
+test exec::windows::tests::prelaunch_early_exits_close_supplied_standard_handles_exactly_once ... ok
+test exec::windows::tests::prelaunch_panic_before_arming_closes_setup_and_rolls_back ... ok
+test exec::windows::tests::prelaunch_setup_ownership_transfers_once_into_armed_lease ... ok
+test exec::windows::tests::protected_handle_close_rejection_retains_then_recovers_after_identity_check ... ok
+test exec::windows::tests::protected_job_close_failure_blocks_reclamation_and_retains_actual_handle ... ok
+test exec::windows::tests::protected_supplied_stdio_close_failure_blocks_completion_and_reclamation ... ok
+test exec::windows::tests::recorded_abandonment_disposes_quarantined_handles_exactly_once ... ok
+test exec::windows::tests::reservation_rollback_when_no_resource_acquired ... ok
+test exec::windows::tests::restricted_inheritance_lists_only_two_child_handles_and_closes_parent_copies ... ok
+test exec::windows::tests::restrictive_parent_helper_body ... ok
+test exec::windows::tests::parallel_fixture_isolation_serializes_interacting_fixtures ... ok
+
+running 1 test
+test exec::windows::tests::restrictive_parent_helper_body ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 449 filtered out; finished in 0.79s
+
+test exec::windows::tests::restrictive_parent_job_refuses_creation_in_isolated_process ... ok
+test exec::windows::tests::safely_settled_resources_are_disposed_exactly_once ... ok
+
+running 1 test
+
+thread 'exec::windows::tests::panic_cleanup_helper_body' (31396) panicked at src\exec\windows.rs:279:13:
+ownership test seam: panic after confirmed acquisition success before publication
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'exec::windows::tests::panic_cleanup_helper_body' (31396) panicked at src\exec\windows.rs:444:13:
+secondary confirmed acquisition cleanup panic
+
+thread 'exec::windows::tests::panic_cleanup_helper_body' (31396) panicked at src\exec\windows.rs:444:13:
+original isolated publication panic
+
+thread 'exec::windows::tests::panic_cleanup_helper_body' (31396) panicked at src\exec\windows.rs:444:13:
+secondary isolated emergency panic
+test exec::windows::tests::panic_cleanup_helper_body ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 449 filtered out; finished in 0.77s
+
+test exec::windows::tests::secondary_cleanup_panic_does_not_abort_isolated_process ... ok
+test exec::windows::tests::simulated_acquisition_success_preserves_accountable_ownership ... ok
+test exec::windows::tests::timeout_is_bounded_and_terminates_owned_job ... ok
+test exec::windows::tests::transient_query_failure_does_not_suppress_job_termination_and_rechecks_proof ... ok
+test exec::windows::tests::unknown_acquisition_outcome_retains_entry_without_adopting_outputs ... ok
+test exec::windows::tests::unresolved_process_custody_is_retained_then_proven_by_reclaimer ... ok
+test exec::windows::tests::unresolved_resource_owner_drop_is_non_destructive ... ok
+test exec::windows::tests::valid_disposable_handle_acquisition_and_release ... ok
+
+test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 402 filtered out; finished in 5.27s
+

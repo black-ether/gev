@@ -1,0 +1,355 @@
+E1 injected no_code
+
+running 1 test
+C1 job kill leader_signaled=false active=Some(0)
+E1 withheld exit code SpawnFailed("job assignment failed (Win32 error 5); process was never resumed") leader_signal=true cleanup=Complete phase=Reclaimed
+test exec::windows::tests::e1::no_code ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 467 filtered out; finished in 0.02s
+
+E1 exit 0
+E1 injected no_kill
+
+running 1 test
+C1 job kill leader_signaled=false active=Some(0)
+C1 job kill leader_signaled=false active=Some(0)
+E1 withheld terminate Failed(CleanupFailure { reason: "process termination failed (Win32 error 5)", phase: Unresolved, leader_exit_known: false, live_members: Some(0), attempts: 1, resources_not_reclaimed: true }) process_live=true job_active=Ok(0)
+test exec::windows::tests::e1::no_kill ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 467 filtered out; finished in 0.52s
+
+E1 exit 0
+E1 injected terminal_panic
+
+running 1 test
+
+thread 'exec::windows::tests::e1::terminal_panic' (30768) panicked at src\exec\windows.rs:637:70:
+E1 panic before CloseHandle
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+E1 release panic=true exact handle open=true retained in lease=true job still owned=true
+test exec::windows::tests::e1::terminal_panic ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 467 filtered out; finished in 0.02s
+
+E1 exit 0
+E1 injected published_panic
+
+running 1 test
+
+thread 'exec::windows::tests::e1::published_panic' (26204) panicked at src\exec\windows.rs:2255:79:
+E1 second panic
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'exec::windows::tests::e1::published_panic' (26204) panicked at src\exec\windows.rs:2255:79:
+E1 second panic
+E1 published panic=true phase=Failed process and job retained=true attempts=0
+test exec::windows::tests::e1::published_panic ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 467 filtered out; finished in 0.02s
+
+E1 exit 0
+E1 injected double_panic
+
+running 1 test
+
+thread 'exec::windows::tests::e1::double_panic' (10064) panicked at src\exec\windows.rs:279:13:
+ownership test seam: panic after confirmed acquisition success before publication
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'exec::windows::tests::e1::double_panic' (10064) panicked at src\exec\windows.rs:2255:79:
+E1 second panic
+E1 survived=true status=Some(CustodyReport { custody_id: CustodyId(1), execution_id: ExecutionId(7), dispatch_id: DispatchId(1), phase: Failed, leader_exit_known: false, live_members: None, attempts: 0, age: 11.2565ms, last_error: Some("custody settlement interrupted by unwind; lease quarantined, not reclaimed"), resources_not_reclaimed: false })
+test exec::windows::tests::e1::double_panic ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 467 filtered out; finished in 0.01s
+
+E1 exit 0
+E1 injected emergency_close
+
+running 1 test
+
+thread 'exec::windows::tests::e1::emergency_close' (31728) panicked at src\exec\windows.rs:279:13:
+ownership test seam: panic after confirmed acquisition success before publication
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'exec::windows::tests::e1::emergency_close' (31728) panicked at src\exec\windows.rs:635:140:
+secondary process close
+C1 confirmed=true caught="ownership test seam: panic after confirmed acquisition success before publication" phase=Failed process=true job=true signal=true kills=(1, 0)
+C1 explicit abandon=Some(CustodyReport { custody_id: CustodyId(1), execution_id: ExecutionId(7), dispatch_id: DispatchId(1), phase: Abandoned, leader_exit_known: false, live_members: None, attempts: 0, age: 12.516ms, last_error: Some("custody settlement interrupted by unwind; lease retained"), resources_not_reclaimed: true }) process=true job=true kills=(1, 0)
+
+thread 'exec::windows::tests::e1::emergency_close' (31728) panicked at src\exec\windows.rs:444:13:
+original published panic
+
+thread 'exec::windows::tests::e1::emergency_close' (31728) panicked at src\exec\windows.rs:635:140:
+secondary process close
+C1 confirmed=false caught="secondary process close" phase=Failed process=true job=true signal=true kills=(0, 0)
+
+thread 'exec::windows::tests::e1::emergency_close' (31728) panicked at src\exec\windows.rs:1501:13:
+Windows terminal disposal incomplete: terminal leader process handle disposal interrupted before native close; handle identity retained
+C1 explicit abandon=Some(CustodyReport { custody_id: CustodyId(1), execution_id: ExecutionId(7), dispatch_id: DispatchId(2), phase: Abandoned, leader_exit_known: true, live_members: None, attempts: 0, age: 9.1123ms, last_error: Some("custody settlement interrupted by unwind; lease quarantined, not reclaimed"), resources_not_reclaimed: true }) process=true job=false kills=(0, 0)
+test exec::windows::tests::e1::emergency_close ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 467 filtered out; finished in 0.02s
+
+E1 exit 0
+E1 injected isolated_repeat
+
+running 1 test
+C1 isolated iteration 0
+C1 isolated iteration 1
+C1 isolated iteration 2
+C1 isolated iteration 3
+C1 isolated iteration 4
+C1 isolated iteration 5
+C1 isolated iteration 6
+C1 isolated iteration 7
+C1 isolated iteration 8
+C1 isolated iteration 9
+C1 isolated iteration 10
+C1 isolated iteration 11
+C1 isolated iteration 12
+C1 isolated iteration 13
+C1 isolated iteration 14
+C1 isolated iteration 15
+C1 isolated iteration 16
+C1 isolated iteration 17
+C1 isolated iteration 18
+C1 isolated iteration 19
+C1 isolated iteration 20
+C1 isolated iteration 21
+C1 isolated iteration 22
+C1 isolated iteration 23
+C1 isolated iteration 24
+C1 isolated iteration 25
+C1 isolated iteration 26
+C1 isolated iteration 27
+C1 isolated iteration 28
+C1 isolated iteration 29
+C1 isolated iteration 30
+C1 isolated iteration 31
+C1 isolated iteration 32
+C1 isolated iteration 33
+C1 isolated iteration 34
+C1 isolated iteration 35
+C1 isolated iteration 36
+C1 isolated iteration 37
+C1 isolated iteration 38
+C1 isolated iteration 39
+C1 isolated iteration 40
+C1 isolated iteration 41
+C1 isolated iteration 42
+C1 isolated iteration 43
+C1 isolated iteration 44
+C1 isolated iteration 45
+C1 isolated iteration 46
+C1 isolated iteration 47
+C1 isolated iteration 48
+C1 isolated iteration 49
+C1 isolated iteration 50
+C1 isolated iteration 51
+C1 isolated iteration 52
+C1 isolated iteration 53
+C1 isolated iteration 54
+C1 isolated iteration 55
+C1 isolated iteration 56
+C1 isolated iteration 57
+C1 isolated iteration 58
+C1 isolated iteration 59
+C1 isolated iteration 60
+C1 isolated iteration 61
+C1 isolated iteration 62
+C1 isolated iteration 63
+C1 isolated iteration 64
+C1 isolated iteration 65
+C1 isolated iteration 66
+C1 isolated iteration 67
+C1 isolated iteration 68
+C1 isolated iteration 69
+C1 isolated iteration 70
+C1 isolated iteration 71
+C1 isolated iteration 72
+C1 isolated iteration 73
+C1 isolated iteration 74
+C1 isolated iteration 75
+C1 isolated iteration 76
+C1 isolated iteration 77
+C1 isolated iteration 78
+C1 isolated iteration 79
+C1 isolated iteration 80
+C1 isolated iteration 81
+C1 isolated iteration 82
+C1 isolated iteration 83
+C1 isolated iteration 84
+C1 isolated iteration 85
+C1 isolated iteration 86
+C1 isolated iteration 87
+C1 isolated iteration 88
+C1 isolated iteration 89
+C1 isolated iteration 90
+C1 isolated iteration 91
+C1 isolated iteration 92
+C1 isolated iteration 93
+C1 isolated iteration 94
+C1 isolated iteration 95
+C1 isolated iteration 96
+C1 isolated iteration 97
+C1 isolated iteration 98
+C1 isolated iteration 99
+test exec::windows::tests::e1::isolated_repeat ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 467 filtered out; finished in 3.81s
+
+E1 exit 0
+E1 injected revalidate
+
+running 1 test
+C1 revalidation Rejected { code: 6 } then IdentityLost { code: 6 } owned=false open=true
+test exec::windows::tests::e1::revalidate ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 467 filtered out; finished in 0.00s
+
+E1 exit 0
+E1 injected prearm_double
+
+running 1 test
+
+thread 'exec::windows::tests::e1::prearm_double' (31136) panicked at src\exec\windows.rs:251:13:
+ownership test seam: panic after setup before arming
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'exec::windows::tests::e1::prearm_double' (31136) panicked at src\exec\windows.rs:261:13:
+ownership test seam: panic immediately before native CloseHandle
+stack backtrace:
+   0:     0x7ff601c8d289 - std::backtrace_rs::backtrace::win64::trace
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\..\..\backtrace\src\backtrace\win64.rs:85
+   1:     0x7ff601c8d289 - std::backtrace_rs::backtrace::trace_unsynchronized
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\..\..\backtrace\src\backtrace\mod.rs:66
+   2:     0x7ff601c8d289 - std::sys::backtrace::_print_fmt
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\sys\backtrace.rs:74
+   3:     0x7ff601c8d289 - std::sys::backtrace::impl$0::print::impl$0::fmt
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\sys\backtrace.rs:44
+   4:     0x7ff601c9fffe - core::fmt::write
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core\src\fmt\mod.rs:0
+   5:     0x7ff601c92a64 - core::io::write::default_write_fmt
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core\src\io\write.rs:402
+   6:     0x7ff601c92a64 - core::io::write::Write::write_fmt<std::sys::stdio::windows::Stderr>
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core\src\io\write.rs:335
+   7:     0x7ff601c6c6d5 - std::sys::backtrace::BacktraceLock::print
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\sys\backtrace.rs:47
+   8:     0x7ff601c6c6d5 - std::panicking::default_hook::closure$0
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:289
+   9:     0x7ff601c81a80 - std::panicking::default_hook
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:316
+  10:     0x7ff601c81e73 - std::panicking::panic_with_hook
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:811
+  11:     0x7ff601c6c7e4 - std::panicking::panic_handler::closure$0
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:678
+  12:     0x7ff601c6a31f - std::sys::backtrace::__rust_end_short_backtrace<std::panicking::panic_handler::closure_env$0,never$>
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\sys\backtrace.rs:182
+  13:     0x7ff601c6cfee - std::panicking::panic_handler
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:676
+  14:     0x7ff601cc4bad - core::panicking::panic_fmt
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core\src\panicking.rs:80
+  15:     0x7ff601218351 - gev_ai::exec::windows::test_seams::maybe_panic_before_close
+                               at C:\Users\ncode\scripts\gev\target\e1-003596bfef\ai\src\exec\windows.rs:261
+  16:     0x7ff6010663cc - gev_ai::exec::windows::close_handle_once
+                               at C:\Users\ncode\scripts\gev\target\e1-003596bfef\ai\src\exec\windows.rs:639
+  17:     0x7ff60105d241 - gev_ai::exec::windows::OwnedHandle::try_close_in_place
+                               at C:\Users\ncode\scripts\gev\target\e1-003596bfef\ai\src\exec\windows.rs:762
+  18:     0x7ff601066c50 - gev_ai::exec::windows::close_optional_owned
+                               at C:\Users\ncode\scripts\gev\target\e1-003596bfef\ai\src\exec\windows.rs:876
+  19:     0x7ff60105de54 - gev_ai::exec::windows::PrelaunchSetup::dispose
+                               at C:\Users\ncode\scripts\gev\target\e1-003596bfef\ai\src\exec\windows.rs:1081
+  20:     0x7ff6011fb157 - gev_ai::exec::windows::impl$6::drop
+                               at C:\Users\ncode\scripts\gev\target\e1-003596bfef\ai\src\exec\windows.rs:1115
+  21:     0x7ff6011ef75e - core::ptr::drop_glue<gev_ai::exec::windows::PrelaunchSetup>
+                               at C:\Users\ncode\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library\core\src\ptr\mod.rs:848
+  22:     0x7ff60106596e - gev_ai::exec::windows::execute_process
+                               at C:\Users\ncode\scripts\gev\target\e1-003596bfef\ai\src\exec\windows.rs:3374
+  23:     0x7ffa248b0500 - _CxxFrameHandler3
+  24:     0x7ffa248a3a91 - is_exception_typeof
+  25:     0x7ffa248af978 - _C_specific_handler
+  26:     0x7ffa248a2c78 - is_exception_typeof
+  27:     0x7ffa248b0311 - _CxxFrameHandler3
+  28:     0x7ffa3e95abcf - _chkstk
+  29:     0x7ffa3e80dd30 - RtlUnwindEx
+  30:     0x7ffa248afe76 - _C_specific_handler
+  31:     0x7ffa248a18f2 - is_exception_typeof
+  32:     0x7ffa248a1d17 - is_exception_typeof
+  33:     0x7ffa248a2d61 - is_exception_typeof
+  34:     0x7ffa248b0311 - _CxxFrameHandler3
+  35:     0x7ffa3e95ab4f - _chkstk
+  36:     0x7ffa3e8b6995 - RtlWow64GetCurrentMachine
+  37:     0x7ffa3e809f3d - RtlRaiseException
+  38:     0x7ffa3bf556ca - RaiseException
+  39:     0x7ffa248a5277 - CxxThrowException
+  40:     0x7ff601c92e1d - panic_unwind::imp::throw_exception
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/panic_unwind\src\seh.rs:279
+  41:     0x7ff601c92d75 - panic_unwind::imp::panic
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/panic_unwind\src\seh.rs:196
+  42:     0x7ff601c92d75 - panic_unwind::__rust_start_panic
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/panic_unwind\src\lib.rs:91
+  43:     0x7ff601c6cddf - std::panicking::rust_panic
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:883
+  44:     0x7ff601c81eee - std::panicking::panic_with_hook
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:836
+  45:     0x7ff601c6c7e4 - std::panicking::panic_handler::closure$0
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:678
+  46:     0x7ff601c6a31f - std::sys::backtrace::__rust_end_short_backtrace<std::panicking::panic_handler::closure_env$0,never$>
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\sys\backtrace.rs:182
+  47:     0x7ff601c6cfee - std::panicking::panic_handler
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:676
+  48:     0x7ff601cc4bad - core::panicking::panic_fmt
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core\src\panicking.rs:80
+  49:     0x7ff601218471 - gev_ai::exec::windows::test_seams::maybe_panic_before_arming
+                               at C:\Users\ncode\scripts\gev\target\e1-003596bfef\ai\src\exec\windows.rs:251
+  50:     0x7ff601064026 - gev_ai::exec::windows::execute_process
+                               at C:\Users\ncode\scripts\gev\target\e1-003596bfef\ai\src\exec\windows.rs:3257
+  51:     0x7ff601030be6 - gev_ai::exec::windows::tests::e1::prearm_double::closure$0
+                               at C:\Users\ncode\scripts\gev\target\e1-003596bfef\ai\src\exec\windows.rs:6785
+  52:     0x7ff600f84550 - core::panic::unwind_safe::impl$25::call_once<gev_ai::exec::windows::WindowsProcessRun,gev_ai::exec::windows::tests::e1::prearm_double::closure_env$0>
+                               at C:\Users\ncode\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library\core\src\panic\unwind_safe.rs:275
+  53:     0x7ff60119b509 - std::panicking::catch_unwind::do_call<core::panic::unwind_safe::AssertUnwindSafe<gev_ai::exec::windows::tests::e1::prearm_double::closure_env$0>,gev_ai::exec::windows::WindowsProcessRun>
+                               at C:\Users\ncode\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library\std\src\panicking.rs:573
+  54:     0x7ff6010e6263 - std::panic::catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<gev_ai::exec::windows::impl$15::drop::closure_env$0>,tuple$<> >
+  55:     0x7ff6010e5e44 - std::panicking::catch_unwind
+                               at C:\Users\ncode\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library\std\src\panicking.rs:541
+  56:     0x7ff6010e5e44 - std::panic::catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<gev_ai::exec::windows::tests::e1::prearm_double::closure_env$0>,gev_ai::exec::windows::WindowsProcessRun>
+                               at C:\Users\ncode\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library\std\src\panic.rs:359
+  57:     0x7ff60121f863 - gev_ai::exec::windows::tests::e1::prearm_double
+                               at C:\Users\ncode\scripts\gev\target\e1-003596bfef\ai\src\exec\windows.rs:6785
+  58:     0x7ff6010305c8 - gev_ai::exec::windows::tests::e1::prearm_double::closure$0
+                               at C:\Users\ncode\scripts\gev\target\e1-003596bfef\ai\src\exec\windows.rs:6780
+  59:     0x7ff60120a986 - core::ops::function::FnOnce::call_once<gev_ai::exec::windows::tests::e1::prearm_double::closure_env$0,tuple$<> >
+                               at C:\Users\ncode\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library\core\src\ops\function.rs:250
+  60:     0x7ff601bad470 - core::ops::function::FnOnce::call_once
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core\src\ops\function.rs:250
+  61:     0x7ff601bad470 - test::__rust_begin_short_backtrace<enum2$<core::result::Result<tuple$<>,alloc::string::String> >,enum2$<core::result::Result<tuple$<>,alloc::string::String> > (*)()>
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/test\src\lib.rs:701
+  62:     0x7ff601bbaa3b - test::run_test_in_process
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/test\src\lib.rs:724
+  63:     0x7ff601bbaa3b - test::run_test::closure$0
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/test\src\lib.rs:645
+  64:     0x7ff601bb534d - test::run_test::closure$1
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/test\src\lib.rs:675
+  65:     0x7ff601bb534d - std::sys::backtrace::__rust_begin_short_backtrace<test::run_test::closure_env$1,tuple$<> >
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\sys\backtrace.rs:166
+  66:     0x7ff601bbe9d5 - std::thread::lifecycle::spawn_unchecked::closure$1::closure$0
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\thread\lifecycle.rs:70
+  67:     0x7ff601bbe9d5 - core::panic::unwind_safe::impl$25::call_once
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core\src\panic\unwind_safe.rs:275
+  68:     0x7ff601bbe9d5 - std::panicking::catch_unwind::do_call
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:573
+  69:     0x7ff601bbe9d5 - std::panicking::catch_unwind
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:541
+  70:     0x7ff601bbe9d5 - std::panic::catch_unwind
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panic.rs:359
+  71:     0x7ff601bbe9d5 - std::thread::lifecycle::spawn_unchecked::closure$1
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\thread\lifecycle.rs:68
+  72:     0x7ff601bbe9d5 - core::ops::function::FnOnce::call_once<std::thread::lifecycle::spawn_unchecked::closure_env$1<test::run_test::closure_env$1,tuple$<> >,tuple$<> >
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core\src\ops\function.rs:250
+  73:     0x7ff601c8b157 - std::sys::thread::windows::impl$0::new::thread_start
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\sys\thread\windows.rs:58
+  74:     0x7ffa3c5cdda7 - BaseThreadInitThunk
+  75:     0x7ffa3e8b9c6c - RtlUserThreadStart
+E1 exit 3221226505

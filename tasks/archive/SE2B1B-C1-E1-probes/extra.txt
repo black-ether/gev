@@ -1,0 +1,24 @@
+revision 335c6330a10f3e9843a919ec7591065d6e1695d9 e1-003596bfef
+   Compiling gev-ai v0.1.0 (C:\Users\ncode\scripts\gev\target\e1-003596bfef\ai)
+error: could not compile `gev-ai` (lib) due to 1 previous error
+error[E0433]: cannot find module or crate `test_seams` in this scope
+   --> src\exec\windows.rs:634:69
+    |
+634 | ...eref()==Ok("process_close") && test_seams::captured_spawn().is_some_and(|c| c.process==raw as usize) {panic!("secondary process ...
+    |                                   ^^^^^^^^^^ use of unresolved module or unlinked crate `test_seams`
+    |
+    = help: if you wanted to use a crate named `test_seams`, use `cargo add test_seams` to add it to your `Cargo.toml`
+
+
+For more information about this error, try `rustc --explain E0433`.
+
+Traceback (most recent call last):
+  File "C:\Users\ncode\scripts\gev\tasks\archive\SE2B1B-C1-E1-probes\reuse-temp.py", line 79, in <module>
+    exe=build()
+  File "C:\Users\ncode\scripts\gev\tasks\archive\SE2B1B-C1-E1-probes\reuse-temp.py", line 44, in build
+    cp.check_returncode()
+    ~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\ncode\AppData\Local\Programs\Python\Python314\Lib\subprocess.py", line 508, in check_returncode
+    raise CalledProcessError(self.returncode, self.args, self.stdout,
+                             self.stderr)
+subprocess.CalledProcessError: Command '['cargo', 'test', '--target-dir', 'C:\\Users\\ncode\\scripts\\gev\\target\\e1-003596bfef\\build', '--manifest-path', 'C:\\Users\\ncode\\scripts\\gev\\target\\e1-003596bfef\\ai\\Cargo.toml', '--locked', '--offline', '--lib', '--no-run', '--message-format=json']' returned non-zero exit status 101.

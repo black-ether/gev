@@ -1,0 +1,1175 @@
+revision 68ed32f8264df88093a5448adbcad8a74f9b71d3 e1-3c5693c416
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling stable_deref_trait v1.2.1
+   Compiling bytes v1.12.2
+   Compiling windows-link v0.2.1
+   Compiling pin-project-lite v0.2.19
+   Compiling cfg-if v1.0.5
+   Compiling itoa v1.0.19
+   Compiling find-msvc-tools v0.1.17
+   Compiling shlex v2.0.1
+   Compiling futures-core v0.3.34
+   Compiling windows-sys v0.61.2
+   Compiling memchr v2.8.4
+   Compiling zeroize v1.9.2
+   Compiling serde_core v1.0.230
+   Compiling utf_types v1.0.0
+   Compiling log v0.4.35
+   Compiling writeable v0.6.4
+   Compiling smallvec v1.16.6
+   Compiling litemap v0.8.3
+   Compiling utf8_iter v1.1.0
+   Compiling httparse v1.10.1
+   Compiling cc v1.13.0
+   Compiling once_cell v1.21.4
+   Compiling percent-encoding v2.3.2
+   Compiling crc32fast v1.5.6
+   Compiling icu_properties_data v2.4.0
+   Compiling http v1.6.0
+   Compiling icu_normalizer_data v2.4.0
+   Compiling rustls-pki-types v1.16.0
+   Compiling getrandom v0.2.17
+   Compiling adler2 v2.0.1
+   Compiling simd-adler32 v0.3.10
+   Compiling untrusted v0.9.0
+   Compiling futures-task v0.3.34
+   Compiling syn v3.0.10
+   Compiling miniz_oxide v0.9.1
+   Compiling slab v0.4.12
+   Compiling windows-link v0.101.0
+   Compiling rustls v0.23.48
+   Compiling sync_wrapper v1.0.3
+   Compiling serde v1.0.230
+   Compiling libc v0.2.191
+   Compiling futures-util v0.3.34
+   Compiling subtle v2.6.1
+   Compiling try-lock v0.2.5
+   Compiling tower-service v0.3.3
+   Compiling http-body v1.1.0
+   Compiling want v0.3.2
+   Compiling windows-strings v0.101.0
+   Compiling windows-result v0.101.0
+   Compiling tracing-core v0.1.36
+   Compiling form_urlencoded v1.2.3
+   Compiling flate2 v1.1.11
+   Compiling aho-corasick v1.1.5
+   Compiling atomic-waker v1.1.2
+   Compiling regex-syntax v0.8.12
+   Compiling zmij v1.0.23
+   Compiling compression-core v0.4.34
+   Compiling tracing v0.1.44
+   Compiling compression-codecs v0.4.49
+   Compiling windows-registry v0.101.0
+   Compiling webpki-roots v1.0.12
+   Compiling futures-channel v0.3.34
+   Compiling serde_json v1.0.154
+   Compiling ipnet v2.12.3
+   Compiling futures-sink v0.3.34
+   Compiling base64 v0.23.1
+   Compiling base64 v0.22.1
+   Compiling tower-layer v0.3.3
+   Compiling ring v0.17.14
+   Compiling http-body-util v0.1.5
+   Compiling keyring-core v1.1.0
+   Compiling winnow v1.0.5
+   Compiling ryu v1.0.23
+   Compiling byteorder v1.5.1
+   Compiling bitflags v2.13.2
+   Compiling serde_spanned v1.1.3
+   Compiling socket2 v0.6.7
+   Compiling mio v1.2.6
+   Compiling toml_parser v1.1.7+spec-1.1.0
+   Compiling toml_datetime v1.1.3+spec-1.1.0
+   Compiling ureq-proto v0.5.3
+   Compiling regex-automata v0.4.19
+   Compiling utf-8 v0.7.6
+   Compiling toml_writer v1.2.0+spec-1.1.0
+   Compiling toml v1.2.3+spec-1.1.0
+   Compiling synstructure v0.14.0
+   Compiling zerofrom-derive v0.1.8
+   Compiling yoke-derive v0.8.4
+   Compiling zerovec-derive v0.11.7
+   Compiling displaydoc v0.2.7
+   Compiling tokio-macros v2.7.2
+   Compiling serde_derive v1.0.230
+   Compiling regex v1.13.2
+   Compiling tokio v1.54.1
+   Compiling windows-native-keyring-store v1.1.0
+   Compiling zerofrom v0.1.8
+   Compiling yoke v0.8.4
+   Compiling rustls-webpki v0.103.17
+   Compiling keyring v4.2.0
+   Compiling zerovec v0.11.9
+   Compiling zerotrie v0.2.5
+   Compiling tinystr v0.8.5
+   Compiling potential_utf v0.1.6
+   Compiling icu_collections v2.4.0
+   Compiling icu_locale_core v2.4.0
+   Compiling icu_provider v2.4.0
+   Compiling serde_urlencoded v0.7.1
+   Compiling icu_normalizer v2.4.0
+   Compiling icu_properties v2.4.0
+   Compiling hyper v1.13.1
+   Compiling tower v0.5.3
+   Compiling tokio-util v0.7.20
+   Compiling async-compression v0.4.54
+   Compiling idna_adapter v1.2.2
+   Compiling idna v1.1.0
+   Compiling url v2.5.9
+   Compiling hyper-util v0.1.22
+   Compiling tokio-rustls v0.26.6
+   Compiling ureq v3.1.4
+   Compiling tower-http v0.6.11
+   Compiling hyper-rustls v0.27.10
+   Compiling reqwest v0.12.28
+   Compiling gev-ai v0.1.0 (C:\Users\ncode\scripts\gev\target\e1-3c5693c416\ai)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 05s
+
+running 461 tests
+test ailog::tests::bootstrap_logger_never_invokes_produce_when_creation_fails ... ok
+test ailog::tests::bootstrap_logger_writes_session_start_and_scrubs_secrets ... ok
+test ailog::tests::c1_turn_start_carries_the_effective_record_without_prompt_text ... ok
+test ailog::tests::cancelled_request_sequence_records_the_partial ... ok
+test ailog::tests::concurrent_sessions_are_isolated_under_one_base ... ok
+test ailog::tests::e1_effective_record_distinguishes_configured_from_applied ... ok
+test ailog::tests::events_and_payloads_are_written_and_scrubbed ... ok
+test ailog::tests::execution_records_scrub_json_escapable_secrets_structurally ... ok
+test ailog::tests::late_request_end_amends_the_finalized_turn ... ok
+test ailog::tests::late_retrieval_amends_the_finalized_turn ... ok
+test ailog::tests::no_secret_run_has_no_redaction_marks ... ok
+test ailog::tests::plain_text_retrieval_scalars_always_take_the_text_redaction_path ... ok
+test ailog::tests::redaction_is_explicitly_marked ... ok
+test ailog::tests::repository_update_is_additive_seeded_and_deduplicated ... ok
+test ailog::tests::resolution_and_off_do_not_create_directories ... ok
+test ailog::tests::resolve_log_dir_precedence_default_and_disable ... ok
+test ailog::tests::rfc3339_known_instants ... ok
+test ailog::tests::session_start_record_carries_the_shared_fields_and_merges_host_fields ... ok
+test ailog::tests::sha256_known_vectors ... ok
+test ailog::tests::short_secrets_are_protected_and_cannot_corrupt_records ... ok
+test ailog::tests::sidecar_scrub_is_structural_for_json_literals_and_keys ... ok
+test ailog::tests::streaming_redaction_is_chunk_independent_with_prefix_overlapping_secrets ... ok
+test aistate::tests::a6f3_blocked_records_parse_render_and_round_trip ... ok
+test aistate::tests::a7a_ai_only_state_file_render_bytes ... ok
+test aistate::tests::a7b_ai_owner_writes_preserve_the_viewer_triple_and_unknowns ... ok
+test aistate::tests::a8b_checked_load_distinguishes_absent_valid_and_unreliable ... ok
+test aistate::tests::two_processes_disjoint_ai_slice_updates_both_survive ... ok
+test client::tests::a6c3_torn_file_is_refused_as_ineligible ... ok
+test client::tests::a6d_append_outcome_mapping_by_fault_injection ... ok
+test client::tests::a6d_append_presence_check_counts_the_auth_fields ... ok
+test client::tests::a6d_append_writes_auth_lines_only_where_derivation_would_lose_them ... ok
+test client::tests::a6d_auth_fields_survive_resolution_and_merge ... ok
+test client::tests::a6d_explicit_auth_values_parse ... ok
+test client::tests::a6d_fix_rejections_are_recorded_structured_and_ride_the_merge ... ok
+test client::tests::a6d_fix_resolve_blocks_a_rejected_pick_and_selector ... ok
+test client::tests::a6d_fix_resolve_blocks_the_only_provider_instead_of_the_default ... ok
+test client::tests::a6d_fix_resolve_keeps_the_deleted_provider_fallthrough ... ok
+test client::tests::a6d_invalid_auth_shapes_are_rejected_and_recorded ... ok
+test client::tests::a6d_resolution_dispatches_on_the_method_alone ... ok
+test client::tests::a6d_store_dispatch_maps_every_failure_class ... ok
+test client::tests::a6e3_append_appends_to_a_fresh_template_file ... ok
+test client::tests::a6e3_append_appends_to_a_gevcard_only_file ... ok
+test client::tests::a6e3_append_appends_when_gevcard_precedes_providers ... ok
+test client::tests::a6e3_append_appends_when_the_gevcard_header_carries_a_comment ... ok
+test client::tests::a6e3_append_appends_when_the_gevcard_header_is_indented ... ok
+test client::tests::a6e3_append_refuses_a_spaced_gevcard_header ... ok
+test client::tests::a6e3_append_refuses_an_array_gevcard_header ... ok
+test client::tests::a6e3_append_refuses_gevcard_beside_a_foreign_table ... ok
+test client::tests::a6e3_append_refuses_when_gevcard_follows_providers ... ok
+test client::tests::a6f1_engine_exact_name_fallback_is_shadowed_by_the_file_entry ... ok
+test client::tests::a6f1_engine_merge_is_case_sensitive_and_pick_matching_is_exact ... ok
+test client::tests::a6f1_probe_already_applied_is_a_parsed_state_comparison ... ok
+test client::tests::a6f1_probe_auth_companion_rule_and_field_insertion ... ok
+test client::tests::a6f1_probe_comment_attachment_is_mechanical_stated_and_bounded ... ok
+test client::tests::a6f1_probe_crlf_and_missing_final_newline ... ok
+test client::tests::a6f1_probe_duplicate_names_target_the_effective_entry ... ok
+test client::tests::a6f1_probe_entry_entangled_with_a_following_table ... ok
+test client::tests::a6f1_probe_gate_interaction_after_writer_edits ... ok
+test client::tests::a6f1_probe_hand_edited_file_and_the_comment_block_rule ... ok
+test client::tests::a6f1_probe_inline_and_flat_shapes_are_unmanaged ... ok
+test client::tests::a6f1_probe_invalid_first_duplicate_targets_the_effective_entry ... ok
+test client::tests::a6f1_probe_multi_line_strings_do_not_confuse_the_scan ... ok
+test client::tests::a6f1_probe_post_a6e_stored_entry_edits ... ok
+test client::tests::a6f1_probe_quoted_key_entry_is_unmanaged_but_its_neighbour_is_not ... ok
+test client::tests::a6f1_probe_template_edit_and_remove_preserve_everything_else ... ok
+test client::tests::a6f1_probe_unknown_fields_and_a_following_table ... ok
+test client::tests::a6f2_test_connection_both_steps_failed ... ok
+test client::tests::a6f2_test_connection_models_ok_chat_failed_is_not_usable ... ok
+test client::tests::a6f2_test_connection_models_unsupported_chat_ok_is_usable_with_caveat ... ok
+test client::tests::a6f2_test_connection_never_carries_the_key_in_its_report ... ok
+test client::tests::a6f2_test_connection_reports_both_steps_ok ... ok
+test client::tests::a6f2_test_connection_stored_auth_follows_no_redirect_on_either_step ... ok
+test client::tests::a6f2_test_connection_without_a_model_never_attempts_chat ... ok
+test client::tests::a6f3_resolve_enforces_removal_blocks ... ok
+test client::tests::a6g_resolve_fallthrough_guard_covers_any_stand_in ... ok
+test client::tests::a8d_freshness_change_classifies_each_security_field ... ok
+test client::tests::all_definitions_includes_shadowed_entries_and_shares_the_interpretation ... ok
+test client::tests::append_attempt_distinguishes_ineligibility_from_failure ... ok
+test client::tests::append_attempt_lock_contention_is_a_failure_not_a_verdict ... ok
+test client::tests::append_by_replacement_preserves_every_original_byte ... ok
+test client::tests::append_provider_appends_to_a_providers_only_file ... ok
+test client::tests::append_provider_appends_to_an_empty_file ... ok
+test client::tests::append_provider_appends_when_the_providers_header_is_indented ... ok
+test client::tests::append_provider_appends_without_touching_existing_bytes ... ok
+test client::tests::append_provider_falls_back_when_the_path_is_a_directory ... ok
+test client::tests::append_provider_refuses_a_foreign_table_after_providers_entries ... ok
+test client::tests::append_provider_refuses_when_a_bracket_line_hides_in_a_multiline_string ... ok
+test client::tests::append_provider_refuses_when_a_table_header_would_capture_the_entry ... ok
+test client::tests::append_provider_with_a_duplicate_name_still_appends_and_the_first_wins ... ok
+test client::tests::append_retry_after_a_committed_append_resolves_already_committed ... ok
+test client::tests::capability_annotation_renders_only_what_was_reported ... ok
+test client::tests::config_defaults_and_per_field_fallback ... ok
+test client::tests::context_policy_parses_with_view_as_default ... ok
+test client::tests::e4_discovery_resolution_enforces_the_same_destination_rules ... ok
+test client::tests::e4_endpoint_origin_loopback_classification ... ok
+test client::tests::e4_endpoint_origin_parses_and_normalizes ... ok
+test client::tests::e4_live_resolution_maps_every_store_class ... ok
+test client::tests::e4_live_resolution_refuses_remote_http ... ok
+test client::tests::e4_live_resolution_releases_a_bound_credential ... ok
+test client::tests::e4_live_resolution_withholds_on_origin_mismatch ... ok
+test client::tests::e4_nonstored_post_redirect_withholds_authorization_and_completes ... ok
+test client::tests::e4_stored_chat_request_never_follows_a_redirect ... ok
+test client::tests::e4_stored_model_fetch_never_follows_a_redirect ... ok
+test client::tests::interrupted_append_leaves_old_or_new_and_never_wedges ... ok
+test client::tests::need_parsing_all_three_forms ... ok
+test client::tests::need_parsing_rejects_malformed ... ok
+test client::tests::ollama_profile_is_keyless_with_the_local_default_endpoint ... ok
+test client::tests::parse_models_reads_ids_context_and_free ... ok
+test client::tests::parse_models_reads_reported_capabilities_per_provider_shape ... ok
+test client::tests::parse_models_tolerates_malformed_capability_fields ... ok
+test client::tests::providers_list_parsing_skips_and_dedups ... ok
+test client::tests::request_body_omits_usage_for_non_openrouter_hosts ... ok
+test client::tests::request_body_omits_usage_for_openrouter_hosts_too ... ok
+test client::tests::resolve_key_reads_the_named_variable_at_call_time ... ok
+test client::tests::resolve_prefers_state_then_config_then_first_and_model_override_wins ... ok
+test client::tests::se1_f_freshness_change_classifies_capability_changes ... ok
+test client::tests::template_creation_retries_after_a_failed_attempt ... ok
+test client::tests::template_default_provider_is_stored_with_its_credential ... ok
+test client::tests::template_parses_to_the_defaults ... ok
+test client::tests::test_connection_chat_step_sends_no_usage_off_openrouter ... ok
+test client::tests::two_processes_appending_different_providers_both_land ... ok
+test client::tests::usage_line_formats_present_parts ... ok
+test client::tests::v1_flat_fields_synthesise_a_single_provider ... ok
+test context::tests::c2_disabled_core_omits_need_and_fetch_promises_for_every_policy ... ok
+test context::tests::compose_layers_joins_user_before_host ... ok
+test context::tests::context_message_carries_outline_target_and_question ... ok
+test context::tests::context_message_renders_a_selection_target ... ok
+test context::tests::folded_context_message_formats_view_target_and_blocks ... ok
+test context::tests::folded_core_swaps_only_the_context_paragraph ... ok
+test context::tests::merge_ranges_merges_overlaps_and_adjacency_only ... ok
+test context::tests::se1_shell_prompt_layer_is_absent_when_disabled_and_appended_when_enabled ... ok
+test context::tests::subtract_visible_splits_ranges_around_visible_lines ... ok
+test context::tests::system_content_layers_extra_before_core ... ok
+test context::tests::token_estimates_and_formatting ... ok
+test context::tests::view_context_message_is_view_and_question_only ... ok
+test context::tests::view_core_swaps_only_the_context_paragraph ... ok
+test exec::collector::tests::ansi_sanitisation_and_redaction_keep_the_invariant ... ok
+test exec::collector::tests::chunking_is_independent_when_byte_and_line_bounds_both_bind ... ok
+test exec::collector::tests::chunking_matrix_covers_prefix_overlapping_secrets ... ok
+test exec::collector::tests::chunking_matrix_covers_redaction_utf8_limits_and_overlap ... ok
+test exec::collector::tests::control_sequences_are_stripped_across_chunk_boundaries ... ok
+test exec::collector::tests::excerpt_is_chunking_independent_for_the_same_byte_stream ... ok
+test exec::collector::tests::explicit_zero_byte_or_line_limits_stay_consistent ... ok
+test exec::collector::tests::head_tail_seams_do_not_overlap_or_lose_accounting ... ok
+test exec::collector::tests::head_tail_split_at_the_byte_cap_is_25_75 ... ok
+test exec::collector::tests::head_tail_split_at_the_line_cap_is_25_75 ... ok
+test exec::collector::tests::invalid_utf8_is_replaced_and_accounting_stays_in_sanitised_units ... ok
+test exec::collector::tests::invalid_utf8_large_inputs_stay_linear_and_correct ... ok
+test exec::collector::tests::normalize_excerpt_enforces_limits_and_restores_invariants ... ok
+test exec::collector::tests::one_line_longer_than_the_cap_is_still_bounded ... ok
+test exec::collector::tests::redaction_holds_across_chunks_overlaps_and_truncation_seams ... ok
+test exec::collector::tests::ten_mebibyte_stream_has_bounded_working_memory ... ok
+test exec::collector::tests::untruncated_output_is_retained_exactly ... ok
+test exec::custody::tests::abandon_observation_panic_records_abandoned_without_repeating_observe_or_extra_attempt ... ok
+test exec::custody::tests::admission_closure_and_reservation_are_atomic_under_shutdown_race ... ok
+test exec::custody::tests::disarming_panic_during_reclaimer_retry_quarantines_and_stops_retry ... ok
+test exec::custody::tests::disarming_panic_during_settle_quarantines_and_disposal_does_not_repeat_disarm ... ok
+test exec::custody::tests::disarming_panic_during_unwind_quarantines_actual_lease ... ok
+test exec::custody::tests::duplicate_dispatch_is_refused_and_no_resource_rollback_releases ... ok
+test exec::custody::tests::early_ack_on_non_releasing_phase_is_ignored_until_late_ack ... ok
+test exec::custody::tests::independent_process_and_reader_settlement_remains_valid ... ok
+test exec::custody::tests::lease_transfer_failure_quarantines_and_abandonment_disposes_once ... ok
+test exec::custody::tests::observation_panic_during_settle_quarantines_actual_lease_and_publishes_failed ... ok
+test exec::custody::tests::observation_panic_during_unwind_quarantines_and_preserves_unknowns ... ok
+test exec::custody::tests::observation_panic_preserves_unknown_facts ... ok
+test exec::custody::tests::observation_paths_do_not_run_cleanup_and_residual_ownership_is_retained ... ok
+test exec::custody::tests::panic_quarantine_preserves_attempts_error_and_abandon_records_before_dispose ... ok
+test exec::custody::tests::reclaimer_rotates_fairly_and_exits_after_settlement ... ok
+test exec::custody::tests::reclaimer_thread_is_single_and_handles_scripted_quarantined_disposition ... ok
+test exec::custody::tests::terminal_dispose_panic_preserves_abandonment_and_retains_lease_once ... ok
+test exec::custody::tests::terminal_publication_retention_and_acknowledgment_eviction ... ok
+test exec::custody::tests::terminal_release_panics_keep_proven_evidence_and_retain_lease ... ok
+test exec::custody::tests::unwind_observation_uses_established_facts_and_quarantines_residual_lease ... ok
+test exec::mock::tests::acknowledgment_is_restricted_to_barrier_releasing_phases ... ok
+test exec::mock::tests::blocking_mode_wakes_on_cancellation ... ok
+test exec::mock::tests::canned_results_calls_and_progress_are_observable ... ok
+test exec::mock::tests::pre_cancelled_control_returns_cancelled_at_entry ... ok
+test exec::tests::approval_projection_never_carries_the_environment_map ... ok
+test exec::tests::contains_shell_markers_detects_either_delimiter ... ok
+test exec::tests::custody_watch_outstanding_is_idempotent_after_confirmed_settlement ... ok
+test exec::tests::decision6_behaviour_env_removed_from_source_and_additions ... ok
+test exec::tests::duplicate_json_field_is_rejected_before_map_erasure ... ok
+test exec::tests::environment_addition_exclusions_follow_platform_name_comparison ... ok
+test exec::tests::environment_additions_cannot_restore_shell_init_or_internals ... ok
+test exec::tests::environment_policy_removes_shell_init_internals_and_excludes_credentials_last ... ok
+test exec::tests::exec_control_is_an_independent_per_execution_flag ... ok
+test exec::tests::grammar_accepts_the_exact_form_and_rejects_every_malformed_shape ... ok
+test exec::tests::lexical_resolution_resolves_relative_paths_without_fs_access ... ok
+test exec::windows::tests::admission_refusal_returns_caller_owned_setup_residual ... ok
+test exec::windows::tests::ambiguous_assignment_and_resume_outcomes_retain_truthful_classification ... ok
+test exec::windows::tests::assignment_failure_with_intact_suspension_never_resumes_and_reclaims ... ok
+test exec::windows::tests::cancellation_after_assignment_and_at_final_pre_resume_boundary_prevents_resume ... ok
+test exec::windows::tests::cancellation_after_creation_before_assignment_prevents_assignment_and_resume ... ok
+test exec::windows::tests::confirmed_acquisition_unresolved_panic_deposits_actual_residual ... ok
+test exec::windows::tests::disposal_recovery_after_process_proof_does_not_repeat_termination ... ok
+test exec::windows::tests::early_exit_setup_close_failure_does_not_report_complete ... ok
+test exec::windows::tests::emergency_post_proof_disposal_panic_preserves_original_and_retains_handles ... ok
+test exec::windows::tests::exactly_once_disposal_closes_only_once ... ok
+test exec::windows::tests::explicit_acquisition_failure_ignores_undefined_outputs_and_rolls_back ... ok
+test exec::windows::tests::explicit_cancellation_observes_running_leader_and_reclaims_job ... ok
+test exec::windows::tests::explicit_invalid_handle_revalidation_prevents_stale_close ... ok
+test exec::windows::tests::external_leader_termination_is_natural_exit_and_cleans_descendant ... ok
+test exec::windows::tests::fixture_teardown_cancels_and_joins_active_supervisors ... ok
+test exec::windows::tests::genuine_ownership_loss_stops_job_operations_and_is_not_retargeted ... ok
+test exec::windows::tests::inconclusive_revalidation_preserves_open_handle_without_retry ... ok
+test exec::windows::tests::invalid_handle_sentinels_are_rejected_per_acquisition_api ... ok
+test exec::windows::tests::job_configuration_failure_with_rejected_disposal_retains_job ... ok
+test exec::windows::tests::native_creation_failure_with_disposal_panic_retains_residual ... ok
+test exec::windows::tests::native_creation_failure_with_protected_setup_retains_custody_and_fails_cleanup ... ok
+test exec::windows::tests::native_exit_code_bits_include_259_and_high_bit ... ok
+test exec::windows::tests::nested_job_member_is_terminated_by_owned_outer_job ... ok
+test exec::windows::tests::normal_leader_exit_terminates_surviving_descendant_and_proves_empty_job ... ok
+test exec::windows::tests::normal_process_exit_is_reclaimed_with_complete_cleanup ... ok
+test exec::windows::tests::ownership_transfer_moves_resource_owner_without_copy ... ok
+test exec::windows::tests::panic_after_arming_before_acquisition_rolls_back_without_fabricating_ownership ... ok
+test exec::windows::tests::panic_after_confirmed_acquisition_emergency_cleanup_settles_suspended_process ... ok
+test exec::windows::tests::panic_after_confirmed_acquisition_success_retains_handles_in_quarantine ... ok
+test exec::windows::tests::panic_after_publication_deposits_accountable_lease_without_closing ... ok
+test exec::windows::tests::panic_before_arming_rolls_back_without_fabricating_ownership ... ok
+test exec::windows::tests::panic_cleanup_helper_body ... ok
+test exec::windows::tests::panic_immediately_before_native_close_retains_actual_lease_ownership ... ok
+test exec::windows::tests::parallel_fixture_isolation_serializes_interacting_fixtures ... ok
+test exec::windows::tests::post_publication_cleanup_panic_preserves_original_payload_and_lease ... ok
+test exec::windows::tests::prearm_panic_with_disposal_panic_preserves_original_and_residuals ... ok
+test exec::windows::tests::prelaunch_early_exits_close_supplied_standard_handles_exactly_once ... ok
+test exec::windows::tests::prelaunch_panic_before_arming_closes_setup_and_rolls_back ... ok
+test exec::windows::tests::prelaunch_setup_ownership_transfers_once_into_armed_lease ... ok
+test exec::windows::tests::protected_handle_close_rejection_retains_then_recovers_after_identity_check ... ok
+test exec::windows::tests::protected_job_close_failure_blocks_reclamation_and_retains_actual_handle ... ok
+test exec::windows::tests::protected_supplied_stdio_close_failure_blocks_completion_and_reclamation ... ok
+test exec::windows::tests::reclaimer_startup_accounting_and_spawn_failure_rollback ... ok
+test exec::windows::tests::recorded_abandonment_disposes_quarantined_handles_exactly_once ... ok
+test exec::windows::tests::reservation_rollback_when_no_resource_acquired ... ok
+test exec::windows::tests::restricted_inheritance_lists_only_two_child_handles_and_closes_parent_copies ... ok
+test exec::windows::tests::restrictive_parent_helper_body ... ok
+test exec::windows::tests::restrictive_parent_job_refuses_creation_in_isolated_process ... 
+running 1 test
+test exec::windows::tests::restrictive_parent_helper_body ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.80s
+
+ok
+test exec::windows::tests::safely_settled_resources_are_disposed_exactly_once ... ok
+test exec::windows::tests::secondary_cleanup_panic_does_not_abort_isolated_process ... 
+running 1 test
+
+thread 'exec::windows::tests::panic_cleanup_helper_body' (22008) panicked at src\exec\windows.rs:299:13:
+ownership test seam: panic after confirmed acquisition success before publication
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'exec::windows::tests::panic_cleanup_helper_body' (22008) panicked at src\exec\windows.rs:589:13:
+secondary confirmed acquisition cleanup panic
+
+thread 'exec::windows::tests::panic_cleanup_helper_body' (22008) panicked at src\exec\windows.rs:589:13:
+original isolated publication panic
+
+thread 'exec::windows::tests::panic_cleanup_helper_body' (22008) panicked at src\exec\windows.rs:589:13:
+secondary isolated emergency panic
+test exec::windows::tests::panic_cleanup_helper_body ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.80s
+
+ok
+test exec::windows::tests::setup_failure_after_reservation_deposits_residual_custody ... ok
+test exec::windows::tests::simulated_acquisition_success_preserves_accountable_ownership ... ok
+test exec::windows::tests::temp_dirs_are_uniquely_created_without_reusing_readiness ... ok
+test exec::windows::tests::timeout_is_bounded_and_terminates_owned_job ... ok
+test exec::windows::tests::transient_query_failure_does_not_suppress_job_termination_and_rechecks_proof ... ok
+test exec::windows::tests::unknown_acquisition_outcome_retains_entry_without_adopting_outputs ... ok
+test exec::windows::tests::unresolved_process_custody_is_retained_then_proven_by_reclaimer ... ok
+test exec::windows::tests::unresolved_resource_owner_drop_is_non_destructive ... ok
+test exec::windows::tests::valid_disposable_handle_acquisition_and_release ... ok
+test gevcard::keyring::tests::contract_suite_keyring_mock ... ok
+test gevcard::keyring::tests::exceeds_windows_blob_limit_measures_the_encoded_envelope ... ok
+test gevcard::keyring::tests::keyring_concurrent_mock_access ... ok
+test gevcard::keyring::tests::keyring_error_classes_map_with_fidelity ... ok
+test gevcard::keyring::tests::keyring_native_smoke_opt_in ... ok
+test gevcard::keyring::tests::keyring_persistence_is_surfaced_not_silent ... ok
+test gevcard::keyring::tests::keyring_unparseable_stored_value_is_integrity ... ok
+test gevcard::keyring::tests::keyring_verification_failure_is_unconfirmed ... ok
+test gevcard::keyring::tests::namespaces_isolate_credentials_in_one_store ... ok
+test gevcard::keyring::tests::service_name_derivation ... ok
+test gevcard::policy::tests::e4_installed_store_follows_the_persisted_policy ... FAILED
+test gevcard::policy::tests::e4_installed_store_refuses_a_conflicted_or_unknown_policy ... FAILED
+test gevcard::policy::tests::effective_backend_resolution_rules ... ok
+test gevcard::policy::tests::persist_appends_the_table_after_header_free_content ... FAILED
+test gevcard::policy::tests::persist_creates_the_file_when_absent ... FAILED
+test gevcard::policy::tests::persist_creates_the_table_before_the_providers ... FAILED
+test gevcard::policy::tests::persist_inserts_the_pointer_under_an_existing_header ... FAILED
+test gevcard::policy::tests::persist_is_already_persisted_when_the_pointer_matches ... FAILED
+test gevcard::policy::tests::persist_refuses_a_dotted_key_table ... FAILED
+test gevcard::policy::tests::persist_refuses_a_header_line_inside_a_string ... FAILED
+test gevcard::policy::tests::persist_refuses_a_sideways_pointer_flip ... FAILED
+test gevcard::policy::tests::persist_refuses_an_unparseable_file ... FAILED
+test gevcard::policy::tests::persist_updates_a_trailing_table_in_place ... FAILED
+test gevcard::policy::tests::policy_defaults_when_the_table_is_absent ... FAILED
+test gevcard::policy::tests::policy_parse_is_trimmed_and_case_insensitive ... ok
+test gevcard::policy::tests::policy_parses_explicit_values_and_the_pointer ... ok
+test gevcard::policy::tests::policy_unrecognized_backend_is_an_explicit_error ... ok
+test gevcard::policy::tests::policy_unrecognized_storage_is_an_explicit_error ... ok
+test gevcard::policy::tests::policy_wrong_shapes_are_explicit_errors ... ok
+test gevcard::policy::tests::setup_auto_falls_to_file_when_the_keyring_store_is_unavailable ... FAILED
+test gevcard::policy::tests::setup_auto_lands_on_file_with_consent_when_keyring_is_not_persistent ... FAILED
+test gevcard::policy::tests::setup_auto_never_lands_on_file_without_consent ... FAILED
+test gevcard::policy::tests::setup_auto_stores_into_keyring_and_persists_the_pointer ... FAILED
+test gevcard::policy::tests::setup_duplicate_across_backends_refuses ... FAILED
+test gevcard::policy::tests::setup_explicit_file_requires_consent ... FAILED
+test gevcard::policy::tests::setup_explicit_keyring_needs_no_consent ... FAILED
+test gevcard::policy::tests::setup_oversized_envelope_is_a_size_limit_on_windows ... FAILED
+test gevcard::policy::tests::setup_partial_pointer_failure_and_duplicate_free_retry ... FAILED
+test gevcard::policy::tests::setup_persisted_backend_governs_later_setups ... FAILED
+test gevcard::policy::tests::setup_policy_pointer_conflict_is_an_error ... FAILED
+test gevcard::policy::tests::setup_provider_partial_definition_failure_and_retry ... FAILED
+test gevcard::policy::tests::setup_provider_requires_a_stored_provider ... FAILED
+test gevcard::policy::tests::setup_recovers_an_existing_file_copy_without_fresh_consent ... FAILED
+test gevcard::policy::tests::setup_store_failure_writes_no_configuration ... FAILED
+test gevcard::policy::tests::setup_unrecognized_policy_stores_nothing_and_writes_nothing ... FAILED
+test gevcard::policy::tests::template_carries_the_active_auto_policy ... ok
+test gevcard::tests::contract_suite_file_backend ... FAILED
+test gevcard::tests::contract_suite_memory_store ... ok
+test gevcard::tests::contract_write_verification_fault_injected ... ok
+test gevcard::tests::default_path_resolves_through_the_shared_chain ... ok
+test gevcard::tests::failure_classes_are_distinct_and_map_from_store_error ... ok
+test gevcard::tests::file_backend_committed_but_unconfirmed_when_verification_fails ... FAILED
+test gevcard::tests::file_backend_interrupted_write_residue_is_swept ... FAILED
+test gevcard::tests::malformed_store_is_integrity_and_never_overwritten ... FAILED
+test gevcard::tests::secret_bearing_types_never_format_the_secret ... ok
+test gevcard::tests::store_under_a_regular_file_fails_typed ... FAILED
+test gevcard::tests::two_processes_same_credential_serialize_truthfully ... FAILED
+test gevcard::tests::two_processes_store_disjoint_credentials ... FAILED
+test gevcard::tests::verification_holds_under_concurrent_disjoint_writes ... FAILED
+test gevcard::winacl::tests::descriptor_assessment_matrix ... ok
+test gevcard::winacl::tests::inherited_file_repairs_to_the_intended_descriptor ... FAILED
+test gevcard::winacl::tests::protected_temp_is_born_protected ... ok
+test gevcard::winacl::tests::token_owner_is_the_legitimate_default_owner ... ok
+test manage::tests::a6f2_add_activation_pending_is_a_distinct_half_and_a_retry_completes_it ... ok
+test manage::tests::a6f2_add_append_failure_never_falls_back_to_state ... ok
+test manage::tests::a6f2_add_appends_to_an_eligible_ai_toml_and_activates ... ok
+test manage::tests::a6f2_add_falls_back_to_state_when_the_gate_is_ineligible ... ok
+test manage::tests::a6f2_add_normalizes_like_the_parsers ... ok
+test manage::tests::a6f2_add_rejects_a_duplicate_in_the_file_case_insensitively ... ok
+test manage::tests::a6f2_add_rejects_a_duplicate_that_lives_only_in_state ... ok
+test manage::tests::a6f2_add_rejects_invalid_definitions_without_writing ... ok
+test manage::tests::a6f2_add_retry_resolves_already_committed_in_both_homes ... ok
+test manage::tests::a6f2_add_state_failure_is_a_failure_not_a_fallback ... ok
+test manage::tests::a6f2_add_to_state_rejects_a_duplicate_that_lives_only_in_the_file ... ok
+test manage::tests::a6f2_case_differing_names_coexist_in_the_merge_but_not_under_management ... ok
+test manage::tests::a6f2_child_spec_absent_marker_is_not_a_child ... ok
+test manage::tests::a6f2_child_spec_matching_marker_yields_the_role ... ok
+test manage::tests::a6f2_child_spec_naming_another_test_is_a_hard_failure - should panic ... ok
+test manage::tests::a6f2_child_spec_with_an_unknown_role_is_a_hard_failure - should panic ... ok
+test manage::tests::a6f2_child_spec_without_a_role_is_a_hard_failure - should panic ... ok
+test manage::tests::a6f2_edit_auth_transitions_follow_interpret_auth ... ok
+test manage::tests::a6f2_edit_base_url_on_a_stored_provider_reports_the_rebind_fact ... ok
+test manage::tests::a6f2_edit_credential_change_reports_resolvability_as_a_fact ... ok
+test manage::tests::a6f2_edit_not_found_and_shadowed_fact ... ok
+test manage::tests::a6f2_edit_state_provider_changes_only_the_named_fields ... ok
+test manage::tests::a6f2_edit_with_no_changes_resolves_already_applied ... ok
+test manage::tests::a6f2_race_adds_in_ai_toml_exactly_one_lands ... ok
+test manage::tests::a6f2_race_adds_in_state_exactly_one_lands ... ok
+test manage::tests::a6f2_race_disjoint_credential_edits_both_land ... ok
+test manage::tests::a6f2_race_renames_to_one_name_exactly_one_lands ... ok
+test manage::tests::a6f2_remove_absent_and_wrong_home_addressing ... ok
+test manage::tests::a6f2_remove_clears_the_pick_and_drops_the_override_in_the_same_transaction ... ok
+test manage::tests::a6f2_remove_of_a_shadowed_fallback_changes_nothing_effective ... ok
+test manage::tests::a6f2_remove_of_the_last_definition_discloses_the_restored_default ... ok
+test manage::tests::a6f2_remove_promotes_a_shadowed_twin_and_discloses_its_endpoint ... ok
+test manage::tests::a6f2_remove_reports_credential_fate_without_deleting_anything ... ok
+test manage::tests::a6f2_rename_migrates_the_pick_and_the_override ... ok
+test manage::tests::a6f2_rename_rejects_a_taken_target_in_either_home ... ok
+test manage::tests::a6f2_rename_retry_resolves_already_applied ... ok
+test manage::tests::a6f3_add_activation_lifts_a_recorded_block ... ok
+test manage::tests::a6f3_edit_of_a_file_provider_lands_via_the_span_writer ... ok
+test manage::tests::a6f3_edit_of_an_unprovable_file_entry_is_unmanaged_and_writes_nothing ... ok
+test manage::tests::a6f3_file_edit_validation_runs_inside_the_transaction ... ok
+test manage::tests::a6f3_file_remove_cleanup_pending_then_retry_completes_it ... ok
+test manage::tests::a6f3_file_rename_leaves_a_selector_naming_another_provider ... ok
+test manage::tests::a6f3_file_rename_migrates_the_selector_pick_and_override ... ok
+test manage::tests::a6f3_race_mixed_home_add_and_rename_exactly_one_lands ... ok
+test manage::tests::a6f3_remove_file_promotion_of_the_selected_provider_blocks_the_name ... ok
+test manage::tests::a6f3_remove_file_selector_selected_promotion_clears_the_selector_and_blocks ... ok
+test manage::tests::a6f3_remove_of_a_file_provider_lands_and_cleans_up ... ok
+test manage::tests::a6f3_remove_of_an_unprovable_file_entry_is_unmanaged_and_cleans_nothing ... ok
+test manage::tests::a6f3_remove_of_an_unselected_provider_sets_no_block ... ok
+test manage::tests::a6f3_remove_state_promotion_blocks_in_the_same_transaction_and_an_edit_lifts_it ... ok
+test manage::tests::a6f3_state_remove_does_not_clear_a_selector_pointing_at_a_shadowing_file_entry ... ok
+test manage::tests::a6f3_state_remove_selector_pending_then_retry_completes_it ... ok
+test manage::tests::a6f3_state_rename_migrates_the_ai_toml_selector ... ok
+test manage::tests::a6f3_state_rename_with_an_unprovable_selector_fails_only_the_selection_half ... ok
+test manage::tests::a6g_completion_generated_credential_id_slugs_and_suffixes ... ok
+test manage::tests::a6g_credential_wrappers_take_the_management_lock ... ok
+test manage::tests::a6g_delete_stored_credential_reports_references_and_store_outcomes ... FAILED
+test manage::tests::a6g_delete_stored_credential_shadowed_definitions_still_protect ... FAILED
+test manage::tests::a6g_remove_file_namevacated_selector_selected_blocks ... ok
+test manage::tests::a6g_remove_state_namevacated_selected_blocks ... ok
+test manage::tests::a6g_select_provider_leaves_other_names_blocks_in_force ... ok
+test manage::tests::a6g_select_provider_lifts_its_own_names_block ... ok
+test manage::tests::a6g_setup_credential_requires_consent_for_the_file_backend_and_stores_under_policy ... FAILED
+test manage::tests::e1_add_for_profile_writes_no_global_selection ... ok
+test paths::tests::config_dir_defaults_to_home_chain ... ok
+test paths::tests::config_dir_empty_override_is_ignored ... ok
+test paths::tests::config_dir_env_override_wins_over_home ... ok
+test paths::tests::sessions_dir_defaults_to_home_dot_gev_and_ignores_config_dir ... ok
+test paths::tests::tmp_root_env_override_is_isolated_and_keeps_layout ... ok
+test paths::tests::tmp_roots_follow_home_and_owner_purpose_layout ... ok
+test persist::tests::append_locked_absent_file_is_the_gates_decision ... ok
+test persist::tests::append_locked_appends_by_replacement_preserving_bytes ... ok
+test persist::tests::append_locked_gate_refusal_writes_nothing ... ok
+test persist::tests::contention_deadline_returns_typed_lock_contended ... ok
+test persist::tests::create_new_file_creates_exactly_once ... ok
+test persist::tests::interrupted_replace_orphan_is_swept ... ok
+test persist::tests::killed_holder_lock_reacquired_target_intact ... ok
+test persist::tests::lock_sidecar_name_is_target_plus_lock ... ok
+test persist::tests::rename_over_an_open_target_retries_then_refuses ... ok
+test persist::tests::rendezvous_proves_exclusion ... ok
+test persist::tests::same_field_contention_last_writer_wins_never_torn ... ok
+test persist::tests::transact_aborted_transform_leaves_target_untouched ... ok
+test persist::tests::transact_bytes_round_trips_binary ... ok
+test persist::tests::transact_creates_an_absent_file ... ok
+test persist::tests::transact_no_change_writes_nothing ... ok
+test persist::tests::transact_rereads_and_replaces_existing ... ok
+test persist::tests::transact_text_rejects_non_utf8_as_malformed ... ok
+test persist::tests::transact_verified_checker_runs_under_the_lock ... ok
+test persist::tests::transact_verified_confirms_the_committed_bytes ... ok
+test persist::tests::transact_verified_negative_verdict_is_unconfirmed_not_failed ... ok
+test persist::tests::transact_verified_no_change_skips_the_checker ... ok
+test persist::tests::transaction_latency_measurement ... ok
+test persist::tests::two_processes_disjoint_updates_both_survive ... ok
+test persist::tests::verification_window_excludes_a_contender ... ok
+test profile::tests::c2_capabilities_parse_defaults_and_strictness ... ok
+test profile::tests::c2_capabilities_resolution_and_overrides ... ok
+test profile::tests::c2_edit_need_span_preserves_comments_and_unrelated_fields ... ok
+test profile::tests::c2_render_capture_and_template_carry_capabilities ... ok
+test profile::tests::c2_update_profile_writes_capabilities_through_the_transaction ... ok
+test profile::tests::c2x_capability_representations_parse_and_edit_in_agreement ... ok
+test profile::tests::c2x_clearing_capability_preserves_header_comment ... ok
+test profile::tests::c2x_record_model_pick_with_capabilities_section ... ok
+test profile::tests::c2x_scalar_append_lands_above_the_capabilities_section ... ok
+test profile::tests::closed_regime_ignores_legacy_state ... ok
+test profile::tests::closed_regime_unknown_provider_and_model_binding ... ok
+test profile::tests::create_list_remove_round_trip ... ok
+test profile::tests::e1_b4_literal_multiline_prompt_is_not_a_field ... ok
+test profile::tests::e1_b4_multiline_values_replace_and_clear ... ok
+test profile::tests::e1_b4_quoted_keys_and_trailing_comments ... ok
+test profile::tests::e1_b5_symlinked_profile_file_is_refused_and_removable ... ok
+test profile::tests::e1_b5_symlinked_profiles_dir_is_refused ... ok
+test profile::tests::e1_enumeration_surfaces_reserved_and_builtin_files ... ok
+test profile::tests::e1_explicit_names_are_never_normalized ... ok
+test profile::tests::e2_b5_windows_junction_profiles_dir_is_refused ... ok
+test profile::tests::e2_n2_record_model_pick_validates_association_in_the_transaction ... ok
+test profile::tests::e2_n3_clearing_a_model_preserves_its_trailing_comment ... ok
+test profile::tests::e2_n3_escaped_quoted_keys_are_manageable ... ok
+test profile::tests::edit_multiline_prompt_span ... ok
+test profile::tests::edit_preserves_comments_and_other_fields ... ok
+test profile::tests::name_grammar_and_reserved ... ok
+test profile::tests::parse_strictness ... ok
+test profile::tests::se1_f_freshness_change_detects_capabilities_only_differences ... ok
+test profile::tests::se1_f_omitted_and_explicit_default_capabilities_are_equivalent ... ok
+test profile::tests::se1_shell_capability_renders_and_edits_in_every_representation ... ok
+test session::b1_guard_tests::approve_refuses_to_overwrite_live_execution_handle_and_receiver ... ok
+test session::sink_tests::final_completion_commits_the_accumulated_text ... ok
+test session::sink_tests::non_final_completions_drop_the_pending_text ... ok
+test session::sink_tests::notices_collect_in_order_and_other_outcomes_change_nothing ... ok
+test spanwrite::tests::a6f3_already_applied_is_a_parsed_state_comparison ... ok
+test spanwrite::tests::a6f3_ambiguous_comment_attachment_is_preserved ... ok
+test spanwrite::tests::a6f3_auth_companion_rule_and_field_insertion ... ok
+test spanwrite::tests::a6f3_crlf_and_missing_final_newline ... ok
+test spanwrite::tests::a6f3_duplicate_names_target_the_effective_entry ... ok
+test spanwrite::tests::a6f3_entry_entangled_with_a_following_table ... ok
+test spanwrite::tests::a6f3_hand_edited_file_and_the_comment_block_rule ... ok
+test spanwrite::tests::a6f3_inline_and_flat_shapes_are_unmanaged ... ok
+test spanwrite::tests::a6f3_invalid_first_duplicate_targets_the_effective_entry ... ok
+test spanwrite::tests::a6f3_multi_line_strings_do_not_confuse_the_scan ... ok
+test spanwrite::tests::a6f3_post_a6e_stored_entry_edits ... ok
+test spanwrite::tests::a6f3_quoted_key_entry_is_unmanaged_but_its_neighbour_is_not ... ok
+test spanwrite::tests::a6f3_selector_clear_removes_the_line_and_keeps_the_seam ... ok
+test spanwrite::tests::a6f3_selector_rewrite_changes_only_the_value_token ... ok
+test spanwrite::tests::a6f3_template_edit_and_remove_preserve_everything_else ... ok
+test spanwrite::tests::a6f3_unknown_fields_and_a_following_table ... ok
+test temp::tests::concurrent_test_dirs_are_unique_and_isolated ... ok
+test temp::tests::missing_home_and_no_override_resolve_nothing ... ok
+test temp::tests::planted_symlink_at_old_fallback_location_is_never_used ... ok
+test temp::tests::relative_scratch_override_is_absolutized_at_allocation ... ok
+test temp::tests::runtime_file_lives_under_runtime_purpose_and_removes_on_drop ... ok
+test temp::tests::test_dir_lives_under_owner_purpose_and_removes_on_drop ... ok
+test temp::tests::whitespace_only_tmp_override_is_unset ... ok
+
+failures:
+
+---- gevcard::policy::tests::e4_installed_store_follows_the_persisted_policy stdout ----
+
+thread 'gevcard::policy::tests::e4_installed_store_follows_the_persisted_policy' (1072) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::e4_installed_store_refuses_a_conflicted_or_unknown_policy stdout ----
+
+thread 'gevcard::policy::tests::e4_installed_store_refuses_a_conflicted_or_unknown_policy' (13240) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::persist_appends_the_table_after_header_free_content stdout ----
+
+thread 'gevcard::policy::tests::persist_appends_the_table_after_header_free_content' (2852) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::persist_creates_the_file_when_absent stdout ----
+
+thread 'gevcard::policy::tests::persist_creates_the_file_when_absent' (2296) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::persist_creates_the_table_before_the_providers stdout ----
+
+thread 'gevcard::policy::tests::persist_creates_the_table_before_the_providers' (31472) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::persist_inserts_the_pointer_under_an_existing_header stdout ----
+
+thread 'gevcard::policy::tests::persist_inserts_the_pointer_under_an_existing_header' (30420) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::persist_is_already_persisted_when_the_pointer_matches stdout ----
+
+thread 'gevcard::policy::tests::persist_is_already_persisted_when_the_pointer_matches' (8092) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::persist_refuses_a_dotted_key_table stdout ----
+
+thread 'gevcard::policy::tests::persist_refuses_a_dotted_key_table' (8468) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::persist_refuses_a_header_line_inside_a_string stdout ----
+
+thread 'gevcard::policy::tests::persist_refuses_a_header_line_inside_a_string' (29332) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::persist_refuses_a_sideways_pointer_flip stdout ----
+
+thread 'gevcard::policy::tests::persist_refuses_a_sideways_pointer_flip' (29592) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::persist_refuses_an_unparseable_file stdout ----
+
+thread 'gevcard::policy::tests::persist_refuses_an_unparseable_file' (4588) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::persist_updates_a_trailing_table_in_place stdout ----
+
+thread 'gevcard::policy::tests::persist_updates_a_trailing_table_in_place' (10236) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::policy_defaults_when_the_table_is_absent stdout ----
+
+thread 'gevcard::policy::tests::policy_defaults_when_the_table_is_absent' (14560) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::setup_auto_falls_to_file_when_the_keyring_store_is_unavailable stdout ----
+
+thread 'gevcard::policy::tests::setup_auto_falls_to_file_when_the_keyring_store_is_unavailable' (2780) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::setup_auto_lands_on_file_with_consent_when_keyring_is_not_persistent stdout ----
+
+thread 'gevcard::policy::tests::setup_auto_lands_on_file_with_consent_when_keyring_is_not_persistent' (29612) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::setup_auto_never_lands_on_file_without_consent stdout ----
+
+thread 'gevcard::policy::tests::setup_auto_never_lands_on_file_without_consent' (5268) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::setup_auto_stores_into_keyring_and_persists_the_pointer stdout ----
+
+thread 'gevcard::policy::tests::setup_auto_stores_into_keyring_and_persists_the_pointer' (23808) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::setup_duplicate_across_backends_refuses stdout ----
+
+thread 'gevcard::policy::tests::setup_duplicate_across_backends_refuses' (31052) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::setup_explicit_file_requires_consent stdout ----
+
+thread 'gevcard::policy::tests::setup_explicit_file_requires_consent' (29400) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::setup_explicit_keyring_needs_no_consent stdout ----
+
+thread 'gevcard::policy::tests::setup_explicit_keyring_needs_no_consent' (23092) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::setup_oversized_envelope_is_a_size_limit_on_windows stdout ----
+
+thread 'gevcard::policy::tests::setup_oversized_envelope_is_a_size_limit_on_windows' (16280) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::setup_partial_pointer_failure_and_duplicate_free_retry stdout ----
+
+thread 'gevcard::policy::tests::setup_partial_pointer_failure_and_duplicate_free_retry' (31140) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::setup_persisted_backend_governs_later_setups stdout ----
+
+thread 'gevcard::policy::tests::setup_persisted_backend_governs_later_setups' (21712) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::setup_policy_pointer_conflict_is_an_error stdout ----
+
+thread 'gevcard::policy::tests::setup_policy_pointer_conflict_is_an_error' (17448) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::setup_provider_partial_definition_failure_and_retry stdout ----
+
+thread 'gevcard::policy::tests::setup_provider_partial_definition_failure_and_retry' (5432) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::setup_provider_requires_a_stored_provider stdout ----
+
+thread 'gevcard::policy::tests::setup_provider_requires_a_stored_provider' (22760) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::setup_recovers_an_existing_file_copy_without_fresh_consent stdout ----
+
+thread 'gevcard::policy::tests::setup_recovers_an_existing_file_copy_without_fresh_consent' (28960) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::setup_store_failure_writes_no_configuration stdout ----
+
+thread 'gevcard::policy::tests::setup_store_failure_writes_no_configuration' (21004) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::policy::tests::setup_unrecognized_policy_stores_nothing_and_writes_nothing stdout ----
+
+thread 'gevcard::policy::tests::setup_unrecognized_policy_stores_nothing_and_writes_nothing' (2288) panicked at src\gevcard\policy.rs:1319:76:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::tests::contract_suite_file_backend stdout ----
+
+thread 'gevcard::tests::contract_suite_file_backend' (28776) panicked at src\gevcard.rs:854:62:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::tests::file_backend_committed_but_unconfirmed_when_verification_fails stdout ----
+
+thread 'gevcard::tests::file_backend_committed_but_unconfirmed_when_verification_fails' (392) panicked at src\gevcard.rs:854:62:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::tests::file_backend_interrupted_write_residue_is_swept stdout ----
+
+thread 'gevcard::tests::file_backend_interrupted_write_residue_is_swept' (30532) panicked at src\gevcard.rs:854:62:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::tests::malformed_store_is_integrity_and_never_overwritten stdout ----
+
+thread 'gevcard::tests::malformed_store_is_integrity_and_never_overwritten' (12372) panicked at src\gevcard.rs:854:62:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::tests::store_under_a_regular_file_fails_typed stdout ----
+
+thread 'gevcard::tests::store_under_a_regular_file_fails_typed' (29776) panicked at src\gevcard.rs:854:62:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::tests::two_processes_same_credential_serialize_truthfully stdout ----
+
+thread 'gevcard::tests::two_processes_same_credential_serialize_truthfully' (1664) panicked at src\gevcard.rs:854:62:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::tests::two_processes_store_disjoint_credentials stdout ----
+
+thread 'gevcard::tests::two_processes_store_disjoint_credentials' (29140) panicked at src\gevcard.rs:854:62:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::tests::verification_holds_under_concurrent_disjoint_writes stdout ----
+
+thread 'gevcard::tests::verification_holds_under_concurrent_disjoint_writes' (8088) panicked at src\gevcard.rs:854:62:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- gevcard::winacl::tests::inherited_file_repairs_to_the_intended_descriptor stdout ----
+
+thread 'gevcard::winacl::tests::inherited_file_repairs_to_the_intended_descriptor' (6572) panicked at src\gevcard\winacl.rs:1086:30:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- manage::tests::a6g_delete_stored_credential_reports_references_and_store_outcomes stdout ----
+
+thread 'manage::tests::a6g_delete_stored_credential_reports_references_and_store_outcomes' (31608) panicked at src\manage\tests.rs:1774:10:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- manage::tests::a6g_delete_stored_credential_shadowed_definitions_still_protect stdout ----
+
+thread 'manage::tests::a6g_delete_stored_credential_shadowed_definitions_still_protect' (22044) panicked at src\manage\tests.rs:1774:10:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+---- manage::tests::a6g_setup_credential_requires_consent_for_the_file_backend_and_stores_under_policy stdout ----
+
+thread 'manage::tests::a6g_setup_credential_requires_consent_for_the_file_backend_and_stores_under_policy' (22384) panicked at src\manage\tests.rs:1774:10:
+called `Result::unwrap()` on an `Err` value: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }
+
+
+failures:
+    gevcard::policy::tests::e4_installed_store_follows_the_persisted_policy
+    gevcard::policy::tests::e4_installed_store_refuses_a_conflicted_or_unknown_policy
+    gevcard::policy::tests::persist_appends_the_table_after_header_free_content
+    gevcard::policy::tests::persist_creates_the_file_when_absent
+    gevcard::policy::tests::persist_creates_the_table_before_the_providers
+    gevcard::policy::tests::persist_inserts_the_pointer_under_an_existing_header
+    gevcard::policy::tests::persist_is_already_persisted_when_the_pointer_matches
+    gevcard::policy::tests::persist_refuses_a_dotted_key_table
+    gevcard::policy::tests::persist_refuses_a_header_line_inside_a_string
+    gevcard::policy::tests::persist_refuses_a_sideways_pointer_flip
+    gevcard::policy::tests::persist_refuses_an_unparseable_file
+    gevcard::policy::tests::persist_updates_a_trailing_table_in_place
+    gevcard::policy::tests::policy_defaults_when_the_table_is_absent
+    gevcard::policy::tests::setup_auto_falls_to_file_when_the_keyring_store_is_unavailable
+    gevcard::policy::tests::setup_auto_lands_on_file_with_consent_when_keyring_is_not_persistent
+    gevcard::policy::tests::setup_auto_never_lands_on_file_without_consent
+    gevcard::policy::tests::setup_auto_stores_into_keyring_and_persists_the_pointer
+    gevcard::policy::tests::setup_duplicate_across_backends_refuses
+    gevcard::policy::tests::setup_explicit_file_requires_consent
+    gevcard::policy::tests::setup_explicit_keyring_needs_no_consent
+    gevcard::policy::tests::setup_oversized_envelope_is_a_size_limit_on_windows
+    gevcard::policy::tests::setup_partial_pointer_failure_and_duplicate_free_retry
+    gevcard::policy::tests::setup_persisted_backend_governs_later_setups
+    gevcard::policy::tests::setup_policy_pointer_conflict_is_an_error
+    gevcard::policy::tests::setup_provider_partial_definition_failure_and_retry
+    gevcard::policy::tests::setup_provider_requires_a_stored_provider
+    gevcard::policy::tests::setup_recovers_an_existing_file_copy_without_fresh_consent
+    gevcard::policy::tests::setup_store_failure_writes_no_configuration
+    gevcard::policy::tests::setup_unrecognized_policy_stores_nothing_and_writes_nothing
+    gevcard::tests::contract_suite_file_backend
+    gevcard::tests::file_backend_committed_but_unconfirmed_when_verification_fails
+    gevcard::tests::file_backend_interrupted_write_residue_is_swept
+    gevcard::tests::malformed_store_is_integrity_and_never_overwritten
+    gevcard::tests::store_under_a_regular_file_fails_typed
+    gevcard::tests::two_processes_same_credential_serialize_truthfully
+    gevcard::tests::two_processes_store_disjoint_credentials
+    gevcard::tests::verification_holds_under_concurrent_disjoint_writes
+    gevcard::winacl::tests::inherited_file_repairs_to_the_intended_descriptor
+    manage::tests::a6g_delete_stored_credential_reports_references_and_store_outcomes
+    manage::tests::a6g_delete_stored_credential_shadowed_definitions_still_protect
+    manage::tests::a6g_setup_credential_requires_consent_for_the_file_backend_and_stores_under_policy
+
+test result: FAILED. 420 passed; 41 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.67s
+
+library 101
+   Compiling gev-ai v0.1.0 (C:\Users\ncode\scripts\gev\target\e1-3c5693c416\ai)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 12.01s
+
+running 1 test
+
+thread 'exec::windows::tests::e1::job_gap' (1532) panicked at src\exec\windows.rs:281:13:
+ownership test seam: panic immediately before native CloseHandle
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+R2 job panic=ownership test seam: panic immediately before native CloseHandle status=None stdin=false stdout=false job=0x180 query=Ok(0)
+test exec::windows::tests::e1::job_gap ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 488 filtered out; finished in 0.00s
+
+R2 job_gap 0
+
+running 1 test
+
+thread 'exec::windows::tests::e1::before_reservation' (29576) panicked at src\exec\windows.rs:3790:71:
+pre-reservation
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+R2 secondary=false panic=pre-reservation status=None stdin=false stdout=0x188 open=true
+
+thread 'exec::windows::tests::e1::before_reservation' (29576) panicked at src\exec\windows.rs:3790:71:
+pre-reservation
+
+thread 'exec::windows::tests::e1::before_reservation' (29576) panicked at src\exec\windows.rs:281:13:
+ownership test seam: panic immediately before native CloseHandle
+stack backtrace:
+   0:     0x7ff6b5d59c89 - std::backtrace_rs::backtrace::win64::trace
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\..\..\backtrace\src\backtrace\win64.rs:85
+   1:     0x7ff6b5d59c89 - std::backtrace_rs::backtrace::trace_unsynchronized
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\..\..\backtrace\src\backtrace\mod.rs:66
+   2:     0x7ff6b5d59c89 - std::sys::backtrace::_print_fmt
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\sys\backtrace.rs:74
+   3:     0x7ff6b5d59c89 - std::sys::backtrace::impl$0::print::impl$0::fmt
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\sys\backtrace.rs:44
+   4:     0x7ff6b5d6c9fe - core::fmt::write
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core\src\fmt\mod.rs:0
+   5:     0x7ff6b5d5f464 - core::io::write::default_write_fmt
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core\src\io\write.rs:402
+   6:     0x7ff6b5d5f464 - core::io::write::Write::write_fmt<std::sys::stdio::windows::Stderr>
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core\src\io\write.rs:335
+   7:     0x7ff6b5d38f15 - std::sys::backtrace::BacktraceLock::print
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\sys\backtrace.rs:47
+   8:     0x7ff6b5d38f15 - std::panicking::default_hook::closure$0
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:289
+   9:     0x7ff6b5d4e480 - std::panicking::default_hook
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:316
+  10:     0x7ff6b5d4e873 - std::panicking::panic_with_hook
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:811
+  11:     0x7ff6b5d39024 - std::panicking::panic_handler::closure$0
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:678
+  12:     0x7ff6b5d36b5f - std::sys::backtrace::__rust_end_short_backtrace<std::panicking::panic_handler::closure_env$0,never$>
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\sys\backtrace.rs:182
+  13:     0x7ff6b5d3982e - std::panicking::panic_handler
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:676
+  14:     0x7ff6b5d915ad - core::panicking::panic_fmt
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core\src\panicking.rs:80
+  15:     0x7ff6b52dded1 - gev_ai::exec::windows::test_seams::maybe_panic_before_close
+                               at C:\Users\ncode\scripts\gev\target\e1-3c5693c416\ai\src\exec\windows.rs:281
+  16:     0x7ff6b5123b33 - gev_ai::exec::windows::close_handle_once
+                               at C:\Users\ncode\scripts\gev\target\e1-3c5693c416\ai\src\exec\windows.rs:860
+  17:     0x7ff6b511a15a - gev_ai::exec::windows::OwnedHandle::try_close_in_place
+                               at C:\Users\ncode\scripts\gev\target\e1-3c5693c416\ai\src\exec\windows.rs:1005
+  18:     0x7ff6b511a874 - gev_ai::exec::windows::WindowsChildStdio::dispose_in_place
+                               at C:\Users\ncode\scripts\gev\target\e1-3c5693c416\ai\src\exec\windows.rs:1282
+  19:     0x7ff6b511bf5d - gev_ai::exec::windows::PrelaunchSetup::dispose
+                               at C:\Users\ncode\scripts\gev\target\e1-3c5693c416\ai\src\exec\windows.rs:1412
+  20:     0x7ff6b543f9b3 - gev_ai::exec::windows::impl$6::drop::closure$0
+                               at C:\Users\ncode\scripts\gev\target\e1-3c5693c416\ai\src\exec\windows.rs:1495
+  21:     0x7ff6b52cfc63 - core::ops::function::FnOnce::call_once<gev_ai::exec::windows::impl$6::drop::closure_env$0,tuple$<> >
+                               at C:\Users\ncode\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library\core\src\ops\function.rs:250
+  22:     0x7ff6b503485e - core::panic::unwind_safe::impl$25::call_once<tuple$<>,gev_ai::exec::windows::impl$6::drop::closure_env$0>
+                               at C:\Users\ncode\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library\core\src\panic\unwind_safe.rs:275
+  23:     0x7ff6b525f6f6 - std::panicking::catch_unwind::do_call<core::panic::unwind_safe::AssertUnwindSafe<gev_ai::exec::windows::impl$6::drop::closure_env$0>,tuple$<> >
+                               at C:\Users\ncode\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library\std\src\panicking.rs:573
+  24:     0x7ff6b51a86b3 - std::panic::catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<gev_ai::exec::windows::impl$18::drop::closure_env$0>,tuple$<> >
+  25:     0x7ff6b51a8526 - std::panicking::catch_unwind
+                               at C:\Users\ncode\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library\std\src\panicking.rs:541
+  26:     0x7ff6b51a8526 - std::panic::catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<gev_ai::exec::windows::impl$6::drop::closure_env$0>,tuple$<> >
+                               at C:\Users\ncode\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library\std\src\panic.rs:359
+  27:     0x7ff6b52bfd76 - gev_ai::exec::windows::impl$6::drop
+                               at C:\Users\ncode\scripts\gev\target\e1-3c5693c416\ai\src\exec\windows.rs:1494
+  28:     0x7ff6b52b3a0f - core::ptr::drop_glue<gev_ai::exec::windows::PrelaunchSetup>
+                               at C:\Users\ncode\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library\core\src\ptr\mod.rs:848
+  29:     0x7ff6b512356d - gev_ai::exec::windows::execute_process
+                               at C:\Users\ncode\scripts\gev\target\e1-3c5693c416\ai\src\exec\windows.rs:4004
+  30:     0x7ffa248b0500 - _CxxFrameHandler3
+  31:     0x7ffa248a3a91 - is_exception_typeof
+  32:     0x7ffa248af978 - _C_specific_handler
+  33:     0x7ffa248a2c78 - is_exception_typeof
+  34:     0x7ffa248b0311 - _CxxFrameHandler3
+  35:     0x7ffa3e95abcf - _chkstk
+  36:     0x7ffa3e80dd30 - RtlUnwindEx
+  37:     0x7ffa248afe76 - _C_specific_handler
+  38:     0x7ffa248a18f2 - is_exception_typeof
+  39:     0x7ffa248a1d17 - is_exception_typeof
+  40:     0x7ffa248a2d61 - is_exception_typeof
+  41:     0x7ffa248b0311 - _CxxFrameHandler3
+  42:     0x7ffa3e95ab4f - _chkstk
+  43:     0x7ffa3e8b6995 - RtlWow64GetCurrentMachine
+  44:     0x7ffa3e809f3d - RtlRaiseException
+  45:     0x7ffa3bf556ca - RaiseException
+  46:     0x7ffa248a5277 - CxxThrowException
+  47:     0x7ff6b5d5f81d - panic_unwind::imp::throw_exception
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/panic_unwind\src\seh.rs:279
+  48:     0x7ff6b5d5f775 - panic_unwind::imp::panic
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/panic_unwind\src\seh.rs:196
+  49:     0x7ff6b5d5f775 - panic_unwind::__rust_start_panic
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/panic_unwind\src\lib.rs:91
+  50:     0x7ff6b5d3961f - std::panicking::rust_panic
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:883
+  51:     0x7ff6b5d4e8ee - std::panicking::panic_with_hook
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:836
+  52:     0x7ff6b5d39024 - std::panicking::panic_handler::closure$0
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:678
+  53:     0x7ff6b5d36b5f - std::sys::backtrace::__rust_end_short_backtrace<std::panicking::panic_handler::closure_env$0,never$>
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\sys\backtrace.rs:182
+  54:     0x7ff6b5d3982e - std::panicking::panic_handler
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:676
+  55:     0x7ff6b5d915ad - core::panicking::panic_fmt
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core\src\panicking.rs:80
+  56:     0x7ff6b512346a - gev_ai::exec::windows::execute_process
+                               at C:\Users\ncode\scripts\gev\target\e1-3c5693c416\ai\src\exec\windows.rs:3790
+  57:     0x7ff6b50ed0d9 - gev_ai::exec::windows::tests::e1::before_reservation::closure$0
+                               at C:\Users\ncode\scripts\gev\target\e1-3c5693c416\ai\src\exec\windows.rs:8267
+  58:     0x7ff6b5034750 - core::panic::unwind_safe::impl$25::call_once<gev_ai::exec::windows::WindowsProcessRun,gev_ai::exec::windows::tests::e1::before_reservation::closure_env$0>
+                               at C:\Users\ncode\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library\core\src\panic\unwind_safe.rs:275
+  59:     0x7ff6b525f559 - std::panicking::catch_unwind::do_call<core::panic::unwind_safe::AssertUnwindSafe<gev_ai::exec::windows::tests::e1::before_reservation::closure_env$0>,gev_ai::exec::windows::WindowsProcessRun>
+                               at C:\Users\ncode\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library\std\src\panicking.rs:573
+  60:     0x7ff6b51a86b3 - std::panic::catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<gev_ai::exec::windows::impl$18::drop::closure_env$0>,tuple$<> >
+  61:     0x7ff6b51a8324 - std::panicking::catch_unwind
+                               at C:\Users\ncode\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library\std\src\panicking.rs:541
+  62:     0x7ff6b51a8324 - std::panic::catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<gev_ai::exec::windows::tests::e1::before_reservation::closure_env$0>,gev_ai::exec::windows::WindowsProcessRun>
+                               at C:\Users\ncode\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library\std\src\panic.rs:359
+  63:     0x7ff6b52eb547 - gev_ai::exec::windows::tests::e1::before_reservation
+                               at C:\Users\ncode\scripts\gev\target\e1-3c5693c416\ai\src\exec\windows.rs:8267
+  64:     0x7ff6b50ec5c8 - gev_ai::exec::windows::tests::e1::before_reservation::closure$0
+                               at C:\Users\ncode\scripts\gev\target\e1-3c5693c416\ai\src\exec\windows.rs:8257
+  65:     0x7ff6b52cf9d6 - core::ops::function::FnOnce::call_once<gev_ai::exec::windows::tests::e1::before_reservation::closure_env$0,tuple$<> >
+                               at C:\Users\ncode\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library\core\src\ops\function.rs:250
+  66:     0x7ff6b5c79cb0 - core::ops::function::FnOnce::call_once
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core\src\ops\function.rs:250
+  67:     0x7ff6b5c79cb0 - test::__rust_begin_short_backtrace<enum2$<core::result::Result<tuple$<>,alloc::string::String> >,enum2$<core::result::Result<tuple$<>,alloc::string::String> > (*)()>
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/test\src\lib.rs:701
+  68:     0x7ff6b5c8727b - test::run_test_in_process
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/test\src\lib.rs:724
+  69:     0x7ff6b5c8727b - test::run_test::closure$0
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/test\src\lib.rs:645
+  70:     0x7ff6b5c81b8d - test::run_test::closure$1
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/test\src\lib.rs:675
+  71:     0x7ff6b5c81b8d - std::sys::backtrace::__rust_begin_short_backtrace<test::run_test::closure_env$1,tuple$<> >
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\sys\backtrace.rs:166
+  72:     0x7ff6b5c8b215 - std::thread::lifecycle::spawn_unchecked::closure$1::closure$0
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\thread\lifecycle.rs:70
+  73:     0x7ff6b5c8b215 - core::panic::unwind_safe::impl$25::call_once
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core\src\panic\unwind_safe.rs:275
+  74:     0x7ff6b5c8b215 - std::panicking::catch_unwind::do_call
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:573
+  75:     0x7ff6b5c8b215 - std::panicking::catch_unwind
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panicking.rs:541
+  76:     0x7ff6b5c8b215 - std::panic::catch_unwind
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\panic.rs:359
+  77:     0x7ff6b5c8b215 - std::thread::lifecycle::spawn_unchecked::closure$1
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\thread\lifecycle.rs:68
+  78:     0x7ff6b5c8b215 - core::ops::function::FnOnce::call_once<std::thread::lifecycle::spawn_unchecked::closure_env$1<test::run_test::closure_env$1,tuple$<> >,tuple$<> >
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core\src\ops\function.rs:250
+  79:     0x7ff6b5d57b57 - std::sys::thread::windows::impl$0::new::thread_start
+                               at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std\src\sys\thread\windows.rs:58
+  80:     0x7ffa3c5cdda7 - BaseThreadInitThunk
+  81:     0x7ffa3e8b9c6c - RtlUserThreadStart
+R2 secondary=true panic=pre-reservation status=None stdin=true stdout=0xb4 open=true
+test exec::windows::tests::e1::before_reservation ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 488 filtered out; finished in 0.35s
+
+R2 before_reservation 0
+
+running 1 test
+R2 i=0 actual=0x198 SpawnFailed("application and working-directory paths must be non-empty absolute paths") Some("temporary child standard-handle cleanup failed (Win32 error 6); handle identity retained")
+R2 i=1 actual=0x19c SpawnFailed("custody registry is shut down; execution refused before spawn") Some("temporary child standard-handle cleanup failed (Win32 error 6); handle identity retained")
+R2 i=2 actual=0x1a0 SpawnFailed("custody registry is shut down; execution refused before spawn") Some("temporary child standard-handle cleanup failed (Win32 error 6); handle identity retained")
+R2 i=3 actual=0x1a4 SpawnFailed("custody registry is shut down; execution refused before spawn") Some("temporary child standard-handle cleanup failed (Win32 error 6); handle identity retained")
+R2 i=4 actual=0x1a8 SpawnFailed("custody registry is shut down; execution refused before spawn") Some("temporary child standard-handle cleanup failed (Win32 error 6); handle identity retained")
+R2 i=5 actual=0x1b8 SpawnFailed("custody registry is shut down; execution refused before spawn") Some("temporary child standard-handle cleanup failed (Win32 error 6); handle identity retained")
+R2 i=6 actual=0x1bc SpawnFailed("custody registry is shut down; execution refused before spawn") Some("temporary child standard-handle cleanup failed (Win32 error 6); handle identity retained")
+R2 i=7 actual=0x1c0 SpawnFailed("custody registry is shut down; execution refused before spawn") Some("temporary child standard-handle cleanup failed (Win32 error 6); handle identity retained")
+R2 i=8 actual=0x1c4 SpawnFailed("custody registry is shut down; execution refused before spawn") Some("temporary child standard-handle cleanup failed (Win32 error 6); handle identity retained")
+R2 i=9 actual=0x1c8 SpawnFailed("custody registry is shut down; execution refused before spawn") Some("temporary child standard-handle cleanup failed (Win32 error 6); handle identity retained")
+R2 after drop i=9 open=true
+test exec::windows::tests::e1::callers ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 488 filtered out; finished in 0.01s
+
+R2 callers 0
+R2 i=10 actual=0x1b0 SpawnFailed("custody registry is shut down; execution refused before spawn") Some("temporary child standard-handle cleanup failed (Win32 error 6); handle identity retained")
+
+thread 'exec::windows::tests::e1::callers' (30392) panicked at src\exec\windows.rs:8295:95:
+caller unwind
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+R2 after drop i=10 open=true
+R2 nine simultaneous writers recovered
+
+running 1 test
+
+thread 'exec::windows::tests::e1::native_fail' (13132) panicked at src\exec\windows.rs:281:13:
+ownership test seam: panic immediately before native CloseHandle
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+R2 native panic=ownership test seam: panic immediately before native CloseHandle report=CustodyReport { custody_id: CustodyId(1), execution_id: ExecutionId(7), dispatch_id: DispatchId(1), phase: Failed, leader_exit_known: false, live_members: None, attempts: 0, age: 2.5155ms, last_error: Some("custody settlement interrupted by unwind; lease quarantined, not reclaimed"), resources_not_reclaimed: false } stdin=true stdout=false job=false
+
+thread 'exec::windows::tests::e1::native_fail' (13132) panicked at src\exec\windows.rs:1965:13:
+Windows terminal disposal incomplete: terminal temporary handle disposal interrupted before native close; handle identity retained
+R2 explicit=Some(CustodyReport { custody_id: CustodyId(1), execution_id: ExecutionId(7), dispatch_id: DispatchId(1), phase: Abandoned, leader_exit_known: false, live_members: None, attempts: 0, age: 2.7494ms, last_error: Some("custody settlement interrupted by unwind; lease quarantined, not reclaimed"), resources_not_reclaimed: true }) stdin=true
+test exec::windows::tests::e1::native_fail ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 488 filtered out; finished in 0.01s
+
+R2 native_fail 0
+
+running 1 test
+R2 membership 0 Unresolved AttemptedUnknown Some("assignment membership query reported invalid handle while both handles remain valid; ownership retained") handles=(Some(0x1a0), Some(0x190))
+R2 recovered Failed Reclaimed
+R2 membership 5 Unresolved AttemptedUnknown Some("assignment membership query reported invalid handle; process identity probe inconclusive (Win32 error 5); handle retained") handles=(Some(0xc8), Some(0x190))
+R2 recovered Failed Reclaimed
+test exec::windows::tests::e1::membership ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 488 filtered out; finished in 0.02s
+
+R2 membership 0
+
+running 1 test
+E1 refusal SpawnFailed("custody registry is shut down; execution refused before spawn") Failed(CleanupFailure { reason: "supplied child stdout disposal failed (Win32 error 6); handle identity retained", phase: Failed, leader_exit_known: false, live_members: None, attempts: 1, resources_not_reclaimed: true }) custody=None status=None stdin=false writer=true peek=true
+E1 owner writer close => ERROR_BROKEN_PIPE
+test exec::windows::tests::e1::refusal ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 488 filtered out; finished in 0.00s
+
+R2 refusal 0
+
+running 1 test
+C1 revalidation Rejected { code: 6 } then Ambiguous { code: 6, probe_code: Some(5) } owned=true open=true
+test exec::windows::tests::e1::revalidate ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 488 filtered out; finished in 0.00s
+
+R2 revalidate 0
+
+running 1 test
+E1 natural ready=41.4624ms 3 live verified, elapsed=46.559ms winner=Exited(27) return signals=[true, false, false] active=0 eventual=3 job_kills=1 attempts=0
+E1 cancel ready=30.8332ms 3 live verified, elapsed=48.5035ms winner=Cancelled return signals=[true, true, true] active=0 eventual=3 job_kills=1 attempts=0
+E1 timeout ready=30.2709ms 3 live verified, elapsed=1.5097278s winner=TimedOut return signals=[true, true, true] active=0 eventual=3 job_kills=1 attempts=0
+E1 external ready=29.1922ms 3 live verified, elapsed=30.9961ms winner=Exited(71) return signals=[true, false, false] active=0 eventual=3 job_kills=1 attempts=0
+E1 query ready=30.1878ms 3 live verified, elapsed=33.9995ms winner=Exited(27) return signals=[true, false, false] active=0 eventual=3 job_kills=1 attempts=0
+test exec::windows::tests::e1::trees ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 488 filtered out; finished in 1.68s
+
+R2 trees 0
+
+running 1 test
+E1 0x103 Exited(259)
+E1 0xc1234567 Exited(-1054653081)
+E1 unlisted event clear, listed same event set, stdin EOF + merged stdout/stderr
+test exec::windows::tests::e1::codes_and_inheritance ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 488 filtered out; finished in 0.06s
+
+R2 codes_and_inheritance 0
+
+running 1 test
+
+thread 'exec::windows::tests::e1::quota' (31348) panicked at src\exec\windows.rs:8161:5:
+assertion `left == right` failed
+  left: Err(6)
+ right: Ok(0)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test exec::windows::tests::e1::quota ... FAILED
+
+failures:
+
+failures:
+    exec::windows::tests::e1::quota
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 488 filtered out; finished in 0.04s
+
+R2 quota 101
+
+running 1 test
+E1 restrictive SpawnFailed("CreateProcessW failed (Win32 error 1816)") created=false assign=0 resume=0
+test exec::windows::tests::e1::restrictive ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 488 filtered out; finished in 0.00s
+
+R2 restrictive 0
+
+running 1 test
+E1 gate both: Cancelled NotAttempted, signaled=Ok(true)
+E1 gate expiry: TimedOut NotAttempted, signaled=Ok(true)
+E1 gate external: Uncertain("ResumeThread returned 0 (already unsuspended); execution history uncertain") AlreadyUnsuspended, signaled=Ok(true)
+test exec::windows::tests::e1::final_gate ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 488 filtered out; finished in 0.89s
+
+R2 final_gate 0

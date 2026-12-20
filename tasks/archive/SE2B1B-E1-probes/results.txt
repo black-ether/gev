@@ -1,0 +1,137 @@
+SE2b.1b-E1 | 5dcec3b2755f68b5213d1aacbe39a4e30086f7ec | native x86_64-pc-windows-msvc
+Selected output. Build chatter and incidental stack frames omitted. Test success means the observation completed.
+
+Serial regressions, locked and offline
+windows  test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 402 filtered out; finished in 3.79s
+custody  test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 415 filtered out; finished in 1.15s
+lib-retry  test result: ok. 435 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 24.22s
+shell-retry  test result: ok. 44 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.67s
+
+Default parallel Windows runs, no added tests
+test result: FAILED. 21 passed; 12 failed; 0 ignored; 0 measured; 402 filtered out; finished in 4.98s
+E1 unmodified default parallel exit 101
+test result: FAILED. 18 passed; 15 failed; 0 ignored; 0 measured; 402 filtered out; finished in 3.24s
+E1 unmodified default parallel exit 101
+Selected cross-test evidence from run 2
+
+---- exec::windows::tests::panic_after_confirmed_acquisition_emergency_cleanup_settles_suspended_process stdout ----
+
+thread 'exec::windows::tests::panic_after_confirmed_acquisition_emergency_cleanup_settles_suspended_process' (3548) panicked at src\exec\windows.rs:4538:9:
+seam must unwind after confirmed acquisition
+
+---- exec::windows::tests::native_exit_code_bits_include_259_and_high_bit stdout ----
+
+thread '<unnamed>' (2940) panicked at src\exec\windows.rs:209:13:
+ownership test seam: panic after confirmed acquisition success before publication
+
+thread 'exec::windows::tests::native_exit_code_bits_include_259_and_high_bit' (29928) panicked at src\exec\windows.rs:3546:14:
+supervisor did not return within watchdog bound: Disconnected
+
+
+Independent probes with only test additions
+E1 early
+E1 cancel Cancelled Complete closes=0 open=[true, true] output_writer_alive=true registry=false
+E1 expired TimedOut Complete closes=0 open=[true, true] output_writer_alive=true registry=false
+E1 overflow SpawnFailed("timeout is out of range and cannot form an absolute deadline") Complete closes=0 open=[true, true] output_writer_alive=true registry=false
+E1 relative SpawnFailed("application and working-directory paths must be non-empty absolute paths") Complete closes=0 open=[true, true] output_writer_alive=true registry=false
+E1 cwd SpawnFailed("application and working-directory paths must be non-empty absolute paths") Complete closes=0 open=[true, true] output_writer_alive=true registry=false
+E1 command SpawnFailed("command line must be non-empty and NUL-terminated") Complete closes=0 open=[true, true] output_writer_alive=true registry=false
+E1 env SpawnFailed("environment block must be double-NUL-terminated UTF-16") Complete closes=0 open=[true, true] output_writer_alive=true registry=false
+E1 closed SpawnFailed("custody registry is shut down; execution refused before spawn") Complete closes=0 open=[true, true] output_writer_alive=true registry=false
+E1 missing SpawnFailed("CreateProcessW failed (Win32 error 2)") Complete closes=3 open=[false, false] output_writer_alive=false registry=false
+test exec::windows::tests::e1::early ... ok
+E1 exit 0
+E1 trees
+E1 natural ready=49.3277ms 3 live verified, elapsed=54.682ms winner=Exited(27) return signals=[true, false, false] active=0 eventual=3 job_kills=1 attempts=0
+E1 cancel ready=34.1266ms 3 live verified, elapsed=48.989ms winner=Cancelled return signals=[true, true, true] active=0 eventual=3 job_kills=1 attempts=0
+E1 timeout ready=34.3155ms 3 live verified, elapsed=1.516893s winner=TimedOut return signals=[true, true, false] active=0 eventual=3 job_kills=1 attempts=0
+E1 external ready=34.5241ms 3 live verified, elapsed=35.9916ms winner=Exited(71) return signals=[true, false, false] active=0 eventual=3 job_kills=1 attempts=0
+E1 query ready=30.5692ms 3 live verified, elapsed=34.4963ms winner=Exited(27) return signals=[true, false, false] active=0 eventual=3 job_kills=1 attempts=0
+test exec::windows::tests::e1::trees ... ok
+E1 exit 0
+E1 codes_and_inheritance
+E1 0x103 Exited(259)
+E1 0xc1234567 Exited(-1054653081)
+E1 unlisted event clear, listed same event set, stdin EOF + merged stdout/stderr
+test exec::windows::tests::e1::codes_and_inheritance ... ok
+E1 exit 0
+E1 quota
+E1 suspended success -> actual assignment SpawnFailed("job assignment failed (Win32 error 1816); process was never resumed"), resume=0, target signaled, code=Ok(1), active=0 filler=Ok(ExitStatus(ExitStatus(1))) direct_kills=1 job_kills=1
+test exec::windows::tests::e1::quota ... ok
+E1 exit 0
+E1 restrictive
+E1 restrictive SpawnFailed("CreateProcessW failed (Win32 error 1816)") created=false assign=0 resume=0
+test exec::windows::tests::e1::restrictive ... ok
+E1 exit 0
+E1 final_gate
+E1 gate both: Cancelled NotAttempted, signaled=Ok(true)
+E1 gate expiry: TimedOut NotAttempted, signaled=Ok(true)
+E1 gate external: Uncertain("ResumeThread returned 0 (already unsuspended); execution history uncertain") AlreadyUnsuspended, signaled=Ok(true)
+test exec::windows::tests::e1::final_gate ... ok
+E1 exit 0
+E1 panic_unresolved
+ownership test seam: panic after confirmed acquisition success before publication
+E1 confirmed panic => Failed attempts=0 signaled=true termination calls=1 -> Abandoned no retry
+test exec::windows::tests::e1::panic_unresolved ... ok
+E1 exit 0
+E1 reclaim
+E1 withheld query Failed(CleanupFailure { reason: "job accounting query failed (Win32 error 5)", phase: Unresolved, leader_exit_known: true, live_members: None, attempts: 1, resources_not_reclaimed: true }) first=Cleaning final=Reclaimed cumulative=1 job_calls=2
+test exec::windows::tests::e1::reclaim ... ok
+E1 exit 0
+E1 lost
+E1 loss unassigned Failed(CleanupFailure { reason: "private Job Object ownership lost", phase: OwnershipLost, leader_exit_known: false, live_members: None, attempts: 1, resources_not_reclaimed: true }) cumulative=0 process_kills=0 job_kills=0 live_after_abandon=true lost_slot_open=true
+test exec::windows::tests::e1::lost ... ok
+E1 exit 0
+E1 proof
+E1 unknown actual=false resolved=Failed, cached Reclaimed, no requery or termination
+E1 unknown actual=true resolved=Confirmed, cached Reclaimed, no requery or termination
+test exec::windows::tests::e1::proof ... ok
+E1 exit 0
+E1 close_error
+E1 protected stdio cleanup=Failed(CleanupFailure { reason: "temporary child standard-handle cleanup failed (Win32 error 6)", phase: Unresolved, leader_exit_known: true, live_members: Some(0), attempts: 1, resources_not_reclaimed: true }) phase=Unresolved after disposition open=true
+E1 protected job cleanup=Complete phase=Reclaimed after disposition open=true
+test exec::windows::tests::e1::close_error ... ok
+E1 exit 0
+E1 empty
+E1 synthetic empty attempt=Quarantined observe=Reclaimed observed_exit=false registry=Reclaimed exit=true members=Some(0)
+test exec::windows::tests::e1::empty ... ok
+E1 exit 0
+E1 reduced_rights
+E1 restricted no-terminate native error=5 disposition=Unresolved live=true signal=false code=None members=Some(0) error=Some("process termination failed (Win32 error 5)")
+E1 restricted no-code native error=5 disposition=Reclaimed live=false signal=true code=None members=Some(0) error=Some("leader exit code unavailable (Win32 error 5)")
+test exec::windows::tests::e1::reduced_rights ... ok
+E1 exit 0
+
+Quota rerun with explicit marker positive control, followed by scratch-only injected failures
+E1 quota
+E1 suspended success -> actual assignment SpawnFailed("job assignment failed (Win32 error 1816); process was never resumed"), resume=0, target signaled, code=Ok(1), active=0 filler=Ok(ExitStatus(ExitStatus(1))) direct_kills=1 job_kills=1
+test exec::windows::tests::e1::quota ... ok
+E1 exit 0
+E1 injected no_code
+E1 withheld exit code SpawnFailed("job assignment failed (Win32 error 5); process was never resumed") leader_signal=true cleanup=Complete phase=Reclaimed
+test exec::windows::tests::e1::no_code ... ok
+E1 exit 0
+E1 injected no_kill
+E1 withheld terminate Failed(CleanupFailure { reason: "process termination failed (Win32 error 5)", phase: Unresolved, leader_exit_known: false, live_members: Some(0), attempts: 1, resources_not_reclaimed: true }) process_live=true job_active=Ok(0)
+test exec::windows::tests::e1::no_kill ... ok
+E1 exit 0
+E1 injected terminal_panic
+E1 panic before CloseHandle
+E1 release panic=true exact handle open=true retained in lease=false job still owned=true
+test exec::windows::tests::e1::terminal_panic ... ok
+E1 exit 0
+E1 injected published_panic
+E1 second panic
+E1 second panic
+E1 published panic=true phase=Failed process and job retained=true attempts=0
+test exec::windows::tests::e1::published_panic ... ok
+E1 exit 0
+E1 injected double_panic
+ownership test seam: panic after confirmed acquisition success before publication
+E1 second panic
+  15:     0x7ff76dc90d13 - gev_ai::exec::windows::query_job_active_processes
+  16:     0x7ff76dc8ec52 - gev_ai::exec::windows::cleanup_windows_lease
+  17:     0x7ff76de1d899 - gev_ai::exec::windows::impl$9::drop
+  18:     0x7ff76de10f3f - core::ptr::drop_glue<gev_ai::exec::windows::AcquisitionGuard>
+  19:     0x7ff76df90399 - gev_ai::exec::windows::ArmedProcessOutputSlot::acquire_process<gev_ai::exec::windows::execute_process::closure_env$0>
+E1 exit 3221226505

@@ -1,0 +1,507 @@
+   Compiling gev-ai v0.1.0 (C:\Users\ncode\scripts\gev\target\e1-003596bfef\ai)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.22s
+     Running unittests src\lib.rs (target/e1-003596bfef/build\debug\build\gev-ai/328513b818ab2058\out\gev_ai-328513b818ab2058.exe)
+
+running 450 tests
+test ailog::tests::bootstrap_logger_never_invokes_produce_when_creation_fails ... ok
+test ailog::tests::bootstrap_logger_writes_session_start_and_scrubs_secrets ... ok
+test ailog::tests::c1_turn_start_carries_the_effective_record_without_prompt_text ... ok
+test ailog::tests::cancelled_request_sequence_records_the_partial ... ok
+test ailog::tests::concurrent_sessions_are_isolated_under_one_base ... ok
+test ailog::tests::e1_effective_record_distinguishes_configured_from_applied ... ok
+test ailog::tests::events_and_payloads_are_written_and_scrubbed ... ok
+test ailog::tests::execution_records_scrub_json_escapable_secrets_structurally ... ok
+test ailog::tests::late_request_end_amends_the_finalized_turn ... ok
+test ailog::tests::late_retrieval_amends_the_finalized_turn ... ok
+test ailog::tests::no_secret_run_has_no_redaction_marks ... ok
+test ailog::tests::plain_text_retrieval_scalars_always_take_the_text_redaction_path ... ok
+test ailog::tests::redaction_is_explicitly_marked ... ok
+test ailog::tests::repository_update_is_additive_seeded_and_deduplicated ... ok
+test ailog::tests::resolution_and_off_do_not_create_directories ... ok
+test ailog::tests::resolve_log_dir_precedence_default_and_disable ... ok
+test ailog::tests::rfc3339_known_instants ... ok
+test ailog::tests::session_start_record_carries_the_shared_fields_and_merges_host_fields ... ok
+test ailog::tests::sha256_known_vectors ... ok
+test ailog::tests::short_secrets_are_protected_and_cannot_corrupt_records ... ok
+test ailog::tests::sidecar_scrub_is_structural_for_json_literals_and_keys ... ok
+test ailog::tests::streaming_redaction_is_chunk_independent_with_prefix_overlapping_secrets ... ok
+test aistate::tests::a6f3_blocked_records_parse_render_and_round_trip ... ok
+test aistate::tests::a7a_ai_only_state_file_render_bytes ... ok
+test aistate::tests::a7b_ai_owner_writes_preserve_the_viewer_triple_and_unknowns ... ok
+test aistate::tests::a8b_checked_load_distinguishes_absent_valid_and_unreliable ... ok
+test aistate::tests::two_processes_disjoint_ai_slice_updates_both_survive ... ok
+test client::tests::a6c3_torn_file_is_refused_as_ineligible ... ok
+test client::tests::a6d_append_outcome_mapping_by_fault_injection ... ok
+test client::tests::a6d_append_presence_check_counts_the_auth_fields ... ok
+test client::tests::a6d_append_writes_auth_lines_only_where_derivation_would_lose_them ... ok
+test client::tests::a6d_auth_fields_survive_resolution_and_merge ... ok
+test client::tests::a6d_explicit_auth_values_parse ... ok
+test client::tests::a6d_fix_rejections_are_recorded_structured_and_ride_the_merge ... ok
+test client::tests::a6d_fix_resolve_blocks_a_rejected_pick_and_selector ... ok
+test client::tests::a6d_fix_resolve_blocks_the_only_provider_instead_of_the_default ... ok
+test client::tests::a6d_fix_resolve_keeps_the_deleted_provider_fallthrough ... ok
+test client::tests::a6d_invalid_auth_shapes_are_rejected_and_recorded ... ok
+test client::tests::a6d_resolution_dispatches_on_the_method_alone ... ok
+test client::tests::a6d_store_dispatch_maps_every_failure_class ... ok
+test client::tests::a6e3_append_appends_to_a_fresh_template_file ... ok
+test client::tests::a6e3_append_appends_to_a_gevcard_only_file ... ok
+test client::tests::a6e3_append_appends_when_gevcard_precedes_providers ... ok
+test client::tests::a6e3_append_appends_when_the_gevcard_header_carries_a_comment ... ok
+test client::tests::a6e3_append_appends_when_the_gevcard_header_is_indented ... ok
+test client::tests::a6e3_append_refuses_a_spaced_gevcard_header ... ok
+test client::tests::a6e3_append_refuses_an_array_gevcard_header ... ok
+test client::tests::a6e3_append_refuses_gevcard_beside_a_foreign_table ... ok
+test client::tests::a6e3_append_refuses_when_gevcard_follows_providers ... ok
+test client::tests::a6f1_engine_exact_name_fallback_is_shadowed_by_the_file_entry ... ok
+test client::tests::a6f1_engine_merge_is_case_sensitive_and_pick_matching_is_exact ... ok
+test client::tests::a6f1_probe_already_applied_is_a_parsed_state_comparison ... ok
+test client::tests::a6f1_probe_auth_companion_rule_and_field_insertion ... ok
+test client::tests::a6f1_probe_comment_attachment_is_mechanical_stated_and_bounded ... ok
+test client::tests::a6f1_probe_crlf_and_missing_final_newline ... ok
+test client::tests::a6f1_probe_duplicate_names_target_the_effective_entry ... ok
+test client::tests::a6f1_probe_entry_entangled_with_a_following_table ... ok
+test client::tests::a6f1_probe_gate_interaction_after_writer_edits ... ok
+test client::tests::a6f1_probe_hand_edited_file_and_the_comment_block_rule ... ok
+test client::tests::a6f1_probe_inline_and_flat_shapes_are_unmanaged ... ok
+test client::tests::a6f1_probe_invalid_first_duplicate_targets_the_effective_entry ... ok
+test client::tests::a6f1_probe_multi_line_strings_do_not_confuse_the_scan ... ok
+test client::tests::a6f1_probe_post_a6e_stored_entry_edits ... ok
+test client::tests::a6f1_probe_quoted_key_entry_is_unmanaged_but_its_neighbour_is_not ... ok
+test client::tests::a6f1_probe_template_edit_and_remove_preserve_everything_else ... ok
+test client::tests::a6f1_probe_unknown_fields_and_a_following_table ... ok
+test client::tests::a6f2_test_connection_both_steps_failed ... ok
+test client::tests::a6f2_test_connection_models_ok_chat_failed_is_not_usable ... ok
+test client::tests::a6f2_test_connection_models_unsupported_chat_ok_is_usable_with_caveat ... ok
+test client::tests::a6f2_test_connection_never_carries_the_key_in_its_report ... ok
+test client::tests::a6f2_test_connection_reports_both_steps_ok ... ok
+test client::tests::a6f2_test_connection_stored_auth_follows_no_redirect_on_either_step ... ok
+test client::tests::a6f2_test_connection_without_a_model_never_attempts_chat ... ok
+test client::tests::a6f3_resolve_enforces_removal_blocks ... ok
+test client::tests::a6g_resolve_fallthrough_guard_covers_any_stand_in ... ok
+test client::tests::a8d_freshness_change_classifies_each_security_field ... ok
+test client::tests::all_definitions_includes_shadowed_entries_and_shares_the_interpretation ... ok
+test client::tests::append_attempt_distinguishes_ineligibility_from_failure ... ok
+test client::tests::append_attempt_lock_contention_is_a_failure_not_a_verdict ... ok
+test client::tests::append_by_replacement_preserves_every_original_byte ... ok
+test client::tests::append_provider_appends_to_a_providers_only_file ... ok
+test client::tests::append_provider_appends_to_an_empty_file ... ok
+test client::tests::append_provider_appends_when_the_providers_header_is_indented ... ok
+test client::tests::append_provider_appends_without_touching_existing_bytes ... ok
+test client::tests::append_provider_falls_back_when_the_path_is_a_directory ... ok
+test client::tests::append_provider_refuses_a_foreign_table_after_providers_entries ... ok
+test client::tests::append_provider_refuses_when_a_bracket_line_hides_in_a_multiline_string ... ok
+test client::tests::append_provider_refuses_when_a_table_header_would_capture_the_entry ... ok
+test client::tests::append_provider_with_a_duplicate_name_still_appends_and_the_first_wins ... ok
+test client::tests::append_retry_after_a_committed_append_resolves_already_committed ... ok
+test client::tests::capability_annotation_renders_only_what_was_reported ... ok
+test client::tests::config_defaults_and_per_field_fallback ... ok
+test client::tests::context_policy_parses_with_view_as_default ... ok
+test client::tests::e4_discovery_resolution_enforces_the_same_destination_rules ... ok
+test client::tests::e4_endpoint_origin_loopback_classification ... ok
+test client::tests::e4_endpoint_origin_parses_and_normalizes ... ok
+test client::tests::e4_live_resolution_maps_every_store_class ... ok
+test client::tests::e4_live_resolution_refuses_remote_http ... ok
+test client::tests::e4_live_resolution_releases_a_bound_credential ... ok
+test client::tests::e4_live_resolution_withholds_on_origin_mismatch ... ok
+test client::tests::e4_nonstored_post_redirect_withholds_authorization_and_completes ... ok
+test client::tests::e4_stored_chat_request_never_follows_a_redirect ... ok
+test client::tests::e4_stored_model_fetch_never_follows_a_redirect ... ok
+test client::tests::interrupted_append_leaves_old_or_new_and_never_wedges ... ok
+test client::tests::need_parsing_all_three_forms ... ok
+test client::tests::need_parsing_rejects_malformed ... ok
+test client::tests::ollama_profile_is_keyless_with_the_local_default_endpoint ... ok
+test client::tests::parse_models_reads_ids_context_and_free ... ok
+test client::tests::parse_models_reads_reported_capabilities_per_provider_shape ... ok
+test client::tests::parse_models_tolerates_malformed_capability_fields ... ok
+test client::tests::providers_list_parsing_skips_and_dedups ... ok
+test client::tests::request_body_omits_usage_for_non_openrouter_hosts ... ok
+test client::tests::request_body_omits_usage_for_openrouter_hosts_too ... ok
+test client::tests::resolve_key_reads_the_named_variable_at_call_time ... ok
+test client::tests::resolve_prefers_state_then_config_then_first_and_model_override_wins ... ok
+test client::tests::se1_f_freshness_change_classifies_capability_changes ... ok
+test client::tests::template_creation_retries_after_a_failed_attempt ... ok
+test client::tests::template_default_provider_is_stored_with_its_credential ... ok
+test client::tests::template_parses_to_the_defaults ... ok
+test client::tests::test_connection_chat_step_sends_no_usage_off_openrouter ... ok
+test client::tests::two_processes_appending_different_providers_both_land ... ok
+test client::tests::usage_line_formats_present_parts ... ok
+test client::tests::v1_flat_fields_synthesise_a_single_provider ... ok
+test context::tests::c2_disabled_core_omits_need_and_fetch_promises_for_every_policy ... ok
+test context::tests::compose_layers_joins_user_before_host ... ok
+test context::tests::context_message_carries_outline_target_and_question ... ok
+test context::tests::context_message_renders_a_selection_target ... ok
+test context::tests::folded_context_message_formats_view_target_and_blocks ... ok
+test context::tests::folded_core_swaps_only_the_context_paragraph ... ok
+test context::tests::merge_ranges_merges_overlaps_and_adjacency_only ... ok
+test context::tests::se1_shell_prompt_layer_is_absent_when_disabled_and_appended_when_enabled ... ok
+test context::tests::subtract_visible_splits_ranges_around_visible_lines ... ok
+test context::tests::system_content_layers_extra_before_core ... ok
+test context::tests::token_estimates_and_formatting ... ok
+test context::tests::view_context_message_is_view_and_question_only ... ok
+test context::tests::view_core_swaps_only_the_context_paragraph ... ok
+test exec::collector::tests::ansi_sanitisation_and_redaction_keep_the_invariant ... ok
+test exec::collector::tests::chunking_is_independent_when_byte_and_line_bounds_both_bind ... ok
+test exec::collector::tests::chunking_matrix_covers_prefix_overlapping_secrets ... ok
+test exec::collector::tests::chunking_matrix_covers_redaction_utf8_limits_and_overlap ... ok
+test exec::collector::tests::control_sequences_are_stripped_across_chunk_boundaries ... ok
+test exec::collector::tests::excerpt_is_chunking_independent_for_the_same_byte_stream ... ok
+test exec::collector::tests::explicit_zero_byte_or_line_limits_stay_consistent ... ok
+test exec::collector::tests::head_tail_seams_do_not_overlap_or_lose_accounting ... ok
+test exec::collector::tests::head_tail_split_at_the_byte_cap_is_25_75 ... ok
+test exec::collector::tests::head_tail_split_at_the_line_cap_is_25_75 ... ok
+test exec::collector::tests::invalid_utf8_is_replaced_and_accounting_stays_in_sanitised_units ... ok
+test exec::collector::tests::invalid_utf8_large_inputs_stay_linear_and_correct ... ok
+test exec::collector::tests::normalize_excerpt_enforces_limits_and_restores_invariants ... ok
+test exec::collector::tests::one_line_longer_than_the_cap_is_still_bounded ... ok
+test exec::collector::tests::redaction_holds_across_chunks_overlaps_and_truncation_seams ... ok
+test exec::collector::tests::ten_mebibyte_stream_has_bounded_working_memory ... ok
+test exec::collector::tests::untruncated_output_is_retained_exactly ... ok
+test exec::custody::tests::abandon_observation_panic_records_abandoned_without_repeating_observe_or_extra_attempt ... ok
+test exec::custody::tests::admission_closure_and_reservation_are_atomic_under_shutdown_race ... ok
+test exec::custody::tests::disarming_panic_during_reclaimer_retry_quarantines_and_stops_retry ... ok
+test exec::custody::tests::disarming_panic_during_settle_quarantines_and_disposal_does_not_repeat_disarm ... ok
+test exec::custody::tests::disarming_panic_during_unwind_quarantines_actual_lease ... ok
+test exec::custody::tests::duplicate_dispatch_is_refused_and_no_resource_rollback_releases ... ok
+test exec::custody::tests::early_ack_on_non_releasing_phase_is_ignored_until_late_ack ... ok
+test exec::custody::tests::independent_process_and_reader_settlement_remains_valid ... ok
+test exec::custody::tests::lease_transfer_failure_quarantines_and_abandonment_disposes_once ... ok
+test exec::custody::tests::observation_panic_during_settle_quarantines_actual_lease_and_publishes_failed ... ok
+test exec::custody::tests::observation_panic_during_unwind_quarantines_and_preserves_unknowns ... ok
+test exec::custody::tests::observation_panic_preserves_unknown_facts ... ok
+test exec::custody::tests::observation_paths_do_not_run_cleanup_and_residual_ownership_is_retained ... ok
+test exec::custody::tests::panic_quarantine_preserves_attempts_error_and_abandon_records_before_dispose ... ok
+test exec::custody::tests::reclaimer_rotates_fairly_and_exits_after_settlement ... ok
+test exec::custody::tests::reclaimer_thread_is_single_and_handles_scripted_quarantined_disposition ... ok
+test exec::custody::tests::terminal_dispose_panic_preserves_abandonment_and_retains_lease_once ... ok
+test exec::custody::tests::terminal_publication_retention_and_acknowledgment_eviction ... ok
+test exec::custody::tests::terminal_release_panics_keep_proven_evidence_and_retain_lease ... ok
+test exec::custody::tests::unwind_observation_uses_established_facts_and_quarantines_residual_lease ... ok
+test exec::mock::tests::acknowledgment_is_restricted_to_barrier_releasing_phases ... ok
+test exec::mock::tests::blocking_mode_wakes_on_cancellation ... ok
+test exec::mock::tests::canned_results_calls_and_progress_are_observable ... ok
+test exec::mock::tests::pre_cancelled_control_returns_cancelled_at_entry ... ok
+test exec::tests::approval_projection_never_carries_the_environment_map ... ok
+test exec::tests::contains_shell_markers_detects_either_delimiter ... ok
+test exec::tests::custody_watch_outstanding_is_idempotent_after_confirmed_settlement ... ok
+test exec::tests::decision6_behaviour_env_removed_from_source_and_additions ... ok
+test exec::tests::duplicate_json_field_is_rejected_before_map_erasure ... ok
+test exec::tests::environment_addition_exclusions_follow_platform_name_comparison ... ok
+test exec::tests::environment_additions_cannot_restore_shell_init_or_internals ... ok
+test exec::tests::environment_policy_removes_shell_init_internals_and_excludes_credentials_last ... ok
+test exec::tests::exec_control_is_an_independent_per_execution_flag ... ok
+test exec::tests::grammar_accepts_the_exact_form_and_rejects_every_malformed_shape ... ok
+test exec::tests::lexical_resolution_resolves_relative_paths_without_fs_access ... ok
+test exec::windows::tests::ambiguous_assignment_and_resume_outcomes_retain_truthful_classification ... ok
+test exec::windows::tests::assignment_failure_with_intact_suspension_never_resumes_and_reclaims ... ok
+test exec::windows::tests::cancellation_after_assignment_and_at_final_pre_resume_boundary_prevents_resume ... ok
+test exec::windows::tests::cancellation_after_creation_before_assignment_prevents_assignment_and_resume ... ok
+test exec::windows::tests::confirmed_acquisition_unresolved_panic_deposits_actual_residual ... ok
+test exec::windows::tests::disposal_recovery_after_process_proof_does_not_repeat_termination ... ok
+test exec::windows::tests::early_exit_setup_close_failure_does_not_report_complete ... ok
+test exec::windows::tests::exactly_once_disposal_closes_only_once ... ok
+test exec::windows::tests::explicit_acquisition_failure_ignores_undefined_outputs_and_rolls_back ... ok
+test exec::windows::tests::explicit_cancellation_observes_running_leader_and_reclaims_job ... FAILED
+test exec::windows::tests::external_leader_termination_is_natural_exit_and_cleans_descendant ... FAILED
+test exec::windows::tests::genuine_ownership_loss_stops_job_operations_and_is_not_retargeted ... FAILED
+test exec::windows::tests::invalid_handle_sentinels_are_rejected_per_acquisition_api ... ok
+test exec::windows::tests::native_creation_failure_with_protected_setup_retains_custody_and_fails_cleanup ... ok
+test exec::windows::tests::native_exit_code_bits_include_259_and_high_bit ... ok
+test exec::windows::tests::nested_job_member_is_terminated_by_owned_outer_job ... ok
+test exec::windows::tests::normal_leader_exit_terminates_surviving_descendant_and_proves_empty_job ... ok
+test exec::windows::tests::normal_process_exit_is_reclaimed_with_complete_cleanup ... ok
+test exec::windows::tests::ownership_transfer_moves_resource_owner_without_copy ... ok
+test exec::windows::tests::panic_after_arming_before_acquisition_rolls_back_without_fabricating_ownership ... ok
+test exec::windows::tests::panic_after_confirmed_acquisition_emergency_cleanup_settles_suspended_process ... ok
+test exec::windows::tests::panic_after_confirmed_acquisition_success_retains_handles_in_quarantine ... ok
+test exec::windows::tests::panic_after_publication_deposits_accountable_lease_without_closing ... ok
+test exec::windows::tests::panic_before_arming_rolls_back_without_fabricating_ownership ... ok
+test exec::windows::tests::panic_cleanup_helper_body ... ok
+test exec::windows::tests::panic_immediately_before_native_close_retains_actual_lease_ownership ... ok
+test exec::windows::tests::parallel_fixture_isolation_serializes_interacting_fixtures ... ok
+test exec::windows::tests::post_publication_cleanup_panic_preserves_original_payload_and_lease ... ok
+test exec::windows::tests::prelaunch_early_exits_close_supplied_standard_handles_exactly_once ... ok
+test exec::windows::tests::prelaunch_panic_before_arming_closes_setup_and_rolls_back ... ok
+test exec::windows::tests::prelaunch_setup_ownership_transfers_once_into_armed_lease ... ok
+test exec::windows::tests::protected_handle_close_rejection_retains_then_recovers_after_identity_check ... ok
+test exec::windows::tests::protected_job_close_failure_blocks_reclamation_and_retains_actual_handle ... ok
+test exec::windows::tests::protected_supplied_stdio_close_failure_blocks_completion_and_reclamation ... ok
+test exec::windows::tests::recorded_abandonment_disposes_quarantined_handles_exactly_once ... ok
+test exec::windows::tests::reservation_rollback_when_no_resource_acquired ... ok
+test exec::windows::tests::restricted_inheritance_lists_only_two_child_handles_and_closes_parent_copies ... ok
+test exec::windows::tests::restrictive_parent_helper_body ... ok
+test exec::windows::tests::restrictive_parent_job_refuses_creation_in_isolated_process ... 
+running 1 test
+test exec::windows::tests::restrictive_parent_helper_body ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 449 filtered out; finished in 0.73s
+
+ok
+test exec::windows::tests::safely_settled_resources_are_disposed_exactly_once ... ok
+test exec::windows::tests::secondary_cleanup_panic_does_not_abort_isolated_process ... 
+running 1 test
+
+thread 'exec::windows::tests::panic_cleanup_helper_body' (31448) panicked at src\exec\windows.rs:279:13:
+ownership test seam: panic after confirmed acquisition success before publication
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'exec::windows::tests::panic_cleanup_helper_body' (31448) panicked at src\exec\windows.rs:444:13:
+secondary confirmed acquisition cleanup panic
+
+thread 'exec::windows::tests::panic_cleanup_helper_body' (31448) panicked at src\exec\windows.rs:444:13:
+original isolated publication panic
+
+thread 'exec::windows::tests::panic_cleanup_helper_body' (31448) panicked at src\exec\windows.rs:444:13:
+secondary isolated emergency panic
+test exec::windows::tests::panic_cleanup_helper_body ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 449 filtered out; finished in 0.78s
+
+ok
+test exec::windows::tests::simulated_acquisition_success_preserves_accountable_ownership ... ok
+test exec::windows::tests::timeout_is_bounded_and_terminates_owned_job ... ok
+test exec::windows::tests::transient_query_failure_does_not_suppress_job_termination_and_rechecks_proof ... ok
+test exec::windows::tests::unknown_acquisition_outcome_retains_entry_without_adopting_outputs ... ok
+test exec::windows::tests::unresolved_process_custody_is_retained_then_proven_by_reclaimer ... ok
+test exec::windows::tests::unresolved_resource_owner_drop_is_non_destructive ... ok
+test exec::windows::tests::valid_disposable_handle_acquisition_and_release ... ok
+test gevcard::keyring::tests::contract_suite_keyring_mock ... ok
+test gevcard::keyring::tests::exceeds_windows_blob_limit_measures_the_encoded_envelope ... ok
+test gevcard::keyring::tests::keyring_concurrent_mock_access ... ok
+test gevcard::keyring::tests::keyring_error_classes_map_with_fidelity ... ok
+test gevcard::keyring::tests::keyring_native_smoke_opt_in ... ok
+test gevcard::keyring::tests::keyring_persistence_is_surfaced_not_silent ... ok
+test gevcard::keyring::tests::keyring_unparseable_stored_value_is_integrity ... ok
+test gevcard::keyring::tests::keyring_verification_failure_is_unconfirmed ... ok
+test gevcard::keyring::tests::namespaces_isolate_credentials_in_one_store ... ok
+test gevcard::keyring::tests::service_name_derivation ... ok
+test gevcard::policy::tests::e4_installed_store_follows_the_persisted_policy ... ok
+test gevcard::policy::tests::e4_installed_store_refuses_a_conflicted_or_unknown_policy ... ok
+test gevcard::policy::tests::effective_backend_resolution_rules ... ok
+test gevcard::policy::tests::persist_appends_the_table_after_header_free_content ... ok
+test gevcard::policy::tests::persist_creates_the_file_when_absent ... ok
+test gevcard::policy::tests::persist_creates_the_table_before_the_providers ... ok
+test gevcard::policy::tests::persist_inserts_the_pointer_under_an_existing_header ... ok
+test gevcard::policy::tests::persist_is_already_persisted_when_the_pointer_matches ... ok
+test gevcard::policy::tests::persist_refuses_a_dotted_key_table ... ok
+test gevcard::policy::tests::persist_refuses_a_header_line_inside_a_string ... ok
+test gevcard::policy::tests::persist_refuses_a_sideways_pointer_flip ... ok
+test gevcard::policy::tests::persist_refuses_an_unparseable_file ... ok
+test gevcard::policy::tests::persist_updates_a_trailing_table_in_place ... ok
+test gevcard::policy::tests::policy_defaults_when_the_table_is_absent ... ok
+test gevcard::policy::tests::policy_parse_is_trimmed_and_case_insensitive ... ok
+test gevcard::policy::tests::policy_parses_explicit_values_and_the_pointer ... ok
+test gevcard::policy::tests::policy_unrecognized_backend_is_an_explicit_error ... ok
+test gevcard::policy::tests::policy_unrecognized_storage_is_an_explicit_error ... ok
+test gevcard::policy::tests::policy_wrong_shapes_are_explicit_errors ... ok
+test gevcard::policy::tests::setup_auto_falls_to_file_when_the_keyring_store_is_unavailable ... ok
+test gevcard::policy::tests::setup_auto_lands_on_file_with_consent_when_keyring_is_not_persistent ... ok
+test gevcard::policy::tests::setup_auto_never_lands_on_file_without_consent ... ok
+test gevcard::policy::tests::setup_auto_stores_into_keyring_and_persists_the_pointer ... ok
+test gevcard::policy::tests::setup_duplicate_across_backends_refuses ... ok
+test gevcard::policy::tests::setup_explicit_file_requires_consent ... ok
+test gevcard::policy::tests::setup_explicit_keyring_needs_no_consent ... ok
+test gevcard::policy::tests::setup_oversized_envelope_is_a_size_limit_on_windows ... ok
+test gevcard::policy::tests::setup_partial_pointer_failure_and_duplicate_free_retry ... ok
+test gevcard::policy::tests::setup_persisted_backend_governs_later_setups ... ok
+test gevcard::policy::tests::setup_policy_pointer_conflict_is_an_error ... ok
+test gevcard::policy::tests::setup_provider_partial_definition_failure_and_retry ... ok
+test gevcard::policy::tests::setup_provider_requires_a_stored_provider ... ok
+test gevcard::policy::tests::setup_recovers_an_existing_file_copy_without_fresh_consent ... ok
+test gevcard::policy::tests::setup_store_failure_writes_no_configuration ... ok
+test gevcard::policy::tests::setup_unrecognized_policy_stores_nothing_and_writes_nothing ... ok
+test gevcard::policy::tests::template_carries_the_active_auto_policy ... ok
+test gevcard::tests::contract_suite_file_backend ... ok
+test gevcard::tests::contract_suite_memory_store ... ok
+test gevcard::tests::contract_write_verification_fault_injected ... ok
+test gevcard::tests::default_path_resolves_through_the_shared_chain ... ok
+test gevcard::tests::failure_classes_are_distinct_and_map_from_store_error ... ok
+test gevcard::tests::file_backend_committed_but_unconfirmed_when_verification_fails ... ok
+test gevcard::tests::file_backend_interrupted_write_residue_is_swept ... ok
+test gevcard::tests::malformed_store_is_integrity_and_never_overwritten ... ok
+test gevcard::tests::secret_bearing_types_never_format_the_secret ... ok
+test gevcard::tests::store_under_a_regular_file_fails_typed ... ok
+test gevcard::tests::two_processes_same_credential_serialize_truthfully ... ok
+test gevcard::tests::two_processes_store_disjoint_credentials ... ok
+test gevcard::tests::verification_holds_under_concurrent_disjoint_writes ... ok
+test gevcard::winacl::tests::descriptor_assessment_matrix ... ok
+test gevcard::winacl::tests::inherited_file_repairs_to_the_intended_descriptor ... ok
+test gevcard::winacl::tests::protected_temp_is_born_protected ... ok
+test gevcard::winacl::tests::token_owner_is_the_legitimate_default_owner ... ok
+test manage::tests::a6f2_add_activation_pending_is_a_distinct_half_and_a_retry_completes_it ... ok
+test manage::tests::a6f2_add_append_failure_never_falls_back_to_state ... ok
+test manage::tests::a6f2_add_appends_to_an_eligible_ai_toml_and_activates ... ok
+test manage::tests::a6f2_add_falls_back_to_state_when_the_gate_is_ineligible ... ok
+test manage::tests::a6f2_add_normalizes_like_the_parsers ... ok
+test manage::tests::a6f2_add_rejects_a_duplicate_in_the_file_case_insensitively ... ok
+test manage::tests::a6f2_add_rejects_a_duplicate_that_lives_only_in_state ... ok
+test manage::tests::a6f2_add_rejects_invalid_definitions_without_writing ... ok
+test manage::tests::a6f2_add_retry_resolves_already_committed_in_both_homes ... ok
+test manage::tests::a6f2_add_state_failure_is_a_failure_not_a_fallback ... ok
+test manage::tests::a6f2_add_to_state_rejects_a_duplicate_that_lives_only_in_the_file ... ok
+test manage::tests::a6f2_case_differing_names_coexist_in_the_merge_but_not_under_management ... ok
+test manage::tests::a6f2_child_spec_absent_marker_is_not_a_child ... ok
+test manage::tests::a6f2_child_spec_matching_marker_yields_the_role ... ok
+test manage::tests::a6f2_child_spec_naming_another_test_is_a_hard_failure - should panic ... ok
+test manage::tests::a6f2_child_spec_with_an_unknown_role_is_a_hard_failure - should panic ... ok
+test manage::tests::a6f2_child_spec_without_a_role_is_a_hard_failure - should panic ... ok
+test manage::tests::a6f2_edit_auth_transitions_follow_interpret_auth ... ok
+test manage::tests::a6f2_edit_base_url_on_a_stored_provider_reports_the_rebind_fact ... ok
+test manage::tests::a6f2_edit_credential_change_reports_resolvability_as_a_fact ... ok
+test manage::tests::a6f2_edit_not_found_and_shadowed_fact ... ok
+test manage::tests::a6f2_edit_state_provider_changes_only_the_named_fields ... ok
+test manage::tests::a6f2_edit_with_no_changes_resolves_already_applied ... ok
+test manage::tests::a6f2_race_adds_in_ai_toml_exactly_one_lands ... ok
+test manage::tests::a6f2_race_adds_in_state_exactly_one_lands ... ok
+test manage::tests::a6f2_race_disjoint_credential_edits_both_land ... ok
+test manage::tests::a6f2_race_renames_to_one_name_exactly_one_lands ... ok
+test manage::tests::a6f2_remove_absent_and_wrong_home_addressing ... ok
+test manage::tests::a6f2_remove_clears_the_pick_and_drops_the_override_in_the_same_transaction ... ok
+test manage::tests::a6f2_remove_of_a_shadowed_fallback_changes_nothing_effective ... ok
+test manage::tests::a6f2_remove_of_the_last_definition_discloses_the_restored_default ... ok
+test manage::tests::a6f2_remove_promotes_a_shadowed_twin_and_discloses_its_endpoint ... ok
+test manage::tests::a6f2_remove_reports_credential_fate_without_deleting_anything ... ok
+test manage::tests::a6f2_rename_migrates_the_pick_and_the_override ... ok
+test manage::tests::a6f2_rename_rejects_a_taken_target_in_either_home ... ok
+test manage::tests::a6f2_rename_retry_resolves_already_applied ... ok
+test manage::tests::a6f3_add_activation_lifts_a_recorded_block ... ok
+test manage::tests::a6f3_edit_of_a_file_provider_lands_via_the_span_writer ... ok
+test manage::tests::a6f3_edit_of_an_unprovable_file_entry_is_unmanaged_and_writes_nothing ... ok
+test manage::tests::a6f3_file_edit_validation_runs_inside_the_transaction ... ok
+test manage::tests::a6f3_file_remove_cleanup_pending_then_retry_completes_it ... ok
+test manage::tests::a6f3_file_rename_leaves_a_selector_naming_another_provider ... ok
+test manage::tests::a6f3_file_rename_migrates_the_selector_pick_and_override ... ok
+test manage::tests::a6f3_race_mixed_home_add_and_rename_exactly_one_lands ... ok
+test manage::tests::a6f3_remove_file_promotion_of_the_selected_provider_blocks_the_name ... ok
+test manage::tests::a6f3_remove_file_selector_selected_promotion_clears_the_selector_and_blocks ... ok
+test manage::tests::a6f3_remove_of_a_file_provider_lands_and_cleans_up ... ok
+test manage::tests::a6f3_remove_of_an_unprovable_file_entry_is_unmanaged_and_cleans_nothing ... ok
+test manage::tests::a6f3_remove_of_an_unselected_provider_sets_no_block ... ok
+test manage::tests::a6f3_remove_state_promotion_blocks_in_the_same_transaction_and_an_edit_lifts_it ... ok
+test manage::tests::a6f3_state_remove_does_not_clear_a_selector_pointing_at_a_shadowing_file_entry ... ok
+test manage::tests::a6f3_state_remove_selector_pending_then_retry_completes_it ... ok
+test manage::tests::a6f3_state_rename_migrates_the_ai_toml_selector ... ok
+test manage::tests::a6f3_state_rename_with_an_unprovable_selector_fails_only_the_selection_half ... ok
+test manage::tests::a6g_completion_generated_credential_id_slugs_and_suffixes ... ok
+test manage::tests::a6g_credential_wrappers_take_the_management_lock ... ok
+test manage::tests::a6g_delete_stored_credential_reports_references_and_store_outcomes ... ok
+test manage::tests::a6g_delete_stored_credential_shadowed_definitions_still_protect ... ok
+test manage::tests::a6g_remove_file_namevacated_selector_selected_blocks ... ok
+test manage::tests::a6g_remove_state_namevacated_selected_blocks ... ok
+test manage::tests::a6g_select_provider_leaves_other_names_blocks_in_force ... ok
+test manage::tests::a6g_select_provider_lifts_its_own_names_block ... ok
+test manage::tests::a6g_setup_credential_requires_consent_for_the_file_backend_and_stores_under_policy ... ok
+test manage::tests::e1_add_for_profile_writes_no_global_selection ... ok
+test paths::tests::config_dir_defaults_to_home_chain ... ok
+test paths::tests::config_dir_empty_override_is_ignored ... ok
+test paths::tests::config_dir_env_override_wins_over_home ... ok
+test paths::tests::sessions_dir_defaults_to_home_dot_gev_and_ignores_config_dir ... ok
+test paths::tests::tmp_root_env_override_is_isolated_and_keeps_layout ... ok
+test paths::tests::tmp_roots_follow_home_and_owner_purpose_layout ... ok
+test persist::tests::append_locked_absent_file_is_the_gates_decision ... ok
+test persist::tests::append_locked_appends_by_replacement_preserving_bytes ... ok
+test persist::tests::append_locked_gate_refusal_writes_nothing ... ok
+test persist::tests::contention_deadline_returns_typed_lock_contended ... ok
+test persist::tests::create_new_file_creates_exactly_once ... ok
+test persist::tests::interrupted_replace_orphan_is_swept ... ok
+test persist::tests::killed_holder_lock_reacquired_target_intact ... ok
+test persist::tests::lock_sidecar_name_is_target_plus_lock ... ok
+test persist::tests::rename_over_an_open_target_retries_then_refuses ... ok
+test persist::tests::rendezvous_proves_exclusion ... ok
+test persist::tests::same_field_contention_last_writer_wins_never_torn ... ok
+test persist::tests::transact_aborted_transform_leaves_target_untouched ... ok
+test persist::tests::transact_bytes_round_trips_binary ... ok
+test persist::tests::transact_creates_an_absent_file ... ok
+test persist::tests::transact_no_change_writes_nothing ... ok
+test persist::tests::transact_rereads_and_replaces_existing ... ok
+test persist::tests::transact_text_rejects_non_utf8_as_malformed ... ok
+test persist::tests::transact_verified_checker_runs_under_the_lock ... ok
+test persist::tests::transact_verified_confirms_the_committed_bytes ... ok
+test persist::tests::transact_verified_negative_verdict_is_unconfirmed_not_failed ... ok
+test persist::tests::transact_verified_no_change_skips_the_checker ... ok
+test persist::tests::transaction_latency_measurement ... ok
+test persist::tests::two_processes_disjoint_updates_both_survive ... ok
+test persist::tests::verification_window_excludes_a_contender ... ok
+test profile::tests::c2_capabilities_parse_defaults_and_strictness ... ok
+test profile::tests::c2_capabilities_resolution_and_overrides ... ok
+test profile::tests::c2_edit_need_span_preserves_comments_and_unrelated_fields ... ok
+test profile::tests::c2_render_capture_and_template_carry_capabilities ... ok
+test profile::tests::c2_update_profile_writes_capabilities_through_the_transaction ... ok
+test profile::tests::c2x_capability_representations_parse_and_edit_in_agreement ... ok
+test profile::tests::c2x_clearing_capability_preserves_header_comment ... ok
+test profile::tests::c2x_record_model_pick_with_capabilities_section ... ok
+test profile::tests::c2x_scalar_append_lands_above_the_capabilities_section ... ok
+test profile::tests::closed_regime_ignores_legacy_state ... ok
+test profile::tests::closed_regime_unknown_provider_and_model_binding ... ok
+test profile::tests::create_list_remove_round_trip ... ok
+test profile::tests::e1_b4_literal_multiline_prompt_is_not_a_field ... ok
+test profile::tests::e1_b4_multiline_values_replace_and_clear ... ok
+test profile::tests::e1_b4_quoted_keys_and_trailing_comments ... ok
+test profile::tests::e1_b5_symlinked_profile_file_is_refused_and_removable ... ok
+test profile::tests::e1_b5_symlinked_profiles_dir_is_refused ... ok
+test profile::tests::e1_enumeration_surfaces_reserved_and_builtin_files ... ok
+test profile::tests::e1_explicit_names_are_never_normalized ... ok
+test profile::tests::e2_b5_windows_junction_profiles_dir_is_refused ... ok
+test profile::tests::e2_n2_record_model_pick_validates_association_in_the_transaction ... ok
+test profile::tests::e2_n3_clearing_a_model_preserves_its_trailing_comment ... ok
+test profile::tests::e2_n3_escaped_quoted_keys_are_manageable ... ok
+test profile::tests::edit_multiline_prompt_span ... ok
+test profile::tests::edit_preserves_comments_and_other_fields ... ok
+test profile::tests::name_grammar_and_reserved ... ok
+test profile::tests::parse_strictness ... ok
+test profile::tests::se1_f_freshness_change_detects_capabilities_only_differences ... ok
+test profile::tests::se1_f_omitted_and_explicit_default_capabilities_are_equivalent ... ok
+test profile::tests::se1_shell_capability_renders_and_edits_in_every_representation ... ok
+test session::b1_guard_tests::approve_refuses_to_overwrite_live_execution_handle_and_receiver ... ok
+test session::sink_tests::final_completion_commits_the_accumulated_text ... ok
+test session::sink_tests::non_final_completions_drop_the_pending_text ... ok
+test session::sink_tests::notices_collect_in_order_and_other_outcomes_change_nothing ... ok
+test spanwrite::tests::a6f3_already_applied_is_a_parsed_state_comparison ... ok
+test spanwrite::tests::a6f3_ambiguous_comment_attachment_is_preserved ... ok
+test spanwrite::tests::a6f3_auth_companion_rule_and_field_insertion ... ok
+test spanwrite::tests::a6f3_crlf_and_missing_final_newline ... ok
+test spanwrite::tests::a6f3_duplicate_names_target_the_effective_entry ... ok
+test spanwrite::tests::a6f3_entry_entangled_with_a_following_table ... ok
+test spanwrite::tests::a6f3_hand_edited_file_and_the_comment_block_rule ... ok
+test spanwrite::tests::a6f3_inline_and_flat_shapes_are_unmanaged ... ok
+test spanwrite::tests::a6f3_invalid_first_duplicate_targets_the_effective_entry ... ok
+test spanwrite::tests::a6f3_multi_line_strings_do_not_confuse_the_scan ... ok
+test spanwrite::tests::a6f3_post_a6e_stored_entry_edits ... ok
+test spanwrite::tests::a6f3_quoted_key_entry_is_unmanaged_but_its_neighbour_is_not ... ok
+test spanwrite::tests::a6f3_selector_clear_removes_the_line_and_keeps_the_seam ... ok
+test spanwrite::tests::a6f3_selector_rewrite_changes_only_the_value_token ... ok
+test spanwrite::tests::a6f3_template_edit_and_remove_preserve_everything_else ... ok
+test spanwrite::tests::a6f3_unknown_fields_and_a_following_table ... ok
+test temp::tests::concurrent_test_dirs_are_unique_and_isolated ... ok
+test temp::tests::missing_home_and_no_override_resolve_nothing ... ok
+test temp::tests::planted_symlink_at_old_fallback_location_is_never_used ... ok
+test temp::tests::relative_scratch_override_is_absolutized_at_allocation ... ok
+test temp::tests::runtime_file_lives_under_runtime_purpose_and_removes_on_drop ... ok
+test temp::tests::test_dir_lives_under_owner_purpose_and_removes_on_drop ... ok
+test temp::tests::whitespace_only_tmp_override_is_unset ... ok
+
+failures:
+
+---- exec::windows::tests::explicit_cancellation_observes_running_leader_and_reclaims_job stdout ----
+
+thread 'exec::windows::tests::explicit_cancellation_observes_running_leader_and_reclaims_job' (10076) panicked at src\exec\windows.rs:4358:18:
+OpenProcess for retained test handle: FailureSentinel(Null)
+
+---- exec::windows::tests::external_leader_termination_is_natural_exit_and_cleans_descendant stdout ----
+
+thread 'exec::windows::tests::external_leader_termination_is_natural_exit_and_cleans_descendant' (8588) panicked at src\exec\windows.rs:624:13:
+previous Windows reclaimer did not exit before next fixture
+
+---- exec::windows::tests::genuine_ownership_loss_stops_job_operations_and_is_not_retargeted stdout ----
+
+thread 'exec::windows::tests::genuine_ownership_loss_stops_job_operations_and_is_not_retargeted' (20712) panicked at src\exec\windows.rs:624:13:
+previous Windows reclaimer did not exit before next fixture
+
+
+failures:
+    exec::windows::tests::explicit_cancellation_observes_running_leader_and_reclaims_job
+    exec::windows::tests::external_leader_termination_is_natural_exit_and_cleans_descendant
+    exec::windows::tests::genuine_ownership_loss_stops_job_operations_and_is_not_retargeted
+
+test result: FAILED. 447 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 34.56s
+
+error: test failed, to rerun pass `--lib`
