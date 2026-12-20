@@ -192,6 +192,7 @@ fn se2h2_helper() {
         "h21_repeated_abandoned" => helper_h21_repeated_abandoned(),
         "h21_racing_reclamation" => helper_h21_racing_reclamation(),
         "h22_terminal_overwrite" => helper_h22_terminal_overwrite(),
+        "h22_eviction_during_handoff" => helper_h22_eviction_during_handoff(),
         "h22_direct_abandon_ack_eviction" => helper_h22_direct_abandon_ack_eviction(),
         other => panic!("unknown SE2-H2 helper mode: {other}"),
     }
@@ -340,6 +341,86 @@ fn helper_h22_terminal_overwrite() {
     );
     assert!(final_report.resources_not_reclaimed, "{final_report:?}");
     assert_same_terminal_evidence(&abandoner, &final_report);
+    assert!(matches!(
+        executor.shutdown(Duration::from_secs(2)),
+        ShutdownOutcome::Drained
+    ));
+    let leader = read_pid(&pid_file);
+    assert_eq!(
+        unsafe { libc::kill(leader, 0) },
+        0,
+        "abandoned quarantined lease must not run hidden cleanup"
+    );
+    reap_zombie(leader);
+}
+
+fn helper_h22_eviction_during_handoff() {
+    let dir = gev_ai::temp::TestDir::new("se2h2-h22-evict-handoff");
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let pid_file = dir.path().join("leader.pid");
+    let command = format!("printf '%s' $$ > {}; exit 0", pid_file.display());
+    let executor = Arc::new(UnixShellExecutor::with_registry(
+        CustodyRegistry::with_capacity(1),
+    ));
+    let handoff = QuarantineHandoffSeam::arm();
+    let _enum_seam = SeamGuard::enumeration_failure();
+    let _transfer_seam = SeamGuard::fail_lease_transfer();
+    let runner = {
+        let executor = executor.clone();
+        let req = request(400, &command, &cwd, base_env());
+        std::thread::spawn(move || run(&executor, &req))
+    };
+    handoff.wait_entered(Duration::from_secs(10));
+    let id = CustodyId(1);
+    let abandoner = {
+        let executor = executor.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let report = executor.abandon_custody(id);
+            let _ = done_tx.send(());
+            report
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "queued abandonment must complete while the handoff seam is held"
+        );
+        let report = handle.join().expect("abandon thread").expect("abandon report");
+        assert_eq!(report.phase, CustodyPhase::Abandoned, "{report:?}");
+        report
+    };
+
+    // Acknowledge and evict the already-recorded terminal report while
+    // the original publication is still paused in the handoff seam.
+    executor.acknowledge_custody(id);
+    let filler_req = request(401, "exit 0", &cwd, base_env());
+    let filler = run(&executor, &filler_req);
+    assert!(matches!(filler.outcome, ExecOutcome::Exited(0)), "{filler:?}");
+    let filler_id = executor
+        .custody_status_for_dispatch(filler_req.dispatch_id)
+        .expect("reclaimed filler retained")
+        .custody_id;
+    let evictor = run(&executor, &request(402, "exit 0", &cwd, base_env()));
+    assert!(matches!(evictor.outcome, ExecOutcome::Exited(0)), "{evictor:?}");
+    assert!(
+        executor.custody_status(id).is_none(),
+        "acknowledged abandoned target must be evicted during the handoff window"
+    );
+    assert!(
+        executor.custody_status(filler_id).is_some(),
+        "unacknowledged filler must remain retained"
+    );
+
+    handoff.release();
+    let result = runner.join().expect("execution thread");
+    assert_eq!(result.custody_id, Some(id));
+    assert!(
+        executor.custody_status(id).is_none(),
+        "stale publication must not resurrect an evicted terminal entry: {:?}",
+        executor.custody_status(id)
+    );
+    assert_eq!(abandoner.phase, CustodyPhase::Abandoned, "{abandoner:?}");
+    assert!(abandoner.resources_not_reclaimed, "{abandoner:?}");
+    assert_eq!(abandoner.attempts, 1, "{abandoner:?}");
     assert!(matches!(
         executor.shutdown(Duration::from_secs(2)),
         ShutdownOutcome::Drained
@@ -556,6 +637,11 @@ fn h21_abandon_racing_reclamation_is_bounded() {
 #[test]
 fn h22_quarantine_publish_race_is_serialized() {
     run_helper_with_watchdog("h22_terminal_overwrite", Duration::from_secs(20));
+}
+
+#[test]
+fn h22_eviction_during_quarantine_handoff() {
+    run_helper_with_watchdog("h22_eviction_during_handoff", Duration::from_secs(20));
 }
 
 #[test]
