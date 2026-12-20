@@ -251,7 +251,8 @@ Stop after B1, B2, B3 and B6 are corrected and verified.
 - 2026-12-20T17:36+08:00: Implemented B6 fixture serialization with process-wide seam reset and Windows reclaimer lifecycle wait; added focused fixture serialization regression; windows suite 34/34 under default parallel execution.
 - 2026-12-20T17:50+08:00: Implemented B1 scope: `PrelaunchSetup` owns supplied standard handles from `execute_process` entry, transfers job/stdio once into the armed lease, disposes on all early exits/setup failures/unwind, and reports non-Complete cleanup on disposal failure; added early-exit, setup-failure, pre-arming panic and single-transfer regressions; windows suite 37/37 default parallel.
 - 2026-12-20T18:00+08:00: Implemented B2 scope: removed active cleanup from `AcquisitionGuard` Drop (deposit-only for confirmed residual); protected confirmed-acquisition and emergency cleanup with original panic preservation and residual deposit; added unresolved confirmed panic, original-payload post-publication panic, and isolated double-panic watchdog regressions; windows suite 41/41 default parallel.
+- 2026-12-20T18:25+08:00: Implemented B3 scope: explicit close outcomes (closed, rejected with identity retained, identity lost, ambiguous, interrupted/no blind retry); in-place lease disposal retaining actual handles; settlement proof cached independently from disposal so recovery never repeats termination; terminal hooks retain residual lease through core panic retention; setup failure/custody accounting; added protected stdio/job, pre-close panic, lease retention/recovery, abandonment-distinct-from-reclamation, and no-repeated-termination regressions; windows suite 48/48 default parallel.
 
 ## Report
 
-Outcome: in progress — B6/B1/B2 checkpoints; B3 pending.
+Outcome: in progress — B6/B1/B2/B3 checkpoint implementations done; final verification/probes/archive pending.
