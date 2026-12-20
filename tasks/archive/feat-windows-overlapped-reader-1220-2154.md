@@ -1,20 +1,55 @@
 # SE2b.1c Windows overlapped reader
 
-**Partly done.** Verified consolidated baseline `70135c810ee4c3a6184da8c6283922ba031bc504` locally and on origin, including both required ancestors. Only the untracked packet was present.
+**Done.** Implemented the private verified pipe pair and independently testable overlapped reader on `feat/se2b1c-windows-overlapped-reader`. Preserved 1b process supervision. The branch remains unmerged.
 
-Agent Codex. Started 2026-12-20 21:54:54 +08:00.
+**Verification** passed at `916962b`. Windows 92/92 three times in default parallel mode and once serially, neutral custody 20/20, default AI library 494/494 and SE1 shell 44/44. AI all-targets, reader formatting and Git diff checks passed. The eight existing SE1 unused-result warnings remain.
+
+**Limits.** Chose a single fail-closed connection attempt. No new crate. Successful zero-byte reads, withheld observations and accepted cancellation racing successful data used controlled seams. Combined supervision, custody accounting and host-wide reverse-inheritance protection remain deferred. Windows-only changes required no Unix run. No CI dispatch.
+
+Archive path `tasks/archive/feat-windows-overlapped-reader-1220-2154.md`.
+
+Agent Codex. Started 2026-12-20 21:54:54 +08:00. Completed 2026-12-20 22:19:10 +08:00.
+
+## Revisions and scope
+
+| Revision | SHA |
+|---|---|
+| Consolidated shell-execution baseline | `70135c810ee4c3a6184da8c6283922ba031bc504` |
+| Checkpoint A | `f300f0b35b991b81e41d6a74f1bf48a87f03f516` |
+| Checkpoint B and final tested implementation | `916962bcd6798156ed6a6a31af0bbbb5733cc215` |
+
+Local and origin tips matched. Verified ancestry of `de517d7166d05bcec96ff0065d7e240a307854bb` and `5430240`. Left the only initial change, Pi's untracked packet, untouched.
 
 - [x] A. Create and verify private Windows pipes and stable reader ownership
 - [x] B. Implement bounded Windows read, completion, cancellation and recovery
-- [ ] Verify regressions, assess packet, archive and push unmerged
+- [x] Archive SE2b.1c Windows reader verification
 
-## Checkpoint A
+## Evidence
 
-Seven focused tests passed under the adapted E1 suspended-host watchdog outside the sandbox. Native logon-only ACL, privilege-reduced token, occupied server, separate registered foreign client (PID verified, busy), inheritance flags and protected close recovery passed. Injected PID mismatch and pre-close panic retained accurate ownership. Initial build ran before the module existed. The sandbox denied token restriction and writer access. Native opens also needed FILE_READ_ATTRIBUTES, now granted without generic write or instance creation. No new crate. Reader lifecycle, bounded work, fault tests, final regressions and push remain.
+`ai/src/exec/windows/reader.rs` implements setup, ownership and bounded I/O. `ai/src/exec/windows.rs` wires the private module and shares test fixtures. `ai/Cargo.toml` enables IO and Cryptography on the pinned windows-sys for overlapped calls and BCryptGenRandom. The 27 tests in `ai/src/exec/windows/reader/tests.rs` include the seven A tests. Reproduce with `python tasks/archive/SE2B1C-probes/run.py` or append `regression`. The adapted E1 watchdog starts each test executable suspended under a kill-on-close job with a 180-second bound and fresh fixture directories. Used locked offline Cargo builds on Windows 11 Home 10.0.26300 x64, rustc 1.100.0, Python 3.14.0. Also ran `cargo check --manifest-path ai/Cargo.toml --locked --offline --all-targets`, rustfmt check on the reader and `git diff --check` including the full baseline range.
 
-## Checkpoint B
+**Native observations**
 
-A is `f300f0b35b991b81e41d6a74f1bf48a87f03f516`. All 27 focused reader tests passed on Windows 11 Home build 26300 under the watchdog. Added explicit phases, bounded nonblocking turns, drain, exact cancellation and discard-only recovery. Native tests distinguish live issuer cancellation from issuer exit. The first exit test expected successful cancellation but observed NOT_FOUND. Verified a signalled event before late cancellation and aborted completion afterward. Native synchronous and pending bytes, child merged output and EOF, restricted SID denial, cap and cap+1 flood and late discard passed. Controlled seams cover withheld results, failed cancellation, zero progress, NO_DATA, observation failures, uncertain issuance and panic boundaries. Final regressions, archive and push remain.
+- Both endpoint PIDs matched. An occupied server remained available to its own client. A separate registered client occupied our only slot, its PID matched the witness and our open failed busy. A reduced-privilege token connected, an unrelated restricting SID was denied, and the original logon then connected. Local-only rejection was checked by construction flag. No remote-machine experiment.
+- Noninheritable server/event and initially noninheritable writer. Existing two-handle launch delivered distinct stdout and stderr writes and stdin EOF. The child could not signal the excluded event. Buffered synchronous and pending reads returned bytes once. The event reset for reuse. Broken pipe established EOF only without a prior stop.
+- Cross-thread cancellation while the issuer lived succeeded and reaped 995. An initial test assumed that same result after issuer exit. This host signalled the event on issuer exit, late cancellation returned 1168 and observation returned 995, conservatively flagged unexpected. Separately, a completed write before cancellation produced 1168 and four late bytes discarded once.
+- A silent writer reached the 100 ms drain deadline, then cancellation settled with incomplete capture. Native floods checked control at the fourth read, a full 16 × 8192 turn and the 1 MiB drain cap with zero and one observed excess byte. Late EOF and data preserved deadline. Protected close recovered only after revalidation.
+- Initial dependency warm-up reached the module declaration before the file existed. Sandbox access denied pipe opens and restricted-token setup failed with 87. Outside the sandbox the initial writer still failed with 5 until FILE_READ_ATTRIBUTES was included alongside FILE_WRITE_DATA and SYNCHRONIZE. No generic write or instance-creation grant. Reran under the native watchdog.
+
+**Controlled evidence**
+
+- Forced expected-PID mismatch, interrupted close, uncertain issue, sixteen zero completions then real data, NO_DATA, unexpected abort, other read failure, failed wait/query and failure after diagnostic consumption. Panic hooks before and after issue and observation, consumer panic and secondary cleanup panic preserved original payloads, disabled replay and left recoverable owners.
+- Injected cancellation acceptance followed by a successful native read discarded four bytes once. Failed cancellation and hidden observation held a real pending read for the 100 ms reap budget. Zero closes, same operation/buffer addresses, server and event through deposit and recovery, nine late bytes discarded once, then three closes total across repeated disposal. Also withheld a real abort past an outer cutoff. Timing is policy evidence with scheduler allowance, not a kernel guarantee.
+
+## Remaining obligations
+
+1d must hold this lease with process ownership before issue, combine event and leader waits within 10 ms slices, check control during floods, enforce absolute outer deadlines and preserve terminal precedence. Freeze delivery at the first stop. Preserve independent job, I/O and disposal proof in one publication. A pending reader still requires Failed cleanup, token and barrier at zero job members. Reader-only recovery must never use old process identities or consumers.
+
+1e must retain actual owners by dispatch through caller unwind, failed handoff, quarantine, reclaimer, shutdown and explicit abandonment. Replace the private emergency deposit boundary with accountable registered ownership. Bound aggregate retention, enforce backpressure and complete SE2b-R1 diagnostics and mixed stability tests. The private deposit is recoverable but has no dispatch mapping or capacity policy. No Windows shell, host integration or enablement. All host launchers still require reverse-inheritance protection.
+
+## Context packet assessment
+
+Exact revision match. Sections 2–5 located the spec, handle states, stdio and Unix drain semantics. Sections 6–8 located the d1e1 source, helper, fixture lock and E1 watchdog and distinguished prior observations from missing evidence. All five references were available in the bundle, including Hana. Historical raw design probe logs were unavailable. No material stale source locations or missing critical requirements found. Additional inspection covered pinned windows-sys signatures and flags, token and ACL buffers, existing helper arguments, Cargo target configuration and test filters. First production edit around 21:57:42 +08:00, roughly 2 minutes 48 seconds after start. No token savings measured.
 
 ## Ownership transitions decided before implementation
 
