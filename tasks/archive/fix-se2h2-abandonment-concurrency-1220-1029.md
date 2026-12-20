@@ -4,6 +4,91 @@
 - Started: 2026-12-20 10:29:41 +0800
 - Completed: 2026-12-20 10:45:38 +0800
 
+## Report
+
+- Outcome: done (both defects reproduced at baseline, corrected,
+  locally verified, committed and pushed unmerged on
+  `fix/se2h2-abandonment-concurrency`; focused CI dispatched and
+  outcome not polled).
+- Baseline reproduction evidence:
+  - Probe branch `probe/se2h2-baseline` (commits `7f47b84`, `1e7cf86`)
+    was based on `030ce2173953841fdae5fbd9b7ecf3d892436b4d` and added
+    only the inert handoff-seam instrumentation plus the new probe
+    tests (no defect corrections).
+  - Against that baseline, all three H2.1 watchdog helpers were killed
+    at their bounds (`h21_repeated_reclaimed` 12 s,
+    `h21_repeated_abandoned` 12 s, `h21_racing_reclamation` 25 s),
+    demonstrating recursive entry-lock deadlock in released phases.
+  - The deterministic H2.2 handoff probe completed abandonment during
+    the seam, then observed the stale publication overwrite it: final
+    report was `Failed` with
+    `last_error = "custody transfer to the registry reclaimer failed"`
+    instead of `Abandoned`.
+  - The concurrent direct-abandon/ack/eviction probe also hit the
+    baseline recursive released-phase lock and was killed by its 20 s
+    watchdog.
+- Implementation SHA:
+  `0568786d5ef64a3a9397304dd0862b65bcc18a19` (production fix in
+  `b474682`; follow-ups `306a2c3`, `10af05f`, `0568786` add coverage
+  and CI wiring).
+- What changed:
+  - H2.1: `CustodyRegistry::abandon` snapshots an already
+    barrier-releasing report under the existing entry guard via
+    `EntryShared::report_locked` instead of recursively calling
+    `report`; no mutation, cleanup attempt or evidence change occurs
+    on repeated abandonment.
+  - H2.2: quarantine ownership transfer and terminal publication are
+    serialized through entry state with documented lock order
+    `registry map -> entry state -> quarantine`
+    (`RegistryInner::quarantine_lease`/`take_quarantine`).
+    `quarantine_failed` inserts the inert lease, then publishes
+    `Failed` only if the entry is still not barrier-releasing; if
+    abandonment already removed the lease and recorded `Abandoned`, it
+    skips publication and removes only any leftover lease. Direct and
+    reclaimer abandonment remove quarantined leases under the entry
+    lock, record `Abandoned` before dropping the inert lease outside
+    all locks, and cannot overwrite or resurrect terminal reports
+    (including after holder acknowledgment/eviction). The reclaimer
+    handles quarantined leases and terminal `Failed`/`OwnershipLost`
+    entries under the same entry lock; `finish_unwound` and reclaimer
+    quarantine paths dispose of leftover leases only after checking
+    barrier-releasing state and releasing locks.
+  - Added deterministic test seam
+    `test_seams::{arm_quarantine_before_publish,
+    release_quarantine_before_publish, QUARANTINE_BEFORE_PUBLISH_ENTERED}`
+    at the handoff point, outside all registry locks and inert in
+    production.
+  - Added `ai/tests/se2h2_unix.rs`: watchdog-bounded subprocess probes
+    for repeated `Reclaimed`/`Abandoned` abandonment and racing
+    reclamation; deterministic handoff overwrite, eviction-during-
+    handoff, and concurrent direct-abandon/ack/eviction regressions.
+  - Added the SE2-H2 test step to the `unix-dev` CI lane.
+- How: In `ai/src/exec/unix.rs`, released abandonment now returns a
+  snapshot taken under the held entry lock; abandoned/terminal
+  transitions take quarantine ownership under the same entry lock and
+  dispose of inert leases only after both locks are released; stale
+  `Failed` publication is guarded by the barrier-releasing phase check.
+  All verification ran in the native WSL ext4 checkout
+  `/home/blacketherjojo/src/gev` with native Cargo cache and proxies
+  unset.
+- Verification:
+  - Targeted regressions at final revision `0568786`:
+    `se2h2_unix` 7 passed / 0 failed.
+  - AI library `--lib`: 414 passed / 0 failed.
+  - SE1 shell `--test se1_shell`: 44 passed / 0 failed.
+  - SE2a.3 Unix integration `--test se2a3_unix -- --test-threads=1`:
+    51 passed / 0 failed.
+  - `git diff --check` clean.
+- CI: focused `scope=unix-dev` run
+  [50572006850](https://github.com/black-ether/gev/actions/runs/50572006850)
+  dispatched at exact implementation SHA
+  `0568786d5ef64a3a9397304dd0862b65bcc18a19`; queued at dispatch,
+  outcome unverified here (polling stopped).
+- Left over: focused CI outcome pending; independent focused
+  evaluation. No known unresolved correctness issue, no registry
+  extraction, no Windows implementation, no host enablement, no new
+  dependencies.
+
 ## Original prompt
 
 # SE2-H2 — Abandonment Concurrency Corrections
@@ -103,88 +188,3 @@ The subsequent SE2b.0 extraction must start from the independently accepted corr
 - [x] Run targeted regressions, AI library, SE1 shell, SE2a.3 Unix integration suites in native WSL ext4 cache
 - [x] Dispatch focused Unix CI at exact implementation revision and record run
 - [x] Complete and archive task record; commit and push unmerged (report baseline reproduction evidence, implementation SHA, test results, CI run, unresolved issues)
-
-## Report
-
-- Outcome: done (both defects reproduced at baseline, corrected,
-  locally verified, committed and pushed unmerged on
-  `fix/se2h2-abandonment-concurrency`; focused CI dispatched and
-  outcome not polled).
-- Baseline reproduction evidence:
-  - Probe branch `probe/se2h2-baseline` (commits `7f47b84`, `1e7cf86`)
-    was based on `030ce2173953841fdae5fbd9b7ecf3d892436b4d` and added
-    only the inert handoff-seam instrumentation plus the new probe
-    tests (no defect corrections).
-  - Against that baseline, all three H2.1 watchdog helpers were killed
-    at their bounds (`h21_repeated_reclaimed` 12 s,
-    `h21_repeated_abandoned` 12 s, `h21_racing_reclamation` 25 s),
-    demonstrating recursive entry-lock deadlock in released phases.
-  - The deterministic H2.2 handoff probe completed abandonment during
-    the seam, then observed the stale publication overwrite it: final
-    report was `Failed` with
-    `last_error = "custody transfer to the registry reclaimer failed"`
-    instead of `Abandoned`.
-  - The concurrent direct-abandon/ack/eviction probe also hit the
-    baseline recursive released-phase lock and was killed by its 20 s
-    watchdog.
-- Implementation SHA:
-  `0568786d5ef64a3a9397304dd0862b65bcc18a19` (production fix in
-  `b474682`; follow-ups `306a2c3`, `10af05f`, `0568786` add coverage
-  and CI wiring).
-- What changed:
-  - H2.1: `CustodyRegistry::abandon` snapshots an already
-    barrier-releasing report under the existing entry guard via
-    `EntryShared::report_locked` instead of recursively calling
-    `report`; no mutation, cleanup attempt or evidence change occurs
-    on repeated abandonment.
-  - H2.2: quarantine ownership transfer and terminal publication are
-    serialized through entry state with documented lock order
-    `registry map -> entry state -> quarantine`
-    (`RegistryInner::quarantine_lease`/`take_quarantine`).
-    `quarantine_failed` inserts the inert lease, then publishes
-    `Failed` only if the entry is still not barrier-releasing; if
-    abandonment already removed the lease and recorded `Abandoned`, it
-    skips publication and removes only any leftover lease. Direct and
-    reclaimer abandonment remove quarantined leases under the entry
-    lock, record `Abandoned` before dropping the inert lease outside
-    all locks, and cannot overwrite or resurrect terminal reports
-    (including after holder acknowledgment/eviction). The reclaimer
-    handles quarantined leases and terminal `Failed`/`OwnershipLost`
-    entries under the same entry lock; `finish_unwound` and reclaimer
-    quarantine paths dispose of leftover leases only after checking
-    barrier-releasing state and releasing locks.
-  - Added deterministic test seam
-    `test_seams::{arm_quarantine_before_publish,
-    release_quarantine_before_publish, QUARANTINE_BEFORE_PUBLISH_ENTERED}`
-    at the handoff point, outside all registry locks and inert in
-    production.
-  - Added `ai/tests/se2h2_unix.rs`: watchdog-bounded subprocess probes
-    for repeated `Reclaimed`/`Abandoned` abandonment and racing
-    reclamation; deterministic handoff overwrite, eviction-during-
-    handoff, and concurrent direct-abandon/ack/eviction regressions.
-  - Added the SE2-H2 test step to the `unix-dev` CI lane.
-- How: In `ai/src/exec/unix.rs`, released abandonment now returns a
-  snapshot taken under the held entry lock; abandoned/terminal
-  transitions take quarantine ownership under the same entry lock and
-  dispose of inert leases only after both locks are released; stale
-  `Failed` publication is guarded by the barrier-releasing phase check.
-  All verification ran in the native WSL ext4 checkout
-  `/home/blacketherjojo/src/gev` with native Cargo cache and proxies
-  unset.
-- Verification:
-  - Targeted regressions at final revision `0568786`:
-    `se2h2_unix` 7 passed / 0 failed.
-  - AI library `--lib`: 414 passed / 0 failed.
-  - SE1 shell `--test se1_shell`: 44 passed / 0 failed.
-  - SE2a.3 Unix integration `--test se2a3_unix -- --test-threads=1`:
-    51 passed / 0 failed.
-  - `git diff --check` clean.
-- CI: focused `scope=unix-dev` run
-  [50572006850](https://github.com/black-ether/gev/actions/runs/50572006850)
-  dispatched at exact implementation SHA
-  `0568786d5ef64a3a9397304dd0862b65bcc18a19`; queued at dispatch,
-  outcome unverified here (polling stopped).
-- Left over: focused CI outcome pending; independent focused
-  evaluation. No known unresolved correctness issue, no registry
-  extraction, no Windows implementation, no host enablement, no new
-  dependencies.
