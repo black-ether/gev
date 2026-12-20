@@ -149,6 +149,7 @@ pub(crate) enum BackendDisposition {
     /// Residual ownership exists that cannot safely be retried or
     /// released and must be retained in registry quarantine until an
     /// explicit recorded abandonment.
+    #[allow(dead_code)] // neutral boundary variant used by tests/future platform adapters
     Quarantined,
 }
 
@@ -1627,5 +1628,1028 @@ fn reclaim_abandon<B: CustodyBackend>(core: &RegistryInner<B>, mut lease: Pendin
         core.backend.release_reclaimed(lease.lease);
     } else {
         core.backend.dispose_abandoned(lease.lease);
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::{Condvar, Mutex};
+
+    #[derive(Clone, Debug)]
+    enum Scripted {
+        Reclaimed {
+            historical_error: Option<String>,
+        },
+        Unresolved {
+            live_members: Option<usize>,
+            last_error: Option<String>,
+        },
+        Lost {
+            residual: bool,
+            leader_exit_known: bool,
+            live_members: Option<usize>,
+            last_error: Option<String>,
+        },
+        Quarantined {
+            residual: bool,
+            leader_exit_known: bool,
+            live_members: Option<usize>,
+            last_error: Option<String>,
+        },
+        Panic,
+    }
+
+    struct AttemptGate {
+        entered: (Mutex<bool>, Condvar),
+        release: (Mutex<bool>, Condvar),
+    }
+
+    struct AttemptGateHandle {
+        gate: Arc<AttemptGate>,
+    }
+
+    impl AttemptGateHandle {
+        fn wait_entered(&self, timeout: Duration) -> bool {
+            let (mutex, condvar) = &self.gate.entered;
+            let deadline = Instant::now() + timeout;
+            let mut entered = mutex.lock().unwrap();
+            while !*entered {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let (guard, _) = condvar
+                    .wait_timeout(entered, deadline - now)
+                    .unwrap();
+                entered = guard;
+            }
+            true
+        }
+
+        fn release(&self) {
+            let (mutex, condvar) = &self.gate.release;
+            let mut released = mutex.lock().unwrap();
+            *released = true;
+            condvar.notify_all();
+        }
+    }
+
+    struct LeaseState {
+        reaped: bool,
+        ownership_lost: bool,
+        residual: bool,
+        leader_exit_known: bool,
+        historical_error: Option<String>,
+        disarmed: bool,
+    }
+
+    pub(super) struct FakeLease {
+        id: u64,
+        state: Arc<Mutex<LeaseState>>,
+        backend: FakeBackend,
+    }
+
+    impl FakeLease {
+        fn id(&self) -> u64 {
+            self.id
+        }
+    }
+
+    impl Drop for FakeLease {
+        fn drop(&mut self) {
+            let disarmed = self.state.lock().unwrap().disarmed;
+            if !disarmed {
+                self.backend
+                    .inner
+                    .undisarmed_drops
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    struct FakeInner {
+        next_id: AtomicU64,
+        scripts: Mutex<HashMap<u64, VecDeque<Scripted>>>,
+        attempts: Mutex<Vec<(u64, Duration)>>,
+        gates: Mutex<HashMap<u64, Arc<AttemptGate>>>,
+        released_reclaimed: Mutex<Vec<u64>>,
+        released_lost: Mutex<Vec<u64>>,
+        disposed_abandoned: Mutex<Vec<u64>>,
+        undisarmed_drops: AtomicUsize,
+    }
+
+    #[derive(Clone)]
+    struct FakeBackend {
+        inner: Arc<FakeInner>,
+    }
+
+    impl FakeBackend {
+        fn new() -> FakeBackend {
+            FakeBackend {
+                inner: Arc::new(FakeInner {
+                    next_id: AtomicU64::new(1),
+                    scripts: Mutex::new(HashMap::new()),
+                    attempts: Mutex::new(Vec::new()),
+                    gates: Mutex::new(HashMap::new()),
+                    released_reclaimed: Mutex::new(Vec::new()),
+                    released_lost: Mutex::new(Vec::new()),
+                    disposed_abandoned: Mutex::new(Vec::new()),
+                    undisarmed_drops: AtomicUsize::new(0),
+                }),
+            }
+        }
+
+        fn new_lease_with(
+            &self,
+            reaped: bool,
+            ownership_lost: bool,
+            residual: bool,
+            leader_exit_known: bool,
+            historical_error: Option<String>,
+        ) -> FakeLease {
+            let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
+            FakeLease {
+                id,
+                state: Arc::new(Mutex::new(LeaseState {
+                    reaped,
+                    ownership_lost,
+                    residual,
+                    leader_exit_known,
+                    historical_error,
+                    disarmed: false,
+                })),
+                backend: self.clone(),
+            }
+        }
+
+        fn new_residual_lease(&self) -> FakeLease {
+            self.new_lease_with(false, false, true, true, None)
+        }
+
+        fn new_reclaimed_lease(&self, historical_error: Option<String>) -> FakeLease {
+            self.new_lease_with(true, false, false, true, historical_error)
+        }
+
+        fn script(&self, id: u64, steps: Vec<Scripted>) {
+            self.inner
+                .scripts
+                .lock()
+                .unwrap()
+                .insert(id, steps.into_iter().collect());
+        }
+
+        fn gate_attempt(&self, id: u64) -> AttemptGateHandle {
+            let gate = Arc::new(AttemptGate {
+                entered: (Mutex::new(false), Condvar::new()),
+                release: (Mutex::new(false), Condvar::new()),
+            });
+            self.inner.gates.lock().unwrap().insert(id, gate.clone());
+            AttemptGateHandle { gate }
+        }
+
+        fn attempt_ids(&self) -> Vec<u64> {
+            self.inner
+                .attempts
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(id, _)| *id)
+                .collect()
+        }
+
+        fn attempts_len(&self) -> usize {
+            self.inner.attempts.lock().unwrap().len()
+        }
+
+        fn attempt_budgets(&self) -> Vec<Duration> {
+            self.inner
+                .attempts
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, budget)| *budget)
+                .collect()
+        }
+
+        fn released_reclaimed(&self) -> Vec<u64> {
+            self.inner.released_reclaimed.lock().unwrap().clone()
+        }
+
+        fn released_lost(&self) -> Vec<u64> {
+            self.inner.released_lost.lock().unwrap().clone()
+        }
+
+        fn disposed_abandoned(&self) -> Vec<u64> {
+            self.inner.disposed_abandoned.lock().unwrap().clone()
+        }
+
+        fn undisarmed_drops(&self) -> usize {
+            self.inner.undisarmed_drops.load(Ordering::SeqCst)
+        }
+    }
+
+    impl CustodyBackend for FakeBackend {
+        type Lease = FakeLease;
+
+        fn attempt(&self, lease: &mut FakeLease, budget: Duration) -> BackendAttempt {
+            let gate = self.inner.gates.lock().unwrap().remove(&lease.id);
+            if let Some(gate) = gate {
+                {
+                    let (mutex, condvar) = &gate.entered;
+                    let mut entered = mutex.lock().unwrap();
+                    *entered = true;
+                    condvar.notify_all();
+                }
+                {
+                    let (mutex, condvar) = &gate.release;
+                    let mut released = mutex.lock().unwrap();
+                    while !*released {
+                        released = condvar.wait(released).unwrap();
+                    }
+                }
+            }
+            self.inner
+                .attempts
+                .lock()
+                .unwrap()
+                .push((lease.id, budget));
+            let step = self
+                .inner
+                .scripts
+                .lock()
+                .unwrap()
+                .get_mut(&lease.id)
+                .and_then(|steps| steps.pop_front())
+                .unwrap_or_else(|| Scripted::Unresolved {
+                    live_members: None,
+                    last_error: Some("still unresolved".to_string()),
+                });
+            match step {
+                Scripted::Reclaimed { historical_error } => {
+                    {
+                        let mut state = lease.state.lock().unwrap();
+                        state.reaped = true;
+                        state.residual = false;
+                        state.historical_error = historical_error.clone();
+                    }
+                    BackendAttempt {
+                        disposition: BackendDisposition::Reclaimed,
+                        leader_exit_known: true,
+                        live_members: Some(0),
+                        last_error: None,
+                        historical_error,
+                        residual_ownership: false,
+                    }
+                }
+                Scripted::Unresolved {
+                    live_members,
+                    last_error,
+                } => {
+                    let leader_exit_known = {
+                        let mut state = lease.state.lock().unwrap();
+                        state.residual = true;
+                        state.leader_exit_known
+                    };
+                    BackendAttempt {
+                        disposition: BackendDisposition::Unresolved,
+                        leader_exit_known,
+                        live_members,
+                        last_error,
+                        historical_error: None,
+                        residual_ownership: true,
+                    }
+                }
+                Scripted::Lost {
+                    residual,
+                    leader_exit_known,
+                    live_members,
+                    last_error,
+                } => {
+                    {
+                        let mut state = lease.state.lock().unwrap();
+                        state.ownership_lost = true;
+                        state.residual = residual;
+                        state.leader_exit_known = leader_exit_known;
+                    }
+                    BackendAttempt {
+                        disposition: BackendDisposition::OwnershipLost,
+                        leader_exit_known,
+                        live_members,
+                        last_error,
+                        historical_error: None,
+                        residual_ownership: residual,
+                    }
+                }
+                Scripted::Quarantined {
+                    residual,
+                    leader_exit_known,
+                    live_members,
+                    last_error,
+                } => {
+                    {
+                        let mut state = lease.state.lock().unwrap();
+                        state.residual = residual;
+                        state.leader_exit_known = leader_exit_known;
+                    }
+                    BackendAttempt {
+                        disposition: BackendDisposition::Quarantined,
+                        leader_exit_known,
+                        live_members,
+                        last_error,
+                        historical_error: None,
+                        residual_ownership: residual,
+                    }
+                }
+                Scripted::Panic => panic!("scripted backend attempt panic"),
+            }
+        }
+
+        fn observe(&self, lease: &FakeLease) -> BackendObservation {
+            let state = lease.state.lock().unwrap();
+            if state.reaped {
+                BackendObservation::reclaimed(state.historical_error.clone())
+            } else if state.ownership_lost {
+                BackendObservation::ownership_lost(state.leader_exit_known, state.residual)
+            } else {
+                BackendObservation::residual(state.leader_exit_known)
+            }
+        }
+
+        fn disarm_drop(&self, lease: &mut FakeLease) {
+            lease.state.lock().unwrap().disarmed = true;
+        }
+
+        fn release_reclaimed(&self, lease: FakeLease) {
+            let state = lease.state.lock().unwrap();
+            assert!(state.reaped, "release_reclaimed requires confirmed reclamation");
+            assert!(!state.residual, "release_reclaimed requires no residual ownership");
+            assert!(state.disarmed, "release_reclaimed lease must be disarmed");
+            drop(state);
+            self.inner.released_reclaimed.lock().unwrap().push(lease.id);
+        }
+
+        fn release_ownership_lost(&self, lease: FakeLease) {
+            let state = lease.state.lock().unwrap();
+            assert!(state.ownership_lost, "release_ownership_lost requires lost ownership");
+            assert!(!state.residual, "release_ownership_lost requires no residual ownership");
+            assert!(state.disarmed, "release_ownership_lost lease must be disarmed");
+            drop(state);
+            self.inner.released_lost.lock().unwrap().push(lease.id);
+        }
+
+        fn dispose_abandoned(&self, lease: FakeLease) {
+            let state = lease.state.lock().unwrap();
+            assert!(state.disarmed, "dispose_abandoned lease must be disarmed");
+            drop(state);
+            self.inner.disposed_abandoned.lock().unwrap().push(lease.id);
+        }
+    }
+
+    fn reserve(
+        registry: &CustodyRegistry<FakeBackend>,
+        dispatch: u64,
+    ) -> CustodyReservation<FakeBackend> {
+        registry
+            .reserve(DispatchId(dispatch), ExecutionId(dispatch), ExecControl::new())
+            .expect("reservation succeeds")
+    }
+
+    fn settle_inline_reclaimed(
+        registry: &CustodyRegistry<FakeBackend>,
+        backend: &FakeBackend,
+        dispatch: u64,
+    ) -> CustodyId {
+        let lease = backend.new_reclaimed_lease(None);
+        let reservation = reserve(registry, dispatch);
+        let id = reservation.id();
+        reservation.mark_post_fork();
+        reservation.begin_cleanup_attempt(false);
+        assert_eq!(reservation.settle(lease, None, None), None);
+        id
+    }
+
+    fn settle_residual_entry(
+        registry: &CustodyRegistry<FakeBackend>,
+        backend: &FakeBackend,
+        dispatch: u64,
+        steps: Vec<Scripted>,
+    ) -> (CustodyId, u64) {
+        let lease = backend.new_residual_lease();
+        let lease_id = lease.id();
+        backend.script(lease_id, steps);
+        let reservation = reserve(registry, dispatch);
+        let id = reservation.id();
+        reservation.mark_post_fork();
+        reservation.begin_cleanup_attempt(false);
+        assert_eq!(reservation.settle(lease, None, None), Some(id));
+        (id, lease_id)
+    }
+
+    fn assert_same_evidence(left: &CustodyReport, right: &CustodyReport) {
+        assert_eq!(left.custody_id, right.custody_id);
+        assert_eq!(left.execution_id, right.execution_id);
+        assert_eq!(left.dispatch_id, right.dispatch_id);
+        assert_eq!(left.phase, right.phase);
+        assert_eq!(left.leader_exit_known, right.leader_exit_known);
+        assert_eq!(left.live_members, right.live_members);
+        assert_eq!(left.attempts, right.attempts);
+        assert_eq!(left.last_error, right.last_error);
+        assert_eq!(left.resources_not_reclaimed, right.resources_not_reclaimed);
+    }
+
+    fn break_reclaimer_transfer(registry: &CustodyRegistry<FakeBackend>) {
+        let (tx, rx) = std::sync::mpsc::channel::<ReclaimMsg<FakeBackend>>();
+        drop(rx);
+        let old_tx = {
+            let mut slot = registry.inner.reclaimer_tx.lock().unwrap();
+            slot.replace(tx)
+        };
+        drop(old_tx);
+        if let Some(handle) = registry.inner.reclaimer_join.lock().unwrap().take() {
+            handle.join().expect("old reclaimer exits after sender drop");
+        }
+    }
+
+    fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if predicate() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn wait_phase(
+        registry: &CustodyRegistry<FakeBackend>,
+        id: CustodyId,
+        phase: CustodyPhase,
+        timeout: Duration,
+    ) -> CustodyReport {
+        assert!(
+            wait_until(timeout, || {
+                registry
+                    .status(id)
+                    .is_some_and(|report| report.phase == phase)
+            }),
+            "entry {id:?} did not reach {phase:?}: {:?}",
+            registry.status(id)
+        );
+        registry.status(id).expect("entry retained")
+    }
+
+    #[test]
+    fn duplicate_dispatch_is_refused_and_no_resource_rollback_releases() {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
+        let first = reserve(&registry, 7);
+        let err = registry
+            .reserve(DispatchId(7), ExecutionId(8), ExecControl::new())
+            .err()
+            .expect("duplicate dispatch must be refused");
+        assert!(err.contains("dispatch identity"), "{err}");
+        drop(first);
+        let second = reserve(&registry, 7);
+        let id = second.id();
+        second.cancel_no_spawn();
+        assert!(registry.status(id).is_none(), "no-resource rollback removes entry");
+
+        // A post-fork unsettled reservation is never rolled back as if no
+        // resource existed: it records a queryable failure.
+        let post = reserve(&registry, 9);
+        let post_id = post.id();
+        post.mark_post_fork();
+        drop(post);
+        let report = registry.status(post_id).expect("post-fork entry retained");
+        assert_eq!(report.phase, CustodyPhase::Failed, "{report:?}");
+        assert!(
+            report
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("interrupted by unwind")),
+            "{report:?}"
+        );
+        match registry.shutdown(Duration::MAX) {
+            ShutdownOutcome::Outstanding(reports) => {
+                assert_eq!(reports.len(), 1);
+                assert_eq!(reports[0].phase, CustodyPhase::Failed);
+            }
+            other => panic!("Failed must remain Outstanding: {other:?}"),
+        }
+        let abandoned = registry.abandon(post_id).expect("abandon report");
+        assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+        assert!(abandoned.resources_not_reclaimed);
+        assert!(matches!(
+            registry.shutdown(Duration::from_millis(10)),
+            ShutdownOutcome::Drained
+        ));
+        assert_eq!(backend.undisarmed_drops(), 0);
+    }
+
+    #[test]
+    fn admission_closure_and_reservation_are_atomic_under_shutdown_race() {
+        use std::sync::Barrier;
+
+        for iteration in 0..32u64 {
+            let backend = FakeBackend::new();
+            let registry = CustodyRegistry::with_backend_capacity(backend, 2);
+            let barrier = Arc::new(Barrier::new(2));
+            let racer = registry.clone();
+            let race_barrier = barrier.clone();
+            let dispatch = iteration + 1;
+            let reserve_thread = std::thread::spawn(move || {
+                race_barrier.wait();
+                racer.reserve(
+                    DispatchId(dispatch),
+                    ExecutionId(dispatch),
+                    ExecControl::new(),
+                )
+            });
+            barrier.wait();
+            let outcome = registry.shutdown(Duration::ZERO);
+            let reserved = reserve_thread.join().expect("reserve thread");
+            match reserved {
+                Ok(reservation) => {
+                    assert!(
+                        matches!(outcome, ShutdownOutcome::Outstanding(_)),
+                        "iteration {iteration}: reserve succeeded so shutdown must observe it: {outcome:?}"
+                    );
+                    drop(reservation);
+                    assert!(
+                        matches!(
+                            registry.shutdown(Duration::from_millis(10)),
+                            ShutdownOutcome::Drained
+                        ),
+                        "iteration {iteration}: pre-resource rollback should leave nothing outstanding"
+                    );
+                }
+                Err(reason) => {
+                    assert!(reason.contains("shut down"), "{reason}");
+                    assert!(
+                        matches!(outcome, ShutdownOutcome::Drained),
+                        "iteration {iteration}: refused reserve cannot be visible to shutdown: {outcome:?}"
+                    );
+                }
+            }
+            assert_eq!(registry.inner.backend.undisarmed_drops(), 0);
+        }
+    }
+
+    #[test]
+    fn lease_transfer_failure_quarantines_and_abandonment_disposes_once() {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 1);
+        let lease = backend.new_residual_lease();
+        let lease_id = lease.id();
+        let reservation = reserve(&registry, 1);
+        let id = reservation.id();
+        reservation.mark_post_fork();
+        reservation.begin_cleanup_attempt(false);
+        // Force the transfer send to fail with a disconnected receiver,
+        // using the actual lease.
+        break_reclaimer_transfer(&registry);
+        assert_eq!(reservation.settle(lease, None, None), Some(id));
+
+        let failed = registry.status(id).expect("failed entry retained");
+        assert_eq!(failed.phase, CustodyPhase::Failed, "{failed:?}");
+        assert_eq!(failed.attempts, 1, "{failed:?}");
+        assert!(!failed.resources_not_reclaimed, "{failed:?}");
+        assert!(backend.attempt_ids().is_empty(), "transfer failure runs no cleanup attempt");
+        assert!(backend.disposed_abandoned().is_empty());
+        assert_eq!(registry.inner.quarantine.lock().unwrap().len(), 1);
+        assert!(matches!(
+            registry.shutdown(Duration::from_millis(10)),
+            ShutdownOutcome::Outstanding(_)
+        ));
+
+        let abandoned = registry.abandon(id).expect("abandon report");
+        assert_eq!(abandoned.phase, CustodyPhase::Abandoned, "{abandoned:?}");
+        assert!(abandoned.resources_not_reclaimed, "{abandoned:?}");
+        assert_eq!(abandoned.attempts, 1, "abandonment is not another attempt");
+        assert_eq!(backend.disposed_abandoned(), vec![lease_id]);
+        assert!(backend.attempt_ids().is_empty());
+        assert!(registry.inner.quarantine.lock().unwrap().is_empty());
+
+        let repeated = registry.abandon(id).expect("repeated abandon report");
+        assert_same_evidence(&repeated, &abandoned);
+        assert_eq!(backend.disposed_abandoned(), vec![lease_id]);
+        assert!(matches!(
+            registry.shutdown(Duration::from_millis(10)),
+            ShutdownOutcome::Drained
+        ));
+        assert_eq!(backend.undisarmed_drops(), 0);
+        assert_eq!(backend.attempt_budgets().len(), 0);
+    }
+
+    #[test]
+    fn panic_quarantine_preserves_attempts_error_and_abandon_records_before_dispose() {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 1);
+        let lease = backend.new_residual_lease();
+        let lease_id = lease.id();
+        backend.script(lease_id, vec![Scripted::Panic]);
+        let reservation = reserve(&registry, 1);
+        let id = reservation.id();
+        reservation.mark_post_fork();
+        reservation.begin_cleanup_attempt(true);
+        assert_eq!(reservation.settle(lease, None, None), Some(id));
+
+        let failed = wait_phase(&registry, id, CustodyPhase::Failed, Duration::from_secs(3));
+        assert_eq!(failed.attempts, 2, "inline plus panicked reclaimer attempt: {failed:?}");
+        assert!(failed.leader_exit_known, "{failed:?}");
+        assert!(
+            failed
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("panicked")),
+            "{failed:?}"
+        );
+        assert!(!failed.resources_not_reclaimed, "only Abandoned sets this");
+        assert!(backend.disposed_abandoned().is_empty());
+        assert_eq!(registry.inner.quarantine.lock().unwrap().len(), 1);
+        assert_eq!(backend.attempt_ids(), vec![lease_id]);
+        assert_eq!(backend.attempt_budgets(), vec![RECLAIM_ATTEMPT_BUDGET]);
+
+        match registry.shutdown(Duration::from_secs(5)) {
+            ShutdownOutcome::Outstanding(reports) => {
+                assert_eq!(reports.len(), 1);
+                assert_eq!(reports[0].phase, CustodyPhase::Failed);
+            }
+            other => panic!("quarantined failure must remain Outstanding: {other:?}"),
+        }
+
+        let abandoned = registry.abandon(id).expect("abandon report");
+        assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+        assert!(abandoned.resources_not_reclaimed);
+        assert_eq!(abandoned.attempts, failed.attempts, "no hidden new attempt");
+        assert_eq!(abandoned.last_error, failed.last_error);
+        assert_eq!(backend.disposed_abandoned(), vec![lease_id]);
+        assert_eq!(backend.attempt_ids(), vec![lease_id]);
+        assert_eq!(backend.undisarmed_drops(), 0);
+    }
+
+    #[test]
+    fn terminal_publication_retention_and_acknowledgment_eviction() {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 1);
+        let first = settle_inline_reclaimed(&registry, &backend, 1);
+        let second = settle_inline_reclaimed(&registry, &backend, 2);
+        let first_report = registry.status(first).expect("first retained");
+        assert_eq!(first_report.phase, CustodyPhase::Reclaimed);
+        assert_eq!(first_report.attempts, 1);
+        assert!(!first_report.resources_not_reclaimed);
+        assert!(first_report.leader_exit_known);
+        assert_eq!(first_report.live_members, Some(0));
+
+        // Producer completion is not holder acknowledgment: at twice the
+        // configured capacity admission refuses rather than evicting.
+        let refused = registry
+            .reserve(DispatchId(3), ExecutionId(3), ExecControl::new())
+            .err()
+            .expect("unacknowledged reports must hit admission backpressure");
+        assert!(refused.contains("capacity exhausted"), "{refused}");
+        assert!(registry.status(first).is_some());
+        assert!(registry.status(second).is_some());
+
+        // Only acknowledged released reports become evictable.
+        registry.acknowledge(first);
+        assert_eq!(registry.status(first).unwrap().phase, CustodyPhase::Reclaimed);
+        let third = settle_inline_reclaimed(&registry, &backend, 4);
+        assert!(registry.status(first).is_none(), "acked oldest report evicted");
+        assert!(registry.status(second).is_some(), "unacked report retained");
+        assert!(registry.status(third).is_some(), "new report retained");
+        assert!(matches!(
+            registry.shutdown(Duration::MAX),
+            ShutdownOutcome::Drained
+        ));
+        assert_eq!(backend.undisarmed_drops(), 0);
+    }
+
+    #[test]
+    fn early_ack_on_non_releasing_phase_is_ignored_until_late_ack() {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 1);
+        let lease = backend.new_residual_lease();
+        let lease_id = lease.id();
+        let reservation = reserve(&registry, 1);
+        let failed_id = reservation.id();
+        reservation.mark_post_fork();
+        reservation.begin_cleanup_attempt(false);
+        break_reclaimer_transfer(&registry);
+        assert_eq!(reservation.settle(lease, None, None), Some(failed_id));
+        assert_eq!(
+            registry.status(failed_id).expect("failed report").phase,
+            CustodyPhase::Failed
+        );
+        // Early acknowledgment while Failed is ignored.
+        registry.acknowledge(failed_id);
+        let abandoned = registry.abandon(failed_id).expect("abandon report");
+        assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+        assert!(abandoned.resources_not_reclaimed);
+        assert_eq!(abandoned.attempts, 1);
+        assert_eq!(backend.disposed_abandoned(), vec![lease_id]);
+
+        // The abandoned report is still unacknowledged; fill to the bound.
+        let second = settle_inline_reclaimed(&registry, &backend, 2);
+        let refused = registry
+            .reserve(DispatchId(3), ExecutionId(3), ExecControl::new())
+            .err()
+            .expect("early ack must not enable eviction");
+        assert!(refused.contains("capacity exhausted"), "{refused}");
+        assert!(registry.status(failed_id).is_some());
+        assert!(registry.status(second).is_some());
+
+        // Acknowledging the released terminal phase permits eviction.
+        registry.acknowledge(failed_id);
+        let third = settle_inline_reclaimed(&registry, &backend, 3);
+        assert!(registry.status(failed_id).is_none());
+        assert!(registry.status(second).is_some());
+        assert!(registry.status(third).is_some());
+        assert_eq!(backend.disposed_abandoned(), vec![lease_id]);
+        assert!(matches!(
+            registry.shutdown(Duration::MAX),
+            ShutdownOutcome::Drained
+        ));
+        assert_eq!(backend.undisarmed_drops(), 0);
+    }
+
+    #[test]
+    fn observation_paths_do_not_run_cleanup_and_residual_ownership_is_retained() {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 4);
+
+        // Settlement observation of an already-reclaimed lease: explicit
+        // release only, no attempt, historical error preserved.
+        let lease = backend.new_reclaimed_lease(Some("transient enumeration error".to_string()));
+        let lease_id = lease.id();
+        let reservation = reserve(&registry, 1);
+        let reclaimed_id = reservation.id();
+        reservation.mark_post_fork();
+        reservation.begin_cleanup_attempt(false);
+        assert_eq!(reservation.settle(lease, None, None), None);
+        let reclaimed = registry.status(reclaimed_id).expect("reclaimed report");
+        assert_eq!(reclaimed.phase, CustodyPhase::Reclaimed);
+        assert_eq!(reclaimed.attempts, 1);
+        assert!(reclaimed.leader_exit_known);
+        assert_eq!(reclaimed.live_members, Some(0));
+        assert_eq!(
+            reclaimed.last_error.as_deref(),
+            Some("transient enumeration error")
+        );
+        assert!(!reclaimed.resources_not_reclaimed);
+        assert!(backend.attempt_ids().is_empty());
+        assert_eq!(backend.released_reclaimed(), vec![lease_id]);
+        assert!(backend.released_lost().is_empty());
+        assert!(backend.disposed_abandoned().is_empty());
+
+        // Lost ownership without retainable residual is published
+        // terminally and released through the lost-ownership path.
+        let lease = backend.new_lease_with(false, true, false, true, None);
+        let lost_lease_id = lease.id();
+        let reservation = reserve(&registry, 2);
+        let lost_id = reservation.id();
+        reservation.mark_post_fork();
+        reservation.begin_cleanup_attempt(false);
+        assert_eq!(reservation.settle(lease, Some("lost".to_string()), None), Some(lost_id));
+        let lost = registry.status(lost_id).expect("lost report");
+        assert_eq!(lost.phase, CustodyPhase::OwnershipLost);
+        assert!(lost.leader_exit_known);
+        assert_eq!(lost.last_error.as_deref(), Some("lost"));
+        assert_eq!(lost.attempts, 1);
+        assert!(backend.attempt_ids().is_empty());
+        assert_eq!(backend.released_lost(), vec![lost_lease_id]);
+        assert!(registry.inner.quarantine.lock().unwrap().is_empty());
+
+        // Lost ownership with independent residual ownership retains the
+        // actual lease in quarantine until recorded abandonment.
+        let lease = backend.new_lease_with(false, true, true, true, None);
+        let residual_lease_id = lease.id();
+        let reservation = reserve(&registry, 3);
+        let residual_lost_id = reservation.id();
+        reservation.mark_post_fork();
+        reservation.begin_cleanup_attempt(false);
+        assert_eq!(
+            reservation.settle(lease, None, None),
+            Some(residual_lost_id)
+        );
+        let residual_lost = registry.status(residual_lost_id).expect("report");
+        assert_eq!(residual_lost.phase, CustodyPhase::OwnershipLost);
+        assert!(residual_lost.leader_exit_known);
+        assert_eq!(backend.attempt_ids(), Vec::<u64>::new());
+        assert!(!backend.released_lost().contains(&residual_lease_id));
+        assert!(backend.disposed_abandoned().is_empty());
+        assert_eq!(registry.inner.quarantine.lock().unwrap().len(), 1);
+        let abandoned = registry
+            .abandon(residual_lost_id)
+            .expect("residual abandonment report");
+        assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+        assert!(abandoned.resources_not_reclaimed);
+        assert_eq!(abandoned.attempts, 1);
+        assert_eq!(backend.disposed_abandoned(), vec![residual_lease_id]);
+        assert!(backend.attempt_ids().is_empty());
+
+        let abandoned_lost = registry.abandon(lost_id).expect("abandon lost report");
+        assert_eq!(abandoned_lost.phase, CustodyPhase::Abandoned);
+        assert_eq!(abandoned_lost.attempts, 1);
+        assert_eq!(backend.disposed_abandoned(), vec![residual_lease_id]);
+        assert!(matches!(
+            registry.shutdown(Duration::from_millis(10)),
+            ShutdownOutcome::Drained
+        ));
+        assert_eq!(backend.undisarmed_drops(), 0);
+    }
+
+    #[test]
+    fn unwind_observation_uses_established_facts_and_quarantines_residual_lease() {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
+
+        // Unwind after reclamation was already established publishes it
+        // without running cleanup or another attempt.
+        let reservation = reserve(&registry, 1);
+        let id = reservation.id();
+        reservation.mark_post_fork();
+        reservation.begin_cleanup_attempt(false);
+        let deposit = reservation.deposit_handle();
+        let lease = backend.new_reclaimed_lease(Some("historical".to_string()));
+        let lease_id = lease.id();
+        deposit.on_owned_drop(lease);
+        let report = registry.status(id).expect("unwound reclaimed report");
+        assert_eq!(report.phase, CustodyPhase::Reclaimed);
+        assert_eq!(report.attempts, 1);
+        assert!(report.leader_exit_known);
+        assert_eq!(report.live_members, Some(0));
+        assert_eq!(report.last_error.as_deref(), Some("historical"));
+        assert!(backend.attempt_ids().is_empty());
+        assert_eq!(backend.released_reclaimed(), vec![lease_id]);
+        drop(reservation);
+
+        // Unwind with residual ownership quarantines the actual lease
+        // without cleanup and without publishing Reclaimed.
+        let reservation = reserve(&registry, 2);
+        let id = reservation.id();
+        reservation.mark_post_fork();
+        reservation.begin_cleanup_attempt(true);
+        let deposit = reservation.deposit_handle();
+        let lease = backend.new_lease_with(false, false, true, true, None);
+        let lease_id = lease.id();
+        deposit.on_owned_drop(lease);
+        let report = registry.status(id).expect("unwound quarantined report");
+        assert_eq!(report.phase, CustodyPhase::Failed);
+        assert_eq!(report.attempts, 1);
+        assert!(report.leader_exit_known);
+        assert_ne!(report.phase, CustodyPhase::Reclaimed);
+        assert!(
+            report
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("quarantined")),
+            "{report:?}"
+        );
+        drop(reservation);
+        assert!(backend.attempt_ids().is_empty());
+        assert!(backend.disposed_abandoned().is_empty());
+        assert_eq!(registry.inner.quarantine.lock().unwrap().len(), 1);
+        let abandoned = registry.abandon(id).expect("abandon report");
+        assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+        assert!(abandoned.resources_not_reclaimed);
+        assert_eq!(backend.disposed_abandoned(), vec![lease_id]);
+        assert_eq!(backend.undisarmed_drops(), 0);
+    }
+
+    #[test]
+    fn reclaimer_rotates_fairly_and_exits_after_settlement() {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 4);
+        let lease_a = backend.new_residual_lease();
+        let lease_a_id = lease_a.id();
+        let gate = backend.gate_attempt(lease_a_id);
+        let reservation_a = reserve(&registry, 1);
+        let id_a = reservation_a.id();
+        reservation_a.mark_post_fork();
+        reservation_a.begin_cleanup_attempt(false);
+        assert_eq!(reservation_a.settle(lease_a, None, None), Some(id_a));
+        assert!(
+            gate.wait_entered(Duration::from_secs(2)),
+            "first attempt was not reached"
+        );
+
+        // Enqueue a second unresolved entry while the first attempt is held.
+        let lease_b = backend.new_residual_lease();
+        let lease_b_id = lease_b.id();
+        let reservation_b = reserve(&registry, 2);
+        let id_b = reservation_b.id();
+        reservation_b.mark_post_fork();
+        reservation_b.begin_cleanup_attempt(false);
+        assert_eq!(reservation_b.settle(lease_b, None, None), Some(id_b));
+        gate.release();
+
+        assert!(
+            wait_until(Duration::from_secs(3), || backend.attempts_len() >= 6),
+            "reclaimer did not rotate both entries: {:?}",
+            backend.attempt_ids()
+        );
+        let initial_order: Vec<u64> = backend.attempt_ids().into_iter().take(6).collect();
+        assert_eq!(
+            initial_order,
+            vec![
+                lease_a_id, lease_b_id, lease_a_id, lease_b_id, lease_a_id, lease_b_id
+            ],
+            "stubborn entry must not starve the other entry and queue rotates"
+        );
+        assert!(
+            backend
+                .attempt_budgets()
+                .iter()
+                .all(|budget| *budget == RECLAIM_ATTEMPT_BUDGET)
+        );
+
+        let report_a = wait_phase(&registry, id_a, CustodyPhase::Unresolved, Duration::from_secs(2));
+        let report_b = wait_phase(&registry, id_b, CustodyPhase::Unresolved, Duration::from_secs(2));
+        assert!(report_a.attempts >= 2, "{report_a:?}");
+        assert!(report_b.attempts >= 2, "{report_b:?}");
+
+        // Explicit abandonment records before disposal and ends both.
+        let abandoned_a = registry.abandon(id_a).expect("abandon a");
+        let abandoned_b = registry.abandon(id_b).expect("abandon b");
+        assert_eq!(abandoned_a.phase, CustodyPhase::Abandoned);
+        assert_eq!(abandoned_b.phase, CustodyPhase::Abandoned);
+        assert!(abandoned_a.resources_not_reclaimed);
+        assert!(abandoned_b.resources_not_reclaimed);
+        let mut disposed = backend.disposed_abandoned();
+        disposed.sort_unstable();
+        let mut expected = vec![lease_a_id, lease_b_id];
+        expected.sort_unstable();
+        assert_eq!(disposed, expected, "each lease disposed exactly once");
+        let repeated = registry.abandon(id_a).expect("repeated abandon");
+        assert_same_evidence(&repeated, &abandoned_a);
+        assert_eq!(backend.disposed_abandoned().len(), 2);
+
+        // Registry lifetime: take the tracked reclaimer handle, drop the
+        // last external handle, and observe eventual idle exit.
+        let handle = registry
+            .inner
+            .reclaimer_join
+            .lock()
+            .unwrap()
+            .take()
+            .expect("tracked reclaimer handle");
+        drop(registry);
+        assert!(
+            wait_until(Duration::from_secs(2), || handle.is_finished()),
+            "reclaimer thread did not exit after settlement/facade loss"
+        );
+        handle.join().expect("reclaimer joined");
+        assert_eq!(backend.undisarmed_drops(), 0);
+    }
+
+    #[test]
+    fn reclaimer_thread_is_single_and_handles_scripted_quarantined_disposition() {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
+        let lease = backend.new_residual_lease();
+        let lease_id = lease.id();
+        backend.script(
+            lease_id,
+            vec![Scripted::Quarantined {
+                residual: true,
+                leader_exit_known: true,
+                live_members: Some(1),
+                last_error: Some("residual reader unresolved".to_string()),
+            }],
+        );
+        let reservation = reserve(&registry, 1);
+        let id = reservation.id();
+        reservation.mark_post_fork();
+        reservation.begin_cleanup_attempt(false);
+        assert_eq!(reservation.settle(lease, None, None), Some(id));
+        let report = wait_phase(&registry, id, CustodyPhase::Failed, Duration::from_secs(2));
+        assert_eq!(report.attempts, 2, "{report:?}");
+        assert!(report.leader_exit_known, "{report:?}");
+        assert_eq!(report.live_members, Some(1), "{report:?}");
+        assert_eq!(report.last_error.as_deref(), Some("residual reader unresolved"));
+        assert!(!report.resources_not_reclaimed);
+        assert!(backend.released_reclaimed().is_empty());
+        assert!(backend.released_lost().is_empty());
+        assert!(backend.disposed_abandoned().is_empty());
+        assert_eq!(registry.inner.quarantine.lock().unwrap().len(), 1);
+        // Only one reclaimer exists regardless of how many reservations ran.
+        assert_eq!(
+            registry.inner.reclaimer_join.lock().unwrap().as_ref().map(|h| !h.is_finished()),
+            Some(true)
+        );
+        let abandoned = registry.abandon(id).expect("abandon report");
+        assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+        assert!(abandoned.resources_not_reclaimed);
+        assert_eq!(abandoned.last_error.as_deref(), Some("residual reader unresolved"));
+        assert_eq!(backend.disposed_abandoned(), vec![lease_id]);
+        assert_eq!(backend.undisarmed_drops(), 0);
     }
 }
