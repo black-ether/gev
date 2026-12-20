@@ -123,7 +123,7 @@ use super::{
     CustodyId, CustodyPhase, CustodyReport, DispatchId, ExecControl, ExecutionId, ShutdownOutcome,
 };
 
-/// Default registry capacity (concurrent unresolved entries).
+/// Concurrent dispatches with a held barrier or an outstanding resource obligation.
 pub const CUSTODY_REGISTRY_CAPACITY: usize = 64;
 /// Bounded budget for one reclaimer attempt on one entry.
 pub(crate) const RECLAIM_ATTEMPT_BUDGET: Duration = Duration::from_millis(750);
@@ -348,6 +348,13 @@ pub(crate) trait CustodyBackend: Send + Sync + 'static {
     /// it must leave `lease` safe to drop; a panic is caught and the
     /// lease is retained without duplicate disposal.
     fn dispose_abandoned(&self, lease: &mut Self::Lease);
+
+    /// A backend that can leave unsafe-to-free resources after recorded
+    /// abandonment returns their reason here. Called inside the same
+    /// protected terminal operation, before the lease can be dropped.
+    fn abandoned_residual(&self, _lease: &Self::Lease) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Panic payload text for truthful report/diagnostic preservation.
@@ -433,6 +440,7 @@ struct TerminalRetention<B: CustodyBackend> {
     lease: LeaseOwner<B>,
     operation: &'static str,
     panic: String,
+    _payload: Option<Box<dyn std::any::Any + Send>>,
 }
 
 #[derive(Clone, Copy)]
@@ -452,12 +460,63 @@ impl TerminalOperation {
     }
 }
 
+/// Ownership is orthogonal to execution phase. No diagnostic owns a lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResourceState {
+    Active,
+    Reclaimer,
+    Quarantined,
+    Disposing,
+    Retained {
+        operation: &'static str,
+        reason: String,
+        panicked: bool,
+    },
+    Disposed,
+    UnknownAcquisition,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResourceStatus {
+    pub report: CustodyReport,
+    pub owner: ResourceState,
+    pub charged: bool,
+    pub report_evicted: bool,
+    pub acquisition_unknown: bool,
+}
+
 #[derive(Clone)]
 struct EntryShared {
     state: Arc<Mutex<EntryState>>,
 }
 
+impl EntryState {
+    fn charged(&self) -> bool {
+        !self.phase.releases_barrier() || self.owner != ResourceState::Disposed
+    }
+
+    fn resources(&self, id: CustodyId) -> ResourceStatus {
+        let owner = match self.owner {
+            ResourceState::Active | ResourceState::Reclaimer if self.phase.is_terminal() => {
+                ResourceState::Disposing
+            }
+            ResourceState::Quarantined if self.phase.releases_barrier() => ResourceState::Disposing,
+            _ => self.owner.clone(),
+        };
+        ResourceStatus {
+            report: EntryShared::report_locked(id, self),
+            owner,
+            charged: self.charged(),
+            report_evicted: self.report_evicted,
+            acquisition_unknown: self.acquisition_unknown,
+        }
+    }
+}
+
 struct EntryState {
+    owner: ResourceState,
+    report_evicted: bool,
+    acquisition_unknown: bool,
     execution_id: ExecutionId,
     dispatch_id: DispatchId,
     phase: CustodyPhase,
@@ -492,6 +551,9 @@ impl EntryShared {
                 abandon_requested: false,
                 control: Some(control),
                 holder_observed: false,
+                owner: ResourceState::Active,
+                report_evicted: false,
+                acquisition_unknown: false,
             })),
         }
     }
@@ -543,10 +605,58 @@ impl RegistryMap {
     }
 }
 
+/// Covers the channel, the retry queue and the worker stack. Even
+/// receiver destruction or an unwind outside a backend hook returns
+/// ownership to the original entry. No backend calls in this Drop.
+struct Delivery<B: CustodyBackend> {
+    core: Arc<RegistryInner<B>>,
+    id: CustodyId,
+    shared: EntryShared,
+    owner: Option<LeaseOwner<B>>,
+}
+
+impl<B: CustodyBackend> Delivery<B> {
+    fn into_owner(mut self) -> LeaseOwner<B> {
+        self.owner.take().expect("one delivery")
+    }
+
+    fn owner_mut(&mut self) -> &mut LeaseOwner<B> {
+        self.owner.as_mut().expect("undelivered lease")
+    }
+}
+
+impl<B: CustodyBackend> Drop for Delivery<B> {
+    fn drop(&mut self) {
+        let Some(owner) = self.owner.take() else {
+            return;
+        };
+        let mut s = self.shared.lock();
+        if s.phase.releases_barrier() {
+            self.core.retain_terminal(
+                &mut s,
+                self.id,
+                owner,
+                "interrupted delivery",
+                "terminal disposal unconfirmed".to_owned(),
+                None,
+            );
+        } else {
+            self.core.quarantine_insert(self.id, owner);
+            s.owner = ResourceState::Quarantined;
+            s.phase = CustodyPhase::Failed;
+            s.control = None;
+            s.last_error = Some(merge_error(
+                s.last_error.take(),
+                "reclaimer interrupted, lease quarantined".to_owned(),
+            ));
+        }
+    }
+}
+
 enum ReclaimMsg<B: CustodyBackend> {
     Lease {
         id: CustodyId,
-        lease: LeaseOwner<B>,
+        lease: Delivery<B>,
         shared: EntryShared,
     },
     Abandon {
@@ -569,7 +679,7 @@ struct RegistryInner<B: CustodyBackend> {
     /// recording the terminal transition, and live entries are never
     /// silently lost.
     quarantine: Mutex<HashMap<CustodyId, LeaseOwner<B>>>,
-    /// Leases whose terminal release/disposal hook panicked. The terminal
+    /// Preallocated for at most one terminal residual per charged entry. The terminal
     /// report/barrier state is already final and is never rewritten; the
     /// actual lease is retained with the original panic diagnostic so it
     /// is never silently freed or dropped through a destructive
@@ -628,39 +738,69 @@ impl<B: CustodyBackend> RegistryInner<B> {
         operation: TerminalOperation,
     ) {
         let mut lease = lease;
-        let result = catch_hook(|| match operation {
-            TerminalOperation::ReleaseReclaimed => {
-                self.backend.release_reclaimed(lease.get_mut())
-            }
-            TerminalOperation::ReleaseOwnershipLost => {
-                self.backend.release_ownership_lost(lease.get_mut())
-            }
-            TerminalOperation::DisposeAbandoned => {
-                self.backend.dispose_abandoned(lease.get_mut())
-            }
-        });
-        match result {
-            Ok(()) => {
-                if let Some(lease_value) = lease.take() {
-                    // The hook contract requires a successful terminal
-                    // operation to leave the lease safe to drop (no
-                    // destructive cleanup). Protect the core from an
-                    // unexpected destructor panic as well.
-                    let _ = catch_hook(|| drop(lease_value));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match operation {
+                TerminalOperation::ReleaseReclaimed => {
+                    self.backend.release_reclaimed(lease.get_mut())
+                }
+                TerminalOperation::ReleaseOwnershipLost => {
+                    self.backend.release_ownership_lost(lease.get_mut())
+                }
+                TerminalOperation::DisposeAbandoned => {
+                    self.backend.dispose_abandoned(lease.get_mut());
+                    return self.backend.abandoned_residual(lease.get());
                 }
             }
-            Err(panic) => {
-                self.terminal_retained
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(TerminalRetention {
-                        id,
-                        lease,
-                        operation: operation.name(),
-                        panic,
-                    });
+            None
+        }));
+        let (reason, payload) = match result {
+            Ok(None) => {
+                // Release capacity only after disposal. A racing eviction
+                // can hide the report but cannot detach a charged entry.
+                let _ = catch_hook(|| drop(lease.take()));
+                let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+                let evicted = {
+                    let mut s = map.entries[&id].lock();
+                    s.owner = ResourceState::Disposed;
+                    s.report_evicted
+                };
+                if evicted {
+                    map.remove(id);
+                }
+                return;
             }
-        }
+            Ok(Some(reason)) => (reason.to_owned(), None),
+            Err(payload) => (panic_payload_message(payload.as_ref()), Some(payload)),
+        };
+        let shared = self.shared_for_entry(id).expect("charged terminal entry");
+        let mut s = shared.lock();
+        self.retain_terminal(&mut s, id, lease, operation.name(), reason, payload);
+    }
+
+    fn retain_terminal(
+        &self,
+        s: &mut EntryState,
+        id: CustodyId,
+        lease: LeaseOwner<B>,
+        operation: &'static str,
+        reason: String,
+        payload: Option<Box<dyn std::any::Any + Send>>,
+    ) {
+        s.owner = ResourceState::Retained {
+            operation,
+            reason: reason.clone(),
+            panicked: payload.is_some(),
+        };
+        self.terminal_retained
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(TerminalRetention {
+                id,
+                lease,
+                operation,
+                panic: reason,
+                _payload: payload,
+            });
     }
 
     /// Dispose of a lease removed after its entry already recorded a
@@ -716,9 +856,10 @@ impl<B: CustodyBackend> RegistryInner<B> {
         disarm_panic: Option<String>,
         apply: impl FnOnce(&mut EntryState, Option<String>),
     ) {
-        self.quarantine_insert(id, lease);
         let (lease_to_dispose, released_phase) = {
             let mut s = shared.lock();
+            self.quarantine_insert(id, lease);
+            s.owner = ResourceState::Quarantined;
             if s.phase.releases_barrier() {
                 (self.take_quarantine(id), Some(s.phase))
             } else {
@@ -767,8 +908,8 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
                 }),
                 reclaimer_tx: Mutex::new(None),
                 reclaimer_join: Mutex::new(None),
-                quarantine: Mutex::new(HashMap::new()),
-                terminal_retained: Mutex::new(Vec::new()),
+                quarantine: Mutex::new(HashMap::with_capacity(capacity.max(1))),
+                terminal_retained: Mutex::new(Vec::with_capacity(capacity.max(1))),
             }),
         }
     }
@@ -869,20 +1010,29 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
                     .to_string(),
             );
         }
+        let active = map.entries.values().filter(|s| s.lock().charged()).count();
+        if active >= self.inner.capacity {
+            return Err(format!(
+                "custody registry capacity exhausted ({active} charged of {}); execution refused before spawn",
+                self.inner.capacity
+            ));
+        }
         // Evict only released, explicitly holder-acknowledged terminal
         // reports so outstanding status and Session observation remain
         // correct. Unacknowledged reports stay bounded by pre-resource
         // admission refusal at 2 * capacity.
-        loop {
-            if map.entries.len() < self.inner.capacity.saturating_mul(2) {
-                break;
-            }
+        let reports = map
+            .entries
+            .values()
+            .filter(|s| !s.lock().report_evicted)
+            .count();
+        if reports >= self.inner.capacity.saturating_mul(2) {
             let victim = map
                 .entries
                 .iter()
                 .filter_map(|(id, s)| {
                     let st = s.lock();
-                    if st.phase.releases_barrier() && st.holder_observed {
+                    if !st.report_evicted && st.phase.releases_barrier() && st.holder_observed {
                         Some((*id, st.started))
                     } else {
                         None
@@ -890,25 +1040,19 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
                 })
                 .min_by_key(|(_, started)| *started)
                 .map(|(id, _)| id);
-            let Some(id) = victim else { break };
-            map.remove(id);
-        }
-        if map.entries.len() >= self.inner.capacity.saturating_mul(2) {
-            return Err(
-                "custody registry report capacity exhausted; execution refused before spawn"
-                    .to_string(),
-            );
-        }
-        let active = map
-            .entries
-            .values()
-            .filter(|s| !s.phase().releases_barrier())
-            .count();
-        if active >= self.inner.capacity {
-            return Err(format!(
-                "custody registry capacity exhausted ({active} unresolved entries); \
-                 execution refused before spawn"
-            ));
+            let Some(id) = victim else {
+                return Err(
+                    "custody registry report capacity exhausted; execution refused before spawn"
+                        .to_owned(),
+                );
+            };
+            let mut st = map.entries[&id].lock();
+            if st.charged() {
+                st.report_evicted = true;
+            } else {
+                drop(st);
+                map.remove(id);
+            }
         }
         let id = CustodyId(self.inner.next_id.fetch_add(1, Ordering::SeqCst));
         let shared = EntryShared::new(execution_id, dispatch_id, control);
@@ -926,7 +1070,24 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
     /// Status of one entry, if the registry holds it.
     pub fn status(&self, id: CustodyId) -> Option<CustodyReport> {
         let shared = self.map_lock().entries.get(&id).cloned()?;
-        Some(shared.report(id))
+        let s = shared.lock();
+        (!s.report_evicted).then(|| EntryShared::report_locked(id, &s))
+    }
+
+    /// Includes retained owners even after the ordinary report has expired.
+    pub(crate) fn resources(&self) -> Vec<ResourceStatus> {
+        let mut rows: Vec<_> = self
+            .map_lock()
+            .entries
+            .iter()
+            .map(|(&id, shared)| shared.lock().resources(id))
+            .collect();
+        rows.sort_by_key(|r| r.report.custody_id);
+        rows
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.inner.capacity
     }
 
     /// Status lookup by the globally unique dispatch identity.
@@ -984,7 +1145,23 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
         // has already been closed.
         let until = Instant::now().checked_add(deadline);
         loop {
-            let outstanding = self.outstanding();
+            // outstanding() is the H1 execution barrier view. Shutdown
+            // additionally accounts for retained or still-disposing owners.
+            let outstanding: Vec<_> = self
+                .resources()
+                .into_iter()
+                .filter(|r| r.charged)
+                .map(|r| {
+                    let mut report = r.report;
+                    if report.phase.releases_barrier() {
+                        report.last_error = Some(merge_error(
+                            report.last_error.take(),
+                            format!("resource obligation: {:?}", r.owner),
+                        ));
+                    }
+                    report
+                })
+                .collect();
             if outstanding.is_empty() {
                 return ShutdownOutcome::Drained;
             }
@@ -1302,10 +1479,18 @@ impl<B: CustodyBackend> CustodyReservation<B> {
     /// dispatch lookup are retained; no lease is invented or closed, and
     /// explicit recorded abandonment remains the only path that releases
     /// the barrier.
+    pub(crate) fn note_unknown_acquisition(&self) {
+        let mut s = self.shared.lock();
+        s.acquisition_unknown = true;
+        s.last_error = Some("process acquisition outcome unknown during unwind".to_owned());
+    }
+
     pub(crate) fn fail_unwound_without_lease(self, error: &str) {
         self.settled.set(true);
         let mut s = self.shared.lock();
         if !s.phase.is_terminal() && !s.phase.releases_barrier() {
+            s.owner = ResourceState::UnknownAcquisition;
+            s.acquisition_unknown = true;
             s.phase = CustodyPhase::Failed;
             s.control = None;
             if s.last_error.is_none() {
@@ -1526,6 +1711,7 @@ impl<B: CustodyBackend> CustodyReservation<B> {
                 ));
             }
             s.phase = CustodyPhase::Cleaning;
+            s.owner = ResourceState::Reclaimer;
             s.leader_exit_known = leader_exit_known;
             if let Some(members) = live_members {
                 s.live_members = Some(members);
@@ -1542,7 +1728,12 @@ impl<B: CustodyBackend> CustodyReservation<B> {
         }
         match tx.send(ReclaimMsg::Lease {
             id: self.id,
-            lease,
+            lease: Delivery {
+                core: self.registry.inner.clone(),
+                id: self.id,
+                shared: self.shared.clone(),
+                owner: Some(lease),
+            },
             shared: self.shared.clone(),
         }) {
             Ok(()) => {
@@ -1551,7 +1742,7 @@ impl<B: CustodyBackend> CustodyReservation<B> {
             }
             Err(mpsc::SendError(msg)) => match msg {
                 ReclaimMsg::Lease { lease, .. } => Err((
-                    lease,
+                    lease.into_owner(),
                     "custody transfer to the registry reclaimer failed".to_string(),
                 )),
                 ReclaimMsg::Abandon { .. } => {
@@ -1588,7 +1779,11 @@ impl<B: CustodyBackend> CustodyReservation<B> {
                 .dispose_after_terminal(self.id, lease, phase);
             return Some(self.id);
         }
-        self.registry.inner.quarantine_insert(self.id, lease);
+        {
+            let mut s = self.shared.lock();
+            self.registry.inner.quarantine_insert(self.id, lease);
+            s.owner = ResourceState::Quarantined;
+        }
         // Deterministic handoff seam (outside all registry locks): the
         // lease is now in quarantine but Failed is not yet published.
         test_seams::maybe_block_quarantine_before_publish();
@@ -1638,6 +1833,9 @@ impl<B: CustodyBackend> Drop for CustodyReservation<B> {
         // quarantine path.
         let mut s = self.shared.lock();
         if !s.phase.is_terminal() && !s.phase.releases_barrier() {
+            // No lease reached this reservation. A later deposit must
+            // still be able to claim its prearranged slot.
+            s.owner = ResourceState::Disposed;
             s.phase = CustodyPhase::Failed;
             s.control = None;
             if s.last_error.is_none() {
@@ -1666,7 +1864,7 @@ impl<B: CustodyBackend> CustodyDeposit<B> {
 
 struct PendingLease<B: CustodyBackend> {
     id: CustodyId,
-    lease: LeaseOwner<B>,
+    lease: Delivery<B>,
     shared: EntryShared,
     next_attempt: Instant,
 }
@@ -1761,14 +1959,6 @@ fn reclaimer_main<B: CustodyBackend>(
                 }
                 continue 'run;
             }
-            let orphan = core.take_quarantine(id);
-            if let Some(orphan) = orphan {
-                // Entry already gone (for example evicted after a recorded
-                // release); dispose the stale lease explicitly without
-                // cleanup. Abandonment is the only removal path for a
-                // quarantine lease under a live entry.
-                core.dispose_after_terminal(id, orphan, CustodyPhase::Abandoned);
-            }
             // Lease not with the reclaimer (still supervised or
             // already terminal): the abandon_requested flag on the
             // entry carries the request to transfer time, or the
@@ -1788,7 +1978,7 @@ fn reclaimer_main<B: CustodyBackend>(
                     } = lease;
                     core.finish_terminal(
                         id,
-                        owned,
+                        owned.into_owner(),
                         TerminalOperation::ReleaseReclaimed,
                     );
                 }
@@ -1800,7 +1990,7 @@ fn reclaimer_main<B: CustodyBackend>(
                     } = lease;
                     core.finish_terminal(
                         id,
-                        owned,
+                        owned.into_owner(),
                         TerminalOperation::ReleaseOwnershipLost,
                     );
                 }
@@ -1814,14 +2004,13 @@ fn reclaimer_main<B: CustodyBackend>(
                     core.quarantine_with_transition(
                         id,
                         &shared,
-                        owned,
+                        owned.into_owner(),
                         |s, disarm_panic| {
                             if !s.phase.releases_barrier() {
                                 s.phase = CustodyPhase::OwnershipLost;
                                 s.control = None;
                                 if let Some(disarm) = disarm_panic {
-                                    s.last_error =
-                                        Some(merge_error(s.last_error.take(), disarm));
+                                    s.last_error = Some(merge_error(s.last_error.take(), disarm));
                                 }
                             }
                         },
@@ -1831,7 +2020,7 @@ fn reclaimer_main<B: CustodyBackend>(
                     // Between attempts the entry is *unresolved*,
                     // not cleaning: publish that honestly (the
                     // attempt itself set Cleaning while it ran).
-                    let disarm_panic = core.disarm_protected(&mut lease.lease);
+                    let disarm_panic = core.disarm_protected(lease.lease.owner_mut());
                     if let Some(disarm_panic) = disarm_panic {
                         let PendingLease {
                             id,
@@ -1842,7 +2031,7 @@ fn reclaimer_main<B: CustodyBackend>(
                         core.quarantine_with_transition_after_disarm(
                             id,
                             &shared,
-                            owned,
+                            owned.into_owner(),
                             Some(disarm_panic),
                             |s, disarm_panic| {
                                 if !s.phase.releases_barrier() {
@@ -1880,14 +2069,13 @@ fn reclaimer_main<B: CustodyBackend>(
                     core.quarantine_with_transition(
                         id,
                         &shared,
-                        owned,
+                        owned.into_owner(),
                         |s, disarm_panic| {
                             if !s.phase.releases_barrier() {
                                 s.phase = CustodyPhase::Failed;
                                 s.control = None;
                                 if let Some(disarm) = disarm_panic {
-                                    s.last_error =
-                                        Some(merge_error(s.last_error.take(), disarm));
+                                    s.last_error = Some(merge_error(s.last_error.take(), disarm));
                                 }
                             }
                         },
@@ -1937,31 +2125,8 @@ fn reclaimer_main<B: CustodyBackend>(
             Err(mpsc::RecvTimeoutError::Disconnected) => break 'run,
         }
     }
-    // Exit invariant: pending/quarantine are empty and every remaining
-    // entry released its barrier (or no external handle can observe
-    // it). Nothing is silently dropped through a cleanup destructor;
-    // these defensive drains happen without any pending ownership in
-    // the normal exit path. Backend hooks run outside all locks.
-    for mut pending_lease in pending.drain(..) {
-        if core.disarm_protected(&mut pending_lease.lease).is_none() {
-            if let Some(lease_value) = pending_lease.lease.take() {
-                let _ = catch_hook(|| drop(lease_value));
-            }
-        }
-        // If disarming panicked, LeaseOwner Drop forgets the inner lease
-        // instead of running a destructive destructor.
-    }
-    let drained_quarantine: Vec<(CustodyId, LeaseOwner<B>)> = {
-        let mut quarantine = core.quarantine.lock().unwrap_or_else(|e| e.into_inner());
-        quarantine.drain().collect()
-    };
-    for (_, mut lease) in drained_quarantine {
-        if core.disarm_protected(&mut lease).is_none() {
-            if let Some(lease_value) = lease.take() {
-                let _ = catch_hook(|| drop(lease_value));
-            }
-        }
-    }
+    // Ordinary idle exit has no pending leases. On disconnect the
+    // Delivery guards quarantine them. Never drain registry quarantine.
 }
 
 /// What the reclaimer does with a lease after an attempt.
@@ -2000,7 +2165,8 @@ fn reclaim_attempt<B: CustodyBackend>(
         if test_seams::PANIC_IN_RECLAIM_ATTEMPT.swap(false, Ordering::SeqCst) {
             panic!("reclamation attempt panicked (test seam)");
         }
-        core.backend.attempt(lease.lease.get_mut(), RECLAIM_ATTEMPT_BUDGET)
+        core.backend
+            .attempt(lease.lease.owner_mut().get_mut(), RECLAIM_ATTEMPT_BUDGET)
     });
     match attempt {
         Ok(attempt) => match attempt.disposition {
@@ -2094,7 +2260,7 @@ fn reclaim_attempt<B: CustodyBackend>(
 /// set. Ownership loss transitions without any further attempt against
 /// that identity. Disposal occurs only after the transition is recorded.
 fn reclaim_abandon<B: CustodyBackend>(core: &RegistryInner<B>, mut lease: PendingLease<B>) {
-    let initial = match catch_hook(|| core.backend.observe(lease.lease.get())) {
+    let initial = match catch_hook(|| core.backend.observe(lease.lease.owner_mut().get())) {
         Ok(initial) => initial,
         Err(panic) => {
             // Explicit abandonment requested, but observation failed:
@@ -2102,7 +2268,7 @@ fn reclaim_abandon<B: CustodyBackend>(core: &RegistryInner<B>, mut lease: Pendin
             // running an attempt against an unknown (possibly lost)
             // identity, then dispose the actual lease through the
             // protected terminal path.
-            let disarm_panic = core.disarm_protected(&mut lease.lease);
+            let disarm_panic = core.disarm_protected(lease.lease.owner_mut());
             let mut message = format!(
                 "cleanup observation panicked: {panic}; custody abandoned, resources not reclaimed"
             );
@@ -2119,14 +2285,33 @@ fn reclaim_abandon<B: CustodyBackend>(core: &RegistryInner<B>, mut lease: Pendin
             }
             core.finish_terminal(
                 lease.id,
-                lease.lease,
+                lease.lease.into_owner(),
                 TerminalOperation::DisposeAbandoned,
             );
             return;
         }
     };
+    if initial.state == BackendObservedState::Reclaimed && !initial.residual_ownership {
+        {
+            let mut s = lease.shared.lock();
+            s.phase = CustodyPhase::Reclaimed;
+            s.leader_exit_known = true;
+            s.live_members = Some(0);
+            s.abandon_requested = false;
+            s.control = None;
+            if initial.historical_error.is_some() {
+                s.last_error = initial.historical_error;
+            }
+        }
+        core.finish_terminal(
+            lease.id,
+            lease.lease.into_owner(),
+            TerminalOperation::ReleaseReclaimed,
+        );
+        return;
+    }
     if initial.state == BackendObservedState::OwnershipLost {
-        let disarm_panic = core.disarm_protected(&mut lease.lease);
+        let disarm_panic = core.disarm_protected(lease.lease.owner_mut());
         {
             let mut s = lease.shared.lock();
             s.phase = CustodyPhase::Abandoned;
@@ -2144,23 +2329,23 @@ fn reclaim_abandon<B: CustodyBackend>(core: &RegistryInner<B>, mut lease: Pendin
         }
         core.finish_terminal(
             lease.id,
-            lease.lease,
+            lease.lease.into_owner(),
             TerminalOperation::DisposeAbandoned,
         );
         return;
     }
     let outcome = reclaim_attempt(core, &mut lease);
-    let observed = match catch_hook(|| core.backend.observe(lease.lease.get())) {
+    let observed = match catch_hook(|| core.backend.observe(lease.lease.owner_mut().get())) {
         Ok(observed) => observed,
         Err(panic) => {
-            let disarm_panic = core.disarm_protected(&mut lease.lease);
+            let disarm_panic = core.disarm_protected(lease.lease.owner_mut());
             if matches!(outcome, ReclaimOutcome::Reclaimed) {
                 // The final attempt already proved reclamation; a panicked
                 // post-attempt observation must not rewrite that terminal
                 // fact. Release through the protected terminal path.
                 core.finish_terminal(
                     lease.id,
-                    lease.lease,
+                    lease.lease.into_owner(),
                     TerminalOperation::ReleaseReclaimed,
                 );
                 return;
@@ -2182,7 +2367,7 @@ fn reclaim_abandon<B: CustodyBackend>(core: &RegistryInner<B>, mut lease: Pendin
             }
             core.finish_terminal(
                 lease.id,
-                lease.lease,
+                lease.lease.into_owner(),
                 TerminalOperation::DisposeAbandoned,
             );
             return;
@@ -2190,7 +2375,7 @@ fn reclaim_abandon<B: CustodyBackend>(core: &RegistryInner<B>, mut lease: Pendin
     };
     let reaped = observed.state == BackendObservedState::Reclaimed;
     let ownership_lost = observed.state == BackendObservedState::OwnershipLost;
-    let disarm_panic = core.disarm_protected(&mut lease.lease);
+    let disarm_panic = core.disarm_protected(lease.lease.owner_mut());
     {
         let mut s = lease.shared.lock();
         s.abandon_requested = false;
@@ -2214,13 +2399,13 @@ fn reclaim_abandon<B: CustodyBackend>(core: &RegistryInner<B>, mut lease: Pendin
     if reaped {
         core.finish_terminal(
             lease.id,
-            lease.lease,
+            lease.lease.into_owner(),
             TerminalOperation::ReleaseReclaimed,
         );
     } else {
         core.finish_terminal(
             lease.id,
-            lease.lease,
+            lease.lease.into_owner(),
             TerminalOperation::DisposeAbandoned,
         );
     }
@@ -3803,6 +3988,153 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_pending_delivery_is_quarantined_before_concurrent_abandonment() {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 1);
+        let r = reserve(&registry, 1);
+        let id = r.id();
+        let lease = backend.new_residual_lease();
+        let original = lease.id();
+        let mut owner = LeaseOwner::new(lease);
+        registry.inner.disarm_protected(&mut owner);
+        let delivery = Delivery {
+            core: registry.inner.clone(),
+            id,
+            shared: r.shared.clone(),
+            owner: Some(owner),
+        };
+        r.settled.set(true);
+        r.shared.lock().owner = ResourceState::Reclaimer;
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _pending = delivery;
+            panic!("interrupted worker");
+        }));
+        assert!(interrupted.is_err());
+        assert_eq!(registry.resources()[0].owner, ResourceState::Quarantined);
+        assert_eq!(quarantine_lease_ids(&registry), vec![original]);
+        assert!(registry
+            .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+            .is_err());
+        let callers: Vec<_> = (0..8)
+            .map(|_| {
+                let registry = registry.clone();
+                std::thread::spawn(move || registry.abandon(id).unwrap())
+            })
+            .collect();
+        for caller in callers {
+            let report = caller.join().unwrap();
+            assert_eq!(report.attempts, 0);
+            assert_eq!(report.phase, CustodyPhase::Abandoned);
+        }
+        assert_eq!(backend.dispose_calls(), 1);
+        assert!(!registry.resources()[0].charged);
+        reserve(&registry, 2).cancel_no_spawn();
+    }
+
+    #[test]
+    fn reservation_and_reclaimer_share_the_same_charge() {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 1);
+        let r = reserve(&registry, 1);
+        let id = r.id();
+        let refuse = || {
+            assert!(registry
+                .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+                .is_err())
+        };
+        refuse();
+        let lease = backend.new_residual_lease();
+        let gate = backend.gate_attempt(lease.id());
+        r.mark_post_fork();
+        r.begin_cleanup_attempt(false);
+        r.settle(lease, None, None);
+        assert!(gate.wait_entered(Duration::from_secs(2)));
+        let row = &registry.resources()[0];
+        assert_eq!(row.owner, ResourceState::Reclaimer);
+        assert!(row.charged);
+        assert_eq!(row.report.phase, CustodyPhase::Cleaning);
+        assert_eq!(row.report.attempts, 2);
+        refuse();
+        gate.release();
+        wait_phase(
+            &registry,
+            id,
+            CustodyPhase::Unresolved,
+            Duration::from_secs(2),
+        );
+        refuse();
+        registry.abandon(id).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || !registry.resources()
+            [0]
+        .charged));
+        let next = reserve(&registry, 2);
+        assert_eq!(registry.resources().iter().filter(|r| r.charged).count(), 1);
+        next.cancel_no_spawn();
+    }
+
+    #[test]
+    fn retained_charge_survives_report_eviction_and_concurrent_admission() {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
+        let lease = backend.new_reclaimed_lease(None);
+        backend.panic_release_reclaimed(lease.id(), 1);
+        let first = reserve(&registry, 1);
+        let id = first.id();
+        first.settle(lease, None, None);
+        registry.acknowledge(id);
+        for d in 2..=4 {
+            registry.acknowledge(settle_inline_reclaimed(&registry, &backend, d));
+        }
+        let start = Arc::new(std::sync::Barrier::new(9));
+        let callers: Vec<_> = (5..13)
+            .map(|d| {
+                let registry = registry.clone();
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    registry.reserve(DispatchId(d), ExecutionId(d), ExecControl::new())
+                })
+            })
+            .collect();
+        start.wait();
+        let results: Vec<_> = callers.into_iter().map(|c| c.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert!(results
+            .iter()
+            .filter_map(|r| r.as_ref().err())
+            .all(|e| e.contains("capacity")));
+        assert!(registry.status(id).is_none());
+        assert_eq!(
+            registry
+                .status_for_dispatch(DispatchId(1))
+                .unwrap()
+                .custody_id,
+            id
+        );
+        drop(results);
+        assert!(registry
+            .reserve(DispatchId(1), ExecutionId(1), ExecControl::new())
+            .is_err());
+        assert_eq!(backend.release_reclaimed_calls(), 4);
+        let retained = registry
+            .resources()
+            .into_iter()
+            .find(|r| r.report.custody_id == id)
+            .unwrap();
+        assert!(retained.charged && retained.report_evicted);
+        assert!(matches!(
+            retained.owner,
+            ResourceState::Retained {
+                operation: "release_reclaimed",
+                panicked: true,
+                ..
+            }
+        ));
+        assert!(matches!(registry.shutdown(Duration::ZERO),
+            ShutdownOutcome::Outstanding(r) if r.len() == 1 && r[0].custody_id == id));
+    }
+
+    #[test]
     fn terminal_dispose_panic_preserves_abandonment_and_retains_lease_once() {
         let backend = FakeBackend::new();
         let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 1);
@@ -3845,7 +4177,7 @@ mod tests {
         }
         assert!(matches!(
             registry.shutdown(Duration::from_millis(20)),
-            ShutdownOutcome::Drained
+            ShutdownOutcome::Outstanding(ref rows) if rows.len() == 1
         ));
         let repeated = registry.abandon(id).expect("repeated abandon");
         assert_same_evidence(&repeated, &abandoned);
@@ -3946,7 +4278,7 @@ mod tests {
         assert_eq!(terminal_retained_len(&registry), 2);
         assert!(matches!(
             registry.shutdown(Duration::from_millis(20)),
-            ShutdownOutcome::Drained
+            ShutdownOutcome::Outstanding(ref rows) if rows.len() == 2
         ));
         assert_eq!(backend.undisarmed_drops(), 0);
     }

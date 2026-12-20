@@ -1,0 +1,589 @@
+# SE2b.1e registered custody and resource stability
+
+Outcome pending verification.
+
+Agent Codex. Started 2026-12-21T00:36:11+08:00.
+Clean shell-execution baseline 12608172cdf064080a15b1d737ca00988856cab8.
+git merge-base --is-ancestor passed for aa942bac220763c241094c499c28b3982f082285,
+de517d7166d05bcec96ff0065d7e240a307854bb, 916962bcd6798156ed6a6a31af0bbbb5733cc215
+and feb348dfe31ff127ff4aa00972bc77ca2e676931.
+
+- [x] A. Bound registered ownership and expose retained terminal leases
+- [ ] B. Register Windows setup, emergency retention and recovery
+- [ ] C. Verify mixed native resource stability and final regressions
+
+## Ownership and capacity contract before implementation
+
+One entry for one dispatch and custody ID (D throughout), including all handles and pinned storage.
+64 charges, up to 128 ordinary reports. Report metadata owns nothing.
+Map → entry → owner storage. No backend work, waits or callbacks under these locks.
+A charge ends only on empty rollback or both released barrier and successful safe disposal.
+Unknown creation has no invented owner. It stays fail-closed. Windows needs one durable
+registry across facade lifetimes so recreating a facade cannot reset the budget.
+
+| Transition | Owner and association | Charge | Barrier | Visibility and recovery | Release |
+|---|---|---|---|---|---|
+| Admission | D reservation | 1 | held | Running, cancel | empty rollback |
+| Caller setup | D setup guard | 1 | held | Running, dispose idle or deposit | empty rollback |
+| Armed | D guard owns known setup and confirmed outputs | 1 | held | Running, emergency or unknown failure | confirmed empty only |
+| Execution | D published lease | 1 | held | Running, cancel | settle |
+| Inline cleanup | D supervisor | 1 | held | Cleaning, bounded combined attempt | settle |
+| Emergency | D outer guard | 1 | held | Cleaning or Failed, deposit on panic | settle |
+| Failed handoff | D returned lease | 1 | held | Failed, quarantine | explicit policy |
+| Quarantine | D registry owner | 1 | held | Failed or lost, no retry | abandon and dispose |
+| Reclaimer | D queued or worker lease | 1 | held | Cleaning, one bounded attempt | settle |
+| Unresolved | D pending lease | 1 | held | Unresolved, delayed retry or final attempt | settle |
+| Terminal hook | D core owner | 1 | phase determines | disposing, no second claim | safe success plus release |
+| Terminal retention | D core owner | 1 | unchanged | operation and evidence, no retry | none |
+| Explicit abandonment | D disposer then core if residual | 1 if retained | released | Abandoned, no retry | safe disposal only |
+| Holder acknowledgement | D unchanged | unchanged | released only | report evictable | none |
+| Report eviction | D retained owner stays addressable | unchanged | released only | ownership lookup | none |
+| Shutdown | all D unchanged | unchanged | per entry | cancel and bounded snapshot | usual proof |
+| Registry destruction | Windows durable D core survives facade | unchanged | unchanged | same lookup, no implicit abandonment | empty owners only |
+
+ToolHelp test feature on pinned windows-sys is needed for owner-filtered OS thread counts.
+Baseline Windows x64 MSVC rustc 1.100.0, cargo build --release --manifest-path ai/Cargo.toml --lib,
+libgev_ai.rlib 9,862,162 bytes (no host executable in scope).
+
+## Evidence
+
+A. ai/src/exec/custody.rs charges until disposal and barrier release. Entry state tracks
+owner location and report eviction. Preallocated quarantine and terminal storage hold
+actual leases. Delivery protects messages and pending work through disconnect or unwind.
+The concurrent boundary regression admitted two instead of one before the fix.
+Windows cargo test --manifest-path ai/Cargo.toml --lib exec::custody:: passed 23/23.
+
+## Original prompt
+
+```text
+# SE2b.1e — Registered Custody and Resource Stability
+
+## Objective
+
+Complete the Windows supervision foundation by integrating actual resource ownership into bounded, accountable custody.
+
+Resolve SE2b-R1 and the deferred retention obligations from SE2b.0 through SE2b.1d.
+
+Preserve accepted Windows process supervision, overlapped reader, combined supervision and Unix execution behaviour.
+
+## Prepared context
+
+Read first:
+
+`C:\Users\ncode\scripts\gev-docs\context\SE2B1E-CONTEXT-PACKET.md`
+
+Use the repository information, revision pins, authoritative requirements, residual-ownership inventory, source map and verification infrastructure contained in the packet.
+
+Verify the consolidated baseline and accepted ancestry.
+
+Create branch:
+
+`feat/se2b1e-registered-custody`
+
+The authoritative specification and actual source take precedence over the packet.
+
+Retrieve historical references only to resolve concrete gaps. Do not reconstruct the entire implementation history.
+
+## A. Ownership and accounting contract
+
+Before editing, establish a concise ownership and capacity transition table covering:
+
+- Admission reservation.
+- Caller-owned setup.
+- Armed acquisition.
+- Active execution.
+- Inline cleanup.
+- Emergency cleanup.
+- Failed handoff.
+- Quarantine.
+- Reclaimer ownership.
+- Unresolved settlement.
+- Terminal retained resources.
+- Explicit abandonment.
+- Holder acknowledgement.
+- Report eviction.
+- Shutdown.
+- Registry destruction.
+
+For every transition identify:
+
+- Actual resource owner.
+- Dispatch and custody association.
+- Capacity charge.
+- Execution barrier state.
+- Diagnostic visibility.
+- Recovery eligibility.
+- Conditions for releasing the capacity charge.
+
+Distinguish actual ownership from report metadata.
+
+Do not create multiple independent accounting systems for the same resources.
+
+Preserve the existing lock-order contract or explicitly establish and verify a replacement where necessary.
+
+## B. Admission and bounded ownership
+
+Enforce the authoritative aggregate ownership budget before acquiring native resources.
+
+The budget must account for every resource-bearing ownership class, including:
+
+- Active and reserved execution.
+- Caller setup residuals.
+- Armed acquisition.
+- Unresolved cleanup.
+- Quarantined resources.
+- Reclaimer-owned resources.
+- Terminal retained resources.
+- Resources retained after explicit abandonment.
+
+Use the accepted capacity limits and admission semantics from the specification.
+
+Requirements:
+
+- Reserve sufficient ownership capacity before entering resource-acquiring operations.
+- Concurrent admission cannot oversubscribe the budget.
+- Duplicate dispatch admission remains rejected.
+- Capacity refusal occurs before native acquisition.
+- Failed preparation releases capacity only when no associated resources remain.
+- Ownership transfer does not temporarily release capacity.
+- Retained resources cannot escape accounting through acknowledgement, abandonment or report eviction.
+- Shutdown closes admission atomically with respect to new reservations.
+
+A bounded report collection is not a bounded resource collection.
+
+Do not solve capacity exhaustion by silently dropping owners, evicting resource-bearing entries or automatically abandoning executions.
+
+## C. Replace private emergency retention
+
+Replace the unaccounted private Windows process and reader retention mechanisms with registered, dispatch-associated ownership.
+
+Audit every retention location identified in the context packet.
+
+Preserve actual ownership across:
+
+- Setup failure.
+- Caller unwind.
+- Uncertain acquisition.
+- Confirmed acquisition before publication.
+- Published execution.
+- Failed handoff.
+- Reader issuance and observation panic.
+- Consumer panic.
+- Secondary cleanup panic.
+- Interrupted disposal.
+- Explicit abandonment.
+
+Any emergency transfer must have an already-established destination and sufficient capacity.
+
+Do not require a new admission reservation after resources have been acquired.
+
+Do not require successful function return to preserve actual residual ownership.
+
+Do not introduce a fallible allocation or ownership transfer that can erase the sole owner.
+
+Preserve pinned OVERLAPPED storage and associated handles while kernel access remains possible.
+
+Eliminate production paths that deposit actual resources into unbounded, unattributed private collections.
+
+Do not replace them with an equivalent global collection under a different name.
+
+## D. Resolve SE2b-R1
+
+Integrate terminal retained ownership into the bounded custody model.
+
+Terminal backend-hook failures must retain actual resources with:
+
+- Dispatch association.
+- Custody association where applicable.
+- Retention reason.
+- Failed operation or hook.
+- Available settlement and disposal evidence.
+- Capacity charge.
+- Diagnostic visibility.
+- Recovery or explicit non-recoverability classification.
+
+Preserve the distinction between:
+
+1. Execution settlement.
+2. Execution barrier release.
+3. Native resource disposal.
+4. Continued terminal resource retention.
+
+A terminal hook panic must not reopen an already released execution barrier.
+
+It must also not disappear from resource accounting merely because the execution is terminal.
+
+Preserve the original panic payload and existing terminal evidence.
+
+Do not repeat a terminal hook or ambiguous disposal operation without the positive evidence required by the accepted contract.
+
+SE2b-R1 is closed only when retained ownership is both bounded and observable.
+
+## E. Dispatch recovery and failed handoff
+
+Preserve actual ownership and dispatch lookup across every transfer boundary.
+
+Cover:
+
+- Reservation to armed acquisition.
+- Armed acquisition to published execution.
+- Caller to registry.
+- Execution worker to cleanup ownership.
+- Cleanup ownership to quarantine.
+- Quarantine to reclaimer.
+- Reclaimer back to retained ownership.
+- Terminal disposal to terminal retention.
+
+Failed handoff must leave the actual owner accessible through an accountable destination.
+
+Preserve the accepted distinction between confirmed failure and uncertain native acquisition.
+
+Do not fabricate a resource owner when native acquisition is unknown.
+
+Unknown acquisition evidence must remain truthful and fail closed.
+
+Maintain exactly one actual owner for each resource-bearing lease.
+
+Preserve original dispatch identity throughout recovery.
+
+Report eviction must not remove the only recovery route to retained resources.
+
+## F. Reclaimer and recovery semantics
+
+Preserve the accepted reclaimer architecture, bounded scheduling and cleanup attempt accounting.
+
+Requirements:
+
+- Cleaning is published before an actual cleanup attempt.
+- One authorized combined attempt counts once.
+- Cached observation does not create an attempt.
+- Direct terminal disposal does not create an artificial attempt.
+- Failed queue delivery preserves actual ownership.
+- Reclaimer interruption preserves actual ownership.
+- Concurrent recovery cannot acquire the same lease twice.
+- Backend hook panic retains the actual lease.
+- Persistent failures remain bounded and do not busy-poll.
+- Existing fairness and retry budgets remain intact.
+
+Preserve independent process and reader settlement evidence.
+
+Reader-only recovery must not:
+
+- Query stale process or job identities.
+- Repeat process termination.
+- Replay consumers.
+- Restart capture.
+
+Process-only recovery must not issue new reads or invalidate cached reader completion.
+
+Do not retroactively rewrite the returned execution result.
+
+## G. Abandonment, acknowledgement and eviction
+
+Preserve the accepted H1/H2 settlement and abandonment contracts.
+
+Explicit abandonment may release an execution barrier when authorized by the existing policy.
+
+It does not establish successful resource reclamation.
+
+If actual resources remain retained after abandonment:
+
+- Keep their capacity charge.
+- Preserve dispatch attribution.
+- Expose their retained status.
+- Preserve the applicable resource-safety guarantees.
+- Do not silently destroy their owner.
+- Do not automatically retry unsafe disposal.
+
+Holder acknowledgement and report eviction must remain distinct from resource release.
+
+Verify that an acknowledged or evicted execution report cannot orphan retained resources.
+
+Preserve truthful resources_not_reclaimed evidence.
+
+No automatic abandonment under capacity pressure or shutdown.
+
+## H. Shutdown and destruction
+
+Integrate all resource-bearing ownership classes into shutdown accounting.
+
+Shutdown must:
+
+- Close admission.
+- Preserve actual ownership of in-flight resources.
+- Perform only authorized bounded recovery.
+- Report unresolved and terminal retained resources.
+- Distinguish reclaimed resources from explicitly abandoned but retained resources.
+- Preserve dispatch attribution for outstanding ownership.
+- Avoid duplicate cleanup or terminal disposal.
+- Avoid waiting indefinitely for native completion.
+
+A shutdown report must not claim a clean resource baseline while retained native resources remain.
+
+Audit destruction of the registry, executor, reclaimer and terminal-retention storage.
+
+Pending kernel-accessible memory must not be freed merely because the ordinary executor lifetime ends.
+
+Any necessary lifetime extension must remain bounded and accountable under the accepted ownership model.
+
+Do not substitute an unbounded process-lifetime leak for registered retention.
+
+## I. Diagnostic and status integration
+
+Expose sufficient structured information through the existing internal custody interfaces to distinguish:
+
+- Active ownership.
+- Unresolved cleanup.
+- Quarantine or reclaimer ownership.
+- Terminal retained ownership.
+- Explicitly abandoned but retained resources.
+- Reclaimed resources.
+- Unknown acquisition or disposal evidence.
+
+Make capacity consumption and admission refusal diagnosable.
+
+Preserve existing status semantics where possible.
+
+Do not introduce host UI, CLI output, logging formats or Session integration in this milestone.
+
+Diagnostic records must not become independent resource owners.
+
+## J. Preserve accepted component invariants
+
+Do not weaken previously accepted behaviour to simplify custody integration.
+
+Preserve:
+
+- Suspended Windows process acquisition.
+- Confirmed Job Object assignment before resume.
+- Restricted handle inheritance.
+- Verified private named pipes.
+- Stable kernel-accessible reader storage.
+- Exactly-once read consumption.
+- Terminal precedence.
+- Absolute execution and cleanup deadlines.
+- Independent process and reader settlement.
+- Sticky capture failure.
+- Original panic payload preservation.
+- No stale identity reuse.
+- Existing Unix process-group supervision.
+- H1/H2 barrier and abandonment semantics.
+
+If a shared custody interface must change, audit every backend and caller affected by that change.
+
+## K. Focused regression coverage
+
+Add independent assertions for the following categories.
+
+### Admission and accounting
+
+- Capacity exhausted by active ownership.
+- Capacity exhausted by unresolved ownership.
+- Capacity exhausted by terminal retained ownership.
+- Capacity exhausted by explicitly abandoned retained resources.
+- Concurrent admission at the capacity boundary.
+- Duplicate dispatch refusal.
+- Refusal before native resource acquisition.
+- Reservation rollback with no residual.
+- Failed preparation with retained residual.
+- Ownership transfer without capacity undercount.
+- Successful reclamation releasing capacity exactly once.
+
+### Ownership continuity
+
+- Caller unwind before and after acquisition.
+- Setup residual retained through failure.
+- Confirmed acquisition before publication.
+- Unknown acquisition outcome.
+- Failed worker or reclaimer handoff.
+- Backend hook panic.
+- Secondary cleanup panic.
+- Terminal disposal panic.
+- Actual pending reader storage retained through transfer.
+- Dispatch lookup after each applicable failure.
+- No duplicate ownership.
+
+### Abandonment and report lifecycle
+
+- Explicit abandonment releasing only the authorized barrier.
+- Abandoned resources retaining their capacity charge.
+- Acknowledgement while resources remain retained.
+- Report eviction while resources remain retained.
+- Terminal retained resources visible after ordinary report eviction.
+- No premature capacity release.
+- No automatic abandonment.
+- No repeated unsafe disposal.
+
+### Recovery and shutdown
+
+- Concurrent recovery attempts.
+- Reclaimer interruption.
+- Partial process/reader settlement.
+- Reader-only recovery.
+- Process-only recovery.
+- Cached positive settlement evidence.
+- Shutdown with active ownership.
+- Shutdown with unresolved ownership.
+- Shutdown with terminal retained ownership.
+- Shutdown with abandoned retained resources.
+- Admission racing shutdown.
+- Registry destruction with pending native I/O.
+- Accurate cumulative cleanup attempts.
+
+Use controlled seams where native reproduction is unreliable.
+
+Distinguish actual native resource evidence from injected state transitions.
+
+## L. Mixed native resource-stability verification
+
+Execute the authoritative warmed mixed resource-stability campaign identified in the context packet.
+
+Use the specified iteration count within the accepted 50–100 iteration range.
+
+Include representative successful, cancelled, timed-out, failed-acquisition, assignment-failure, output-flood, silent-writer and recoverable-cleanup cases.
+
+Include intentionally retained or abandoned cases in a separately accounted cohort.
+
+Measure and report, where applicable:
+
+- Process handle counts.
+- Thread counts.
+- Process and Job Object survivor witnesses.
+- Reader handles.
+- Pending reader allocations.
+- Registry ownership counts.
+- Quarantine and reclaimer ownership.
+- Terminal retained ownership.
+- Capacity consumption.
+- Outstanding dispatch identities.
+
+Use warmed baselines, isolated fixtures and bounded observation windows.
+
+Verify actual survivor identities using the existing native witness infrastructure.
+
+Do not infer absence of leaked resources solely from a stable aggregate handle count.
+
+Do not infer successful reclamation solely from an empty registry report.
+
+Account separately for:
+
+1. Fully reclaimed executions.
+2. Temporarily unresolved executions that later settle.
+3. Intentionally retained resources.
+4. Explicitly abandoned but retained resources.
+5. Unexpected resource growth.
+
+Require no unexplained sustained resource growth in the fully reclaimed cohort.
+
+Demonstrate that deliberately retained resources consume the expected budget and eventually produce admission refusal rather than unbounded growth.
+
+Do not classify deliberately retained resources as clean baseline noise.
+
+Preserve raw measurement evidence and reproducible probe sources.
+
+## M. Recoverable checkpoints
+
+### Checkpoint A — Registered ownership and capacity
+
+- Establish the ownership and accounting contract.
+- Implement bounded admission across resource-bearing classes.
+- Integrate terminal retained ownership and diagnostics.
+- Resolve the accounting and visibility portion of SE2b-R1.
+- Add focused platform-neutral regressions.
+
+Commit after focused verification.
+
+### Checkpoint B — Windows retention and recovery integration
+
+- Replace unaccounted private Windows retention.
+- Integrate caller unwind and failed handoff.
+- Preserve combined process/reader recovery.
+- Complete abandonment, eviction and shutdown accounting.
+- Verify Windows and affected Unix regressions.
+
+Commit after focused verification.
+
+### Checkpoint C — Resource stability and final verification
+
+- Execute mixed native resource-stability campaign.
+- Correct concrete defects discovered.
+- Complete regression verification.
+- Archive measurement evidence and final implementation record.
+
+Commit the final tested implementation.
+
+If interrupted, preserve completed checkpoints and explicitly record remaining work.
+
+Do not represent an incomplete checkpoint as milestone completion.
+
+## N. Final verification
+
+Run:
+
+- Windows focused suite, three default-parallel runs.
+- Windows focused suite, one serial run.
+- Expanded platform-neutral custody suite.
+- AI library default execution.
+- SE1 shell regressions.
+- Accepted H1/H2 regressions.
+- AI all-targets compilation check.
+- Formatting and Git diff checks.
+
+Because shared custody changes are expected, run affected Unix supervision and custody regressions on WSL using a native ext4 working tree.
+
+Preserve exact tested revision and platform provenance.
+
+Reuse existing watchdogs, fixtures and build artifacts where safe.
+
+Do not dispatch full CI during implementation. Full cross-platform verification will be handled against the evaluated revision.
+
+## O. Context preparation assessment
+
+Briefly record:
+
+- Baseline match.
+- Useful packet sections.
+- Material omissions or stale references.
+- Additional source inspection required.
+- Optional historical references actually consulted.
+- Approximate time before first production edit.
+
+Do not reconstruct token statistics.
+
+## Deliverables
+
+Archive a concise implementation record containing:
+
+- Exact baseline and checkpoint SHAs.
+- Final tested implementation SHA.
+- Ownership and capacity transition table.
+- Residual-retention inventory after implementation.
+- SE2b-R1 closure evidence.
+- Admission and capacity semantics.
+- Recovery, abandonment and shutdown behaviour.
+- Native and controlled regression evidence.
+- Mixed resource-stability measurements.
+- Reproducible probe locations.
+- Remaining limitations.
+- Context-packet assessment.
+
+Commit and push the implementation branch unmerged.
+
+## Scope restrictions
+
+No Windows shell transport.
+
+No collector or mailbox redesign.
+
+No Session, CLI, editor, daemon or gevh integration.
+
+No host enablement.
+
+Host-wide reverse-inheritance protection remains a separate mandatory enablement gate.
+
+No unrelated refactoring or speculative durable crash-recovery architecture.
+
+No new dependencies without concrete justification.
+
+Stop after completing and verifying SE2b.1e.
+```
