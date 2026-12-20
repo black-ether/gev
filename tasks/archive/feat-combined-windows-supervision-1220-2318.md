@@ -1,14 +1,28 @@
 # SE2b.1d combined Windows supervision
 
-**Partly done.** Checkpoints A and B passed focused verification. Final regression, archive and push remain.
+**Done.** Combined the Windows process and overlapped reader supervisors in one private lease. Pushed `feat/se2b1d-windows-combined-supervision` unmerged. Checkpoints A `b788f83` and B `feb348d` are separate. B is the tested implementation.
 
-Agent Codex. Started 2026-12-20 23:18:42 +08:00.
+**Verification** passed on Windows. All 114 focused tests passed three times in parallel and once serially. Neutral custody passed 20/20, the AI library 516/516 and SE1 shell 44/44. All-targets and Git diff checks passed.
 
-Baseline `2f05b3678d0bbf4c2ee596f25ff91851a1ae5277` on shell-execution. Confirmed 1b de517d7, 1c 916962b and closeout d5f382a are ancestors. Working on `feat/se2b1d-windows-combined-supervision`.
+**Limits.** Eight existing SE1 warnings and baseline formatting differences in `windows.rs` remain. No new formatting differences. No shared runtime change, WSL run or CI dispatch. Registered retention and stability remain for 1e.
+
+Archive `tasks/archive/feat-combined-windows-supervision-1220-2318.md`.
+
+Agent Codex. Started 2026-12-20 23:18:42 +08:00. Completed 2026-12-20 23:42:44+08:00.
+
+## Revisions
+
+| Stage | SHA |
+|---|---|
+| Consolidated shell-execution baseline | `2f05b3678d0bbf4c2ee596f25ff91851a1ae5277` |
+| A | `b788f83e8871c1cdbbea0fca9d0297b3dcae12e4` |
+| B and final tested implementation | `feb348dfe31ff127ff4aa00972bc77ca2e676931` |
+
+Clean baseline. Verified ancestry of 1b de517d7, 1c 916962b and closeout d5f382a.
 
 - [x] A. Combine Windows acquisition, observation and bounded capture
 - [x] B. Verify independent Windows settlement, recovery and panic safety
-- [ ] Run final regressions and archive SE2b.1d verification
+- [x] Run final regressions and archive SE2b.1d verification
 
 ## Ownership transitions established before editing
 
@@ -21,11 +35,39 @@ Baseline `2f05b3678d0bbf4c2ee596f25ff91851a1ae5277` on shell-execution. Confirme
 | Clean | Borrow the lease for a counted attempt. Cache process proof, final capture stop, reader completion and disposal independently. |
 | Recover | Transfer the same residual lease through reservation or guard deposit. Retain pinned storage and handles until definitive completion. No old consumers or stale identities. |
 
-## Checkpoint evidence
+## Policy and implementation
 
-A `b788f83e8871c1cdbbea0fca9d0297b3dcae12e4` passed 98/98 Windows tests under the archived 1c watchdog, including 27 accepted reader tests. Combined runs exercised merged writes, EOF stdin, exact exit 259, deferred observation through final drain, 48 blocks, silent exit, continuous-output cancellation and timeout. Controlled cases covered concurrent observations, pre-release cancellation, assignment failure and read observation error. Release AI test binary baseline 11,225,600 bytes.
+`ai/src/exec/windows.rs` owns admission, preparation, suspended creation, assignment, release and custody. `WindowsChildStdio::capture` takes the caller's stdin read end with the writer already closed. The reader prepares a single verified pipe pair under the prelaunch guard. Only the read end of stdin and verified common output writer enter the restricted list. Failed setup preserves the caller slot or admitted deposit.
 
-B passed 114/114 Windows tests. Reproduced and fixed the retained parent writer after leader loss and false Reclaimed after Job Object disposal identity loss. Tests verify joint ownership during unwind, reader-only and process-only recovery, real pending I/O after process proof, accounting and exact outer cutoffs. The implementation is Windows-only. Full regression remains pending.
+`ai/src/exec/windows/combined.rs` and `windows/reader.rs` poll the exact leader and pending event together, excluding a persistently signalled event until the operation changes. Waits use up to 10 ms. Each turn permits 16 reads of 8192 bytes, including zero completions. Control checks bracket running reads. Before release cancellation beats expiry. After release an observed leader signal wins, then cancellation, then expiry. A live reader error ends execution as Uncertain. Cleanup cannot change the winner.
+
+Execution stops yield undelivered completions to the sole final drain. Retire before calling the existing BoundedCollector and ExecutionSink. The inline window follows §1.9 with up to 500 ms process settlement, then 100 ms or 1 MiB final drain, then up to 100 ms cancellation/reap. Absolute cutoffs constrain waits and emergency reuse. Authorized backend retries clamp to their own outer budget and never restart capture. Timing describes policy, without kernel or scheduler guarantees.
+
+Cleaning precedes each actual attempt. A single attempt covers both components. Cached observation and direct terminal hooks add zero attempts. Leader signal plus fresh zero accounting with valid assignment evidence proves process settlement. Idle I/O, EOF without an earlier stop, and successful disposal remain separate facts. Reader-only retry never uses the closed job or old sink. Process-only retry never issues reads. Neither accepted cancellation nor accepted job termination establishes proof. Lost identities stay lost while independent valid resources can settle. A panic interrupts delivery and uses borrowed emergency cleanup. A second panic deposits the actual lease before resuming the original payload.
+
+## Evidence
+
+Focused A passed 98/98, focused B passed 114/114. Added 22 Windows cases in `windows/tests/joint.rs` and `windows/combined.rs`. Reused the serialized fixtures, unique scratch directories, suspended native helper, 1c writer and kill-on-close watchdog.
+
+**Native observations** included separate stdout/stderr writes across a redaction boundary, stdin EOF, exit 259, silent and continuous writers, a 48-block stream with bounded retention, cancellation inside a turn and timeout under load. A signalled native leader beat simultaneous cancellation and expiry with pending I/O. A duplicated writer held outside the job allowed data after exit, silent drain expiry and real cancellation. Verified exact 16-read turns, 1 MiB and cap-plus-one counts, protected-close revalidation and no repeated termination after proof.
+
+**Controlled cases** included stalls on real completions and signalled events, forced cancellation and accounting errors, pre-resume cancellation, failed assignment, reader errors, lost identities and injected panics across acquisition, publication, issue, observation, consumption and secondary cleanup. Exercised all four settlement combinations, real pending storage with stable addresses at zero members, late data/EOF, 35 ms outer budget, frozen delivery, cumulative attempts, dispatch lookup and barrier retention. Abandonment was explicit in tests.
+
+**Failures corrected** included an early lost-leader return retaining the parent writer and blocking EOF. That failed fixture left a private deposit visible to two panic tests. Both passed in isolation and together after the fix. Invalidating a protected job identity during revalidation also reproduced false Reclaimed. The combined proof now preserves disposal loss independently for both components.
+
+### Final regression at feb348d
+
+`python tasks/archive/SE2B1C-probes/run.py regression` passed all four 114-test Windows runs (three default parallel, one serial), 20 neutral custody, 516 default AI library and 44 SE1 shell tests. The expected isolated panic helpers passed. `cargo check --manifest-path ai/Cargo.toml --locked --offline --all-targets` passed with eight pre-existing unused-result warnings in SE1. Git working-tree and baseline-range diff checks passed. Direct Rust 2021 rustfmt checks passed for combined, reader and joint tests. Whole-file rustfmt flags 1b formatting in `windows.rs`. Compared baseline and current rustfmt edits with children skipped and found no new differences. No shared runtime changes required WSL.
+
+Windows release AI test executable grew from 11,225,600 to 11,400,192 bytes (+174,592) with `cargo test --manifest-path ai/Cargo.toml --lib --release --locked --offline --no-run`. This includes the new tests. The private supervisor has no enabled host executable.
+
+## Context assessment
+
+The packet matched HEAD and the accepted ancestors. Sections 2–3 and 5–8 located the governing clauses, guards, timing, seams and watchdog. No material stale paths found. The source closes child copies before assignment in 1b. This task explicitly required closure after assignment and before resume. The packet omitted `ai/src/exec/collector.rs`, so I checked its redaction, snapshot and finish interfaces, the custody transfer and terminal hooks, the native helper and exact reader transitions. First production edit took about four minutes from start, including baseline measurement and recording.
+
+## Remaining scope
+
+1e owns registered aggregate retention, failed handoff, capacity, backpressure, reclaimer and shutdown accounting, SE2b-R1 terminal visibility and mixed resource stability. The 1c private deposit can still retain a pending allocation and its handles after explicitly recorded abandonment. It lacks dispatch mapping and capacity controls. Host-wide reverse-inheritance protection remains a host gate. No new dependencies, shell transport, host integration, aggregate experiment or CI dispatch.
 
 ## Original prompt
 
