@@ -144,9 +144,42 @@ pub(in crate::exec::windows) fn control(control: &ExecControl, reader: &ReaderLe
     });
 }
 
-fn counts() -> [u32; 2] {
+#[derive(Debug, serde::Serialize)]
+struct Snapshot {
+    handles: u32,
+    threads: std::collections::BTreeSet<u32>,
+}
+
+impl Snapshot {
+    // Background threads present during warmup may retire. A falling
+    // count must never mask an unrelated new thread. Registry workers
+    // also have independent lifetime checks at each sample.
+    fn matches(&self, warm: &Self, extra_handles: u32) -> bool {
+        self.handles == warm.handles + extra_handles && self.threads.is_subset(&warm.threads)
+    }
+}
+
+#[test]
+fn retiring_threads_cannot_mask_new_survivors() {
+    let warm = Snapshot {
+        handles: 12,
+        threads: [1, 2, 3].into(),
+    };
+    let mut after = Snapshot {
+        handles: 12,
+        threads: [1, 2].into(),
+    };
+    assert!(after.matches(&warm, 0));
+    after.threads.insert(4);
+    assert!(!after.matches(&warm, 0));
+    after.threads.remove(&4);
+    after.handles += 1;
+    assert!(!after.matches(&warm, 0));
+}
+
+fn counts() -> Snapshot {
     let mut handles = 0;
-    let mut threads = 0;
+    let mut threads = std::collections::BTreeSet::new();
     // SAFETY: the snapshot is independently owned, and every successful
     // enumeration step validates the field span before reading the PID.
     unsafe {
@@ -162,7 +195,9 @@ fn counts() -> [u32; 2] {
                 entry.dwSize as usize
                     >= std::mem::offset_of!(THREADENTRY32, th32OwnerProcessID) + 4
             );
-            threads += u32::from(entry.th32OwnerProcessID == std::process::id());
+            if entry.th32OwnerProcessID == std::process::id() {
+                threads.insert(entry.th32ThreadID);
+            }
             entry.dwSize = size;
             ok = Thread32Next(snapshot, &mut entry);
         }
@@ -170,15 +205,15 @@ fn counts() -> [u32; 2] {
         assert_ne!(CloseHandle(snapshot), 0);
         assert_eq!(error, ERROR_NO_MORE_FILES);
     }
-    assert!(threads > 0 && handles > 0);
-    [handles, threads]
+    assert!(!threads.is_empty() && handles > 0);
+    Snapshot { handles, threads }
 }
 
-fn baseline(expected: [u32; 2]) -> [u32; 2] {
+fn baseline(expected: &Snapshot) -> Snapshot {
     let end = Instant::now() + Duration::from_secs(2);
     loop {
         let actual = counts();
-        if actual == expected {
+        if actual.matches(expected, 0) {
             return actual;
         }
         assert!(
@@ -193,7 +228,7 @@ fn sample(
     registry: &WindowsOwnershipRegistry,
     dir: &Path,
     index: usize,
-    expected: Option<[u32; 2]>,
+    expected: Option<&Snapshot>,
 ) {
     let dispatch = fresh_dispatch();
     let (case, args): (_, &[&str]) = match index % 8 {
@@ -378,7 +413,7 @@ fn retained_cohort() {
     registry.acknowledge(id);
     registry.acknowledge(reader_id);
     let after = counts();
-    assert_eq!(after, [before[0] + 4, before[1]]);
+    assert!(after.matches(&before, 4));
     let rows = registry.resources();
     assert_eq!(rows.len(), registry.capacity());
     assert!(rows
@@ -391,7 +426,7 @@ fn retained_cohort() {
             .unwrap();
         assert!(error.contains("capacity"));
     }
-    assert_eq!(counts(), after);
+    assert!(counts().matches(&after, 0));
     assert!(
         matches!(registry.shutdown(Duration::ZERO), ShutdownOutcome::Outstanding(r) if r.len() == 2)
     );
@@ -416,7 +451,7 @@ fn retained_cohort() {
     assert!(reader.cancel_and_reap(Instant::now() + Duration::from_secs(1)));
     reader.dispose();
     assert!(!reader.residual());
-    assert_eq!(counts(), before);
+    assert!(counts().matches(&before, 0));
 }
 
 #[test]
@@ -449,7 +484,7 @@ fn warmed_mixed_resource_stability() {
         json!({"before":before,"warm":warm, "capacity":registry.capacity()})
     );
     for i in 0..64 {
-        sample(&registry, &dir, i, Some(warm));
+        sample(&registry, &dir, i, Some(&warm));
     }
     assert!(matches!(
         registry.shutdown(Duration::ZERO),
@@ -458,9 +493,10 @@ fn warmed_mixed_resource_stability() {
     drop(registry);
     test_fixture_support::wait_reclaimers_idle();
     eprintln!("SE2B1E {}", json!({"immediate_after_exit":counts()}));
-    let after = baseline(before);
+    let after = baseline(&before);
     eprintln!("SE2B1E {}", json!({"post_drop":after}));
     retained_cohort();
     test_fixture_support::wait_reclaimers_idle();
-    assert_eq!(baseline(before), before);
+    let final_counts = baseline(&before);
+    eprintln!("SE2B1E {}", json!({"post_fixture":final_counts}));
 }

@@ -1173,6 +1173,10 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
     /// recorded `Abandoned` entries release the barrier; `Failed` and
     /// `OwnershipLost` are reported as `Outstanding`, never as `Drained`.
     pub fn shutdown(&self, deadline: Duration) -> ShutdownOutcome {
+        // An unrepresentable deadline permits one snapshot. It cannot
+        // turn bounded shutdown into an unlimited wait for native proof.
+        let start = Instant::now();
+        let until = start.checked_add(deadline).unwrap_or(start);
         let shareds: Vec<EntryShared> = {
             let map = self.map_lock();
             self.inner.closed.store(true, Ordering::SeqCst);
@@ -1186,11 +1190,6 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
                 }
             }
         }
-        // A very large deadline (for example Duration::MAX) cannot be
-        // added to an Instant: treat an unrepresentable deadline as no
-        // effective finite deadline rather than panicking after admission
-        // has already been closed.
-        let until = Instant::now().checked_add(deadline);
         loop {
             // outstanding() is the H1 execution barrier view. Shutdown
             // additionally accounts for retained or still-disposing owners.
@@ -1219,16 +1218,10 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
                 return ShutdownOutcome::Outstanding(outstanding);
             }
             let now = Instant::now();
-            if until.is_some_and(|until| now >= until) {
+            if now >= until {
                 return ShutdownOutcome::Outstanding(outstanding);
             }
-            let wait = match until {
-                Some(until) => {
-                    let remaining = until.saturating_duration_since(now);
-                    Duration::from_millis(5).min(remaining)
-                }
-                None => Duration::from_millis(5),
-            };
+            let wait = Duration::from_millis(5).min(until.saturating_duration_since(now));
             std::thread::sleep(wait);
         }
     }
@@ -3220,6 +3213,25 @@ mod tests {
             ShutdownOutcome::Drained
         ));
         assert_eq!(backend.undisarmed_drops(), 0);
+    }
+
+    #[test]
+    fn unrepresentable_shutdown_deadline_cannot_wait_forever_on_active_custody() {
+        let registry = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 1);
+        let reservation = reserve(&registry, 1);
+        let id = reservation.id();
+        let shutdown = registry.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tx.send(shutdown.shutdown(Duration::MAX)).unwrap();
+        });
+        let snapshot = rx.recv_timeout(Duration::from_secs(2));
+        // Release even on timeout so the regression cannot strand a worker.
+        reservation.cancel_no_spawn();
+        worker.join().unwrap();
+        assert!(matches!(snapshot, Ok(ShutdownOutcome::Outstanding(r))
+            if r.len() == 1 && r[0].custody_id == id && r[0].phase == CustodyPhase::Running));
+        assert_eq!(registry.shutdown(Duration::MAX), ShutdownOutcome::Drained);
     }
 
     #[test]

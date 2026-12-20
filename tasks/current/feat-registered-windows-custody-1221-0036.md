@@ -86,6 +86,33 @@ the probe executable was running. Sequential retry reproduced the regression
 and all 24 custody tests passed after correction. On resumption the last probe had
 passed, no commands were running and both checkpoints and native edits were intact.
 
+Checkpoint C first implementation 98cbdea95dfc4d14153dad59c9de5d97dd7f94de.
+One parallel probe saw warm threads fall from 6 to 3 at the last sample, with
+handles stable. Exact aggregate equality rejected it. The corrected probe records
+owner-filtered thread IDs, requires a subset of the warm set, rejects replacement
+threads even at equal totals, checks the worker count separately and still requires
+exact handles. Its serial run and Windows library run passed. A separate WSL
+watchdog exposed indefinite observation for unrepresentable shutdown deadlines.
+Overflow now cancels and takes an immediate snapshot. Finite deadlines include
+admission closure and cancellation. Unknown acquisition remains charged after
+abandonment even when a separately known setup handle has been safely disposed.
+
+Bound overflow shutdown and verify native thread identities. Focused custody
+verification passed 25/25 after the watchdog correction.
+
+## Context assessment
+
+The packet matched HEAD and ancestry. The owner inventory, H1/H2 map, retry
+budget, fixture seams and Unix target list saved the most inspection. The source
+showed why pre-opened stdio and a process anchor needed explicit lifetime decisions.
+The packet did not cover the existing native checkout edits or the proxy, and its
+line ranges were navigation hints. Inspected actual close-state transitions,
+registered guards, combined loop, disarm/transfer, shutdown, Unix adapter, test
+witnesses and worker exit. Consulted the implementation specification, design
+evaluation and the custody and 1d carry-forward evaluation excerpts. No optional
+historical records needed. First production edit about five minutes after start,
+excluding the later usage interruption.
+
 ## Original prompt
 
 ```text
