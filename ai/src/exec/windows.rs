@@ -146,6 +146,7 @@ pub(crate) mod test_seams {
     static PANIC_BEFORE_ACQUISITION: AtomicBool = AtomicBool::new(false);
     static PANIC_AFTER_ACQUISITION_SUCCESS: AtomicBool = AtomicBool::new(false);
     static PANIC_AFTER_PUBLICATION: AtomicBool = AtomicBool::new(false);
+    static PANIC_BEFORE_ARMING: AtomicBool = AtomicBool::new(false);
     static CAPTURE_SPAWN_ARMED: AtomicBool = AtomicBool::new(false);
     static CANCEL_STAGE: AtomicU64 = AtomicU64::new(0);
     static PRE_RESUME_BARRIER_ARMED: AtomicBool = AtomicBool::new(false);
@@ -156,6 +157,9 @@ pub(crate) mod test_seams {
     static FORCED_ASSIGNMENT_FAILURE: Mutex<Option<u32>> = Mutex::new(None);
     static FORCED_RESUME: Mutex<Option<(u32, u32)>> = Mutex::new(None);
     static JOB_QUERY_FAILURE: Mutex<Option<(u32, usize)>> = Mutex::new(None);
+    static FORCED_JOB_CREATION_FAILURE: Mutex<Option<u32>> = Mutex::new(None);
+    static FORCED_JOB_CONFIGURATION_FAILURE: Mutex<Option<u32>> = Mutex::new(None);
+    static FORCED_ATTRIBUTE_LIST_FAILURE: Mutex<Option<u32>> = Mutex::new(None);
     static CAPTURED_SPAWN: Mutex<Option<CapturedSpawn>> = Mutex::new(None);
 
     static ASSIGN_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -190,6 +194,16 @@ pub(crate) mod test_seams {
 
     pub(crate) fn arm_panic_after_publication() {
         PANIC_AFTER_PUBLICATION.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn arm_panic_before_arming() {
+        PANIC_BEFORE_ARMING.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn maybe_panic_before_arming() {
+        if PANIC_BEFORE_ARMING.swap(false, Ordering::SeqCst) {
+            panic!("ownership test seam: panic after setup before arming");
+        }
     }
 
     /// Deterministic fault seam inside the protected acquisition operation
@@ -313,6 +327,45 @@ pub(crate) mod test_seams {
             .unwrap_or_else(|e| e.into_inner()) = Some(error);
     }
 
+    pub(crate) fn arm_job_creation_failure(error: u32) {
+        *FORCED_JOB_CREATION_FAILURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(error);
+    }
+
+    pub(crate) fn take_job_creation_failure() -> Option<u32> {
+        FORCED_JOB_CREATION_FAILURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    pub(crate) fn arm_job_configuration_failure(error: u32) {
+        *FORCED_JOB_CONFIGURATION_FAILURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(error);
+    }
+
+    pub(crate) fn take_job_configuration_failure() -> Option<u32> {
+        FORCED_JOB_CONFIGURATION_FAILURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    pub(crate) fn arm_attribute_list_failure(error: u32) {
+        *FORCED_ATTRIBUTE_LIST_FAILURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(error);
+    }
+
+    pub(crate) fn take_attribute_list_failure() -> Option<u32> {
+        FORCED_ATTRIBUTE_LIST_FAILURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
     pub(crate) fn take_assignment_failure() -> Option<u32> {
         FORCED_ASSIGNMENT_FAILURE
             .lock()
@@ -425,6 +478,7 @@ pub(crate) mod test_seams {
         PANIC_BEFORE_ACQUISITION.store(false, Ordering::SeqCst);
         PANIC_AFTER_ACQUISITION_SUCCESS.store(false, Ordering::SeqCst);
         PANIC_AFTER_PUBLICATION.store(false, Ordering::SeqCst);
+        PANIC_BEFORE_ARMING.store(false, Ordering::SeqCst);
         CAPTURE_SPAWN_ARMED.store(false, Ordering::SeqCst);
         CANCEL_STAGE.store(0, Ordering::SeqCst);
         PRE_RESUME_BARRIER_ARMED.store(false, Ordering::SeqCst);
@@ -437,6 +491,15 @@ pub(crate) mod test_seams {
             .unwrap_or_else(|e| e.into_inner()) = None;
         *FORCED_RESUME.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *JOB_QUERY_FAILURE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *FORCED_JOB_CREATION_FAILURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *FORCED_JOB_CONFIGURATION_FAILURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *FORCED_ATTRIBUTE_LIST_FAILURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         *CAPTURED_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
         ASSIGN_CALLS.store(0, Ordering::SeqCst);
         RESUME_CALLS.store(0, Ordering::SeqCst);
@@ -743,6 +806,77 @@ impl WindowsChildStdio {
         let stdout_result = self.stdout.close();
         stdin_result?;
         stdout_result
+    }
+}
+
+/// Narrow pre-spawn ownership guard for supplied child standard handles and
+/// the proven-idle setup Job Object. Once setup is transferred into the armed
+/// lease this guard is disarmed; it never owns an unresolved process or Job
+/// Object after creation.
+struct PrelaunchSetup {
+    stdio: Option<WindowsChildStdio>,
+    job: Option<OwnedHandle>,
+}
+
+impl PrelaunchSetup {
+    fn new(stdio: WindowsChildStdio) -> PrelaunchSetup {
+        PrelaunchSetup {
+            stdio: Some(stdio),
+            job: None,
+        }
+    }
+
+    fn stdio(&self) -> &WindowsChildStdio {
+        self.stdio.as_ref().expect("prelaunch stdio still owned")
+    }
+
+    fn install_job(&mut self, job: OwnedHandle) {
+        assert!(self.job.replace(job).is_none(), "setup job installed once");
+    }
+
+    fn take_armed_setup(&mut self) -> (OwnedHandle, WindowsChildStdio) {
+        let job = self.job.take().expect("setup job still owned");
+        let stdio = self.stdio.take().expect("setup stdio still owned");
+        (job, stdio)
+    }
+
+    fn dispose(&mut self) -> Result<(), String> {
+        let mut failure: Option<u32> = None;
+        if let Some(mut job) = self.job.take() {
+            if let Err(error) = job.try_close_in_place() {
+                failure = Some(error.code);
+            }
+        }
+        if let Some(stdio) = self.stdio.take() {
+            if let Err(error) = stdio.close_explicitly() {
+                if failure.is_none() {
+                    failure = Some(error.code);
+                }
+            }
+        }
+        match failure {
+            None => Ok(()),
+            Some(code) => Err(format!(
+                "prelaunch setup cleanup failed (Win32 error {code})"
+            )),
+        }
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        self.dispose()
+    }
+}
+
+impl Drop for PrelaunchSetup {
+    fn drop(&mut self) {
+        let _ = self.dispose();
+    }
+}
+
+fn prelaunch_cleanup_status(cleanup: Result<(), String>) -> CleanupStatus {
+    match cleanup {
+        Ok(()) => CleanupStatus::Complete,
+        Err(reason) => CleanupStatus::Failed(CleanupFailure::new(reason)),
     }
 }
 
@@ -1568,6 +1702,12 @@ struct ProcThreadAttributeList {
 
 impl ProcThreadAttributeList {
     fn new(handles: [HANDLE; 2]) -> Result<ProcThreadAttributeList, String> {
+        #[cfg(test)]
+        if let Some(code) = test_seams::take_attribute_list_failure() {
+            return Err(format!(
+                "attribute-list setup failed (Win32 error {code})"
+            ));
+        }
         let mut size = 0usize;
         // SAFETY: the sizing call uses a null list and a valid size pointer.
         let sized = unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size) };
@@ -1645,11 +1785,24 @@ impl Drop for ProcThreadAttributeList {
 }
 
 fn create_private_job() -> Result<OwnedHandle, String> {
+    #[cfg(test)]
+    if let Some(code) = test_seams::take_job_creation_failure() {
+        return Err(format!(
+            "private Job Object creation failed (Win32 error {code})"
+        ));
+    }
     // SAFETY: null attributes make the job handle non-inheritable; null name
     // creates an unnamed private job. The call has no other preconditions.
     let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
     let job = OwnedHandle::from_null_on_failure(raw)
         .map_err(|error| format!("private Job Object creation failed ({error:?})"))?;
+    #[cfg(test)]
+    if let Some(code) = test_seams::take_job_configuration_failure() {
+        let _ = job.close();
+        return Err(format!(
+            "private Job Object limit configuration failed (Win32 error {code})"
+        ));
+    }
     let job_raw = job.raw().expect("valid job handle");
     let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -1835,6 +1988,7 @@ fn pre_spawn_run(
     timeout_clamped: bool,
     started: Instant,
     outcome: ExecOutcome,
+    cleanup: CleanupStatus,
 ) -> WindowsProcessRun {
     WindowsProcessRun {
         result: ExecResult {
@@ -1844,7 +1998,7 @@ fn pre_spawn_run(
             timeout_clamped,
             output: OutputExcerpt::empty(),
             redactions: 0,
-            cleanup: CleanupStatus::Complete,
+            cleanup,
             custody_id: None,
             stream: None,
         },
@@ -2459,11 +2613,23 @@ pub(crate) fn execute_process(
     control: ExecControl,
 ) -> WindowsProcessRun {
     let started = Instant::now();
-    let execution_id = spec.execution_id;
-    let timeout_clamped = spec.timeout_clamped;
-    let deadline = match started.checked_add(spec.timeout) {
+    let WindowsProcessSpec {
+        execution_id,
+        application,
+        mut command_line,
+        cwd,
+        environment_block,
+        timeout,
+        timeout_clamped,
+        stdio,
+    } = spec;
+    // Supplied child standard handles are owned from entry, before any
+    // validation, reservation or launch can return or unwind.
+    let mut setup = PrelaunchSetup::new(stdio);
+    let deadline = match started.checked_add(timeout) {
         Some(deadline) => deadline,
         None => {
+            let cleanup = prelaunch_cleanup_status(setup.finish());
             return pre_spawn_run(
                 execution_id,
                 timeout_clamped,
@@ -2471,104 +2637,109 @@ pub(crate) fn execute_process(
                 ExecOutcome::SpawnFailed(
                     "timeout is out of range and cannot form an absolute deadline".to_string(),
                 ),
-            )
+                cleanup,
+            );
         }
     };
 
-    let application_wide = match validate_absolute_path(&spec.application) {
+    let application_wide = match validate_absolute_path(&application) {
         Ok(wide) => wide,
         Err(reason) => {
+            let cleanup = prelaunch_cleanup_status(setup.finish());
             return pre_spawn_run(
                 execution_id,
                 timeout_clamped,
                 started,
                 ExecOutcome::SpawnFailed(reason),
-            )
+                cleanup,
+            );
         }
     };
-    let cwd_wide = match validate_absolute_path(&spec.cwd) {
+    let cwd_wide = match validate_absolute_path(&cwd) {
         Ok(wide) => wide,
         Err(reason) => {
+            let cleanup = prelaunch_cleanup_status(setup.finish());
             return pre_spawn_run(
                 execution_id,
                 timeout_clamped,
                 started,
                 ExecOutcome::SpawnFailed(reason),
-            )
+                cleanup,
+            );
         }
     };
-    if let Err(reason) = validate_command_line(&spec.command_line) {
+    if let Err(reason) = validate_command_line(&command_line) {
+        let cleanup = prelaunch_cleanup_status(setup.finish());
         return pre_spawn_run(
             execution_id,
             timeout_clamped,
             started,
             ExecOutcome::SpawnFailed(reason),
+            cleanup,
         );
     }
-    if let Err(reason) = validate_environment_block(&spec.environment_block) {
+    if let Err(reason) = validate_environment_block(&environment_block) {
+        let cleanup = prelaunch_cleanup_status(setup.finish());
         return pre_spawn_run(
             execution_id,
             timeout_clamped,
             started,
             ExecOutcome::SpawnFailed(reason),
+            cleanup,
         );
     }
 
     if control.is_cancelled() {
+        let cleanup = prelaunch_cleanup_status(setup.finish());
         return pre_spawn_run(
             execution_id,
             timeout_clamped,
             started,
             ExecOutcome::Cancelled,
+            cleanup,
         );
     }
     if Instant::now() >= deadline {
+        let cleanup = prelaunch_cleanup_status(setup.finish());
         return pre_spawn_run(
             execution_id,
             timeout_clamped,
             started,
             ExecOutcome::TimedOut,
+            cleanup,
         );
     }
 
     let pre = match registry.reserve_pre_creation(dispatch_id, execution_id, control.clone()) {
         Ok(pre) => pre,
         Err(reason) => {
+            let cleanup = prelaunch_cleanup_status(setup.finish());
             return pre_spawn_run(
                 execution_id,
                 timeout_clamped,
                 started,
                 ExecOutcome::SpawnFailed(reason),
-            )
+                cleanup,
+            );
         }
     };
 
-    let WindowsProcessSpec {
-        application: _,
-        mut command_line,
-        cwd: _,
-        environment_block,
-        timeout: _,
-        timeout_clamped: _,
-        stdio,
-        execution_id: _,
-    } = spec;
-
-    let job = match create_private_job() {
-        Ok(job) => job,
+    match create_private_job() {
+        Ok(job) => setup.install_job(job),
         Err(reason) => {
+            let cleanup = prelaunch_cleanup_status(setup.finish());
             pre.cancel_no_spawn();
             return pre_spawn_run(
                 execution_id,
                 timeout_clamped,
                 started,
                 ExecOutcome::SpawnFailed(reason),
+                cleanup,
             );
         }
-    };
-    if let Err(code) = stdio.make_inheritable() {
-        let _ = job.close();
-        let _ = stdio.close_explicitly();
+    }
+    if let Err(code) = setup.stdio().make_inheritable() {
+        let cleanup = prelaunch_cleanup_status(setup.finish());
         pre.cancel_no_spawn();
         return pre_spawn_run(
             execution_id,
@@ -2577,13 +2748,13 @@ pub(crate) fn execute_process(
             ExecOutcome::SpawnFailed(format!(
                 "child standard handles could not be made inheritable (Win32 error {code})"
             )),
+            cleanup,
         );
     }
-    let stdin_raw = stdio.stdin_raw().expect("owned child stdin");
-    let stdout_raw = stdio.stdout_raw().expect("owned child stdout");
+    let stdin_raw = setup.stdio().stdin_raw().expect("owned child stdin");
+    let stdout_raw = setup.stdio().stdout_raw().expect("owned child stdout");
     if stdin_raw == stdout_raw {
-        let _ = job.close();
-        let _ = stdio.close_explicitly();
+        let cleanup = prelaunch_cleanup_status(setup.finish());
         pre.cancel_no_spawn();
         return pre_spawn_run(
             execution_id,
@@ -2592,19 +2763,20 @@ pub(crate) fn execute_process(
             ExecOutcome::SpawnFailed(
                 "child standard handles must be two distinct inheritable handles".to_string(),
             ),
+            cleanup,
         );
     }
     let mut attributes = match ProcThreadAttributeList::new([stdin_raw, stdout_raw]) {
         Ok(attributes) => attributes,
         Err(reason) => {
-            let _ = job.close();
-            let _ = stdio.close_explicitly();
+            let cleanup = prelaunch_cleanup_status(setup.finish());
             pre.cancel_no_spawn();
             return pre_spawn_run(
                 execution_id,
                 timeout_clamped,
                 started,
                 ExecOutcome::SpawnFailed(reason),
+                cleanup,
             );
         }
     };
@@ -2612,26 +2784,26 @@ pub(crate) fn execute_process(
     // Final pre-launch check after preparation: cancellation then expiry.
     if control.is_cancelled() {
         attributes.delete();
-        let _ = job.close();
-        let _ = stdio.close_explicitly();
+        let cleanup = prelaunch_cleanup_status(setup.finish());
         pre.cancel_no_spawn();
         return pre_spawn_run(
             execution_id,
             timeout_clamped,
             started,
             ExecOutcome::Cancelled,
+            cleanup,
         );
     }
     if Instant::now() >= deadline {
         attributes.delete();
-        let _ = job.close();
-        let _ = stdio.close_explicitly();
+        let cleanup = prelaunch_cleanup_status(setup.finish());
         pre.cancel_no_spawn();
         return pre_spawn_run(
             execution_id,
             timeout_clamped,
             started,
             ExecOutcome::TimedOut,
+            cleanup,
         );
     }
 
@@ -2643,6 +2815,9 @@ pub(crate) fn execute_process(
     startup_info.StartupInfo.hStdError = stdout_raw;
     startup_info.lpAttributeList = attributes.raw();
 
+    #[cfg(test)]
+    test_seams::maybe_panic_before_arming();
+    let (job, stdio) = setup.take_armed_setup();
     let armed = pre.arm_process_output_slot_with_setup(job, stdio);
     let startup_info_ptr = &startup_info as *const STARTUPINFOEXW as *const STARTUPINFOW;
     let command_line_ptr = command_line.as_mut_ptr();
@@ -2680,6 +2855,7 @@ pub(crate) fn execute_process(
                     "CreateProcessW failed (Win32 error {})",
                     failure.last_error.unwrap_or(0)
                 )),
+                CleanupStatus::Complete,
             )
         }
     };
@@ -3300,7 +3476,7 @@ mod tests {
         CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     };
-    use windows_sys::Win32::System::Pipes::CreatePipe;
+    use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -3804,6 +3980,194 @@ fn main() {
             .recv_timeout(Duration::from_secs(2))
             .expect("second fixture did not proceed after the first released");
         waiter.join().expect("waiter fixture joined");
+    }
+
+    #[test]
+    fn prelaunch_early_exits_close_supplied_standard_handles_exactly_once() {
+        let _fixture = fixture_guard();
+        let exe = helper_exe();
+        let cases = [
+            ("cancel", 2usize),
+            ("expired", 2),
+            ("overflow", 2),
+            ("relative", 2),
+            ("cwd", 2),
+            ("command", 2),
+            ("env", 2),
+            ("closed", 2),
+            ("job_create", 2),
+            ("job_config", 3),
+            ("attribute_list", 3),
+            ("missing", 3),
+        ];
+        for (mode, expected_closes) in cases {
+            test_seams::reset_operation_counters();
+            test_seams::reset_close_attempts();
+            let registry = WindowsOwnershipRegistry::new();
+            let dispatch = fresh_dispatch();
+            let control = ExecControl::new();
+            let dir = temp_dir(&format!("prelaunch-{mode}"));
+            let (stdin_read, stdin_write) = create_pipe_pair();
+            let _ = stdin_write.close();
+            let (stdout_read, stdout_write) = create_pipe_pair();
+            let mut spec = make_spec(
+                ExecutionId(dispatch.0),
+                &exe,
+                &["marker_run".to_string(), "unused".to_string()],
+                &dir,
+                &simple_env(),
+                Duration::from_secs(5),
+                WindowsChildStdio::new(stdin_read, stdout_write),
+            );
+            let stdin_raw = spec.stdio.stdin_raw().expect("stdin raw");
+            let stdout_write_raw = spec.stdio.stdout_raw().expect("stdout raw");
+            let stdout_read_raw = stdout_read.raw().expect("stdout read raw");
+            match mode {
+                "cancel" => control.cancel(),
+                "expired" => spec.timeout = Duration::ZERO,
+                "overflow" => spec.timeout = Duration::MAX,
+                "relative" => spec.application = PathBuf::from("relative.exe"),
+                "cwd" => spec.cwd = PathBuf::from("relative-dir"),
+                "command" => spec.command_line.clear(),
+                "env" => spec.environment_block.clear(),
+                "closed" => {
+                    let _ = registry.shutdown(Duration::ZERO);
+                }
+                "job_create" => test_seams::arm_job_creation_failure(5),
+                "job_config" => test_seams::arm_job_configuration_failure(5),
+                "attribute_list" => test_seams::arm_attribute_list_failure(5),
+                "missing" => spec.application = dir.join("absent.exe"),
+                _ => unreachable!(),
+            }
+            test_seams::reset_close_attempts();
+            let run = execute_process(&registry, dispatch, spec, control);
+            assert_eq!(run.result.cleanup, CleanupStatus::Complete, "{mode}");
+            match mode {
+                "cancel" => assert_eq!(run.result.outcome, ExecOutcome::Cancelled),
+                "expired" => assert_eq!(run.result.outcome, ExecOutcome::TimedOut),
+                _ => assert!(
+                    matches!(run.result.outcome, ExecOutcome::SpawnFailed(_)),
+                    "{mode}: {:?}",
+                    run.result.outcome
+                ),
+            }
+            assert_eq!(
+                test_seams::global_close_attempts(),
+                expected_closes,
+                "{mode} exact close accounting"
+            );
+            assert!(!handle_is_open(stdin_raw), "{mode} stdin closed");
+            assert!(
+                !handle_is_open(stdout_write_raw),
+                "{mode} stdout writer closed"
+            );
+            let mut available = 0u32;
+            let peek = unsafe {
+                PeekNamedPipe(
+                    stdout_read_raw,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    &mut available,
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(peek, 0, "{mode} read end sees broken pipe");
+            assert_eq!(unsafe { GetLastError() }, ERROR_BROKEN_PIPE, "{mode}");
+            assert!(registry.status_for_dispatch(dispatch).is_none(), "{mode}");
+            assert!(registry.outstanding().is_empty(), "{mode}");
+            let _ = stdout_read.close();
+        }
+    }
+
+    #[test]
+    fn prelaunch_panic_before_arming_closes_setup_and_rolls_back() {
+        let _fixture = fixture_guard();
+        let exe = helper_exe();
+        let registry = WindowsOwnershipRegistry::new();
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("prelaunch-panic");
+        let (stdin_read, stdin_write) = create_pipe_pair();
+        let _ = stdin_write.close();
+        let (stdout_read, stdout_write) = create_pipe_pair();
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &exe,
+            &["marker_run".to_string(), "unused".to_string()],
+            &dir,
+            &simple_env(),
+            Duration::from_secs(5),
+            WindowsChildStdio::new(stdin_read, stdout_write),
+        );
+        let stdin_raw = spec.stdio.stdin_raw().expect("stdin raw");
+        let stdout_write_raw = spec.stdio.stdout_raw().expect("stdout raw");
+        let stdout_read_raw = stdout_read.raw().expect("stdout read raw");
+        test_seams::reset_close_attempts();
+        test_seams::arm_panic_before_arming();
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = execute_process(&registry, dispatch, spec, ExecControl::new());
+        }));
+        let payload = panic.expect_err("pre-arming seam must unwind");
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .unwrap_or_else(|| payload.downcast_ref::<String>().map(String::as_str).unwrap());
+        assert!(message.contains("before arming"), "{message}");
+        assert_eq!(test_seams::global_close_attempts(), 3);
+        assert!(!handle_is_open(stdin_raw));
+        assert!(!handle_is_open(stdout_write_raw));
+        let mut available = 0u32;
+        let peek = unsafe {
+            PeekNamedPipe(
+                stdout_read_raw,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                &mut available,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(peek, 0);
+        assert_eq!(unsafe { GetLastError() }, ERROR_BROKEN_PIPE);
+        assert!(registry.status_for_dispatch(dispatch).is_none());
+        assert!(registry.outstanding().is_empty());
+        let _ = stdout_read.close();
+    }
+
+    #[test]
+    fn prelaunch_setup_ownership_transfers_once_into_armed_lease() {
+        let _fixture = fixture_guard();
+        let job = create_private_job().expect("private setup job");
+        let job_raw = job.raw().expect("job raw");
+        let stdio = test_child_stdio();
+        let stdin_raw = stdio.stdin_raw().expect("stdin raw");
+        let stdout_raw = stdio.stdout_raw().expect("stdout raw");
+        let mut setup = PrelaunchSetup::new(stdio);
+        setup.install_job(job);
+        let (job, stdio) = setup.take_armed_setup();
+        assert!(setup.job.is_none() && setup.stdio.is_none());
+        test_seams::reset_close_attempts();
+        assert_eq!(test_seams::global_close_attempts(), 0);
+        drop(setup);
+        assert_eq!(test_seams::global_close_attempts(), 0);
+        assert!(handle_is_open(job_raw));
+        assert!(handle_is_open(stdin_raw));
+        assert!(handle_is_open(stdout_raw));
+
+        let lease = WindowsLease::with_setup(job, stdio);
+        assert_eq!(lease.job_raw(), Some(job_raw));
+        assert_eq!(lease.child_stdin_raw(), Some(stdin_raw));
+        assert_eq!(lease.child_stdout_raw(), Some(stdout_raw));
+        assert_eq!(test_seams::global_close_attempts(), 0);
+        drop(lease);
+        assert_eq!(test_seams::global_close_attempts(), 0);
+        assert!(handle_is_open(job_raw));
+        assert!(handle_is_open(stdin_raw));
+        assert!(handle_is_open(stdout_raw));
+        close_manual(job_raw);
+        close_manual(stdin_raw);
+        close_manual(stdout_raw);
+        assert_eq!(test_seams::global_close_attempts(), 3);
     }
 
     #[test]

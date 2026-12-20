@@ -249,7 +249,8 @@ Stop after B1, B2, B3 and B6 are corrected and verified.
 - 2026-12-20T17:29:48+08:00: Created task record before repository inspection.
 - 2026-12-20T17:31Z (clock ~17:31+08): Verified all required references/artifacts present; reproduced baseline with Codex probes at `5dcec3b` (`early` leaks ×8, `double_panic` exit `3221226505`, `terminal_panic` handle absent from lease, `close_error` protected handles open after Reclaimed, parallel Windows suite failed 16/33) and saved output.
 - 2026-12-20T17:36+08:00: Implemented B6 fixture serialization with process-wide seam reset and Windows reclaimer lifecycle wait; added focused fixture serialization regression; windows suite 34/34 under default parallel execution.
+- 2026-12-20T17:50+08:00: Implemented B1 scope: `PrelaunchSetup` owns supplied standard handles from `execute_process` entry, transfers job/stdio once into the armed lease, disposes on all early exits/setup failures/unwind, and reports non-Complete cleanup on disposal failure; added early-exit, setup-failure, pre-arming panic and single-transfer regressions; windows suite 37/37 default parallel.
 
 ## Report
 
-Outcome: in progress — B6 checkpoint committed; B1/B2/B3 pending.
+Outcome: in progress — B6/B1 checkpoints; B2/B3 pending.
