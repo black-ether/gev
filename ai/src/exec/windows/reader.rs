@@ -1,7 +1,7 @@
 //! A separately testable reader lease. The caller installs this owner before
 //! setup and borrows it through every fallible boundary, including disposal.
-//! 1d must install it alongside the process lease before issue, borrow it
-//! through unwind and transfer both together. Wait on the pending event and
+//! The combined supervisor installs it before process acquisition, borrows it
+//! through unwind and transfers both together. Wait on the pending event and
 //! leader together, check control between turns, then final_drain once and
 //! cancel_and_reap under the outer attempt cutoff. Freeze delivered output.
 //! Require both io_settled and explicit disposal proof before release.
@@ -331,6 +331,11 @@ impl ReaderLease {
         self.0.as_deref_mut().unwrap()
     }
 
+    #[cfg(test)]
+    pub(super) fn faults(&mut self) -> &mut Faults {
+        &mut self.reader().faults
+    }
+
     pub(super) fn prepare(&mut self) -> Result<Peers, SetupError> {
         self.prepare_named(&pipe_name()?, unsafe { GetCurrentProcessId() })
     }
@@ -408,8 +413,8 @@ impl Reader {
 
 const TURN_READS: usize = 16;
 const DRAIN_CAP: usize = 1024 * 1024;
-const DRAIN_BOUND: Duration = Duration::from_millis(100);
-const REAP_BOUND: Duration = Duration::from_millis(100);
+pub(super) const DRAIN_BOUND: Duration = Duration::from_millis(100);
+pub(super) const REAP_BOUND: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -473,12 +478,13 @@ impl Evidence {
 
 #[cfg(test)]
 #[derive(Default)]
-struct Faults {
-    panic_at: Option<&'static str>,
+pub(super) struct Faults {
+    pub hold_until_drain: bool,
+    pub panic_at: Option<&'static str>,
     panic_cancel: bool,
     cancel_result: Option<Cancellation>,
     hide_result: bool,
-    query_error: Option<u32>,
+    pub query_error: Option<u32>,
     wait_error: Option<u32>,
     // Complete without entering the kernel, only from idle.
     completions: usize,
@@ -549,7 +555,7 @@ impl Reader {
         #[cfg(test)]
         {
             self.faults.hook("before observation");
-            if self.faults.hide_result {
+            if self.faults.hide_result || (self.faults.hold_until_drain && !self.draining) {
                 return;
             }
             if let Some(code) = self.faults.query_error.take() {
@@ -591,13 +597,13 @@ impl Reader {
 
     // Retire before handing off bytes. The caller cannot recover consumed
     // data through a second query, even if delivery unwinds.
-    fn retire(&mut self, cutoff: Instant, consume: &mut impl FnMut(&[u8])) {
+    fn retire(&mut self, cutoff: impl Into<Option<Instant>>, consume: &mut impl FnMut(&[u8])) {
         let Phase::Completed(result) = self.phase else {
             return;
         };
         self.phase = Phase::Idle;
         let evidence = &mut self.evidence;
-        if Instant::now() >= cutoff {
+        if cutoff.into().is_some_and(|end| Instant::now() >= end) {
             evidence.stop.get_or_insert(Stop::Deadline);
         }
         let n = match result {
@@ -738,6 +744,26 @@ impl ReaderLease {
         }
     }
 
+    /// The published process guard owns panic recovery and the one counted
+    /// attempt. Execution expiry yields a completion to the final drain,
+    /// without imposing the execution cutoff on capture itself.
+    pub(super) fn running_turn(
+        &mut self,
+        mut stop: impl FnMut() -> bool,
+        mut consume: impl FnMut(&[u8]),
+    ) -> Turn {
+        self.reader().work(None, &mut stop, &mut consume)
+    }
+
+    pub(super) fn wait_event(&self) -> Option<HANDLE> {
+        self.pending_event()
+            .filter(|_| !self.0.as_ref().unwrap().signalled)
+    }
+
+    pub(super) fn note_signal(&mut self) {
+        self.reader().signalled = true;
+    }
+
     /// The caller supplies nonblocking control and delivery callbacks. It
     /// must keep this lease outside its catch boundary. An emergency reap
     /// uses only the remaining outer budget and never invokes either callback.
@@ -766,7 +792,9 @@ impl ReaderLease {
         mut should_yield: impl FnMut() -> bool,
         mut consume: impl FnMut(&[u8]),
     ) -> Turn {
-        self.protected(cutoff, |r| r.work(cutoff, &mut should_yield, &mut consume))
+        self.protected(cutoff, |r| {
+            r.work(Some(cutoff), &mut should_yield, &mut consume)
+        })
     }
 
     /// Final drain never waits on an already-signalled process. The first
@@ -776,23 +804,12 @@ impl ReaderLease {
         outer: Instant,
         mut consume: impl FnMut(&[u8]),
     ) -> Evidence {
-        self.protected(outer, |r| {
-            let until = outer.min(Instant::now() + DRAIN_BOUND);
-            r.draining = true;
-            loop {
-                match r.work(until, &mut || false, &mut consume) {
-                    Turn::Stopped => break,
-                    Turn::Yield => continue,
-                    Turn::Pending => {
-                        if !r.wait_slice(until) {
-                            r.evidence.stop.get_or_insert(Stop::Deadline);
-                            break;
-                        }
-                    }
-                }
-            }
-            r.evidence
-        })
+        self.protected(outer, |r| r.drain(outer, &mut consume))
+    }
+
+    /// The joint owner handles panic recovery and attempt accounting.
+    pub(super) fn drain_owned(&mut self, outer: Instant, mut consume: impl FnMut(&[u8])) {
+        self.reader().drain(outer, &mut consume);
     }
 
     /// One bounded settlement attempt. On false the caller must retain the
@@ -823,9 +840,27 @@ impl ReaderLease {
 }
 
 impl Reader {
+    fn drain(&mut self, outer: Instant, consume: &mut impl FnMut(&[u8])) -> Evidence {
+        let until = outer.min(Instant::now() + DRAIN_BOUND);
+        self.draining = true;
+        loop {
+            match self.work(Some(until), &mut || false, consume) {
+                Turn::Stopped => break,
+                Turn::Yield => continue,
+                Turn::Pending => {
+                    if !self.wait_slice(until) {
+                        self.evidence.stop.get_or_insert(Stop::Deadline);
+                        break;
+                    }
+                }
+            }
+        }
+        self.evidence
+    }
+
     fn work(
         &mut self,
-        cutoff: Instant,
+        cutoff: Option<Instant>,
         should_yield: &mut impl FnMut() -> bool,
         consume: &mut impl FnMut(&[u8]),
     ) -> Turn {
@@ -836,7 +871,7 @@ impl Reader {
             if should_yield() {
                 return Turn::Yield;
             }
-            if Instant::now() >= cutoff {
+            if cutoff.is_some_and(|end| Instant::now() >= end) {
                 self.evidence.stop = Some(Stop::Deadline);
                 return Turn::Stopped;
             }
@@ -844,6 +879,9 @@ impl Reader {
                 self.issue();
             }
             self.observe();
+            if cutoff.is_none() && should_yield() {
+                return Turn::Yield;
+            }
             self.retire(cutoff, consume);
             if self.evidence.stop.is_some() {
                 return Turn::Stopped;

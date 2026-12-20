@@ -5,9 +5,9 @@
 //! pre-creation custody boundary, suspended `CreateProcessW` containment in a
 //! private kill-on-close Job Object, assignment/resume state separation,
 //! cancellation/deadline supervision, and process/job termination proof.
-//! The private [reader] owns a verified pipe pair separately from process
-//! supervision. Combined supervision, shell encoding and host enablement
-//! remain later work.
+//! Captured runs install the private [reader] before acquisition. The
+//! supervisor borrows a bounded collector and sink only for this execution.
+//! Shell transport, registered host execution and enablement remain separate.
 //!
 //! # Ownership types
 //!
@@ -62,10 +62,15 @@
 //!   surrounding supervisor catches the unwind for emergency cleanup.
 //!
 //! [`WindowsBackend::attempt`] runs the same bounded process/job termination
-//! and settlement proof as the supervisor. Combined supervision is SE2b.1d
-//! and full custody/resource stability is SE2b.1e.
+//! and reader settlement proof as the supervisor. Full registered custody
+//! and resource stability remain SE2b.1e.
 
+mod combined;
 mod reader;
+
+use super::{ExecutionSink, NullSink, OutputLimits};
+use combined::{supervise_running_leader, Capture};
+use reader::ReaderLease;
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -1218,17 +1223,44 @@ pub(crate) fn classify_resume_thread(return_value: u32, last_error: u32) -> Resu
     }
 }
 
-/// Explicit test-only standard handles for one child. Exactly two distinct
+/// One-shot standard handles for one child. Exactly two distinct
 /// handles are marked inheritable: child stdin read and the common
-/// stdout/stderr write. There is no shell transport or named-pipe code here.
+/// stdout/stderr write. Captured runs prepare the verified writer in place.
 pub(crate) struct WindowsChildStdio {
     stdin: OwnedHandle,
-    stdout: OwnedHandle,
+    stdout: Option<OwnedHandle>,
+    reader: Option<ReaderLease>,
 }
 
 impl WindowsChildStdio {
     pub(crate) fn new(stdin: OwnedHandle, stdout: OwnedHandle) -> WindowsChildStdio {
-        WindowsChildStdio { stdin, stdout }
+        WindowsChildStdio {
+            stdin,
+            stdout: Some(stdout),
+            reader: None,
+        }
+    }
+
+    /// Caller supplies the read end of stdin with its writer already closed.
+    pub(crate) fn capture(stdin: OwnedHandle) -> Self {
+        Self {
+            stdin,
+            stdout: None,
+            reader: Some(ReaderLease::new()),
+        }
+    }
+
+    fn prepare_output(&mut self) -> Result<(), String> {
+        if let Some(reader) = &mut self.reader {
+            reader
+                .prepare()
+                .map_err(|e| format!("private output pipe setup failed: {e:?}"))?;
+            self.stdout = reader.take_writer();
+            if self.stdout.is_none() {
+                return Err("verified output writer unavailable".into());
+            }
+        }
+        Ok(())
     }
 
     fn stdin_raw(&self) -> Option<HANDLE> {
@@ -1236,14 +1268,14 @@ impl WindowsChildStdio {
     }
 
     fn stdout_raw(&self) -> Option<HANDLE> {
-        self.stdout.raw()
+        self.stdout.as_ref().and_then(OwnedHandle::raw)
     }
 
     fn make_inheritable(&self) -> Result<(), u32> {
         let Some(stdin) = self.stdin.raw() else {
             return Err(6);
         };
-        let Some(stdout) = self.stdout.raw() else {
+        let Some(stdout) = self.stdout_raw() else {
             return Err(6);
         };
         if stdin == stdout {
@@ -1268,7 +1300,7 @@ impl WindowsChildStdio {
 
     fn close_explicitly(&mut self) -> Result<(), HandleCloseError> {
         let stdin_result = self.stdin.try_close_in_place();
-        let stdout_result = self.stdout.try_close_in_place();
+        let stdout_result = close_optional_owned(&mut self.stdout);
         let residual = if stdin_result.is_residual() {
             Some(stdin_result)
         } else if stdout_result.is_residual() {
@@ -1290,9 +1322,15 @@ impl WindowsChildStdio {
         if let Some(message) = disposal_residual_message("supplied child stdin disposal", stdin) {
             errors.push(message);
         }
-        let stdout = self.stdout.try_close_in_place();
+        let stdout = close_optional_owned(&mut self.stdout);
         if let Some(message) = disposal_residual_message("supplied child stdout disposal", stdout) {
             errors.push(message);
+        }
+        if let Some(reader) = &mut self.reader {
+            reader.dispose();
+            if reader.residual() {
+                errors.push("private reader setup disposal incomplete".into());
+            }
         }
         if errors.is_empty() {
             None
@@ -1301,12 +1339,10 @@ impl WindowsChildStdio {
         }
     }
 
-    fn into_parts(self) -> (OwnedHandle, OwnedHandle) {
-        (self.stdin, self.stdout)
-    }
-
     fn has_residual_handles(&self) -> bool {
-        self.stdin.raw().is_some() || self.stdout.raw().is_some()
+        self.stdin.raw().is_some()
+            || self.stdout_raw().is_some()
+            || self.reader.as_ref().is_some_and(ReaderLease::residual)
     }
 }
 
@@ -1400,9 +1436,9 @@ impl<'a> PrelaunchSetup<'a> {
             lease.job = Some(SettlementHandle::from_owned_handle(job));
         }
         if let Some(stdio) = self.stdio.take() {
-            let (stdin, stdout) = stdio.into_parts();
-            lease.child_stdin = Some(stdin);
-            lease.child_stdout = Some(stdout);
+            lease.child_stdin = Some(stdio.stdin);
+            lease.child_stdout = stdio.stdout;
+            lease.reader = stdio.reader;
         }
         Some(lease)
     }
@@ -1543,6 +1579,8 @@ pub(crate) struct WindowsLease {
     thread: Option<OwnedHandle>,
     child_stdin: Option<OwnedHandle>,
     child_stdout: Option<OwnedHandle>,
+    reader: Option<ReaderLease>,
+    inline_cutoff: Option<Instant>,
     assignment: AssignmentState,
     assignment_error: Option<u32>,
     resume: ResumeState,
@@ -1566,6 +1604,8 @@ impl WindowsLease {
             thread: None,
             child_stdin: None,
             child_stdout: None,
+            reader: None,
+            inline_cutoff: None,
             assignment: AssignmentState::NotAttempted,
             assignment_error: None,
             resume: ResumeState::NotAttempted,
@@ -1588,7 +1628,9 @@ impl WindowsLease {
             process: None,
             thread: None,
             child_stdin: Some(stdio.stdin),
-            child_stdout: Some(stdio.stdout),
+            child_stdout: stdio.stdout,
+            reader: stdio.reader,
+            inline_cutoff: None,
             assignment: AssignmentState::NotAttempted,
             assignment_error: None,
             resume: ResumeState::NotAttempted,
@@ -1614,6 +1656,16 @@ impl WindowsLease {
     }
 
     fn has_residual_ownership(&self) -> bool {
+        self.has_process_resources() || self.has_reader_resources()
+    }
+
+    fn has_reader_resources(&self) -> bool {
+        self.reader
+            .as_ref()
+            .is_some_and(|r| !r.io_settled() || r.residual())
+    }
+
+    fn has_process_resources(&self) -> bool {
         self.job.is_some()
             || self.process.is_some()
             || self.thread.is_some()
@@ -1722,6 +1774,12 @@ impl WindowsLease {
     }
 
     fn dispose_no_process_setup(&mut self) -> bool {
+        if let Some(reader) = &mut self.reader {
+            reader.dispose();
+            if reader.residual() {
+                self.record_disposal_error("private reader setup disposal incomplete".into());
+            }
+        }
         let _ = self.close_child_handles_explicitly();
         let _ = self.close_thread_handle_explicitly();
         if self.job_lost {
@@ -1797,14 +1855,14 @@ impl WindowsLease {
     fn dispose_settled_handles(&mut self) -> Result<(), String> {
         debug_assert!(self.process_proved || self.process_settled);
         if self.process_settled {
-            return if self.has_residual_ownership() {
+            return if self.has_process_resources() {
                 Err("settled lease unexpectedly retains residual handles".to_string())
             } else {
                 Ok(())
             };
         }
         let close_result = self.close_terminal(TerminalTransition::Reclaimed);
-        if self.has_residual_ownership() {
+        if self.has_process_resources() {
             Err(close_result.err().unwrap_or_else(|| {
                 "settled lease still retains residual handles".to_string()
             }))
@@ -1816,7 +1874,7 @@ impl WindowsLease {
 
     /// Observe already-established lease facts without initiating cleanup.
     fn observe(&self) -> BackendObservation {
-        if self.process_settled {
+        if self.process_settled && !self.has_reader_resources() {
             return BackendObservation {
                 state: BackendObservedState::Reclaimed,
                 leader_exit_known: true,
@@ -2507,8 +2565,7 @@ impl Drop for PublishedProcess {
 ///
 /// The caller supplies already prepared absolute executable/cwd paths, a
 /// mutable NUL-terminated UTF-16 command line, a double-NUL-terminated UTF-16
-/// environment block and test-only standard handles. Production argument
-/// encoding and named-pipe transport are deliberately absent from this slice.
+/// environment block and one-shot standard handles. No shell encoding.
 pub(crate) struct WindowsProcessSpec {
     pub execution_id: ExecutionId,
     pub application: PathBuf,
@@ -2947,7 +3004,7 @@ fn pre_spawn_run(
 
 /// Unified process/job cleanup and settlement proof. Used by the supervisor,
 /// emergency unwind path and custody backend reclaimer/abandonment path.
-fn cleanup_windows_lease(lease: &mut WindowsLease, budget: Duration) -> BackendAttempt {
+fn cleanup_windows_lease(lease: &mut WindowsLease, deadline: Instant) -> BackendAttempt {
     if lease.process_settled {
         return BackendAttempt {
             disposition: BackendDisposition::Reclaimed,
@@ -2998,9 +3055,7 @@ fn cleanup_windows_lease(lease: &mut WindowsLease, budget: Duration) -> BackendA
         lease.child_stdin.is_some() || lease.child_stdout.is_some() || lease.thread.is_some();
 
     if !lease.process_proved {
-        let settle_budget = budget.min(TERMINATION_SETTLEMENT_BOUND);
-        let now = Instant::now();
-        let deadline = now.checked_add(settle_budget).unwrap_or(now);
+        let settle_budget = deadline.saturating_duration_since(Instant::now());
         let mut termination_job_done = false;
         let mut termination_process_done = false;
         let mut last_active: Option<u32> = None;
@@ -3294,12 +3349,24 @@ fn inline_cleanup(
     reservation: Option<&CustodyReservation<WindowsBackend>>,
     lease: &mut WindowsLease,
 ) -> BackendAttempt {
-    if !lease.process_settled && !lease.ownership_lost {
+    inline_capture_cleanup(reservation, lease, None)
+}
+
+fn inline_capture_cleanup(
+    reservation: Option<&CustodyReservation<WindowsBackend>>,
+    lease: &mut WindowsLease,
+    capture: Option<&mut Capture<'_>>,
+) -> BackendAttempt {
+    let outer = *lease
+        .inline_cutoff
+        .get_or_insert_with(|| Instant::now() + combined::INLINE_BOUND);
+    if (!lease.process_settled && !lease.ownership_lost) || lease.has_reader_resources() {
         reservation
             .expect("registered process")
             .begin_cleanup_attempt(lease.leader_exit_known);
     }
-    cleanup_and_finalize_windows_lease(lease, TERMINATION_SETTLEMENT_BOUND)
+    let process_end = outer - reader::REAP_BOUND - reader::DRAIN_BOUND;
+    cleanup_until(lease, process_end, outer, capture)
 }
 
 /// Complete cleanup operation used by the supervisor, emergency recovery
@@ -3310,7 +3377,23 @@ fn cleanup_and_finalize_windows_lease(
     lease: &mut WindowsLease,
     budget: Duration,
 ) -> BackendAttempt {
-    let mut attempt = cleanup_windows_lease(lease, budget);
+    let now = Instant::now();
+    let outer = now.checked_add(budget).unwrap_or(now);
+    cleanup_until(
+        lease,
+        outer.min(now + TERMINATION_SETTLEMENT_BOUND),
+        outer,
+        None,
+    )
+}
+
+fn cleanup_until(
+    lease: &mut WindowsLease,
+    process_end: Instant,
+    outer: Instant,
+    capture: Option<&mut Capture<'_>>,
+) -> BackendAttempt {
+    let mut attempt = cleanup_windows_lease(lease, process_end);
     if attempt.disposition == BackendDisposition::Reclaimed && !lease.process_settled {
         if let Err(reason) = lease.dispose_settled_handles() {
             attempt.disposition = BackendDisposition::Unresolved;
@@ -3318,91 +3401,8 @@ fn cleanup_and_finalize_windows_lease(
             attempt.residual_ownership = true;
         }
     }
+    combined::finish_reader(lease, outer, capture, &mut attempt);
     attempt
-}
-
-fn supervise_running_leader(
-    lease: &mut WindowsLease,
-    control: &ExecControl,
-    deadline: Instant,
-) -> TerminalCause {
-    loop {
-        let Some(process) = lease.process_raw() else {
-            lease.mark_process_lost();
-            return TerminalCause::Uncertain(
-                "leader process handle lost during supervision".to_string(),
-            );
-        };
-        match wait_process_handle(process, 0) {
-            Ok(true) => {
-                lease.leader_exit_known = true;
-                match exit_code_of_process(process) {
-                    Ok(code) => {
-                        lease.leader_exit_code = Some(code);
-                        return TerminalCause::Natural(code);
-                    }
-                    Err(code) if code == ERROR_INVALID_HANDLE => {
-                        lease.mark_process_lost();
-                        return TerminalCause::Uncertain(
-                            "leader process handle lost while reading exit code".to_string(),
-                        );
-                    }
-                    Err(code) => {
-                        lease.last_error =
-                            Some(format!("leader exit code unavailable (Win32 error {code})"));
-                        return TerminalCause::Uncertain(format!(
-                            "leader signaled but exit code unavailable (Win32 error {code})"
-                        ));
-                    }
-                }
-            }
-            Ok(false) => {}
-            Err(code) if code == ERROR_INVALID_HANDLE => {
-                lease.mark_process_lost();
-                return TerminalCause::Uncertain(
-                    "leader process handle lost during wait".to_string(),
-                );
-            }
-            Err(code) => {
-                lease.last_error = Some(format!(
-                    "leader wait failed during supervision (Win32 error {code})"
-                ));
-                return TerminalCause::Uncertain(format!(
-                    "leader wait failed during supervision (Win32 error {code})"
-                ));
-            }
-        }
-        // Observed natural leader exit wins over cancellation and deadline;
-        // only a still-running leader reaches these checks.
-        if control.is_cancelled() {
-            return TerminalCause::Cancelled;
-        }
-        if Instant::now() >= deadline {
-            return TerminalCause::TimedOut;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let wait_ms = remaining
-            .min(SUPERVISOR_POLL_SLICE)
-            .as_millis()
-            .clamp(1, u32::MAX as u128) as u32;
-        match wait_process_handle(process, wait_ms) {
-            Ok(_) => {}
-            Err(code) if code == ERROR_INVALID_HANDLE => {
-                lease.mark_process_lost();
-                return TerminalCause::Uncertain(
-                    "leader process handle lost during wait".to_string(),
-                );
-            }
-            Err(code) => {
-                lease.last_error = Some(format!(
-                    "leader wait failed during supervision (Win32 error {code})"
-                ));
-                return TerminalCause::Uncertain(format!(
-                    "leader wait failed during supervision (Win32 error {code})"
-                ));
-            }
-        }
-    }
 }
 
 struct SupervisionOutcome {
@@ -3417,6 +3417,7 @@ fn supervise_published_process(
     published: &mut PublishedProcess,
     control: &ExecControl,
     deadline: Instant,
+    capture: &mut Capture<'_>,
 ) -> SupervisionOutcome {
     let lease = published
         .lease
@@ -3432,18 +3433,6 @@ fn supervise_published_process(
     } else if Instant::now() >= deadline {
         cause = Some(TerminalCause::TimedOut);
     }
-    if cause.is_none() {
-        if let Err(error) = lease.close_child_handles_explicitly() {
-            cause = Some(TerminalCause::SpawnFailed(format!(
-                "failed to close parent child standard handles (Win32 error {})",
-                error.code
-            )));
-        } else {
-            #[cfg(test)]
-            test_seams::note_child_handles_closed();
-        }
-    }
-
     if cause.is_none() {
         lease.assignment = AssignmentState::AttemptedUnknown;
         #[cfg(test)]
@@ -3518,6 +3507,18 @@ fn supervise_published_process(
         }
     }
 
+    if cause.is_none() {
+        if let Err(error) = lease.close_child_handles_explicitly() {
+            cause = Some(TerminalCause::SpawnFailed(format!(
+                "failed to close parent child standard handles (Win32 error {})",
+                error.code
+            )));
+        } else {
+            #[cfg(test)]
+            test_seams::note_child_handles_closed();
+        }
+    }
+
     // Final pre-resume decision boundary: cancellation is checked before
     // expiry immediately before entering ResumeThread. A cancellation arriving
     // between this check and the syscall can still allow execution; shutdown
@@ -3581,10 +3582,10 @@ fn supervise_published_process(
     }
 
     if cause.is_none() {
-        cause = Some(supervise_running_leader(lease, control, deadline));
+        cause = Some(supervise_running_leader(lease, control, deadline, capture));
     }
     let cause = cause.expect("supervision always establishes a terminal cause");
-    let attempt = inline_cleanup(published.reservation.as_ref(), lease);
+    let attempt = inline_capture_cleanup(published.reservation.as_ref(), lease, Some(capture));
     SupervisionOutcome {
         outcome: cause.into_outcome(),
         attempt,
@@ -3642,15 +3643,45 @@ pub(crate) fn execute_process(
     spec: &mut WindowsProcessSpec,
     control: ExecControl,
 ) -> WindowsProcessRun {
+    execute_with_output(
+        registry,
+        dispatch_id,
+        spec,
+        control,
+        OutputLimits::default(),
+        &[],
+        &NullSink,
+    )
+}
+
+/// Capture is selected by WindowsChildStdio::capture. No consumer or secret
+/// reference is ever transferred to custody.
+pub(crate) fn execute_with_output(
+    registry: &WindowsOwnershipRegistry,
+    dispatch_id: DispatchId,
+    spec: &mut WindowsProcessSpec,
+    control: ExecControl,
+    limits: OutputLimits,
+    secrets: &[String],
+    sink: &dyn ExecutionSink,
+) -> WindowsProcessRun {
+    let started = Instant::now();
     // A residual is disposal-only. Never put interrupted or ambiguous
     // handles back into the inheritance list on accidental spec reuse.
-    assert!(spec.stdio.as_ref().is_some_and(|io|
-        io.stdin.close_state == HandleCloseState::Open
-            && io.stdout.close_state == HandleCloseState::Open
-            && io.stdin_raw().is_some() && io.stdout_raw().is_some()
-    ), "execution requires fresh child stdio");
+    assert!(
+        spec.stdio
+            .as_ref()
+            .is_some_and(|io| io.stdin.close_state == HandleCloseState::Open
+                && io.stdin_raw().is_some()
+                && match (&io.stdout, &io.reader) {
+                    (Some(writer), None) =>
+                        writer.close_state == HandleCloseState::Open && writer.raw().is_some(),
+                    (None, Some(reader)) => !reader.residual() && reader.io_settled(),
+                    _ => false,
+                }),
+        "execution requires fresh child stdio"
+    );
     let mut setup = PrelaunchSetup::new(&mut spec.stdio);
-    let started = Instant::now();
     let execution_id = spec.execution_id;
     let timeout_clamped = spec.timeout_clamped;
     let timeout = spec.timeout;
@@ -3761,6 +3792,12 @@ pub(crate) fn execute_process(
             reason.push_str("; ");
             reason.push_str(&message);
         }
+        return finish_prelaunch_run(
+            &mut setup, execution_id, timeout_clamped, started, ExecOutcome::SpawnFailed(reason),
+        );
+    }
+    let mut capture = Capture::new(limits, secrets, sink);
+    if let Err(reason) = setup.stdio.as_mut().unwrap().prepare_output() {
         return finish_prelaunch_run(
             &mut setup, execution_id, timeout_clamped, started, ExecOutcome::SpawnFailed(reason),
         );
@@ -3893,7 +3930,7 @@ pub(crate) fn execute_process(
     );
 
     let supervised = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        supervise_published_process(&mut published, &control, deadline)
+        supervise_published_process(&mut published, &control, deadline, &mut capture)
     }));
     let supervision = match supervised {
         Ok(supervision) => supervision,
@@ -3930,17 +3967,27 @@ pub(crate) fn execute_process(
             supervision.attempt.live_members,
         ),
     };
+    let stream = published
+        .lease
+        .as_ref()
+        .and_then(|lease| lease.reader.as_ref())
+        .map(|reader| combined::stream_report(reader.evidence()));
     let custody_id = published.settle(last_error, live_members);
+    let (output, redactions) = if stream.is_some() {
+        capture.finish()
+    } else {
+        (OutputExcerpt::empty(), 0)
+    };
     let result = ExecResult {
         execution_id,
         outcome: supervision.outcome,
         duration: started.elapsed(),
         timeout_clamped,
-        output: OutputExcerpt::empty(),
-        redactions: 0,
+        output,
+        redactions,
         cleanup,
         custody_id,
-        stream: None,
+        stream,
     };
     WindowsProcessRun {
         result,
@@ -3953,6 +4000,8 @@ pub(crate) fn execute_process(
 
 #[cfg(test)]
 mod tests {
+    mod joint;
+
     use super::super::CustodyPhase;
     use super::*;
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -4591,6 +4640,24 @@ fn run_files(pid_file: &str, ready_file: &str, sleep_ms: u64) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        Some("merged") => {
+            let mut stdin = Vec::new();
+            assert_eq!(std::io::stdin().read_to_end(&mut stdin).unwrap(), 0);
+            thread::sleep(Duration::from_millis(40));
+            std::io::stdout().write_all(b"eof:stdout:sec").unwrap();
+            std::io::stdout().flush().unwrap();
+            std::io::stderr().write_all(b"ret:stderr").unwrap();
+            std::process::exit(259);
+        }
+        Some("flood") => {
+            let count: usize = args[2].parse().unwrap();
+            let mut out = std::io::stdout().lock();
+            for _ in 0..count {
+                out.write_all(&[b'x'; 8192]).unwrap();
+            }
+            out.flush().unwrap();
+        }
+        Some("silent") => thread::sleep(Duration::from_millis(args[2].parse().unwrap())),
         Some("exit") => {
             let code: u32 = args[2].parse().unwrap();
             std::process::exit(code as i32);
