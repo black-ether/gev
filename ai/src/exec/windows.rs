@@ -200,6 +200,10 @@ pub(crate) mod test_seams {
     static PANIC_BEFORE_ACQUISITION: AtomicBool = AtomicBool::new(false);
     static PANIC_AFTER_ACQUISITION_SUCCESS: AtomicBool = AtomicBool::new(false);
     static PANIC_AFTER_PUBLICATION: AtomicBool = AtomicBool::new(false);
+    pub(super) static DENY_TERMINATE: AtomicBool = AtomicBool::new(false);
+    pub(super) static DENY_EXIT_CODE: AtomicBool = AtomicBool::new(false);
+    pub(super) static CLEANUP_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static QUERY_CALLS: AtomicUsize = AtomicUsize::new(0);
     pub(super) static ABANDONED_JOB: AtomicUsize = AtomicUsize::new(0);
     pub(super) static PANIC_BEFORE_RESERVE: AtomicBool = AtomicBool::new(false);
     static PANIC_BEFORE_ARMING: AtomicBool = AtomicBool::new(false);
@@ -555,6 +559,8 @@ pub(crate) mod test_seams {
         PANIC_BEFORE_ACQUISITION.store(false, Ordering::SeqCst);
         PANIC_AFTER_ACQUISITION_SUCCESS.store(false, Ordering::SeqCst);
         PANIC_AFTER_PUBLICATION.store(false, Ordering::SeqCst);
+        DENY_TERMINATE.store(false, Ordering::SeqCst);
+        DENY_EXIT_CODE.store(false, Ordering::SeqCst);
         ABANDONED_JOB.store(0, Ordering::SeqCst);
         PANIC_BEFORE_RESERVE.store(false, Ordering::SeqCst);
         PANIC_BEFORE_ARMING.store(false, Ordering::SeqCst);
@@ -691,6 +697,8 @@ pub(crate) mod test_seams {
     }
 
     pub(crate) fn reset_operation_counters() {
+        CLEANUP_CALLS.store(0, Ordering::SeqCst);
+        QUERY_CALLS.store(0, Ordering::SeqCst);
         ASSIGN_CALLS.store(0, Ordering::SeqCst);
         RESUME_CALLS.store(0, Ordering::SeqCst);
         TERMINATE_JOB_CALLS.store(0, Ordering::SeqCst);
@@ -711,6 +719,8 @@ pub(crate) mod test_seams {
         PANIC_BEFORE_ACQUISITION.store(false, Ordering::SeqCst);
         PANIC_AFTER_ACQUISITION_SUCCESS.store(false, Ordering::SeqCst);
         PANIC_AFTER_PUBLICATION.store(false, Ordering::SeqCst);
+        DENY_TERMINATE.store(false, Ordering::SeqCst);
+        DENY_EXIT_CODE.store(false, Ordering::SeqCst);
         ABANDONED_JOB.store(0, Ordering::SeqCst);
         PANIC_BEFORE_RESERVE.store(false, Ordering::SeqCst);
         PANIC_BEFORE_ARMING.store(false, Ordering::SeqCst);
@@ -745,16 +755,7 @@ pub(crate) mod test_seams {
         PANIC_ON_CAPTURED_PROCESS_CLOSE.store(false, Ordering::SeqCst);
         *LAST_SETUP_JOB.lock().unwrap_or_else(|e| e.into_inner()) = None;
         PROTECT_NEXT_SETUP_JOB.store(false, Ordering::SeqCst);
-        JOB_TERMINATION_OBSERVATIONS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        *HANDLE_STATES.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        ASSIGN_CALLS.store(0, Ordering::SeqCst);
-        RESUME_CALLS.store(0, Ordering::SeqCst);
-        TERMINATE_JOB_CALLS.store(0, Ordering::SeqCst);
-        TERMINATE_PROCESS_CALLS.store(0, Ordering::SeqCst);
-        GLOBAL_CLOSE_ATTEMPTS.store(0, Ordering::SeqCst);
+        reset_operation_counters();
         CLOSE_ATTEMPTS.with(|count| count.set(0));
     }
 }
@@ -1835,27 +1836,15 @@ impl WindowsLease {
                 residual_ownership: true,
             };
         }
-        if self.has_residual_ownership() {
-            return BackendObservation {
-                state: BackendObservedState::Residual,
-                leader_exit_known: if self.process_proved {
-                    true
-                } else {
-                    self.leader_exit_known
-                },
-                live_members: if self.process_proved { Some(0) } else { None },
-                last_error: self.last_error.clone(),
-                historical_error: self.historical_error.clone(),
-                residual_ownership: true,
-            };
-        }
+        // A missing handle is not a settlement witness. Even an empty
+        // unproved lease must take the residual path and fail closed.
         BackendObservation {
-            state: BackendObservedState::Reclaimed,
+            state: BackendObservedState::Residual,
             leader_exit_known: self.leader_exit_known,
-            live_members: Some(0),
+            live_members: self.process_proved.then_some(0),
             last_error: self.last_error.clone(),
             historical_error: self.historical_error.clone(),
-            residual_ownership: false,
+            residual_ownership: self.has_residual_ownership(),
         }
     }
 }
@@ -2299,8 +2288,7 @@ impl AcquisitionGuard {
             let Some(lease) = self.lease.as_mut() else {
                 return false;
             };
-            let attempt =
-                cleanup_and_finalize_windows_lease(lease, TERMINATION_SETTLEMENT_BOUND);
+            let attempt = inline_cleanup(self.reservation.as_ref(), lease);
             attempt.disposition == BackendDisposition::Reclaimed
                 && !lease.has_residual_ownership()
         }));
@@ -2479,8 +2467,11 @@ impl PublishedProcess {
                 None
             }
             (None, Some(reservation)) => {
-                reservation.cancel_no_spawn();
-                None
+                let id = reservation.id();
+                reservation.fail_unwound_without_lease(
+                    "published process lease missing; settlement unknown",
+                );
+                Some(id)
             }
             (None, None) => None,
         }
@@ -2745,6 +2736,8 @@ fn create_private_job() -> Result<OwnedHandle, String> {
 
 fn query_job_active_processes(job: HANDLE) -> Result<u32, u32> {
     #[cfg(test)]
+    test_seams::QUERY_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
     if let Some(error) = test_seams::take_job_query_failure() {
         return Err(error);
     }
@@ -2779,6 +2772,10 @@ fn wait_process_handle(handle: HANDLE, timeout_ms: u32) -> Result<bool, u32> {
 }
 
 fn exit_code_of_process(handle: HANDLE) -> Result<u32, u32> {
+    #[cfg(test)]
+    if test_seams::DENY_EXIT_CODE.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(5);
+    }
     let mut code = 0u32;
     // SAFETY: `handle` is a validated process handle and `code` is writable.
     let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
@@ -2790,6 +2787,10 @@ fn exit_code_of_process(handle: HANDLE) -> Result<u32, u32> {
 }
 
 fn terminate_process_handle(handle: HANDLE) -> Result<(), u32> {
+    #[cfg(test)]
+    if test_seams::DENY_TERMINATE.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(5);
+    }
     #[cfg(test)]
     test_seams::note_terminate_process_call();
     // SAFETY: `handle` is the exact owned leader process handle, never a PID.
@@ -2947,8 +2948,6 @@ fn pre_spawn_run(
 /// Unified process/job cleanup and settlement proof. Used by the supervisor,
 /// emergency unwind path and custody backend reclaimer/abandonment path.
 fn cleanup_windows_lease(lease: &mut WindowsLease, budget: Duration) -> BackendAttempt {
-    #[cfg(test)]
-    test_seams::maybe_panic_in_cleanup();
     if lease.process_settled {
         return BackendAttempt {
             disposition: BackendDisposition::Reclaimed,
@@ -2969,7 +2968,14 @@ fn cleanup_windows_lease(lease: &mut WindowsLease, budget: Duration) -> BackendA
             residual_ownership: true,
         };
     }
-    if lease.job_raw().is_none() && !lease.job_lost {
+    #[cfg(test)]
+    test_seams::CLEANUP_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
+    test_seams::maybe_panic_in_cleanup();
+    if lease.job_raw().is_none()
+        && !lease.process_proved
+        && lease.assignment == AssignmentState::NotAttempted
+    {
         // A lease with no private Job Object cannot establish the reviewed
         // settlement proof (for example the SE2b.1a synthetic acquisition
         // regressions). Preserve every handle and quarantine truthfully.
@@ -2983,7 +2989,7 @@ fn cleanup_windows_lease(lease: &mut WindowsLease, budget: Duration) -> BackendA
                     .to_string(),
             ),
             historical_error: lease.historical_error.clone(),
-            residual_ownership: true,
+            residual_ownership: lease.has_residual_ownership(),
         };
     }
     let _ = lease.close_child_handles_explicitly();
@@ -3000,7 +3006,7 @@ fn cleanup_windows_lease(lease: &mut WindowsLease, budget: Duration) -> BackendA
         let mut last_active: Option<u32> = None;
 
         loop {
-            if lease.assignment == AssignmentState::AttemptedUnknown {
+            if lease.assignment == AssignmentState::AttemptedUnknown && !lease.job_lost {
                 match (lease.process_raw(), lease.job_raw()) {
                     (Some(process), Some(job)) => match process_is_in_job(process, job) {
                         Ok(true) => lease.assignment = AssignmentState::Confirmed,
@@ -3042,7 +3048,9 @@ fn cleanup_windows_lease(lease: &mut WindowsLease, budget: Duration) -> BackendA
                                     ));
                                 }
                             }
-                            break;
+                            if !lease.job_lost || lease.process_lost {
+                                break;
+                            }
                         }
                         Err(code) => {
                             lease.last_error = Some(format!(
@@ -3062,11 +3070,10 @@ fn cleanup_windows_lease(lease: &mut WindowsLease, budget: Duration) -> BackendA
                         } else {
                             lease.mark_job_lost();
                         }
-                        break;
+                        if !lease.job_lost {
+                            break;
+                        }
                     }
-                }
-                if lease.ownership_lost {
-                    break;
                 }
             }
 
@@ -3074,10 +3081,10 @@ fn cleanup_windows_lease(lease: &mut WindowsLease, budget: Duration) -> BackendA
                 lease.mark_process_lost();
                 break;
             };
-            let mut leader_signaled = false;
+            let mut leader_signaled = lease.leader_exit_known;
             match wait_process_handle(process, 0) {
                 Ok(signaled) => {
-                    leader_signaled = signaled;
+                    leader_signaled |= signaled;
                     if signaled {
                         lease.leader_exit_known = true;
                         if lease.leader_exit_code.is_none() {
@@ -3107,30 +3114,29 @@ fn cleanup_windows_lease(lease: &mut WindowsLease, budget: Duration) -> BackendA
                 }
             }
 
-            let Some(job) = lease.job_raw() else {
-                lease.mark_job_lost();
-                break;
-            };
-            let active_result = query_job_active_processes(job);
-            let (active, active_query_error) = match active_result {
-                Ok(count) => {
-                    last_active = Some(count);
-                    (Some(count), None)
+            // Losing the job invalidates only that identity. During this
+            // attempt still settle the exact, possibly unassigned leader.
+            let (active, active_query_error) = match lease.job_raw().map(query_job_active_processes)
+            {
+                Some(Ok(count)) => (Some(count), None),
+                None | Some(Err(ERROR_INVALID_HANDLE)) => {
+                    if !lease.job_lost {
+                        lease.mark_job_lost();
+                    }
+                    (None, Some(ERROR_INVALID_HANDLE))
                 }
-                Err(code) if code == ERROR_INVALID_HANDLE => {
-                    lease.mark_job_lost();
-                    break;
-                }
-                Err(code) => {
-                    last_active = None;
+                Some(Err(code)) => {
                     lease.last_error =
                         Some(format!("job accounting query failed (Win32 error {code})"));
                     (None, Some(code))
                 }
             };
+            last_active = active;
 
             if leader_signaled
                 && active == Some(0)
+                && (lease.assignment == AssignmentState::Confirmed
+                    || lease.leader_exit_code.is_some())
                 && lease.assignment != AssignmentState::AttemptedUnknown
                 && !lease.ownership_lost
             {
@@ -3145,7 +3151,8 @@ fn cleanup_windows_lease(lease: &mut WindowsLease, budget: Duration) -> BackendA
                     | AssignmentState::Failed
             ) && (!leader_signaled
                 || active.map(|count| count > 0).unwrap_or(true));
-            if need_job_termination && !termination_job_done {
+            if need_job_termination && !termination_job_done && !lease.job_lost {
+                let job = lease.job_raw().expect("accounted private job");
                 #[cfg(test)]
                 test_seams::note_job_termination_observation(
                     leader_signaled,
@@ -3159,7 +3166,6 @@ fn cleanup_windows_lease(lease: &mut WindowsLease, budget: Duration) -> BackendA
                     Ok(()) => termination_job_done = true,
                     Err(code) if code == ERROR_INVALID_HANDLE => {
                         lease.mark_job_lost();
-                        break;
                     }
                     Err(code) => {
                         lease.last_error =
@@ -3168,6 +3174,10 @@ fn cleanup_windows_lease(lease: &mut WindowsLease, budget: Duration) -> BackendA
                 }
             }
 
+            if lease.job_lost && (leader_signaled || lease.assignment == AssignmentState::Confirmed)
+            {
+                break;
+            }
             let need_process_termination = !leader_signaled
                 && match lease.assignment {
                     AssignmentState::NotAttempted
@@ -3194,6 +3204,12 @@ fn cleanup_windows_lease(lease: &mut WindowsLease, budget: Duration) -> BackendA
                 break;
             }
             let remaining = deadline.saturating_duration_since(now);
+            // A signalled process stays ready. Waiting on it cannot pace
+            // retries for accounting or missing exit-code evidence.
+            if leader_signaled {
+                std::thread::sleep(remaining.min(SUPERVISOR_POLL_SLICE));
+                continue;
+            }
             let wait_ms = remaining
                 .min(SUPERVISOR_POLL_SLICE)
                 .as_millis()
@@ -3225,7 +3241,12 @@ fn cleanup_windows_lease(lease: &mut WindowsLease, budget: Duration) -> BackendA
         }
 
         if !lease.process_proved {
-            let live_members = last_active.map(|count| count as usize);
+            let live_members =
+                if lease.assignment == AssignmentState::Confirmed || lease.leader_exit_known {
+                    last_active.map(|count| count as usize)
+                } else {
+                    None // private accounting can exclude the unconfirmed leader
+                };
             return BackendAttempt {
                 disposition: BackendDisposition::Unresolved,
                 leader_exit_known: lease.leader_exit_known,
@@ -3265,6 +3286,20 @@ fn cleanup_windows_lease(lease: &mut WindowsLease, budget: Duration) -> BackendA
         historical_error: lease.historical_error.clone(),
         residual_ownership: false,
     }
+}
+
+/// Only the inline and emergency paths own this publication. The shared
+/// reclaimer counts its own attempts, including its authorized final pass.
+fn inline_cleanup(
+    reservation: Option<&CustodyReservation<WindowsBackend>>,
+    lease: &mut WindowsLease,
+) -> BackendAttempt {
+    if !lease.process_settled && !lease.ownership_lost {
+        reservation
+            .expect("registered process")
+            .begin_cleanup_attempt(lease.leader_exit_known);
+    }
+    cleanup_and_finalize_windows_lease(lease, TERMINATION_SETTLEMENT_BOUND)
 }
 
 /// Complete cleanup operation used by the supervisor, emergency recovery
@@ -3443,7 +3478,8 @@ fn supervise_published_process(
                         }
                     }
                     _ => {
-                        lease.mark_job_lost();
+                        // Let settlement distinguish which identity is missing
+                        // and use any independently owned unassigned leader.
                         cause = Some(TerminalCause::Uncertain(
                             "owned job or process handle missing before assignment".to_string(),
                         ));
@@ -3548,7 +3584,7 @@ fn supervise_published_process(
         cause = Some(supervise_running_leader(lease, control, deadline));
     }
     let cause = cause.expect("supervision always establishes a terminal cause");
-    let attempt = cleanup_and_finalize_windows_lease(lease, TERMINATION_SETTLEMENT_BOUND);
+    let attempt = inline_cleanup(published.reservation.as_ref(), lease);
     SupervisionOutcome {
         outcome: cause.into_outcome(),
         attempt,
@@ -3584,7 +3620,7 @@ impl PublishedProcess {
                 false,
             );
         };
-        let attempt = cleanup_and_finalize_windows_lease(lease, TERMINATION_SETTLEMENT_BOUND);
+        let attempt = inline_cleanup(self.reservation.as_ref(), lease);
         (
             attempt,
             lease.assignment,
@@ -5046,12 +5082,10 @@ fn main() {
         }
     }
 
+    static FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn fixture_guard() -> FixtureGuard {
-        static FIXTURE_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
-        let guard = FIXTURE_LOCK
-            .get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
             test_fixture_support::wait_workers_idle(),
             "previous Windows workers did not finish before fixture reset"
@@ -5063,20 +5097,28 @@ fn main() {
     #[test]
     fn parallel_fixture_isolation_serializes_interacting_fixtures() {
         let _fixture = fixture_guard();
+        let (blocked_tx, blocked_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let waiter = thread::spawn(move || {
+            assert!(matches!(
+                FIXTURE_LOCK.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            blocked_tx.send(()).unwrap();
             let _waiter_fixture = fixture_guard();
             let _ = release_tx.send(());
         });
-        assert!(
-            release_rx
-                .recv_timeout(Duration::from_millis(50))
-                .is_err(),
-            "second fixture acquired process-wide seam state while the first was held"
-        );
+        blocked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter observed exclusion");
+        assert!(matches!(
+            release_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
         drop(_fixture);
+        // Other complete fixtures can be queued ahead of this waiter.
         release_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(60))
             .expect("second fixture did not proceed after the first released");
         waiter.join().expect("waiter fixture joined");
     }
@@ -5318,6 +5360,7 @@ fn main() {
         let report = registry
             .status_for_dispatch(dispatch)
             .expect("dispatch retained after confirmed acquisition panic");
+        assert_eq!(report.attempts, 1);
         assert_eq!(report.phase, CustodyPhase::Failed);
         assert!(report.last_error.is_some());
         assert!(handle_is_open(captured.process as HANDLE));
@@ -5329,6 +5372,7 @@ fn main() {
         let abandoned = registry
             .abandon(report.custody_id)
             .expect("abandon residual confirmed custody");
+        assert_eq!(abandoned.attempts, report.attempts);
         assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
         assert!(abandoned.resources_not_reclaimed);
         assert_eq!(test_seams::terminate_process_calls(), kills);
@@ -5366,12 +5410,14 @@ fn main() {
         let report = registry
             .status_for_dispatch(dispatch)
             .expect("dispatch retained after publication panic");
+        assert_eq!(report.attempts, 2);
         assert_eq!(report.phase, CustodyPhase::Failed);
         assert!(handle_is_open(captured.process as HANDLE));
         assert!(handle_is_open(captured.job as HANDLE));
         let abandoned = registry
             .abandon(report.custody_id)
             .expect("abandon residual published custody");
+        assert_eq!(abandoned.attempts, report.attempts);
         assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
         assert!(abandoned.resources_not_reclaimed);
     }
@@ -6556,6 +6602,161 @@ fn main() {
     }
 
     #[test]
+    fn missing_or_empty_published_lease_cannot_release_dispatch_without_proof() {
+        let _fixture = fixture_guard();
+        let registry = WindowsOwnershipRegistry::new();
+        for missing in [true, false] {
+            let dispatch = fresh_dispatch();
+            let pre = registry
+                .reserve_pre_creation(dispatch, ExecutionId(1), ExecControl::new())
+                .unwrap();
+            let id = pre.custody_id();
+            pre.reservation.mark_post_fork();
+            let observation = pre.lease.observe();
+            assert_eq!(observation.state, BackendObservedState::Residual);
+            assert!(!observation.leader_exit_known);
+            assert_eq!(observation.live_members, None);
+            let published = PublishedProcess {
+                lease: (!missing).then_some(pre.lease),
+                reservation: Some(pre.reservation),
+                deposit: Some(pre.deposit),
+            };
+            assert_eq!(published.settle(None, None), Some(id));
+            let report = wait_for_phase(&registry, dispatch, CustodyPhase::Failed);
+            assert!(!report.leader_exit_known);
+            assert_eq!(report.live_members, None);
+            assert_eq!(report.attempts, u32::from(!missing));
+            assert_eq!(registry.abandon(id).unwrap().attempts, report.attempts);
+        }
+    }
+
+    #[test]
+    fn cached_settlement_observation_never_starts_an_attempt() {
+        let _fixture = fixture_guard();
+        let registry = WindowsOwnershipRegistry::new();
+        let dispatch = fresh_dispatch();
+        let mut pre = registry
+            .reserve_pre_creation(dispatch, ExecutionId(1), ExecControl::new())
+            .unwrap();
+        pre.reservation.mark_post_fork();
+        pre.lease.process_proved = true;
+        pre.lease.leader_exit_known = true;
+        pre.lease.dispose_settled_handles().unwrap();
+        let cached = inline_cleanup(Some(&pre.reservation), &mut pre.lease);
+        assert_eq!(cached.disposition, BackendDisposition::Reclaimed);
+        assert_eq!(pre.lease.observe().state, BackendObservedState::Reclaimed);
+        pre.reservation.settle(pre.lease, None, None);
+        let report = registry.status_for_dispatch(dispatch).unwrap();
+        assert_eq!(report.phase, CustodyPhase::Reclaimed);
+        assert_eq!(report.attempts, 0);
+    }
+
+    fn settlement_spec(dispatch: DispatchId) -> WindowsProcessSpec {
+        make_spec(
+            ExecutionId(dispatch.0),
+            &helper_exe(),
+            &["exit".into(), "0".into()],
+            &temp_dir("settlement"),
+            &simple_env(),
+            Duration::from_secs(5),
+            test_child_stdio(),
+        )
+    }
+
+    #[test]
+    fn unassigned_leader_needs_independent_signal_and_exit_code() {
+        let _fixture = fixture_guard();
+        for live in [true, false] {
+            let registry = WindowsOwnershipRegistry::new();
+            let dispatch = fresh_dispatch();
+            test_seams::arm_assignment_failure(5);
+            test_seams::DENY_TERMINATE.store(live, Ordering::SeqCst);
+            test_seams::DENY_EXIT_CODE.store(!live, Ordering::SeqCst);
+            let run = execute_process(
+                &registry,
+                dispatch,
+                &mut settlement_spec(dispatch),
+                ExecControl::new(),
+            );
+            test_seams::DENY_TERMINATE.store(false, Ordering::SeqCst);
+            test_seams::DENY_EXIT_CODE.store(false, Ordering::SeqCst);
+            assert!(matches!(run.result.outcome, ExecOutcome::SpawnFailed(_)));
+            let CleanupStatus::Failed(failure) = run.result.cleanup else {
+                panic!("missing proof")
+            };
+            assert_eq!(failure.phase, CustodyPhase::Unresolved);
+            assert_eq!(failure.leader_exit_known, !live);
+            assert_eq!(failure.live_members, (!live).then_some(0));
+            assert_eq!(failure.attempts, 1);
+            assert!(run.result.custody_id.is_some());
+            let report = wait_for_phase(&registry, dispatch, CustodyPhase::Reclaimed);
+            assert!(report.attempts >= 2);
+        }
+    }
+
+    #[test]
+    fn lost_job_still_uses_unassigned_exact_leader_once() {
+        let _fixture = fixture_guard();
+        let registry = WindowsOwnershipRegistry::new();
+        let dispatch = fresh_dispatch();
+        test_seams::arm_capture_spawn();
+        test_seams::arm_cancel_at(test_seams::STAGE_AFTER_CREATION);
+        test_seams::arm_job_query_failure(ERROR_INVALID_HANDLE, usize::MAX);
+        let run = execute_process(
+            &registry,
+            dispatch,
+            &mut settlement_spec(dispatch),
+            ExecControl::new(),
+        );
+        let captured = test_seams::captured_spawn().unwrap();
+        assert_eq!(run.result.outcome, ExecOutcome::Cancelled);
+        let report = registry.status_for_dispatch(dispatch).unwrap();
+        assert_eq!(report.phase, CustodyPhase::OwnershipLost);
+        assert!(report.leader_exit_known);
+        assert_eq!(report.live_members, None);
+        assert!(wait_process_handle(captured.process as HANDLE, 0).unwrap());
+        assert_eq!(registry.abandon(report.custody_id).unwrap().attempts, 1);
+        assert_eq!(test_seams::terminate_process_calls(), 1);
+        assert_eq!(test_seams::terminate_job_calls(), 0);
+        assert_eq!(test_seams::QUERY_CALLS.load(Ordering::SeqCst), 1);
+        close_manual(captured.job as HANDLE); // simulated loss
+    }
+
+    #[test]
+    fn persistent_accounting_failure_paces_and_counts_authorized_final_attempt() {
+        let _fixture = fixture_guard();
+        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let dispatch = fresh_dispatch();
+        test_seams::arm_job_query_failure(5, usize::MAX);
+        let (rx, worker) = spawn_supervisor(
+            registry.clone(),
+            dispatch,
+            settlement_spec(dispatch),
+            ExecControl::new(),
+        );
+        let cleaning = wait_for_phase(&registry, dispatch, CustodyPhase::Cleaning);
+        assert_eq!(cleaning.attempts, 1);
+        assert!(cleaning.leader_exit_known);
+        let run = await_supervisor(rx, worker, Duration::from_secs(5));
+        assert_eq!(run.result.outcome, ExecOutcome::Exited(0));
+        let id = run.result.custody_id.unwrap();
+        let before = registry.status(id).unwrap().attempts;
+        let report = registry.abandon(id).unwrap();
+        assert_eq!(report.phase, CustodyPhase::Abandoned);
+        assert!(report.attempts > before);
+        let calls = test_seams::CLEANUP_CALLS.load(Ordering::SeqCst);
+        assert_eq!(report.attempts as usize, calls);
+        let polls = test_seams::QUERY_CALLS.load(Ordering::SeqCst);
+        let per_attempt =
+            TERMINATION_SETTLEMENT_BOUND.as_millis() / SUPERVISOR_POLL_SLICE.as_millis();
+        assert!(
+            polls <= calls * (per_attempt as usize + 2),
+            "{polls} polls for {calls} attempts"
+        );
+        assert_eq!(registry.abandon(id).unwrap().attempts, report.attempts);
+    }
+
+    #[test]
     fn genuine_ownership_loss_stops_job_operations_and_is_not_retargeted() {
         let _fixture = fixture_guard();
         reset_process_seams();
@@ -6666,6 +6867,7 @@ fn main() {
         let report = registry
             .status_for_dispatch(dispatch)
             .expect("dispatch lookup survives acquisition panic");
+        assert_eq!(report.attempts, 1);
         assert_eq!(report.phase, CustodyPhase::Reclaimed);
         let captured = wait_captured_spawn(Duration::from_secs(2));
         for raw in [
@@ -6770,6 +6972,12 @@ fn main() {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        let attempts = registry.status(custody_id).unwrap().attempts;
+        assert!(attempts >= 2);
+        assert_eq!(
+            attempts as usize,
+            test_seams::CLEANUP_CALLS.load(Ordering::SeqCst)
+        );
         let terminated_after_proof = test_seams::terminate_job_calls();
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(test_seams::terminate_job_calls(), terminated_after_proof);
@@ -6797,6 +7005,7 @@ fn main() {
         let run = run_supervisor(registry.clone(), dispatch, spec, ExecControl::new());
         assert_eq!(run.result.outcome, ExecOutcome::Exited(0));
         assert_eq!(run.result.cleanup, CleanupStatus::Complete);
+        assert_eq!(registry.status_for_dispatch(dispatch).unwrap().attempts, 1);
         assert_eq!(run.live_members, Some(0));
         let captured = wait_captured_spawn(Duration::from_secs(2));
         for raw in [
