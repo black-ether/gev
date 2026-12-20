@@ -882,6 +882,8 @@ fn close_handle_once(raw: HANDLE) -> Result<(), HandleCloseError> {
     if ok != 0 {
         #[cfg(test)]
         test_seams::note_closed_handle(raw);
+        #[cfg(test)]
+        tests::stability::closed(raw);
         Ok(())
     } else {
         // SAFETY: `GetLastError` has no preconditions and reads the calling
@@ -1434,6 +1436,8 @@ impl<'a> PrelaunchSetup<'a> {
                 stdout: Some(OwnedHandle::from_successful_output(writer)),
                 reader: Some(reader),
             });
+            #[cfg(test)]
+            tests::stability::opened(&[input, writer], "stdin");
             let io = self.stdio.as_mut().unwrap();
             let closed = close_optional_owned(&mut io.stdout);
             if closed != HandleCloseOutcome::Closed {
@@ -2574,6 +2578,7 @@ impl ArmedProcessOutputSlot {
         #[cfg(test)]
         {
             let lease = self.guard.lease.as_ref().expect("confirmed lease");
+            tests::stability::created(lease, self.outputs.dwProcessId);
             test_seams::maybe_capture_spawn(
                 self.outputs.dwProcessId,
                 lease.job_raw().map(|h| h as usize),
@@ -2859,6 +2864,7 @@ fn install_private_job(setup: &mut PrelaunchSetup<'_>) -> Result<(), String> {
     #[cfg(test)]
     {
         test_seams::note_handle_open(raw);
+        tests::stability::opened(&[raw], "job");
         test_seams::note_setup_job(raw);
         test_seams::maybe_protect_setup_job(raw);
     }
@@ -2961,6 +2967,8 @@ fn terminate_process_handle(handle: HANDLE) -> Result<(), u32> {
     }
     #[cfg(test)]
     test_seams::note_terminate_process_call();
+    #[cfg(test)]
+    tests::stability::stamp("terminate");
     // SAFETY: `handle` is the exact owned leader process handle, never a PID.
     let ok = unsafe { TerminateProcess(handle, CLEANUP_EXIT_CODE) };
     if ok != 0 {
@@ -2973,6 +2981,8 @@ fn terminate_process_handle(handle: HANDLE) -> Result<(), u32> {
 fn terminate_job_handle(job: HANDLE) -> Result<(), u32> {
     #[cfg(test)]
     test_seams::note_terminate_job_call();
+    #[cfg(test)]
+    tests::stability::stamp("terminate");
     // SAFETY: `job` is the exact owned private Job Object handle.
     let ok = unsafe { TerminateJobObject(job, CLEANUP_EXIT_CODE) };
     if ok != 0 {
@@ -3664,6 +3674,8 @@ fn supervise_published_process(
         #[cfg(test)]
         test_seams::maybe_block_before_final_pre_resume();
         #[cfg(test)]
+        tests::stability::assigned(lease);
+        #[cfg(test)]
         test_seams::maybe_cancel_at(test_seams::STAGE_BEFORE_FINAL_PRE_RESUME, control);
         if control.is_cancelled() {
             cause = Some(TerminalCause::Cancelled);
@@ -3722,6 +3734,8 @@ fn supervise_published_process(
         cause = Some(supervise_running_leader(lease, control, deadline, capture));
     }
     let cause = cause.expect("supervision always establishes a terminal cause");
+    #[cfg(test)]
+    tests::stability::stamp("decision");
     let attempt = inline_capture_cleanup(published.reservation.as_ref(), lease, Some(capture));
     SupervisionOutcome {
         outcome: cause.into_outcome(),
@@ -3851,6 +3865,8 @@ pub(crate) fn execute_with_output(
         }
     };
 
+    #[cfg(test)]
+    tests::stability::deadline(started, deadline);
     let application_wide = match validate_absolute_path(application) {
         Ok(wide) => wide,
         Err(reason) => {
@@ -4151,6 +4167,7 @@ pub(crate) fn execute_with_output(
 mod tests {
     mod joint;
     mod registered;
+    pub(super) mod stability;
 
     use super::super::CustodyPhase;
     use super::*;

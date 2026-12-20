@@ -192,3 +192,69 @@ fn facade_loss_pending_io_and_terminal_hook_panic() {
     reader.dispose();
     assert!(!reader.residual());
 }
+
+#[test]
+fn active_shutdown_cancels_before_resume_without_releasing_ownership() {
+    let _fixture = fixture_guard();
+    let registry = Arc::new(WindowsOwnershipRegistry::with_capacity(1));
+    let dispatch = fresh_dispatch();
+    let spec = native_spec(dispatch, &["silent", "30000"], &temp_dir("active-shutdown"));
+    test_seams::arm_pre_resume_barrier();
+    let (rx, handle) = spawn_supervisor(registry.clone(), dispatch, spec, ExecControl::new());
+    wait_pre_resume_barrier_entered();
+    let shutdown = registry.shutdown(Duration::ZERO);
+    let rows = registry.resources();
+    test_seams::release_pre_resume_barrier();
+    let result = await_supervisor(rx, handle, Duration::from_secs(5));
+    assert!(matches!(shutdown, ShutdownOutcome::Outstanding(ref entries)
+        if entries.len() == 1 && entries[0].dispatch_id == dispatch));
+    assert!(rows[0].charged && rows[0].owner == ResourceState::Active);
+    assert_eq!(result.result.outcome, ExecOutcome::Cancelled);
+    assert_eq!(result.resume_state, ResumeState::NotAttempted);
+    assert_eq!(result.result.cleanup, CleanupStatus::Complete);
+    assert!(matches!(
+        registry.shutdown(Duration::ZERO),
+        ShutdownOutcome::Drained
+    ));
+    assert!(registry
+        .reserve_pre_creation(fresh_dispatch(), ExecutionId(2), ExecControl::new())
+        .is_err());
+}
+
+#[test]
+fn unknown_creation_with_known_setup_keeps_both_facts_after_abandonment() {
+    let _fixture = fixture_guard();
+    let registry = WindowsOwnershipRegistry::with_capacity(1);
+    let dispatch = fresh_dispatch();
+    let pre = registry
+        .reserve_pre_creation(dispatch, ExecutionId(1), ExecControl::new())
+        .unwrap();
+    let id = pre.custody_id();
+    let job = create_private_job().unwrap();
+    let raw = job.raw().unwrap();
+    protect_handle(raw, true);
+    let armed = pre.arm_process_output_slot_with_setup(job, test_child_stdio());
+    let err = catch_unwind(AssertUnwindSafe(|| {
+        let _ = armed.acquire_process(|_| panic!("unknown acquisition with setup"));
+    }))
+    .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<&str>(),
+        Some(&"unknown acquisition with setup")
+    );
+    let row = &registry.resources()[0];
+    assert!(row.charged && row.acquisition_unknown);
+    assert_eq!(row.owner, ResourceState::Quarantined);
+    assert_eq!(row.report.dispatch_id, dispatch);
+    assert!(handle_is_open(raw));
+    protect_handle(raw, false);
+    assert!(registry.abandon(id).unwrap().resources_not_reclaimed);
+    assert!(test_seams::handle_was_closed(raw));
+    let row = &registry.resources()[0];
+    assert!(row.charged && row.acquisition_unknown);
+    assert_eq!(row.owner, ResourceState::UnknownAcquisition);
+    assert!(matches!(
+        registry.shutdown(Duration::ZERO),
+        ShutdownOutcome::Outstanding(_)
+    ));
+}

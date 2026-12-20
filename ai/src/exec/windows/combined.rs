@@ -132,6 +132,8 @@ pub(super) fn supervise_running_leader(
                 },
                 |bytes| capture.push(bytes),
             );
+            #[cfg(test)]
+            tests::stability::control(control, reader);
             if let Some(winner) = winner {
                 return terminal(lease, process, winner);
             }
@@ -197,6 +199,8 @@ pub(super) fn finish_reader(
         return;
     };
     if let Some(capture) = capture {
+        #[cfg(test)]
+        tests::stability::stamp("drain");
         reader.drain_owned(outer, |bytes| capture.push(bytes));
     }
     if !reader.io_settled() {
@@ -204,6 +208,10 @@ pub(super) fn finish_reader(
             .reap_cutoff
             .get_or_insert_with(|| outer.min(Instant::now() + reader::REAP_BOUND));
         reader.cancel_and_reap(until);
+    }
+    #[cfg(test)]
+    if reader.io_settled() {
+        tests::stability::stamp("completion");
     }
     reader.dispose();
     let reason = if !reader.io_settled() {

@@ -102,6 +102,8 @@ fn install(
     *slot = Some(OwnedHandle::from_successful_output(raw));
     #[cfg(test)]
     super::test_seams::note_handle_open(raw);
+    #[cfg(test)]
+    super::tests::stability::opened(&[raw], "reader");
     Ok(())
 }
 
@@ -223,8 +225,17 @@ struct Storage {
 // is no Sync implementation, shared consumer, or thread-affine resource.
 unsafe impl Send for Storage {}
 
+#[cfg(test)]
+impl Drop for Storage {
+    fn drop(&mut self) {
+        super::tests::stability::allocation(-1);
+    }
+}
+
 impl Storage {
     fn new() -> Self {
+        #[cfg(test)]
+        super::tests::stability::allocation(1);
         let allocation = Box::pin(KernelStorage {
             operation: UnsafeCell::new(OVERLAPPED::default()),
             bytes: UnsafeCell::new([0; CHUNK]),
@@ -573,6 +584,8 @@ impl Reader {
             }
         };
         #[cfg(test)]
+        super::tests::stability::operation(1);
+        #[cfg(test)]
         self.faults.hook("after issue");
     }
 
@@ -641,6 +654,8 @@ impl Reader {
             return;
         };
         self.phase = Phase::Idle;
+        #[cfg(test)]
+        super::tests::stability::operation(-1);
         let evidence = &mut self.evidence;
         if cutoff.into().is_some_and(|end| Instant::now() >= end) {
             evidence.stop.get_or_insert(Stop::Deadline);

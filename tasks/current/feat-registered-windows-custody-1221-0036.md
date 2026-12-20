@@ -74,6 +74,18 @@ hook can separately report unresolved I/O and keep the whole lease. Both appear 
 resource snapshots and ShutdownOutcome::Outstanding. outstanding() stays the H1
 barrier view. No host API or Unix adapter changed.
 
+B SHA 0d38337cca979cb827c5aaed7e66f5d7d35d8d9a.
+
+C. tests/stability.rs exercises 64 measured runs with ToolHelp, exact leader and job
+witnesses, observed handle and read balances and warmed comparisons. The first
+cold comparison was 116→129 handles. Independent warmup isolated a real 128→129
+post-drop mismatch. Releasing the anchored worker join handle restored 128/5.
+The pre-creation deposit regression also failed before rollback was restricted
+to empty Running entries. One overlapping Windows relink hit LNK1104 while
+the probe executable was running. Sequential retry reproduced the regression
+and all 24 custody tests passed after correction. On resumption the last probe had
+passed, no commands were running and both checkpoints and native edits were intact.
+
 ## Original prompt
 
 ```text
@@ -608,3 +620,7 @@ No new dependencies without concrete justification.
 
 Stop after completing and verifying SE2b.1e.
 ```
+
+## Follow-up
+
+Got interrupted due to usage—check if your last commands affect anything and then continue.

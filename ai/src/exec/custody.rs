@@ -74,7 +74,8 @@
 //!   released barrier, rewrite terminal evidence, trigger duplicate
 //!   disposal, or destroy/drop the actual lease. It retains the lease in
 //!   an internal non-dropping terminal-retention sink with the original
-//!   panic text.
+//!   panic text. Recorded abandonment can also retain an unresolved
+//!   allocation explicitly through abandoned_residual.
 //! - Terminal hooks must not unwind while holding freed memory in a way
 //!   that becomes invalid to merely retain; they must perform any
 //!   handle/memory release through unwind-safe ownership and must leave
@@ -304,8 +305,8 @@ impl BackendObservation {
 /// the core keeps continuous ownership across every protected call, so a
 /// panicking hook cannot consume or drop the actual lease. The core
 /// catches every hook panic and retains the same lease without invoking
-/// that failing hook again. Terminal hooks must leave the lease safe to
-/// drop on success and must remain safe for leases whose destructor was
+/// that failing hook again. Unless the backend reports abandoned residuals,
+/// terminal success permits drop. Hooks must be safe for leases whose destructor was
 /// never disarmed or was only partially disarmed.
 pub(crate) trait CustodyBackend: Send + Sync + 'static {
     /// The actual residual resource ownership for one dispatch. It may
@@ -345,8 +346,8 @@ pub(crate) trait CustodyBackend: Send + Sync + 'static {
     /// Separate disposal after a recorded `Abandoned` transition. Must
     /// not run a hidden cleanup attempt or untracked reclamation thread,
     /// and must be safe even if prior disarm never completed. On success
-    /// it must leave `lease` safe to drop; a panic is caught and the
-    /// lease is retained without duplicate disposal.
+    /// it must leave `lease` safe to drop or report abandoned residuals.
+    /// A panic retains the lease without duplicate disposal.
     fn dispose_abandoned(&self, lease: &mut Self::Lease);
 
     /// A backend that can leave unsafe-to-free resources after recorded
@@ -481,7 +482,9 @@ pub(crate) struct ResourceStatus {
     pub report: CustodyReport,
     pub owner: ResourceState,
     pub charged: bool,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub report_evicted: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub acquisition_unknown: bool,
 }
 
@@ -492,11 +495,16 @@ struct EntryShared {
 
 impl EntryState {
     fn charged(&self) -> bool {
-        !self.phase.releases_barrier() || self.owner != ResourceState::Disposed
+        !self.phase.releases_barrier()
+            || self.acquisition_unknown
+            || self.owner != ResourceState::Disposed
     }
 
     fn resources(&self, id: CustodyId) -> ResourceStatus {
         let owner = match self.owner {
+            ResourceState::Disposed if self.acquisition_unknown => {
+                ResourceState::UnknownAcquisition
+            }
             ResourceState::Active | ResourceState::Reclaimer if self.phase.is_terminal() => {
                 ResourceState::Disposing
             }
@@ -939,7 +947,20 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if tx_slot.is_some() {
-            return Ok(());
+            let join = self
+                .inner
+                .reclaimer_join
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !join
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+            {
+                return Ok(());
+            }
+            // An interrupted worker has quarantined its deliveries. Start
+            // a replacement for future reservations, never replay old work.
+            *tx_slot = None;
         }
         // Account for the worker before it can escape fixture ownership, and
         // roll the accounting back on startup/spawn failure. The guard lives
@@ -1078,7 +1099,7 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
         })
     }
 
-    /// Status of one entry, if the registry holds it.
+    /// Ordinary execution report, until holder-authorized eviction.
     pub fn status(&self, id: CustodyId) -> Option<CustodyReport> {
         let shared = self.map_lock().entries.get(&id).cloned()?;
         let s = shared.lock();
@@ -1116,7 +1137,7 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
         self.inner.capacity
     }
 
-    /// Status lookup by the globally unique dispatch identity.
+    /// A charged dispatch stays discoverable even after report eviction.
     pub fn status_for_dispatch(&self, dispatch_id: DispatchId) -> Option<CustodyReport> {
         let (id, shared) = {
             let map = self.map_lock();
@@ -1488,11 +1509,32 @@ impl<B: CustodyBackend> CustodyReservation<B> {
         s.leader_exit_known |= leader_exit_known;
     }
 
+    fn rollback_if_empty(&self) {
+        // A setup owner may already have deposited during unwind, before
+        // process creation was even armed. Respect that publication.
+        let mut map = self.registry.map_lock();
+        let empty = {
+            let s = self.shared.lock();
+            s.phase == CustodyPhase::Running && s.owner == ResourceState::Active
+        };
+        if empty {
+            map.remove(self.id);
+        }
+    }
+
     /// No resource was created: release the entry without any custody
     /// history.
     pub fn cancel_no_spawn(self) {
         self.settled.set(true);
-        self.registry.map_lock().remove(self.id);
+        self.rollback_if_empty();
+    }
+
+    /// Keep uncertainty independent of any known setup residual.
+    #[cfg(windows)]
+    pub(crate) fn note_unknown_acquisition(&self) {
+        let mut s = self.shared.lock();
+        s.acquisition_unknown = true;
+        s.last_error = Some("process acquisition outcome unknown during unwind".to_owned());
     }
 
     /// Publish a terminal `Failed` without a lease after an unwind that
@@ -1503,13 +1545,6 @@ impl<B: CustodyBackend> CustodyReservation<B> {
     /// dispatch lookup are retained; no lease is invented or closed, and
     /// explicit recorded abandonment remains the only path that releases
     /// the barrier.
-    #[cfg(windows)]
-    pub(crate) fn note_unknown_acquisition(&self) {
-        let mut s = self.shared.lock();
-        s.acquisition_unknown = true;
-        s.last_error = Some("process acquisition outcome unknown during unwind".to_owned());
-    }
-
     #[cfg(windows)]
     pub(crate) fn fail_unwound_without_lease(self, error: &str) {
         self.settled.set(true);
@@ -1850,7 +1885,7 @@ impl<B: CustodyBackend> Drop for CustodyReservation<B> {
         }
         if !self.post_fork.get() {
             // An unsettled pre-resource reservation releases its entry.
-            self.registry.map_lock().remove(self.id);
+            self.rollback_if_empty();
             return;
         }
         // Post-fork: never remove an entry that may name a live child.
@@ -2132,6 +2167,12 @@ fn reclaimer_main<B: CustodyBackend>(
             // exit or sees the vacant sender and starts a new worker.
             let mut tx = core.reclaimer_tx.lock().unwrap_or_else(|e| e.into_inner());
             if Arc::strong_count(&core) == 2 {
+                // The process anchor survives this worker. Release its
+                // native thread handle before exposing a vacant sender.
+                core.reclaimer_join
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
                 *tx = None;
                 break 'run;
             }
@@ -4035,6 +4076,37 @@ mod tests {
             registry.shutdown(Duration::from_millis(20)),
             ShutdownOutcome::Drained
         ));
+    }
+
+    #[test]
+    fn pre_creation_deposit_prevents_empty_reservation_rollback() {
+        for explicit in [true, false] {
+            let backend = FakeBackend::new();
+            let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 1);
+            let reservation = reserve(&registry, 1);
+            let id = reservation.id();
+            let lease = backend.new_residual_lease();
+            let original = lease.id();
+            reservation.deposit_handle().on_owned_drop(lease);
+            if explicit {
+                reservation.cancel_no_spawn();
+            } else {
+                drop(reservation);
+            }
+            assert_eq!(
+                registry
+                    .status_for_dispatch(DispatchId(1))
+                    .unwrap()
+                    .custody_id,
+                id
+            );
+            assert_eq!(quarantine_lease_ids(&registry), vec![original]);
+            assert!(registry
+                .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+                .is_err());
+            assert_eq!(registry.abandon(id).unwrap().attempts, 0);
+            assert_eq!(backend.disposed_abandoned(), vec![original]);
+        }
     }
 
     #[test]
