@@ -325,6 +325,10 @@ impl ReaderLease {
         &mut self,
         reservation: &super::CustodyReservation<super::WindowsBackend>,
     ) {
+        debug_assert!(
+            self.1.is_none(),
+            "ReaderLease deposit link attached more than once"
+        );
         self.1 = Some(reservation.deposit_handle());
     }
 

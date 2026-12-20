@@ -1413,7 +1413,8 @@ impl<'a> PrelaunchSetup<'a> {
     /// even interrupted closure has a prearranged residual owner.
     fn prepare_stdio(&mut self) -> Result<(), String> {
         let reservation = &self.admission.as_ref().expect("admitted setup").reservation;
-        if self.stdio.is_none() {
+        let created_stdio = self.stdio.is_none();
+        if created_stdio {
             let reader = ReaderLease::registered(reservation);
             let mut input = ptr::null_mut();
             let mut writer = ptr::null_mut();
@@ -1446,8 +1447,10 @@ impl<'a> PrelaunchSetup<'a> {
         }
         let stdio = self.stdio.as_mut().unwrap();
         #[cfg(test)]
-        if let Some(reader) = &mut stdio.reader {
-            reader.attach(reservation);
+        if !created_stdio {
+            if let Some(reader) = &mut stdio.reader {
+                reader.attach(reservation);
+            }
         }
         stdio.prepare_output()
     }
@@ -2135,6 +2138,12 @@ impl WindowsOwnershipRegistry {
         self.registry.abandon(id)
     }
 
+    /// Bounded process-terminal shutdown for the process-lifetime
+    /// Windows registry. Admission closes permanently for the whole
+    /// process, so this is never per-session teardown and a recreated
+    /// facade shares the closed registry. Hosts must surface retained
+    /// rows through `resources()`: acknowledgement and `outstanding()`
+    /// deliberately hide barrier-released retained ownership.
     pub(crate) fn shutdown(&self, deadline: Duration) -> ShutdownOutcome {
         self.registry.shutdown(deadline)
     }
