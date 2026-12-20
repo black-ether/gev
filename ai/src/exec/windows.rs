@@ -1,11 +1,14 @@
 #![allow(dead_code)]
-//! Native Windows resource-ownership foundation (SE2b.1a).
+//! Native Windows resource ownership and process supervision (SE2b.1a/1b).
 //!
-//! This module is the ownership layer for the later Windows supervision,
-//! overlapped-reader and custody-integration slices. It intentionally does
-//! not call `CreateProcessW`, create Job Objects, open named pipes or issue
-//! overlapped I/O yet. Its only job is to make ownership of native handles
-//! and pre-creation dispatch custody exact and non-destructive.
+//! This module owns native Windows handle primitives, the durable
+//! pre-creation custody boundary, suspended `CreateProcessW` containment in a
+//! private kill-on-close Job Object, assignment/resume state separation,
+//! cancellation/deadline supervision, and process/job termination proof.
+//! Named pipes, the overlapped output reader, combined process/reader
+//! supervision, shell argument encoding and host enablement remain later
+//! slices; this module intentionally has no named-pipe or overlapped-reader
+//! implementation.
 //!
 //! # Ownership types
 //!
@@ -17,14 +20,14 @@
 //!   triggering hidden destructive cleanup during unwinding.
 //! - [`SettlementHandle`] is deliberately distinct from an ordinary
 //!   disposable handle. It wraps a handle whose owner requires confirmed
-//!   settlement before release (a process or job handle in the later
-//!   supervision slices). It has no ordinary close operation; only the
-//!   backend terminal paths can close it after reclamation, ownership loss or
-//!   a recorded abandonment.
+//!   settlement before release (a process or job handle). It has no ordinary
+//!   close operation; only the backend terminal paths can close it after
+//!   reclamation, ownership loss or a recorded abandonment.
 //! - [`WindowsLease`] is the residual resource ownership carried by the
-//!   accepted [`super::custody::CustodyBackend`] contract. It owns the
-//!   settlement-required process handle and the ordinary disposable thread
-//!   handle from a successful creation. Its destructor performs no cleanup.
+//!   accepted [`super::custody::CustodyBackend`] contract. It owns the private
+//!   Job Object, settlement-required process handle, disposable thread handle,
+//!   temporary child standard-handle parent copies and the assignment, resume
+//!   and settlement state. Its destructor performs no cleanup.
 //!
 //! # Pre-creation ownership
 //!
@@ -51,30 +54,52 @@
 //! - **Confirmed failure**: explicit failure rolls the reservation back as
 //!   no-spawn and ignores undefined outputs completely.
 //! - **Confirmed success**: the actual process/thread handles are recorded in
-//!   the lease immediately and any subsequent unwind deposits that actual
-//!   lease into registry quarantine without closing handles or running hidden
-//!   cleanup.
+//!   the lease immediately. An unwind before publication runs the unified
+//!   bounded process cleanup while the child is still suspended and
+//!   unassigned; confirmed settlement is released through the reservation and
+//!   an unconfirmed lease is deposited into registry quarantine.
 //! - **Published ownership**: [`PublishedProcess`] unwinds through its
-//!   deposit guard into the same accountable quarantine path.
+//!   deposit guard into the same accountable quarantine path unless the
+//!   surrounding supervisor catches the unwind for emergency cleanup.
 //!
-//! The `WindowsBackend::attempt` implementation in this slice makes no
-//! cleanup claim: it quarantines residual ownership with a truthful error.
-//! Real Job Object/process cleanup proof belongs to SE2b.1b, the reader to
-//! SE2b.1c, combined supervision to SE2b.1d and custody/resource stability to
+//! [`WindowsBackend::attempt`] runs the same bounded process/job termination
+//! and settlement proof as the supervisor. The reader is SE2b.1c work,
+//! combined supervision is SE2b.1d and full custody/resource stability is
 //! SE2b.1e.
 
-use std::time::Duration;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, GetHandleInformation, GetLastError, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_INVALID_HANDLE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_FAILED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows_sys::Win32::System::Threading::PROCESS_INFORMATION;
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+};
 
 use super::custody::{
     BackendAttempt, BackendDisposition, BackendObservation, BackendObservedState, CustodyBackend,
     CustodyDeposit, CustodyRegistry, CustodyReservation,
 };
-use super::{CustodyId, CustodyReport, DispatchId, ExecControl, ExecutionId, ShutdownOutcome};
+use super::{
+    CleanupFailure, CleanupStatus, CustodyId, CustodyPhase, CustodyReport, DispatchId, ExecControl,
+    ExecOutcome, ExecResult, ExecutionId, OutputExcerpt, ShutdownOutcome,
+};
 
 /// Which failure sentinel an acquisition API uses for its raw handle result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,18 +131,53 @@ pub(crate) struct HandleCloseError {
     pub code: u32,
 }
 
-/// Test-only deterministic seams for ownership transitions and close counts.
+/// Test-only deterministic seams for ownership transitions, close counts and
+/// rare native supervision failure paths. Inert in production builds.
 #[cfg(test)]
 pub(crate) mod test_seams {
     use std::cell::Cell;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    pub(crate) const STAGE_AFTER_CREATION: u8 = 1;
+    pub(crate) const STAGE_AFTER_ASSIGNMENT: u8 = 2;
+    pub(crate) const STAGE_BEFORE_FINAL_PRE_RESUME: u8 = 3;
 
     static PANIC_BEFORE_ACQUISITION: AtomicBool = AtomicBool::new(false);
     static PANIC_AFTER_ACQUISITION_SUCCESS: AtomicBool = AtomicBool::new(false);
     static PANIC_AFTER_PUBLICATION: AtomicBool = AtomicBool::new(false);
+    static CAPTURE_SPAWN_ARMED: AtomicBool = AtomicBool::new(false);
+    static CANCEL_STAGE: AtomicU64 = AtomicU64::new(0);
+    static PRE_RESUME_BARRIER_ARMED: AtomicBool = AtomicBool::new(false);
+    static PRE_RESUME_BARRIER_ENTERED: AtomicBool = AtomicBool::new(false);
+    static PRE_RESUME_BARRIER_RELEASED: AtomicBool = AtomicBool::new(false);
+    static FORCE_ASSIGNMENT_UNKNOWN: AtomicBool = AtomicBool::new(false);
+    static CHILD_HANDLES_CLOSED: AtomicBool = AtomicBool::new(false);
+    static FORCED_ASSIGNMENT_FAILURE: Mutex<Option<u32>> = Mutex::new(None);
+    static FORCED_RESUME: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+    static JOB_QUERY_FAILURE: Mutex<Option<(u32, usize)>> = Mutex::new(None);
+    static CAPTURED_SPAWN: Mutex<Option<CapturedSpawn>> = Mutex::new(None);
+
+    static ASSIGN_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static RESUME_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static TERMINATE_JOB_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static TERMINATE_PROCESS_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static GLOBAL_CLOSE_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 
     thread_local! {
         static CLOSE_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Handles captured immediately after confirmed acquisition ownership was
+    /// recorded, for test-only observation of non-inheritance and disposal.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct CapturedSpawn {
+        pub(crate) process_id: u32,
+        pub(crate) job: usize,
+        pub(crate) process: usize,
+        pub(crate) thread: usize,
+        pub(crate) child_stdin: usize,
+        pub(crate) child_stdout: usize,
     }
 
     pub(crate) fn arm_panic_before_acquisition() {
@@ -161,16 +221,201 @@ pub(crate) mod test_seams {
         }
     }
 
+    pub(crate) fn arm_capture_spawn() {
+        CAPTURE_SPAWN_ARMED.store(true, Ordering::SeqCst);
+        *CAPTURED_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(crate) fn maybe_capture_spawn(
+        process_id: u32,
+        job: Option<usize>,
+        process: Option<usize>,
+        thread: Option<usize>,
+        child_stdin: Option<usize>,
+        child_stdout: Option<usize>,
+    ) {
+        if CAPTURE_SPAWN_ARMED.swap(false, Ordering::SeqCst) {
+            *CAPTURED_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(CapturedSpawn {
+                process_id,
+                job: job.unwrap_or(0),
+                process: process.unwrap_or(0),
+                thread: thread.unwrap_or(0),
+                child_stdin: child_stdin.unwrap_or(0),
+                child_stdout: child_stdout.unwrap_or(0),
+            });
+        }
+    }
+
+    pub(crate) fn captured_spawn() -> Option<CapturedSpawn> {
+        *CAPTURED_SPAWN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn arm_cancel_at(stage: u8) {
+        CANCEL_STAGE.store(stage as u64, Ordering::SeqCst);
+    }
+
+    pub(crate) fn arm_pre_resume_barrier() {
+        PRE_RESUME_BARRIER_ENTERED.store(false, Ordering::SeqCst);
+        PRE_RESUME_BARRIER_RELEASED.store(false, Ordering::SeqCst);
+        PRE_RESUME_BARRIER_ARMED.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn release_pre_resume_barrier() {
+        PRE_RESUME_BARRIER_RELEASED.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn reset_pre_resume_barrier() {
+        PRE_RESUME_BARRIER_ARMED.store(false, Ordering::SeqCst);
+        PRE_RESUME_BARRIER_RELEASED.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn maybe_block_before_final_pre_resume() {
+        if PRE_RESUME_BARRIER_ARMED.swap(false, Ordering::SeqCst) {
+            PRE_RESUME_BARRIER_ENTERED.store(true, Ordering::SeqCst);
+            while !PRE_RESUME_BARRIER_RELEASED.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+
+    pub(crate) fn pre_resume_barrier_entered() -> bool {
+        PRE_RESUME_BARRIER_ENTERED.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn maybe_cancel_at(stage: u8, control: &super::ExecControl) {
+        if CANCEL_STAGE
+            .compare_exchange(stage as u64, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            control.cancel();
+        }
+    }
+
+    pub(crate) fn note_child_handles_closed() {
+        CHILD_HANDLES_CLOSED.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn child_handles_closed() -> bool {
+        CHILD_HANDLES_CLOSED.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn arm_assignment_unknown() {
+        FORCE_ASSIGNMENT_UNKNOWN.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn take_assignment_unknown() -> bool {
+        FORCE_ASSIGNMENT_UNKNOWN.swap(false, Ordering::SeqCst)
+    }
+
+    pub(crate) fn arm_assignment_failure(error: u32) {
+        *FORCED_ASSIGNMENT_FAILURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(error);
+    }
+
+    pub(crate) fn take_assignment_failure() -> Option<u32> {
+        FORCED_ASSIGNMENT_FAILURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    pub(crate) fn arm_forced_resume(result: u32, last_error: u32) {
+        *FORCED_RESUME.lock().unwrap_or_else(|e| e.into_inner()) = Some((result, last_error));
+    }
+
+    pub(crate) fn take_forced_resume() -> Option<(u32, u32)> {
+        FORCED_RESUME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    pub(crate) fn arm_job_query_failure(error: u32, calls: usize) {
+        *JOB_QUERY_FAILURE.lock().unwrap_or_else(|e| e.into_inner()) = Some((error, calls));
+    }
+
+    pub(crate) fn clear_job_query_failure() {
+        *JOB_QUERY_FAILURE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(crate) fn take_job_query_failure() -> Option<u32> {
+        let mut guard = JOB_QUERY_FAILURE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((error, remaining)) = guard.as_mut() else {
+            return None;
+        };
+        let error = *error;
+        if *remaining == usize::MAX {
+            return Some(error);
+        }
+        if *remaining == 0 {
+            *guard = None;
+            return None;
+        }
+        *remaining -= 1;
+        if *remaining == 0 {
+            *guard = None;
+        }
+        Some(error)
+    }
+
+    pub(crate) fn note_assign_call() {
+        ASSIGN_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn note_resume_call() {
+        RESUME_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn note_terminate_job_call() {
+        TERMINATE_JOB_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn note_terminate_process_call() {
+        TERMINATE_PROCESS_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn assign_calls() -> usize {
+        ASSIGN_CALLS.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn resume_calls() -> usize {
+        RESUME_CALLS.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn terminate_job_calls() -> usize {
+        TERMINATE_JOB_CALLS.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn terminate_process_calls() -> usize {
+        TERMINATE_PROCESS_CALLS.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn note_close_attempt() {
         CLOSE_ATTEMPTS.with(|count| count.set(count.get() + 1));
+        GLOBAL_CLOSE_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
     }
 
     pub(crate) fn close_attempts() -> usize {
         CLOSE_ATTEMPTS.with(|count| count.get())
     }
 
+    pub(crate) fn global_close_attempts() -> usize {
+        GLOBAL_CLOSE_ATTEMPTS.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn reset_close_attempts() {
         CLOSE_ATTEMPTS.with(|count| count.set(0));
+        GLOBAL_CLOSE_ATTEMPTS.store(0, Ordering::SeqCst);
+    }
+
+    pub(crate) fn reset_operation_counters() {
+        ASSIGN_CALLS.store(0, Ordering::SeqCst);
+        RESUME_CALLS.store(0, Ordering::SeqCst);
+        TERMINATE_JOB_CALLS.store(0, Ordering::SeqCst);
+        TERMINATE_PROCESS_CALLS.store(0, Ordering::SeqCst);
+        GLOBAL_CLOSE_ATTEMPTS.store(0, Ordering::SeqCst);
+        CHILD_HANDLES_CLOSED.store(false, Ordering::SeqCst);
     }
 }
 
@@ -231,20 +476,14 @@ impl OwnedHandle {
                 HandleFailureSentinel::Null => {
                     HandleAcquireError::FailureSentinel(HandleFailureSentinel::Null)
                 }
-                HandleFailureSentinel::InvalidHandleValue => {
-                    HandleAcquireError::UnexpectedNull
-                }
+                HandleFailureSentinel::InvalidHandleValue => HandleAcquireError::UnexpectedNull,
             });
         }
         if raw == INVALID_HANDLE_VALUE {
             return Err(match sentinel {
-                HandleFailureSentinel::Null => {
-                    HandleAcquireError::UnexpectedInvalidHandleValue
-                }
+                HandleFailureSentinel::Null => HandleAcquireError::UnexpectedInvalidHandleValue,
                 HandleFailureSentinel::InvalidHandleValue => {
-                    HandleAcquireError::FailureSentinel(
-                        HandleFailureSentinel::InvalidHandleValue,
-                    )
+                    HandleAcquireError::FailureSentinel(HandleFailureSentinel::InvalidHandleValue)
                 }
             });
         }
@@ -284,6 +523,13 @@ impl OwnedHandle {
         let _ = self.try_close_in_place()?;
         Ok(())
     }
+
+    /// Drop a handle value that is genuinely known to be lost or stale
+    /// without issuing `CloseHandle`, preventing a stale numeric close from
+    /// targeting an unrelated recycled handle slot.
+    fn forget_without_close(&mut self) {
+        let _ = self.raw.take();
+    }
 }
 
 /// A handle whose resource requires confirmed settlement before release.
@@ -300,7 +546,6 @@ impl SettlementHandle {
         OwnedHandle::from_successful_output(raw).into_settlement()
     }
 
-    #[cfg(test)]
     fn from_owned_handle(handle: OwnedHandle) -> SettlementHandle {
         handle.into_settlement()
     }
@@ -312,7 +557,18 @@ impl SettlementHandle {
     fn close_after_terminal_transition(&mut self) -> Result<bool, HandleCloseError> {
         self.handle.try_close_in_place()
     }
+
+    fn forget_without_close(&mut self) {
+        self.handle.forget_without_close();
+    }
 }
+
+/// Maximum supervision wait between cancellation, deadline and leader-state
+/// observations (10 ms).
+pub(crate) const SUPERVISOR_POLL_SLICE: Duration = Duration::from_millis(10);
+/// Bounded process/job termination settlement budget (500 ms).
+pub(crate) const TERMINATION_SETTLEMENT_BOUND: Duration = Duration::from_millis(500);
+const CLEANUP_EXIT_CODE: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TerminalTransition {
@@ -321,22 +577,185 @@ enum TerminalTransition {
     Abandoned,
 }
 
+/// Job assignment state, independent from the resume state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AssignmentState {
+    /// Assignment was reliably never attempted; a private job has no members.
+    NotAttempted,
+    /// Assignment was entered but no confirmed outcome was recorded.
+    AttemptedUnknown,
+    /// Assignment was confirmed by a successful `AssignProcessToJobObject`.
+    Confirmed,
+    /// Assignment explicitly failed and was never retried.
+    Failed,
+}
+
+/// Thread resume state, independent from assignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResumeState {
+    NotAttempted,
+    /// Entered before `ResumeThread`; an interrupted call remains ambiguous.
+    EnteredAmbiguous,
+    /// `ResumeThread` returned 1: the process may have run immediately.
+    Released,
+    /// `ResumeThread` returned 0: already unsuspended, history uncertain.
+    AlreadyUnsuspended,
+    /// `ResumeThread` returned 2..=DWORD_MAX-1: still suspended at that
+    /// instant, unexpected interference makes the history uncertain.
+    StillSuspended(u32),
+    /// `ResumeThread` returned DWORD_MAX with this saved error; the outcome
+    /// says nothing conclusive about current liveness.
+    Failed(u32),
+}
+
+/// Return-value classification from the reviewed `ResumeThread` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResumeThreadClass {
+    Released,
+    AlreadyUnsuspended,
+    StillSuspended(u32),
+    CallFailed(u32),
+}
+
+pub(crate) fn classify_resume_thread(return_value: u32, last_error: u32) -> ResumeThreadClass {
+    match return_value {
+        0 => ResumeThreadClass::AlreadyUnsuspended,
+        1 => ResumeThreadClass::Released,
+        u32::MAX => ResumeThreadClass::CallFailed(last_error),
+        other => ResumeThreadClass::StillSuspended(other),
+    }
+}
+
+/// Explicit test-only standard handles for one child. Exactly two distinct
+/// handles are marked inheritable: child stdin read and the common
+/// stdout/stderr write. There is no shell transport or named-pipe code here.
+pub(crate) struct WindowsChildStdio {
+    stdin: OwnedHandle,
+    stdout: OwnedHandle,
+}
+
+impl WindowsChildStdio {
+    pub(crate) fn new(stdin: OwnedHandle, stdout: OwnedHandle) -> WindowsChildStdio {
+        WindowsChildStdio { stdin, stdout }
+    }
+
+    fn stdin_raw(&self) -> Option<HANDLE> {
+        self.stdin.raw()
+    }
+
+    fn stdout_raw(&self) -> Option<HANDLE> {
+        self.stdout.raw()
+    }
+
+    fn make_inheritable(&self) -> Result<(), u32> {
+        let Some(stdin) = self.stdin.raw() else {
+            return Err(6);
+        };
+        let Some(stdout) = self.stdout.raw() else {
+            return Err(6);
+        };
+        if stdin == stdout {
+            return Err(6);
+        }
+        for handle in [stdin, stdout] {
+            // SAFETY: `handle` is an owned valid handle from acquisition.
+            let ok = unsafe {
+                windows_sys::Win32::Foundation::SetHandleInformation(
+                    handle,
+                    HANDLE_FLAG_INHERIT,
+                    HANDLE_FLAG_INHERIT,
+                )
+            };
+            if ok == 0 {
+                // SAFETY: GetLastError has no preconditions.
+                return Err(unsafe { GetLastError() });
+            }
+        }
+        Ok(())
+    }
+
+    fn close_explicitly(self) -> Result<(), HandleCloseError> {
+        let stdin_result = self.stdin.close();
+        let stdout_result = self.stdout.close();
+        stdin_result?;
+        stdout_result
+    }
+}
+
 /// Residual Windows resource ownership carried by the custody backend.
 ///
-/// The lease owns a settlement-required process handle and an ordinary
-/// disposable thread handle from one successful creation. Its destructor is
-/// inert: dropping an unresolved lease never closes handles. Explicit
-/// terminal backend methods close them only after the recorded transition.
+/// The lease owns the private Job Object, exact leader process handle,
+/// disposable thread handle, temporary child standard-handle parent copies
+/// and the assignment/resume/settlement state. Its destructor is inert:
+/// dropping an unresolved lease never closes handles or runs cleanup.
+/// Explicit terminal backend methods close valid handles only after the
+/// recorded transition; genuinely lost handles are forgotten without a
+/// stale numeric close.
 pub(crate) struct WindowsLease {
+    job: Option<SettlementHandle>,
     process: Option<SettlementHandle>,
     thread: Option<OwnedHandle>,
+    child_stdin: Option<OwnedHandle>,
+    child_stdout: Option<OwnedHandle>,
+    assignment: AssignmentState,
+    assignment_error: Option<u32>,
+    resume: ResumeState,
+    leader_exit_known: bool,
+    leader_exit_code: Option<u32>,
+    process_proved: bool,
+    process_settled: bool,
+    ownership_lost: bool,
+    job_lost: bool,
+    process_lost: bool,
+    setup_cleanup_failed: bool,
+    last_error: Option<String>,
+    historical_error: Option<String>,
 }
 
 impl WindowsLease {
     fn empty() -> WindowsLease {
         WindowsLease {
+            job: None,
             process: None,
             thread: None,
+            child_stdin: None,
+            child_stdout: None,
+            assignment: AssignmentState::NotAttempted,
+            assignment_error: None,
+            resume: ResumeState::NotAttempted,
+            leader_exit_known: false,
+            leader_exit_code: None,
+            process_proved: false,
+            process_settled: false,
+            ownership_lost: false,
+            job_lost: false,
+            process_lost: false,
+            setup_cleanup_failed: false,
+            last_error: None,
+            historical_error: None,
+        }
+    }
+
+    fn with_setup(job: OwnedHandle, stdio: WindowsChildStdio) -> WindowsLease {
+        WindowsLease {
+            job: Some(SettlementHandle::from_owned_handle(job)),
+            process: None,
+            thread: None,
+            child_stdin: Some(stdio.stdin),
+            child_stdout: Some(stdio.stdout),
+            assignment: AssignmentState::NotAttempted,
+            assignment_error: None,
+            resume: ResumeState::NotAttempted,
+            leader_exit_known: false,
+            leader_exit_code: None,
+            process_proved: false,
+            process_settled: false,
+            ownership_lost: false,
+            job_lost: false,
+            process_lost: false,
+            setup_cleanup_failed: false,
+            last_error: None,
+            historical_error: None,
         }
     }
 
@@ -349,7 +768,15 @@ impl WindowsLease {
     }
 
     fn has_residual_ownership(&self) -> bool {
-        self.process.is_some() || self.thread.is_some()
+        self.job.is_some()
+            || self.process.is_some()
+            || self.thread.is_some()
+            || self.child_stdin.is_some()
+            || self.child_stdout.is_some()
+    }
+
+    fn job_raw(&self) -> Option<HANDLE> {
+        self.job.as_ref().and_then(SettlementHandle::raw)
     }
 
     fn process_raw(&self) -> Option<HANDLE> {
@@ -360,67 +787,178 @@ impl WindowsLease {
         self.thread.as_ref().and_then(OwnedHandle::raw)
     }
 
-    fn close_terminal(&mut self, transition: TerminalTransition) {
-        // The transition is explicit here and only reached from a terminal
-        // backend hook; ordinary disposable close paths never touch the
-        // settlement-required process handle.
-        let _ = transition;
+    fn child_stdin_raw(&self) -> Option<HANDLE> {
+        self.child_stdin.as_ref().and_then(OwnedHandle::raw)
+    }
+
+    fn child_stdout_raw(&self) -> Option<HANDLE> {
+        self.child_stdout.as_ref().and_then(OwnedHandle::raw)
+    }
+
+    fn close_child_handles_explicitly(&mut self) -> Result<(), HandleCloseError> {
+        let mut first_error = None;
+        if let Some(mut stdin) = self.child_stdin.take() {
+            if let Err(err) = stdin.try_close_in_place() {
+                first_error = Some(err);
+            }
+        }
+        if let Some(mut stdout) = self.child_stdout.take() {
+            if let Err(err) = stdout.try_close_in_place() {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_error {
+            self.setup_cleanup_failed = true;
+            if self.last_error.is_none() {
+                self.last_error = Some(format!(
+                    "temporary child standard-handle cleanup failed (Win32 error {})",
+                    err.code
+                ));
+            }
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn close_thread_handle_explicitly(&mut self) -> Result<(), HandleCloseError> {
+        let Some(mut thread) = self.thread.take() else {
+            return Ok(());
+        };
+        match thread.try_close_in_place() {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                self.setup_cleanup_failed = true;
+                if self.last_error.is_none() {
+                    self.last_error = Some(format!(
+                        "temporary thread handle cleanup failed (Win32 error {})",
+                        err.code
+                    ));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn mark_job_lost(&mut self) {
+        self.job_lost = true;
+        self.ownership_lost = true;
+        if let Some(mut job) = self.job.take() {
+            job.forget_without_close();
+        }
+        if self.last_error.is_none() {
+            self.last_error = Some("private Job Object ownership lost".to_string());
+        }
+    }
+
+    fn mark_process_lost(&mut self) {
+        self.process_lost = true;
+        self.ownership_lost = true;
         if let Some(mut process) = self.process.take() {
-            let _ = process.close_after_terminal_transition();
+            process.forget_without_close();
+        }
+        if self.last_error.is_none() {
+            self.last_error = Some("leader process handle ownership lost".to_string());
+        }
+    }
+
+    fn dispose_no_process_setup(&mut self) {
+        let _ = self.close_child_handles_explicitly();
+        if let Some(mut job) = self.job.take() {
+            if self.job_lost {
+                job.forget_without_close();
+            } else {
+                let _ = job.close_after_terminal_transition();
+            }
         }
         if let Some(mut thread) = self.thread.take() {
             let _ = thread.try_close_in_place();
         }
     }
 
-    /// Confirm an already-empty lease (no residual handles).
-    fn observe(&self) -> BackendObservation {
-        if self.has_residual_ownership() {
-            BackendObservation {
-                state: BackendObservedState::Residual,
-                leader_exit_known: false,
-                live_members: None,
-                last_error: None,
-                historical_error: None,
-                residual_ownership: true,
+    fn close_terminal(&mut self, transition: TerminalTransition) {
+        // The transition is explicit here and only reached from a terminal
+        // backend hook; ordinary disposable close paths never touch the
+        // settlement-required handles.
+        let _ = transition;
+        if let Some(mut stdin) = self.child_stdin.take() {
+            let _ = stdin.try_close_in_place();
+        }
+        if let Some(mut stdout) = self.child_stdout.take() {
+            let _ = stdout.try_close_in_place();
+        }
+        if let Some(mut thread) = self.thread.take() {
+            let _ = thread.try_close_in_place();
+        }
+        if let Some(mut process) = self.process.take() {
+            if self.process_lost {
+                process.forget_without_close();
+            } else {
+                let _ = process.close_after_terminal_transition();
             }
-        } else {
-            BackendObservation {
+        }
+        if let Some(mut job) = self.job.take() {
+            if self.job_lost {
+                job.forget_without_close();
+            } else {
+                let _ = job.close_after_terminal_transition();
+            }
+        }
+    }
+
+    /// Observe already-established lease facts without initiating cleanup.
+    fn observe(&self) -> BackendObservation {
+        if self.process_settled {
+            return BackendObservation {
                 state: BackendObservedState::Reclaimed,
-                leader_exit_known: false,
+                leader_exit_known: true,
                 live_members: Some(0),
                 last_error: None,
-                historical_error: None,
+                historical_error: self.historical_error.clone(),
                 residual_ownership: false,
-            }
+            };
+        }
+        if self.ownership_lost {
+            return BackendObservation {
+                state: BackendObservedState::OwnershipLost,
+                leader_exit_known: self.leader_exit_known,
+                live_members: None,
+                last_error: self.last_error.clone(),
+                historical_error: self.historical_error.clone(),
+                residual_ownership: true,
+            };
+        }
+        if self.has_residual_ownership() {
+            return BackendObservation {
+                state: BackendObservedState::Residual,
+                leader_exit_known: self.leader_exit_known,
+                live_members: None,
+                last_error: self.last_error.clone(),
+                historical_error: self.historical_error.clone(),
+                residual_ownership: true,
+            };
+        }
+        BackendObservation {
+            state: BackendObservedState::Reclaimed,
+            leader_exit_known: self.leader_exit_known,
+            live_members: Some(0),
+            last_error: self.last_error.clone(),
+            historical_error: self.historical_error.clone(),
+            residual_ownership: false,
         }
     }
 }
 
-/// Zero-sized custody backend adapter for the SE2b.1a ownership foundation.
-///
-/// `attempt` intentionally makes no cleanup claim in this slice: actual
-/// process/job cleanup and proof arrive in SE2b.1b/1d. It quarantines residual
-/// ownership with a truthful content-free error, so no path can misreport
-/// unproven handles as reclaimed and no hidden Drop cleanup is triggered.
+/// Native Windows custody backend carrying real process/job settlement proof.
 pub(crate) struct WindowsBackend;
 
 impl CustodyBackend for WindowsBackend {
     type Lease = WindowsLease;
 
-    fn attempt(&self, _lease: &mut WindowsLease, _budget: Duration) -> BackendAttempt {
-        BackendAttempt {
-            disposition: BackendDisposition::Quarantined,
-            leader_exit_known: false,
-            live_members: None,
-            last_error: Some(
-                "Windows cleanup proof is not implemented before SE2b.1b; \
-                 residual ownership quarantined, not reclaimed"
-                    .to_string(),
-            ),
-            historical_error: None,
-            residual_ownership: true,
-        }
+    fn attempt(&self, lease: &mut WindowsLease, budget: Duration) -> BackendAttempt {
+        cleanup_windows_lease(lease, budget)
     }
 
     fn observe(&self, lease: &WindowsLease) -> BackendObservation {
@@ -474,9 +1012,7 @@ impl WindowsOwnershipRegistry {
         execution_id: ExecutionId,
         control: ExecControl,
     ) -> Result<PreCreationOwnership, String> {
-        let reservation = self
-            .registry
-            .reserve(dispatch_id, execution_id, control)?;
+        let reservation = self.registry.reserve(dispatch_id, execution_id, control)?;
         let deposit = reservation.deposit_handle();
         Ok(PreCreationOwnership {
             reservation,
@@ -491,10 +1027,7 @@ impl WindowsOwnershipRegistry {
 
     /// Caller-accessible dispatch lookup used before creation and to recover
     /// accountability if a panic prevents returning a token.
-    pub(crate) fn status_for_dispatch(
-        &self,
-        dispatch_id: DispatchId,
-    ) -> Option<CustodyReport> {
+    pub(crate) fn status_for_dispatch(&self, dispatch_id: DispatchId) -> Option<CustodyReport> {
         self.registry.status_for_dispatch(dispatch_id)
     }
 
@@ -546,6 +1079,31 @@ impl PreCreationOwnership {
         }
     }
 
+    /// Arm the output slot together with the already-acquired private Job
+    /// Object and test-only child standard handles. They are placed in the
+    /// accountable lease before the acquisition call so confirmed success
+    /// records only infallible field writes and any later unwind retains the
+    /// real setup ownership with the process.
+    pub(crate) fn arm_process_output_slot_with_setup(
+        self,
+        job: OwnedHandle,
+        stdio: WindowsChildStdio,
+    ) -> ArmedProcessOutputSlot {
+        let PreCreationOwnership {
+            reservation,
+            deposit,
+            lease,
+        } = self;
+        let custody_id = reservation.id();
+        drop(lease);
+        let lease = WindowsLease::with_setup(job, stdio);
+        ArmedProcessOutputSlot {
+            custody_id,
+            guard: AcquisitionGuard::new(reservation, deposit, lease),
+            outputs: PROCESS_INFORMATION::default(),
+        }
+    }
+
     /// Explicit no-resource rollback before arming/publication.
     pub(crate) fn cancel_no_spawn(self) {
         let PreCreationOwnership {
@@ -584,9 +1142,12 @@ pub(crate) enum AcquisitionState {
 }
 
 /// Confirmed no-spawn acquisition result: the API reported failure, its
-/// output fields were ignored, and the reservation was rolled back.
+/// output fields were ignored, and the reservation was rolled back. The
+/// saved last-error code is captured before any cleanup call can clobber it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AcquisitionFailure;
+pub(crate) struct AcquisitionFailure {
+    pub(crate) last_error: Option<u32>,
+}
 
 /// Unwind-safe owner of the pre-creation reservation, deposit and lease.
 ///
@@ -623,14 +1184,17 @@ impl AcquisitionGuard {
         }
     }
 
-    /// Confirmed acquisition failure: deliberately roll back as no-spawn.
+    /// Confirmed acquisition failure: deliberately roll back as no-spawn and
+    /// explicitly dispose known pre-creation setup handles (no process exists).
     fn confirm_failure_and_rollback(&mut self) {
         self.state = AcquisitionState::ConfirmedFailure;
         if let Some(reservation) = self.reservation.take() {
             reservation.cancel_no_spawn();
         }
         let _ = self.deposit.take();
-        let _ = self.lease.take();
+        if let Some(mut lease) = self.lease.take() {
+            lease.dispose_no_process_setup();
+        }
     }
 
     /// Record confirmed acquisition success immediately. Every operation here
@@ -660,6 +1224,9 @@ impl Drop for AcquisitionGuard {
     fn drop(&mut self) {
         match self.state {
             AcquisitionState::NotAttempted | AcquisitionState::ConfirmedFailure => {
+                if let Some(mut lease) = self.lease.take() {
+                    lease.dispose_no_process_setup();
+                }
                 if let Some(reservation) = self.reservation.take() {
                     reservation.cancel_no_spawn();
                 }
@@ -667,7 +1234,12 @@ impl Drop for AcquisitionGuard {
             AcquisitionState::AttemptedUnknown => {
                 // The API may have created a process, but its outcome was never
                 // confirmed. Output storage is undefined and is intentionally
-                // ignored (never adopted, closed or treated as a handle).
+                // ignored (never adopted, closed or treated as a handle). The
+                // known pre-creation job/stdio setup handles are disposable
+                // because assignment cannot have occurred before publication.
+                if let Some(mut lease) = self.lease.take() {
+                    lease.dispose_no_process_setup();
+                }
                 if let Some(reservation) = self.reservation.take() {
                     reservation.fail_unwound_without_lease(
                         "process acquisition outcome unknown during unwind; \
@@ -676,12 +1248,25 @@ impl Drop for AcquisitionGuard {
                 }
             }
             AcquisitionState::ConfirmedSuccess => {
-                // Confirmed success owns actual handles in the lease; any
-                // unwind deposits the actual lease into registry quarantine.
-                if let Some(lease) = self.lease.take() {
-                    match self.deposit.take() {
-                        Some(deposit) => deposit.on_owned_drop(lease),
-                        None => std::mem::forget(lease),
+                // Confirmed success owns actual handles in the lease. Run the
+                // unified bounded cleanup as the emergency unwind path while
+                // the process is still suspended and unassigned. A confirmed
+                // settlement is released truthfully through the reservation;
+                // an unconfirmed settlement is deposited into quarantine.
+                if let Some(mut lease) = self.lease.take() {
+                    let attempt = cleanup_windows_lease(&mut lease, TERMINATION_SETTLEMENT_BOUND);
+                    if attempt.disposition == BackendDisposition::Reclaimed {
+                        let _ = self.deposit.take();
+                        if let Some(reservation) = self.reservation.take() {
+                            let _ = reservation.settle(lease, None, None);
+                        } else {
+                            std::mem::forget(lease);
+                        }
+                    } else {
+                        match self.deposit.take() {
+                            Some(deposit) => deposit.on_owned_drop(lease),
+                            None => std::mem::forget(lease),
+                        }
                     }
                 }
             }
@@ -733,17 +1318,31 @@ impl ArmedProcessOutputSlot {
         self.guard.mark_attempted();
         let success = acquire(&mut self.outputs as *mut PROCESS_INFORMATION);
         if !success {
+            // Capture the failure error before any cleanup call can clobber it.
+            // The closure itself remains only the raw acquisition API call.
+            let last_error = Some(unsafe { GetLastError() });
             self.guard.confirm_failure_and_rollback();
-            return Err(AcquisitionFailure);
+            return Err(AcquisitionFailure { last_error });
         }
         // Confirmed success: capture the actual handles and record ownership
         // immediately, with no intervening fallible operation or test hook.
         let process = self.outputs.hProcess;
         let thread = self.outputs.hThread;
         self.guard.record_confirmed_success(process, thread);
-        // This seam runs only after successful ownership is accountable.
         #[cfg(test)]
-        test_seams::maybe_panic_after_acquisition_success();
+        {
+            let lease = self.guard.lease.as_ref().expect("confirmed lease");
+            test_seams::maybe_capture_spawn(
+                self.outputs.dwProcessId,
+                lease.job_raw().map(|h| h as usize),
+                lease.process_raw().map(|h| h as usize),
+                lease.thread_raw().map(|h| h as usize),
+                lease.child_stdin_raw().map(|h| h as usize),
+                lease.child_stdout_raw().map(|h| h as usize),
+            );
+            // This seam runs only after successful ownership is accountable.
+            test_seams::maybe_panic_after_acquisition_success();
+        }
         let guard = self.guard;
         Ok(guard.into_published())
     }
@@ -789,9 +1388,7 @@ impl PublishedProcess {
         drop(self.deposit.take());
         let reservation = self.reservation.take();
         match (lease, reservation) {
-            (Some(lease), Some(reservation)) => {
-                reservation.settle(lease, last_error, live_members)
-            }
+            (Some(lease), Some(reservation)) => reservation.settle(lease, last_error, live_members),
             (Some(lease), None) => {
                 // No accountable reservation: never run destructive cleanup.
                 std::mem::forget(lease);
@@ -822,16 +1419,1273 @@ impl Drop for PublishedProcess {
     }
 }
 
+/// Explicit specification for one supervised Windows process (SE2b.1b).
+///
+/// The caller supplies already prepared absolute executable/cwd paths, a
+/// mutable NUL-terminated UTF-16 command line, a double-NUL-terminated UTF-16
+/// environment block and test-only standard handles. Production argument
+/// encoding and named-pipe transport are deliberately absent from this slice.
+pub(crate) struct WindowsProcessSpec {
+    pub execution_id: ExecutionId,
+    pub application: PathBuf,
+    pub command_line: Vec<u16>,
+    pub cwd: PathBuf,
+    pub environment_block: Vec<u16>,
+    pub timeout: Duration,
+    pub timeout_clamped: bool,
+    pub stdio: WindowsChildStdio,
+}
+
+/// Result of one supervised process together with the truthful state/proof
+/// facts used by the 1b native regressions.
+#[derive(Debug)]
+pub(crate) struct WindowsProcessRun {
+    pub(crate) result: ExecResult,
+    pub(crate) assignment_state: AssignmentState,
+    pub(crate) resume_state: ResumeState,
+    pub(crate) leader_exit_known: bool,
+    pub(crate) live_members: Option<usize>,
+}
+
+fn validate_absolute_path(path: &Path) -> Result<Vec<u16>, String> {
+    if path.as_os_str().is_empty() || !path.is_absolute() {
+        return Err(
+            "application and working-directory paths must be non-empty absolute paths".to_string(),
+        );
+    }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err("paths must not contain an embedded NUL".to_string());
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+fn validate_command_line(command_line: &[u16]) -> Result<(), String> {
+    if command_line.len() < 2 || *command_line.last().unwrap_or(&1) != 0 {
+        return Err("command line must be non-empty and NUL-terminated".to_string());
+    }
+    if command_line[..command_line.len() - 1].contains(&0) {
+        return Err("command line must not contain an interior NUL".to_string());
+    }
+    Ok(())
+}
+
+fn validate_environment_block(block: &[u16]) -> Result<(), String> {
+    if block.len() < 2 || block[block.len() - 1] != 0 || block[block.len() - 2] != 0 {
+        return Err("environment block must be double-NUL-terminated UTF-16".to_string());
+    }
+    let body = &block[..block.len() - 2];
+    if body.is_empty() {
+        return Ok(());
+    }
+    let mut entry_start = 0usize;
+    for index in 0..=body.len() {
+        let at_end = index == body.len();
+        if at_end || body[index] == 0 {
+            let entry = &body[entry_start..index];
+            if entry.is_empty() {
+                return Err("environment block must not contain empty entries".to_string());
+            }
+            if !entry.contains(&(b'=' as u16)) {
+                return Err("environment entries must be KEY=VALUE pairs".to_string());
+            }
+            entry_start = index + 1;
+        }
+    }
+    Ok(())
+}
+
+struct ProcThreadAttributeList {
+    storage: Vec<usize>,
+    handles: Vec<HANDLE>,
+    initialized: bool,
+}
+
+impl ProcThreadAttributeList {
+    fn new(handles: [HANDLE; 2]) -> Result<ProcThreadAttributeList, String> {
+        let mut size = 0usize;
+        // SAFETY: the sizing call uses a null list and a valid size pointer.
+        let sized = unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size) };
+        // The documented sizing call is expected to fail with
+        // ERROR_INSUFFICIENT_BUFFER and publish the required byte size.
+        if sized != 0 {
+            return Err("attribute-list sizing unexpectedly succeeded".to_string());
+        }
+        let sizing_error = unsafe { GetLastError() };
+        if sizing_error != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+            return Err(format!(
+                "attribute-list sizing failed (Win32 error {sizing_error})"
+            ));
+        }
+        let words = (size + std::mem::size_of::<usize>() - 1) / std::mem::size_of::<usize>();
+        let mut list = ProcThreadAttributeList {
+            storage: vec![0usize; words],
+            handles: handles.to_vec(),
+            initialized: false,
+        };
+        let list_ptr = list.raw();
+        // SAFETY: storage is an aligned, stable heap allocation of at least
+        // the size returned by the sizing call and lives in this struct.
+        let initialized = unsafe { InitializeProcThreadAttributeList(list_ptr, 1, 0, &mut size) };
+        if initialized == 0 {
+            let code = unsafe { GetLastError() };
+            return Err(format!(
+                "attribute-list initialization failed (Win32 error {code})"
+            ));
+        }
+        list.initialized = true;
+        let handles_ptr = list.handles.as_ptr() as *const std::ffi::c_void;
+        let handles_bytes = list.handles.len() * std::mem::size_of::<HANDLE>();
+        // SAFETY: the attribute value pointer and byte length describe the
+        // stable handle array owned by `list`; both out-pointers are null.
+        let updated = unsafe {
+            UpdateProcThreadAttribute(
+                list_ptr,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                handles_ptr,
+                handles_bytes,
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        if updated == 0 {
+            let code = unsafe { GetLastError() };
+            list.delete();
+            return Err(format!(
+                "attribute-list handle-list update failed (Win32 error {code})"
+            ));
+        }
+        Ok(list)
+    }
+
+    fn raw(&mut self) -> *mut std::ffi::c_void {
+        self.storage.as_mut_ptr() as *mut std::ffi::c_void
+    }
+
+    fn delete(&mut self) {
+        if self.initialized {
+            // SAFETY: only an initialized list is deleted, once, and its
+            // backing storage is still alive in this struct.
+            unsafe { DeleteProcThreadAttributeList(self.raw()) };
+            self.initialized = false;
+        }
+    }
+}
+
+impl Drop for ProcThreadAttributeList {
+    fn drop(&mut self) {
+        self.delete();
+    }
+}
+
+fn create_private_job() -> Result<OwnedHandle, String> {
+    // SAFETY: null attributes make the job handle non-inheritable; null name
+    // creates an unnamed private job. The call has no other preconditions.
+    let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+    let job = OwnedHandle::from_null_on_failure(raw)
+        .map_err(|error| format!("private Job Object creation failed ({error:?})"))?;
+    let job_raw = job.raw().expect("valid job handle");
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: `job_raw` is a valid owned job handle and `info` is a valid
+    // initialized structure of the declared length.
+    let ok = unsafe {
+        SetInformationJobObject(
+            job_raw,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        let _ = job.close();
+        return Err(format!(
+            "private Job Object limit configuration failed (Win32 error {code})"
+        ));
+    }
+    Ok(job)
+}
+
+fn query_job_active_processes(job: HANDLE) -> Result<u32, u32> {
+    #[cfg(test)]
+    if let Some(error) = test_seams::take_job_query_failure() {
+        return Err(error);
+    }
+    let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    let mut returned = 0u32;
+    // SAFETY: `job` is a checked valid handle and `info` is a writable
+    // structure of the supplied size; `returned` is a valid optional pointer.
+    let ok = unsafe {
+        QueryInformationJobObject(
+            job,
+            JobObjectBasicAccountingInformation,
+            &mut info as *mut _ as *mut std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+            &mut returned,
+        )
+    };
+    if ok != 0 {
+        Ok(info.ActiveProcesses)
+    } else {
+        Err(unsafe { GetLastError() })
+    }
+}
+
+fn wait_process_handle(handle: HANDLE, timeout_ms: u32) -> Result<bool, u32> {
+    // SAFETY: `handle` is a checked owned process handle value.
+    match unsafe { WaitForSingleObject(handle, timeout_ms) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        WAIT_FAILED => Err(unsafe { GetLastError() }),
+        _ => Err(unsafe { GetLastError() }),
+    }
+}
+
+fn exit_code_of_process(handle: HANDLE) -> Result<u32, u32> {
+    let mut code = 0u32;
+    // SAFETY: `handle` is a validated process handle and `code` is writable.
+    let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+    if ok != 0 {
+        Ok(code)
+    } else {
+        Err(unsafe { GetLastError() })
+    }
+}
+
+fn terminate_process_handle(handle: HANDLE) -> Result<(), u32> {
+    #[cfg(test)]
+    test_seams::note_terminate_process_call();
+    // SAFETY: `handle` is the exact owned leader process handle, never a PID.
+    let ok = unsafe { TerminateProcess(handle, CLEANUP_EXIT_CODE) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(unsafe { GetLastError() })
+    }
+}
+
+fn terminate_job_handle(job: HANDLE) -> Result<(), u32> {
+    #[cfg(test)]
+    test_seams::note_terminate_job_call();
+    // SAFETY: `job` is the exact owned private Job Object handle.
+    let ok = unsafe { TerminateJobObject(job, CLEANUP_EXIT_CODE) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(unsafe { GetLastError() })
+    }
+}
+
+fn process_is_in_job(process: HANDLE, job: HANDLE) -> Result<bool, u32> {
+    let mut in_job = 0i32;
+    // SAFETY: both handles are checked owned handles and `in_job` is writable.
+    let ok = unsafe { IsProcessInJob(process, job, &mut in_job) };
+    if ok != 0 {
+        Ok(in_job != 0)
+    } else {
+        Err(unsafe { GetLastError() })
+    }
+}
+
+fn handle_is_valid(handle: HANDLE) -> bool {
+    let mut flags = 0u32;
+    // SAFETY: `handle` is a candidate handle value and `flags` is writable.
+    unsafe { GetHandleInformation(handle, &mut flags) != 0 }
+}
+
+fn call_resume_thread(thread: HANDLE) -> (u32, u32) {
+    #[cfg(test)]
+    {
+        test_seams::note_resume_call();
+        if let Some((raw, error)) = test_seams::take_forced_resume() {
+            return (raw, error);
+        }
+    }
+    // SAFETY: `thread` is the exact owned primary-thread handle.
+    let raw = unsafe { ResumeThread(thread) };
+    let error = if raw == u32::MAX {
+        // Save the failure error immediately after the call.
+        unsafe { GetLastError() }
+    } else {
+        0
+    };
+    (raw, error)
+}
+
+#[derive(Debug)]
+enum TerminalCause {
+    Natural(u32),
+    Cancelled,
+    TimedOut,
+    SpawnFailed(String),
+    Uncertain(String),
+}
+
+impl TerminalCause {
+    fn into_outcome(self) -> ExecOutcome {
+        match self {
+            TerminalCause::Natural(code) => ExecOutcome::Exited(code as i32),
+            TerminalCause::Cancelled => ExecOutcome::Cancelled,
+            TerminalCause::TimedOut => ExecOutcome::TimedOut,
+            TerminalCause::SpawnFailed(reason) => ExecOutcome::SpawnFailed(reason),
+            TerminalCause::Uncertain(reason) => ExecOutcome::Uncertain(reason),
+        }
+    }
+}
+
+fn cleanup_status_from_attempt(attempt: &BackendAttempt) -> CleanupStatus {
+    match attempt.disposition {
+        BackendDisposition::Reclaimed => CleanupStatus::Complete,
+        BackendDisposition::OwnershipLost => CleanupStatus::Failed(CleanupFailure {
+            reason: attempt
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "Windows process ownership was lost".to_string()),
+            phase: CustodyPhase::OwnershipLost,
+            leader_exit_known: attempt.leader_exit_known,
+            live_members: attempt.live_members,
+            attempts: 1,
+            resources_not_reclaimed: true,
+        }),
+        BackendDisposition::Unresolved | BackendDisposition::Quarantined => {
+            CleanupStatus::Failed(CleanupFailure {
+                reason: attempt
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "Windows process settlement was not confirmed".to_string()),
+                phase: CustodyPhase::Unresolved,
+                leader_exit_known: attempt.leader_exit_known,
+                live_members: attempt.live_members,
+                attempts: 1,
+                resources_not_reclaimed: true,
+            })
+        }
+    }
+}
+
+fn pre_spawn_run(
+    execution_id: ExecutionId,
+    timeout_clamped: bool,
+    started: Instant,
+    outcome: ExecOutcome,
+) -> WindowsProcessRun {
+    WindowsProcessRun {
+        result: ExecResult {
+            execution_id,
+            outcome,
+            duration: started.elapsed(),
+            timeout_clamped,
+            output: OutputExcerpt::empty(),
+            redactions: 0,
+            cleanup: CleanupStatus::Complete,
+            custody_id: None,
+            stream: None,
+        },
+        assignment_state: AssignmentState::NotAttempted,
+        resume_state: ResumeState::NotAttempted,
+        leader_exit_known: false,
+        live_members: None,
+    }
+}
+
+/// Unified process/job cleanup and settlement proof. Used by the supervisor,
+/// emergency unwind path and custody backend reclaimer/abandonment path.
+fn cleanup_windows_lease(lease: &mut WindowsLease, budget: Duration) -> BackendAttempt {
+    if lease.process_settled {
+        return BackendAttempt {
+            disposition: BackendDisposition::Reclaimed,
+            leader_exit_known: true,
+            live_members: Some(0),
+            last_error: None,
+            historical_error: lease.historical_error.clone(),
+            residual_ownership: false,
+        };
+    }
+    if lease.ownership_lost {
+        return BackendAttempt {
+            disposition: BackendDisposition::OwnershipLost,
+            leader_exit_known: lease.leader_exit_known,
+            live_members: None,
+            last_error: lease.last_error.clone(),
+            historical_error: lease.historical_error.clone(),
+            residual_ownership: true,
+        };
+    }
+    if lease.job_raw().is_none() && !lease.job_lost {
+        // A lease with no private Job Object cannot establish the reviewed
+        // settlement proof (for example the SE2b.1a synthetic acquisition
+        // regressions). Preserve every handle and quarantine truthfully.
+        return BackendAttempt {
+            disposition: BackendDisposition::Quarantined,
+            leader_exit_known: lease.leader_exit_known,
+            live_members: None,
+            last_error: Some(
+                "lease holds no private Job Object; process settlement cannot be proven, \
+                 not reclaimed"
+                    .to_string(),
+            ),
+            historical_error: lease.historical_error.clone(),
+            residual_ownership: true,
+        };
+    }
+    let _ = lease.close_child_handles_explicitly();
+    let _ = lease.close_thread_handle_explicitly();
+    if lease.process_proved {
+        if lease.setup_cleanup_failed {
+            return BackendAttempt {
+                disposition: BackendDisposition::Unresolved,
+                leader_exit_known: lease.leader_exit_known,
+                live_members: Some(0),
+                last_error: lease.last_error.clone().or_else(|| {
+                    Some("process settled but temporary setup handle cleanup failed".to_string())
+                }),
+                historical_error: lease.historical_error.clone(),
+                residual_ownership: true,
+            };
+        }
+        lease.process_settled = true;
+        return BackendAttempt {
+            disposition: BackendDisposition::Reclaimed,
+            leader_exit_known: true,
+            live_members: Some(0),
+            last_error: None,
+            historical_error: lease.historical_error.clone(),
+            residual_ownership: false,
+        };
+    }
+    let settle_budget = budget.min(TERMINATION_SETTLEMENT_BOUND);
+    let now = Instant::now();
+    let deadline = now.checked_add(settle_budget).unwrap_or(now);
+    let mut termination_job_done = false;
+    let mut termination_process_done = false;
+    let mut last_active: Option<u32> = None;
+
+    loop {
+        if lease.assignment == AssignmentState::AttemptedUnknown {
+            match (lease.process_raw(), lease.job_raw()) {
+                (Some(process), Some(job)) => match process_is_in_job(process, job) {
+                    Ok(true) => lease.assignment = AssignmentState::Confirmed,
+                    Ok(false) => lease.assignment = AssignmentState::Failed,
+                    Err(code) if code == ERROR_INVALID_HANDLE => {
+                        if !handle_is_valid(process) && !handle_is_valid(job) {
+                            lease.mark_process_lost();
+                            lease.mark_job_lost();
+                        } else if !handle_is_valid(process) {
+                            lease.mark_process_lost();
+                        } else if !handle_is_valid(job) {
+                            lease.mark_job_lost();
+                        } else {
+                            lease.ownership_lost = true;
+                            lease.last_error = Some(
+                                "assignment membership query reported invalid handle".to_string(),
+                            );
+                        }
+                        break;
+                    }
+                    Err(code) => {
+                        lease.last_error = Some(format!(
+                            "assignment membership query failed (Win32 error {code})"
+                        ));
+                    }
+                },
+                _ => {
+                    lease.mark_job_lost();
+                    break;
+                }
+            }
+            if lease.ownership_lost {
+                break;
+            }
+        }
+
+        let Some(process) = lease.process_raw() else {
+            lease.mark_process_lost();
+            break;
+        };
+        let mut leader_signaled = false;
+        match wait_process_handle(process, 0) {
+            Ok(signaled) => {
+                leader_signaled = signaled;
+                if signaled {
+                    lease.leader_exit_known = true;
+                    if lease.leader_exit_code.is_none() {
+                        match exit_code_of_process(process) {
+                            Ok(code) => lease.leader_exit_code = Some(code),
+                            Err(code) if code == ERROR_INVALID_HANDLE => {
+                                lease.mark_process_lost();
+                                break;
+                            }
+                            Err(code) => {
+                                lease.last_error = Some(format!(
+                                    "leader exit code unavailable (Win32 error {code})"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(code) if code == ERROR_INVALID_HANDLE => {
+                lease.mark_process_lost();
+                break;
+            }
+            Err(code) => {
+                lease.last_error = Some(format!(
+                    "leader wait failed during settlement (Win32 error {code})"
+                ));
+            }
+        }
+
+        let Some(job) = lease.job_raw() else {
+            lease.mark_job_lost();
+            break;
+        };
+        let active_result = query_job_active_processes(job);
+        let active = match active_result {
+            Ok(count) => {
+                last_active = Some(count);
+                Some(count)
+            }
+            Err(code) if code == ERROR_INVALID_HANDLE => {
+                lease.mark_job_lost();
+                break;
+            }
+            Err(code) => {
+                last_active = None;
+                lease.last_error =
+                    Some(format!("job accounting query failed (Win32 error {code})"));
+                None
+            }
+        };
+
+        if leader_signaled
+            && active == Some(0)
+            && lease.assignment != AssignmentState::AttemptedUnknown
+            && !lease.ownership_lost
+        {
+            if lease.setup_cleanup_failed {
+                lease.process_proved = true;
+                return BackendAttempt {
+                    disposition: BackendDisposition::Unresolved,
+                    leader_exit_known: true,
+                    live_members: Some(0),
+                    last_error: lease.last_error.clone().or_else(|| {
+                        Some(
+                            "process settled but temporary setup handle cleanup failed".to_string(),
+                        )
+                    }),
+                    historical_error: lease.historical_error.clone(),
+                    residual_ownership: true,
+                };
+            }
+            lease.process_proved = true;
+            lease.process_settled = true;
+            return BackendAttempt {
+                disposition: BackendDisposition::Reclaimed,
+                leader_exit_known: true,
+                live_members: Some(0),
+                last_error: None,
+                historical_error: lease.historical_error.clone(),
+                residual_ownership: false,
+            };
+        }
+
+        let need_job_termination = matches!(
+            lease.assignment,
+            AssignmentState::Confirmed
+                | AssignmentState::AttemptedUnknown
+                | AssignmentState::Failed
+        ) && (!leader_signaled
+            || active.map(|count| count > 0).unwrap_or(true));
+        if need_job_termination && !termination_job_done {
+            match terminate_job_handle(job) {
+                Ok(()) => termination_job_done = true,
+                Err(code) if code == ERROR_INVALID_HANDLE => {
+                    lease.mark_job_lost();
+                    break;
+                }
+                Err(code) => {
+                    lease.last_error = Some(format!("job termination failed (Win32 error {code})"));
+                }
+            }
+        }
+
+        let need_process_termination = !leader_signaled
+            && match lease.assignment {
+                AssignmentState::NotAttempted
+                | AssignmentState::AttemptedUnknown
+                | AssignmentState::Failed => true,
+                AssignmentState::Confirmed => !termination_job_done,
+            };
+        if need_process_termination && !termination_process_done {
+            match terminate_process_handle(process) {
+                Ok(()) => termination_process_done = true,
+                Err(code) if code == ERROR_INVALID_HANDLE => {
+                    lease.mark_process_lost();
+                    break;
+                }
+                Err(code) => {
+                    lease.last_error =
+                        Some(format!("process termination failed (Win32 error {code})"));
+                }
+            }
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let wait_ms = remaining
+            .min(SUPERVISOR_POLL_SLICE)
+            .as_millis()
+            .clamp(1, u32::MAX as u128) as u32;
+        match wait_process_handle(process, wait_ms) {
+            Ok(_) => {}
+            Err(code) if code == ERROR_INVALID_HANDLE => {
+                lease.mark_process_lost();
+                break;
+            }
+            Err(code) => {
+                lease.last_error = Some(format!(
+                    "leader wait failed during settlement (Win32 error {code})"
+                ));
+                std::thread::sleep(Duration::from_millis(wait_ms as u64));
+            }
+        }
+    }
+
+    if lease.ownership_lost {
+        return BackendAttempt {
+            disposition: BackendDisposition::OwnershipLost,
+            leader_exit_known: lease.leader_exit_known,
+            live_members: None,
+            last_error: lease.last_error.clone(),
+            historical_error: lease.historical_error.clone(),
+            residual_ownership: true,
+        };
+    }
+
+    let live_members = last_active.map(|count| count as usize);
+    BackendAttempt {
+        disposition: BackendDisposition::Unresolved,
+        leader_exit_known: lease.leader_exit_known,
+        live_members,
+        last_error: Some(lease.last_error.clone().unwrap_or_else(|| {
+            format!("process settlement not confirmed within {settle_budget:?}")
+        })),
+        historical_error: lease.historical_error.clone(),
+        residual_ownership: true,
+    }
+}
+
+fn supervise_running_leader(
+    lease: &mut WindowsLease,
+    control: &ExecControl,
+    deadline: Instant,
+) -> TerminalCause {
+    loop {
+        let Some(process) = lease.process_raw() else {
+            lease.mark_process_lost();
+            return TerminalCause::Uncertain(
+                "leader process handle lost during supervision".to_string(),
+            );
+        };
+        match wait_process_handle(process, 0) {
+            Ok(true) => {
+                lease.leader_exit_known = true;
+                match exit_code_of_process(process) {
+                    Ok(code) => {
+                        lease.leader_exit_code = Some(code);
+                        return TerminalCause::Natural(code);
+                    }
+                    Err(code) if code == ERROR_INVALID_HANDLE => {
+                        lease.mark_process_lost();
+                        return TerminalCause::Uncertain(
+                            "leader process handle lost while reading exit code".to_string(),
+                        );
+                    }
+                    Err(code) => {
+                        lease.last_error =
+                            Some(format!("leader exit code unavailable (Win32 error {code})"));
+                        return TerminalCause::Uncertain(format!(
+                            "leader signaled but exit code unavailable (Win32 error {code})"
+                        ));
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(code) if code == ERROR_INVALID_HANDLE => {
+                lease.mark_process_lost();
+                return TerminalCause::Uncertain(
+                    "leader process handle lost during wait".to_string(),
+                );
+            }
+            Err(code) => {
+                lease.last_error = Some(format!(
+                    "leader wait failed during supervision (Win32 error {code})"
+                ));
+                return TerminalCause::Uncertain(format!(
+                    "leader wait failed during supervision (Win32 error {code})"
+                ));
+            }
+        }
+        // Observed natural leader exit wins over cancellation and deadline;
+        // only a still-running leader reaches these checks.
+        if control.is_cancelled() {
+            return TerminalCause::Cancelled;
+        }
+        if Instant::now() >= deadline {
+            return TerminalCause::TimedOut;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait_ms = remaining
+            .min(SUPERVISOR_POLL_SLICE)
+            .as_millis()
+            .clamp(1, u32::MAX as u128) as u32;
+        match wait_process_handle(process, wait_ms) {
+            Ok(_) => {}
+            Err(code) if code == ERROR_INVALID_HANDLE => {
+                lease.mark_process_lost();
+                return TerminalCause::Uncertain(
+                    "leader process handle lost during wait".to_string(),
+                );
+            }
+            Err(code) => {
+                lease.last_error = Some(format!(
+                    "leader wait failed during supervision (Win32 error {code})"
+                ));
+                return TerminalCause::Uncertain(format!(
+                    "leader wait failed during supervision (Win32 error {code})"
+                ));
+            }
+        }
+    }
+}
+
+struct SupervisionOutcome {
+    outcome: ExecOutcome,
+    attempt: BackendAttempt,
+    assignment_state: AssignmentState,
+    resume_state: ResumeState,
+    leader_exit_known: bool,
+}
+
+fn supervise_published_process(
+    published: &mut PublishedProcess,
+    control: &ExecControl,
+    deadline: Instant,
+) -> SupervisionOutcome {
+    let lease = published
+        .lease
+        .as_mut()
+        .expect("published process always holds a lease");
+    let mut cause: Option<TerminalCause> = None;
+
+    // Check cancellation then expiry after creation and before assignment.
+    #[cfg(test)]
+    test_seams::maybe_cancel_at(test_seams::STAGE_AFTER_CREATION, control);
+    if control.is_cancelled() {
+        cause = Some(TerminalCause::Cancelled);
+    } else if Instant::now() >= deadline {
+        cause = Some(TerminalCause::TimedOut);
+    }
+    if cause.is_none() {
+        if let Err(error) = lease.close_child_handles_explicitly() {
+            cause = Some(TerminalCause::SpawnFailed(format!(
+                "failed to close parent child standard handles (Win32 error {})",
+                error.code
+            )));
+        } else {
+            #[cfg(test)]
+            test_seams::note_child_handles_closed();
+        }
+    }
+
+    if cause.is_none() {
+        lease.assignment = AssignmentState::AttemptedUnknown;
+        #[cfg(test)]
+        let forced_unknown = test_seams::take_assignment_unknown();
+        #[cfg(not(test))]
+        let forced_unknown = false;
+        if !forced_unknown {
+            #[cfg(test)]
+            let forced_failure = test_seams::take_assignment_failure();
+            #[cfg(not(test))]
+            let forced_failure: Option<u32> = None;
+            if let Some(error) = forced_failure {
+                lease.assignment = AssignmentState::Failed;
+                lease.assignment_error = Some(error);
+            } else {
+                match (lease.job_raw(), lease.process_raw()) {
+                    (Some(job), Some(process)) => {
+                        #[cfg(test)]
+                        test_seams::note_assign_call();
+                        // SAFETY: both handles are checked owned handles.
+                        let ok = unsafe { AssignProcessToJobObject(job, process) };
+                        let error = if ok == 0 {
+                            Some(unsafe { GetLastError() })
+                        } else {
+                            None
+                        };
+                        if ok != 0 {
+                            lease.assignment = AssignmentState::Confirmed;
+                        } else {
+                            lease.assignment = AssignmentState::Failed;
+                            lease.assignment_error = error;
+                        }
+                    }
+                    _ => {
+                        lease.mark_job_lost();
+                        cause = Some(TerminalCause::Uncertain(
+                            "owned job or process handle missing before assignment".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        if cause.is_none() {
+            match lease.assignment {
+                AssignmentState::Confirmed => {
+                    #[cfg(test)]
+                    test_seams::maybe_cancel_at(test_seams::STAGE_AFTER_ASSIGNMENT, control);
+                    if control.is_cancelled() {
+                        cause = Some(TerminalCause::Cancelled);
+                    } else if Instant::now() >= deadline {
+                        cause = Some(TerminalCause::TimedOut);
+                    }
+                }
+                AssignmentState::AttemptedUnknown => {
+                    cause = Some(TerminalCause::SpawnFailed(
+                        "job assignment outcome unknown; process was never resumed".to_string(),
+                    ));
+                }
+                AssignmentState::Failed => {
+                    cause = Some(TerminalCause::SpawnFailed(format!(
+                        "job assignment failed (Win32 error {}); process was never resumed",
+                        lease.assignment_error.unwrap_or(0)
+                    )));
+                }
+                AssignmentState::NotAttempted => {
+                    cause = Some(TerminalCause::SpawnFailed(
+                        "job assignment was not attempted; process was never resumed".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Final pre-resume decision boundary: cancellation is checked before
+    // expiry immediately before entering ResumeThread. A cancellation arriving
+    // between this check and the syscall can still allow execution; shutdown
+    // closes admission, not an in-flight system call.
+    if cause.is_none() {
+        #[cfg(test)]
+        test_seams::maybe_block_before_final_pre_resume();
+        #[cfg(test)]
+        test_seams::maybe_cancel_at(test_seams::STAGE_BEFORE_FINAL_PRE_RESUME, control);
+        if control.is_cancelled() {
+            cause = Some(TerminalCause::Cancelled);
+        } else if Instant::now() >= deadline {
+            cause = Some(TerminalCause::TimedOut);
+        }
+    }
+
+    if cause.is_none() {
+        match lease.thread_raw() {
+            Some(thread) => {
+                // Enter the ambiguous state before the syscall so an interrupted
+                // success can never become a pre-execution failure.
+                lease.resume = ResumeState::EnteredAmbiguous;
+                let (raw_result, last_error) = call_resume_thread(thread);
+                let classification = classify_resume_thread(raw_result, last_error);
+                lease.resume = match classification {
+                    ResumeThreadClass::Released => ResumeState::Released,
+                    ResumeThreadClass::AlreadyUnsuspended => ResumeState::AlreadyUnsuspended,
+                    ResumeThreadClass::StillSuspended(return_value) => {
+                        ResumeState::StillSuspended(return_value)
+                    }
+                    ResumeThreadClass::CallFailed(error) => ResumeState::Failed(error),
+                };
+                let _ = lease.close_thread_handle_explicitly();
+                match classification {
+                    ResumeThreadClass::Released => {}
+                    ResumeThreadClass::AlreadyUnsuspended => {
+                        cause = Some(TerminalCause::Uncertain(
+                            "ResumeThread returned 0 (already unsuspended); execution history uncertain"
+                                .to_string(),
+                        ));
+                    }
+                    ResumeThreadClass::StillSuspended(return_value) => {
+                        cause = Some(TerminalCause::Uncertain(format!(
+                            "ResumeThread returned unexpected suspend count {return_value}; execution history uncertain"
+                        )));
+                    }
+                    ResumeThreadClass::CallFailed(error) => {
+                        cause = Some(TerminalCause::Uncertain(format!(
+                            "ResumeThread failed (Win32 error {error}); execution history uncertain"
+                        )));
+                    }
+                }
+            }
+            None => {
+                lease.mark_process_lost();
+                cause = Some(TerminalCause::Uncertain(
+                    "owned thread handle missing before resume".to_string(),
+                ));
+            }
+        }
+    }
+
+    if cause.is_none() {
+        cause = Some(supervise_running_leader(lease, control, deadline));
+    }
+    let cause = cause.expect("supervision always establishes a terminal cause");
+    let attempt = cleanup_windows_lease(lease, TERMINATION_SETTLEMENT_BOUND);
+    SupervisionOutcome {
+        outcome: cause.into_outcome(),
+        attempt,
+        assignment_state: lease.assignment,
+        resume_state: lease.resume,
+        leader_exit_known: lease.leader_exit_known,
+    }
+}
+
+impl PublishedProcess {
+    fn emergency_cleanup(&mut self) -> (BackendAttempt, AssignmentState, ResumeState, bool) {
+        let Some(lease) = self.lease.as_mut() else {
+            return (
+                BackendAttempt {
+                    disposition: BackendDisposition::Quarantined,
+                    leader_exit_known: false,
+                    live_members: None,
+                    last_error: Some(
+                        "published lease missing during emergency cleanup".to_string(),
+                    ),
+                    historical_error: None,
+                    residual_ownership: true,
+                },
+                AssignmentState::NotAttempted,
+                ResumeState::NotAttempted,
+                false,
+            );
+        };
+        let attempt = cleanup_windows_lease(lease, TERMINATION_SETTLEMENT_BOUND);
+        (
+            attempt,
+            lease.assignment,
+            lease.resume,
+            lease.leader_exit_known,
+        )
+    }
+}
+
+/// Create, contain, supervise and settle one native Windows process.
+///
+/// The absolute monotonic deadline is established before preparation. The
+/// registry reservation and dispatch identity exist before process creation;
+/// the private Job Object and child standard handles are moved into the armed
+/// lease before the single raw `CreateProcessW` acquisition closure runs.
+pub(crate) fn execute_process(
+    registry: &WindowsOwnershipRegistry,
+    dispatch_id: DispatchId,
+    spec: WindowsProcessSpec,
+    control: ExecControl,
+) -> WindowsProcessRun {
+    let started = Instant::now();
+    let execution_id = spec.execution_id;
+    let timeout_clamped = spec.timeout_clamped;
+    let deadline = match started.checked_add(spec.timeout) {
+        Some(deadline) => deadline,
+        None => {
+            return pre_spawn_run(
+                execution_id,
+                timeout_clamped,
+                started,
+                ExecOutcome::SpawnFailed(
+                    "timeout is out of range and cannot form an absolute deadline".to_string(),
+                ),
+            )
+        }
+    };
+
+    let application_wide = match validate_absolute_path(&spec.application) {
+        Ok(wide) => wide,
+        Err(reason) => {
+            return pre_spawn_run(
+                execution_id,
+                timeout_clamped,
+                started,
+                ExecOutcome::SpawnFailed(reason),
+            )
+        }
+    };
+    let cwd_wide = match validate_absolute_path(&spec.cwd) {
+        Ok(wide) => wide,
+        Err(reason) => {
+            return pre_spawn_run(
+                execution_id,
+                timeout_clamped,
+                started,
+                ExecOutcome::SpawnFailed(reason),
+            )
+        }
+    };
+    if let Err(reason) = validate_command_line(&spec.command_line) {
+        return pre_spawn_run(
+            execution_id,
+            timeout_clamped,
+            started,
+            ExecOutcome::SpawnFailed(reason),
+        );
+    }
+    if let Err(reason) = validate_environment_block(&spec.environment_block) {
+        return pre_spawn_run(
+            execution_id,
+            timeout_clamped,
+            started,
+            ExecOutcome::SpawnFailed(reason),
+        );
+    }
+
+    if control.is_cancelled() {
+        return pre_spawn_run(
+            execution_id,
+            timeout_clamped,
+            started,
+            ExecOutcome::Cancelled,
+        );
+    }
+    if Instant::now() >= deadline {
+        return pre_spawn_run(
+            execution_id,
+            timeout_clamped,
+            started,
+            ExecOutcome::TimedOut,
+        );
+    }
+
+    let pre = match registry.reserve_pre_creation(dispatch_id, execution_id, control.clone()) {
+        Ok(pre) => pre,
+        Err(reason) => {
+            return pre_spawn_run(
+                execution_id,
+                timeout_clamped,
+                started,
+                ExecOutcome::SpawnFailed(reason),
+            )
+        }
+    };
+
+    let WindowsProcessSpec {
+        application: _,
+        mut command_line,
+        cwd: _,
+        environment_block,
+        timeout: _,
+        timeout_clamped: _,
+        stdio,
+        execution_id: _,
+    } = spec;
+
+    let job = match create_private_job() {
+        Ok(job) => job,
+        Err(reason) => {
+            pre.cancel_no_spawn();
+            return pre_spawn_run(
+                execution_id,
+                timeout_clamped,
+                started,
+                ExecOutcome::SpawnFailed(reason),
+            );
+        }
+    };
+    if let Err(code) = stdio.make_inheritable() {
+        let _ = job.close();
+        let _ = stdio.close_explicitly();
+        pre.cancel_no_spawn();
+        return pre_spawn_run(
+            execution_id,
+            timeout_clamped,
+            started,
+            ExecOutcome::SpawnFailed(format!(
+                "child standard handles could not be made inheritable (Win32 error {code})"
+            )),
+        );
+    }
+    let stdin_raw = stdio.stdin_raw().expect("owned child stdin");
+    let stdout_raw = stdio.stdout_raw().expect("owned child stdout");
+    if stdin_raw == stdout_raw {
+        let _ = job.close();
+        let _ = stdio.close_explicitly();
+        pre.cancel_no_spawn();
+        return pre_spawn_run(
+            execution_id,
+            timeout_clamped,
+            started,
+            ExecOutcome::SpawnFailed(
+                "child standard handles must be two distinct inheritable handles".to_string(),
+            ),
+        );
+    }
+    let mut attributes = match ProcThreadAttributeList::new([stdin_raw, stdout_raw]) {
+        Ok(attributes) => attributes,
+        Err(reason) => {
+            let _ = job.close();
+            let _ = stdio.close_explicitly();
+            pre.cancel_no_spawn();
+            return pre_spawn_run(
+                execution_id,
+                timeout_clamped,
+                started,
+                ExecOutcome::SpawnFailed(reason),
+            );
+        }
+    };
+
+    // Final pre-launch check after preparation: cancellation then expiry.
+    if control.is_cancelled() {
+        attributes.delete();
+        let _ = job.close();
+        let _ = stdio.close_explicitly();
+        pre.cancel_no_spawn();
+        return pre_spawn_run(
+            execution_id,
+            timeout_clamped,
+            started,
+            ExecOutcome::Cancelled,
+        );
+    }
+    if Instant::now() >= deadline {
+        attributes.delete();
+        let _ = job.close();
+        let _ = stdio.close_explicitly();
+        pre.cancel_no_spawn();
+        return pre_spawn_run(
+            execution_id,
+            timeout_clamped,
+            started,
+            ExecOutcome::TimedOut,
+        );
+    }
+
+    let mut startup_info = STARTUPINFOEXW::default();
+    startup_info.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    startup_info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup_info.StartupInfo.hStdInput = stdin_raw;
+    startup_info.StartupInfo.hStdOutput = stdout_raw;
+    startup_info.StartupInfo.hStdError = stdout_raw;
+    startup_info.lpAttributeList = attributes.raw();
+
+    let armed = pre.arm_process_output_slot_with_setup(job, stdio);
+    let startup_info_ptr = &startup_info as *const STARTUPINFOEXW as *const STARTUPINFOW;
+    let command_line_ptr = command_line.as_mut_ptr();
+    let environment_ptr = environment_block.as_ptr() as *const std::ffi::c_void;
+    let creation_flags =
+        CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+    let acquire_result = armed.acquire_process(|outputs| {
+        // SAFETY: every pointer refers to stable storage prepared above and
+        // live across this raw CreateProcessW invocation; the closure only
+        // returns the raw BOOL with no intervening fallible work.
+        unsafe {
+            CreateProcessW(
+                application_wide.as_ptr(),
+                command_line_ptr,
+                ptr::null(),
+                ptr::null(),
+                1,
+                creation_flags,
+                environment_ptr,
+                cwd_wide.as_ptr(),
+                startup_info_ptr,
+                outputs,
+            ) != 0
+        }
+    });
+    attributes.delete();
+    let mut published = match acquire_result {
+        Ok(published) => published,
+        Err(failure) => {
+            return pre_spawn_run(
+                execution_id,
+                timeout_clamped,
+                started,
+                ExecOutcome::SpawnFailed(format!(
+                    "CreateProcessW failed (Win32 error {})",
+                    failure.last_error.unwrap_or(0)
+                )),
+            )
+        }
+    };
+    // Keep all preparation storage alive through the CreateProcessW call.
+    let _ = (
+        &application_wide,
+        &command_line,
+        &environment_block,
+        &cwd_wide,
+        &startup_info,
+        &attributes,
+    );
+
+    let supervised = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        supervise_published_process(&mut published, &control, deadline)
+    }));
+    let supervision = match supervised {
+        Ok(supervision) => supervision,
+        Err(payload) => {
+            let (attempt, assignment_state, resume_state, leader_exit_known) =
+                published.emergency_cleanup();
+            let last_error = attempt.last_error.clone();
+            let live_members = attempt.live_members;
+            let _ = assignment_state;
+            let _ = resume_state;
+            let _ = leader_exit_known;
+            let _ = published.settle(last_error, live_members);
+            std::panic::resume_unwind(payload);
+        }
+    };
+
+    let cleanup = cleanup_status_from_attempt(&supervision.attempt);
+    let (last_error, live_members) = match supervision.attempt.disposition {
+        BackendDisposition::Reclaimed => (None, None),
+        _ => (
+            supervision.attempt.last_error.clone(),
+            supervision.attempt.live_members,
+        ),
+    };
+    let custody_id = published.settle(last_error, live_members);
+    let result = ExecResult {
+        execution_id,
+        outcome: supervision.outcome,
+        duration: started.elapsed(),
+        timeout_clamped,
+        output: OutputExcerpt::empty(),
+        redactions: 0,
+        cleanup,
+        custody_id,
+        stream: None,
+    };
+    WindowsProcessRun {
+        result,
+        assignment_state: supervision.assignment_state,
+        resume_state: supervision.resume_state,
+        leader_exit_known: supervision.leader_exit_known,
+        live_members: supervision.attempt.live_members,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::CustodyPhase;
     use super::*;
     use std::panic::{catch_unwind, AssertUnwindSafe};
-    use windows_sys::Win32::Foundation::GetHandleInformation;
-    use windows_sys::Win32::System::Threading::CreateEventW;
     use std::ptr;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::GetHandleInformation;
+    use windows_sys::Win32::System::Threading::CreateEventW;
 
     static NEXT_DISPATCH: AtomicU64 = AtomicU64::new(1);
 
@@ -955,7 +2809,7 @@ mod tests {
 
         let mut lease = WindowsLease {
             process: Some(settlement),
-            thread: None,
+            ..WindowsLease::empty()
         };
         assert_eq!(lease.process_raw(), Some(raw));
         let backend = WindowsBackend;
@@ -1217,9 +3071,10 @@ mod tests {
             .expect("published entry remains accountable after panic");
         assert_eq!(report.custody_id, id);
         assert_eq!(report.phase, CustodyPhase::Failed);
-        assert!(report.last_error.as_deref().is_some_and(|error| {
-            error.contains("unwind") && error.contains("not reclaimed")
-        }));
+        assert!(report
+            .last_error
+            .as_deref()
+            .is_some_and(|error| { error.contains("unwind") && error.contains("not reclaimed") }));
         assert_eq!(registry.outstanding().len(), 1);
         assert!(handle_is_open(process_raw));
         assert!(handle_is_open(thread_raw));
@@ -1254,7 +3109,13 @@ mod tests {
             });
         }));
         assert!(panic.is_err());
-        assert_eq!(registry.status_for_dispatch(dispatch).expect("retained").phase, CustodyPhase::Failed);
+        assert_eq!(
+            registry
+                .status_for_dispatch(dispatch)
+                .expect("retained")
+                .phase,
+            CustodyPhase::Failed
+        );
         assert_eq!(test_seams::close_attempts(), 0);
 
         let abandoned = registry.abandon(id).expect("first abandon report");
@@ -1280,7 +3141,7 @@ mod tests {
         let owner = OwnedHandle::from_null_on_failure(raw).expect("valid event handle");
         let lease = WindowsLease {
             process: Some(SettlementHandle::from_owned_handle(owner)),
-            thread: None,
+            ..WindowsLease::empty()
         };
         drop(lease);
 
@@ -1343,5 +3204,1500 @@ mod tests {
         assert!(!handle_is_open(process_raw));
         assert!(!handle_is_open(thread_raw));
         assert_eq!(test_seams::close_attempts(), 2);
+    }
+
+    // -----------------------------------------------------------------
+    // SE2b.1b native Windows process supervision tests
+    // -----------------------------------------------------------------
+
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::{mpsc, Arc, OnceLock};
+    use std::thread;
+    use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, WAIT_TIMEOUT};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    };
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
+    static HELPER_EXE: OnceLock<PathBuf> = OnceLock::new();
+
+    const HELPER_SOURCE: &str = r##"
+use std::fs;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::Command;
+use std::ptr;
+use std::thread;
+use std::time::{Duration, Instant};
+
+type HANDLE = *mut core::ffi::c_void;
+type BOOL = i32;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateJobObjectW(attrs: *const core::ffi::c_void, name: *const u16) -> HANDLE;
+    fn AssignProcessToJobObject(job: HANDLE, process: HANDLE) -> BOOL;
+    fn OpenProcess(access: u32, inherit: BOOL, pid: u32) -> HANDLE;
+    fn CreateEventW(attrs: *const core::ffi::c_void, manual: BOOL, initial: BOOL, name: *const u16) -> HANDLE;
+    fn SetEvent(handle: HANDLE) -> BOOL;
+    fn GetLastError() -> u32;
+}
+
+fn write_atomic(path: &str, content: &str) {
+    let tmp = format!("{path}.tmp");
+    fs::write(&tmp, content).expect("write temp marker");
+    fs::rename(&tmp, path).expect("publish marker");
+}
+
+fn wait_for_path(path: &str, timeout_ms: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while !Path::new(path).exists() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    true
+}
+
+fn run_files(pid_file: &str, ready_file: &str, sleep_ms: u64) {
+    write_atomic(pid_file, &std::process::id().to_string());
+    write_atomic(ready_file, "OK");
+    thread::sleep(Duration::from_millis(sleep_ms));
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("exit") => {
+            let code: u32 = args[2].parse().unwrap();
+            std::process::exit(code as i32);
+        }
+        Some("run") => {
+            run_files(&args[2], &args[3], args[4].parse().unwrap());
+            std::process::exit(0);
+        }
+        Some("marker_run") => {
+            fs::write(&args[2], "RAN").expect("write marker");
+            run_files(&args[3], &args[4], args[5].parse().unwrap());
+            std::process::exit(0);
+        }
+        Some("descendant") => {
+            run_files(&args[2], &args[3], args[4].parse().unwrap());
+            std::process::exit(0);
+        }
+        Some("leader_descendant") => {
+            let exe = std::env::current_exe().expect("current exe");
+            let _child = Command::new(exe)
+                .arg("descendant")
+                .arg(&args[3])
+                .arg(&args[4])
+                .arg("30000")
+                .spawn()
+                .expect("spawn descendant");
+            if !wait_for_path(&args[4], 5000) {
+                std::process::exit(10);
+            }
+            write_atomic(&args[2], &std::process::id().to_string());
+            write_atomic(&args[5], "OK");
+            if !wait_for_path(&args[6], 10000) {
+                std::process::exit(11);
+            }
+            std::process::exit(0);
+        }
+        Some("nested_job") => {
+            let inner_job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+            if inner_job.is_null() {
+                write_atomic(&args[5], "ERR create job");
+                std::process::exit(90);
+            }
+            let exe = std::env::current_exe().expect("current exe");
+            let child = Command::new(exe)
+                .arg("descendant")
+                .arg(&args[3])
+                .arg(&args[4])
+                .arg("30000")
+                .spawn()
+                .expect("spawn nested descendant");
+            let desc_pid = child.id();
+            if !wait_for_path(&args[4], 5000) {
+                write_atomic(&args[5], "ERR desc ready");
+                std::process::exit(91);
+            }
+            let desc_handle = unsafe {
+                OpenProcess(0x0001 | 0x0100 | 0x1000, 0, desc_pid)
+            };
+            if desc_handle.is_null() {
+                write_atomic(&args[5], "ERR open desc");
+                std::process::exit(92);
+            }
+            let assigned = unsafe { AssignProcessToJobObject(inner_job, desc_handle) };
+            if assigned == 0 {
+                let error = unsafe { GetLastError() };
+                write_atomic(&args[5], &format!("ERR assign {error}"));
+                std::process::exit(93);
+            }
+            write_atomic(&args[2], &std::process::id().to_string());
+            write_atomic(&args[5], "OK");
+            thread::sleep(Duration::from_millis(30000));
+            let _ = (inner_job, desc_handle);
+            std::process::exit(0);
+        }
+        Some("inheritance") => {
+            let event_handle: usize = args[2].parse().unwrap();
+            let token = &args[3];
+            let ready = &args[4];
+            let trigger = &args[5];
+            let mut stdin_bytes = Vec::new();
+            let stdin_ok = matches!(std::io::stdin().read_to_end(&mut stdin_bytes), Ok(0));
+            let env_ok = std::env::var("GEV_TEST_TOKEN").ok().as_deref() == Some(token.as_str());
+            let path_absent = std::env::var_os("PATH").is_none();
+            let mut out = String::new();
+            if stdin_ok { out.push_str("EOF_OK\n"); } else { out.push_str("EOF_BAD\n"); }
+            if env_ok { out.push_str("ENV_OK\n"); } else { out.push_str("ENV_BAD\n"); }
+            if path_absent { out.push_str("PATH_ABSENT\n"); } else { out.push_str("PATH_PRESENT\n"); }
+            out.push_str("STDOUT_OK\n");
+            let set_result = unsafe { SetEvent(event_handle as HANDLE) };
+            if set_result == 0 {
+                out.push_str("EVENT_NOT_INHERITED\n");
+            } else {
+                out.push_str("EVENT_LEAKED\n");
+            }
+            let mut stdout = std::io::stdout();
+            stdout.write_all(out.as_bytes()).expect("write stdout");
+            stdout.flush().expect("flush stdout");
+            let mut stderr = std::io::stderr();
+            stderr.write_all(b"STDERR_OK\n").expect("write stderr");
+            stderr.flush().expect("flush stderr");
+            write_atomic(ready, "OK");
+            if !wait_for_path(trigger, 10000) {
+                std::process::exit(12);
+            }
+            std::process::exit(0);
+        }
+        _ => std::process::exit(2),
+    }
+}
+"##;
+
+    fn helper_exe() -> PathBuf {
+        HELPER_EXE
+            .get_or_init(|| {
+                let dir =
+                    std::env::temp_dir().join(format!("gev-se2b1b-helper-{}", std::process::id()));
+                fs::create_dir_all(&dir).expect("create helper dir");
+                let source = dir.join("helper.rs");
+                let binary = dir.join("helper.exe");
+                fs::write(&source, HELPER_SOURCE).expect("write helper source");
+                let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+                let output = Command::new(rustc)
+                    .arg("--edition=2021")
+                    .arg("-O")
+                    .arg(&source)
+                    .arg("-o")
+                    .arg(&binary)
+                    .output()
+                    .expect("run rustc for helper");
+                assert!(
+                    output.status.success(),
+                    "helper compile failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                binary
+            })
+            .clone()
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gev-se2b1b-{}-{}-{}",
+            tag,
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::create_dir_all(&dir).expect("create test temp dir");
+        dir
+    }
+
+    fn quote_arg(arg: &str) -> String {
+        if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '"')) {
+            return arg.to_string();
+        }
+        let mut quoted = String::from("\"");
+        let mut backslashes = 0usize;
+        for ch in arg.chars() {
+            match ch {
+                '\\' => backslashes += 1,
+                '"' => {
+                    for _ in 0..=backslashes {
+                        quoted.push('\\');
+                    }
+                    quoted.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    for _ in 0..backslashes {
+                        quoted.push('\\');
+                    }
+                    backslashes = 0;
+                    quoted.push(ch);
+                }
+            }
+        }
+        for _ in 0..backslashes {
+            quoted.push('\\');
+        }
+        quoted.push('"');
+        quoted
+    }
+
+    fn command_line(exe: &Path, args: &[String]) -> Vec<u16> {
+        let mut text = quote_arg(&exe.to_string_lossy());
+        for arg in args {
+            text.push(' ');
+            text.push_str(&quote_arg(arg));
+        }
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn environment_block(entries: &[(&str, &str)]) -> Vec<u16> {
+        let mut block = Vec::new();
+        for (key, value) in entries {
+            let entry = format!("{key}={value}");
+            block.extend(entry.encode_utf16());
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+
+    fn create_pipe_pair() -> (OwnedHandle, OwnedHandle) {
+        let mut read = ptr::null_mut();
+        let mut write = ptr::null_mut();
+        // SAFETY: both output pointers are valid and attributes are null.
+        let ok = unsafe { CreatePipe(&mut read, &mut write, ptr::null(), 0) };
+        assert_ne!(ok, 0, "CreatePipe failed");
+        (
+            OwnedHandle::from_null_on_failure(read).expect("valid pipe read handle"),
+            OwnedHandle::from_null_on_failure(write).expect("valid pipe write handle"),
+        )
+    }
+
+    fn test_child_stdio() -> WindowsChildStdio {
+        let (stdin_read, stdin_write) = create_pipe_pair();
+        let (stdout_read, stdout_write) = create_pipe_pair();
+        let _ = stdin_write.close();
+        let _ = stdout_read.close();
+        WindowsChildStdio::new(stdin_read, stdout_write)
+    }
+
+    fn make_spec(
+        execution_id: ExecutionId,
+        exe: &Path,
+        args: &[String],
+        cwd: &Path,
+        env: &[(&str, &str)],
+        timeout: Duration,
+        stdio: WindowsChildStdio,
+    ) -> WindowsProcessSpec {
+        WindowsProcessSpec {
+            execution_id,
+            application: exe.to_path_buf(),
+            command_line: command_line(exe, args),
+            cwd: cwd.to_path_buf(),
+            environment_block: environment_block(env),
+            timeout,
+            timeout_clamped: false,
+            stdio,
+        }
+    }
+
+    fn spawn_supervisor(
+        registry: Arc<WindowsOwnershipRegistry>,
+        dispatch: DispatchId,
+        spec: WindowsProcessSpec,
+        control: ExecControl,
+    ) -> (mpsc::Receiver<WindowsProcessRun>, thread::JoinHandle<()>) {
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let run = execute_process(&registry, dispatch, spec, control);
+            let _ = tx.send(run);
+        });
+        (rx, handle)
+    }
+
+    fn await_supervisor(
+        rx: mpsc::Receiver<WindowsProcessRun>,
+        handle: thread::JoinHandle<()>,
+        bound: Duration,
+    ) -> WindowsProcessRun {
+        let run = rx
+            .recv_timeout(bound)
+            .expect("supervisor did not return within watchdog bound");
+        handle.join().expect("supervisor thread panicked");
+        run
+    }
+
+    fn run_supervisor(
+        registry: Arc<WindowsOwnershipRegistry>,
+        dispatch: DispatchId,
+        spec: WindowsProcessSpec,
+        control: ExecControl,
+    ) -> WindowsProcessRun {
+        let (rx, handle) = spawn_supervisor(registry, dispatch, spec, control);
+        await_supervisor(rx, handle, Duration::from_secs(6))
+    }
+
+    fn wait_for_file(path: &Path, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(content) = fs::read_to_string(path) {
+                if !content.is_empty() {
+                    return content;
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {path:?}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn read_pid(path: &Path) -> u32 {
+        wait_for_file(path, Duration::from_secs(3))
+            .trim()
+            .parse()
+            .expect("valid pid file")
+    }
+
+    struct TestProcess {
+        handle: Option<OwnedHandle>,
+    }
+
+    impl TestProcess {
+        fn open(pid: u32) -> TestProcess {
+            // SAFETY: test-only open by reported PID; no supervisor retargeting.
+            let raw = unsafe {
+                OpenProcess(
+                    PROCESS_SYNCHRONIZE
+                        | PROCESS_QUERY_LIMITED_INFORMATION
+                        | PROCESS_TERMINATE
+                        | PROCESS_SET_QUOTA,
+                    0,
+                    pid,
+                )
+            };
+            let handle = OwnedHandle::from_null_on_failure(raw)
+                .expect("OpenProcess for retained test handle");
+            TestProcess {
+                handle: Some(handle),
+            }
+        }
+
+        fn raw(&self) -> HANDLE {
+            self.handle
+                .as_ref()
+                .expect("handle held")
+                .raw()
+                .expect("raw")
+        }
+
+        fn is_alive(&self) -> bool {
+            // SAFETY: handle is valid while retained by this test.
+            unsafe { WaitForSingleObject(self.raw(), 0) == WAIT_TIMEOUT }
+        }
+
+        fn wait_signaled(&self, timeout: Duration) -> bool {
+            let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+            // SAFETY: handle is valid while retained by this test.
+            unsafe { WaitForSingleObject(self.raw(), ms) == WAIT_OBJECT_0 }
+        }
+    }
+
+    impl Drop for TestProcess {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                if let Some(raw) = handle.raw() {
+                    // SAFETY: test cleanup of a retained helper handle.
+                    unsafe {
+                        TerminateProcess(raw, 0x7fff_ffff);
+                    }
+                }
+                let _ = handle.close();
+            }
+        }
+    }
+
+    fn wait_captured_spawn(timeout: Duration) -> test_seams::CapturedSpawn {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(captured) = test_seams::captured_spawn() {
+                return captured;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for captured spawn"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn read_pipe_to_eof(handle: HANDLE) -> Vec<u8> {
+        let mut all = Vec::new();
+        let mut buffer = [0u8; 512];
+        loop {
+            let mut read = 0u32;
+            // SAFETY: handle is a valid pipe read handle and buffer is writable.
+            let ok = unsafe {
+                ReadFile(
+                    handle,
+                    buffer.as_mut_ptr(),
+                    buffer.len() as u32,
+                    &mut read,
+                    ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                all.extend_from_slice(&buffer[..read as usize]);
+                if read == 0 {
+                    return all;
+                }
+            } else {
+                let error = unsafe { GetLastError() };
+                if error == ERROR_BROKEN_PIPE {
+                    return all;
+                }
+                panic!("ReadFile failed with Win32 error {error}");
+            }
+        }
+    }
+
+    fn simple_env() -> Vec<(&'static str, &'static str)> {
+        vec![("GEV_TEST_TOKEN", "se2b1b")]
+    }
+
+    fn reset_process_seams() {
+        test_seams::reset_operation_counters();
+        test_seams::clear_job_query_failure();
+        let _ = test_seams::take_forced_resume();
+        let _ = test_seams::take_assignment_unknown();
+        let _ = test_seams::take_assignment_failure();
+        test_seams::reset_pre_resume_barrier();
+    }
+
+    #[test]
+    fn normal_process_exit_is_reclaimed_with_complete_cleanup() {
+        reset_process_seams();
+        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("normal-exit");
+        let exe = helper_exe();
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &exe,
+            &["exit".to_string(), "0".to_string()],
+            &dir,
+            &simple_env(),
+            Duration::from_secs(5),
+            test_child_stdio(),
+        );
+        let run = run_supervisor(registry, dispatch, spec, ExecControl::new());
+        assert_eq!(run.result.outcome, ExecOutcome::Exited(0));
+        assert_eq!(run.result.cleanup, CleanupStatus::Complete);
+        assert_eq!(run.assignment_state, AssignmentState::Confirmed);
+        assert_eq!(run.resume_state, ResumeState::Released);
+        assert!(run.leader_exit_known);
+        assert_eq!(run.live_members, Some(0));
+        assert!(run.result.custody_id.is_none());
+        assert_eq!(test_seams::terminate_job_calls(), 0);
+        assert_eq!(test_seams::terminate_process_calls(), 0);
+    }
+
+    #[test]
+    fn normal_leader_exit_terminates_surviving_descendant_and_proves_empty_job() {
+        reset_process_seams();
+        test_seams::arm_capture_spawn();
+        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("leader-descendant");
+        let leader_pid_file = dir.join("leader.pid");
+        let desc_pid_file = dir.join("desc.pid");
+        let desc_ready = dir.join("desc.ready");
+        let ready = dir.join("leader.ready");
+        let trigger = dir.join("leader.trigger");
+        let exe = helper_exe();
+        let args = vec![
+            "leader_descendant".to_string(),
+            leader_pid_file.to_string_lossy().into_owned(),
+            desc_pid_file.to_string_lossy().into_owned(),
+            desc_ready.to_string_lossy().into_owned(),
+            ready.to_string_lossy().into_owned(),
+            trigger.to_string_lossy().into_owned(),
+        ];
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &exe,
+            &args,
+            &dir,
+            &simple_env(),
+            Duration::from_secs(10),
+            test_child_stdio(),
+        );
+        let (rx, thread) = spawn_supervisor(registry, dispatch, spec, ExecControl::new());
+        wait_for_file(&ready, Duration::from_secs(4));
+        let leader_pid = read_pid(&leader_pid_file);
+        let desc_pid = read_pid(&desc_pid_file);
+        let leader = TestProcess::open(leader_pid);
+        let descendant = TestProcess::open(desc_pid);
+        assert!(leader.is_alive());
+        assert!(descendant.is_alive());
+        let captured = wait_captured_spawn(Duration::from_secs(2));
+        assert!(process_is_in_job(descendant.raw(), captured.job as HANDLE).unwrap());
+        fs::write(&trigger, "go").expect("trigger leader exit");
+        let run = await_supervisor(rx, thread, Duration::from_secs(5));
+        assert_eq!(run.result.outcome, ExecOutcome::Exited(0));
+        assert_eq!(run.result.cleanup, CleanupStatus::Complete);
+        assert_eq!(run.live_members, Some(0));
+        // Zero active members at supervisor return is deliberately distinct
+        // from eventual signalling of an independently retained descendant
+        // handle. Record the return-time observation and then require the
+        // bounded independent watchdog wait to succeed.
+        let signaled_at_return = !descendant.is_alive();
+        let _ = signaled_at_return;
+        assert!(
+            descendant.wait_signaled(Duration::from_secs(3)),
+            "independently retained descendant handle did not signal"
+        );
+        assert!(leader.wait_signaled(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn explicit_cancellation_observes_running_leader_and_reclaims_job() {
+        reset_process_seams();
+        test_seams::arm_capture_spawn();
+        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("cancellation");
+        let marker = dir.join("ran");
+        let pid_file = dir.join("pid");
+        let ready = dir.join("ready");
+        let exe = helper_exe();
+        let control = ExecControl::new();
+        let args = vec![
+            "marker_run".to_string(),
+            marker.to_string_lossy().into_owned(),
+            pid_file.to_string_lossy().into_owned(),
+            ready.to_string_lossy().into_owned(),
+            "30000".to_string(),
+        ];
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &exe,
+            &args,
+            &dir,
+            &simple_env(),
+            Duration::from_secs(10),
+            test_child_stdio(),
+        );
+        let (rx, thread) = spawn_supervisor(registry, dispatch, spec, control.clone());
+        wait_for_file(&ready, Duration::from_secs(4));
+        assert!(marker.exists(), "helper must have run before cancellation");
+        let child = TestProcess::open(read_pid(&pid_file));
+        assert!(child.is_alive());
+        let captured = wait_captured_spawn(Duration::from_secs(2));
+        assert!(process_is_in_job(child.raw(), captured.job as HANDLE).unwrap());
+        control.cancel();
+        let run = await_supervisor(rx, thread, Duration::from_secs(5));
+        assert_eq!(run.result.outcome, ExecOutcome::Cancelled);
+        assert_eq!(run.result.cleanup, CleanupStatus::Complete);
+        assert_eq!(run.live_members, Some(0));
+        assert!(run.leader_exit_known);
+        assert!(child.wait_signaled(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn timeout_is_bounded_and_terminates_owned_job() {
+        reset_process_seams();
+        test_seams::arm_capture_spawn();
+        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("timeout");
+        let pid_file = dir.join("pid");
+        let ready = dir.join("ready");
+        let exe = helper_exe();
+        let args = vec![
+            "run".to_string(),
+            pid_file.to_string_lossy().into_owned(),
+            ready.to_string_lossy().into_owned(),
+            "30000".to_string(),
+        ];
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &exe,
+            &args,
+            &dir,
+            &simple_env(),
+            Duration::from_millis(350),
+            test_child_stdio(),
+        );
+        let started = Instant::now();
+        let (rx, thread) = spawn_supervisor(registry, dispatch, spec, ExecControl::new());
+        wait_for_file(&ready, Duration::from_secs(2));
+        let child = TestProcess::open(read_pid(&pid_file));
+        assert!(child.is_alive());
+        let captured = wait_captured_spawn(Duration::from_secs(2));
+        assert!(process_is_in_job(child.raw(), captured.job as HANDLE).unwrap());
+        let run = await_supervisor(rx, thread, Duration::from_secs(5));
+        let elapsed = started.elapsed();
+        assert_eq!(run.result.outcome, ExecOutcome::TimedOut);
+        assert_eq!(run.result.cleanup, CleanupStatus::Complete);
+        assert_eq!(run.live_members, Some(0));
+        assert!(elapsed >= Duration::from_millis(250), "elapsed {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "elapsed {elapsed:?}");
+        assert!(child.wait_signaled(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn nested_job_member_is_terminated_by_owned_outer_job() {
+        reset_process_seams();
+        test_seams::arm_capture_spawn();
+        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("nested-job");
+        let leader_pid_file = dir.join("leader.pid");
+        let desc_pid_file = dir.join("desc.pid");
+        let desc_ready = dir.join("desc.ready");
+        let ready = dir.join("ready");
+        let exe = helper_exe();
+        let control = ExecControl::new();
+        let args = vec![
+            "nested_job".to_string(),
+            leader_pid_file.to_string_lossy().into_owned(),
+            desc_pid_file.to_string_lossy().into_owned(),
+            desc_ready.to_string_lossy().into_owned(),
+            ready.to_string_lossy().into_owned(),
+        ];
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &exe,
+            &args,
+            &dir,
+            &simple_env(),
+            Duration::from_secs(10),
+            test_child_stdio(),
+        );
+        let (rx, thread) = spawn_supervisor(registry, dispatch, spec, control.clone());
+        let ready_text = wait_for_file(&ready, Duration::from_secs(4));
+        assert_eq!(ready_text.trim(), "OK", "nested job assignment failed");
+        let leader = TestProcess::open(read_pid(&leader_pid_file));
+        let descendant = TestProcess::open(read_pid(&desc_pid_file));
+        assert!(leader.is_alive());
+        assert!(descendant.is_alive());
+        let captured = wait_captured_spawn(Duration::from_secs(2));
+        assert!(process_is_in_job(descendant.raw(), captured.job as HANDLE).unwrap());
+        control.cancel();
+        let run = await_supervisor(rx, thread, Duration::from_secs(5));
+        assert_eq!(run.result.outcome, ExecOutcome::Cancelled);
+        assert_eq!(run.result.cleanup, CleanupStatus::Complete);
+        assert_eq!(run.live_members, Some(0));
+        assert!(descendant.wait_signaled(Duration::from_secs(3)));
+        assert!(leader.wait_signaled(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn restrictive_parent_job_refuses_creation_in_isolated_process() {
+        let exe = std::env::current_exe().expect("test executable");
+        let mut child = Command::new(exe)
+            .arg("--exact")
+            .arg("exec::windows::tests::restrictive_parent_helper_body")
+            .arg("--nocapture")
+            .env("GEV_SE2B1B_RESTRICTIVE_PARENT_JOB", "1")
+            .spawn()
+            .expect("spawn isolated restrictive-parent helper");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll restrictive helper") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("restrictive-parent helper did not finish within watchdog");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(status.success(), "isolated restrictive-parent test failed");
+    }
+
+    #[test]
+    fn restrictive_parent_helper_body() {
+        if std::env::var_os("GEV_SE2B1B_RESTRICTIVE_PARENT_JOB").is_none() {
+            return;
+        }
+        reset_process_seams();
+        let exe = helper_exe();
+        let job = create_parent_limit_one_job();
+        let current = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
+        // SAFETY: both handles are valid; active limit 1 with this process
+        // already charged makes CreateProcessW refuse creation with 1816.
+        let assigned = unsafe { AssignProcessToJobObject(job.raw().expect("job raw"), current) };
+        assert_ne!(assigned, 0, "assign current process to restrictive job");
+        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("restrictive-parent");
+        let marker = dir.join("ran");
+        let pid_file = dir.join("pid");
+        let ready = dir.join("ready");
+        let args = vec![
+            "marker_run".to_string(),
+            marker.to_string_lossy().into_owned(),
+            pid_file.to_string_lossy().into_owned(),
+            ready.to_string_lossy().into_owned(),
+            "30000".to_string(),
+        ];
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &exe,
+            &args,
+            &dir,
+            &simple_env(),
+            Duration::from_secs(2),
+            test_child_stdio(),
+        );
+        let run = execute_process(&registry, dispatch, spec, ExecControl::new());
+        assert!(
+            matches!(run.result.outcome, ExecOutcome::SpawnFailed(_)),
+            "restrictive parent must fail closed, got {:?}",
+            run.result.outcome
+        );
+        assert_eq!(run.result.cleanup, CleanupStatus::Complete);
+        assert!(!marker.exists(), "refused child must not run");
+        let _ = job.close();
+    }
+
+    fn create_parent_limit_one_job() -> OwnedHandle {
+        let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        let job = OwnedHandle::from_null_on_failure(raw).expect("create parent job");
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        info.BasicLimitInformation.ActiveProcessLimit = 1;
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.raw().expect("job raw"),
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        assert_ne!(ok, 0, "configure parent active-process limit");
+        job
+    }
+
+    #[test]
+    fn assignment_failure_with_intact_suspension_never_resumes_and_reclaims() {
+        reset_process_seams();
+        test_seams::arm_assignment_failure(1816);
+        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("assignment-failure");
+        let marker = dir.join("ran");
+        let pid_file = dir.join("pid");
+        let ready = dir.join("ready");
+        let exe = helper_exe();
+        let args = vec![
+            "marker_run".to_string(),
+            marker.to_string_lossy().into_owned(),
+            pid_file.to_string_lossy().into_owned(),
+            ready.to_string_lossy().into_owned(),
+            "30000".to_string(),
+        ];
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &exe,
+            &args,
+            &dir,
+            &simple_env(),
+            Duration::from_secs(2),
+            test_child_stdio(),
+        );
+        let run = run_supervisor(registry, dispatch, spec, ExecControl::new());
+        assert!(matches!(run.result.outcome, ExecOutcome::SpawnFailed(_)));
+        assert_eq!(run.result.cleanup, CleanupStatus::Complete);
+        assert_eq!(run.assignment_state, AssignmentState::Failed);
+        assert_eq!(run.resume_state, ResumeState::NotAttempted);
+        assert_eq!(test_seams::resume_calls(), 0);
+        assert!(!marker.exists(), "failed assignment must never resume");
+        assert_eq!(run.live_members, Some(0));
+    }
+
+    #[test]
+    fn cancellation_after_creation_before_assignment_prevents_assignment_and_resume() {
+        reset_process_seams();
+        test_seams::arm_cancel_at(test_seams::STAGE_AFTER_CREATION);
+        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("cancel-after-create");
+        let marker = dir.join("ran");
+        let pid_file = dir.join("pid");
+        let ready = dir.join("ready");
+        let exe = helper_exe();
+        let args = vec![
+            "marker_run".to_string(),
+            marker.to_string_lossy().into_owned(),
+            pid_file.to_string_lossy().into_owned(),
+            ready.to_string_lossy().into_owned(),
+            "30000".to_string(),
+        ];
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &exe,
+            &args,
+            &dir,
+            &simple_env(),
+            Duration::from_secs(2),
+            test_child_stdio(),
+        );
+        let run = run_supervisor(registry, dispatch, spec, ExecControl::new());
+        assert_eq!(run.result.outcome, ExecOutcome::Cancelled);
+        assert_eq!(run.result.cleanup, CleanupStatus::Complete);
+        assert_eq!(run.assignment_state, AssignmentState::NotAttempted);
+        assert_eq!(run.resume_state, ResumeState::NotAttempted);
+        assert_eq!(test_seams::assign_calls(), 0);
+        assert_eq!(test_seams::resume_calls(), 0);
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn cancellation_after_assignment_and_at_final_pre_resume_boundary_prevents_resume() {
+        for stage in [
+            test_seams::STAGE_AFTER_ASSIGNMENT,
+            test_seams::STAGE_BEFORE_FINAL_PRE_RESUME,
+        ] {
+            reset_process_seams();
+            test_seams::arm_cancel_at(stage);
+            let registry = Arc::new(WindowsOwnershipRegistry::new());
+            let dispatch = fresh_dispatch();
+            let dir = temp_dir("cancel-pre-resume");
+            let marker = dir.join("ran");
+            let pid_file = dir.join("pid");
+            let ready = dir.join("ready");
+            let exe = helper_exe();
+            let args = vec![
+                "marker_run".to_string(),
+                marker.to_string_lossy().into_owned(),
+                pid_file.to_string_lossy().into_owned(),
+                ready.to_string_lossy().into_owned(),
+                "30000".to_string(),
+            ];
+            let spec = make_spec(
+                ExecutionId(dispatch.0),
+                &exe,
+                &args,
+                &dir,
+                &simple_env(),
+                Duration::from_secs(2),
+                test_child_stdio(),
+            );
+            let run = run_supervisor(registry, dispatch, spec, ExecControl::new());
+            assert_eq!(run.result.outcome, ExecOutcome::Cancelled);
+            assert_eq!(run.result.cleanup, CleanupStatus::Complete);
+            assert_eq!(run.assignment_state, AssignmentState::Confirmed);
+            assert_eq!(run.resume_state, ResumeState::NotAttempted);
+            assert_eq!(test_seams::assign_calls(), 1);
+            assert_eq!(test_seams::resume_calls(), 0);
+            assert!(!marker.exists(), "pre-resume cancellation must not execute");
+        }
+    }
+
+    #[test]
+    fn ambiguous_assignment_and_resume_outcomes_retain_truthful_classification() {
+        // Ambiguous assignment: never resume; settle both unassigned process
+        // and private job.
+        reset_process_seams();
+        test_seams::arm_assignment_unknown();
+        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("ambiguous-assignment");
+        let marker = dir.join("ran");
+        let pid_file = dir.join("pid");
+        let ready = dir.join("ready");
+        let exe = helper_exe();
+        let args = vec![
+            "marker_run".to_string(),
+            marker.to_string_lossy().into_owned(),
+            pid_file.to_string_lossy().into_owned(),
+            ready.to_string_lossy().into_owned(),
+            "30000".to_string(),
+        ];
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &exe,
+            &args,
+            &dir,
+            &simple_env(),
+            Duration::from_secs(2),
+            test_child_stdio(),
+        );
+        let run = run_supervisor(registry, dispatch, spec, ExecControl::new());
+        assert!(matches!(run.result.outcome, ExecOutcome::SpawnFailed(_)));
+        assert_eq!(run.result.cleanup, CleanupStatus::Complete);
+        assert_eq!(run.assignment_state, AssignmentState::Failed);
+        assert_eq!(run.resume_state, ResumeState::NotAttempted);
+        assert_eq!(test_seams::resume_calls(), 0);
+        assert!(!marker.exists());
+
+        // ResumeThread classification table: 0, 2..MAX-1 and MAX are all
+        // ambiguous/uncertain, never proven never-executed; no loop occurs.
+        for (raw, last_error, expected_state) in [
+            (0u32, 0u32, ResumeState::AlreadyUnsuspended),
+            (3u32, 0u32, ResumeState::StillSuspended(3)),
+            (u32::MAX, 5u32, ResumeState::Failed(5)),
+        ] {
+            reset_process_seams();
+            test_seams::arm_forced_resume(raw, last_error);
+            let registry = Arc::new(WindowsOwnershipRegistry::new());
+            let dispatch = fresh_dispatch();
+            let dir = temp_dir("ambiguous-resume");
+            let marker = dir.join("ran");
+            let pid_file = dir.join("pid");
+            let ready = dir.join("ready");
+            let args = vec![
+                "marker_run".to_string(),
+                marker.to_string_lossy().into_owned(),
+                pid_file.to_string_lossy().into_owned(),
+                ready.to_string_lossy().into_owned(),
+                "30000".to_string(),
+            ];
+            let spec = make_spec(
+                ExecutionId(dispatch.0),
+                &exe,
+                &args,
+                &dir,
+                &simple_env(),
+                Duration::from_secs(2),
+                test_child_stdio(),
+            );
+            let run = run_supervisor(registry, dispatch, spec, ExecControl::new());
+            assert!(matches!(run.result.outcome, ExecOutcome::Uncertain(_)));
+            assert_eq!(run.result.cleanup, CleanupStatus::Complete);
+            assert_eq!(run.resume_state, expected_state);
+            assert_eq!(test_seams::resume_calls(), 1);
+            assert!(!marker.exists());
+        }
+
+        assert_eq!(
+            classify_resume_thread(0, 0),
+            ResumeThreadClass::AlreadyUnsuspended
+        );
+        assert_eq!(classify_resume_thread(1, 0), ResumeThreadClass::Released);
+        assert_eq!(
+            classify_resume_thread(2, 0),
+            ResumeThreadClass::StillSuspended(2)
+        );
+        assert_eq!(
+            classify_resume_thread(u32::MAX - 1, 0),
+            ResumeThreadClass::StillSuspended(u32::MAX - 1)
+        );
+        assert_eq!(
+            classify_resume_thread(u32::MAX, 9),
+            ResumeThreadClass::CallFailed(9)
+        );
+    }
+
+    #[test]
+    fn native_exit_code_bits_include_259_and_high_bit() {
+        let cases = [("259", 259i32), ("3735928559", 0xdead_beef_u32 as i32)];
+        for (arg, expected) in cases {
+            reset_process_seams();
+            let registry = Arc::new(WindowsOwnershipRegistry::new());
+            let dispatch = fresh_dispatch();
+            let dir = temp_dir("exit-bits");
+            let exe = helper_exe();
+            let spec = make_spec(
+                ExecutionId(dispatch.0),
+                &exe,
+                &["exit".to_string(), arg.to_string()],
+                &dir,
+                &simple_env(),
+                Duration::from_secs(5),
+                test_child_stdio(),
+            );
+            let run = run_supervisor(registry, dispatch, spec, ExecControl::new());
+            assert_eq!(run.result.outcome, ExecOutcome::Exited(expected));
+            assert_eq!(run.result.cleanup, CleanupStatus::Complete);
+            assert_eq!(run.live_members, Some(0));
+        }
+    }
+
+    #[test]
+    fn restricted_inheritance_lists_only_two_child_handles_and_closes_parent_copies() {
+        reset_process_seams();
+        test_seams::arm_capture_spawn();
+        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("inheritance");
+        let ready = dir.join("ready");
+        let trigger = dir.join("trigger");
+        let exe = helper_exe();
+        let token = "se2b1b-token";
+        let (stdin_read, stdin_write) = create_pipe_pair();
+        let (stdout_read, stdout_write) = create_pipe_pair();
+        let _ = stdin_write.close();
+        let mut event_attrs = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: ptr::null_mut(),
+            bInheritHandle: 1,
+        };
+        let event_raw = unsafe { CreateEventW(&mut event_attrs, 1, 0, ptr::null()) };
+        let event = OwnedHandle::from_null_on_failure(event_raw).expect("inheritable event");
+        let event_raw = event.raw().expect("event raw");
+        assert!(handle_is_open(event_raw));
+        let args = vec![
+            "inheritance".to_string(),
+            (event_raw as usize).to_string(),
+            token.to_string(),
+            ready.to_string_lossy().into_owned(),
+            trigger.to_string_lossy().into_owned(),
+        ];
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &exe,
+            &args,
+            &dir,
+            &[("GEV_TEST_TOKEN", token)],
+            Duration::from_secs(10),
+            WindowsChildStdio::new(stdin_read, stdout_write),
+        );
+        test_seams::arm_pre_resume_barrier();
+        let (rx, thread) = spawn_supervisor(registry, dispatch, spec, ExecControl::new());
+        let captured = wait_captured_spawn(Duration::from_secs(2));
+        let barrier_deadline = Instant::now() + Duration::from_secs(2);
+        while !test_seams::pre_resume_barrier_entered() {
+            assert!(
+                Instant::now() < barrier_deadline,
+                "pre-resume barrier not reached"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Parent copies of child-only standard handles were closed before
+        // resume; only the two listed handles were inheritable during create.
+        // Numeric handle-slot reuse makes GetHandleInformation alias-prone in
+        // this multi-threaded host, so the exact pre-resume closure is also
+        // observed through the deterministic seam.
+        assert!(test_seams::child_handles_closed());
+        // Process, thread and Job Object handles remain valid and
+        // non-inheritable while the child is still suspended pre-resume.
+        for raw in [captured.job, captured.process, captured.thread] {
+            let raw = raw as HANDLE;
+            assert!(handle_is_open(raw));
+            let mut flags = 0u32;
+            let ok = unsafe { GetHandleInformation(raw, &mut flags) };
+            assert_ne!(ok, 0);
+            assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
+        }
+        // The unlisted event was inheritable in the parent (positive control
+        // for the hazard) but the child could not signal it.
+        let mut event_flags = 0u32;
+        assert_ne!(
+            unsafe { GetHandleInformation(event_raw, &mut event_flags) },
+            0
+        );
+        assert_ne!(event_flags & HANDLE_FLAG_INHERIT, 0);
+        assert_eq!(unsafe { WaitForSingleObject(event_raw, 0) }, WAIT_TIMEOUT);
+        test_seams::release_pre_resume_barrier();
+        wait_for_file(&ready, Duration::from_secs(4));
+        fs::write(&trigger, "go").expect("release inheritance helper");
+        let run = await_supervisor(rx, thread, Duration::from_secs(5));
+        assert_eq!(run.result.outcome, ExecOutcome::Exited(0));
+        assert_eq!(run.result.cleanup, CleanupStatus::Complete);
+        let output = read_pipe_to_eof(stdout_read.raw().expect("stdout read raw"));
+        let text = String::from_utf8_lossy(&output);
+        for expected in [
+            "EOF_OK",
+            "ENV_OK",
+            "PATH_ABSENT",
+            "STDOUT_OK",
+            "STDERR_OK",
+            "EVENT_NOT_INHERITED",
+        ] {
+            assert!(text.contains(expected), "missing {expected} in {text:?}");
+        }
+        assert!(
+            !text.contains("EVENT_LEAKED"),
+            "unlisted event was inherited"
+        );
+        assert_eq!(unsafe { WaitForSingleObject(event_raw, 0) }, WAIT_TIMEOUT);
+        let _ = event.close();
+        let _ = stdout_read.close();
+    }
+
+    #[test]
+    fn external_leader_termination_is_natural_exit_and_cleans_descendant() {
+        reset_process_seams();
+        test_seams::arm_capture_spawn();
+        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("external-kill");
+        let leader_pid_file = dir.join("leader.pid");
+        let desc_pid_file = dir.join("desc.pid");
+        let desc_ready = dir.join("desc.ready");
+        let ready = dir.join("ready");
+        let trigger = dir.join("trigger");
+        let exe = helper_exe();
+        let args = vec![
+            "leader_descendant".to_string(),
+            leader_pid_file.to_string_lossy().into_owned(),
+            desc_pid_file.to_string_lossy().into_owned(),
+            desc_ready.to_string_lossy().into_owned(),
+            ready.to_string_lossy().into_owned(),
+            trigger.to_string_lossy().into_owned(),
+        ];
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &exe,
+            &args,
+            &dir,
+            &simple_env(),
+            Duration::from_secs(10),
+            test_child_stdio(),
+        );
+        let (rx, thread) = spawn_supervisor(registry, dispatch, spec, ExecControl::new());
+        wait_for_file(&ready, Duration::from_secs(4));
+        let leader = TestProcess::open(read_pid(&leader_pid_file));
+        let descendant = TestProcess::open(read_pid(&desc_pid_file));
+        assert!(leader.is_alive());
+        assert!(descendant.is_alive());
+        let captured = wait_captured_spawn(Duration::from_secs(2));
+        assert!(process_is_in_job(descendant.raw(), captured.job as HANDLE).unwrap());
+        let killed = unsafe { TerminateProcess(leader.raw(), 77) };
+        assert_ne!(killed, 0, "external leader termination");
+        let run = await_supervisor(rx, thread, Duration::from_secs(5));
+        assert_eq!(run.result.outcome, ExecOutcome::Exited(77));
+        assert_eq!(run.result.cleanup, CleanupStatus::Complete);
+        assert_eq!(run.live_members, Some(0));
+        assert!(descendant.wait_signaled(Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn transient_query_failure_does_not_suppress_job_termination_and_rechecks_proof() {
+        reset_process_seams();
+        test_seams::arm_capture_spawn();
+        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("query-failure");
+        let leader_pid_file = dir.join("leader.pid");
+        let desc_pid_file = dir.join("desc.pid");
+        let desc_ready = dir.join("desc.ready");
+        let ready = dir.join("ready");
+        let trigger = dir.join("trigger");
+        let exe = helper_exe();
+        let args = vec![
+            "leader_descendant".to_string(),
+            leader_pid_file.to_string_lossy().into_owned(),
+            desc_pid_file.to_string_lossy().into_owned(),
+            desc_ready.to_string_lossy().into_owned(),
+            ready.to_string_lossy().into_owned(),
+            trigger.to_string_lossy().into_owned(),
+        ];
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &exe,
+            &args,
+            &dir,
+            &simple_env(),
+            Duration::from_secs(10),
+            test_child_stdio(),
+        );
+        let (rx, thread) = spawn_supervisor(registry, dispatch, spec, ExecControl::new());
+        wait_for_file(&ready, Duration::from_secs(4));
+        let descendant = TestProcess::open(read_pid(&desc_pid_file));
+        assert!(descendant.is_alive());
+        let captured = wait_captured_spawn(Duration::from_secs(2));
+        assert!(process_is_in_job(descendant.raw(), captured.job as HANDLE).unwrap());
+        test_seams::arm_job_query_failure(5, 1);
+        fs::write(&trigger, "go").expect("trigger leader exit");
+        let run = await_supervisor(rx, thread, Duration::from_secs(5));
+        assert_eq!(run.result.outcome, ExecOutcome::Exited(0));
+        assert_eq!(run.result.cleanup, CleanupStatus::Complete);
+        assert_eq!(run.live_members, Some(0));
+        assert!(
+            test_seams::terminate_job_calls() >= 1,
+            "transient query failure must not suppress job termination"
+        );
+        assert!(descendant.wait_signaled(Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn genuine_ownership_loss_stops_job_operations_and_is_not_retargeted() {
+        reset_process_seams();
+        test_seams::arm_capture_spawn();
+        test_seams::arm_job_query_failure(ERROR_INVALID_HANDLE, usize::MAX);
+        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("ownership-loss");
+        let marker = dir.join("ran");
+        let pid_file = dir.join("pid");
+        let ready = dir.join("ready");
+        let exe = helper_exe();
+        let control = ExecControl::new();
+        let args = vec![
+            "marker_run".to_string(),
+            marker.to_string_lossy().into_owned(),
+            pid_file.to_string_lossy().into_owned(),
+            ready.to_string_lossy().into_owned(),
+            "30000".to_string(),
+        ];
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &exe,
+            &args,
+            &dir,
+            &simple_env(),
+            Duration::from_secs(10),
+            test_child_stdio(),
+        );
+        let (rx, thread) = spawn_supervisor(registry.clone(), dispatch, spec, control.clone());
+        wait_for_file(&ready, Duration::from_secs(4));
+        let mut child = TestProcess::open(read_pid(&pid_file));
+        assert!(child.is_alive());
+        let captured = wait_captured_spawn(Duration::from_secs(2));
+        control.cancel();
+        let run = await_supervisor(rx, thread, Duration::from_secs(5));
+        let failure = match &run.result.cleanup {
+            CleanupStatus::Failed(failure) => failure,
+            other => panic!("expected failed cleanup, got {other:?}"),
+        };
+        assert_eq!(failure.phase, CustodyPhase::OwnershipLost);
+        assert!(!failure.leader_exit_known);
+        assert_eq!(failure.live_members, None);
+        assert!(failure.resources_not_reclaimed);
+        assert_eq!(test_seams::terminate_job_calls(), 0);
+        let custody_id = run.result.custody_id.expect("ownership lost custody token");
+        let report = registry.status(custody_id).expect("ownership lost report");
+        assert_eq!(report.phase, CustodyPhase::OwnershipLost);
+        // The genuinely lost job handle was forgotten without a stale close;
+        // the exact process was not retargeted by PID or terminated.
+        assert!(handle_is_open(captured.job as HANDLE));
+        assert!(child.is_alive());
+        // Test-only cleanup of the unresolved helper and the simulated-lost
+        // native handle (the supervisor itself must not close it).
+        let _ = child.handle.as_mut().and_then(|handle| {
+            handle.raw().map(|raw| unsafe {
+                TerminateProcess(raw, 0);
+            })
+        });
+        assert!(child.wait_signaled(Duration::from_secs(2)));
+        test_seams::clear_job_query_failure();
+        let abandoned = registry.abandon(custody_id).expect("abandon report");
+        assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+        assert!(abandoned.resources_not_reclaimed);
+        // Simulated lost handle stayed open for the test to close manually.
+        let leaked_job = OwnedHandle::from_null_on_failure(captured.job as HANDLE)
+            .expect("captured lost job raw");
+        let _ = leaked_job.close();
+    }
+
+    #[test]
+    fn panic_after_confirmed_acquisition_emergency_cleanup_settles_suspended_process() {
+        reset_process_seams();
+        test_seams::arm_capture_spawn();
+        test_seams::arm_panic_after_acquisition_success();
+        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("panic-acquisition");
+        let marker = dir.join("ran");
+        let pid_file = dir.join("pid");
+        let ready = dir.join("ready");
+        let exe = helper_exe();
+        let args = vec![
+            "marker_run".to_string(),
+            marker.to_string_lossy().into_owned(),
+            pid_file.to_string_lossy().into_owned(),
+            ready.to_string_lossy().into_owned(),
+            "30000".to_string(),
+        ];
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &exe,
+            &args,
+            &dir,
+            &simple_env(),
+            Duration::from_secs(2),
+            test_child_stdio(),
+        );
+        let panic = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _ = execute_process(&registry, dispatch, spec, ExecControl::new());
+        }));
+        assert!(
+            panic.is_err(),
+            "seam must unwind after confirmed acquisition"
+        );
+        assert!(!marker.exists());
+        let report = registry
+            .status_for_dispatch(dispatch)
+            .expect("dispatch lookup survives acquisition panic");
+        assert_eq!(report.phase, CustodyPhase::Reclaimed);
+        let captured = wait_captured_spawn(Duration::from_secs(2));
+        for raw in [
+            captured.process,
+            captured.thread,
+            captured.job,
+            captured.child_stdin,
+            captured.child_stdout,
+        ] {
+            assert!(!handle_is_open(raw as HANDLE));
+        }
+        // The exact suspended process was terminated by the emergency unwind
+        // path; if the process object is still openable it must be signaled.
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                captured.process_id,
+            )
+        };
+        if !raw.is_null() {
+            let handle = OwnedHandle::from_null_on_failure(raw).expect("reopened process");
+            let signaled =
+                unsafe { WaitForSingleObject(handle.raw().expect("raw"), 2000) == WAIT_OBJECT_0 };
+            let _ = handle.close();
+            assert!(
+                signaled,
+                "emergency unwind did not terminate suspended child"
+            );
+        }
+        assert!(!marker.exists(), "suspended process must never resume");
+    }
+
+    #[test]
+    fn unresolved_process_custody_is_retained_then_proven_by_reclaimer() {
+        reset_process_seams();
+        test_seams::arm_capture_spawn();
+        test_seams::arm_job_query_failure(5, usize::MAX);
+        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("unresolved-custody");
+        let marker = dir.join("ran");
+        let pid_file = dir.join("pid");
+        let ready = dir.join("ready");
+        let exe = helper_exe();
+        let control = ExecControl::new();
+        let args = vec![
+            "marker_run".to_string(),
+            marker.to_string_lossy().into_owned(),
+            pid_file.to_string_lossy().into_owned(),
+            ready.to_string_lossy().into_owned(),
+            "30000".to_string(),
+        ];
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &exe,
+            &args,
+            &dir,
+            &simple_env(),
+            Duration::from_secs(10),
+            test_child_stdio(),
+        );
+        let (rx, thread) = spawn_supervisor(registry.clone(), dispatch, spec, control.clone());
+        wait_for_file(&ready, Duration::from_secs(4));
+        let child = TestProcess::open(read_pid(&pid_file));
+        assert!(child.is_alive());
+        let captured = wait_captured_spawn(Duration::from_secs(2));
+        assert!(process_is_in_job(child.raw(), captured.job as HANDLE).unwrap());
+        control.cancel();
+        let run = await_supervisor(rx, thread, Duration::from_secs(5));
+        let failure = match &run.result.cleanup {
+            CleanupStatus::Failed(failure) => failure,
+            other => panic!("expected unresolved cleanup, got {other:?}"),
+        };
+        assert_eq!(failure.phase, CustodyPhase::Unresolved);
+        assert!(failure.leader_exit_known);
+        assert_eq!(failure.live_members, None);
+        let custody_id = run.result.custody_id.expect("unresolved custody token");
+        let report = registry.status(custody_id).expect("retained report");
+        assert!(!report.phase.releases_barrier());
+        assert!(child.wait_signaled(Duration::from_secs(2)));
+        assert!(handle_is_open(captured.process as HANDLE));
+        assert!(handle_is_open(captured.job as HANDLE));
+        // Clear the deterministic query fault and let the single reclaimer
+        // produce the positive proof and release the retained handles.
+        test_seams::clear_job_query_failure();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let reclaimed = registry
+                .status(custody_id)
+                .is_some_and(|report| report.phase == CustodyPhase::Reclaimed);
+            if reclaimed
+                && !handle_is_open(captured.process as HANDLE)
+                && !handle_is_open(captured.job as HANDLE)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "reclaimer did not settle retained custody"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let terminated_after_proof = test_seams::terminate_job_calls();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(test_seams::terminate_job_calls(), terminated_after_proof);
+    }
+
+    #[test]
+    fn safely_settled_resources_are_disposed_exactly_once() {
+        reset_process_seams();
+        test_seams::arm_capture_spawn();
+        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("exactly-once");
+        let exe = helper_exe();
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &exe,
+            &["exit".to_string(), "0".to_string()],
+            &dir,
+            &simple_env(),
+            Duration::from_secs(5),
+            test_child_stdio(),
+        );
+        test_seams::reset_operation_counters();
+        let run = run_supervisor(registry.clone(), dispatch, spec, ExecControl::new());
+        assert_eq!(run.result.outcome, ExecOutcome::Exited(0));
+        assert_eq!(run.result.cleanup, CleanupStatus::Complete);
+        assert_eq!(run.live_members, Some(0));
+        let captured = wait_captured_spawn(Duration::from_secs(2));
+        for raw in [
+            captured.process,
+            captured.thread,
+            captured.job,
+            captured.child_stdin,
+            captured.child_stdout,
+        ] {
+            assert!(!handle_is_open(raw as HANDLE));
+        }
+        // Five owned handles: job, process, thread, child stdin, child stdout.
+        assert_eq!(test_seams::global_close_attempts(), 5);
+        assert_eq!(test_seams::terminate_job_calls(), 0);
+        assert_eq!(test_seams::terminate_process_calls(), 0);
+        let report = registry
+            .status_for_dispatch(dispatch)
+            .expect("terminal reclaimed report retained");
+        assert_eq!(report.phase, CustodyPhase::Reclaimed);
+        let abandoned = registry.abandon(report.custody_id);
+        assert_eq!(
+            abandoned.map(|report| report.phase),
+            Some(CustodyPhase::Reclaimed)
+        );
+        assert_eq!(test_seams::global_close_attempts(), 5);
+        assert_eq!(test_seams::terminate_job_calls(), 0);
+        assert_eq!(test_seams::terminate_process_calls(), 0);
     }
 }

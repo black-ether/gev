@@ -75,9 +75,10 @@ libc = "=0.2.191"
 # enforcement/verification for credential files — the
 # one sanctioned platform dependency, target-gated to
 # Windows: non-Windows builds never compile it. The
-# version and feature set are gev's, unchanged; the
-# features are the minimum the ACL code (winacl) uses.
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+# version and feature set are gev's; the added JobObjects feature
+# supports SE2b process containment and Pipes provides test-only
+# anonymous standard-handle pipes (no named-pipe implementation).
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
 
 [dev-dependencies]
 # Self-reference (the standard pattern, not a new
