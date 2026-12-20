@@ -1024,19 +1024,16 @@ impl super::custody::CustodyBackend for UnixBackend {
         lease.make_inert();
     }
 
-    fn release_reclaimed(&self, mut lease: OwnedProcess) {
+    fn release_reclaimed(&self, lease: &mut OwnedProcess) {
         lease.make_inert();
-        drop(lease);
     }
 
-    fn release_ownership_lost(&self, mut lease: OwnedProcess) {
+    fn release_ownership_lost(&self, lease: &mut OwnedProcess) {
         lease.make_inert();
-        drop(lease);
     }
 
-    fn dispose_abandoned(&self, mut lease: OwnedProcess) {
+    fn dispose_abandoned(&self, lease: &mut OwnedProcess) {
         lease.make_inert();
-        drop(lease);
     }
 }
 
