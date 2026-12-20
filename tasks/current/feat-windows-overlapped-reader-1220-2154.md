@@ -5,12 +5,16 @@
 Agent Codex. Started 2026-12-20 21:54:54 +08:00.
 
 - [x] A. Create and verify private Windows pipes and stable reader ownership
-- [ ] B. Implement bounded Windows read, completion, cancellation and recovery
+- [x] B. Implement bounded Windows read, completion, cancellation and recovery
 - [ ] Verify regressions, assess packet, archive and push unmerged
 
 ## Checkpoint A
 
 Seven focused tests passed under the adapted E1 suspended-host watchdog outside the sandbox. Native logon-only ACL, privilege-reduced token, occupied server, separate registered foreign client (PID verified, busy), inheritance flags and protected close recovery passed. Injected PID mismatch and pre-close panic retained accurate ownership. Initial build ran before the module existed. The sandbox denied token restriction and writer access. Native opens also needed FILE_READ_ATTRIBUTES, now granted without generic write or instance creation. No new crate. Reader lifecycle, bounded work, fault tests, final regressions and push remain.
+
+## Checkpoint B
+
+A is `f300f0b35b991b81e41d6a74f1bf48a87f03f516`. All 27 focused reader tests passed on Windows 11 Home build 26300 under the watchdog. Added explicit phases, bounded nonblocking turns, drain, exact cancellation and discard-only recovery. Native tests distinguish live issuer cancellation from issuer exit. The first exit test expected successful cancellation but observed NOT_FOUND. Verified a signalled event before late cancellation and aborted completion afterward. Native synchronous and pending bytes, child merged output and EOF, restricted SID denial, cap and cap+1 flood and late discard passed. Controlled seams cover withheld results, failed cancellation, zero progress, NO_DATA, observation failures, uncertain issuance and panic boundaries. Final regressions, archive and push remain.
 
 ## Ownership transitions decided before implementation
 

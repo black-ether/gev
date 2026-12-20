@@ -4844,6 +4844,37 @@ fn main() {
         assert_eq!(run.result.cleanup, CleanupStatus::Complete);
     }
 
+    // The helper writes less than one pipe buffer. Finish process-only
+    // supervision before starting any reads.
+    pub(super) fn run_pipe_writer(lease: &mut reader::ReaderLease, excluded: HANDLE) {
+        let registry = Arc::new(WindowsOwnershipRegistry::new());
+        let dispatch = fresh_dispatch();
+        let dir = temp_dir("named-writer");
+        let trigger = dir.join("trigger");
+        fs::write(&trigger, "go").unwrap();
+        let args = [
+            "inheritance".into(),
+            (excluded as usize).to_string(),
+            "pipe".into(),
+            dir.join("ready").to_string_lossy().into_owned(),
+            trigger.to_string_lossy().into_owned(),
+        ];
+        let (stdin, input) = create_pipe_pair();
+        input.close().unwrap();
+        let spec = make_spec(
+            ExecutionId(dispatch.0),
+            &helper_exe(),
+            &args,
+            &dir,
+            &[("GEV_TEST_TOKEN", "pipe")],
+            Duration::from_secs(4),
+            WindowsChildStdio::new(stdin, lease.take_writer().unwrap()),
+        );
+        let run = run_supervisor(registry, dispatch, spec, ExecControl::new());
+        assert_eq!(run.result.outcome, ExecOutcome::Exited(0));
+        assert_eq!(run.result.cleanup, CleanupStatus::Complete);
+    }
+
     fn test_child_stdio() -> WindowsChildStdio {
         let (stdin_read, stdin_write) = create_pipe_pair();
         let (stdout_read, stdout_write) = create_pipe_pair();
