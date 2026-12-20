@@ -363,8 +363,8 @@ fn helper_h22_eviction_during_handoff() {
         CustodyRegistry::with_capacity(1),
     ));
     let handoff = QuarantineHandoffSeam::arm();
-    let _enum_seam = SeamGuard::enumeration_failure();
-    let _transfer_seam = SeamGuard::fail_lease_transfer();
+    let enum_seam = SeamGuard::enumeration_failure();
+    let transfer_seam = SeamGuard::fail_lease_transfer();
     let runner = {
         let executor = executor.clone();
         let req = request(400, &command, &cwd, base_env());
@@ -388,6 +388,12 @@ fn helper_h22_eviction_during_handoff() {
         assert_eq!(report.phase, CustodyPhase::Abandoned, "{report:?}");
         report
     };
+
+    // The quarantined failure has already been reached; allow the
+    // filler entries to settle inline so only the retained target fills
+    // the report capacity.
+    drop(enum_seam);
+    drop(transfer_seam);
 
     // Acknowledge and evict the already-recorded terminal report while
     // the original publication is still paused in the handoff seam.
