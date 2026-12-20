@@ -34,19 +34,28 @@
 //! if a later panic prevents returning a token.
 //! [`PreCreationOwnership::arm_process_output_slot`] moves that reservation
 //! into an [`ArmedProcessOutputSlot`] that owns a zeroed
-//! `PROCESS_INFORMATION` output slot. On simulated API success,
-//! [`ArmedProcessOutputSlot::publish_success`] moves the process/thread
-//! handles into the lease with no allocation, validation, callback, test hook
-//! or other fallible operation between success and publication. On failure,
-//! [`ArmedProcessOutputSlot::fail_no_spawn`] ignores the undefined outputs
-//! completely and rolls back the reservation. Failure output values are never
-//! interpreted as resources.
+//! `PROCESS_INFORMATION` output slot and an explicit [`AcquisitionState`]
+//! boundary. Acquisition is performed through the single protected
+//! [`ArmedProcessOutputSlot::acquire_process`] operation, which marks the
+//! attempt before the API call and records confirmed success immediately with
+//! no fallible operation between the API result and accountable lease
+//! ownership. Failure output values are never interpreted as resources.
 //!
-//! If an armed guard unwinds before publication, its reservation's `Drop`
-//! rolls the entry back as no-spawn and the raw output storage is ignored. If
-//! a published owner unwinds, its deposit guard transfers the actual lease to
-//! the custody registry's quarantine/failure path without closing handles or
-//! running hidden cleanup.
+//! Unwind behaviour follows the acquisition state:
+//!
+//! - **Not attempted**: the reservation rolls back as no-spawn and no handle
+//!   ownership is fabricated.
+//! - **Attempted, outcome unknown**: the dispatch entry is retained as a
+//!   truthful terminal failure describing the unknown acquisition outcome;
+//!   undefined output fields are ignored, never adopted or closed.
+//! - **Confirmed failure**: explicit failure rolls the reservation back as
+//!   no-spawn and ignores undefined outputs completely.
+//! - **Confirmed success**: the actual process/thread handles are recorded in
+//!   the lease immediately and any subsequent unwind deposits that actual
+//!   lease into registry quarantine without closing handles or running hidden
+//!   cleanup.
+//! - **Published ownership**: [`PublishedProcess`] unwinds through its
+//!   deposit guard into the same accountable quarantine path.
 //!
 //! The `WindowsBackend::attempt` implementation in this slice makes no
 //! cleanup claim: it quarantines residual ownership with a truthful error.
@@ -103,27 +112,43 @@ pub(crate) mod test_seams {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    static PANIC_BEFORE_PUBLICATION: AtomicBool = AtomicBool::new(false);
+    static PANIC_BEFORE_ACQUISITION: AtomicBool = AtomicBool::new(false);
+    static PANIC_AFTER_ACQUISITION_SUCCESS: AtomicBool = AtomicBool::new(false);
     static PANIC_AFTER_PUBLICATION: AtomicBool = AtomicBool::new(false);
 
     thread_local! {
         static CLOSE_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
     }
 
-    pub(crate) fn arm_panic_before_publication() {
-        PANIC_BEFORE_PUBLICATION.store(true, Ordering::SeqCst);
+    pub(crate) fn arm_panic_before_acquisition() {
+        PANIC_BEFORE_ACQUISITION.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn arm_panic_after_acquisition_success() {
+        PANIC_AFTER_ACQUISITION_SUCCESS.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn arm_panic_after_publication() {
         PANIC_AFTER_PUBLICATION.store(true, Ordering::SeqCst);
     }
 
-    /// Deterministic fault seam immediately before publication: simulates a
-    /// panic in pre-launch preparation after the output slot was written but
-    /// before any ownership was published.
-    pub(crate) fn maybe_panic_before_publication() {
-        if PANIC_BEFORE_PUBLICATION.swap(false, Ordering::SeqCst) {
-            panic!("ownership test seam: panic before publication");
+    /// Deterministic fault seam inside the protected acquisition operation
+    /// after arming but before the acquisition attempt is marked. Unwinding
+    /// here must roll back as no-spawn without fabricating ownership.
+    pub(crate) fn maybe_panic_before_acquisition_attempt() {
+        if PANIC_BEFORE_ACQUISITION.swap(false, Ordering::SeqCst) {
+            panic!("ownership test seam: panic after arming before acquisition");
+        }
+    }
+
+    /// Deterministic fault seam after confirmed acquisition success has been
+    /// recorded in the lease, but before normal publication returns to the
+    /// caller. Unwinding here must retain the actual handles.
+    pub(crate) fn maybe_panic_after_acquisition_success() {
+        if PANIC_AFTER_ACQUISITION_SUCCESS.swap(false, Ordering::SeqCst) {
+            panic!(
+                "ownership test seam: panic after confirmed acquisition success before publication"
+            );
         }
     }
 
@@ -506,17 +531,17 @@ impl PreCreationOwnership {
 
     /// Arm the process/thread output storage before the future creation call.
     /// The output slot stays owned by this guard and is never interpreted as
-    /// a resource until successful publication.
+    /// a resource until a confirmed successful acquisition is recorded.
     pub(crate) fn arm_process_output_slot(self) -> ArmedProcessOutputSlot {
         let PreCreationOwnership {
             reservation,
             deposit,
             lease,
         } = self;
+        let custody_id = reservation.id();
         ArmedProcessOutputSlot {
-            reservation,
-            deposit,
-            lease,
+            custody_id,
+            guard: AcquisitionGuard::new(reservation, deposit, lease),
             outputs: PROCESS_INFORMATION::default(),
         }
     }
@@ -534,61 +559,199 @@ impl PreCreationOwnership {
     }
 }
 
-/// Armed pre-creation ownership slot that owns the zeroed future
-/// `PROCESS_INFORMATION` output storage.
+/// Explicit acquisition-state boundary for the armed output slot.
 ///
-/// It has no custom `Drop`: if unwound before publication, its reservation's
-/// own `Drop` removes the pre-resource entry and its raw output storage is
-/// simply ignored (never closed or converted into resources).
+/// The distinction matters across unwinding: only states strictly before
+/// acquisition may roll back as no-spawn; once acquisition may have occurred
+/// the custody record must survive, and confirmed success must retain the
+/// actual acquired handles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcquisitionState {
+    /// The armed slot exists but no acquisition call has been attempted.
+    NotAttempted,
+    /// The acquisition call was entered, but no confirmed success/failure
+    /// outcome was recorded. Undefined outputs must not be adopted.
+    AttemptedUnknown,
+    /// The acquisition API explicitly reported failure. No resource exists;
+    /// output fields are undefined and must be ignored.
+    ConfirmedFailure,
+    /// The acquisition API reported success and the actual process/thread
+    /// handles have been recorded in the lease.
+    ConfirmedSuccess,
+    /// Confirmed ownership has been published to the caller as
+    /// [`PublishedProcess`].
+    Published,
+}
+
+/// Confirmed no-spawn acquisition result: the API reported failure, its
+/// output fields were ignored, and the reservation was rolled back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AcquisitionFailure;
+
+/// Unwind-safe owner of the pre-creation reservation, deposit and lease.
+///
+/// State transitions are explicit and infallible; `Drop` implements the
+/// state-dependent unwind boundary without ever interpreting undefined API
+/// output fields or running hidden destructive cleanup.
+struct AcquisitionGuard {
+    reservation: Option<CustodyReservation<WindowsBackend>>,
+    deposit: Option<CustodyDeposit<WindowsBackend>>,
+    lease: Option<WindowsLease>,
+    state: AcquisitionState,
+}
+
+impl AcquisitionGuard {
+    fn new(
+        reservation: CustodyReservation<WindowsBackend>,
+        deposit: CustodyDeposit<WindowsBackend>,
+        lease: WindowsLease,
+    ) -> AcquisitionGuard {
+        AcquisitionGuard {
+            reservation: Some(reservation),
+            deposit: Some(deposit),
+            lease: Some(lease),
+            state: AcquisitionState::NotAttempted,
+        }
+    }
+
+    /// Mark the acquisition call as about to run. From this point on an
+    /// implicit unwind can never remove the custody entry as no-spawn.
+    fn mark_attempted(&mut self) {
+        self.state = AcquisitionState::AttemptedUnknown;
+        if let Some(reservation) = self.reservation.as_ref() {
+            reservation.mark_post_fork();
+        }
+    }
+
+    /// Confirmed acquisition failure: deliberately roll back as no-spawn.
+    fn confirm_failure_and_rollback(&mut self) {
+        self.state = AcquisitionState::ConfirmedFailure;
+        if let Some(reservation) = self.reservation.take() {
+            reservation.cancel_no_spawn();
+        }
+        let _ = self.deposit.take();
+        let _ = self.lease.take();
+    }
+
+    /// Record confirmed acquisition success immediately. Every operation here
+    /// is an infallible field write; nothing fallible or observable occurs
+    /// between the API result and accountable lease ownership.
+    fn record_confirmed_success(&mut self, process: HANDLE, thread: HANDLE) {
+        if let Some(lease) = self.lease.as_mut() {
+            lease.publish_successful_creation(process, thread);
+        }
+        self.state = AcquisitionState::ConfirmedSuccess;
+    }
+
+    /// Move confirmed ownership into normal published ownership. No
+    /// allocation, validation, callback, test hook or fallible conversion
+    /// occurs here.
+    fn into_published(mut self) -> PublishedProcess {
+        self.state = AcquisitionState::Published;
+        PublishedProcess {
+            lease: self.lease.take(),
+            deposit: self.deposit.take(),
+            reservation: self.reservation.take(),
+        }
+    }
+}
+
+impl Drop for AcquisitionGuard {
+    fn drop(&mut self) {
+        match self.state {
+            AcquisitionState::NotAttempted | AcquisitionState::ConfirmedFailure => {
+                if let Some(reservation) = self.reservation.take() {
+                    reservation.cancel_no_spawn();
+                }
+            }
+            AcquisitionState::AttemptedUnknown => {
+                // The API may have created a process, but its outcome was never
+                // confirmed. Output storage is undefined and is intentionally
+                // ignored (never adopted, closed or treated as a handle).
+                if let Some(reservation) = self.reservation.take() {
+                    reservation.fail_unwound_without_lease(
+                        "process acquisition outcome unknown during unwind; \
+                         API output fields not interpreted and no handle ownership recorded",
+                    );
+                }
+            }
+            AcquisitionState::ConfirmedSuccess => {
+                // Confirmed success owns actual handles in the lease; any
+                // unwind deposits the actual lease into registry quarantine.
+                if let Some(lease) = self.lease.take() {
+                    match self.deposit.take() {
+                        Some(deposit) => deposit.on_owned_drop(lease),
+                        None => std::mem::forget(lease),
+                    }
+                }
+            }
+            AcquisitionState::Published => {}
+        }
+    }
+}
+
+/// Armed pre-creation ownership slot that owns the zeroed future
+/// `PROCESS_INFORMATION` output storage and the explicit acquisition-state
+/// guard.
+///
+/// Acquisition and confirmed-success recording are encapsulated in the single
+/// protected [`ArmedProcessOutputSlot::acquire_process`] operation so later
+/// `CreateProcessW` integration cannot insert fallible work between API
+/// success and accountable ownership. Unwinding before the attempt rolls back
+/// as no-spawn; unwinding after acquisition may have occurred retains the
+/// dispatch entry; confirmed success retains the actual handles in quarantine.
 pub(crate) struct ArmedProcessOutputSlot {
-    reservation: CustodyReservation<WindowsBackend>,
-    deposit: CustodyDeposit<WindowsBackend>,
-    lease: WindowsLease,
+    custody_id: CustodyId,
+    guard: AcquisitionGuard,
     outputs: PROCESS_INFORMATION,
 }
 
 impl ArmedProcessOutputSlot {
     pub(crate) fn custody_id(&self) -> CustodyId {
-        self.reservation.id()
+        self.custody_id
     }
 
-    /// Pointer to the stable output storage for the future API call. The
-    /// guarded slot must not move while that call is in progress.
-    pub(crate) fn output_storage(&mut self) -> *mut PROCESS_INFORMATION {
-        &mut self.outputs
-    }
-
-    /// Publish a successful creation infallibly. No allocation, validation,
-    /// callback, test hook or other fallible operation occurs between the
-    /// successful API result and ownership publication.
-    pub(crate) fn publish_success(self) -> PublishedProcess {
-        let ArmedProcessOutputSlot {
-            reservation,
-            deposit,
-            mut lease,
-            outputs,
-        } = self;
-        reservation.mark_post_fork();
-        lease.publish_successful_creation(outputs.hProcess, outputs.hThread);
-        PublishedProcess {
-            lease: Some(lease),
-            deposit: Some(deposit),
-            reservation: Some(reservation),
+    /// Run the creation call and record its result inside one protected
+    /// acquisition operation.
+    ///
+    /// The closure represents only the raw acquisition API call: it receives
+    /// the stable, zeroed `PROCESS_INFORMATION` output storage and returns the
+    /// API's success boolean. The closure must not perform fallible work after
+    /// the API call before returning that boolean; success recording is
+    /// performed immediately here with infallible field writes. On `false` the
+    /// undefined outputs are ignored and the reservation is explicitly rolled
+    /// back as no-spawn.
+    pub(crate) fn acquire_process<F>(
+        mut self,
+        acquire: F,
+    ) -> Result<PublishedProcess, AcquisitionFailure>
+    where
+        F: FnOnce(*mut PROCESS_INFORMATION) -> bool,
+    {
+        #[cfg(test)]
+        test_seams::maybe_panic_before_acquisition_attempt();
+        self.guard.mark_attempted();
+        let success = acquire(&mut self.outputs as *mut PROCESS_INFORMATION);
+        if !success {
+            self.guard.confirm_failure_and_rollback();
+            return Err(AcquisitionFailure);
         }
+        // Confirmed success: capture the actual handles and record ownership
+        // immediately, with no intervening fallible operation or test hook.
+        let process = self.outputs.hProcess;
+        let thread = self.outputs.hThread;
+        self.guard.record_confirmed_success(process, thread);
+        // This seam runs only after successful ownership is accountable.
+        #[cfg(test)]
+        test_seams::maybe_panic_after_acquisition_success();
+        let guard = self.guard;
+        Ok(guard.into_published())
     }
 
-    /// Handle a failed creation: ignore the undefined output parameters
-    /// completely and roll the reservation back as no-spawn.
-    pub(crate) fn fail_no_spawn(self) {
-        let ArmedProcessOutputSlot {
-            reservation,
-            deposit,
-            lease,
-            outputs: _,
-        } = self;
-        reservation.cancel_no_spawn();
-        drop(deposit);
-        drop(lease);
+    /// Explicit confirmed no-spawn failure before an acquisition result is
+    /// recorded: ignore output storage completely and roll back.
+    pub(crate) fn fail_no_spawn(mut self) {
+        self.guard.confirm_failure_and_rollback();
     }
 }
 
@@ -661,6 +824,7 @@ impl Drop for PublishedProcess {
 
 #[cfg(test)]
 mod tests {
+    use super::super::CustodyPhase;
     use super::*;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use windows_sys::Win32::Foundation::GetHandleInformation;
@@ -695,18 +859,24 @@ mod tests {
         unsafe { GetHandleInformation(raw, &mut flags) != 0 }
     }
 
-    fn write_outputs(slot: &mut ArmedProcessOutputSlot, process: HANDLE, thread: HANDLE) {
-        let storage = slot.output_storage();
-        // SAFETY: `storage` points at the slot-owned PROCESS_INFORMATION and
-        // the slot remains alive and unmoved for the write.
+    fn write_outputs_ptr(outputs: *mut PROCESS_INFORMATION, process: HANDLE, thread: HANDLE) {
+        // SAFETY: `outputs` points at the protected slot-owned
+        // PROCESS_INFORMATION for the duration of the acquisition call.
         unsafe {
-            *storage = PROCESS_INFORMATION {
+            *outputs = PROCESS_INFORMATION {
                 hProcess: process,
                 hThread: thread,
                 dwProcessId: 0,
                 dwThreadId: 0,
             };
         }
+    }
+
+    fn close_manual(raw: HANDLE) {
+        OwnedHandle::from_null_on_failure(raw)
+            .expect("valid test handle")
+            .close()
+            .expect("manual cleanup");
     }
 
     fn wait_for_phase(
@@ -829,71 +999,188 @@ mod tests {
     }
 
     #[test]
-    fn failure_outputs_are_never_interpreted_as_resources() {
+    fn explicit_acquisition_failure_ignores_undefined_outputs_and_rolls_back() {
         test_seams::reset_close_attempts();
         let registry = WindowsOwnershipRegistry::new();
         let dispatch = fresh_dispatch();
         let pre = registry
             .reserve_pre_creation(dispatch, ExecutionId(2), ExecControl::new())
             .expect("reservation succeeds");
-        let mut armed = pre.arm_process_output_slot();
+        let id = pre.custody_id();
+        let armed = pre.arm_process_output_slot();
 
-        // Failure outputs may be undefined garbage. Put real open handles in
-        // the output slot to prove failure handling ignores them completely.
+        // Failure outputs may be undefined garbage. Write real open handles
+        // into the output slot to prove explicit failure ignores them and
+        // never infers success from nonzero/non-null output fields.
         let process_raw = create_event_raw();
         let thread_raw = create_event_raw();
-        write_outputs(&mut armed, process_raw, thread_raw);
-        armed.fail_no_spawn();
+        let result = armed.acquire_process(|outputs| {
+            write_outputs_ptr(outputs, process_raw, thread_raw);
+            false
+        });
+        assert!(result.is_err());
 
-        assert!(registry.status_for_dispatch(dispatch).is_none());
-        assert!(handle_is_open(process_raw));
-        assert!(handle_is_open(thread_raw));
-        assert_eq!(test_seams::close_attempts(), 0);
-
-        OwnedHandle::from_null_on_failure(process_raw)
-            .expect("valid process-shaped test handle")
-            .close()
-            .expect("manual cleanup");
-        OwnedHandle::from_null_on_failure(thread_raw)
-            .expect("valid thread-shaped test handle")
-            .close()
-            .expect("manual cleanup");
-    }
-
-    #[test]
-    fn panic_before_publication_rolls_back_without_closing_outputs() {
-        test_seams::reset_close_attempts();
-        let registry = WindowsOwnershipRegistry::new();
-        let dispatch = fresh_dispatch();
-        let pre = registry
-            .reserve_pre_creation(dispatch, ExecutionId(3), ExecControl::new())
-            .expect("reservation succeeds");
-        let mut armed = pre.arm_process_output_slot();
-        let process_raw = create_event_raw();
-        let thread_raw = create_event_raw();
-        write_outputs(&mut armed, process_raw, thread_raw);
-
-        test_seams::arm_panic_before_publication();
-        let panic = catch_unwind(AssertUnwindSafe(|| {
-            test_seams::maybe_panic_before_publication();
-            let _published = armed.publish_success();
-        }));
-        assert!(panic.is_err());
-
+        assert!(registry.status(id).is_none());
         assert!(registry.status_for_dispatch(dispatch).is_none());
         assert!(registry.outstanding().is_empty());
         assert!(handle_is_open(process_raw));
         assert!(handle_is_open(thread_raw));
         assert_eq!(test_seams::close_attempts(), 0);
 
-        OwnedHandle::from_null_on_failure(process_raw)
-            .expect("valid test handle")
-            .close()
-            .expect("manual cleanup");
-        OwnedHandle::from_null_on_failure(thread_raw)
-            .expect("valid test handle")
-            .close()
-            .expect("manual cleanup");
+        close_manual(process_raw);
+        close_manual(thread_raw);
+        assert_eq!(test_seams::close_attempts(), 2);
+    }
+
+    #[test]
+    fn panic_before_arming_rolls_back_without_fabricating_ownership() {
+        test_seams::reset_close_attempts();
+        let registry = WindowsOwnershipRegistry::new();
+        let dispatch = fresh_dispatch();
+        let pre = registry
+            .reserve_pre_creation(dispatch, ExecutionId(3), ExecControl::new())
+            .expect("reservation succeeds");
+        let id = pre.custody_id();
+
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _pre = pre;
+            panic!("ownership test seam: panic before arming");
+        }));
+        assert!(panic.is_err());
+
+        assert!(registry.status(id).is_none());
+        assert!(registry.status_for_dispatch(dispatch).is_none());
+        assert!(registry.outstanding().is_empty());
+        assert_eq!(test_seams::close_attempts(), 0);
+    }
+
+    #[test]
+    fn panic_after_arming_before_acquisition_rolls_back_without_fabricating_ownership() {
+        test_seams::reset_close_attempts();
+        let registry = WindowsOwnershipRegistry::new();
+        let dispatch = fresh_dispatch();
+        let pre = registry
+            .reserve_pre_creation(dispatch, ExecutionId(4), ExecControl::new())
+            .expect("reservation succeeds");
+        let id = pre.custody_id();
+        let armed = pre.arm_process_output_slot();
+
+        test_seams::arm_panic_before_acquisition();
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = armed.acquire_process(|_outputs| {
+                panic!("acquisition closure must not run after pre-acquisition panic")
+            });
+        }));
+        assert!(panic.is_err());
+
+        assert!(registry.status(id).is_none());
+        assert!(registry.status_for_dispatch(dispatch).is_none());
+        assert!(registry.outstanding().is_empty());
+        assert_eq!(test_seams::close_attempts(), 0);
+    }
+
+    #[test]
+    fn unknown_acquisition_outcome_retains_entry_without_adopting_outputs() {
+        test_seams::reset_close_attempts();
+        let registry = WindowsOwnershipRegistry::new();
+        let dispatch = fresh_dispatch();
+        let pre = registry
+            .reserve_pre_creation(dispatch, ExecutionId(5), ExecControl::new())
+            .expect("reservation succeeds");
+        let id = pre.custody_id();
+        let armed = pre.arm_process_output_slot();
+        let process_raw = create_event_raw();
+        let thread_raw = create_event_raw();
+
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = armed.acquire_process(|outputs| {
+                write_outputs_ptr(outputs, process_raw, thread_raw);
+                panic!("simulated acquisition interrupted before outcome was confirmed");
+            });
+        }));
+        assert!(panic.is_err());
+
+        let report = registry
+            .status_for_dispatch(dispatch)
+            .expect("dispatch lookup must survive unknown acquisition unwind");
+        assert_eq!(report.custody_id, id);
+        assert_eq!(report.phase, CustodyPhase::Failed);
+        let error = report
+            .last_error
+            .as_deref()
+            .expect("truthful unknown-acquisition error");
+        assert!(error.contains("acquisition outcome unknown"));
+        assert!(error.contains("not interpreted"));
+        assert!(registry.status(id).is_some());
+        assert_eq!(registry.outstanding().len(), 1);
+        // Output fields were undefined and must never be adopted or closed.
+        assert!(handle_is_open(process_raw));
+        assert!(handle_is_open(thread_raw));
+        assert_eq!(test_seams::close_attempts(), 0);
+
+        let abandoned = registry.abandon(id).expect("abandon report");
+        assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+        assert!(abandoned.resources_not_reclaimed);
+        assert!(abandoned
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("acquisition outcome unknown")));
+        assert!(registry.outstanding().is_empty());
+        assert!(handle_is_open(process_raw));
+        assert!(handle_is_open(thread_raw));
+        assert_eq!(test_seams::close_attempts(), 0);
+
+        close_manual(process_raw);
+        close_manual(thread_raw);
+        assert_eq!(test_seams::close_attempts(), 2);
+    }
+
+    #[test]
+    fn panic_after_confirmed_acquisition_success_retains_handles_in_quarantine() {
+        test_seams::reset_close_attempts();
+        let registry = WindowsOwnershipRegistry::new();
+        let dispatch = fresh_dispatch();
+        let pre = registry
+            .reserve_pre_creation(dispatch, ExecutionId(6), ExecControl::new())
+            .expect("reservation succeeds");
+        let id = pre.custody_id();
+        let armed = pre.arm_process_output_slot();
+        let process_raw = create_event_raw();
+        let thread_raw = create_event_raw();
+
+        test_seams::arm_panic_after_acquisition_success();
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = armed.acquire_process(|outputs| {
+                write_outputs_ptr(outputs, process_raw, thread_raw);
+                true
+            });
+        }));
+        assert!(panic.is_err());
+
+        let report = registry
+            .status_for_dispatch(dispatch)
+            .expect("dispatch lookup must survive unwind after confirmed acquisition");
+        assert_eq!(report.custody_id, id);
+        assert_eq!(report.phase, CustodyPhase::Failed);
+        let error = report.last_error.as_deref().expect("truthful unwind error");
+        assert!(error.contains("unwind"));
+        assert!(error.contains("quarantined"));
+        assert!(error.contains("not reclaimed"));
+        assert!(registry.status(id).is_some());
+        assert_eq!(registry.outstanding().len(), 1);
+        // Actual acquired handles remain open and owned by quarantine until
+        // explicit recorded abandonment.
+        assert!(handle_is_open(process_raw));
+        assert!(handle_is_open(thread_raw));
+        assert_eq!(test_seams::close_attempts(), 0);
+
+        let abandoned = registry.abandon(id).expect("abandon report");
+        assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+        assert!(abandoned.resources_not_reclaimed);
+        assert!(registry.outstanding().is_empty());
+        assert!(!handle_is_open(process_raw));
+        assert!(!handle_is_open(thread_raw));
+        assert_eq!(test_seams::close_attempts(), 2);
     }
 
     #[test]
@@ -902,16 +1189,24 @@ mod tests {
         let registry = WindowsOwnershipRegistry::new();
         let dispatch = fresh_dispatch();
         let pre = registry
-            .reserve_pre_creation(dispatch, ExecutionId(4), ExecControl::new())
+            .reserve_pre_creation(dispatch, ExecutionId(7), ExecControl::new())
             .expect("reservation succeeds");
-        let mut armed = pre.arm_process_output_slot();
+        let id = pre.custody_id();
+        let armed = pre.arm_process_output_slot();
         let process_raw = create_event_raw();
         let thread_raw = create_event_raw();
-        write_outputs(&mut armed, process_raw, thread_raw);
 
         test_seams::arm_panic_after_publication();
         let panic = catch_unwind(AssertUnwindSafe(|| {
-            let published = armed.publish_success();
+            let published = match armed.acquire_process(|outputs| {
+                write_outputs_ptr(outputs, process_raw, thread_raw);
+                true
+            }) {
+                Ok(published) => published,
+                Err(_) => panic!("simulated acquisition success must publish"),
+            };
+            assert_eq!(published.process_handle(), Some(process_raw));
+            assert_eq!(published.thread_handle(), Some(thread_raw));
             test_seams::maybe_panic_after_publication();
             drop(published);
         }));
@@ -920,18 +1215,59 @@ mod tests {
         let report = registry
             .status_for_dispatch(dispatch)
             .expect("published entry remains accountable after panic");
-        assert_eq!(report.phase, super::super::CustodyPhase::Failed);
+        assert_eq!(report.custody_id, id);
+        assert_eq!(report.phase, CustodyPhase::Failed);
         assert!(report.last_error.as_deref().is_some_and(|error| {
             error.contains("unwind") && error.contains("not reclaimed")
         }));
+        assert_eq!(registry.outstanding().len(), 1);
         assert!(handle_is_open(process_raw));
         assert!(handle_is_open(thread_raw));
         assert_eq!(test_seams::close_attempts(), 0);
-        assert_eq!(registry.outstanding().len(), 1);
 
-        let abandoned = registry.abandon(report.custody_id).expect("abandon report");
-        assert_eq!(abandoned.phase, super::super::CustodyPhase::Abandoned);
+        let abandoned = registry.abandon(id).expect("abandon report");
+        assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
         assert!(abandoned.resources_not_reclaimed);
+        assert!(!handle_is_open(process_raw));
+        assert!(!handle_is_open(thread_raw));
+        assert_eq!(test_seams::close_attempts(), 2);
+    }
+
+    #[test]
+    fn recorded_abandonment_disposes_quarantined_handles_exactly_once() {
+        test_seams::reset_close_attempts();
+        let registry = WindowsOwnershipRegistry::new();
+        let dispatch = fresh_dispatch();
+        let pre = registry
+            .reserve_pre_creation(dispatch, ExecutionId(8), ExecControl::new())
+            .expect("reservation succeeds");
+        let id = pre.custody_id();
+        let armed = pre.arm_process_output_slot();
+        let process_raw = create_event_raw();
+        let thread_raw = create_event_raw();
+
+        test_seams::arm_panic_after_acquisition_success();
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = armed.acquire_process(|outputs| {
+                write_outputs_ptr(outputs, process_raw, thread_raw);
+                true
+            });
+        }));
+        assert!(panic.is_err());
+        assert_eq!(registry.status_for_dispatch(dispatch).expect("retained").phase, CustodyPhase::Failed);
+        assert_eq!(test_seams::close_attempts(), 0);
+
+        let abandoned = registry.abandon(id).expect("first abandon report");
+        assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+        assert!(abandoned.resources_not_reclaimed);
+        assert!(!handle_is_open(process_raw));
+        assert!(!handle_is_open(thread_raw));
+        assert_eq!(test_seams::close_attempts(), 2);
+
+        let repeated = registry.abandon(id).expect("recorded abandon report");
+        assert_eq!(repeated.phase, CustodyPhase::Abandoned);
+        assert_eq!(repeated.custody_id, id);
+        assert!(repeated.resources_not_reclaimed);
         assert!(!handle_is_open(process_raw));
         assert!(!handle_is_open(thread_raw));
         assert_eq!(test_seams::close_attempts(), 2);
@@ -951,10 +1287,7 @@ mod tests {
         assert!(handle_is_open(raw));
         assert_eq!(test_seams::close_attempts(), 0);
 
-        OwnedHandle::from_null_on_failure(raw)
-            .expect("valid test handle")
-            .close()
-            .expect("manual cleanup");
+        close_manual(raw);
         assert_eq!(test_seams::close_attempts(), 1);
     }
 
@@ -964,22 +1297,27 @@ mod tests {
         let registry = WindowsOwnershipRegistry::new();
         let dispatch = fresh_dispatch();
         let pre = registry
-            .reserve_pre_creation(dispatch, ExecutionId(5), ExecControl::new())
+            .reserve_pre_creation(dispatch, ExecutionId(9), ExecControl::new())
             .expect("reservation succeeds");
         let reservation_id = pre.custody_id();
-        let mut armed = pre.arm_process_output_slot();
+        let armed = pre.arm_process_output_slot();
         let process_raw = create_event_raw();
         let thread_raw = create_event_raw();
-        write_outputs(&mut armed, process_raw, thread_raw);
 
-        let published = armed.publish_success();
+        let published = match armed.acquire_process(|outputs| {
+            write_outputs_ptr(outputs, process_raw, thread_raw);
+            true
+        }) {
+            Ok(published) => published,
+            Err(_) => panic!("simulated acquisition success must publish"),
+        };
         assert_eq!(published.process_handle(), Some(process_raw));
         assert_eq!(published.thread_handle(), Some(thread_raw));
         let running = registry
             .status_for_dispatch(dispatch)
             .expect("dispatch lookup preserved after publication");
         assert_eq!(running.custody_id, reservation_id);
-        assert_eq!(running.phase, super::super::CustodyPhase::Running);
+        assert_eq!(running.phase, CustodyPhase::Running);
         assert!(handle_is_open(process_raw));
         assert!(handle_is_open(thread_raw));
         assert_eq!(test_seams::close_attempts(), 0);
@@ -987,11 +1325,7 @@ mod tests {
         let custody_id = published
             .settle(None, None)
             .expect("residual lease remains observable");
-        let failed = wait_for_phase(
-            &registry,
-            dispatch,
-            super::super::CustodyPhase::Failed,
-        );
+        let failed = wait_for_phase(&registry, dispatch, CustodyPhase::Failed);
         assert_eq!(failed.custody_id, custody_id);
         assert!(failed
             .last_error
@@ -1004,7 +1338,7 @@ mod tests {
         assert_eq!(test_seams::close_attempts(), 0);
 
         let abandoned = registry.abandon(custody_id).expect("abandon report");
-        assert_eq!(abandoned.phase, super::super::CustodyPhase::Abandoned);
+        assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
         assert!(abandoned.resources_not_reclaimed);
         assert!(!handle_is_open(process_raw));
         assert!(!handle_is_open(thread_raw));

@@ -1278,6 +1278,26 @@ impl<B: CustodyBackend> CustodyReservation<B> {
         self.registry.map_lock().remove(self.id);
     }
 
+    /// Publish a terminal `Failed` without a lease after an unwind that
+    /// may have created a resource whose ownership could not be
+    /// established (for example a Windows creation call whose returned
+    /// outcome was never confirmed and whose undefined output fields
+    /// must not be adopted). Unlike `cancel_no_spawn`, the entry and
+    /// dispatch lookup are retained; no lease is invented or closed, and
+    /// explicit recorded abandonment remains the only path that releases
+    /// the barrier.
+    pub(crate) fn fail_unwound_without_lease(self, error: &str) {
+        self.settled.set(true);
+        let mut s = self.shared.lock();
+        if !s.phase.is_terminal() && !s.phase.releases_barrier() {
+            s.phase = CustodyPhase::Failed;
+            s.control = None;
+            if s.last_error.is_none() {
+                s.last_error = Some(error.to_string());
+            }
+        }
+    }
+
     /// The lease was confirmed reclaimed: publish the terminal `Reclaimed`
     /// report. Producer-side completion never marks the report
     /// holder-observed; the holder must call `acknowledge` after
