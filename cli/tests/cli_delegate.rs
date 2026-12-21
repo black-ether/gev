@@ -19,6 +19,18 @@ use std::time::Duration;
 
 const FAKE_SOURCE: &str = r#"
 use std::io::{Read as _, Write as _};
+
+#[cfg(windows)]
+fn event_leaked(raw: &str) -> bool {
+    type HANDLE = *mut core::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetEvent(handle: HANDLE) -> i32;
+    }
+    let handle: usize = raw.parse().unwrap();
+    unsafe { SetEvent(handle as HANDLE) != 0 }
+}
+
 fn main() {
     let mut native = std::env::args_os().skip(1);
     match native.next().as_deref().and_then(|arg| arg.to_str()) {
@@ -38,6 +50,26 @@ fn main() {
             std::process::exit(if cfg!(windows) { 513 } else { 37 });
         }
         Some("extension-no-read") => {
+            if let Some(raw) = native
+                .next()
+                .as_deref()
+                .and_then(|arg| arg.to_str())
+                .and_then(|arg| arg.strip_prefix("inherit-event="))
+            {
+                let leaked = {
+                    #[cfg(windows)]
+                    {
+                        event_leaked(raw)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = raw;
+                        false
+                    }
+                };
+                println!("event_leaked={leaked}");
+                std::process::exit(if leaked { 77 } else { 0 });
+            }
             writeln!(std::io::stdout(), "ran without reading stdin").unwrap();
             return;
         }
@@ -345,6 +377,63 @@ fn canonical(path: &Path) -> String {
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod extension_tests {
     use super::*;
+
+    #[cfg(windows)]
+    struct InheritableEvent(usize);
+
+    #[cfg(windows)]
+    impl InheritableEvent {
+        fn new() -> Self {
+            type HANDLE = *mut core::ffi::c_void;
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CreateEventW(
+                    attrs: *const core::ffi::c_void,
+                    manual: i32,
+                    initial: i32,
+                    name: *const u16,
+                ) -> HANDLE;
+                fn DuplicateHandle(
+                    source_process: HANDLE,
+                    source_handle: HANDLE,
+                    target_process: HANDLE,
+                    target_handle: *mut HANDLE,
+                    desired_access: u32,
+                    inherit: i32,
+                    options: u32,
+                ) -> i32;
+                fn GetCurrentProcess() -> HANDLE;
+                fn CloseHandle(handle: HANDLE) -> i32;
+            }
+            let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            assert!(!raw.is_null(), "CreateEventW failed");
+            let process = unsafe { GetCurrentProcess() };
+            let mut inherited = std::ptr::null_mut();
+            assert_ne!(
+                unsafe { DuplicateHandle(process, raw, process, &mut inherited, 0, 1, 0x2) },
+                0,
+                "DuplicateHandle failed"
+            );
+            unsafe { CloseHandle(raw) };
+            Self(inherited as usize)
+        }
+
+        fn raw(&self) -> usize {
+            self.0
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for InheritableEvent {
+        fn drop(&mut self) {
+            type HANDLE = *mut core::ffi::c_void;
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CloseHandle(handle: HANDLE) -> i32;
+            }
+            unsafe { CloseHandle(self.0 as HANDLE) };
+        }
+    }
 
     fn extension_command(layout: &Layout) -> Command {
         let mut command = Command::new(layout.gev());
@@ -1043,6 +1132,72 @@ mod extension_tests {
         }
         drop(input);
         child.wait_with_output().unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extension_dispatch_ignores_decoys_preserves_managed_env_and_does_not_inherit_handles() {
+        let layout = Layout::new("extension-decoys-handles");
+        let package = stage_extension(&layout, "example");
+        for decoy in [
+            layout.root.join(exe_name("fixture")),
+            layout.path_dir.join(exe_name("fixture")),
+            layout.path_dir.join("fixture"),
+        ] {
+            std::fs::copy(&**fake_editor_master(), decoy).unwrap();
+        }
+        let event = InheritableEvent::new();
+        let handle = format!("inherit-event={}", event.raw());
+        let control = Command::new(&**fake_editor_master())
+            .args(["extension-no-read", &handle])
+            .output()
+            .unwrap();
+        assert_eq!(control.status.code(), Some(77), "{}", stdout(&control));
+        assert!(stdout(&control).contains("event_leaked=true"));
+
+        let result = extension_command(&layout)
+            .env("PATH", &layout.path_dir)
+            .env("PATHEXT", ".EXE")
+            .env_remove("GEV_EXTENSION_DATA_DIR")
+            .env("gev_extension_data_dir", "caller-cannot-replace-managed-path")
+            .args(["ext", "run", "example", "probe", &handle])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
+        assert!(
+            stdout(&result).contains("event_leaked=false"),
+            "{}",
+            stdout(&result)
+        );
+
+        std::fs::write(
+            package.parent().unwrap().join(".inherit-environment"),
+            "inherit\n",
+        )
+        .unwrap();
+        let inherited = extension_command(&layout)
+            .env("PATH", &layout.path_dir)
+            .env_remove("GEV_EXTENSION_DATA_DIR")
+            .env("gev_extension_data_dir", "caller-cannot-replace-managed-path")
+            .args(["ext", "run", "example", "read", "a b"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            inherited.status.code(),
+            Some(513),
+            "{}",
+            stderr(&inherited)
+        );
+        let err = stderr(&inherited);
+        assert!(err.contains("secret=Some(\"ambient-value\")"), "{err}");
+        let data = err
+            .lines()
+            .find_map(|line| line.strip_prefix("data="))
+            .unwrap();
+        assert_eq!(
+            canonical(Path::new(data)),
+            canonical(&layout.root.join(".config/gev/extension-data/example"))
+        );
     }
 
     #[test]

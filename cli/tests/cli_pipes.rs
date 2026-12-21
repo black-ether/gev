@@ -413,6 +413,70 @@ fn exe_name(stem: &str) -> String {
     format!("{stem}{}", std::env::consts::EXE_SUFFIX)
 }
 
+fn canonical_path(path: &Path) -> String {
+    path.canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string()
+}
+
+#[cfg(windows)]
+struct InheritableEvent(usize);
+
+#[cfg(windows)]
+impl InheritableEvent {
+    fn new() -> Self {
+        type HANDLE = *mut core::ffi::c_void;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateEventW(
+                attrs: *const core::ffi::c_void,
+                manual: i32,
+                initial: i32,
+                name: *const u16,
+            ) -> HANDLE;
+            fn DuplicateHandle(
+                source_process: HANDLE,
+                source_handle: HANDLE,
+                target_process: HANDLE,
+                target_handle: *mut HANDLE,
+                desired_access: u32,
+                inherit: i32,
+                options: u32,
+            ) -> i32;
+            fn GetCurrentProcess() -> HANDLE;
+            fn CloseHandle(handle: HANDLE) -> i32;
+        }
+        let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!raw.is_null(), "CreateEventW failed");
+        let process = unsafe { GetCurrentProcess() };
+        let mut inherited = std::ptr::null_mut();
+        assert_ne!(
+            unsafe { DuplicateHandle(process, raw, process, &mut inherited, 0, 1, 0x2) },
+            0,
+            "DuplicateHandle failed"
+        );
+        unsafe { CloseHandle(raw) };
+        Self(inherited as usize)
+    }
+
+    fn raw(&self) -> usize {
+        self.0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for InheritableEvent {
+    fn drop(&mut self) {
+        type HANDLE = *mut core::ffi::c_void;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CloseHandle(handle: HANDLE) -> i32;
+        }
+        unsafe { CloseHandle(self.0 as HANDLE) };
+    }
+}
+
 struct Layout {
     root: gev_ai::temp::TestDir,
     bin: PathBuf,
@@ -460,6 +524,23 @@ impl Drop for Layout {
 const FAKE_RRG_SOURCE: &str = r#"
 use std::io::Write;
 
+#[cfg(windows)]
+fn event_leaked() -> Option<bool> {
+    let raw = std::env::var("FAKE_RRG_EVENT_HANDLE").ok()?;
+    let value: usize = raw.parse().ok()?;
+    type HANDLE = *mut core::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetEvent(handle: HANDLE) -> i32;
+    }
+    Some(unsafe { SetEvent(value as HANDLE) } != 0)
+}
+
+#[cfg(not(windows))]
+fn event_leaked() -> Option<bool> {
+    None
+}
+
 fn fnv1a(bytes: &[u8]) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for &b in bytes {
@@ -499,11 +580,20 @@ fn render(sec: &Sec) -> String {
 }
 
 fn main() {
+    let argv0 = std::env::args().next().unwrap_or_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = std::env::var("FAKE_RRG_MODE").unwrap_or_else(|_| "outline".to_string());
     if mode == "fail" {
         eprintln!("fake rrg: boom");
         std::process::exit(3);
+    }
+    if mode == "flood" {
+        let chunk = vec![b'E'; 8192];
+        let mut stderr = std::io::stderr().lock();
+        for _ in 0..32 {
+            stderr.write_all(&chunk).unwrap();
+        }
+        stderr.flush().unwrap();
     }
     // The mutation interposition: rewrite the LIVE
     // file before reading anything, so a gev that
@@ -524,6 +614,13 @@ fn main() {
             text.push('\n');
         }
         text.push_str(&format!("hash={}\n", fnv1a(&bytes)));
+        text.push_str(&format!("argv0={argv0}\n"));
+        if let Ok(cwd) = std::env::current_dir() {
+            text.push_str(&format!("cwd={}\n", cwd.display()));
+        }
+        if let Some(leaked) = event_leaked() {
+            text.push_str(&format!("event_leaked={leaked}\n"));
+        }
         let _ = std::fs::write(&record, text);
     }
     if mode == "garbage" {
@@ -1057,6 +1154,112 @@ fn a_missing_file_is_a_named_failure() {
     assert!(stub.heads().is_empty(), "nothing was sent");
     assert_eq!(stub.dropped(), 0);
 }
+
+    #[cfg(windows)]
+    #[test]
+    fn rrg_outline_does_not_inherit_parent_inheritable_handles() {
+        let stub = start_scripted_stub(&[REPLY]);
+        let home = stored_home("rrghandle", &stub);
+        let layout = Layout::new("rrghandle");
+        layout.plant_rrg_sibling();
+        let doc = layout.root.join("doc.rs");
+        std::fs::write(&doc, ALPHA_DOC).unwrap();
+        let control_record = layout.root.join("rrg-control-record.txt");
+        let record = layout.root.join("rrg-handle-record.txt");
+        let event = InheritableEvent::new();
+        let handle = event.raw().to_string();
+        let control = Command::new(&**fake_rrg_master())
+            .arg(&doc)
+            .env("FAKE_RRG_RECORD", &control_record)
+            .env("FAKE_RRG_EVENT_HANDLE", &handle)
+            .output()
+            .unwrap();
+        assert!(control.status.success());
+        let control_text = std::fs::read_to_string(&control_record).unwrap();
+        assert!(
+            control_text.lines().any(|line| line == "event_leaked=true"),
+            "positive control did not inherit the event: {control_text}"
+        );
+
+        let output = home.run_layout(
+            &layout,
+            &["--file", doc.to_str().unwrap(), "what does alpha do"],
+            &layout.path_dir,
+            &[
+                ("FAKE_RRG_RECORD", record.to_str().unwrap()),
+                ("FAKE_RRG_EVENT_HANDLE", handle.as_str()),
+            ],
+            b"",
+        );
+        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+        assert_eq!(stdout(&output), format!("{REPLY}\n"));
+        let record_text = std::fs::read_to_string(&record).unwrap();
+        assert!(
+            record_text.lines().any(|line| line == "event_leaked=false"),
+            "restricted caller inherited the event: {record_text}"
+        );
+        assert_eq!(stub.dropped(), 0);
+    }
+
+    #[test]
+    fn rrg_outline_captures_drains_stderr_and_preserves_cwd_and_selection() {
+        let stub = start_scripted_stub(&[REPLY]);
+        let home = stored_home("rrgflood", &stub);
+        let layout = Layout::new("rrgflood");
+        layout.plant_rrg_sibling();
+        for decoy in [
+            layout.path_dir.join(exe_name("rrg")),
+            layout.root.join(exe_name("rrg")),
+            layout.path_dir.join("rrg"),
+        ] {
+            std::fs::copy(&**fake_rrg_master(), decoy).unwrap();
+        }
+        let doc = layout.root.join("doc.rs");
+        std::fs::write(&doc, ALPHA_DOC).unwrap();
+        let record = layout.root.join("rrg-record.txt");
+        let output = home.run_layout(
+            &layout,
+            &["--file", doc.to_str().unwrap(), "what does alpha do"],
+            &layout.path_dir,
+            &[
+                ("FAKE_RRG_MODE", "flood"),
+                ("FAKE_RRG_RECORD", record.to_str().unwrap()),
+            ],
+            b"",
+        );
+        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+        assert_eq!(stdout(&output), format!("{REPLY}\n"));
+        assert!(
+            !stderr(&output).contains("EEEEEEEE"),
+            "captured stderr leaked into gev: {}",
+            stderr(&output)
+        );
+        let bodies = stub.bodies();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].contains("1-6  fn alpha() {"),
+            "outline was not captured: {}",
+            bodies[0]
+        );
+        let record_text = std::fs::read_to_string(&record).unwrap();
+        let selected = layout.bin.join(exe_name("rrg"));
+        assert!(
+            record_text.lines().any(|line| {
+                line.strip_prefix("argv0=")
+                    .is_some_and(|value| canonical_path(Path::new(value)) == canonical_path(&selected))
+            }),
+            "selected executable was not preserved: {record_text}"
+        );
+        let work = home.root.join("work");
+        assert!(
+            record_text.lines().any(|line| {
+                line.strip_prefix("cwd=")
+                    .is_some_and(|value| canonical_path(Path::new(value)) == canonical_path(&work))
+            }),
+            "working directory was not inherited: {record_text}"
+        );
+        assert_eq!(stub.dropped(), 0);
+    }
 
 // ---- Invocation-local overrides ------------------
 

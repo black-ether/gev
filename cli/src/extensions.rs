@@ -642,19 +642,53 @@ fn spawn(
     args: &[OsString],
     data: &Path,
     inherit: bool,
-) -> io::Result<std::process::Child> {
-    use std::process::{Command, Stdio};
-    let mut child = Command::new(executable);
-    if !inherit {
-        child.env_clear();
+) -> io::Result<gev_ai::launch::Child> {
+    use gev_ai::launch::{launch, Console, Environment, LaunchSpec, Stdio};
+
+    let mut env: Vec<(OsString, OsString)> = if inherit {
+        std::env::vars_os().collect()
+    } else {
+        Vec::new()
+    };
+    // Match Command::env's Windows case-insensitive replacement: the data
+    // directory is always managed, never taken from the ambient environment.
+    env.retain(|(name, _)| !extension_env_name_matches(name));
+    env.push((
+        OsString::from("GEV_EXTENSION_DATA_DIR"),
+        data.as_os_str().to_owned(),
+    ));
+    launch(LaunchSpec {
+        program: executable.to_path_buf(),
+        args: args.to_vec(),
+        env: Environment::Replace(env),
+        cwd: None,
+        stdin: Stdio::Inherit,
+        stdout: Stdio::Inherit,
+        stderr: Stdio::Inherit,
+        console: Console::Parent,
+    })
+}
+
+#[cfg(windows)]
+fn extension_env_name_matches(name: &OsString) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+
+    let ascii_lower = |unit: u16| {
+        if (b'A' as u16..=b'Z' as u16).contains(&unit) {
+            unit + (b'a' - b'A') as u16
+        } else {
+            unit
+        }
+    };
+    let mut actual = name.encode_wide();
+    let mut expected = "GEV_EXTENSION_DATA_DIR".encode_utf16();
+    loop {
+        match (actual.next(), expected.next()) {
+            (Some(a), Some(b)) if ascii_lower(a) == ascii_lower(b) => {}
+            (None, None) => return true,
+            _ => return false,
+        }
     }
-    child
-        .args(args)
-        .env("GEV_EXTENSION_DATA_DIR", data)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

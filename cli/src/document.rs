@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 
 use gev_ai::retrieval::HostDocument;
@@ -438,16 +439,49 @@ enum RrgOutcome {
 /// stdin null, stdout captured. The path is the
 /// snapshot temp file (C4), never the user's live
 /// file.
-fn run_rrg_outline(rrg: &Path, snapshot_path: &Path) -> RrgOutcome {
-    let Ok(rrg) = std::path::absolute(rrg) else {
-        return RrgOutcome::ExecFailed;
-    };
-    let output = match Command::new(rrg)
+#[cfg(windows)]
+fn run_rrg_process(
+    rrg: &Path,
+    snapshot_path: &Path,
+) -> std::io::Result<std::process::Output> {
+    use gev_ai::launch::{launch, Console, Environment, LaunchSpec, Stdio};
+    use std::ffi::OsString;
+
+    let child = launch(LaunchSpec {
+        program: rrg.to_path_buf(),
+        args: vec![
+            OsString::from("--json"),
+            OsString::from("-d"),
+            OsString::from("32"),
+            snapshot_path.as_os_str().to_os_string(),
+        ],
+        env: Environment::Inherit,
+        cwd: None,
+        stdin: Stdio::Null,
+        stdout: Stdio::Pipe,
+        stderr: Stdio::Pipe,
+        console: Console::Parent,
+    })?;
+    child.wait_with_output()
+}
+
+#[cfg(not(windows))]
+fn run_rrg_process(
+    rrg: &Path,
+    snapshot_path: &Path,
+) -> std::io::Result<std::process::Output> {
+    Command::new(rrg)
         .args(["--json", "-d", "32"])
         .arg(snapshot_path)
         .stdin(Stdio::null())
         .output()
-    {
+}
+
+fn run_rrg_outline(rrg: &Path, snapshot_path: &Path) -> RrgOutcome {
+    let Ok(rrg) = std::path::absolute(rrg) else {
+        return RrgOutcome::ExecFailed;
+    };
+    let output = match run_rrg_process(&rrg, snapshot_path) {
         Ok(output) => output,
         Err(_) => return RrgOutcome::ExecFailed,
     };
