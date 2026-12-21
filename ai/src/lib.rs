@@ -149,6 +149,8 @@ pub mod statefile;
 pub mod client;
 pub mod context;
 pub mod exec;
+#[cfg(windows)]
+pub mod launch;
 pub mod gevcard;
 pub mod paths;
 pub mod persist;

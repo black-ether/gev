@@ -92,6 +92,36 @@ fn command_line_quoting_handles_spaces_quotes_and_trailing_backslashes() {
 }
 
 #[test]
+fn launcher_command_line_encoding_matches_transport_for_shared_inputs() {
+    use crate::launch::windows::encode_command_line;
+
+    let cases = vec![
+        (Path::new(r"C:\Selected\Tool.EXE"), Vec::new()),
+        (
+            Path::new(r"C:\Program Files\Git\bin\bash.exe"),
+            vec![
+                OsString::from(""),
+                OsString::from("plain"),
+                OsString::from("a b"),
+                OsString::from("quote\"inside"),
+                OsString::from("trail\\"),
+                OsString::from("trail space\\"),
+                OsString::from("trail2 space\\\\"),
+                OsString::from("a \"b\"\\"),
+                OsString::from("世界 héllo 😀"),
+                OsString::from_wide(&[0x0041, 0xD800, 0x0042]),
+            ],
+        ),
+    ];
+    for (program, args) in cases {
+        assert_eq!(
+            encode_command_line(program, &args).unwrap(),
+            build_windows_command_line(program, &args)
+        );
+    }
+}
+
+#[test]
 fn git_bash_runner_removes_private_variable_and_ends_with_eval() {
     assert!(GIT_BASH_RUNNER.contains("GEV_INTERNAL_SHELL_COMMAND"));
     assert!(
