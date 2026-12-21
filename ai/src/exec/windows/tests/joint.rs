@@ -586,7 +586,8 @@ fn running_and_final_drain_consumer_panics_never_replay_or_repeat_process_proof(
         assert_eq!(report.attempts, if drain { 2 } else { 1 });
         assert_eq!(test_seams::CLEANUP_CALLS.load(Ordering::SeqCst), 1);
         if drain {
-            assert_eq!(test_seams::terminate_job_calls(), 0);
+            assert_normal_exit_job_termination_contract("final-drain panic normal exit");
+            assert_eq!(test_seams::terminate_process_calls(), 0);
         }
     }
 }

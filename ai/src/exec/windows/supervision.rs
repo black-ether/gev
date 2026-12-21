@@ -4,8 +4,8 @@ use std::time::Instant;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    CreateProcessW, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    EXTENDED_STARTUPINFO_PRESENT, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
 
 use super::super::custody::{BackendAttempt, BackendDisposition};
@@ -503,8 +503,10 @@ pub(crate) fn execute_with_output(
     let startup_info_ptr = &startup_info as *const STARTUPINFOEXW as *const STARTUPINFOW;
     let command_line_ptr = command_line.as_mut_ptr();
     let environment_ptr = environment_block.as_ptr() as *const std::ffi::c_void;
-    let creation_flags =
-        CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+    let creation_flags = CREATE_NO_WINDOW
+        | CREATE_SUSPENDED
+        | EXTENDED_STARTUPINFO_PRESENT
+        | CREATE_UNICODE_ENVIRONMENT;
     let acquire_result = armed.acquire_process(|outputs| {
         // SAFETY: every pointer refers to stable storage prepared above and
         // live across this raw CreateProcessW invocation; the closure only

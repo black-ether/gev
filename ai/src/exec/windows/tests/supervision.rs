@@ -54,7 +54,8 @@ fn normal_process_exit_is_reclaimed_with_complete_cleanup() {
     assert!(run.leader_exit_known);
     assert_eq!(run.live_members, Some(0));
     assert!(run.result.custody_id.is_none());
-    assert_eq!(test_seams::terminate_job_calls(), 0);
+    assert_normal_exit_job_termination_contract("normal process exit");
+    assert_eq!(test_seams::CLEANUP_CALLS.load(Ordering::SeqCst), 1);
     assert_eq!(test_seams::terminate_process_calls(), 0);
 }
 

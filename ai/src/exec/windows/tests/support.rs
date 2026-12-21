@@ -110,6 +110,22 @@ extern "system" {
     fn CreateEventW(attrs: *const core::ffi::c_void, manual: BOOL, initial: BOOL, name: *const u16) -> HANDLE;
     fn SetEvent(handle: HANDLE) -> BOOL;
     fn GetLastError() -> u32;
+    fn GetConsoleWindow() -> HANDLE;
+    fn GetConsoleCP() -> u32;
+    fn GetConsoleOutputCP() -> u32;
+    fn GetConsoleProcessList(processes: *mut u32, count: u32) -> u32;
+    fn GetStdHandle(which: u32) -> HANDLE;
+    fn GetFileType(handle: HANDLE) -> u32;
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        security: *mut core::ffi::c_void,
+        disposition: u32,
+        flags: u32,
+        template: HANDLE,
+    ) -> HANDLE;
+    fn CloseHandle(handle: HANDLE) -> BOOL;
 }
 
 fn write_atomic(path: &str, content: &str) {
@@ -133,6 +149,33 @@ fn run_files(pid_file: &str, ready_file: &str, sleep_ms: u64) {
     write_atomic(pid_file, &std::process::id().to_string());
     write_atomic(ready_file, "OK");
     thread::sleep(Duration::from_millis(sleep_ms));
+}
+
+fn console_open(name: &str) -> String {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0xC000_0000,
+            0x0000_0007,
+            ptr::null_mut(),
+            3,
+            0,
+            ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == (-1isize as HANDLE) {
+        return format!("err:{}", unsafe { GetLastError() });
+    }
+    let kind = unsafe { GetFileType(handle) };
+    unsafe { CloseHandle(handle); }
+    format!("ok:ft={kind}")
+}
+
+fn console_std_type(which: u32) -> String {
+    let handle = unsafe { GetStdHandle(which) };
+    let kind = unsafe { GetFileType(handle) };
+    format!("type={kind}")
 }
 
 fn main() {
@@ -228,6 +271,39 @@ fn main() {
             write_atomic(&args[5], "OK");
             thread::sleep(Duration::from_millis(30000));
             let _ = (inner_job, desc_handle);
+            std::process::exit(0);
+        }
+        Some("console_probe") => {
+            let hwnd = unsafe { GetConsoleWindow() };
+            let mut processes = [0u32; 16];
+            let process_count = unsafe {
+                GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32)
+            };
+            let cp_in = unsafe { GetConsoleCP() };
+            let cp_out = unsafe { GetConsoleOutputCP() };
+            let mut stdin_bytes = Vec::new();
+            let eof = std::io::stdin().read_to_end(&mut stdin_bytes).is_ok();
+            println!("CONSOLE_BEGIN");
+            println!(
+                "get_console_window={}",
+                if hwnd.is_null() {
+                    "none".to_string()
+                } else {
+                    format!("0x{:X}", hwnd as usize)
+                }
+            );
+            println!("console_code_page_in={cp_in}");
+            println!("console_code_page_out={cp_out}");
+            println!("open_conin={}", console_open("CONIN$"));
+            println!("open_conout={}", console_open("CONOUT$"));
+            println!("console_process_count={process_count}");
+            println!("stdin={}", console_std_type((-10i32) as u32));
+            println!("stdout={}", console_std_type((-11i32) as u32));
+            println!("stderr={}", console_std_type((-12i32) as u32));
+            println!("stdin_bytes={}", stdin_bytes.len());
+            println!("eof={}", if eof { "yes" } else { "no" });
+            eprintln!("CONSOLE_STDERR");
+            println!("CONSOLE_END");
             std::process::exit(0);
         }
         Some("inheritance") => {
@@ -688,6 +764,72 @@ pub(super) fn reset_process_seams() {
     let _ = test_seams::take_assignment_unknown();
     let _ = test_seams::take_assignment_failure();
     test_seams::reset_pre_resume_barrier();
+}
+
+/// Contract for normal leader exits under the hidden-console creation policy:
+/// Windows may still have one live console-host job member at the first
+/// settlement poll, so zero or one pre-proof `TerminateJobObject` is allowed.
+/// Whenever one occurred it must have observed the signalled leader, a
+/// concrete nonempty active count, confirmed assignment and no query error;
+/// no additional or post-proof termination is permitted.
+pub(super) fn assert_normal_exit_job_termination_contract(context: &str) {
+    let calls = test_seams::terminate_job_calls();
+    let observations = test_seams::job_termination_observations();
+    assert_eq!(
+        observations.len(),
+        calls,
+        "{context}: every job termination must have one observed accounting state: {observations:?}"
+    );
+    assert!(
+        calls <= 1,
+        "{context}: at most one pre-proof job termination permitted, observed {calls}: {observations:?}"
+    );
+    if calls == 1 {
+        let observation = &observations[0];
+        let mut leader_signaled = None;
+        let mut active: Option<u32> = None;
+        let mut active_seen = false;
+        let mut assignment = None;
+        let mut query_error = None;
+        for part in observation.split_whitespace() {
+            if let Some(value) = part.strip_prefix("leader_signaled=") {
+                leader_signaled = Some(match value {
+                    "true" => true,
+                    "false" => false,
+                    other => panic!("{context}: malformed leader_signaled={other}: {observation}"),
+                });
+            } else if let Some(value) = part.strip_prefix("active=") {
+                active_seen = true;
+                active = value
+                    .strip_prefix("Some(")
+                    .and_then(|value| value.strip_suffix(')'))
+                    .and_then(|value| value.parse::<u32>().ok());
+            } else if let Some(value) = part.strip_prefix("assignment=") {
+                assignment = Some(value);
+            } else if let Some(value) = part.strip_prefix("query_error=") {
+                query_error = Some(value);
+            }
+        }
+        assert_eq!(
+            leader_signaled,
+            Some(true),
+            "{context}: termination before leader exit is not the normal-exit contract: {observation}"
+        );
+        assert!(
+            active_seen && active.is_some_and(|count| count > 0),
+            "{context}: termination requires an observed live job member: {observation}"
+        );
+        assert_eq!(
+            assignment,
+            Some("Confirmed"),
+            "{context}: normal-exit termination requires confirmed assignment: {observation}"
+        );
+        assert_eq!(
+            query_error,
+            Some("None"),
+            "{context}: normal-exit termination requires a successful accounting query: {observation}"
+        );
+    }
 }
 
 /// Serialize fixtures that share process-wide seams and counters. The

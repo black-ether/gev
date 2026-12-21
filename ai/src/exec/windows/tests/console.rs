@@ -1,13 +1,14 @@
-//! SE2-H2a.2 shell compatibility: candidate hidden launches and accepted
-//! executor timeout/cancellation through the existing Job Object path.
+//! SE2-H2a.2 shell compatibility and SE2-H2b production-executor coverage
+//! for hidden Git Bash / PowerShell 7 launches through the Job Object path.
 
 use super::*;
 use crate::exec::windows::transport::{
-    execute_prepared, prepare_shell_and_env, spec_from_prepared, PreparedShellEnv, ShellSelection,
+    execute_prepared, prepare_shell_and_env, spec_from_prepared, PreparedShellEnv, ResourceState,
+    ShellSelection,
 };
 use crate::exec::{
-    CleanupStatus, DispatchId, ExecControl, ExecDialect, ExecOutcome, ExecutionId,
-    PreparedExecRequest, ResolvedShell,
+    CleanupStatus, CustodyPhase, DispatchId, ExecControl, ExecDialect, ExecOutcome, ExecResult,
+    ExecutionId, PreparedExecRequest, ResolvedShell,
 };
 use crate::launch::{launch, Console, Environment, LaunchSpec, Stdio};
 use std::ffi::{c_void, OsString};
@@ -272,6 +273,382 @@ fn executor_timeout_and_explicit_cancellation_for_both_shells() {
             timeout_result.outcome,
             result.outcome,
             result.cleanup
+        );
+    }
+}
+
+fn shell_quote_bash(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn shell_quote_pwsh(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn helper_invocation(dialect: ExecDialect, helper: &std::path::Path, args: &[&str]) -> String {
+    let quote = |value: &str| match dialect {
+        ExecDialect::Bash => shell_quote_bash(value),
+        ExecDialect::PowerShell7 => shell_quote_pwsh(value),
+        ExecDialect::Sh => unreachable!(),
+    };
+    let mut command = match dialect {
+        ExecDialect::Bash => quote(&helper.to_string_lossy()),
+        ExecDialect::PowerShell7 => format!("& {}", quote(&helper.to_string_lossy())),
+        ExecDialect::Sh => unreachable!(),
+    };
+    for arg in args {
+        command.push(' ');
+        command.push_str(&quote(arg));
+    }
+    command
+}
+
+fn console_observation<'a>(text: &'a str, key: &str) -> &'a str {
+    let prefix = format!("{key}=");
+    text.lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("missing {key} in output:\n{text}"))
+}
+
+fn assert_stream_complete(result: &ExecResult, context: &str) {
+    assert_eq!(result.cleanup, CleanupStatus::Complete, "{context}");
+    assert!(
+        result
+            .stream
+            .as_ref()
+            .is_some_and(|stream| stream.complete && stream.eof_reached),
+        "{context}: output stream did not reach complete EOF: {:?}",
+        result.stream
+    );
+}
+
+fn assert_disposed_settlement(
+    registry: &WindowsOwnershipRegistry,
+    dispatch: DispatchId,
+    result: &ExecResult,
+    context: &str,
+) {
+    assert_eq!(result.cleanup, CleanupStatus::Complete, "{context}");
+    assert!(result.custody_id.is_none(), "{context}: custody retained");
+    let report = registry
+        .status_for_dispatch(dispatch)
+        .unwrap_or_else(|| panic!("{context}: missing custody report"));
+    assert_eq!(report.phase, CustodyPhase::Reclaimed, "{context}");
+    assert_eq!(report.attempts, 1, "{context}");
+    let rows = registry.resources();
+    assert_eq!(rows.len(), 1, "{context}: unexpected registry rows");
+    assert!(!rows[0].charged, "{context}: registry row still charged");
+    assert_eq!(rows[0].owner, ResourceState::Disposed, "{context}");
+}
+
+#[test]
+fn production_executor_h2b_git_bash_and_powershell7_regression() {
+    let _fixture = fixture_guard();
+    let root = crate::temp::TestDir::new("se2h2b-production-executor");
+    let helper = helper_exe();
+    for (dialect, name) in [
+        (ExecDialect::Bash, "git-bash"),
+        (ExecDialect::PowerShell7, "powershell7"),
+    ] {
+        let prepared = prepared_shell(dialect);
+        let cwd = root.path().join(name);
+        fs::create_dir_all(&cwd).unwrap();
+
+        // Normal exit, separate stdout/stderr content drained into one pipe.
+        let normal_command = match dialect {
+            ExecDialect::Bash => {
+                "printf 'h2b-normal-out'; printf 'h2b-normal-err' >&2; exit 0"
+            }
+            ExecDialect::PowerShell7 => {
+                "[Console]::Out.Write('h2b-normal-out'); [Console]::Error.Write('h2b-normal-err'); exit 0"
+            }
+            ExecDialect::Sh => unreachable!(),
+        };
+        let req = request(
+            &prepared,
+            normal_command,
+            cwd.clone(),
+            Duration::from_secs(20),
+        );
+        let dispatch = req.dispatch_id;
+        let registry = WindowsOwnershipRegistry::fixture();
+        let result = execute_prepared(&registry, dispatch, &req, ExecControl::new());
+        assert_eq!(
+            result.outcome,
+            ExecOutcome::Exited(0),
+            "{name}: normal exit"
+        );
+        let text = &result.output.text;
+        assert!(
+            text.contains("h2b-normal-out"),
+            "{name}: normal stdout: {text:?}"
+        );
+        assert!(
+            text.contains("h2b-normal-err"),
+            "{name}: normal stderr: {text:?}"
+        );
+        assert_stream_complete(&result, &format!("{name}: normal exit"));
+        assert_disposed_settlement(
+            &registry,
+            dispatch,
+            &result,
+            &format!("{name}: normal exit"),
+        );
+
+        // Nonzero exit status and complete captured output/EOF.
+        let nonzero_command = match dialect {
+            ExecDialect::Bash => {
+                "printf 'h2b-nonzero-out'; printf 'h2b-nonzero-err' >&2; exit 7"
+            }
+            ExecDialect::PowerShell7 => {
+                "[Console]::Out.Write('h2b-nonzero-out'); [Console]::Error.Write('h2b-nonzero-err'); exit 7"
+            }
+            ExecDialect::Sh => unreachable!(),
+        };
+        let req = request(
+            &prepared,
+            nonzero_command,
+            cwd.clone(),
+            Duration::from_secs(20),
+        );
+        let dispatch = req.dispatch_id;
+        let registry = WindowsOwnershipRegistry::fixture();
+        let result = execute_prepared(&registry, dispatch, &req, ExecControl::new());
+        assert_eq!(
+            result.outcome,
+            ExecOutcome::Exited(7),
+            "{name}: nonzero exit"
+        );
+        let text = &result.output.text;
+        assert!(
+            text.contains("h2b-nonzero-out"),
+            "{name}: nonzero stdout: {text:?}"
+        );
+        assert!(
+            text.contains("h2b-nonzero-err"),
+            "{name}: nonzero stderr: {text:?}"
+        );
+        assert_stream_complete(&result, &format!("{name}: nonzero exit"));
+        assert_disposed_settlement(
+            &registry,
+            dispatch,
+            &result,
+            &format!("{name}: nonzero exit"),
+        );
+
+        // Hidden console behavior observed by a child of the production shell.
+        let hidden_command = helper_invocation(dialect, &helper, &["console_probe"]);
+        let req = request(
+            &prepared,
+            &hidden_command,
+            cwd.clone(),
+            Duration::from_secs(20),
+        );
+        let dispatch = req.dispatch_id;
+        let registry = WindowsOwnershipRegistry::fixture();
+        let result = execute_prepared(&registry, dispatch, &req, ExecControl::new());
+        assert_eq!(
+            result.outcome,
+            ExecOutcome::Exited(0),
+            "{name}: hidden probe"
+        );
+        assert_stream_complete(&result, &format!("{name}: hidden probe"));
+        let text = &result.output.text;
+        assert!(
+            text.contains("CONSOLE_BEGIN"),
+            "{name}: missing begin: {text:?}"
+        );
+        assert!(
+            text.contains("CONSOLE_END"),
+            "{name}: missing end: {text:?}"
+        );
+        assert!(
+            text.contains("CONSOLE_STDERR"),
+            "{name}: missing stderr marker"
+        );
+        assert_eq!(
+            console_observation(text, "get_console_window"),
+            "none",
+            "{name}"
+        );
+        let cp_in: u32 = console_observation(text, "console_code_page_in")
+            .parse()
+            .unwrap_or_else(|_| panic!("{name}: invalid console input code page: {text:?}"));
+        let cp_out: u32 = console_observation(text, "console_code_page_out")
+            .parse()
+            .unwrap_or_else(|_| panic!("{name}: invalid console output code page: {text:?}"));
+        assert!(
+            cp_in > 0 && cp_out > 0,
+            "{name}: code pages {cp_in}/{cp_out}"
+        );
+        for key in ["open_conin", "open_conout"] {
+            let value = console_observation(text, key);
+            assert!(value.starts_with("ok:"), "{name}: {key}={value}");
+        }
+        for key in ["stdin", "stdout", "stderr"] {
+            assert_eq!(console_observation(text, key), "type=3", "{name}: {key}");
+        }
+        assert_eq!(console_observation(text, "stdin_bytes"), "0", "{name}");
+        assert_eq!(console_observation(text, "eof"), "yes", "{name}");
+        let process_count: u32 = console_observation(text, "console_process_count")
+            .parse()
+            .unwrap_or_else(|_| panic!("{name}: invalid console process count: {text:?}"));
+        assert!(
+            process_count >= 1,
+            "{name}: console process count {process_count}"
+        );
+        assert_disposed_settlement(
+            &registry,
+            dispatch,
+            &result,
+            &format!("{name}: hidden probe"),
+        );
+        println!(
+            "H2B hidden console: dialect={dialect:?} window={} cp={cp_in}/{cp_out} count={process_count}",
+            console_observation(text, "get_console_window")
+        );
+
+        // Timeout keeps cleanup Complete and releases all custody.
+        let timeout_command = match dialect {
+            ExecDialect::Bash => "sleep 5",
+            ExecDialect::PowerShell7 => "Start-Sleep -Seconds 5",
+            ExecDialect::Sh => unreachable!(),
+        };
+        let req = request(
+            &prepared,
+            timeout_command,
+            cwd.clone(),
+            Duration::from_millis(350),
+        );
+        let dispatch = req.dispatch_id;
+        let registry = WindowsOwnershipRegistry::fixture();
+        let started = Instant::now();
+        let result = execute_prepared(&registry, dispatch, &req, ExecControl::new());
+        let elapsed = started.elapsed();
+        assert_eq!(result.outcome, ExecOutcome::TimedOut, "{name}: timeout");
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "{name}: timeout elapsed {elapsed:?}"
+        );
+        assert_stream_complete(&result, &format!("{name}: timeout"));
+        assert_disposed_settlement(&registry, dispatch, &result, &format!("{name}: timeout"));
+
+        // Explicit cancellation only after the shell command confirms startup.
+        let cancel_command = match dialect {
+            ExecDialect::Bash => "printf ready > marker.txt; sleep 5",
+            ExecDialect::PowerShell7 => {
+                "[IO.File]::WriteAllText('marker.txt','ready'); Start-Sleep -Seconds 5"
+            }
+            ExecDialect::Sh => unreachable!(),
+        };
+        let req = request(
+            &prepared,
+            cancel_command,
+            cwd.clone(),
+            Duration::from_secs(20),
+        );
+        let dispatch = req.dispatch_id;
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
+        let worker_registry = registry.clone();
+        let control = ExecControl::new();
+        let worker_control = control.clone();
+        let marker = cwd.join("marker.txt");
+        let _ = fs::remove_file(&marker);
+        let started = Instant::now();
+        let result = std::thread::scope(|scope| {
+            let worker =
+                scope.spawn(|| execute_prepared(&worker_registry, dispatch, &req, worker_control));
+            wait_for_file(&marker, Duration::from_secs(8));
+            assert!(!control.is_cancelled(), "{name}: cancelled before request");
+            control.cancel();
+            worker.join().unwrap()
+        });
+        let elapsed = started.elapsed();
+        assert_eq!(
+            result.outcome,
+            ExecOutcome::Cancelled,
+            "{name}: cancellation"
+        );
+        assert!(marker.exists(), "{name}: command never started");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "{name}: cancellation elapsed {elapsed:?}"
+        );
+        assert_stream_complete(&result, &format!("{name}: cancellation"));
+        assert_disposed_settlement(
+            registry.as_ref(),
+            dispatch,
+            &result,
+            &format!("{name}: cancellation"),
+        );
+
+        // Descendant containment and registry settlement: the shell leader
+        // exits while a 30s descendant remains, and settlement must kill it.
+        let leader_pid = cwd.join("leader.pid");
+        let desc_pid = cwd.join("desc.pid");
+        let desc_ready = cwd.join("desc.ready");
+        let ready = cwd.join("leader.ready");
+        let trigger = cwd.join("trigger");
+        for path in [&leader_pid, &desc_pid, &desc_ready, &ready, &trigger] {
+            let _ = fs::remove_file(path);
+        }
+        let args: Vec<String> = vec![
+            "leader_descendant".to_string(),
+            leader_pid.to_string_lossy().into_owned(),
+            desc_pid.to_string_lossy().into_owned(),
+            desc_ready.to_string_lossy().into_owned(),
+            ready.to_string_lossy().into_owned(),
+            trigger.to_string_lossy().into_owned(),
+        ];
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let descendant_command = helper_invocation(dialect, &helper, &arg_refs);
+        let req = request(
+            &prepared,
+            &descendant_command,
+            cwd.clone(),
+            Duration::from_secs(20),
+        );
+        let dispatch = req.dispatch_id;
+        let registry = Arc::new(WindowsOwnershipRegistry::fixture());
+        let worker_registry = registry.clone();
+        let result = std::thread::scope(|scope| {
+            let worker = scope
+                .spawn(|| execute_prepared(&worker_registry, dispatch, &req, ExecControl::new()));
+            wait_for_file(&ready, Duration::from_secs(8));
+            let pid: u32 = fs::read_to_string(&desc_pid)
+                .expect("descendant pid file")
+                .trim()
+                .parse()
+                .expect("numeric descendant pid");
+            let descendant = TestProcess::open(pid);
+            assert!(
+                descendant.is_alive(),
+                "{name}: descendant not running before leader exit"
+            );
+            fs::write(&trigger, "go").expect("release shell leader exit");
+            let result = worker.join().unwrap();
+            assert_eq!(
+                result.outcome,
+                ExecOutcome::Exited(0),
+                "{name}: descendant leader exit"
+            );
+            assert_stream_complete(&result, &format!("{name}: descendant"));
+            assert_disposed_settlement(
+                registry.as_ref(),
+                dispatch,
+                &result,
+                &format!("{name}: descendant"),
+            );
+            assert!(
+                descendant.wait_signaled(Duration::from_secs(3)),
+                "{name}: job settlement did not terminate contained descendant"
+            );
+            result
+        });
+        assert_eq!(
+            result.outcome,
+            ExecOutcome::Exited(0),
+            "{name}: descendant result"
         );
     }
 }

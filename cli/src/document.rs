@@ -460,7 +460,7 @@ fn run_rrg_process(
         stdin: Stdio::Null,
         stdout: Stdio::Pipe,
         stderr: Stdio::Pipe,
-        console: Console::Parent,
+        console: Console::Hidden,
     })?;
     child.wait_with_output()
 }
