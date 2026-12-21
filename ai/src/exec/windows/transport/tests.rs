@@ -1,6 +1,42 @@
 use super::*;
 use crate::exec::ExecutionId;
 
+#[link(name = "shell32")]
+extern "system" {
+    fn CommandLineToArgvW(command_line: *const u16, argc: *mut i32) -> *mut *mut u16;
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn LocalFree(memory: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+}
+
+fn parse_command_line_to_argv(line: &[u16]) -> Vec<OsString> {
+    use std::os::windows::ffi::OsStringExt;
+
+    assert_eq!(line.last(), Some(&0));
+    let mut argc = 0i32;
+    // SAFETY: line is NUL-terminated and lives throughout the call; the
+    // returned argv block is freed below.
+    let argv = unsafe { CommandLineToArgvW(line.as_ptr(), &mut argc) };
+    assert!(!argv.is_null(), "CommandLineToArgvW failed");
+    let mut parsed = Vec::new();
+    for index in 0..(argc as usize) {
+        // SAFETY: argv has argc entries, each a NUL-terminated UTF-16 string.
+        let ptr = unsafe { *argv.add(index) };
+        let mut len = 0usize;
+        while unsafe { *ptr.add(len) } != 0 {
+            len += 1;
+        }
+        let units = unsafe { std::slice::from_raw_parts(ptr, len) };
+        parsed.push(OsString::from_wide(units));
+    }
+    // SAFETY: argv is the block returned by CommandLineToArgvW.
+    unsafe {
+        LocalFree(argv.cast());
+    }
+    parsed
+}
+
 #[test]
 fn mailbox_enforces_both_thresholds_and_removes_slots_on_unwind() {
     use crate::exec::OutputLimits;
@@ -81,13 +117,126 @@ fn command_line_quoting_handles_spaces_quotes_and_trailing_backslashes() {
         OsString::from("trail2 space\\\\"),
         OsString::from("a \"b\"\\"),
     ];
-    let line =
-        build_windows_command_line(Path::new(r"C:\Program Files\Git\bin\bash.exe"), &args);
+    let line = build_windows_command_line(Path::new(r"C:\Program Files\Git\bin\bash.exe"), &args);
     assert_eq!(line.last(), Some(&0));
     let text = String::from_utf16(&line[..line.len() - 1]).unwrap();
     assert_eq!(
         text,
         r#""C:\Program Files\Git\bin\bash.exe" plain "a b" "quote\"inside" trail\ "" "trail space\\" "trail2 space\\\\" "a \"b\"\\""#
+    );
+}
+
+#[test]
+fn command_line_quoting_handles_zero_one_and_multiple_backslashes_before_embedded_quotes() {
+    let program = r"C:\Tool.exe";
+    for (backslashes, arg) in [
+        (0usize, r#"a"b"#),
+        (1, r#"a\"b"#),
+        (2, r#"a\\"b"#),
+        (3, r#"a\\\"b"#),
+    ] {
+        let line = build_windows_command_line(Path::new(program), &[OsString::from(arg)]);
+        let text = String::from_utf16(&line[..line.len() - 1]).unwrap();
+        let expected_arg = format!("\"a{}\"b\"", "\\".repeat(backslashes * 2 + 1));
+        assert_eq!(text, format!("{program} {expected_arg}"), "{backslashes}");
+        assert_eq!(
+            parse_command_line_to_argv(&line),
+            vec![OsString::from(program), OsString::from(arg)],
+            "{backslashes}"
+        );
+    }
+}
+
+#[test]
+fn command_line_round_trips_against_native_parsing_reference() {
+    let program = Path::new(r"C:\Program Files\Selected Tool\Tool.EXE");
+    let args: Vec<OsString> = [
+        r#"a"b"#,
+        r#"a\"b"#,
+        r#"a\\"b"#,
+        r#"a\\\"b"#,
+        r#"a\\\\"b"#,
+        r#"""a\"b"""#,
+        "trail space\\",
+        "trail2 space\\\\",
+        "",
+        "plain",
+        "世界 😀",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    let mut expected = vec![OsString::from(program.as_os_str())];
+    expected.extend(args.iter().cloned());
+    assert_eq!(
+        parse_command_line_to_argv(&build_windows_command_line(program, &args)),
+        expected
+    );
+    assert_eq!(
+        parse_command_line_to_argv(
+            &crate::launch::windows::encode_command_line(program, &args).unwrap()
+        ),
+        expected
+    );
+}
+
+#[test]
+fn production_git_bash_and_powershell_command_lines_keep_their_shapes() {
+    let root = crate::temp::TestDir::new("se2h1c-transport-shapes");
+    let root_path = root.path();
+    let git_root = root_path.join("Git");
+    for dir in ["bin", "usr/bin", "cmd"] {
+        std::fs::create_dir_all(git_root.join(dir)).unwrap();
+    }
+    for file in ["bin/bash.exe", "usr/bin/bash.exe", "cmd/git.exe"] {
+        std::fs::write(git_root.join(file), b"MZfixture").unwrap();
+    }
+    let work = root_path.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let env = vec![(
+        OsString::from("PATH"),
+        OsString::from(r"C:\Windows\System32"),
+    )];
+    let make = |dialect: ExecDialect, executable: PathBuf, command: &str| PreparedExecRequest {
+        execution_id: ExecutionId(1),
+        dispatch_id: DispatchId(1),
+        command: command.to_string(),
+        shell: ResolvedShell {
+            dialect,
+            executable,
+        },
+        cwd: work.clone(),
+        env: env.clone(),
+        timeout: std::time::Duration::from_secs(30),
+        timeout_clamped: false,
+        output_limits: Default::default(),
+        redaction: Default::default(),
+    };
+
+    let bash = git_root.join("bin").join("bash.exe");
+    let bash_spec =
+        spec_from_prepared(&make(ExecDialect::Bash, bash.clone(), r#"printf 'a\\\"b'"#)).unwrap();
+    let mut expected_bash = vec![OsString::from(bash.as_os_str())];
+    expected_bash.extend(git_bash_invocation_args());
+    assert_eq!(
+        parse_command_line_to_argv(&bash_spec.command_line),
+        expected_bash
+    );
+
+    let pwsh = find_pwsh(&std::env::vars_os().collect::<Vec<_>>()).expect("verified pwsh");
+    let command = r#"echo "a\\\"b""#;
+    let pwsh_spec =
+        spec_from_prepared(&make(ExecDialect::PowerShell7, pwsh.clone(), command)).unwrap();
+    assert_eq!(
+        parse_command_line_to_argv(&pwsh_spec.command_line),
+        vec![
+            OsString::from(pwsh.as_os_str()),
+            OsString::from("-NoLogo"),
+            OsString::from("-NoProfile"),
+            OsString::from("-NonInteractive"),
+            OsString::from("-EncodedCommand"),
+            OsString::from(powershell_encoded_command(command)),
+        ]
     );
 }
 
@@ -104,6 +253,10 @@ fn launcher_command_line_encoding_matches_transport_for_shared_inputs() {
                 OsString::from("plain"),
                 OsString::from("a b"),
                 OsString::from("quote\"inside"),
+                OsString::from(r#"a\"b"#),
+                OsString::from(r#"a\\"b"#),
+                OsString::from(r#"a\\\"b"#),
+                OsString::from(r#"a\\\\"b"#),
                 OsString::from("trail\\"),
                 OsString::from("trail space\\"),
                 OsString::from("trail2 space\\\\"),
@@ -114,10 +267,13 @@ fn launcher_command_line_encoding_matches_transport_for_shared_inputs() {
         ),
     ];
     for (program, args) in cases {
-        assert_eq!(
-            encode_command_line(program, &args).unwrap(),
-            build_windows_command_line(program, &args)
-        );
+        let transport = build_windows_command_line(program, &args);
+        let launcher = encode_command_line(program, &args).unwrap();
+        assert_eq!(launcher, transport);
+        let mut expected = vec![OsString::from(program.as_os_str())];
+        expected.extend(args.iter().cloned());
+        assert_eq!(parse_command_line_to_argv(&transport), expected);
+        assert_eq!(parse_command_line_to_argv(&launcher), expected);
     }
 }
 
