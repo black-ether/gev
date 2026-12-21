@@ -5,9 +5,15 @@ In progress. Codex started 2026-12-21T11:31:33+08:00.
 ## Checkpoints
 
 - [ ] Validate PowerShell 7 metadata and Windows transport boundaries
-- [ ] Connect WindowsShellExecutor to shared custody, capture and dispatch mailboxes
+- [x] Connect WindowsShellExecutor to shared custody, capture and dispatch mailboxes
 - [ ] Verify native Session delivery, transfer, settlement and resource stability
 - [ ] Run affected Windows and Unix suites and all-targets checks
+
+## Facade
+
+Transport checkpoint 25649eecfd14503fe5404c02335806d592667545. Facade checkpoint 7f930b7c290d2886606a9fe97358361201df0492 (this entry follows separately because a PowerShell write failed during commit). WindowsShellExecutor delegates all settlement to the anchored registry. Exposed exec::windows_shell and exec::WindowsShellExecutor, with resources() on the concrete facade. Capture passes a borrowed collector to a private callback so the 4 KiB and 100 ms thresholds precede snapshot allocation. Host sinks are ignored during execute. A guard removes the dispatch slot on return or unwind. No new forwarding workers, settlement states or persistence.
+
+cargo test --manifest-path ai/Cargo.toml with --test se2b3_windows passed 4. With --lib exec::windows::tests::joint:: -- --test-threads=1 passed 21. With --lib mailbox_enforces and --lib facade_retains_all each passed 1, including isolated retention under report pressure. Repaired initial test-only closure lifetimes before these runs.
 
 ## Transport
 
