@@ -1,10 +1,8 @@
 # SE2b.3 Windows executor integration
 
-**Partly done.** The Windows executor is implemented and pushed unmerged on [feat/se2b3-windows-executor-integration](https://github.com/black-ether/gev/tree/feat/se2b3-windows-executor-integration). Implementation [9e7f063](https://github.com/black-ether/gev/commit/9e7f063dd73dc0076cf068188ae88fed024f7ec6) uses the existing supervisor, collector, Session lifecycle and process-wide custody registry. The concrete facade exposes retained ownership through `resources()`. No host was enabled.
+**Complete; accepted, full CI passed and consolidated into `shell-execution`.** Independent evaluation by Hana returned **ACCEPT** (SE2B3-E1). Production implementation [9e7f063](https://github.com/black-ether/gev/commit/9e7f063dd73dc0076cf068188ae88fed024f7ec6) on [feat/se2b3-windows-executor-integration](https://github.com/black-ether/gev/tree/feat/se2b3-windows-executor-integration) uses the existing supervisor, collector, Session lifecycle and process-wide custody registry. The concrete `WindowsShellExecutor` facade exposes retained ownership through `resources()`. No production host was enabled. Verification archive: [bbf65c6](https://github.com/black-ether/gev/commit/bbf65c6b26e38349a7e386a016572466b5465047). C1 fixture-only correction: [2d9e360](https://github.com/black-ether/gev/commit/2d9e3606c8ced66a2d82c1dc83d023017401a84c), which changed only the Git Bash transport test fixture's prepared `TEMP`/`TMP` environment and changed no production or packaging inputs. Full test workflow run `50732629635` passed 12/12 at `2d9e360`; release packaging run `50727500423` passed at `bbf65c6` and is retained because C1 changed no production or packaging inputs. The accepted revisions were consolidated into `shell-execution`, whose clean baseline is `2d9e3606c8ced66a2d82c1dc83d023017401a84c`. Native Windows verification on an unrestricted host passed in full, including native Git Bash launcher/precedence isolation, PowerShell 7 fidelity and restricted-token reader checks. Scoped Unix CI run `50724005707` and affected shared-code Unix tests in native ext4 WSL passed. GUI/console-parent console-creation verification remains outstanding, and no host attaches this executor.
 
-The Windows all-targets check passed, as did 46 Session tests and four public executor tests. Twelve measured runs returned to the same handle count and thread identities with no charged resources. All 59 failures in the broader run reproduced on the accepted baseline. Native Git Bash and restricted-token coverage remain unverified here. WSL access was denied. [Scoped Unix verification](https://github.com/black-ether/gev/actions/workflows/test.yml?query=branch%3Afeat%2Fse2b3-windows-executor-integration) is pending. No full CI or workflow polling.
-
-Both `shell-execution` refs were four commits behind the accepted transport archive. Only the new branch advanced to that archive. The sandbox denied writes to the checkout’s Git metadata, so commits used separate metadata over the same worktree. The original checkout still shows the edits on its previous branch.
+Historical implementation notes: initial implementation was pushed unmerged four commits ahead of `shell-execution`/`feat/se2b2-windows-shell-transport`; sandbox restrictions forced separate Git metadata and left native Git Bash/restricted-token probes, WSL access and scoped Unix verification pending at that time. Those initial limitations were resolved by the verification-completion, C1 and closeout records below.
 
 ## Record
 
@@ -12,6 +10,18 @@ Both `shell-execution` refs were four commits behind the accepted transport arch
 - Started 2026-12-21T11:31:33+08:00
 - Completed 2026-12-21T11:53:19+08:00
 - Windows Home 26H2 build 26300.10251, x86_64-pc-windows-msvc, 12 logical processors, rustc 1.100.0 (0ef1bc386), Cargo 1.100.0, PowerShell 7.6.11, Git for Windows 2.39.0.windows.1, gh 2.83.1. Tests used `GEV_TMP_DIR` under TEMP after access to the default scratch root was denied.
+
+## Independent acceptance and closeout
+
+- Evaluator: Hana
+- Verdict: ACCEPT (SE2B3-E1)
+- Production implementation: `9e7f063dd73dc0076cf068188ae88fed024f7ec6`
+- Verification archive: `bbf65c6b26e38349a7e386a016572466b5465047`
+- C1 fixture-only correction: `2d9e3606c8ced66a2d82c1dc83d023017401a84c`
+- Full CI: test workflow run `50732629635`, 12/12 jobs passed at `2d9e3606c8ced66a2d82c1dc83d023017401a84c`
+- Release packaging: run `50727500423` passed at `bbf65c6b26e38349a7e386a016572466b5465047`; retained because C1 changed no production or packaging inputs
+- Consolidation: consolidated into `shell-execution`; clean baseline `2d9e3606c8ced66a2d82c1dc83d023017401a84c`
+- Unchanged host gates: production hosts remain disabled; GUI/console-parent console-creation verification, host-wide reverse-inheritance protection on Windows, the non-capacity view of custody, and process-terminal embedded shutdown remain outstanding as recorded below.
 
 ## Requirements
 
@@ -22,9 +32,15 @@ Both `shell-execution` refs were four commits behind the accepted transport arch
 - [x] Reuse anchored custody, expose all resource rows including duplicate deposits after eviction, verify process-terminal shutdown and measure integration-specific resource recovery.
 - [x] Keep production hosts disabled and avoid structural decomposition, dependency and CI changes.
 - [x] Run Windows suites and all-targets check. Failures are itemized below.
-- [ ] Confirm native launcher additions and precedence, existing PowerShell Console fixture and restricted-token reader probes on an unrestricted Windows host.
-- [ ] Verify shared-code Unix regressions. Native WSL access failed and scoped CI is pending.
+- [x] Confirm native Git Bash launcher additions, precedence and environment isolation on an unrestricted Windows host.
+- [x] Confirm PowerShell 7 fidelity/exit-code behavior and the existing PowerShell Console fixture on an unrestricted Windows host.
+- [x] Confirm restricted-token reader probes on an unrestricted Windows host.
+- [ ] Verify GUI/console-parent console-creation behaviour on Windows (host-enablement gate; remains outstanding).
+- [x] Verify shared-code Unix regressions via scoped Unix CI `50724005707`, affected shared-code `se1_shell` tests in native ext4 WSL, and full CI at `2d9e360` (12/12 passed).
 - [x] Push the implementation branch unmerged for independent evaluation.
+- [x] Independent evaluation returned ACCEPT (Hana SE2B3-E1).
+- [x] Full CI run `50732629635` passed 12/12 at `2d9e360`; release packaging `50727500423` at `bbf65c6` retained.
+- [x] Consolidated accepted revisions into `shell-execution` at `2d9e360`.
 
 ## Baseline and decisions
 
@@ -139,3 +155,7 @@ Verification only; no production code changes. Started 2026-12-21T12:08+08:00, c
 - Missing affected Unix coverage in native ext4 WSL: WSL2 Debian 13 (`Linux 6.6.87.2-microsoft-standard-WSL2` x86_64, 12 logical processors, rustc/cargo `1.98.1`). Used detached worktree at `9e7f063dd73dc0076cf068188ae88fed024f7ec6` on ext4, `CARGO_TARGET_DIR=/home/blacketherjojo/src/gev/target`, with `HTTP_PROXY`/`HTTPS_PROXY`/lowercase proxies set to `http://127.0.0.1:9910` and `NO_PROXY`/`no_proxy=localhost,127.0.0.1`. Command `cargo test --manifest-path ai/Cargo.toml --no-fail-fast --test se1_shell --test se2b3_windows`: `se1_shell` 44 passed, 0 failed (2 Windows-only tests absent); `se2b3_windows` 0 tests (Windows-only); 8 pre-existing unused-Result warnings. Temporary worktree removed afterward; existing native checkout with pre-existing unrelated modifications was left untouched.
 - SE2b.2 CI revision checks: run `50720494385` (`test`, dispatch) is at `f589a02c6491b2a126b9df1a21626028c146d184` on `feat/se2b2-windows-shell-transport`, conclusion `success`, with all 12 full-matrix test/lifecycle/installer jobs successful and `unix-dev` skipped. Run `50720502964` (`release packaging`, dispatch) is at the same `f589a02c6491b2a126b9df1a21626028c146d184`, conclusion `success`, with all four package targets and `assemble` successful and `publish` skipped as expected for a non-tag dispatch.
 - Remaining limitations: full `scope=full` CI acceptance at the exact implementation revision remains outstanding; scoped `unix-dev` plus local native evidence does not replace it. GUI/console-parent console-creation behavior remains unverified. Production hosts stay disabled; host-wide reverse-inheritance prevention, the non-capacity view of custody, and process-terminal embedded shutdown remain mandatory host-enablement constraints. Independent evaluation remains.
+
+## Closeout supersession
+
+The verification-completion limitations above were recorded before final acceptance. Production implementation `9e7f063` received independent ACCEPT (Hana SE2B3-E1). Full `scope=full` CI run `50732629635` passed 12/12 at `2d9e360` (including the C1 fixture-only correction); release packaging run `50727500423` passed at `bbf65c6` and remains valid because C1 changed no production or packaging inputs. The accepted revisions were consolidated into `shell-execution` at `2d9e360`. GUI/console-parent console-creation verification remains outstanding as a separate host-enablement gate.

@@ -69,8 +69,15 @@ ai/src/exec/custody.rs  shared bounded custody registry: one ownership
 ai/src/exec/unix.rs, unix_shell.rs  Unix process-group supervision and
                     the Unix ShellExecutor (Unix targets only)
 ai/src/exec/windows.rs  Windows process/job supervision, overlapped
-                    reader and combined settlement (windows/ modules;
+                    reader, combined settlement, anchored ownership
+                    registry and acquisition (windows/ modules;
                     Windows targets only, crate-private)
+ai/src/exec/windows/transport.rs  Windows shell resolution, prepared
+                    request transport and the concrete
+                    WindowsShellExecutor facade (crate-visible as
+                    exec::windows::transport; publicly re-exported on
+                    Windows as exec::windows_shell and
+                    exec::WindowsShellExecutor)
 ai/src/profile.rs   named configuration profiles and capabilities
 ai/src/manage.rs    provider definition management over ai.toml
 ai/src/gevcard.rs   credential store (file / keyring backends)
@@ -148,13 +155,22 @@ src/detect.rs    language detection (+ rules.rs, lines.rs)
   disposal. The capacity bounds authorized resource ownership,
   not total system resource consumption. Host integration must
   surface retained ownership through `resources()`, including
-  exceptional diagnostic entries. The Windows registry is
-  anchored for the process lifetime — recreating a facade
-  cannot reset the budget, and its shutdown is a process-exit
-  operation, never per-session
-  teardown. No host attaches an executor yet and Windows has no
-  shell transport; host enablement additionally requires
-  host-wide reverse-inheritance protection on Windows.
+  exceptional diagnostic entries. Unix supplies its process-group
+  supervisor and `ShellExecutor` (`unix.rs`, `unix_shell.rs`);
+  Windows supplies process/job supervision, the overlapped reader,
+  combined settlement and a concrete `WindowsShellExecutor` facade
+  over completed shell resolution and transport (`windows.rs`,
+  `windows/transport.rs`; crate-visible as `exec::windows`,
+  publicly re-exported on Windows as `exec::windows_shell` and
+  `exec::WindowsShellExecutor`). The Windows registry is anchored
+  for the process lifetime — recreating a facade cannot reset the
+  budget, and its shutdown is a process-exit operation, never
+  per-session teardown. No host attaches an executor yet, so
+  production hosts remain disabled; host enablement additionally
+  requires host-wide reverse-inheritance protection on Windows and
+  verification of console-creation behaviour for GUI/console
+  parents. Custody capacity is not a system-resource consumption
+  limit, and embedded shutdown remains process-terminal.
 - **gev ↔ gev-editor is a registry dispatch, not a sibling
   call.** `gev open`/`new` resolve the registration under the
   config root and spawn argv-only with a cleared environment,
