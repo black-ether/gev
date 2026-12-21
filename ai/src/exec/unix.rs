@@ -51,11 +51,18 @@
 //!   write end stays blocking. This isolation covers this
 //!   module's own concurrency. It is NOT host-wide isolation: a
 //!   fork performed by unrelated host code can still capture a
-//!   not-yet-CLOEXEC descriptor on non-atomic platforms, and the
-//!   child still inherits any unrelated host descriptors the host
-//!   created without CLOEXEC. The residual host-wide descriptor
-//!   window must be resolved or explicitly accepted before host
-//!   enablement. (Signal state is handled separately: since
+//!   not-yet-CLOEXEC descriptor on non-atomic platforms. On
+//!   Linux, forward inheritance is closed in the child itself
+//!   (SE2-H3b-L): `close_unrelated_descriptors` closes every
+//!   inherited descriptor except 0/1/2 and the CLOEXEC handshake
+//!   writer immediately before `execve`, failing closed through
+//!   the handshake if the `close_range` syscall is unavailable
+//!   or denied — so Linux shell execution requires a permitted
+//!   `close_range` (normally kernel ≥ 5.9). On non-Linux
+//!   platforms the child still inherits any unrelated host
+//!   descriptors the host created without CLOEXEC, and that
+//!   residual window must be resolved or explicitly accepted
+//!   before host enablement there. (Signal state is handled separately: since
 //!   SE2a.2 the pre-exec child resets its signal mask to empty
 //!   and inherited `SIG_IGN` dispositions to the default — see
 //!   `reset_child_signal_state`.)
@@ -213,6 +220,7 @@ const STAGE_DUP_STDERR: i32 = 3;
 const STAGE_DUP_STDIN: i32 = 4;
 const STAGE_CHDIR: i32 = 5;
 const STAGE_EXEC: i32 = 6;
+const STAGE_CLOSE_FDS: i32 = 8;
 
 /// Explicit specification for one supervised Unix process.
 ///
@@ -1252,6 +1260,7 @@ fn stage_name(stage: i32) -> &'static str {
         STAGE_DUP_STDIN => "dup2 stdin",
         STAGE_CHDIR => "chdir",
         STAGE_EXEC => "execve",
+        STAGE_CLOSE_FDS => "close unrelated descriptors",
         _ => "pre-exec setup",
     }
 }
@@ -1789,6 +1798,55 @@ unsafe fn reset_child_signal_state(error_write: i32) {
     }
 }
 
+/// Close every descriptor in the forked child except the standard
+/// descriptors 0, 1 and 2 and the exec-error handshake writer
+/// (`error_write`, which is CLOEXEC and closes at a successful
+/// `execve`; the parent reads its EOF as exec success).
+///
+/// Linux only (SE2-H3b-L, per H3a-R1): two `close_range` ranges —
+/// `[3, error_write)` and `(error_write, u32::MAX]` — issued as the
+/// raw syscall through `libc::syscall(libc::SYS_close_range, …)`.
+/// The raw form avoids the pinned libc's `close_range` wrapper,
+/// which is exposed only for linux-gnu (not musl) and would couple
+/// the binary to glibc ≥ 2.34's symbol; `SYS_close_range` itself is
+/// the per-architecture constant from the same pinned libc. The
+/// range form is bound-independent: it reaches descriptors open
+/// above any subsequently lowered soft or hard `RLIMIT_NOFILE`,
+/// which a limit-bounded loop cannot (H3a-R1, natively measured).
+///
+/// Failure is fail-closed: any nonzero return — `ENOSYS` on a
+/// pre-5.9 kernel, `EPERM` under a syscall filter, anything else —
+/// is reported through the handshake as `STAGE_CLOSE_FDS` and the
+/// child exits without executing. There is deliberately no
+/// descriptor-limit fallback. `close_range` is async-signal-safe
+/// (a bare syscall, no allocation, no libc state), and this runs at
+/// the one point where every other setup descriptor has already
+/// been consumed or closed, so the two ranges cannot destroy state
+/// the child still needs. `error_write` is ≥ 3 by construction
+/// (pipe descriptors are lifted above the standard descriptors).
+#[cfg(target_os = "linux")]
+unsafe fn close_unrelated_descriptors(error_write: i32) {
+    if error_write > 3
+        && libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_long,
+            (error_write - 1) as libc::c_long,
+            0 as libc::c_long,
+        ) != 0
+    {
+        write_child_error(error_write, STAGE_CLOSE_FDS, child_errno());
+    }
+    if libc::syscall(
+        libc::SYS_close_range,
+        (error_write + 1) as libc::c_long,
+        u32::MAX as libc::c_long,
+        0 as libc::c_long,
+    ) != 0
+    {
+        write_child_error(error_write, STAGE_CLOSE_FDS, child_errno());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn exec_child(
     executable: *const libc::c_char,
@@ -1830,6 +1888,12 @@ unsafe fn exec_child(
     if libc::chdir(cwd) < 0 {
         write_child_error(error_write, STAGE_CHDIR, child_errno());
     }
+    // Linux forward-inheritance closure (SE2-H3b-L): after every
+    // setup step that needs a descriptor, close all descriptors
+    // except 0/1/2 and the handshake writer, so nothing the host
+    // happened to hold open can leak into the executed program.
+    #[cfg(target_os = "linux")]
+    close_unrelated_descriptors(error_write);
     libc::execve(executable, argv, envp);
     write_child_error(error_write, STAGE_EXEC, child_errno())
 }
@@ -1878,6 +1942,7 @@ fn step_handshake(
                         | STAGE_DUP_STDIN
                         | STAGE_CHDIR
                         | STAGE_EXEC
+                        | STAGE_CLOSE_FDS
                 );
                 let valid_errno = errno > 0 && errno < 4096;
                 *handshake = if valid_stage && valid_errno {
