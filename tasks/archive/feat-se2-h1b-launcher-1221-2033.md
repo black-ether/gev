@@ -32,6 +32,13 @@
 
 **Time.** 15m 43s elapsed to closeout. About 12 minutes of active implementation, investigation and review, with about 5 minutes of build and verification runs, partly overlapping.
 
+## R1 archive verification (2026-12-21)
+
+- Archive located at `tasks/archive/feat-se2-h1b-launcher-1221-2033.md`, added by final checkpoint `082ef686d6c62b98a46fadb65baec8a5e49ee5c6`; that commit changes only this record. R1 independently checked commit ancestry (`c97254af0ef77bfbe3096366bbeec2c9188d6d92` -> `385a1e09f2a4dbce8e0d80c3c01024e3fe3b8393` -> `082ef686d6c62b98a46fadb65baec8a5e49ee5c6`), the implementation commits (`8c33df7`, `1c0ac51`, `385a1e0`) and the changed-file list. No original prompt text was altered or invented.
+- Implementation-reported evidence (not re-executed in R1): the 22 launch, 6 launcher-fixture and 157 `exec::windows` test results (179 distinct passing, no failures or ignores), compilation/rustfmt/diff checks, compatibility differentials and four inheritance fixture-group results in the report above. R1 did not repeat H1b's complete native suite.
+- Independently verified by R1 source inspection: the launcher's embedded-quote escape doubles all preceding backslashes plus one before the quote (`ai/src/launch/windows.rs:171-177`); the H1b changes are confined to the launcher and test seams listed above and leave executor encoding unchanged.
+- Piped-stdin immediate-EOF limitation: `LaunchSpec` exposes no stdin writer. `Stdio::Pipe` on stdin creates a pipe and drops its writer immediately (`ai/src/launch/windows/native.rs:89-97`), so the child sees immediate EOF rather than a held-open or writable stdin stream. Inherited stdin (`Stdio::Inherit`) is a separate mode.
+
 ## Requirements
 
 - [x] Verify branch, revision, H1a ancestry, clean status and Git writes.
