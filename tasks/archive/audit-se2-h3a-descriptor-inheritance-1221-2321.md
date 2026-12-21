@@ -426,6 +426,251 @@ an enabled host cannot join the gate.
 
 ---
 
+# Correction R1 — Closure Strategy Resolution (2026-12-21)
+
+Appended under SE2-H3a-R1, starting from `dd57b9e`
+(full: `dd57b9eaadda72b10e7a1196d8f97ffbde9d462d`, verified as both
+the required starting revision and the worktree HEAD before this
+correction). R1 supersedes: §4.1's fallback recommendation, §4.2's
+bound claim, §5.3's rrg boundary option, §6's bound sentence, §7's
+M2 and unresolved questions (i) and (iii). Everything else stands.
+Evidence classes are labelled [src] source inspection, [doc]
+documented behaviour, [lin] native Linux measurement, [mac?]
+unresolved on macOS.
+
+## R1.1 — Linux: the hard-limit fallback is defective; fail closed
+
+- **The defect is real, and it is the soft-limit trap one level up.**
+  Lowering a limit does not revoke descriptors already open above
+  it. Measured on this VM [lin]: a process opened a file, duplicated
+  it to fd 500, then lowered `RLIMIT_NOFILE` to (64, 64);
+  `fstat(500)` still succeeded — fd 500 remained open and usable —
+  while a loop bounded by 64 cannot reach it by construction.
+  `close_range(3, ~0U)` then closed it. A hard-limit-bounded loop
+  therefore misses exactly the descriptors HZ-F2 is about, whenever
+  the hard limit was lowered after they were opened. §4.1's fallback
+  is **withdrawn**, not merely unproven.
+- **Policy: `close_range` only, failing closed.** Any nonzero return
+  from the closure call (including `ENOSYS` on a pre-5.9 kernel) is
+  reported through the handshake as `STAGE_CLOSE_FDS` →
+  `SpawnFailed`, with the existing cleanup path and no surviving
+  process — the same failure shape §4.1 already specified, now with
+  no fallback behind it. This is the smallest defensible policy: one
+  syscall, range-complete by construction, truthful failure.
+- **Call form: raw syscall, not the glibc wrapper.** Invoke
+  `libc::syscall(libc::SYS_close_range, …)`. The pinned libc 0.2.191
+  exposes the `close_range` wrapper only for linux-gnu [src:
+  `linux/gnu/mod.rs:1214`; no musl entry], and the wrapper also
+  couples the binary to glibc ≥ 2.34's symbol. The syscall form
+  removes both couplings; the kernel (≥ 5.9) is the only floor.
+- **Compatibility consequence, stated not buried.** No documented
+  minimum Linux kernel version exists anywhere in the repo
+  (searched: README, `docs/`, `MAP.md`, `docs/ENGINEERING.md` —
+  none states one), so fail-closed `close_range` conflicts with no
+  written commitment. It does create a *feature-scoped* floor: on a
+  pre-5.9 kernel the shell executor refuses with `SpawnFailed`
+  while the rest of gev is unaffected. H3b's task record and release
+  notes must state this explicitly for owner visibility; it must
+  not ship as a silent behaviour change. (CI's hosted Linux runners
+  are ≥ 5.15 as observed, which is an observation, not a
+  commitment.)
+
+## R1.2 — macOS shared launch gate: final boundaries
+
+The gate (§5.3) is selected over reliance on CLI sequencing. It is a
+static `Mutex<()>` in gev-ai, real only on non-atomic Unix, acquired
+through a poison-tolerant RAII guard (`into_inner` on poison — the
+guarded state is `()`, so poisoning carries no corrupt invariant).
+Final spans, covering every non-atomic creation/duplication path in
+each participant:
+
+- **Executor** (macOS): acquire **before** `SpawnPipes::new` (the
+  three `pipe()`+`fcntl` pairs are the window; `lift_fd`'s
+  `F_DUPFD_CLOEXEC` is atomic and needs no cover, but sits inside
+  the span anyway). Hold across creation, lift and `fork()`. The
+  child branch never releases (it proceeds to `execve` or the error
+  `_exit`; releasing its copy would be meaningless and it must not
+  try). The parent releases **after** it has closed its copies of
+  the child ends post-fork — i.e. today's `SPAWN_SERIAL` span
+  (`unix.rs:424–494`) unchanged — which is before handshake reading
+  and supervision begin.
+- **Extension dispatch** (`cli/src/extensions.rs`, Unix path):
+  acquire immediately before the `libc::posix_spawn` call, release
+  immediately after it returns. `posix_spawn` is synchronous (the
+  child exists and has exec'd, or the call has failed, at return),
+  so this span covers the spawn's internal fork without covering
+  anything after it. Any waiting for the extension's exit or output
+  happens after release, outside the guard's scope.
+- **rrg outline** (`cli/src/document.rs`, non-Windows path):
+  `Command::output()` is **not** an acceptable gated form — it holds
+  the call across the child's execution and concurrent draining.
+  The gated form is mandatory: acquire, `Command::spawn()`, release
+  immediately on return, then `wait_with_output()` after release.
+  The span must cover the whole `spawn()` call because std's
+  internal pipe creation for captured stdout/stderr is itself a
+  non-atomic create-then-CLOEXEC sequence on macOS and is invisible
+  to gev; the gate is the only mechanism that serialises it against
+  an executor dispatch.
+- **Never held across:** child execution, `wait`/`waitpid`,
+  `wait_with_output` or any output draining, handshake reads,
+  supervision, cleanup or reaping — for every participant, without
+  exception. The gate serialises creation windows only.
+- **Failure and panic:** a failed spawn releases the guard by RAII
+  scope exit and propagates its original error/return code
+  unchanged; the gate adds no error class. A panic while holding the
+  guard unwinds through it (release) and poisons the mutex; the next
+  acquirer proceeds via `into_inner`. A fork failure in the executor
+  span behaves identically (RAII release on return path).
+- **Deferred participation (binding, not H3b code):** before the
+  daemon host may enable an executor, its serve process adopts the
+  same gate around the `daemon.rs` self-start `Command` spawn and
+  the macOS `ps` `Command` spawn; before the editor host may, the
+  `tui/src/repo.rs` git `Command` spawns (worker threads — the one
+  genuinely concurrent case found in the audit) adopt it. An
+  unmanaged or dependency-internal spawn in any host voids the gate
+  claim for that host (plan D9).
+
+## R1.3 — macOS closure bound: `kern.maxfilesperproc` is not proven; design is conditional
+
+- **Correction.** §4.2/§6 claimed descriptors "cannot exist at or
+  above" `kern.maxfilesperproc`. That treats an *allocation cap* as
+  an *inventory bound*, and it is not established. The sysctl caps
+  new descriptor allocation per process [doc: Apple `sysctl` /
+  kernel behaviour] and is writable by root at runtime; per the
+  R1.1 mechanism [lin for the class], lowering a cap does not revoke
+  descriptors already open above it. Whether Darwin preserves an
+  already-open descriptor across a lowering of
+  `kern.maxfilesperproc` or of the hard `RLIMIT_NOFILE` is
+  **[mac?] — not resolvable from Linux.** The unconditional bound
+  claim is withdrawn.
+- **Interim bound (conditional design).** Until the native
+  experiment below resolves it, the sweep bound is
+  `B = max(kern.maxfilesperproc at dispatch, hard RLIMIT_NOFILE if
+  finite, parent's enumerated highest open fd at dispatch)`
+  (enumeration via `proc_pidinfo(PROC_PIDLISTFDS)` in the parent,
+  where allocation is legal). B covers every descriptor allocated
+  under caps in force at its creation, except one opened above a
+  cap that a privileged actor (root sysctl) or the process itself
+  (hard-limit lowering — gev never does this) lowered afterwards.
+  That residual is named here, not engineered around and not
+  silently accepted: plan D3 makes H3 safety non-waivable, so if the
+  experiment shows the residual is real on macOS, the bound question
+  returns to the review as a stop-condition item.
+- **Primitives reconsidered.** `POSIX_SPAWN_CLOEXEC_DEFAULT`
+  remains the only kernel-exact closure on Darwin (the kernel
+  closes everything not named by a file action, at any number) —
+  and remains unavailable to the executor, whose accepted engine is
+  `fork`/`execve`. `getdtablesize()` reflects the soft limit and is
+  rejected (HZ-F2). In-child enumeration (`/dev/fd`) stays rejected:
+  allocation and directory reads are not async-signal-safe. No new
+  primitive changes the conclusion; the marking sweep stands, with
+  its bound conditional.
+- **Sweep specification (final).** In `exec_child`, after `chdir`,
+  before `execve`: for `fd` in `[3, B)`,
+  `fcntl(fd, F_SETFD, FD_CLOEXEC)`. Coverage: every open descriptor
+  in `[3, B)` is CLOEXEC after the sweep and therefore closed at
+  `execve`; fds 0/1/2 are untouched; the handshake writer is already
+  CLOEXEC, so marking it is a no-op and it stays usable for failure
+  reporting until `execve` closes it — handshake preservation is by
+  construction, as on Linux. Async-signal safety: `fcntl` is on the
+  POSIX async-signal-safe list; the loop uses only pre-fork stack
+  integers (B is parent-computed and passed in); no allocation,
+  locks, `getrlimit` or `sysctl` in the child. Failure handling:
+  `EBADF` (number not open — the expected common case) is ignored;
+  `EINTR` retries the same fd; **any other error fails the sweep**:
+  the child reports `STAGE_CLOSE_FDS` through the handshake and does
+  not exec — superseding §4.2's "no partial-failure mode", the sweep
+  now fails closed exactly like Linux. Worst-case work: `B − 3`
+  `fcntl` calls, known before the fork; at the documented typical
+  `maxfilesperproc` of 61440 that is ≤ 61,437 calls (Linux analogue
+  ~37 ms [lin], not macOS evidence).
+- **Native measurement procedure (replaces M2, becomes M2′).** On a
+  native macOS host, in a scratch fixture: (1) record
+  `kern.maxfilesperproc`, soft/hard `RLIMIT_NOFILE`, and compute B;
+  (2) time the sweep in the fork child over `[3, B)` for 100
+  iterations with an empty table and with ~5,000 descriptors open;
+  report median and p95 — acceptance budget: small against a 100 ms
+  command, else stop and re-review; (3) the bound experiment: open a
+  sentinel above 64, lower the hard limit to 64 unprivileged, check
+  the sentinel survives and which candidate bounds miss it; then,
+  with root, lower `kern.maxfilesperproc` below an open sentinel and
+  check survival and whether new opens are capped. Restore the
+  sysctl afterwards. The H3b macOS design is **conditional on (3)**:
+  if existing descriptors survive cap-lowering, B must additionally
+  include a process-start snapshot of `kern.maxfilesperproc` taken
+  at executor construction, and the privileged-lowering residual
+  goes to the review explicitly.
+
+## R1.4 — Extension forward inheritance: separate defect, gate now, closure later
+
+- **Classification.** HZ-R3 conflated two directions; separated:
+  (a) the extension spawn as a *stranger* that can capture executor
+  descriptors on macOS — that is the executor's **reverse**
+  inheritance hazard (HZ-R1), and it **is** in H3b scope, closed by
+  the gate participation finalised in R1.2. (b) The extension child
+  *receiving* the host's non-CLOEXEC descriptors because
+  `posix_spawn` was called with NULL attributes — that is **general
+  forward inheritance into a non-executor child**. The victim and
+  the control differ: no executor exists in the extension route's
+  process invocation, no executor descriptor is at risk, and the
+  fix is spawn attributes at that call site, not child closure.
+- **Determination.** The accepted H3 contract (plan §5, items 1–4)
+  governs the executor child's descriptor set; it requires (a) now
+  and does not require (b) now. Correcting (b) inside H3b would
+  expand H3 into per-callsite Unix spawn redesign, which the brief
+  forbids. (b) is therefore recorded as a distinct follow-up item
+  for the extension route, with its designated minimal mechanism
+  already identified: `POSIX_SPAWN_CLOEXEC_DEFAULT` plus explicit
+  file actions for the stdio the extension child must keep [doc:
+  macOS 10.15+], verified natively when that item is taken. If the
+  review instead reads plan §5's "every affected launched child" as
+  covering extensions, that change is one spawn-attribute block in
+  `extensions.rs` and can be added to H3b without any launcher
+  redesign — but as scoped and reasoned here, it is not in H3b.
+
+## Final proposed H3b strategy (post-R1)
+
+1. **Linux:** in `exec_child` after `chdir`, before `execve`:
+   two-range `close_range` via raw `syscall(SYS_close_range)`
+   preserving the handshake writer; any failure →
+   `STAGE_CLOSE_FDS` → `SpawnFailed`. No fallback loop.
+2. **macOS:** the R1.3 marking sweep over `[3, B)`, failing closed
+   on any non-`EBADF`/`EINTR` error via the same stage; B as
+   specified, conditional on M2′(3).
+3. **macOS gate:** `ai/src/spawn_gate.rs` with the exact R1.2 spans
+   for executor, extensions and document (document restructured to
+   spawn-then-release; semantics of `output()` preserved via
+   `wait_with_output` after release). Linux: no gate, no change to
+   atomic creation.
+4. **Nothing else:** no other production files, no new dependency,
+   no launcher, no lifecycle or custody change. Extension forward
+   inheritance (R1.4b) is a separate recorded item, not H3b.
+
+**Remaining macOS-native prerequisites:** M1 (primitive absence),
+M2′ (bound experiment + sweep timing, above), M3 (gate race
+reproduction/closure), M4 (post-exec inventory incl. sentinel above
+a lowered soft limit), M5 (handshake integrity around the closure
+stage). M6 unchanged (optional, extensions follow-up only).
+
+**Exact acceptance tests (H3b):** §8 items 1–6 stand, amended:
+item 2's injected-failure case now also covers `ENOSYS` (pre-5.9
+simulation → `SpawnFailed`, no process) and the macOS sweep's
+non-`EBADF` failure; item 4 gains the document-path case (a gated
+rrg spawn releases before its child finishes — a second participant
+spawns while rrg still runs); item 6's macOS form is M2′(3)/M4.
+New item 7: Linux regression — a descriptor opened above a
+subsequently lowered **hard** limit is closed by the executor child
+(the R1.1 probe shape as a test).
+
+- R1 checklist: [x] R1.1 fallback defect proven [lin], fail-closed
+  policy and compatibility consequence stated; [x] R1.2 gate spans,
+  failure/panic behaviour and deferred participation finalised;
+  [x] R1.3 bound claim corrected, sweep specified, design marked
+  conditional on M2′; [x] R1.4 directions separated, scope
+  determined. No production changes; no CI.
+
+---
+
 ## Requirements checklist
 
 - [x] Verify exact baseline revision e963971 on feat/se2-host-safety
@@ -591,3 +836,90 @@ Archive the report and task record. Commit and push research artifacts only.
 Report exact revisions, native evidence, platform limitations and elapsed time.
 
 Stop awaiting design review.
+
+## Follow-up prompt (SE2-H3a-R1, 2026-12-21)
+
+# SE2-H3a-R1 — Unix Closure Strategy Resolution
+
+Repository: gev
+
+Branch: `feat/se2-host-safety`
+
+Required starting revision: full committed SHA corresponding to `dd57b9e`. Verify the exact revision.
+
+H3a research and native Linux evidence are accepted. Three implementation decisions and one scope clarification remain.
+
+Read the accepted H3 plan, existing H3a report and archived probes.
+
+## R1.1 — Linux fallback
+
+The proposed hard-limit closure loop is not accepted without proof that it covers descriptors already open above a subsequently lowered hard limit.
+
+Determine:
+
+- Whether the hard-limit fallback has this defect.
+- Whether requiring close_range conflicts with gev's documented Linux compatibility commitments.
+- Whether failing closed through STAGE_CLOSE_FDS and SpawnFailed is the smallest defensible policy.
+
+Prefer close_range with explicit failure reporting over an unproven fallback.
+
+Do not silently raise the supported minimum kernel version.
+
+## R1.2 — macOS shared launch gate
+
+The shared host launch gate is selected over reliance on current CLI sequencing.
+
+Finalize the exact acquisition and release boundaries for:
+
+- Executor descriptor creation and fork.
+- CLI extension posix_spawn.
+- CLI document/rrg subprocess creation.
+
+Account for all non-atomic descriptor creation and duplication paths.
+
+Verify that no gate is held across child execution, waiting, output draining or cleanup.
+
+Specify failure and panic behavior and the deferred daemon/editor participation requirements.
+
+## R1.3 — macOS closure bound
+
+Establish whether kern.maxfilesperproc is a defensible upper bound covering every descriptor already open in the process, including after relevant limits or system settings are lowered.
+
+Do not treat an allocation limit as an existing descriptor inventory without evidence.
+
+Reconsider available platform-specific primitives if necessary.
+
+For the proposed CLOEXEC marking sweep, specify:
+
+- Exact closure coverage.
+- Async-signal-safety reasoning.
+- Handling of EBADF and other fcntl failures.
+- Handshake preservation.
+- Worst-case syscall count.
+- Native macOS performance measurement procedure.
+
+If Linux-hosted research cannot resolve the bound, provide a focused native macOS experiment and mark the design conditional on its result.
+
+## R1.4 — Extension forward inheritance
+
+Classify the discovered posix_spawn NULL-attributes inheritance behavior.
+
+Distinguish the executor's reverse inheritance hazard from general extension forward inheritance.
+
+Determine whether the accepted H3 safety contract requires correcting both now.
+
+Do not expand H3 into a generic Unix launcher redesign.
+
+## Deliverable
+
+Append a concise correction to the existing H3a report.
+
+Provide the final proposed H3b strategy, remaining macOS-native prerequisites and exact acceptance tests.
+
+Distinguish documented behavior, source inspection, native Linux evidence and unresolved macOS behavior.
+
+No production changes, no H3b implementation, no full CI.
+
+Active investigation budget: 5–10 minutes, excluding native verification.
+
+Archive, commit and push the research correction. Stop awaiting review.
