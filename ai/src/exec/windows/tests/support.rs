@@ -327,7 +327,7 @@ pub(super) fn quote_arg(arg: &str) -> String {
         match ch {
             '\\' => backslashes += 1,
             '"' => {
-                for _ in 0..=backslashes {
+                for _ in 0..=backslashes * 2 {
                     quoted.push('\\');
                 }
                 quoted.push('"');

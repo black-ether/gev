@@ -183,7 +183,7 @@ fn push_windows_quoted_arg(line: &mut Vec<u16>, arg: &OsStr) {
         if unit == b'\\' as u16 {
             backslashes += 1;
         } else if unit == b'"' as u16 {
-            for _ in 0..=backslashes {
+            for _ in 0..=backslashes * 2 {
                 line.push(b'\\' as u16);
             }
             line.push(b'"' as u16);
