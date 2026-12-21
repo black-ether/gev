@@ -101,6 +101,7 @@ fn native_exit_bits_empty_environment_and_encoded_fidelity() {
         ));
         if bits == 0 {
             req.env.clear();
+            req.command = format!("#{}\n{}", "p".repeat(12_000), req.command);
         }
         let r = run(&executor, req);
         assert_eq!(r.outcome, ExecOutcome::Exited(bits as i32), "{r:?}");
@@ -159,10 +160,19 @@ fn same_execution_id_has_isolated_live_progress_and_independent_cancellation() {
         };
         assert!(snapshot.text.starts_with(&format!("{label}:[redacted]:")));
         assert!(snapshot.boundary_safe_redaction && !snapshot.text.contains("hide-me"));
+        // A host holding the owned snapshot can block indefinitely.
+        // The worker must join without waiting for that consumer.
+        let (release, blocked) = std::sync::mpsc::channel();
+        let consumer = std::thread::spawn(move || {
+            blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+            drop(snapshot);
+        });
         let started = Instant::now();
         cancel.cancel();
         let r = worker.join().unwrap();
         assert!(started.elapsed() < Duration::from_secs(5));
+        release.send(()).unwrap();
+        consumer.join().unwrap();
         assert_eq!(r.outcome, ExecOutcome::Cancelled);
         assert_eq!(r.cleanup, CleanupStatus::Complete);
         assert_eq!(r.redactions, 1);

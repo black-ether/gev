@@ -233,6 +233,39 @@ pub(super) fn finish_reader(
 }
 
 #[test]
+fn capture_sanitizes_split_controls_and_invalid_utf8_at_both_limits() {
+    use crate::exec::CaptureStatus;
+    for (max_bytes, extra, capture) in [
+        (64, "", CaptureStatus::Complete),
+        (64, "x", CaptureStatus::Truncated),
+        (128, "\ne", CaptureStatus::Truncated),
+    ] {
+        let mut progress = |c: &BoundedCollector| {
+            let snapshot = c.progress_snapshot();
+            assert!(snapshot.boundary_safe_redaction);
+            assert!(!snapshot.text.contains("secret") && !snapshot.text.contains('\x1b'));
+        };
+        let limits = OutputLimits {
+            max_bytes,
+            max_lines: 4,
+        };
+        let mut c = Capture::new(limits, &["secret".into()], &mut progress);
+        c.push(b"\xff\x1b[");
+        c.push(b"31msec");
+        c.push(b"ret\nb\nc\n");
+        // 3 replacement bytes, 10 for [redacted], 5 for the newlines
+        // and letters, then the fourth line.
+        c.push(&[b'd'; 46]);
+        c.push(extra.as_bytes());
+        let (excerpt, count) = c.finish();
+        assert_eq!(count, 1);
+        assert_eq!(excerpt.capture, capture);
+        assert!(excerpt.text.starts_with("�[redacted]"));
+        assert!(excerpt.retained_bytes <= max_bytes && excerpt.retained_lines <= 4);
+    }
+}
+
+#[test]
 fn simultaneous_observations_prioritize_signal_then_cancel_then_expiry() {
     let control = ExecControl::new();
     let expired = Instant::now();

@@ -6,8 +6,14 @@ In progress. Codex started 2026-12-21T11:31:33+08:00.
 
 - [ ] Validate PowerShell 7 metadata and Windows transport boundaries
 - [x] Connect WindowsShellExecutor to shared custody, capture and dispatch mailboxes
-- [ ] Verify native Session delivery, transfer, settlement and resource stability
+- [x] Verify native Session delivery, transfer, settlement and resource stability
 - [ ] Run affected Windows and Unix suites and all-targets checks
+
+## Native integration
+
+ai/tests/se1_shell.rs exercises real provider responses via the loopback stub, approval, stale decisions, all exit patterns, redaction, cancellation, timeout, reset, turn cancellation, drop and exactly-once records. ai/src/session.rs adds only an isolated test for cleanup failure, panic recovery, unconfirmed custody and explicit abandonment. Windows capture tests cover invalid UTF-8 and sanitization, byte/line boundaries, long split secrets, blocked progress, independent stream loss, shutdown and worker/resource recovery. The Git Bash environment fixture now uses the facade.
+
+With cargo test --manifest-path ai/Cargo.toml, --lib windows_session_recovers and --lib facade_workers_return each passed 1, --test se1_shell se2b3:: passed 2. After final additions, --lib -- capture_sanitizes facade_ windows_session_recovers mailbox_enforces --test-threads=1 passed 6. --test se1_shell --test se2b3_windows --no-fail-fast passed 46 and 4. The isolated stability test warmed four cases and measured 12 joined worker runs (large redacted output, cancellation, timeout and withheld EOF). Handle counts and thread identities matched (112/6 initially, 114/6 on rerun), with zero pending I/O, reader allocations or charged rows after each run. The final shutdown refused a fresh facade. cargo check --manifest-path ai/Cargo.toml --all-targets passed with eight existing unused Result warnings in se1_shell.
 
 ## Facade
 

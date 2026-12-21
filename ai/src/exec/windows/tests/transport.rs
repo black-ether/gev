@@ -62,20 +62,29 @@ fn renamed_or_unversioned_pe_is_never_powershell7() {
     let path = dir.path().join("pwsh.exe");
     let env = path_env(dir.path().to_str().unwrap());
     let req = prepared_request(
-        ResolvedShell { dialect: ExecDialect::PowerShell7, executable: path.clone() },
+        ResolvedShell {
+            dialect: ExecDialect::PowerShell7,
+            executable: path.clone(),
+        },
         "exit 0",
         dir.path().to_owned(),
         env.clone(),
     );
     for fake in [None, Some("System32/WindowsPowerShell/v1.0/powershell.exe")] {
         if let Some(relative) = fake {
-            fs::copy(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(relative), &path)
-                .unwrap();
+            fs::copy(
+                PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(relative),
+                &path,
+            )
+            .unwrap();
         } else {
             write_pe(&path);
         }
-        for selection in [ShellSelection::Auto, ShellSelection::Explicit("pwsh"),
-            ShellSelection::Explicit(path.to_str().unwrap())] {
+        for selection in [
+            ShellSelection::Auto,
+            ShellSelection::Explicit("pwsh"),
+            ShellSelection::Explicit(path.to_str().unwrap()),
+        ] {
             assert!(resolve_windows_shell(selection, &env).is_err());
         }
         assert!(spec_from_prepared(&req).is_err());
@@ -867,7 +876,12 @@ printf 'func=%s\n' "$(type -t evil 2>/dev/null || true)"
 env | sort"#;
     let req = prepared_request(shell, command, cwd.clone(), prepared_env);
     let dispatch = req.dispatch_id;
-    let (_, result) = execute(&req, dispatch, ExecControl::new());
+    use crate::exec::{NullSink, ShellExecutor, WindowsShellExecutor};
+    let executor = WindowsShellExecutor::new();
+    let result = executor.execute(req, ExecControl::new(), Arc::new(NullSink));
+    let report = executor.custody_status_for_dispatch(dispatch).unwrap();
+    assert_eq!(report.phase, CustodyPhase::Reclaimed);
+    executor.acknowledge_custody(report.custody_id);
     assert_eq!(
         result.outcome,
         ExecOutcome::Exited(0),

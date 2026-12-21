@@ -18,7 +18,7 @@ pub(super) fn native_spec(dispatch: DispatchId, args: &[&str], cwd: &Path) -> Wi
     }
 }
 
-pub(super) fn isolated(name: &str, limit: Duration) {
+pub(crate) fn isolated(name: &str, limit: Duration) {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture"])
         .env("GEV_CUSTODY_CHILD", name)
@@ -275,7 +275,11 @@ fn facade_retains_all_diagnostics_across_eviction_recreation_and_shutdown() {
     drop(first);
 
     let facade = WindowsShellExecutor::new();
-    let reserve = || registry.reserve_pre_creation(fresh_dispatch(), ExecutionId(1), ExecControl::new()).unwrap();
+    let reserve = || {
+        registry
+            .reserve_pre_creation(fresh_dispatch(), ExecutionId(1), ExecControl::new())
+            .unwrap()
+    };
     let event = || {
         let mut lease = WindowsLease::empty();
         lease.child_stdin = Some(create_event_handle());
@@ -287,22 +291,36 @@ fn facade_retains_all_diagnostics_across_eviction_recreation_and_shutdown() {
     let original = pre.deposit_setup_residual(event());
     duplicate.on_owned_drop(event());
     let report = facade.custody_status(original).unwrap();
-    let rows: Vec<_> = facade.resources().into_iter()
-        .filter(|r| r.report.dispatch_id == report.dispatch_id).collect();
+    let rows: Vec<_> = facade
+        .resources()
+        .into_iter()
+        .filter(|r| r.report.dispatch_id == report.dispatch_id)
+        .collect();
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|r| r.charged));
     assert_eq!(rows[0].owner, ResourceState::Quarantined);
-    assert!(matches!(rows[1].owner, ResourceState::Retained {
-        operation: "duplicate_deposit", panicked: false, ..
-    }));
+    assert!(matches!(
+        rows[1].owner,
+        ResourceState::Retained {
+            operation: "duplicate_deposit",
+            panicked: false,
+            ..
+        }
+    ));
     let diagnostic = rows[1].report.custody_id;
     let unknown = reserve();
     let unknown_id = unknown.custody_id();
     assert!(catch_unwind(AssertUnwindSafe(|| {
-        let _ = unknown.arm_process_output_slot().acquire_process(|_| panic!("unknown"));
-    })).is_err());
+        let _ = unknown
+            .arm_process_output_slot()
+            .acquire_process(|_| panic!("unknown"));
+    }))
+    .is_err());
     for id in [original, diagnostic, unknown_id] {
-        assert_eq!(facade.abandon_custody(id).unwrap().phase, CustodyPhase::Abandoned);
+        assert_eq!(
+            facade.abandon_custody(id).unwrap().phase,
+            CustodyPhase::Abandoned
+        );
         facade.acknowledge_custody(id);
     }
     // Apply report pressure without opening any processes.
@@ -318,9 +336,11 @@ fn facade_retains_all_diagnostics_across_eviction_recreation_and_shutdown() {
         assert!(retained(id).charged && retained(id).report_evicted);
     }
     assert!(retained(unknown_id).acquisition_unknown);
-    assert!(matches!(&retained(panic_id).owner, ResourceState::Retained {
+    assert!(
+        matches!(&retained(panic_id).owner, ResourceState::Retained {
         operation: "dispose_abandoned", reason, panicked: true
-    } if reason.contains("panic immediately before native CloseHandle")));
+    } if reason.contains("panic immediately before native CloseHandle"))
+    );
     assert!(facade.outstanding_custody().is_empty());
     assert!(matches!(facade.shutdown(Duration::ZERO),
         ShutdownOutcome::Outstanding(rows) if rows.len() == 3));

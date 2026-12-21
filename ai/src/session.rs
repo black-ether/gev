@@ -3278,6 +3278,113 @@ mod b1_guard_tests {
     use crate::exec::ResolvedShell;
     use std::sync::mpsc;
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_session_recovers_dispatch_and_holds_until_settled() {
+        use crate::exec::windows::{test_seams, tests::registered::isolated};
+        use crate::exec::windows_shell::{resolve_windows_shell, ShellSelection};
+        use crate::exec::WindowsShellExecutor;
+
+        // Isolate global failure injection and terminal shutdown.
+        let name = "session::b1_guard_tests::windows_session_recovers_dispatch_and_holds_until_settled";
+        if std::env::var("GEV_CUSTODY_CHILD").as_deref() != Ok(name) {
+            return isolated(name, Duration::from_secs(30));
+        }
+        let executor = Arc::new(WindowsShellExecutor::new());
+        let shell = resolve_windows_shell(
+            ShellSelection::Explicit("pwsh"),
+            &std::env::vars_os().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut session = Session::new();
+        session.attach_executor(executor.clone()).unwrap();
+        for case in ["reclaim", "panic", "unconfirmed"] {
+            let dispatch = DispatchId::mint();
+            let id = ExecutionId(dispatch.0);
+            let request = PreparedExecRequest {
+                execution_id: id,
+                dispatch_id: dispatch,
+                command: "exit 259".into(),
+                shell: shell.clone(),
+                cwd: std::env::current_dir().unwrap(),
+                env: vec![],
+                timeout: Duration::from_secs(10),
+                timeout_clamped: false,
+                output_limits: OutputLimits::default(),
+                redaction: RedactionConfig::default(),
+            };
+            session.pending_approval = Some(PendingApproval {
+                execution_id: id,
+                origin: (1, 1),
+                request,
+                executor: Some(executor.clone()),
+            });
+            match case {
+                "reclaim" => test_seams::arm_job_query_failure(5, usize::MAX),
+                "panic" => {
+                    test_seams::arm_job_query_failure(5, usize::MAX);
+                    test_seams::arm_panic_after_acquisition_success();
+                }
+                _ => test_seams::arm_panic_before_arming(),
+            }
+            assert!(session.approve(id));
+            let mut outcomes = vec![];
+            let end = Instant::now() + Duration::from_secs(12);
+            while session.exec_result_rx.is_some() {
+                session.poll_execution_result(&mut outcomes);
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            session.poll_execution_result(&mut outcomes);
+            let [Outcome::ExecutionCompleted { result, .. }] = outcomes.as_slice() else {
+                panic!("expected one terminal result: {outcomes:?}");
+            };
+            assert_eq!(result.cleanup, "failed");
+            let held = session.custody_status().unwrap();
+            assert_eq!(held.dispatch_id, dispatch);
+            assert!(!held.phase.releases_barrier());
+            assert_eq!(
+                session.attach_executor(executor.clone()),
+                Err(LoggerAttachRefusal::CustodyOutstanding)
+            );
+            if case == "reclaim" {
+                assert_eq!(result.exit_code, Some(259));
+                test_seams::clear_job_query_failure();
+                while session.execution_active() {
+                    session.refresh_custody_hold();
+                    assert!(Instant::now() < end);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(
+                    executor.custody_status(held.custody_id).unwrap().phase,
+                    CustodyPhase::Reclaimed
+                );
+                assert_eq!(result.cleanup, "failed");
+            } else {
+                assert_eq!(result.outcome, "uncertain");
+                test_seams::clear_job_query_failure();
+                if case == "panic" {
+                    assert_eq!(
+                        executor
+                            .custody_status_for_dispatch(dispatch)
+                            .unwrap()
+                            .custody_id,
+                        held.custody_id
+                    );
+                } else {
+                    assert!(executor.custody_status_for_dispatch(dispatch).is_none());
+                    assert!(matches!(session.shutdown_executor(Duration::ZERO),
+                        Some(ShutdownOutcome::Outstanding(rows)) if rows.iter().any(|r| r.dispatch_id == dispatch)));
+                }
+                let released = session.abandon_custody().unwrap();
+                assert_eq!(released.phase, CustodyPhase::Abandoned);
+                assert!(released.resources_not_reclaimed);
+                assert!(session.abandon_custody().is_none());
+            }
+            assert!(!session.execution_active());
+        }
+    }
+
     #[test]
     fn approve_refuses_to_overwrite_live_execution_handle_and_receiver() {
         let mut session = Session::new();

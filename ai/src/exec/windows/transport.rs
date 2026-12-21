@@ -23,7 +23,9 @@
 //! policy, removed from the shell environment before the command source is
 //! evaluated, and absent from the user command's environment. This avoids
 //! the Git Bash/MSYS argv truncation boundary (observed around 8 KiB) and
-//! adds no script file or second shell layer. PowerShell 7 uses
+//! adds no script file or second shell layer. The launcher derives
+//! MSYSTEM, EXEPATH, HOME (unless prepared) and Git's PATH prefix
+//! after the explicit environment is installed. PowerShell 7 uses
 //! `-NoLogo -NoProfile -NonInteractive -EncodedCommand` with UTF-16LE
 //! Base64 source; `-ExecutionPolicy Bypass` is never used.
 //!
@@ -297,12 +299,12 @@ fn verified_pwsh(path: &Path) -> bool {
         let mut ptr = std::ptr::null_mut();
         let mut len = 0;
         // SAFETY: valid version block, terminated key and writable outputs.
-        let ok = unsafe {
-            VerQueryValueW(data.as_ptr().cast(), key.as_ptr(), &mut ptr, &mut len)
-        };
+        let ok = unsafe { VerQueryValueW(data.as_ptr().cast(), key.as_ptr(), &mut ptr, &mut len) };
         (ok != 0 && !ptr.is_null()).then_some((ptr, len as usize))
     };
-    let Some((fixed, bytes)) = query("\\") else { return false };
+    let Some((fixed, bytes)) = query("\\") else {
+        return false;
+    };
     if bytes < std::mem::size_of::<VS_FIXEDFILEINFO>() {
         return false;
     }
@@ -311,17 +313,23 @@ fn verified_pwsh(path: &Path) -> bool {
     if info.dwSignature != 0xfeef04bd || info.dwProductVersionMS >> 16 != 7 {
         return false;
     }
-    let Some((translations, bytes)) = query(r"\VarFileInfo\Translation") else { return false };
+    let Some((translations, bytes)) = query(r"\VarFileInfo\Translation") else {
+        return false;
+    };
     if bytes < 4 {
         return false;
     }
     // SAFETY: read the first language/code-page pair (two WORDs).
     let [lang, page] = unsafe { translations.cast::<[u16; 2]>().read_unaligned() };
     let key = format!(r"\StringFileInfo\{lang:04x}{page:04x}\ProductName");
-    let Some((product, units)) = query(&key) else { return false };
+    let Some((product, units)) = query(&key) else {
+        return false;
+    };
     // SAFETY: string queries return UTF-16 code units including the NUL.
-    units == 11 && unsafe { product.cast::<[u16; 11]>().read_unaligned() }
-        .into_iter().eq("PowerShell\0".encode_utf16())
+    units == 11
+        && unsafe { product.cast::<[u16; 11]>().read_unaligned() }
+            .into_iter()
+            .eq("PowerShell\0".encode_utf16())
 }
 
 fn find_pwsh(env: &[(OsString, OsString)]) -> Option<PathBuf> {
@@ -876,8 +884,9 @@ pub(crate) fn spec_from_prepared(req: &PreparedExecRequest) -> Result<WindowsPro
     })
 }
 
-/// Minimum time and new raw bytes between coalesced progress snapshots.
+/// Minimum interval between coalesced progress snapshots.
 pub const SNAPSHOT_MIN_INTERVAL: Duration = Duration::from_millis(100);
+/// Minimum new raw bytes before publishing a snapshot.
 pub const SNAPSHOT_MIN_NEW_BYTES: usize = 4096;
 
 type Mailboxes = Mutex<HashMap<DispatchId, Option<OutputSnapshot>>>;
@@ -897,13 +906,20 @@ impl<'a> ProgressMailbox<'a> {
             return Err("dispatch already has an active progress mailbox".into());
         };
         entry.insert(None);
-        Ok(Self { slots, dispatch, last_at: None, last_raw: 0 })
+        Ok(Self {
+            slots,
+            dispatch,
+            last_at: None,
+            last_raw: 0,
+        })
     }
 
     fn publish(&mut self, collector: &BoundedCollector) {
         let raw = collector.raw_bytes_observed();
         if raw.saturating_sub(self.last_raw) < SNAPSHOT_MIN_NEW_BYTES
-            || self.last_at.is_some_and(|at| at.elapsed() < SNAPSHOT_MIN_INTERVAL)
+            || self
+                .last_at
+                .is_some_and(|at| at.elapsed() < SNAPSHOT_MIN_INTERVAL)
         {
             return;
         }
@@ -920,7 +936,10 @@ impl<'a> ProgressMailbox<'a> {
 
 impl Drop for ProgressMailbox<'_> {
     fn drop(&mut self) {
-        self.slots.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.dispatch);
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.dispatch);
     }
 }
 
@@ -939,7 +958,10 @@ pub struct WindowsShellExecutor {
 
 impl WindowsShellExecutor {
     pub fn new() -> Self {
-        Self { registry: WindowsOwnershipRegistry::new(), mailboxes: Mutex::default() }
+        Self {
+            registry: WindowsOwnershipRegistry::new(),
+            mailboxes: Mutex::default(),
+        }
     }
 
     /// All ownership rows, including exceptional diagnostics sharing
@@ -992,7 +1014,11 @@ impl ShellExecutor for WindowsShellExecutor {
     }
 
     fn take_progress(&self, dispatch: DispatchId) -> Option<OutputSnapshot> {
-        self.mailboxes.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&dispatch)?.take()
+        self.mailboxes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&dispatch)?
+            .take()
     }
 }
 
@@ -1040,7 +1066,8 @@ fn run_prepared(
         req.output_limits,
         req.redaction.secrets(),
         &mut |collector| mailbox.publish(collector),
-    ).result
+    )
+    .result
 }
 
 #[cfg(test)]
@@ -1068,7 +1095,7 @@ mod tests {
         let mut mailbox = ProgressMailbox::open(&executor.mailboxes, dispatch).unwrap();
         assert!(ProgressMailbox::open(&executor.mailboxes, dispatch).is_err());
         let mut c = BoundedCollector::with_redaction(OutputLimits::default(), &["TOPSECRET".into()]);
-        c.push(&vec![b'a'; 4093]);
+        c.push(&[b'a'; 4093]);
         mailbox.publish(&c);
         assert!(executor.take_progress(dispatch).is_none());
         c.push(b"TOP");

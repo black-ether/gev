@@ -4192,9 +4192,9 @@ pub(crate) fn execute_with_output(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     mod joint;
-    mod registered;
+    pub(crate) mod registered;
     pub(super) mod stability;
     mod transport;
 

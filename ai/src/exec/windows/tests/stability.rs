@@ -500,3 +500,116 @@ fn warmed_mixed_resource_stability() {
     let final_counts = baseline(&before);
     eprintln!("SE2B1E {}", json!({"post_fixture":final_counts}));
 }
+
+#[test]
+fn facade_workers_return_to_warm_baseline_and_shutdown_closes_admission() {
+    use crate::exec::windows_shell::{resolve_windows_shell, ShellSelection};
+    use crate::exec::{
+        NullSink, PreparedExecRequest, RedactionConfig, ShellExecutor, WindowsShellExecutor,
+    };
+
+    let _fixture = fixture_guard();
+    let name = "exec::windows::tests::stability::facade_workers_return_to_warm_baseline_and_shutdown_closes_admission";
+    if std::env::var("GEV_CUSTODY_CHILD").as_deref() != Ok(name) {
+        return registered::isolated(name, Duration::from_secs(60));
+    }
+    let shell = resolve_windows_shell(
+        ShellSelection::Explicit("pwsh"),
+        &std::env::vars_os().collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let request = |command: &str| PreparedExecRequest {
+        execution_id: ExecutionId(1),
+        dispatch_id: DispatchId::mint(),
+        command: command.to_owned(),
+        shell: shell.clone(),
+        cwd: std::env::current_dir().unwrap(),
+        env: vec![],
+        timeout: Duration::from_secs(10),
+        timeout_clamped: false,
+        output_limits: OutputLimits::default(),
+        redaction: RedactionConfig::new(vec!["private".into()]),
+    };
+    let executor = Arc::new(WindowsShellExecutor::new());
+    let mut warm = None;
+    for cycle in 0..4 {
+        for case in ["output", "cancel", "timeout", "silent_writer"] {
+            let mut req = match case {
+                "output" => request("'private' + ('x' * 60000); exit 259"),
+                "silent_writer" => request("exit 0"),
+                _ => request("Start-Sleep 30"),
+            };
+            if case == "timeout" {
+                req.timeout = Duration::from_millis(300);
+            }
+            let dispatch = req.dispatch_id;
+            *TRACE.lock().unwrap() = Some(Trace {
+                case,
+                ..Trace::default()
+            });
+            let worker = executor.clone();
+            let result =
+                thread::spawn(move || worker.execute(req, ExecControl::new(), Arc::new(NullSink)))
+                    .join()
+                    .unwrap();
+            let mut t = TRACE.lock().unwrap().take().unwrap();
+            assert!(t.live.is_empty() && t.member);
+            assert_eq!((t.allocations, t.pending, t.reader_handles), (0, 0, 3));
+            let mut process = t.process.take().unwrap();
+            assert!(process.wait_signaled(Duration::from_secs(2)));
+            process.handle.take().unwrap().close().unwrap();
+            let job = t.job.take().unwrap();
+            assert_eq!(query_job_active_processes(job.raw().unwrap()).unwrap(), 0);
+            job.close().unwrap();
+            if let Some(writer) = t.writer.take() {
+                writer.close().unwrap();
+            }
+            assert_eq!(result.cleanup, CleanupStatus::Complete);
+            let stream = result.stream.unwrap();
+            match case {
+                "output" => {
+                    assert_eq!(result.outcome, ExecOutcome::Exited(259));
+                    assert_eq!(result.redactions, 1);
+                    assert_eq!(result.output.capture, crate::exec::CaptureStatus::Truncated);
+                }
+                "cancel" => assert_eq!(result.outcome, ExecOutcome::Cancelled),
+                "timeout" => assert_eq!(result.outcome, ExecOutcome::TimedOut),
+                _ => {
+                    assert_eq!(result.outcome, ExecOutcome::Exited(0));
+                    assert_eq!(stream.stop, crate::exec::StreamStop::Deadline);
+                    assert!(stream.unobserved_remaining_possible);
+                }
+            }
+            assert_eq!(stream.complete, case != "silent_writer");
+            assert!(executor.take_progress(dispatch).is_none());
+            let report = executor.custody_status_for_dispatch(dispatch).unwrap();
+            assert_eq!(report.phase, CustodyPhase::Reclaimed);
+            executor.acknowledge_custody(report.custody_id);
+            assert!(executor
+                .resources()
+                .iter()
+                .all(|r| !r.charged && r.owner == ResourceState::Disposed));
+            assert_eq!(test_fixture_support::active_reclaimers(), 1);
+            if let Some(ref expected) = warm {
+                baseline(expected);
+            }
+        }
+        if cycle == 0 {
+            warm = Some(counts());
+        }
+    }
+    eprintln!("SE2b.3 warm {warm:?}, after 12 runs {:?}", counts());
+    assert!(matches!(
+        executor.shutdown(Duration::ZERO),
+        ShutdownOutcome::Drained
+    ));
+    drop(executor);
+    test_fixture_support::wait_reclaimers_idle();
+    let recreated = WindowsShellExecutor::new();
+    let req = request("exit 1");
+    let dispatch = req.dispatch_id;
+    let refused = recreated.execute(req, ExecControl::new(), Arc::new(NullSink));
+    assert!(matches!(refused.outcome, ExecOutcome::SpawnFailed(ref s) if s.contains("shut down")));
+    assert!(recreated.custody_status_for_dispatch(dispatch).is_none());
+    assert_eq!(test_fixture_support::active_reclaimers(), 0);
+}
