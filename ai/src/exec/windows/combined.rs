@@ -1,29 +1,30 @@
 //! One running decision, one stream and independent resource proofs.
-use super::super::{collector::BoundedCollector, StreamCaptureReport, StreamStop};
+use super::super::{StreamCaptureReport, StreamStop};
 use super::*;
 use reader::{Evidence, Stop, Turn};
 use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
 
 pub(super) struct Capture<'a> {
     collector: BoundedCollector,
-    sink: &'a dyn ExecutionSink,
+    progress: &'a mut dyn FnMut(&BoundedCollector),
 }
 
 impl<'a> Capture<'a> {
     pub(super) fn new(
         limits: OutputLimits,
         secrets: &[String],
-        sink: &'a dyn ExecutionSink,
+        progress: &'a mut dyn FnMut(&BoundedCollector),
     ) -> Self {
         Self {
             collector: BoundedCollector::with_redaction(limits, secrets),
-            sink,
+            progress,
         }
     }
 
     fn push(&mut self, bytes: &[u8]) {
         self.collector.push(bytes);
-        self.sink.progress(&self.collector.progress_snapshot());
+        // The facade checks both thresholds before allocating a snapshot.
+        (self.progress)(&self.collector);
     }
 
     pub(super) fn finish(self) -> (OutputExcerpt, usize) {

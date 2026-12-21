@@ -3,12 +3,8 @@
 //! This module owns the pinned contract types, the
 //! [`ShellExecutor`] / [`ExecutionSink`] traits, the strict
 //! SHELL request grammar and the worker-custody helper,
-//! and the J-1 child-environment policy. SE1's only complete
-//! `ShellExecutor` implementation is the test-gated mock (`mock`);
-//! the SE2a.1 Unix process-supervision foundation lives in `unix`
-//! (Unix targets only), and the native Windows ownership foundation
-//! lives in `windows` (Windows targets only). Neither platform
-//! foundation is wired to Session or the bounded collector yet.
+//! and the J-1 child-environment policy. The platform executors
+//! live in `unix_shell` and `windows_shell` on their respective targets.
 //! Hosts attach an executor through `Session::attach_executor`.
 
 use std::collections::HashSet;
@@ -32,6 +28,10 @@ pub mod unix;
 pub mod unix_shell;
 #[cfg(windows)]
 pub(crate) mod windows;
+#[cfg(windows)]
+pub use windows::transport as windows_shell;
+#[cfg(windows)]
+pub use windows_shell::WindowsShellExecutor;
 
 /// Identity: Session-minted per-session sequence (the
 /// `log_ret_seq` precedent), bound at minting to the completed
@@ -450,6 +450,8 @@ impl ExecutionSink for NullSink {
 /// Terminal outcome taxonomy (A3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecOutcome {
+    /// On Windows this preserves every DWORD bit as i32 (0xFFFFFFFF
+    /// displays as -1). High bits never imply a Unix signal.
     Exited(i32),
     Signalled(i32),
     TimedOut,

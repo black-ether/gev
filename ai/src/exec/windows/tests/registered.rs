@@ -258,3 +258,77 @@ fn unknown_creation_with_known_setup_keeps_both_facts_after_abandonment() {
         ShutdownOutcome::Outstanding(_)
     ));
 }
+
+#[test]
+fn facade_retains_all_diagnostics_across_eviction_recreation_and_shutdown() {
+    use crate::exec::{ShellExecutor, WindowsShellExecutor};
+
+    let _fixture = fixture_guard();
+    let name = "exec::windows::tests::registered::facade_retains_all_diagnostics_across_eviction_recreation_and_shutdown";
+    if std::env::var("GEV_CUSTODY_CHILD").as_deref() != Ok(name) {
+        return isolated(name, Duration::from_secs(15));
+    }
+    let registry = WindowsOwnershipRegistry::new();
+    let first = WindowsShellExecutor::new();
+    let (panic_id, raw) = retain_event(&registry, fresh_dispatch());
+    first.acknowledge_custody(panic_id);
+    drop(first);
+
+    let facade = WindowsShellExecutor::new();
+    let reserve = || registry.reserve_pre_creation(fresh_dispatch(), ExecutionId(1), ExecControl::new()).unwrap();
+    let event = || {
+        let mut lease = WindowsLease::empty();
+        lease.child_stdin = Some(create_event_handle());
+        lease
+    };
+    // Two real owners for one dispatch. Only one can occupy by_dispatch.
+    let pre = reserve();
+    let duplicate = pre.deposit.clone();
+    let original = pre.deposit_setup_residual(event());
+    duplicate.on_owned_drop(event());
+    let report = facade.custody_status(original).unwrap();
+    let rows: Vec<_> = facade.resources().into_iter()
+        .filter(|r| r.report.dispatch_id == report.dispatch_id).collect();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r.charged));
+    assert_eq!(rows[0].owner, ResourceState::Quarantined);
+    assert!(matches!(rows[1].owner, ResourceState::Retained {
+        operation: "duplicate_deposit", panicked: false, ..
+    }));
+    let diagnostic = rows[1].report.custody_id;
+    let unknown = reserve();
+    let unknown_id = unknown.custody_id();
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let _ = unknown.arm_process_output_slot().acquire_process(|_| panic!("unknown"));
+    })).is_err());
+    for id in [original, diagnostic, unknown_id] {
+        assert_eq!(facade.abandon_custody(id).unwrap().phase, CustodyPhase::Abandoned);
+        facade.acknowledge_custody(id);
+    }
+    // Apply report pressure without opening any processes.
+    for _ in 0..registry.capacity() * 2 {
+        let id = reserve().deposit_setup_residual(event());
+        facade.abandon_custody(id).unwrap();
+        facade.acknowledge_custody(id);
+    }
+    let rows = facade.resources();
+    let retained = |id| rows.iter().find(|row| row.report.custody_id == id).unwrap();
+    for id in [panic_id, diagnostic, unknown_id] {
+        assert!(facade.custody_status(id).is_none());
+        assert!(retained(id).charged && retained(id).report_evicted);
+    }
+    assert!(retained(unknown_id).acquisition_unknown);
+    assert!(matches!(&retained(panic_id).owner, ResourceState::Retained {
+        operation: "dispose_abandoned", reason, panicked: true
+    } if reason.contains("panic immediately before native CloseHandle")));
+    assert!(facade.outstanding_custody().is_empty());
+    assert!(matches!(facade.shutdown(Duration::ZERO),
+        ShutdownOutcome::Outstanding(rows) if rows.len() == 3));
+    assert!(handle_is_open(raw));
+    // The interrupted close seam never entered the OS. Remove just the
+    // two fixture handles after all accounting assertions.
+    for id in [panic_id, diagnostic] {
+        let lease = registry.registry.take_fixture_lease(id).unwrap();
+        close_manual(lease.child_stdin_raw().unwrap());
+    }
+}

@@ -67,9 +67,9 @@
 
 mod combined;
 mod reader;
-mod transport;
+pub mod transport;
 
-use super::{ExecutionSink, NullSink, OutputLimits};
+use super::{collector::BoundedCollector, OutputLimits};
 use combined::{supervise_running_leader, Capture};
 use reader::ReaderLease;
 
@@ -3832,7 +3832,7 @@ pub(crate) fn execute_process(
         control,
         OutputLimits::default(),
         &[],
-        &NullSink,
+        &mut |_| {},
     )
 }
 
@@ -3845,7 +3845,7 @@ pub(crate) fn execute_with_output(
     control: ExecControl,
     limits: OutputLimits,
     secrets: &[String],
-    sink: &dyn ExecutionSink,
+    progress: &mut dyn FnMut(&BoundedCollector),
 ) -> WindowsProcessRun {
     let started = Instant::now();
     // A residual is disposal-only. Never put interrupted or ambiguous
@@ -3987,7 +3987,7 @@ pub(crate) fn execute_with_output(
             &mut setup, execution_id, timeout_clamped, started, ExecOutcome::SpawnFailed(reason),
         );
     }
-    let mut capture = Capture::new(limits, secrets, sink);
+    let mut capture = Capture::new(limits, secrets, progress);
     if let Err(reason) = setup.prepare_stdio() {
         return finish_prelaunch_run(
             &mut setup, execution_id, timeout_clamped, started, ExecOutcome::SpawnFailed(reason),

@@ -1,4 +1,4 @@
-//! Windows shell resolution and prepared-request transport (SE2b.2).
+//! Windows shell resolution, prepared-request transport and execution.
 //!
 //! This module is the Windows counterpart of `unix_shell.rs`: it sits
 //! between the pinned SE1 request contract and the accepted SE2b.1 Windows
@@ -7,7 +7,7 @@
 //! explicit UTF-16 environment block and command line, validates the
 //! actual transport representation before any custody reservation or
 //! native acquisition, and translates a [`PreparedExecRequest`] into a
-//! fresh [`WindowsProcessSpec`].
+//! fresh process specification.
 //!
 //! Resolution is explicit supported selection first, then verified native
 //! Git Bash (known Git for Windows installation roots and verified PATH
@@ -33,18 +33,22 @@
 //! applicable limit, with no truncation, script-file fallback or retry.
 //! Existing console creation behaviour is intentionally unchanged.
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+pub use super::super::custody::{ResourceState, ResourceStatus};
 use super::super::{
-    build_child_environment, env_names_equal, CleanupStatus, DispatchId, ExecControl, ExecDialect,
-    ExecOutcome, ExecResult, OutputExcerpt, PreparedExecRequest, ResolvedShell,
-    MAX_SHELL_TIMEOUT_S,
+    build_child_environment, collector::BoundedCollector, env_names_equal, CleanupStatus,
+    CustodyId, CustodyReport, DispatchId, ExecControl, ExecDialect, ExecOutcome, ExecResult,
+    ExecutionSink, OutputExcerpt, OutputSnapshot, PreparedExecRequest, ResolvedShell,
+    ShellExecutor, ShutdownOutcome, MAX_SHELL_TIMEOUT_S,
 };
-use super::{execute_process, WindowsOwnershipRegistry, WindowsProcessSpec};
+use super::{execute_with_output, WindowsOwnershipRegistry, WindowsProcessSpec};
 
 /// The reserved private environment variable used only for Git Bash command
 /// transport. Preparation removes it from host source/additions; transport
@@ -872,14 +876,134 @@ pub(crate) fn spec_from_prepared(req: &PreparedExecRequest) -> Result<WindowsPro
     })
 }
 
+/// Minimum time and new raw bytes between coalesced progress snapshots.
+pub const SNAPSHOT_MIN_INTERVAL: Duration = Duration::from_millis(100);
+pub const SNAPSHOT_MIN_NEW_BYTES: usize = 4096;
+
+type Mailboxes = Mutex<HashMap<DispatchId, Option<OutputSnapshot>>>;
+
+struct ProgressMailbox<'a> {
+    slots: &'a Mailboxes,
+    dispatch: DispatchId,
+    last_at: Option<Instant>,
+    last_raw: usize,
+}
+
+impl<'a> ProgressMailbox<'a> {
+    fn open(slots: &'a Mailboxes, dispatch: DispatchId) -> Result<Self, String> {
+        let mut map = slots.lock().unwrap_or_else(|e| e.into_inner());
+        // A malformed direct call cannot replace another worker's slot.
+        let std::collections::hash_map::Entry::Vacant(entry) = map.entry(dispatch) else {
+            return Err("dispatch already has an active progress mailbox".into());
+        };
+        entry.insert(None);
+        Ok(Self { slots, dispatch, last_at: None, last_raw: 0 })
+    }
+
+    fn publish(&mut self, collector: &BoundedCollector) {
+        let raw = collector.raw_bytes_observed();
+        if raw.saturating_sub(self.last_raw) < SNAPSHOT_MIN_NEW_BYTES
+            || self.last_at.is_some_and(|at| at.elapsed() < SNAPSHOT_MIN_INTERVAL)
+        {
+            return;
+        }
+        self.last_raw = raw;
+        self.last_at = Some(Instant::now());
+        let snapshot = collector.progress_snapshot();
+        if let Ok(mut slots) = self.slots.try_lock() {
+            if let Some(slot) = slots.get_mut(&self.dispatch) {
+                *slot = Some(snapshot);
+            }
+        }
+    }
+}
+
+impl Drop for ProgressMailbox<'_> {
+    fn drop(&mut self) {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.dispatch);
+    }
+}
+
+/// Native Windows executor. Each instance uses the same process-wide
+/// ownership registry. Shutdown permanently closes admission for all
+/// instances. Session teardown must only cancel and transfer its worker.
+///
+/// Session polls single-slot mailboxes. No host progress sink runs on
+/// the supervisor thread and no progress thread owns terminal delivery.
+/// Host enablement still requires process-wide reverse-inheritance
+/// protection and separate system resource limits.
+pub struct WindowsShellExecutor {
+    registry: WindowsOwnershipRegistry,
+    mailboxes: Mailboxes,
+}
+
+impl WindowsShellExecutor {
+    pub fn new() -> Self {
+        Self { registry: WindowsOwnershipRegistry::new(), mailboxes: Mutex::default() }
+    }
+
+    /// All ownership rows, including exceptional diagnostics sharing
+    /// a dispatch and charged rows whose barrier report has expired.
+    /// Keep a concrete facade for this view when attaching to Session.
+    /// An empty outstanding-custody list alone cannot prove reclamation.
+    pub fn resources(&self) -> Vec<ResourceStatus> {
+        self.registry.resources()
+    }
+}
+
+impl Default for WindowsShellExecutor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShellExecutor for WindowsShellExecutor {
+    fn execute(
+        &self,
+        req: PreparedExecRequest,
+        control: ExecControl,
+        _sink: Arc<dyn ExecutionSink>,
+    ) -> ExecResult {
+        run_prepared(&self.registry, &self.mailboxes, &req, control)
+    }
+
+    fn custody_status(&self, id: CustodyId) -> Option<CustodyReport> {
+        self.registry.status(id)
+    }
+
+    fn custody_status_for_dispatch(&self, dispatch: DispatchId) -> Option<CustodyReport> {
+        self.registry.status_for_dispatch(dispatch)
+    }
+
+    fn outstanding_custody(&self) -> Vec<CustodyReport> {
+        self.registry.outstanding()
+    }
+
+    fn shutdown(&self, deadline: Duration) -> ShutdownOutcome {
+        self.registry.shutdown(deadline)
+    }
+
+    fn abandon_custody(&self, id: CustodyId) -> Option<CustodyReport> {
+        self.registry.abandon(id)
+    }
+
+    fn acknowledge_custody(&self, id: CustodyId) {
+        self.registry.acknowledge(id);
+    }
+
+    fn take_progress(&self, dispatch: DispatchId) -> Option<OutputSnapshot> {
+        self.mailboxes.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&dispatch)?.take()
+    }
+}
+
 /// Execute one prepared request through the accepted Windows supervisor
 /// using a fresh spec per attempt. Translation/recheck/capacity failures
 /// return `SpawnFailed` before any reserve or acquisition; once the
 /// supervisor creates a process its own outcome/cleanup taxonomy applies
 /// unchanged. No retry or second shell is attempted.
-pub(crate) fn execute_prepared(
+fn run_prepared(
     registry: &WindowsOwnershipRegistry,
-    dispatch_id: DispatchId,
+    mailboxes: &Mailboxes,
     req: &PreparedExecRequest,
     control: ExecControl,
 ) -> ExecResult {
@@ -900,16 +1024,81 @@ pub(crate) fn execute_prepared(
         result.outcome = ExecOutcome::Cancelled;
         return result;
     }
-    match spec_from_prepared(req) {
-        Ok(mut spec) => execute_process(registry, dispatch_id, &mut spec, control).result,
-        Err(reason) => failed(reason),
-    }
+    let mut spec = match spec_from_prepared(req) {
+        Ok(spec) => spec,
+        Err(reason) => return failed(reason),
+    };
+    let mut mailbox = match ProgressMailbox::open(mailboxes, req.dispatch_id) {
+        Ok(mailbox) => mailbox,
+        Err(reason) => return failed(reason),
+    };
+    execute_with_output(
+        registry,
+        req.dispatch_id,
+        &mut spec,
+        control,
+        req.output_limits,
+        req.redaction.secrets(),
+        &mut |collector| mailbox.publish(collector),
+    ).result
+}
+
+#[cfg(test)]
+pub(crate) fn execute_prepared(
+    registry: &WindowsOwnershipRegistry,
+    dispatch_id: DispatchId,
+    req: &PreparedExecRequest,
+    control: ExecControl,
+) -> ExecResult {
+    let mut req = req.clone();
+    req.dispatch_id = dispatch_id;
+    run_prepared(registry, &Mutex::default(), &req, control)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::exec::ExecutionId;
+
+    #[test]
+    fn mailbox_enforces_both_thresholds_and_removes_slots_on_unwind() {
+        use crate::exec::OutputLimits;
+        let executor = WindowsShellExecutor::new();
+        let dispatch = DispatchId::mint();
+        let mut mailbox = ProgressMailbox::open(&executor.mailboxes, dispatch).unwrap();
+        assert!(ProgressMailbox::open(&executor.mailboxes, dispatch).is_err());
+        let mut c = BoundedCollector::with_redaction(OutputLimits::default(), &["TOPSECRET".into()]);
+        c.push(&vec![b'a'; 4093]);
+        mailbox.publish(&c);
+        assert!(executor.take_progress(dispatch).is_none());
+        c.push(b"TOP");
+        mailbox.publish(&c);
+        c.push(b"SECRET");
+        c.push(&[b'b'; 4096]);
+        mailbox.publish(&c);
+        let first = executor.take_progress(dispatch).unwrap();
+        assert_eq!(first.observed_bytes, 4096);
+        assert!(!first.text.contains("TOP"));
+        assert!(executor.take_progress(dispatch).is_none());
+        // Advance past the interval without sleeping. Leave the second
+        // snapshot unread and verify that the third replaces it.
+        for byte in [b'c', b'd'] {
+            mailbox.last_at = Some(Instant::now() - SNAPSHOT_MIN_INTERVAL);
+            c.push(&[byte; 4096]);
+            mailbox.publish(&c);
+        }
+        let last = executor.take_progress(dispatch).unwrap();
+        assert!(last.text.contains("[redacted]") && last.text.contains('d'));
+        assert!(last.boundary_safe_redaction && !last.text.contains("TOPSECRET"));
+        assert!(executor.take_progress(dispatch).is_none());
+        drop(mailbox);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut slot = ProgressMailbox::open(&executor.mailboxes, dispatch).unwrap();
+            slot.publish(&c);
+            panic!("unwind after publication");
+        }));
+        assert!(executor.mailboxes.lock().unwrap().is_empty());
+    }
 
     fn spec_err(req: &PreparedExecRequest) -> String {
         match spec_from_prepared(req) {

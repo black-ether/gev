@@ -487,7 +487,7 @@ impl TerminalOperation {
 
 /// Ownership is orthogonal to execution phase. No diagnostic owns a lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ResourceState {
+pub enum ResourceState {
     Active,
     Reclaimer,
     Quarantined,
@@ -508,7 +508,7 @@ pub(crate) enum ResourceState {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ResourceStatus {
+pub struct ResourceStatus {
     pub report: CustodyReport,
     pub owner: ResourceState,
     pub charged: bool,

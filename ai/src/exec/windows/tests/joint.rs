@@ -1,5 +1,5 @@
 use super::*;
-use crate::exec::{CaptureStatus, OutputSnapshot, StreamStop};
+use crate::exec::{CaptureStatus, ExecutionSink, OutputSnapshot, StreamStop};
 use std::sync::atomic::AtomicUsize;
 
 fn captured(dispatch: DispatchId, args: &[&str]) -> WindowsProcessSpec {
@@ -48,7 +48,7 @@ fn merged_eof_and_exact_exit_with_pending_data_at_natural_exit() {
             ExecControl::new(),
             OutputLimits::default(),
             &["secret".into()],
-            &NullSink,
+            &mut |_| {},
         );
         complete(&run);
         assert_eq!(run.result.outcome, ExecOutcome::Exited(259));
@@ -123,7 +123,11 @@ fn continuous_output_checks_control_inside_turn_and_preserves_final_drain() {
                 max_lines: 50,
             },
             &[],
-            if cancel { &sink } else { &NullSink },
+            &mut |c| {
+                if cancel {
+                    sink.progress(&c.progress_snapshot());
+                }
+            },
         );
         complete(&run);
         assert_eq!(
@@ -255,7 +259,8 @@ fn external_writer_drain_deadline_and_real_cancellation_allow_complete_cleanup()
     let (mut published, writer) = external_writer(&registry, dispatch);
     let lease = published.lease.as_mut().unwrap();
     start_read(lease);
-    let mut capture = Capture::new(OutputLimits::default(), &[], &NullSink);
+    let mut ignore = |_: &BoundedCollector| {};
+    let mut capture = Capture::new(OutputLimits::default(), &[], &mut ignore);
     let start = Instant::now();
     let attempt = inline_capture_cleanup(published.reservation.as_ref(), lease, Some(&mut capture));
     assert!(start.elapsed() >= reader::DRAIN_BOUND);
@@ -283,7 +288,8 @@ fn zero_members_and_real_pending_io_retain_storage_then_discard_late_data_or_eof
         let reader = lease.reader.as_mut().unwrap();
         let ids = reader.identities();
         reader.faults().cancel_result = Some(Cancellation::Failed(5));
-        let mut capture = Capture::new(OutputLimits::default(), &[], &NullSink);
+        let mut ignore = |_: &BoundedCollector| {};
+        let mut capture = Capture::new(OutputLimits::default(), &[], &mut ignore);
         let start = Instant::now();
         let attempt =
             inline_capture_cleanup(published.reservation.as_ref(), lease, Some(&mut capture));
@@ -403,7 +409,7 @@ fn process_only_retry_keeps_reader_proof_and_frozen_cancellation() {
         control,
         OutputLimits::default(),
         &[],
-        &sink,
+        &mut |c| sink.progress(&c.progress_snapshot()),
     );
     assert_eq!(run.result.outcome, ExecOutcome::Cancelled);
     assert!(run.result.custody_id.is_some());
@@ -569,7 +575,7 @@ fn running_and_final_drain_consumer_panics_never_replay_or_repeat_process_proof(
                 ExecControl::new(),
                 OutputLimits::default(),
                 &[],
-                &sink,
+                &mut |c| sink.progress(&c.progress_snapshot()),
             )
         }))
         .unwrap_err();
@@ -922,7 +928,8 @@ fn real_leader_signal_beats_cancel_and_expiry_with_a_pending_read() {
     assert!(wait_process_handle(process, 2000).unwrap());
     let control = ExecControl::new();
     control.cancel();
-    let mut capture = Capture::new(OutputLimits::default(), &[], &NullSink);
+    let mut ignore = |_: &BoundedCollector| {};
+    let mut capture = Capture::new(OutputLimits::default(), &[], &mut ignore);
     let cause = supervise_running_leader(lease, &control, Instant::now(), &mut capture);
     assert!(matches!(cause, TerminalCause::Natural(0)));
     assert!(!lease.reader.as_ref().unwrap().io_settled());
