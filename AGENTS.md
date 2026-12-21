@@ -14,13 +14,6 @@
 - Update only the task record by default; ask before modifying other documentation unless explicitly requested.
 - `MAP.md` may be consulted for navigation but must not be modified without explicit permission; report material inaccuracies instead.
 
-## Verification and CI
-
-- Unix development and verification use the persistent Linux-native WSL checkout `/home/blacketherjojo/src/gev` with its native ext4 Cargo target, never `/mnt/c`; see `docs/ENGINEERING.md` for the commands.
-- Intermediate Unix corrections use the scoped development lane: `gh workflow run test.yml --ref <branch> -f scope=unix-dev`.
-- Milestone acceptance requires `scope=full` at the exact implementation revision (`gh workflow run test.yml --ref <revision> -f scope=full`); a `scope=unix-dev` run is not milestone acceptance.
-- Preserve full main-branch and pull-request verification: `main` pushes and pull requests run the full 12-job matrix automatically; do not weaken or bypass it.
-
 ## 1. Size the request
 
 - **Small:** Clear, contained, easy to undo. Implement, test, commit and stop. No task file required.
@@ -29,7 +22,7 @@
 
 ## 2. Record
 
-Create `tasks/current/<type>-<name>-<MMDD-HHmm>.md` with a short type (`feat`, `fix`, `debug`, `refactor`, `perf`, `test`, `docs`, `audit`, `evl`, `exp`) and a 2–4 word name.
+Create `tasks/current/<type>-<name>-<MMDD-HHmm>.md` with a short type (`feat`, `fix`, `debug`, `refactor`, `perf`, `test`, `docs`, `audit`, `evl`, `exp`, `ui`...etc) and a 2–4 word name for the task.
 
 Record:
 
@@ -48,7 +41,7 @@ If local verification cannot cover the risk, use CI on a work branch when pushin
 ## 4. Verify and close
 
 - Tick requirements only when implemented and verified; leave unverified requirements unticked and explain why.
-- Record implementation locations and verification results once, preferably in the report; separate Where/Evidence entries for every checklist item are not required.
+- Don't duplicate evidence per checklist item. If locations or verification results are worth recording, record them once — in the report when there is one, otherwise in the closing note. Small tasks need neither.
 - Archive finished tasks, including investigations, under `tasks/archive/` before the closing commit or final report.
 
 ## 5. Report
@@ -62,3 +55,12 @@ One concise current report per task file, at the top and reused as the final rep
 - Left over: failures, unverified work and decisions.
 
 Include binary size before and after only for a new dependency or large feature; measure release builds with the same command and platform, taking the baseline before editing. Omit inapplicable fields entirely.
+
+## Verification and CI
+
+- Unix development and verification use the persistent Linux-native WSL checkout `/home/blacketherjojo/src/gev` with its native ext4 Cargo target, never `/mnt/c`; see `docs/ENGINEERING.md` for the commands.
+- Intermediate Unix corrections use the scoped development lane: `gh workflow run test.yml --ref <branch> -f scope=unix-dev`.
+- Milestone acceptance requires `scope=full` at the exact implementation revision (`gh workflow run test.yml --ref <revision> -f scope=full`); a `scope=unix-dev` run is not milestone acceptance.
+- Preserve full main-branch and pull-request verification: `main` pushes and pull requests run the full 12-job matrix automatically; do not weaken or bypass it.
+
+

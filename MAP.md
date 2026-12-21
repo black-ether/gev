@@ -54,10 +54,7 @@ cli/src/update/            managed install / update / rollback (journaled)
 
 ### gev-ai — `ai/`
 
-The shared AI engine: provider configuration, credentials, the
-conversation session, the NEED retrieval loop and shell
-execution. Library only, no user-facing surface; both hosts' AI
-behaviour is identical because it all lives here.
+The shared AI engine: provider configuration, credentials, the conversation session, the NEED retrieval loop and shell execution. Library only, no user-facing surface. Shared AI semantics live here; hosts own presentation, interaction and lifecycle integration.
 
 ```text
 ai/src/client.rs    provider config, transport, discovery, freshness gate
@@ -152,10 +149,7 @@ src/detect.rs    language detection (+ rules.rs, lines.rs)
   capacity is reserved before native acquisition, one charge
   follows each dispatch through recovery, retention and
   abandonment, and retained ownership stays visible until safe
-  disposal. The capacity bounds authorized resource ownership,
-  not total system resource consumption. Host integration must
-  surface retained ownership through `resources()`, including
-  exceptional diagnostic entries. Unix supplies its process-group
+  disposal. Capacity is reserved before native acquisition. Each authorized dispatch carries one ownership charge through recovery, retention and abandonment. Exceptional retained owners are separately accounted for, and retained ownership stays visible until safe disposal. Unix supplies its process-group
   supervisor and `ShellExecutor` (`unix.rs`, `unix_shell.rs`);
   Windows supplies process/job supervision, the overlapped reader,
   combined settlement and a concrete `WindowsShellExecutor` facade
@@ -165,12 +159,7 @@ src/detect.rs    language detection (+ rules.rs, lines.rs)
   `exec::WindowsShellExecutor`). The Windows registry is anchored
   for the process lifetime — recreating a facade cannot reset the
   budget, and its shutdown is a process-exit operation, never
-  per-session teardown. No host attaches an executor yet, so
-  production hosts remain disabled; host enablement additionally
-  requires host-wide reverse-inheritance protection on Windows and
-  verification of console-creation behaviour for GUI/console
-  parents. Custody capacity is not a system-resource consumption
-  limit, and embedded shutdown remains process-terminal.
+  per-session teardown. No host attaches an executor yet. Production host enablement requires host-appropriate system-resource protection and lifecycle integration, plus host-wide reverse-inheritance protection on Windows and verification of console-creation behaviour for GUI/console parents. Custody capacity bounds authorized ownership, not total system-resource consumption. Embedded executor shutdown remains process-terminal.
 - **gev ↔ gev-editor is a registry dispatch, not a sibling
   call.** `gev open`/`new` resolve the registration under the
   config root and spawn argv-only with a cleared environment,
