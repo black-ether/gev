@@ -142,3 +142,11 @@ Stop for review.
 - `windows.rs` retains module wiring/re-exports and the remaining spec/native/supervision/shared items for D2.2.
 - Mechanical equivalence at this checkpoint: `tasks/archive/verify-se2-d2-equivalence.py` matched all 93 baseline non-import production items after approved normalization (88 added `pub(super)` tokens within the Windows module; 2 qualified-path adjustments `super::custody` -> `crate::exec::custody` -> normalized back to `super::custody`); header exact; all baseline import/module declarations accounted.
 - Targeted verification: `cargo check --manifest-path ai/Cargo.toml --all-targets` passed (Windows native, zero warnings from gev-ai); `cargo test --manifest-path ai/Cargo.toml --lib exec::windows::tests:: -- --skip warmed_mixed_resource_stability` passed (1 helper + 1 helper + 109 tests, 460 filtered matching D1 569 inventory); `git diff --check` passed.
+
+### D2.2 — Native wrappers, specification and supervision
+
+- Extracted `native.rs` (direct Win32 wrappers plus `ProcThreadAttributeList`/attribute helpers and `CLEANUP_EXIT_CODE`), `spec.rs` (`WindowsProcessSpec`, `WindowsProcessRun`, validations, `pre_spawn_run`) and `supervision.rs` (`TerminalCause`, `SupervisionOutcome`, supervision, `execute_process`, `execute_with_output`).
+- Moved `install_private_job`/`configure_private_job`/`create_private_job` with their setup owner (`PrelaunchSetup`) in `lease.rs`; normalized top-level blank-line separators in moved files.
+- Reduced `windows.rs` to the module header, module declarations (`combined`, `reader`, `pub mod transport`, D2 modules, test seam/test/tests declarations), re-export imports and the two shared constants (`SUPERVISOR_POLL_SLICE`, `TERMINATION_SETTLEMENT_BOUND`).
+- Equivalence at D2: same script passes all 93 baseline non-import items (108 added `pub(super)` tokens; 2 qualified-path adjustments; per-module digests recorded in final report/archive).
+- Targeted verification: `cargo check --manifest-path ai/Cargo.toml --all-targets` passed with zero `gev-ai` warnings; `exec::windows::tests::supervision::` 22 passed; `exec::windows::tests::prelaunch::` 1 helper + 9 passed; `git diff --check` passed.

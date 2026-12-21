@@ -90,6 +90,7 @@ pub(super) enum HandleIdentityProbe {
     InvalidHandle,
     Inconclusive(u32),
 }
+
 fn close_handle_once(raw: HANDLE) -> Result<(), HandleCloseError> {
     #[cfg(test)]
     test_seams::maybe_panic_before_close();

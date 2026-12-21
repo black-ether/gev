@@ -4,6 +4,10 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_INVALID_HANDLE, HANDLE, HANDLE_FLAG_INHERIT,
 };
+use windows_sys::Win32::System::JobObjects::{
+    CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
 
 use super::super::custody::{
     BackendAttempt, BackendDisposition, BackendObservation, BackendObservedState, CustodyBackend,
@@ -84,6 +88,7 @@ pub(crate) fn classify_resume_thread(return_value: u32, last_error: u32) -> Resu
         other => ResumeThreadClass::StillSuspended(other),
     }
 }
+
 /// One-shot standard handles for one child. Exactly two distinct
 /// handles are marked inheritable: child stdin read and the common
 /// stdout/stderr write. Captured runs prepare the verified writer in place.
@@ -475,6 +480,70 @@ pub(super) fn finish_prelaunch_run(
     run.result.custody_id = resolution.custody_id;
     run
 }
+
+pub(super) fn install_private_job(setup: &mut PrelaunchSetup<'_>) -> Result<(), String> {
+    assert!(setup.job.is_none());
+    #[cfg(test)]
+    if let Some(code) = test_seams::take_job_creation_failure() {
+        return Err(format!(
+            "private Job Object creation failed (Win32 error {code})"
+        ));
+    }
+    // SAFETY: null attributes make the job handle non-inheritable; null name
+    // creates an unnamed private job. The call has no other preconditions.
+    let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+    if raw.is_null() {
+        let code = unsafe { GetLastError() };
+        return Err(format!("private Job Object creation failed (Win32 error {code})"));
+    }
+    setup.job = Some(OwnedHandle::from_successful_output(raw));
+    #[cfg(test)]
+    {
+        test_seams::note_handle_open(raw);
+        tests::stability::opened(&[raw], "job");
+        test_seams::note_setup_job(raw);
+        test_seams::maybe_protect_setup_job(raw);
+    }
+    configure_private_job(setup.job.as_ref().unwrap())
+}
+
+fn configure_private_job(job: &OwnedHandle) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(code) = test_seams::take_job_configuration_failure() {
+        return Err(format!(
+            "private Job Object limit configuration failed (Win32 error {code})"
+        ));
+    }
+    let job_raw = job.raw().expect("valid job handle");
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: `job_raw` is a valid owned job handle and `info` is a valid
+    // initialized structure of the declared length.
+    let ok = unsafe {
+        SetInformationJobObject(
+            job_raw,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        return Err(format!(
+            "private Job Object limit configuration failed (Win32 error {code})"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn create_private_job() -> Result<OwnedHandle, String> {
+    let mut slot = None;
+    let mut setup = PrelaunchSetup::new(&mut slot);
+    install_private_job(&mut setup)?;
+    Ok(setup.job.take().unwrap())
+}
+
 /// Residual Windows resource ownership carried by the custody backend.
 ///
 /// The lease owns the private Job Object, exact leader process handle,
@@ -904,6 +973,7 @@ impl CustodyBackend for WindowsBackend {
         }
     }
 }
+
 pub(super) fn cleanup_status_from_attempt(attempt: &BackendAttempt) -> CleanupStatus {
     match attempt.disposition {
         BackendDisposition::Reclaimed => CleanupStatus::Complete,
@@ -933,6 +1003,7 @@ pub(super) fn cleanup_status_from_attempt(attempt: &BackendAttempt) -> CleanupSt
         }
     }
 }
+
 /// Unified process/job cleanup and settlement proof. Used by the supervisor,
 /// emergency unwind path and custody backend reclaimer/abandonment path.
 fn cleanup_windows_lease(lease: &mut WindowsLease, deadline: Instant) -> BackendAttempt {
