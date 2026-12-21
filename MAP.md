@@ -60,21 +60,44 @@ The shared AI engine: provider configuration, credentials, the conversation sess
 ai/src/client.rs    provider config, transport, discovery, freshness gate
 ai/src/session.rs   conversation session + NEED loop (+ context.rs, retrieval.rs)
 ai/src/exec/mod.rs  shell-execution contract: executor trait, request
-                    grammar, bounded collector (exec/collector.rs)
+                    grammar, bounded collector (exec/collector.rs); tests in
+                    exec/tests.rs
 ai/src/exec/custody.rs  shared bounded custody registry: one ownership
-                    charge per dispatch, recovery, abandonment, shutdown
+                    charge per dispatch, recovery, abandonment, shutdown;
+                    grouped tests in custody/tests/{support,lifecycle,panics,deposits}.rs
 ai/src/exec/unix.rs, unix_shell.rs  Unix process-group supervision and
-                    the Unix ShellExecutor (Unix targets only)
-ai/src/exec/windows.rs  Windows process/job supervision, overlapped
-                    reader, combined settlement, anchored ownership
-                    registry and acquisition (windows/ modules;
-                    Windows targets only, crate-private)
-ai/src/exec/windows/transport.rs  Windows shell resolution, prepared
-                    request transport and the concrete
+                    the Unix ShellExecutor (Unix targets only); Unix tests
+                    in unix/tests.rs
+ai/src/exec/windows.rs  Windows module root: process/job supervision,
+                    overlapped reader (reader.rs), combined settlement
+                    (combined.rs), anchored ownership registry, acquisition
+                    and native wrappers (Windows targets only, crate-private)
+ai/src/exec/windows/{handle,lease,registry,acquisition}.rs
+                    handle ownership/close state and settlement handles;
+                    WindowsLease, backend cleanup, job setup and prelaunch
+                    state; process-lifetime registry anchor; pre-creation
+                    ownership guards and PublishedProcess emergency cleanup
+ai/src/exec/windows/{native,spec,supervision}.rs
+                    raw Win32 wrappers; process specification and pre-spawn
+                    validation; supervision ordering, terminal cause,
+                    execution and cleanup proofs
+ai/src/exec/windows/transport.rs  Windows transport module root: shell
+                    resolution, prepared-request transport and the concrete
                     WindowsShellExecutor facade (crate-visible as
                     exec::windows::transport; publicly re-exported on
                     Windows as exec::windows_shell and
                     exec::WindowsShellExecutor)
+ai/src/exec/windows/transport/{resolution,encoding,executor}.rs
+                    shell selection and Git Bash/PowerShell verification;
+                    prepared environment, UTF-16 command-line/environment
+                    encoding and spec preparation; WindowsShellExecutor,
+                    progress mailbox and execution dispatch
+ai/src/exec/windows/test_seams.rs, test_fixture_support.rs
+                    #[cfg(test)] deterministic seams and worker-thread
+                    accounting; Windows test groups in windows/tests/
+                    (mod, support, ownership, prelaunch, supervision,
+                    emergency, joint, registered, stability, transport),
+                    transport/tests.rs and reader/tests.rs
 ai/src/profile.rs   named configuration profiles and capabilities
 ai/src/manage.rs    provider definition management over ai.toml
 ai/src/gevcard.rs   credential store (file / keyring backends)
@@ -82,6 +105,12 @@ ai/src/persist.rs   locked atomic persistence (+ statefile.rs, aistate.rs)
 ai/src/paths.rs     the one config-root resolution chain
 ai/src/ailog.rs     research logging (off unless enabled)
 ```
+
+Private child modules under `windows/` and `windows/transport/` are internal
+navigation boundaries, not public surfaces; the module roots preserve the
+existing crate-visible and re-export paths. Test-only modules are
+`#[cfg(test)]`; the custody, Unix and exec-root contract production bodies
+remain in their single files.
 
 ### gev-editor — `tui/`
 
@@ -148,18 +177,28 @@ src/detect.rs    language detection (+ rules.rs, lines.rs)
   supervise under one custody model in `ai/src/exec/custody.rs`:
   capacity is reserved before native acquisition, one charge
   follows each dispatch through recovery, retention and
-  abandonment, and retained ownership stays visible until safe
-  disposal. Capacity is reserved before native acquisition. Each authorized dispatch carries one ownership charge through recovery, retention and abandonment. Exceptional retained owners are separately accounted for, and retained ownership stays visible until safe disposal. Unix supplies its process-group
-  supervisor and `ShellExecutor` (`unix.rs`, `unix_shell.rs`);
-  Windows supplies process/job supervision, the overlapped reader,
-  combined settlement and a concrete `WindowsShellExecutor` facade
-  over completed shell resolution and transport (`windows.rs`,
-  `windows/transport.rs`; crate-visible as `exec::windows`,
-  publicly re-exported on Windows as `exec::windows_shell` and
-  `exec::WindowsShellExecutor`). The Windows registry is anchored
-  for the process lifetime — recreating a facade cannot reset the
-  budget, and its shutdown is a process-exit operation, never
-  per-session teardown. No host attaches an executor yet. Production host enablement requires host-appropriate system-resource protection and lifecycle integration, plus host-wide reverse-inheritance protection on Windows and verification of console-creation behaviour for GUI/console parents. Custody capacity bounds authorized ownership, not total system-resource consumption. Embedded executor shutdown remains process-terminal.
+  abandonment, exceptional retained owners are separately
+  accounted for, and retained ownership stays visible until safe
+  disposal. Unix supplies its process-group supervisor and
+  `ShellExecutor` (`unix.rs`, `unix_shell.rs`); Windows supplies
+  process/job supervision, the overlapped reader, combined
+  settlement and a concrete `WindowsShellExecutor` facade over
+  shell resolution and transport (`windows.rs` with private
+  `handle`, `lease`, `registry`, `acquisition`, `native`, `spec`
+  and `supervision` modules; `windows/transport.rs` with private
+  `resolution`, `encoding` and `executor` modules; crate-visible
+  as `exec::windows`, publicly re-exported on Windows as
+  `exec::windows_shell` and `exec::WindowsShellExecutor`). The
+  Windows registry is anchored for the process lifetime —
+  recreating a facade cannot reset the budget, and its shutdown is
+  a process-exit operation, never per-session teardown. No host
+  attaches an executor yet. Production host enablement requires
+  host-appropriate system-resource protection and lifecycle
+  integration, plus host-wide reverse-inheritance protection on
+  Windows and verification of console-creation behaviour for
+  GUI/console parents. Custody capacity bounds authorized
+  ownership, not total system-resource consumption. Embedded
+  executor shutdown remains process-terminal.
 - **gev ↔ gev-editor is a registry dispatch, not a sibling
   call.** `gev open`/`new` resolve the registration under the
   config root and spawn argv-only with a cleared environment,
