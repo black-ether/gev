@@ -1,12 +1,26 @@
 # SE2-H3a-M — native macOS descriptor-closure feasibility probes.
-# Manually dispatched research workflow only. Runs the ignored
-# probe fixtures in ai/tests/se2h3a_macos_probes.rs on the same
-# macOS runner labels as test.yml and archives their output.
-# Never triggered by push/PR; not part of the project test matrix.
+# Research workflow only. Runs the ignored probe fixtures in
+# ai/tests/se2h3a_macos_probes.rs on the same macOS runner labels
+# as test.yml and archives their output. Not part of the project
+# test matrix.
+#
+# Trigger note: workflow_dispatch requires the workflow file to
+# exist on the default branch, which it does not yet, so dispatch
+# is unavailable while this lives only on feat/se2-host-safety.
+# The push trigger below is the interim equivalent: scoped to
+# this one branch and to the probe files themselves, so it fires
+# only when the research fixtures change. Once the file reaches
+# the default branch, dispatch works and the push trigger should
+# be removed.
 name: h3a-macos-probes
 
 on:
   workflow_dispatch:
+  push:
+    branches: [feat/se2-host-safety]
+    paths:
+      - ai/tests/se2h3a_macos_probes.rs
+      - .github/workflows/h3a-macos-probes.yml
 
 permissions:
   contents: read
