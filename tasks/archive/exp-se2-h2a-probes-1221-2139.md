@@ -277,3 +277,18 @@ Notes/differences:
 - Observed `GetConsoleWindow=none` for console-parent runs in this session even under Parent (console APIs present); cannot establish visible-window behavior from this environment alone.
 - No production console flag changes, no H2b, no executor ownership/custody changes, no daemon/editor migration, no new dependencies, no full CI, no merge.
 - Implementation/verification time: Started 2026-12-21T21:39+08:00; Completed 2026-12-21T21:47+08:00 (~8 minutes active excluding compilation and manual desktop verification).
+
+## Owner desktop evidence (recorded 2026-12-21, interactive Windows desktop session)
+
+Appended after H2a checkpoint by the H2b session; earlier record text unchanged.
+
+- **GUI parent / Parent policy:** produced a visible terminal window for the child's lifetime. Console window handle, code pages 65001, `CONIN$`/`CONOUT$`, process count 1, Ctrl+Break delivery and exit 0 were observed.
+- **GUI parent / Hidden policy:** produced no visible window. All other reported console observations remained identical.
+- **Interactive extension stdio (Parent):** echo returned `STDIN_LINE` and `STDERR_LINE` for typed input. All three standard handles were character devices in the shared console.
+- **Interactive Ctrl+C:** reached the child. The Python wrapper also received `KeyboardInterrupt`, consistent with shared-console delivery.
+- **Physical Ctrl+Break:** unavailable because the keyboard has no Break key. Private-console self-delivery was verified separately (see H2a automated observation matrix).
+
+### Residual verification limitations for H-E1
+
+- Physical interactive Ctrl+Break delivery was not verified; the test keyboard has no Break key. This must not be claimed as verified.
+- Separate ordinary conhost vs Windows Terminal terminal-host verification was not separately evidenced by the owner desktop session. This must not be claimed as verified without supporting evidence.
