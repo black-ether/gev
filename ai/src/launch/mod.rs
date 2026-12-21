@@ -7,10 +7,8 @@
 //! It never searches PATH or PATHEXT, applies a shell, re-canonicalizes the
 //! program or adds a retry.
 //!
-//! SE2-H1a establishes this interface and the pure Windows command-line and
-//! environment-block encoders. Native `CreateProcessW` creation, handle
-//! ownership and child lifecycle are implemented by SE2-H1b without changing
-//! the public types here.
+//! The child owns its process handle and any untaken output readers.
+//! Dropping it closes those handles without terminating the process.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -26,7 +24,8 @@ pub enum Stdio {
     Inherit,
     /// Connect the stream to the null device.
     Null,
-    /// Create an anonymous pipe for the stream.
+    /// Create an anonymous pipe. Output readers can be taken from the child.
+    /// Stdin has no parent writer and supplies immediate EOF.
     Pipe,
 }
 

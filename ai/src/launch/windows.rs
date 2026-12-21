@@ -1,15 +1,21 @@
-//! Launcher-owned Windows argument quoting and environment-block encoding,
-//! plus the SE2-H1a restricted launch interface boundary.
+//! Windows argument and environment encoding and direct-child ownership.
 
-// The encoders are consumed by native launch creation in SE2-H1b; until
-// then only the H1a compatibility tests exercise them.
-#![allow(dead_code)]
+mod native;
+pub use native::launch;
+#[cfg(test)]
+pub(crate) use native::launch_observed;
 
 use std::ffi::{OsStr, OsString};
-use std::io;
+use std::io::{self, Read};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::os::windows::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{ExitStatus, Output};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, TerminateProcess, WaitForSingleObject, INFINITE,
+};
 
 use super::{Environment, LaunchSpec};
 
@@ -21,83 +27,111 @@ const COMMAND_LINE_MAX_UTF16: usize = 32_767;
 /// units including the final double NUL.
 const ENVIRONMENT_BLOCK_MAX_UTF16: usize = 32_767;
 
-fn launch_unsupported() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        "restricted Windows launch creation is implemented in SE2-H1b",
-    )
-}
-
-/// Launch a child under the restricted Windows contract.
-///
-/// SE2-H1a freezes this interface and the pure encoding contract; native
-/// `CreateProcessW` acquisition, handle ownership and cleanup are implemented
-/// in SE2-H1b.
-pub fn launch(_spec: LaunchSpec) -> io::Result<Child> {
-    Err(launch_unsupported())
-}
-
-/// Opaque child handle surface for the restricted launcher.
+/// Owns the direct process handle and any untaken readers. Dropping these
+/// handles neither waits for nor terminates the child.
 pub struct Child {
-    _private: (),
+    process: OwnedHandle,
+    id: u32,
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
 }
 
 impl Child {
-    /// OS process identifier of the direct child.
     pub fn id(&self) -> u32 {
-        0
+        self.id
     }
 
-    /// Take the child's stdout pipe reader, if stdout was configured as a pipe.
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
-        None
+        self.stdout.take()
     }
 
-    /// Take the child's stderr pipe reader, if stderr was configured as a pipe.
     pub fn take_stderr(&mut self) -> Option<ChildStderr> {
-        None
+        self.stderr.take()
     }
 
-    /// Wait for the direct child to exit.
+    fn status(&self, timeout: u32) -> io::Result<Option<ExitStatus>> {
+        let process = self.process.as_raw_handle();
+        // SAFETY: the process handle remains owned throughout both calls.
+        // Check signalling first, since STILL_ACTIVE (259) is a valid exit.
+        match unsafe { WaitForSingleObject(process, timeout) } {
+            WAIT_TIMEOUT => Ok(None),
+            WAIT_OBJECT_0 => {
+                let mut code = 0;
+                if unsafe { GetExitCodeProcess(process, &mut code) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(Some(ExitStatus::from_raw(code)))
+            }
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
-        Err(launch_unsupported())
+        self.status(INFINITE)?
+            .ok_or_else(|| io::Error::other("infinite wait timed out"))
     }
 
-    /// Observe whether the direct child has exited without blocking.
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        Err(launch_unsupported())
+        self.status(0)
     }
 
-    /// Terminate only the direct child process.
+    /// Terminate only this direct child, tolerating an already exited child.
     pub fn kill(&mut self) -> io::Result<()> {
-        Err(launch_unsupported())
+        // SAFETY: use the original owned handle, never a potentially recycled PID.
+        if unsafe { TerminateProcess(self.process.as_raw_handle(), 1) } != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+            && matches!(self.try_wait(), Ok(Some(_)))
+        {
+            return Ok(());
+        }
+        Err(error)
     }
 
-    /// Wait for the child and concurrently drain both captured pipes.
-    pub fn wait_with_output(self) -> io::Result<Output> {
-        Err(launch_unsupported())
+    /// Drain all untaken pipes before waiting. A second reader is needed
+    /// only when either stream could block the other.
+    pub fn wait_with_output(mut self) -> io::Result<Output> {
+        fn drain(mut reader: impl Read) -> io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        }
+
+        let (stdout, stderr) = match (self.take_stdout(), self.take_stderr()) {
+            (Some(out), Some(err)) => {
+                let worker = std::thread::Builder::new().spawn(move || drain(err))?;
+                let stdout = drain(out);
+                let stderr = worker
+                    .join()
+                    .map_err(|_| io::Error::other("stderr reader panicked"))?;
+                (stdout?, stderr?)
+            }
+            (Some(out), None) => (drain(out)?, Vec::new()),
+            (None, Some(err)) => (Vec::new(), drain(err)?),
+            (None, None) => (Vec::new(), Vec::new()),
+        };
+        Ok(Output {
+            status: self.wait()?,
+            stdout,
+            stderr,
+        })
     }
 }
 
-/// A taken child stdout pipe reader.
-pub struct ChildStdout {
-    _private: (),
-}
+pub struct ChildStdout(io::PipeReader);
+pub struct ChildStderr(io::PipeReader);
 
-impl io::Read for ChildStdout {
-    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-        Err(launch_unsupported())
+impl Read for ChildStdout {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
     }
 }
 
-/// A taken child stderr pipe reader.
-pub struct ChildStderr {
-    _private: (),
-}
-
-impl io::Read for ChildStderr {
-    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-        Err(launch_unsupported())
+impl Read for ChildStderr {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
     }
 }
 
@@ -294,6 +328,9 @@ pub(crate) fn encode_environment(env: &Environment) -> Result<Option<Vec<u16>>, 
         Environment::Replace(entries) => encode_environment_block(entries).map(Some),
     }
 }
+
+#[cfg(test)]
+mod native_tests;
 
 #[cfg(test)]
 mod tests {
@@ -564,6 +601,40 @@ fn hex(value: &OsStr) -> String {
 }
 
 fn main() {
+    use std::io::Read;
+    use std::time::Duration;
+    let mut args = std::env::args_os().skip(1);
+    match args.next().as_deref().and_then(OsStr::to_str) {
+        Some("--exit") => std::process::exit(args.next().unwrap().to_str().unwrap().parse().unwrap()),
+        Some("--sleep") => return std::thread::sleep(Duration::from_secs(5)),
+        Some("--fill") => {
+            // A sequential drain must fail in bounded time, in either order.
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(8));
+                std::process::exit(77)
+            });
+            for _ in 0..32 {
+                std::io::stdout().write_all(&[b'o'; 8192]).unwrap();
+                std::io::stderr().write_all(&[b'e'; 8192]).unwrap();
+            }
+            return;
+        }
+        Some("--streams") => {
+            use std::os::windows::io::AsRawHandle;
+            #[link(name = "kernel32")]
+            extern "system" { fn GetFileType(handle: *mut core::ffi::c_void) -> u32; }
+            let types = [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(),
+                         std::io::stderr().as_raw_handle()].map(|h| unsafe { GetFileType(h) });
+            let mut input = String::new();
+            std::io::stdin().read_to_string(&mut input).unwrap();
+            print!("out:{input}");
+            eprint!("err:{input}");
+            std::fs::write(args.next().unwrap(), format!("{types:?}")).unwrap();
+            return;
+        }
+        Some("--cwd") => return print!("{}", hex(std::env::current_dir().unwrap().as_os_str())),
+        _ => {}
+    }
     let mut out = String::new();
     for arg in std::env::args_os() {
         out.push_str("ARG ");
@@ -584,7 +655,7 @@ fn main() {
 
     static HELPER_EXE: OnceLock<PathBuf> = OnceLock::new();
 
-    fn helper_exe() -> &'static Path {
+    pub(super) fn helper_exe() -> &'static Path {
         HELPER_EXE.get_or_init(|| {
             let base = std::env::temp_dir().join(format!(
                 "gev-se2h1a-diff-{}-{}",
@@ -624,16 +695,16 @@ fn main() {
             .collect()
     }
 
-    fn hex_to_os(hex: &str) -> OsString {
+    pub(super) fn hex_to_os(hex: &str) -> OsString {
         OsString::from_wide(&decode_hex_units(hex))
     }
 
-    struct HelperReport {
-        args: Vec<OsString>,
-        env: Vec<(OsString, OsString)>,
+    pub(super) struct HelperReport {
+        pub(super) args: Vec<OsString>,
+        pub(super) env: Vec<(OsString, OsString)>,
     }
 
-    fn parse_helper_output(stdout: &[u8]) -> HelperReport {
+    pub(super) fn parse_helper_output(stdout: &[u8]) -> HelperReport {
         let text = String::from_utf8(stdout.to_vec()).unwrap();
         let mut args = Vec::new();
         let mut env = Vec::new();
@@ -679,7 +750,7 @@ fn main() {
         parsed
     }
 
-    fn run_standard_helper(
+    pub(super) fn run_standard_helper(
         args: &[OsString],
         env: Option<&[(OsString, OsString)]>,
     ) -> HelperReport {
