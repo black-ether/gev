@@ -1,0 +1,531 @@
+use super::*;
+
+#[test]
+fn panic_quarantine_preserves_attempts_error_and_abandon_records_before_dispose() {
+    let backend = FakeBackend::new();
+    let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 1);
+    let lease = backend.new_residual_lease();
+    let lease_id = lease.id();
+    backend.script(lease_id, vec![Scripted::Panic]);
+    let reservation = reserve(&registry, 1);
+    let id = reservation.id();
+    reservation.mark_post_fork();
+    reservation.begin_cleanup_attempt(true);
+    assert_eq!(reservation.settle(lease, None, None), Some(id));
+
+    let failed = wait_phase(&registry, id, CustodyPhase::Failed, Duration::from_secs(3));
+    assert_eq!(failed.attempts, 2, "inline plus panicked reclaimer attempt: {failed:?}");
+    assert!(failed.leader_exit_known, "{failed:?}");
+    assert!(
+        failed
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("panicked")),
+        "{failed:?}"
+    );
+    assert!(!failed.resources_not_reclaimed, "only Abandoned sets this");
+    assert!(backend.disposed_abandoned().is_empty());
+    assert_eq!(registry.inner.quarantine.lock().unwrap().len(), 1);
+    assert_eq!(backend.attempt_ids(), vec![lease_id]);
+    assert_eq!(backend.attempt_budgets(), vec![RECLAIM_ATTEMPT_BUDGET]);
+
+    match registry.shutdown(Duration::from_secs(5)) {
+        ShutdownOutcome::Outstanding(reports) => {
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].phase, CustodyPhase::Failed);
+        }
+        other => panic!("quarantined failure must remain Outstanding: {other:?}"),
+    }
+
+    let abandoned = registry.abandon(id).expect("abandon report");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+    assert!(abandoned.resources_not_reclaimed);
+    assert_eq!(abandoned.attempts, failed.attempts, "no hidden new attempt");
+    assert_eq!(abandoned.last_error, failed.last_error);
+    assert_eq!(backend.disposed_abandoned(), vec![lease_id]);
+    assert_eq!(backend.attempt_ids(), vec![lease_id]);
+    assert_eq!(backend.undisarmed_drops(), 0);
+}
+
+#[test]
+fn observation_panic_during_settle_quarantines_actual_lease_and_publishes_failed() {
+    let backend = FakeBackend::new();
+    let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
+    let lease = backend.new_residual_lease();
+    let lease_id = lease.id();
+    backend.panic_observe(lease_id, usize::MAX);
+    let reservation = reserve(&registry, 1);
+    let id = reservation.id();
+    reservation.mark_post_fork();
+    reservation.begin_cleanup_attempt(true);
+    // No panic may escape; the actual lease and established facts are
+    // retained and published truthfully.
+    assert_eq!(
+        reservation.settle(lease, Some("cleanup failed".to_string()), Some(2)),
+        Some(id)
+    );
+    let report = registry.status(id).expect("failed report retained");
+    assert_eq!(report.phase, CustodyPhase::Failed, "{report:?}");
+    assert_eq!(report.attempts, 1, "{report:?}");
+    assert!(report.leader_exit_known, "{report:?}");
+    assert_eq!(report.live_members, Some(2), "{report:?}");
+    assert!(!report.resources_not_reclaimed, "{report:?}");
+    let error = report.last_error.as_deref().unwrap_or("");
+    assert!(error.contains("cleanup failed"), "{error}");
+    assert!(error.contains("observation panicked"), "{error}");
+    assert!(
+        error.contains(&format!("test backend observe panicked for lease {lease_id}")),
+        "original panic text preserved: {error}"
+    );
+    assert_eq!(quarantine_lease_ids(&registry), vec![lease_id]);
+    assert_eq!(backend.observe_calls(), 1);
+    assert_eq!(backend.attempts_len(), 0, "no hidden cleanup attempt");
+    assert_eq!(backend.drops(), 0, "actual lease not dropped");
+    assert_eq!(backend.undisarmed_drops(), 0);
+    assert!(matches!(
+        registry.shutdown(Duration::from_millis(20)),
+        ShutdownOutcome::Outstanding(ref reports)
+            if reports.len() == 1 && reports[0].phase == CustodyPhase::Failed
+    ));
+
+    let abandoned = registry.abandon(id).expect("abandon report");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned, "{abandoned:?}");
+    assert!(abandoned.resources_not_reclaimed, "{abandoned:?}");
+    assert_eq!(abandoned.attempts, 1, "no hidden abandonment attempt");
+    assert_eq!(backend.observe_calls(), 1, "failing observe hook not repeated");
+    assert_eq!(backend.dispose_calls(), 1);
+    assert_eq!(backend.disposed_abandoned(), vec![lease_id]);
+    assert_eq!(backend.drops(), 1, "actual lease disposed exactly once");
+    assert_eq!(backend.undisarmed_drops(), 0);
+    assert!(quarantine_lease_ids(&registry).is_empty());
+    assert_eq!(terminal_retained_len(&registry), 0);
+    assert!(matches!(
+        registry.shutdown(Duration::from_millis(20)),
+        ShutdownOutcome::Drained
+    ));
+}
+
+#[test]
+fn observation_panic_preserves_unknown_facts() {
+    let backend = FakeBackend::new();
+    let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
+    let lease = backend.new_residual_lease();
+    let lease_id = lease.id();
+    backend.panic_observe(lease_id, usize::MAX);
+    let reservation = reserve(&registry, 1);
+    let id = reservation.id();
+    reservation.mark_post_fork();
+    reservation.begin_cleanup_attempt(false);
+    assert_eq!(reservation.settle(lease, None, None), Some(id));
+    let report = registry.status(id).expect("failed report retained");
+    assert_eq!(report.phase, CustodyPhase::Failed, "{report:?}");
+    assert_eq!(report.attempts, 1, "{report:?}");
+    assert!(!report.leader_exit_known, "unknown exit fact stays unknown");
+    assert_eq!(report.live_members, None, "unknown member count stays unknown");
+    assert!(!report.resources_not_reclaimed, "only Abandoned sets it: {report:?}");
+    assert_eq!(quarantine_lease_ids(&registry), vec![lease_id]);
+    assert_eq!(backend.drops(), 0);
+    assert_eq!(backend.undisarmed_drops(), 0);
+}
+
+#[test]
+fn observation_panic_during_unwind_quarantines_and_preserves_unknowns() {
+    let backend = FakeBackend::new();
+    let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
+    let reservation = reserve(&registry, 1);
+    let id = reservation.id();
+    reservation.mark_post_fork();
+    reservation.begin_cleanup_attempt(false);
+    let deposit = reservation.deposit_handle();
+    let lease = backend.new_residual_lease();
+    let lease_id = lease.id();
+    backend.panic_observe(lease_id, usize::MAX);
+    deposit.on_owned_drop(lease);
+    let report = registry.status(id).expect("unwind failed report retained");
+    assert_eq!(report.phase, CustodyPhase::Failed, "{report:?}");
+    assert_eq!(report.attempts, 1, "{report:?}");
+    assert!(!report.leader_exit_known, "{report:?}");
+    assert_eq!(report.live_members, None, "{report:?}");
+    assert!(!report.resources_not_reclaimed, "{report:?}");
+    let error = report.last_error.as_deref().unwrap_or("");
+    assert!(error.contains("unwind"), "{error}");
+    assert!(error.contains("observation panicked"), "{error}");
+    assert!(error.contains("quarantined, not reclaimed"), "{error}");
+    assert_eq!(quarantine_lease_ids(&registry), vec![lease_id]);
+    assert_eq!(backend.observe_calls(), 1);
+    assert_eq!(backend.drops(), 0);
+    assert_eq!(backend.undisarmed_drops(), 0);
+    drop(reservation);
+
+    let abandoned = registry.abandon(id).expect("abandon report");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned, "{abandoned:?}");
+    assert_eq!(backend.observe_calls(), 1, "failing observe hook not repeated");
+    assert_eq!(backend.dispose_calls(), 1);
+    assert_eq!(backend.disposed_abandoned(), vec![lease_id]);
+    assert_eq!(backend.drops(), 1);
+    assert_eq!(backend.undisarmed_drops(), 0);
+    assert!(matches!(
+        registry.shutdown(Duration::from_millis(20)),
+        ShutdownOutcome::Drained
+    ));
+}
+
+#[test]
+fn disarming_panic_during_settle_quarantines_and_disposal_does_not_repeat_disarm() {
+    let backend = FakeBackend::new();
+    let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
+    let lease = backend.new_residual_lease();
+    let lease_id = lease.id();
+    backend.panic_disarm(lease_id, usize::MAX);
+    let reservation = reserve(&registry, 1);
+    let id = reservation.id();
+    reservation.mark_post_fork();
+    reservation.begin_cleanup_attempt(false);
+    assert_eq!(reservation.settle(lease, None, None), Some(id));
+    let report = registry.status(id).expect("failed report retained");
+    assert_eq!(report.phase, CustodyPhase::Failed, "{report:?}");
+    assert_eq!(report.attempts, 1, "{report:?}");
+    assert!(report.leader_exit_known, "{report:?}");
+    assert_eq!(report.live_members, None, "{report:?}");
+    assert!(!report.resources_not_reclaimed, "{report:?}");
+    let error = report.last_error.as_deref().unwrap_or("");
+    assert!(error.contains("transfer"), "{error}");
+    assert!(error.contains("disarm"), "{error}");
+    assert!(
+        error.contains(&format!("test backend disarm_drop panicked for lease {lease_id}")),
+        "original panic text preserved: {error}"
+    );
+    assert_eq!(quarantine_lease_ids(&registry), vec![lease_id]);
+    assert_eq!(backend.observe_calls(), 1);
+    assert_eq!(backend.disarm_calls(), 1);
+    assert_eq!(backend.attempts_len(), 0);
+    assert_eq!(backend.drops(), 0);
+    assert_eq!(backend.undisarmed_drops(), 0);
+    assert!(matches!(
+        registry.shutdown(Duration::from_millis(20)),
+        ShutdownOutcome::Outstanding(_)
+    ));
+
+    let abandoned = registry.abandon(id).expect("abandon report");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned, "{abandoned:?}");
+    assert!(abandoned.resources_not_reclaimed, "{abandoned:?}");
+    assert_eq!(abandoned.attempts, 1, "{abandoned:?}");
+    assert_eq!(
+        backend.disarm_calls(),
+        1,
+        "disposal must not depend on repeating the failed disarm hook"
+    );
+    assert_eq!(backend.dispose_calls(), 1);
+    assert_eq!(backend.disposed_abandoned(), vec![lease_id]);
+    assert_eq!(backend.drops(), 1);
+    assert_eq!(backend.undisarmed_drops(), 0);
+    assert!(quarantine_lease_ids(&registry).is_empty());
+    let repeated = registry.abandon(id).expect("repeated abandon");
+    assert_same_evidence(&repeated, &abandoned);
+    assert_eq!(backend.dispose_calls(), 1, "exactly-once disposal");
+    assert_eq!(backend.drops(), 1);
+    assert!(matches!(
+        registry.shutdown(Duration::from_millis(20)),
+        ShutdownOutcome::Drained
+    ));
+}
+
+#[test]
+fn disarming_panic_during_unwind_quarantines_actual_lease() {
+    let backend = FakeBackend::new();
+    let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
+    let reservation = reserve(&registry, 1);
+    let id = reservation.id();
+    reservation.mark_post_fork();
+    reservation.begin_cleanup_attempt(true);
+    let deposit = reservation.deposit_handle();
+    let lease = backend.new_residual_lease();
+    let lease_id = lease.id();
+    backend.panic_disarm(lease_id, usize::MAX);
+    deposit.on_owned_drop(lease);
+    let report = registry.status(id).expect("unwind failed report retained");
+    assert_eq!(report.phase, CustodyPhase::Failed, "{report:?}");
+    assert_eq!(report.attempts, 1, "{report:?}");
+    assert!(report.leader_exit_known, "{report:?}");
+    let error = report.last_error.as_deref().unwrap_or("");
+    assert!(error.contains("unwind"), "{error}");
+    assert!(error.contains("quarantined, not reclaimed"), "{error}");
+    assert!(error.contains("disarm"), "{error}");
+    assert_eq!(quarantine_lease_ids(&registry), vec![lease_id]);
+    assert_eq!(backend.disarm_calls(), 1);
+    assert_eq!(backend.drops(), 0);
+    assert_eq!(backend.undisarmed_drops(), 0);
+    drop(reservation);
+
+    let abandoned = registry.abandon(id).expect("abandon report");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned, "{abandoned:?}");
+    assert_eq!(backend.disarm_calls(), 1);
+    assert_eq!(backend.dispose_calls(), 1);
+    assert_eq!(backend.disposed_abandoned(), vec![lease_id]);
+    assert_eq!(backend.drops(), 1);
+    assert_eq!(backend.undisarmed_drops(), 0);
+    assert!(matches!(
+        registry.shutdown(Duration::from_millis(20)),
+        ShutdownOutcome::Drained
+    ));
+}
+
+#[test]
+fn disarming_panic_during_reclaimer_retry_quarantines_and_stops_retry() {
+    let backend = FakeBackend::new();
+    let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
+    let lease = backend.new_residual_lease();
+    let lease_id = lease.id();
+    let gate = backend.gate_attempt(lease_id);
+    let reservation = reserve(&registry, 1);
+    let id = reservation.id();
+    reservation.mark_post_fork();
+    reservation.begin_cleanup_attempt(false);
+    assert_eq!(reservation.settle(lease, None, None), Some(id));
+    assert!(
+        gate.wait_entered(Duration::from_secs(2)),
+        "reclaimer attempt was not reached"
+    );
+    // The transfer already disarmed once; the next disarm is the
+    // reclaimer's between-attempt disarm, which must be protected.
+    backend.panic_disarm(lease_id, 1);
+    gate.release();
+    let report = wait_phase(&registry, id, CustodyPhase::Failed, Duration::from_secs(3));
+    assert_eq!(report.attempts, 2, "inline plus one reclaimer attempt: {report:?}");
+    let error = report.last_error.as_deref().unwrap_or("");
+    assert!(error.contains("disarm"), "{error}");
+    assert!(
+        error.contains(&format!("test backend disarm_drop panicked for lease {lease_id}")),
+        "{error}"
+    );
+    assert!(error.contains("retry not scheduled"), "{error}");
+    assert_eq!(quarantine_lease_ids(&registry), vec![lease_id]);
+    assert_eq!(backend.disarm_calls(), 2);
+    assert_eq!(backend.attempts_len(), 1);
+    assert_eq!(backend.drops(), 0);
+    assert_eq!(backend.undisarmed_drops(), 0);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        backend.attempts_len(),
+        1,
+        "failed retry disarm must quarantine, not schedule another attempt"
+    );
+    assert_eq!(
+        registry.status(id).expect("entry retained").phase,
+        CustodyPhase::Failed
+    );
+
+    let abandoned = registry.abandon(id).expect("abandon report");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned, "{abandoned:?}");
+    assert_eq!(abandoned.attempts, 2);
+    assert_eq!(backend.disarm_calls(), 2, "disposal does not repeat disarm hook");
+    assert_eq!(backend.dispose_calls(), 1);
+    assert_eq!(backend.disposed_abandoned(), vec![lease_id]);
+    assert_eq!(backend.drops(), 1);
+    assert_eq!(backend.undisarmed_drops(), 0);
+    assert!(matches!(
+        registry.shutdown(Duration::from_millis(20)),
+        ShutdownOutcome::Drained
+    ));
+}
+
+#[test]
+fn abandon_observation_panic_records_abandoned_without_repeating_observe_or_extra_attempt() {
+    let backend = FakeBackend::new();
+    let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
+    let lease = backend.new_residual_lease();
+    let lease_id = lease.id();
+    let gate = backend.gate_attempt(lease_id);
+    let reservation = reserve(&registry, 1);
+    let id = reservation.id();
+    reservation.mark_post_fork();
+    reservation.begin_cleanup_attempt(false);
+    assert_eq!(reservation.settle(lease, None, None), Some(id));
+    assert!(
+        gate.wait_entered(Duration::from_secs(2)),
+        "reclaimer attempt was not reached"
+    );
+    // Next observe is the explicit-abandonment ownership check.
+    backend.panic_observe(lease_id, 1);
+    let shared = registry.inner.shared_for_entry(id).expect("entry");
+    let abandon_registry = registry.clone();
+    let abandoner = std::thread::spawn(move || abandon_registry.abandon(id));
+    assert!(
+        wait_until(Duration::from_secs(2), || shared.lock().abandon_requested),
+        "abandon request was not recorded"
+    );
+    gate.release();
+    let abandoned = abandoner
+        .join()
+        .expect("abandon thread")
+        .expect("abandon report");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned, "{abandoned:?}");
+    assert!(abandoned.resources_not_reclaimed, "{abandoned:?}");
+    assert_eq!(abandoned.attempts, 2, "{abandoned:?}");
+    let error = abandoned.last_error.as_deref().unwrap_or("");
+    assert!(error.contains("observation panicked"), "{error}");
+    assert!(
+        error.contains(&format!("test backend observe panicked for lease {lease_id}")),
+        "{error}"
+    );
+    assert_eq!(backend.observe_calls(), 2, "settle observe + one aborted observe");
+    assert_eq!(backend.dispose_calls(), 1);
+    assert_eq!(backend.disposed_abandoned(), vec![lease_id]);
+    assert_eq!(backend.drops(), 1);
+    assert_eq!(backend.undisarmed_drops(), 0);
+    assert!(quarantine_lease_ids(&registry).is_empty());
+    assert_eq!(terminal_retained_len(&registry), 0);
+    assert!(matches!(
+        registry.shutdown(Duration::from_millis(20)),
+        ShutdownOutcome::Drained
+    ));
+}
+
+#[test]
+fn terminal_dispose_panic_preserves_abandonment_and_retains_lease_once() {
+    let backend = FakeBackend::new();
+    let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 1);
+    let lease = backend.new_residual_lease();
+    let lease_id = lease.id();
+    let reservation = reserve(&registry, 1);
+    let id = reservation.id();
+    reservation.mark_post_fork();
+    reservation.begin_cleanup_attempt(false);
+    break_reclaimer_transfer(&registry);
+    assert_eq!(reservation.settle(lease, None, None), Some(id));
+    let failed = registry.status(id).expect("failed report");
+    assert_eq!(failed.phase, CustodyPhase::Failed, "{failed:?}");
+    assert_eq!(quarantine_lease_ids(&registry), vec![lease_id]);
+
+    backend.panic_dispose(lease_id, usize::MAX);
+    let abandoned = registry.abandon(id).expect("abandon report");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned, "{abandoned:?}");
+    assert!(abandoned.resources_not_reclaimed, "{abandoned:?}");
+    assert_eq!(abandoned.attempts, 1, "{abandoned:?}");
+    assert_eq!(backend.dispose_calls(), 1);
+    assert!(backend.disposed_abandoned().is_empty());
+    assert_eq!(backend.drops(), 0, "retained lease not destructively dropped");
+    assert_eq!(backend.undisarmed_drops(), 0);
+    assert!(quarantine_lease_ids(&registry).is_empty());
+    assert_eq!(terminal_retained_len(&registry), 1);
+    {
+        let retained = registry.inner.terminal_retained.lock().unwrap();
+        let entry = &retained[0];
+        assert_eq!(entry.id, id);
+        assert_eq!(entry.lease.get().id(), lease_id);
+        assert_eq!(entry.operation, "dispose_abandoned");
+        assert!(
+            entry.panic.contains(&format!(
+                "test backend dispose_abandoned panicked for lease {lease_id}"
+            )),
+            "{}",
+            entry.panic
+        );
+    }
+    assert!(matches!(
+        registry.shutdown(Duration::from_millis(20)),
+        ShutdownOutcome::Outstanding(ref rows) if rows.len() == 1
+    ));
+    let repeated = registry.abandon(id).expect("repeated abandon");
+    assert_same_evidence(&repeated, &abandoned);
+    assert_eq!(backend.dispose_calls(), 1, "no duplicate disposal");
+    assert_eq!(backend.drops(), 0);
+    assert_eq!(terminal_retained_len(&registry), 1);
+    assert_eq!(backend.undisarmed_drops(), 0);
+}
+
+#[test]
+fn terminal_release_panics_keep_proven_evidence_and_retain_lease() {
+    let backend = FakeBackend::new();
+    let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 4);
+
+    // Confirmed reclamation: a release panic keeps Reclaimed evidence
+    // and the released barrier, retaining the actual lease.
+    let lease = backend.new_reclaimed_lease(Some("historical".to_string()));
+    let lease_id = lease.id();
+    backend.panic_release_reclaimed(lease_id, usize::MAX);
+    let reservation = reserve(&registry, 1);
+    let reclaimed_id = reservation.id();
+    reservation.mark_post_fork();
+    reservation.begin_cleanup_attempt(false);
+    assert_eq!(reservation.settle(lease, None, None), None);
+    let reclaimed = registry.status(reclaimed_id).expect("reclaimed report");
+    assert_eq!(reclaimed.phase, CustodyPhase::Reclaimed, "{reclaimed:?}");
+    assert_eq!(reclaimed.attempts, 1, "{reclaimed:?}");
+    assert_eq!(reclaimed.last_error.as_deref(), Some("historical"));
+    assert!(!reclaimed.resources_not_reclaimed, "{reclaimed:?}");
+    assert_eq!(backend.release_reclaimed_calls(), 1);
+    assert!(backend.released_reclaimed().is_empty());
+    assert_eq!(backend.drops(), 0);
+    assert_eq!(backend.undisarmed_drops(), 0);
+    assert_eq!(terminal_retained_len(&registry), 1);
+    {
+        let retained = registry.inner.terminal_retained.lock().unwrap();
+        let entry = &retained[0];
+        assert_eq!(entry.id, reclaimed_id);
+        assert_eq!(entry.lease.get().id(), lease_id);
+        assert_eq!(entry.operation, "release_reclaimed");
+        assert!(entry.panic.contains("release_reclaimed panicked"));
+    }
+    assert!(
+        registry.outstanding().is_empty(),
+        "Reclaimed barrier must remain released after terminal panic"
+    );
+    let repeated = registry.abandon(reclaimed_id).expect("terminal abandon report");
+    assert_same_evidence(&repeated, &reclaimed);
+    assert_eq!(backend.release_reclaimed_calls(), 1, "no duplicate release");
+
+    // Lost ownership without residual ownership: release panic keeps
+    // OwnershipLost evidence/barrier, then explicit abandonment
+    // releases the barrier without duplicate disposal.
+    let lease = backend.new_lease_with(false, true, false, true, None);
+    let lease_id = lease.id();
+    backend.panic_release_lost(lease_id, usize::MAX);
+    let reservation = reserve(&registry, 2);
+    let lost_id = reservation.id();
+    reservation.mark_post_fork();
+    reservation.begin_cleanup_attempt(false);
+    assert_eq!(
+        reservation.settle(lease, Some("lost".to_string()), None),
+        Some(lost_id)
+    );
+    let lost = registry.status(lost_id).expect("lost report");
+    assert_eq!(lost.phase, CustodyPhase::OwnershipLost, "{lost:?}");
+    assert_eq!(lost.attempts, 1, "{lost:?}");
+    assert_eq!(lost.last_error.as_deref(), Some("lost"));
+    assert!(!lost.resources_not_reclaimed, "{lost:?}");
+    assert_eq!(backend.release_lost_calls(), 1);
+    assert!(backend.released_lost().is_empty());
+    assert_eq!(backend.drops(), 0);
+    assert_eq!(terminal_retained_len(&registry), 2);
+    let retained_lost_id = {
+        let retained = registry.inner.terminal_retained.lock().unwrap();
+        let entry = &retained[1];
+        assert_eq!(entry.id, lost_id);
+        assert_eq!(entry.lease.get().id(), lease_id);
+        assert_eq!(entry.operation, "release_ownership_lost");
+        assert!(entry.panic.contains("release_ownership_lost panicked"));
+        entry.lease.get().id()
+    };
+    assert_eq!(retained_lost_id, lease_id);
+    assert!(
+        registry
+            .outstanding()
+            .iter()
+            .any(|r| r.custody_id == lost_id
+                && r.phase == CustodyPhase::OwnershipLost),
+        "OwnershipLost barrier remains held after terminal panic"
+    );
+    let abandoned = registry.abandon(lost_id).expect("abandon report");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned, "{abandoned:?}");
+    assert!(abandoned.resources_not_reclaimed, "{abandoned:?}");
+    assert_eq!(backend.dispose_calls(), 0, "retained lease not disposed twice");
+    assert_eq!(backend.release_lost_calls(), 1);
+    assert_eq!(backend.drops(), 0);
+    assert_eq!(terminal_retained_len(&registry), 2);
+    assert!(matches!(
+        registry.shutdown(Duration::from_millis(20)),
+        ShutdownOutcome::Outstanding(ref rows) if rows.len() == 2
+    ));
+    assert_eq!(backend.undisarmed_drops(), 0);
+}

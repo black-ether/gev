@@ -36,6 +36,14 @@
 - Non-move changes: module declarations (`test_seams`, `test_fixture_support`, `tests` converted inline -> file; new child `mod` declarations in `tests/mod.rs`); `use super::*;` headers in new support/group files; shared test helpers made `pub(super)`/`pub(in crate::exec::windows)` for cross-test-module access; `TestProcess::handle` and inherent methods visibility; two necessary module-relative paths normalized (`super::super::CustodyPhase`/`super::super::custody::test_seams` -> `crate::exec::...`); `tests/mod.rs` re-exports the four reader-used fixture helpers. Production bodies untouched.
 - Verification: Windows `cargo check --manifest-path ai/Cargo.toml --all-targets` passed; targeted Windows ownership (20), prelaunch (9), transport inline (11), reader foreign-client, direct helper-body execution with `GEV_SE2B1B_PANIC_CLEANUP=1`/`GEV_SE2B1B_RESTRICTIVE_PARENT_JOB=1` and parent self-spawn tests passed; before/after lib inventory both 569 tests.
 
+## Checkpoint D1.2 — Custody, Unix and exec-root test-only extraction
+
+- Files added: `ai/src/exec/custody/tests/{mod,support,lifecycle,panics,deposits}.rs`, `ai/src/exec/unix/tests.rs`, `ai/src/exec/tests.rs`.
+- Modified: `ai/src/exec/custody.rs`, `ai/src/exec/unix.rs`, `ai/src/exec/mod.rs` (inline `mod tests` replaced by `#[cfg(test)] mod tests;`; production function bodies untouched).
+- Test paths: `exec::custody::tests::<name>` -> `exec::custody::tests::{lifecycle,panics,deposits}::<name>` for 36 tests (function names preserved, `exec::custody::tests::` prefix preserved); `exec::unix::tests::*` and `exec::tests::*` unchanged (single-file extraction preserves exact module paths).
+- Non-move changes: module declarations and test child modules; `use super::*;` headers in new test files; moved test-support items and inherent methods made `pub(super)` for sibling test access (test-only visibility; no production items widened); `quarantine_lease_ids`/`terminal_retained_len` moved with other shared custody test support; `FakeLease` kept its existing `pub(super)` spelling (effective visibility narrowed to test support only, unused by production).
+- Verification: Windows `cargo check --path ai/Cargo.toml --all-targets` and targeted Windows `exec::custody::tests::` (36 passed), `exec::tests::` (11 passed) passed; Unix all-target check at D1.1 passed; Windows lib inventory remained 569 tests.
+
 ## Requirements checklist
 
 - [ ] Verify clean baseline at `d41ea63`, docs-only since `2d9e360`, branch from `d41ea63`.
