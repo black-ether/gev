@@ -53,15 +53,13 @@ pub(crate) const GIT_BASH_COMMAND_ENV: &str = "GEV_INTERNAL_SHELL_COMMAND";
 
 /// The fixed Git Bash runner. It reads the command into a shell variable,
 /// removes the exported private variable before evaluating user source, and
-/// preserves the evaluated status across returning the shell's exit code.
-/// Command text never appears in argv.
+/// makes `eval` its final statement so the evaluated status is the shell's
+/// exit status with no post-evaluation runner statement to shadow. Command
+/// text never appears in argv.
 pub(crate) const GIT_BASH_RUNNER: &str = concat!(
     "__gev_internal_command=$GEV_INTERNAL_SHELL_COMMAND; ",
     "unset GEV_INTERNAL_SHELL_COMMAND; ",
-    "eval -- \"$__gev_internal_command\"; ",
-    "__gev_internal_status=$?; ",
-    "unset __gev_internal_command; ",
-    "exit \"$__gev_internal_status\""
+    "eval -- \"$__gev_internal_command\""
 );
 
 /// Windows `CreateProcessW` command-line ceiling, counted in UTF-16 code
@@ -603,7 +601,9 @@ fn push_windows_quoted_arg(line: &mut Vec<u16>, arg: &OsStr) {
             line.push(unit);
         }
     }
-    for _ in 0..backslashes {
+    // Backslashes immediately before the closing quote must be doubled so
+    // the quote terminates the argument instead of being escaped.
+    for _ in 0..backslashes * 2 {
         line.push(b'\\' as u16);
     }
     line.push(b'"' as u16);
@@ -881,13 +881,16 @@ mod tests {
     }
 
     #[test]
-    fn command_line_quoting_handles_spaces_quotes_and_backslashes() {
+    fn command_line_quoting_handles_spaces_quotes_and_trailing_backslashes() {
         let args = vec![
             OsString::from("plain"),
             OsString::from("a b"),
             OsString::from("quote\"inside"),
             OsString::from("trail\\"),
             OsString::from(""),
+            OsString::from("trail space\\"),
+            OsString::from("trail2 space\\\\"),
+            OsString::from("a \"b\"\\"),
         ];
         let line =
             build_windows_command_line(Path::new(r"C:\Program Files\Git\bin\bash.exe"), &args);
@@ -895,12 +898,12 @@ mod tests {
         let text = String::from_utf16(&line[..line.len() - 1]).unwrap();
         assert_eq!(
             text,
-            r#""C:\Program Files\Git\bin\bash.exe" plain "a b" "quote\"inside" trail\ """#
+            r#""C:\Program Files\Git\bin\bash.exe" plain "a b" "quote\"inside" trail\ "" "trail space\\" "trail2 space\\\\" "a \"b\"\\""#
         );
     }
 
     #[test]
-    fn git_bash_runner_removes_private_variable_and_preserves_status() {
+    fn git_bash_runner_removes_private_variable_and_ends_with_eval() {
         assert!(GIT_BASH_RUNNER.contains("GEV_INTERNAL_SHELL_COMMAND"));
         assert!(
             GIT_BASH_RUNNER
@@ -908,7 +911,9 @@ mod tests {
                 .unwrap()
                 < GIT_BASH_RUNNER.find("eval ").unwrap()
         );
-        assert!(GIT_BASH_RUNNER.contains("exit \"$__gev_internal_status\""));
+        assert!(GIT_BASH_RUNNER.ends_with("eval -- \"$__gev_internal_command\""));
+        assert!(!GIT_BASH_RUNNER.contains("__gev_internal_status"));
+        assert!(!GIT_BASH_RUNNER.contains("exit"));
         let args = git_bash_invocation_args();
         assert_eq!(args.len(), 4);
         assert!(args.iter().all(|arg| !arg.to_string_lossy().contains('\n')));

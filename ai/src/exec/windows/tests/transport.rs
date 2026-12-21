@@ -734,6 +734,55 @@ line2'"#;
 }
 
 #[test]
+fn native_git_bash_runner_matches_direct_bash_semantics() {
+    let _fixture = fixture_guard();
+    let shell = resolve_native(ShellSelection::Explicit("bash"));
+    assert_eq!(shell.dialect, ExecDialect::Bash);
+    let cwd = workspace("git-bash-runner-equivalence");
+    let cases: [(&str, i32, &str); 9] = [
+        // A function named exit defined by user source must not shadow the
+        // runner's status path when the evaluated command fails.
+        ("exit() { echo shadowed; }; false", 1, ""),
+        ("printf ok", 0, "ok"),
+        ("printf before; false", 1, "before"),
+        ("printf bye; exit 7", 7, "bye"),
+        (r#"printf pre; exec "$BASH" -c 'exit 9'"#, 9, "pre"),
+        ("trap 'echo trapped' EXIT; false", 1, "trapped\n"),
+        ("trap 'echo trapped; exit 3' EXIT; false", 3, "trapped\n"),
+        ("set -e; false; echo after", 1, ""),
+        ("printf 'one\n'\nprintf 'two\n'\nfalse", 1, "one\ntwo\n"),
+    ];
+    for (command, expected_code, expected_text) in cases {
+        let direct = std::process::Command::new(&shell.executable)
+            .args(["--noprofile", "--norc", "-c", command])
+            .current_dir(&cwd)
+            .env_clear()
+            .envs(base_env(&[]))
+            .output()
+            .expect("direct bash invocation");
+        let direct_code = direct.status.code().expect("direct bash exit code");
+        let direct_text = String::from_utf8(direct.stdout).expect("direct bash UTF-8");
+        assert_eq!(direct_code, expected_code, "direct bash: {command}");
+        assert_eq!(direct_text, expected_text, "direct bash: {command}");
+
+        let req = prepared_request(shell.clone(), command, cwd.clone(), base_env(&[]));
+        let dispatch = req.dispatch_id;
+        let (_, result) = execute(&req, dispatch, ExecControl::new());
+        assert_eq!(
+            result.outcome,
+            ExecOutcome::Exited(direct_code),
+            "transport outcome differs from direct bash for: {command}; output: {:?}",
+            result.output.text
+        );
+        assert_eq!(result.cleanup, CleanupStatus::Complete, "{command}");
+        assert_eq!(
+            result.output.text, direct_text,
+            "transport output differs from direct bash for: {command}"
+        );
+    }
+}
+
+#[test]
 fn native_git_bash_environment_isolation_credentials_and_private_variable() {
     let _fixture = fixture_guard();
     let shell = resolve_native(ShellSelection::Explicit("bash"));
