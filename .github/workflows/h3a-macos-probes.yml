@@ -1,0 +1,42 @@
+# SE2-H3a-M — native macOS descriptor-closure feasibility probes.
+# Manually dispatched research workflow only. Runs the ignored
+# probe fixtures in ai/tests/se2h3a_macos_probes.rs on the same
+# macOS runner labels as test.yml and archives their output.
+# Never triggered by push/PR; not part of the project test matrix.
+name: h3a-macos-probes
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probes:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: environment
+        run: |
+          sw_vers || true
+          uname -a
+          sysctl kern.maxfilesperproc kern.maxfiles || true
+          echo "ulimit -Sn: $(ulimit -Sn)  ulimit -Hn: $(ulimit -Hn)"
+          rustc --version
+      - name: run probes
+        working-directory: ai
+        run: |
+          set -o pipefail
+          cargo test --test se2h3a_macos_probes -- --ignored --nocapture --test-threads=1 2>&1 | tee ../h3a-macos-probe-output.txt
+      - name: upload probe output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: h3a-macos-probes-${{ matrix.os }}
+          path: h3a-macos-probe-output.txt
