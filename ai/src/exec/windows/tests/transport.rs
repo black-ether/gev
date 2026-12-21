@@ -834,9 +834,15 @@ fn native_git_bash_environment_isolation_credentials_and_private_variable() {
 
     // Build the prepared environment through the shared policy, then
     // deliberately try to smuggle a prepared private-variable value to
-    // verify transport removal/injection precedence.
+    // verify transport removal/injection precedence. Supply an explicit
+    // Windows temp directory so Git for Windows' MSYS2 runtime does not
+    // fall back to mounting SystemRoot over /tmp and remap System32.
+    let temp = std::env::temp_dir();
+    let temp = temp.to_str().unwrap();
     let mut prepared_env = build_child_environment(
         &base_env(&[
+            ("TEMP", temp),
+            ("TMP", temp),
             ("KEEP_ME", "visible"),
             ("HOME", "/prepared-home"),
             ("SYNTHETIC_API_KEY", "secret-value"),
