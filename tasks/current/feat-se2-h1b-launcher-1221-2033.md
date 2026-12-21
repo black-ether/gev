@@ -8,7 +8,8 @@
 
 - [x] Verify branch, revision, H1a ancestry, clean status and Git writes.
 - [x] Implement restricted Windows acquisition and child lifecycle.
-- [ ] Verify native compatibility, lifecycle, failure cleanup and bidirectional inheritance.
+- [x] Preserve native Windows argv, environment and working directory semantics.
+- [ ] Verify failure cleanup and bidirectional inheritance.
 - [ ] Run affected regression tests and compilation checks.
 
 ## Original prompt

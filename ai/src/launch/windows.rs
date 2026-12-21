@@ -23,10 +23,6 @@ use super::{Environment, LaunchSpec};
 /// units including the terminating NUL.
 const COMMAND_LINE_MAX_UTF16: usize = 32_767;
 
-/// Windows `CreateProcessW` environment-block ceiling, counted in UTF-16 code
-/// units including the final double NUL.
-const ENVIRONMENT_BLOCK_MAX_UTF16: usize = 32_767;
-
 /// Owns the direct process handle and any untaken readers. Dropping these
 /// handles neither waits for nor terminates the child.
 pub struct Child {
@@ -166,7 +162,8 @@ fn push_windows_quoted_arg(line: &mut Vec<u16>, arg: &OsStr) {
         if unit == b'\\' as u16 {
             backslashes += 1;
         } else if unit == b'"' as u16 {
-            for _ in 0..=backslashes {
+            // Preserve every backslash and escape the literal quote.
+            for _ in 0..=backslashes * 2 {
                 line.push(b'\\' as u16);
             }
             line.push(b'"' as u16);
@@ -218,109 +215,73 @@ pub(crate) fn encode_command_line(program: &Path, args: &[OsString]) -> Result<V
     Ok(line)
 }
 
-fn is_well_formed_utf16(units: &[u16]) -> bool {
-    char::decode_utf16(units.iter().copied()).all(|decoded| decoded.is_ok())
-}
-
-fn env_names_equal(a: &OsStr, b: &OsStr) -> bool {
-    let a: Vec<u16> = a.encode_wide().collect();
-    let b: Vec<u16> = b.encode_wide().collect();
-    a.len() == b.len()
-        && a.iter().zip(b.iter()).all(|(&a, &b)| {
-            if a == b {
-                return true;
-            }
-            if a >= 0x80 || b >= 0x80 {
-                return false;
-            }
-            let a = a as u8;
-            let b = b as u8;
-            a.is_ascii_alphabetic()
-                && b.is_ascii_alphabetic()
-                && a.to_ascii_lowercase() == b.to_ascii_lowercase()
-        })
-}
-
-/// Validate replacement environment entries under Windows rules: nonempty
-/// names without `=` or NUL, values without NUL, well-formed representable
-/// UTF-16, and no case-insensitive duplicate names. Errors name only the
-/// entry index and defect class, never the content.
-fn validate_environment(env: &[(OsString, OsString)]) -> Result<(), String> {
-    for (index, (name, value)) in env.iter().enumerate() {
-        let name_units: Vec<u16> = name.encode_wide().collect();
-        let value_units: Vec<u16> = value.encode_wide().collect();
-        if name_units.is_empty() {
-            return Err(format!(
-                "launch environment entry {index} has an empty name; refusing"
-            ));
-        }
-        if !is_well_formed_utf16(&name_units) || !is_well_formed_utf16(&value_units) {
-            return Err(format!(
-                "launch environment entry {index} has unrepresentable UTF-16; refusing"
-            ));
-        }
-        if name_units.contains(&0) || name_units.contains(&(b'=' as u16)) {
-            return Err(format!(
-                "launch environment entry {index} has an unrepresentable name; refusing"
-            ));
-        }
-        if value_units.contains(&0) {
-            return Err(format!(
-                "launch environment entry {index} has an unrepresentable value; refusing"
-            ));
-        }
-        for (later_index, (other, _)) in env.iter().enumerate().skip(index + 1) {
-            if env_names_equal(name, other) {
-                return Err(format!(
-                    "launch environment entries {index} and {later_index} duplicate a name \
-                     under the Windows comparison; refusing"
-                ));
-            }
-        }
+/// Compare native keys the same way as Command on Windows, including keys
+/// containing unpaired UTF-16 units.
+fn compare_keys(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
+    use windows_sys::Win32::Globalization::{
+        CompareStringOrdinal, CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN,
+    };
+    // SAFETY: lengths describe the two live slices in UTF-16 units.
+    let a_len = i32::try_from(a.len()).expect("validated key length");
+    let b_len = i32::try_from(b.len()).expect("validated key length");
+    match unsafe { CompareStringOrdinal(a.as_ptr(), a_len, b.as_ptr(), b_len, 1) } {
+        CSTR_LESS_THAN => std::cmp::Ordering::Less,
+        CSTR_EQUAL => std::cmp::Ordering::Equal,
+        CSTR_GREATER_THAN => std::cmp::Ordering::Greater,
+        _ => unreachable!(
+            "valid ordinal comparison failed: {}",
+            io::Error::last_os_error()
+        ),
     }
-    Ok(())
 }
 
-/// Encode a complete replacement environment as a sorted double-NUL-terminated
-/// UTF-16 Windows environment block. An empty replacement environment encodes
-/// as the explicit cleared block `[0, 0]`.
+/// Encode the complete replacement without applying the command-line or
+/// ANSI environment limit to CreateProcessW's Unicode environment block.
 pub(crate) fn encode_environment_block(env: &[(OsString, OsString)]) -> Result<Vec<u16>, String> {
-    validate_environment(env)?;
-    let mut entries: Vec<(String, String, Vec<u16>, Vec<u16>)> = env
-        .iter()
-        .map(|(name, value)| {
-            let name_units: Vec<u16> = name.encode_wide().collect();
-            let value_units: Vec<u16> = value.encode_wide().collect();
-            let original = String::from_utf16_lossy(&name_units);
-            let sort_key = original.to_uppercase();
-            (sort_key, original, name_units, value_units)
-        })
-        .collect();
-    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    if entries.is_empty() {
-        return Ok(vec![0, 0]);
+    let mut entries = Vec::with_capacity(env.len());
+    for (index, (name, value)) in env.iter().enumerate() {
+        let key: Vec<_> = name.encode_wide().collect();
+        if key.is_empty()
+            || i32::try_from(key.len()).is_err()
+            || key.contains(&0)
+            || key.contains(&(b'=' as u16))
+        {
+            return Err(format!(
+                "launch environment entry {index} has an invalid name"
+            ));
+        }
+        if value.encode_wide().any(|unit| unit == 0) {
+            return Err(format!(
+                "launch environment entry {index} has an invalid value"
+            ));
+        }
+        entries.push((key, value, index));
+    }
+    entries.sort_by(|a, b| compare_keys(&a.0, &b.0));
+    for pair in entries.windows(2) {
+        if compare_keys(&pair[0].0, &pair[1].0).is_eq() {
+            return Err(format!(
+                "launch environment entries {} and {} duplicate a name",
+                pair[0].2, pair[1].2
+            ));
+        }
     }
     let mut block = Vec::new();
-    for (_, _, name, value) in entries {
-        block.extend(name);
+    if entries.is_empty() {
+        block.push(0);
+    }
+    for (key, value, _) in entries {
+        block.extend(key);
         block.push(b'=' as u16);
-        block.extend(value);
+        block.extend(value.encode_wide());
         block.push(0);
     }
     block.push(0);
-    if block.len() > ENVIRONMENT_BLOCK_MAX_UTF16 {
-        return Err(format!(
-            "Windows environment block representation is {} UTF-16 code units including \
-             terminators, exceeding the {} UTF-16 code-unit limit; refusing",
-            block.len(),
-            ENVIRONMENT_BLOCK_MAX_UTF16
-        ));
-    }
     Ok(block)
 }
 
 /// Encode the environment policy: inheritance supplies no block (the native
-/// launcher passes a null environment pointer in SE2-H1b), while replacement
+/// launcher passes a null environment pointer), while replacement
 /// encodes the complete block, including the cleared empty block.
 pub(crate) fn encode_environment(env: &Environment) -> Result<Option<Vec<u16>>, String> {
     match env {
@@ -422,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn environment_encoding_handles_inherit_cleared_replacement_ordering_and_limits() {
+    fn environment_encoding_handles_inherit_cleared_replacement_ordering() {
         assert_eq!(encode_environment(&Environment::Inherit).unwrap(), None);
         assert_eq!(
             encode_environment(&Environment::Replace(Vec::new())).unwrap(),
@@ -443,19 +404,6 @@ mod tests {
             decoded,
             vec!["Alpha=1", "beta=2", "GEV_世界=héllo 😀", "zeta=3"]
         );
-
-        let limit = ENVIRONMENT_BLOCK_MAX_UTF16;
-        let value = "v".repeat(limit - 4);
-        let exact = vec![(OsString::from("K"), OsString::from(value))];
-        let block = encode_environment_block(&exact).unwrap();
-        assert_eq!(block.len(), limit);
-        let over = vec![(
-            OsString::from("K"),
-            OsString::from(format!("SECRET_MARKER_{}", "v".repeat(limit - 3))),
-        )];
-        let err = encode_environment_block(&over).unwrap_err();
-        assert!(err.contains("32767") && err.contains("limit"), "{err}");
-        assert!(!err.contains("SECRET_MARKER"), "{err}");
     }
 
     #[test]
@@ -469,11 +417,7 @@ mod tests {
                 (OsString::from("Path"), OsString::from("one")),
                 (OsString::from("PATH"), OsString::from("two")),
             ],
-            vec![(
-                OsString::from_wide(&[0xD800]),
-                OsString::from("secret-value"),
-            )],
-            vec![(OsString::from("A"), OsString::from_wide(&[0xD800]))],
+            vec![("Ä".into(), "one".into()), ("ä".into(), "two".into())],
         ];
         for env in cases {
             let err = encode_environment_block(&env).expect_err("malformed env must refuse");
@@ -578,7 +522,6 @@ mod tests {
                 (OsString::from("Path"), OsString::from("one")),
                 (OsString::from("PATH"), OsString::from("two")),
             ],
-            vec![(OsString::from("A"), OsString::from_wide(&[0xD800]))],
         ];
         for env in invalid_cases {
             assert!(encode_environment_block(&env).is_err());

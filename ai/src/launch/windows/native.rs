@@ -129,6 +129,44 @@ fn duplicate(
     }
 }
 
+// Command removes a verbatim cwd prefix only when Windows resolves the
+// shorter spelling unchanged. Never apply this to the selected application.
+fn working_directory(path: std::path::PathBuf) -> io::Result<Vec<u16>> {
+    use windows_sys::Win32::Storage::FileSystem::GetFullPathNameW;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(invalid("launch working directory contains NUL".into()));
+    }
+    wide.push(0);
+    let candidate = if path
+        .as_os_str()
+        .as_encoded_bytes()
+        .starts_with(br"\\?\UNC\")
+    {
+        let mut unc = wide[6..].to_vec();
+        unc[0] = b'\\' as u16;
+        unc
+    } else if path.as_os_str().as_encoded_bytes().starts_with(br"\\?\") {
+        wide[4..].to_vec()
+    } else {
+        return Ok(wide);
+    };
+    let mut full = vec![0; candidate.len()];
+    // SAFETY: NUL-terminated input, exact writable capacity including NUL.
+    let len = unsafe {
+        GetFullPathNameW(
+            candidate.as_ptr(),
+            full.len() as u32,
+            full.as_mut_ptr(),
+            ptr::null_mut(),
+        )
+    };
+    if len > 0 && len as usize + 1 == candidate.len() && full == candidate {
+        return Ok(candidate);
+    }
+    Ok(wide)
+}
+
 /// Start the already-selected application without shell or path resolution.
 pub fn launch(spec: LaunchSpec) -> io::Result<Child> {
     launch_observed(
@@ -149,17 +187,7 @@ pub(crate) fn launch_observed(
     let mut line = encode_command_line(&spec.program, &spec.args).map_err(invalid)?;
     let app: Vec<u16> = spec.program.as_os_str().encode_wide().chain([0]).collect();
     let env = encode_environment(&spec.env).map_err(invalid)?;
-    let cwd = spec
-        .cwd
-        .map(|path| {
-            let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-            if wide.contains(&0) {
-                return Err(invalid("launch working directory contains NUL".into()));
-            }
-            wide.push(0);
-            Ok(wide)
-        })
-        .transpose()?;
+    let cwd = spec.cwd.map(working_directory).transpose()?;
 
     let (input, _) = prepare(spec.stdin, true)?;
     let (output, stdout) = prepare(spec.stdout, false)?;

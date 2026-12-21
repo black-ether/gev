@@ -18,6 +18,128 @@ fn spec(args: &[&str]) -> LaunchSpec {
     }
 }
 
+fn report(request: LaunchSpec) -> super::tests::HelperReport {
+    let output = launch(request).unwrap().wait_with_output().unwrap();
+    assert!(output.status.success(), "{:?}", output.status);
+    super::tests::parse_helper_output(&output.stdout)
+}
+
+#[test]
+fn native_argv_and_inherited_environment_match_command() {
+    use std::os::windows::ffi::OsStringExt;
+    let mut request = spec(&[
+        "",
+        "a b",
+        "世界 😀",
+        "one\ttwo",
+        r#"a\"b"#,
+        "ends in \\",
+        "x\\\\",
+        "\"",
+    ]);
+    request
+        .args
+        .push(OsString::from_wide(&[0xd800, 0x41, 0xdc00]));
+    request.args.push("x".repeat(32000).into());
+    let reference = super::tests::run_standard_helper(&request.args, None);
+    let actual = report(request);
+    assert!(actual.args == reference.args);
+    // Avoid printing ambient credentials on a mismatch.
+    assert!(actual.env == reference.env);
+}
+
+fn compare_environment(entries: Vec<(OsString, OsString)>) {
+    let reference = super::tests::run_standard_helper(&[], Some(&entries));
+    assert_eq!(reference.env.len(), entries.len());
+    for pair in &entries {
+        assert!(reference.env.contains(pair));
+    }
+    let mut request = spec(&[]);
+    request.env = Environment::Replace(entries);
+    let actual = report(request);
+    assert!(actual.env == reference.env);
+}
+
+#[test]
+fn native_cleared_and_replacement_environments_match_command() {
+    compare_environment(vec![]);
+    compare_environment(vec![
+        ("z".into(), "a=b".into()),
+        ("世界".into(), "😀".into()),
+        ("A".into(), "".into()),
+    ]);
+}
+
+#[test]
+fn native_environment_preserves_unpaired_units() {
+    use std::os::windows::ffi::OsStringExt;
+    compare_environment(vec![
+        (OsString::from_wide(&[0xd800]), "key".into()),
+        ("K".into(), OsString::from_wide(&[0x41, 0xdc00])),
+    ]);
+}
+
+#[test]
+fn native_unicode_environment_exceeds_command_line_ceiling() {
+    compare_environment(vec![
+        ("A".into(), "v".repeat(20000).into()),
+        ("B".into(), "w".repeat(20000).into()),
+    ]);
+}
+
+#[test]
+fn selected_program_beats_path_and_extension_decoys_and_keeps_lexical_argv_zero() {
+    let dir = helper_exe().parent().unwrap();
+    let other = dir.join("other");
+    fs::create_dir(&other).unwrap();
+    let selected = dir.join("rrg");
+    fs::copy(helper_exe(), &selected).unwrap();
+    for decoy in [
+        other.join("rrg"),
+        other.join("rrg.exe"),
+        dir.join("rrg.exe"),
+    ] {
+        fs::write(decoy, "wrong image").unwrap();
+    }
+    let mut request = spec(&[]);
+    request.program = other.join(r"..\rrg");
+    request.cwd = Some(other.clone());
+    request.env = Environment::Replace(vec![
+        ("PATH".into(), other.into()),
+        ("PATHEXT".into(), ".EXE".into()),
+    ]);
+    assert_eq!(report(request.clone()).args, [request.program.as_os_str()]);
+    request.program = dir.join("absent");
+    fs::copy(helper_exe(), request.program.with_extension("exe")).unwrap();
+    assert_eq!(launch(request).err().unwrap().raw_os_error(), Some(2));
+}
+
+#[test]
+fn native_working_directory_matches_command() {
+    for path in [
+        None,
+        Some("src".into()),
+        Some(helper_exe().parent().unwrap().to_owned()),
+        Some(fs::canonicalize(helper_exe().parent().unwrap()).unwrap()),
+    ] {
+        let mut request = spec(&["--cwd"]);
+        let mut reference = Command::new(helper_exe());
+        if let Some(dir) = &path {
+            reference.current_dir(dir);
+        }
+        request.cwd = path.clone();
+        let expected = reference.arg("--cwd").output().unwrap();
+        assert!(expected.status.success());
+        let actual = launch(request).unwrap().wait_with_output().unwrap();
+        assert!(actual.status.success());
+        assert_eq!(
+            super::tests::hex_to_os(std::str::from_utf8(&actual.stdout).unwrap()),
+            super::tests::hex_to_os(std::str::from_utf8(&expected.stdout).unwrap()),
+            "{path:?}"
+        );
+    }
+}
+
 #[test]
 fn drains_both_streams_beyond_pipe_capacity() {
     let mut request = spec(&["--fill"]);
