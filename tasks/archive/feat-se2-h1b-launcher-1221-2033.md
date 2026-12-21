@@ -2,7 +2,35 @@
 
 - Agent: Codex
 - Started: 2026-12-21 20:33:26 +0800
-- Completed: pending
+- Completed: 2026-12-21 20:49:09 +08:00
+
+## Report
+
+**Done for H1b.** Branch `feat/se2-host-safety` started clean at `c97254af0ef77bfbe3096366bbeec2c9188d6d92`. The verified implementation is `385a1e09f2a4dbce8e0d80c3c01024e3fe3b8393`. The closing commit archives this record only. No merge or full CI.
+
+**Changes.** Updated `ai/Cargo.toml`, `ai/src/launch/{mod.rs,windows.rs,windows/native.rs,windows/native_tests.rs}`, and test-only `ai/src/exec/windows/{test_seams.rs,tests/mod.rs,tests/launcher.rs}`. Enabled ordinal comparison and test-only console bindings in the pinned windows-sys crate. No new dependencies, caller migrations, production flag changes or executor behavior changes.
+
+**Ownership and lifecycle.** `CreateProcessW` receives the selected absolute application, mutable command line, cwd and inherited or replacement Unicode environment. Non-inheritable endpoints supply temporary inheritable duplicates. Only those duplicates enter the aligned, heap-backed `STARTUPINFOEXW` list. An empty list disables inheritance. RAII releases partial acquisitions, deletes only initialized lists and closes every temporary parent copy on success and error. Native failures preserve the OS code. Success closes the primary thread handle and transfers the process and readers to Child. Waiting checks the signal before reading all 32 exit bits. Kill targets the direct handle, drop leaves the child running, and two captured streams drain concurrently. With no stdin writer in H1a, piped input supplies EOF.
+
+**Native compatibility.** Four initially failing differentials now match Command. Unpaired environment names and values survive, as does a 40,007-unit Unicode block. The 32,767-unit command-line bound remains separate, consistent with [CreateProcessW](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw). Fixed escaping before embedded quotes and removed the verbatim cwd prefix only for unchanged Windows resolution. Tests also covered PATH/PATHEXT decoys, lexical argv[0], empty and native arguments, a 32,000-character argument, relative cwd, all stream modes, 256 KiB per output stream, exit 259 and high bits, direct kill with a surviving descendant and live-child drop.
+
+**Verification on native Windows** yielded 179 distinct passing tests with no failures or ignores.
+
+- `cargo test --manifest-path ai/Cargo.toml --lib launch::windows -- --test-threads=1` passed 22.
+- `cargo test --manifest-path ai/Cargo.toml --lib exec::windows::tests::launcher:: -- --test-threads=1` passed 6, included in the next command.
+- `cargo test --manifest-path ai/Cargo.toml --lib exec::windows:: -- --test-threads=1` passed 157.
+- `cargo check --manifest-path ai/Cargo.toml` and `cargo check --manifest-path cli/Cargo.toml` passed. Launcher and new fixture rustfmt checks and `git diff --check` passed.
+
+**Inheritance evidence**
+
+1. Paused real acquisition after ownership publication to the lease. Kernel object comparisons found the executor's intended stdin and writer in its child, none of the launcher's three exposed duplicates, and neither executor handle in the concurrent restricted child. Merged output reached EOF while the unrelated child lived.
+2. Forced assignment failure and protected both handles against close. The expected caught terminal disposal panic left a charged retained lease. The restricted child received neither handle. EOF followed fixture release of the lease's writer while the child remained alive.
+3. The deliberate unrestricted Command control inherited both objects and held the actual executor reader pending after executor exit. Ending only the control released EOF with the restricted child still alive.
+4. Partial duplication, injected pre-create failure and missing-image creation preserved errors 6, 5 and 2. No child marker, surviving duplicate or connected writer remained. The initial cold count check failed. A separate Command missing-image lookup reproduced the one-time 138 to 145 increase. Success and repeated failures returned exactly to the independently warmed baseline. With all parent streams absent, an inheritable pipe was excluded.
+
+**Left over and H1c handoff.** No substantive plan deviation or missing H1b verification. Existing test-build unused-import warnings remain in `ai/src/exec/windows.rs`. The executor encoder has the same backslash-before-quote pattern and was left untouched for separate review. After acceptance, H1c can migrate extension dispatch and rrg with their selected paths, final environments and stream policies, audit reachable launches and freeze the detector allowlist. Keep Parent until H2 evaluates Hidden and interactive desktop behavior. No host attachment. Awaiting review.
+
+**Time.** 15m 43s elapsed to closeout. About 12 minutes of active implementation, investigation and review, with about 5 minutes of build and verification runs, partly overlapping.
 
 ## Requirements
 
