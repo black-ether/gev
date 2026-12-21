@@ -55,13 +55,22 @@ cli/src/update/            managed install / update / rollback (journaled)
 ### gev-ai — `ai/`
 
 The shared AI engine: provider configuration, credentials, the
-conversation session and the NEED retrieval loop. Library only,
-no user-facing surface; both hosts' AI behaviour is identical
-because it all lives here.
+conversation session, the NEED retrieval loop and shell
+execution. Library only, no user-facing surface; both hosts' AI
+behaviour is identical because it all lives here.
 
 ```text
 ai/src/client.rs    provider config, transport, discovery, freshness gate
 ai/src/session.rs   conversation session + NEED loop (+ context.rs, retrieval.rs)
+ai/src/exec/mod.rs  shell-execution contract: executor trait, request
+                    grammar, bounded collector (exec/collector.rs)
+ai/src/exec/custody.rs  shared bounded custody registry: one ownership
+                    charge per dispatch, recovery, abandonment, shutdown
+ai/src/exec/unix.rs, unix_shell.rs  Unix process-group supervision and
+                    the Unix ShellExecutor (Unix targets only)
+ai/src/exec/windows.rs  Windows process/job supervision, overlapped
+                    reader and combined settlement (windows/ modules;
+                    Windows targets only, crate-private)
 ai/src/profile.rs   named configuration profiles and capabilities
 ai/src/manage.rs    provider definition management over ai.toml
 ai/src/gevcard.rs   credential store (file / keyring backends)
@@ -109,6 +118,8 @@ src/detect.rs    language detection (+ rules.rs, lines.rs)
   the repo; the CLI depends only on gev-ai; the editor alone
   links rrg + gev-ai. CI checks the resolved dependency closure
   of gev-cli and gev-ai against the boundary in `AGENTS.md`.
+  gev-ai's platform supervision uses pinned `libc` (Unix) and
+  `windows-sys` (Windows) only.
 - **gev ↔ rrg is a subprocess contract, never a link.** For
   `--file`, the CLI snapshots the file, runs the rrg binary, and
   trusts the outline only after verifying its hash and line
@@ -124,6 +135,26 @@ src/detect.rs    language detection (+ rules.rs, lines.rs)
   `Finished` → `Released` → EOF. Network configuration belongs
   to the executing runtime — a frontend's proxy settings do not
   affect a running daemon. The editor never uses this path.
+- **Shell execution is a replaceable executor under shared
+  custody, not yet host-enabled.** Session owns approval and
+  mints the dispatch identity; it holds at most one
+  `ShellExecutor`, absent by default, and the profile `shell`
+  capability defaults off. Platform backends (Unix process
+  groups; Windows job objects with an overlapped reader)
+  supervise under one custody model in `ai/src/exec/custody.rs`:
+  capacity is reserved before native acquisition, one charge
+  follows each dispatch through recovery, retention and
+  abandonment, and retained ownership stays visible until safe
+  disposal. The capacity bounds authorized resource ownership,
+  not total system resource consumption. Host integration must
+  surface retained ownership through `resources()`, including
+  exceptional diagnostic entries. The Windows registry is
+  anchored for the process lifetime — recreating a facade
+  cannot reset the budget, and its shutdown is a process-exit
+  operation, never per-session
+  teardown. No host attaches an executor yet and Windows has no
+  shell transport; host enablement additionally requires
+  host-wide reverse-inheritance protection on Windows.
 - **gev ↔ gev-editor is a registry dispatch, not a sibling
   call.** `gev open`/`new` resolve the registration under the
   config root and spawn argv-only with a cleared environment,
