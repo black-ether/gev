@@ -33,14 +33,17 @@ pub struct Child {
 }
 
 impl Child {
+    /// OS process identifier of the direct child.
     pub fn id(&self) -> u32 {
         self.id
     }
 
+    /// Take the child's stdout pipe reader, if stdout was configured as a pipe.
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
         self.stdout.take()
     }
 
+    /// Take the child's stderr pipe reader, if stderr was configured as a pipe.
     pub fn take_stderr(&mut self) -> Option<ChildStderr> {
         self.stderr.take()
     }
@@ -62,11 +65,13 @@ impl Child {
         }
     }
 
+    /// Wait for the direct child to exit.
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         self.status(INFINITE)?
             .ok_or_else(|| io::Error::other("infinite wait timed out"))
     }
 
+    /// Observe whether the direct child has exited without blocking.
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         self.status(0)
     }
@@ -116,7 +121,9 @@ impl Child {
     }
 }
 
+/// A taken child stdout pipe reader.
 pub struct ChildStdout(io::PipeReader);
+/// A taken child stderr pipe reader.
 pub struct ChildStderr(io::PipeReader);
 
 impl Read for ChildStdout {

@@ -132,6 +132,18 @@ pub(crate) fn arm_capture_spawn() {
     *CAPTURED_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+// Hold the actual acquisition window after ownership is recorded and before
+// assignment or parent-side stdio disposal. Dropping the sender also releases
+// the supervisor if an assertion unwinds in the observing thread.
+static CAPTURE_RELEASE: Mutex<Option<std::sync::mpsc::Receiver<()>>> = Mutex::new(None);
+
+pub(crate) fn pause_captured_spawn() -> std::sync::mpsc::Sender<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    *CAPTURE_RELEASE.lock().unwrap() = Some(rx);
+    arm_capture_spawn();
+    tx
+}
+
 pub(crate) fn maybe_capture_spawn(
     process_id: u32,
     job: Option<usize>,
@@ -155,6 +167,10 @@ pub(crate) fn maybe_capture_spawn(
             child_stdin: child_stdin.unwrap_or(0),
             child_stdout: child_stdout.unwrap_or(0),
         });
+        let release = CAPTURE_RELEASE.lock().unwrap().take();
+        if let Some(rx) = release {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+        }
     }
 }
 
@@ -526,6 +542,7 @@ pub(crate) fn reset_operation_counters() {
 /// fixture starts. Tests are internally serialized by `fixture_guard`, so
 /// no unrelated test can arm, consume or reset another test's state.
 pub(crate) fn reset_fixture_state() {
+    *CAPTURE_RELEASE.lock().unwrap() = None;
     PANIC_BEFORE_ACQUISITION.store(false, Ordering::SeqCst);
     PANIC_AFTER_ACQUISITION_SUCCESS.store(false, Ordering::SeqCst);
     PANIC_AFTER_PUBLICATION.store(false, Ordering::SeqCst);

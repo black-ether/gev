@@ -82,8 +82,8 @@ libc = "=0.2.191"
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-# Owner-filtered thread enumeration for the isolated native stability test.
-windows-sys = { version = "=0.61.2", features = ["Win32_System_Diagnostics_ToolHelp"] }
+# Isolated native stability and launcher standard-handle fixtures.
+windows-sys = { version = "=0.61.2", features = ["Win32_System_Diagnostics_ToolHelp", "Win32_System_Console"] }
 
 [dev-dependencies]
 # Self-reference (the standard pattern, not a new

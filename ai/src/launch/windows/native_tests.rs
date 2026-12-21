@@ -141,6 +141,44 @@ fn native_working_directory_matches_command() {
 }
 
 #[test]
+fn only_untaken_stream_is_captured_and_parent_handles_do_not_inherit() {
+    use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+    for take_stdout in [true, false] {
+        let marker = helper_exe().with_file_name("one-reader");
+        let mut child = launch(spec(&["--streams", marker.to_str().unwrap()])).unwrap();
+        for handle in [
+            child.process.as_raw_handle(),
+            child.stdout.as_ref().unwrap().0.as_raw_handle(),
+            child.stderr.as_ref().unwrap().0.as_raw_handle(),
+        ] {
+            let mut flags = 0;
+            assert_ne!(unsafe { GetHandleInformation(handle, &mut flags) }, 0);
+            assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
+        }
+        // Each stream fits in one pipe buffer. Leave the taken reader
+        // untouched until wait_with_output returns.
+        let mut taken: Box<dyn Read> = if take_stdout {
+            Box::new(child.take_stdout().unwrap())
+        } else {
+            Box::new(child.take_stderr().unwrap())
+        };
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let mut bytes = Vec::new();
+        taken.read_to_end(&mut bytes).unwrap();
+        if take_stdout {
+            assert_eq!(bytes, b"out:");
+            assert!(output.stdout.is_empty());
+            assert_eq!(output.stderr, b"err:");
+        } else {
+            assert_eq!(bytes, b"err:");
+            assert!(output.stderr.is_empty());
+            assert_eq!(output.stdout, b"out:");
+        }
+    }
+}
+
+#[test]
 fn drains_both_streams_beyond_pipe_capacity() {
     let mut request = spec(&["--fill"]);
     request.console = Console::Hidden;

@@ -9,8 +9,12 @@
 - [x] Verify branch, revision, H1a ancestry, clean status and Git writes.
 - [x] Implement restricted Windows acquisition and child lifecycle.
 - [x] Preserve native Windows argv, environment and working directory semantics.
-- [ ] Verify failure cleanup and bidirectional inheritance.
-- [ ] Run affected regression tests and compilation checks.
+- [x] Verify failure cleanup and bidirectional inheritance.
+- [x] Run affected regression tests and compilation checks.
+
+## Closeout
+
+- Archive H1b verification and H1c handoff.
 
 ## Original prompt
 
