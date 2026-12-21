@@ -67,6 +67,7 @@
 
 mod combined;
 mod reader;
+mod transport;
 
 use super::{ExecutionSink, NullSink, OutputLimits};
 use combined::{supervise_running_leader, Capture};
@@ -4195,6 +4196,7 @@ mod tests {
     mod joint;
     mod registered;
     pub(super) mod stability;
+    mod transport;
 
     use super::super::CustodyPhase;
     use super::*;

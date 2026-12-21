@@ -1078,9 +1078,9 @@ fn env_name_policy_excluded(name: &OsStr) -> bool {
 
 /// Exact gev/supervisor internal variable names removed from the
 /// child environment. The full list is pinned at SE2 preparation;
-/// SE1 encodes the policy with the known internal name used by
-/// the research logger.
-pub const SUPERVISOR_INTERNAL_ENV_VARS: &[&str] = &["GEV_AI_LOG_DIR"];
+/// SE1 encodes the policy with the research logger's known internal
+/// name and SE2b.2 adds the private Git Bash command transport variable.
+pub const SUPERVISOR_INTERNAL_ENV_VARS: &[&str] = &["GEV_AI_LOG_DIR", "GEV_INTERNAL_SHELL_COMMAND"];
 
 /// Deterministic additions permitted by J-1.
 pub const DETERMINISTIC_ENV_ADDITIONS: &[(&str, &str)] = &[("GIT_PAGER", "cat")];
@@ -2222,6 +2222,7 @@ mod tests {
                 ("BASH_ENV", "/tmp/addition-evil.sh"),
                 ("ENV", "/tmp/addition-evil2.sh"),
                 ("GEV_AI_LOG_DIR", "/tmp/addition-logs"),
+                ("GEV_INTERNAL_SHELL_COMMAND", "echo addition-hijack"),
                 ("SYNTHETIC_CREDENTIAL", "from-addition"),
                 ("GIT_PAGER", "cat"),
             ],
@@ -2232,6 +2233,11 @@ mod tests {
             env_get(&env, "GEV_AI_LOG_DIR"),
             None,
             "addition restored a supervisor internal"
+        );
+        assert_eq!(
+            env_get(&env, "GEV_INTERNAL_SHELL_COMMAND"),
+            None,
+            "addition restored the private shell transport variable"
         );
         assert_eq!(
             env_get(&env, "SYNTHETIC_CREDENTIAL"),
