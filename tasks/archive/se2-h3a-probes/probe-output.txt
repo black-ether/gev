@@ -1,0 +1,21 @@
+== fwd-base (positive control: no closure) ==
+parent: sentinel_file=3 sentinel_sock=4 hs_write=7
+parent: handshake byte read: yes ('H')
+child report: fds: 0 1 2 3 4
+check fd 3: OPEN type=file
+parent: handshake EOF after exec: yes
+== fwd-close (close_range, handshake preserved) ==
+parent: sentinel_file=3 sentinel_sock=4 hs_write=7
+parent: handshake byte read: yes ('H')
+child report: fds: 0 1 2
+check fd 3: closed
+parent: handshake EOF after exec: yes
+== fwd-high (high fd / lowered soft limit) ==
+loop bounded by soft limit (64), fds open at 200 and 4000: fds: 0 1 2 200 4000
+close_range(3, ~0U), same setup: fds: 0 1 2
+== rev-race (reverse inheritance) ==
+pipe()+delay+fcntl (macOS pattern simulated): stranger spawns=119 captures=117
+pipe2(O_CLOEXEC) (Linux production pattern): stranger spawns=116 captures=0
+== eof (EOF delay from captured write end) ==
+pipe() no CLOEXEC: EOF after 1.001 s
+pipe2(O_CLOEXEC): EOF after 0.000 s
