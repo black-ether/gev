@@ -1,6 +1,12 @@
 # SE2b.2 Windows Shell Transport
 
-## Report
+> Historical record. The original implementation report, decisions and
+> checklist below preserve the evidence recorded for implementation revision
+> `7daa8cc59edc340b7dda030f4f8f00eafac00b35`. The later C1 verification section
+> records the corrective revision separately. Host/shell details absent from
+> the original report are identified as missing, not reconstructed.
+
+## Original implementation report (revision 7daa8cc)
 
 - Outcome: done — implementation commit `7daa8cc59edc340b7dda030f4f8f00eafac00b35` on `feat/se2b2-windows-shell-transport` (baseline `d0ec6f64c8a6032300a4913a8280be73aaf10ff4`), pushed unmerged for independent evaluation. No full CI dispatch or native stability campaign was run.
 - What changed:
@@ -21,6 +27,7 @@
   - `cargo check --manifest-path ai/Cargo.toml --locked --offline --all-targets`: exit 0; only the 8 pre-existing unused-result warnings in `se1_shell.rs`.
   - Shared-code Unix regressions (because `ai/src/exec/mod.rs` changed) at the same revision in the native ext4 WSL worktree with `CARGO_TARGET_DIR=/home/blacketherjojo/src/gev/target`: lib 450 passed; `se1_shell` 44 passed; `se2a2_unix` 18 passed; `se2a3_unix` 51 passed. The first `se2a3_unix` run inherited WSL `HTTP_PROXY`/`http_proxy` and failed 15 stub-server tests with HTTP 500/timeouts; rerunning with proxy variables unset passed all 51 — environment artefact, not a code failure.
   - `rustfmt --edition 2021 --check` on the two new files and `git diff --check`: clean. No new warnings in the new code.
+  - Host/shell details: the original implementation report did not record the host or shell versions; they are not reconstructed here. C1 measurements are recorded separately below.
 - Left over / unresolved limitations:
   - Real-host hands-on console/no-popup, GUI vs console parent, and full user-machine Git Bash/PowerShell install variants (including non-default Git roots) remain for Jo/SE2b acceptance; no console flag was added per scope.
   - Environment transport ceiling is pinned conservatively to the documented 32,767 UTF-16 code-unit Windows environment-block limit; modern Windows may accept larger blocks, and this is intentionally tighter than the separate 128 KiB proposal source bound.
@@ -29,7 +36,23 @@
   - SE2b.3 (collector/mailbox/Session integration and SHellExecutor), host-wide reverse-inheritance host gate, high-bit `u32` exit contract ruling at integration boundary, and production host enablement remain out of scope. `execute_prepared` is a transport/supervisor helper only and does not claim collector/redaction integration.
   - No full CI dispatch (`scope=full`) or repeated native resource stability campaign was run, as instructed; independent evaluation remains.
 
-## Decisions
+## C1 verification (corrective implementation revision 52fd4ed3b41e15f8bdc462d9ac012f48f91a1914)
+
+- Evaluation: `SE2B2-E1-EVALUATION-HANA.md` at implementation revision `7daa8cc59edc340b7dda030f4f8f00eafac00b35`, archive revision `48c0cdf`.
+- B1 — Git Bash runner status: `GIT_BASH_RUNNER` now reads the command into a shell variable, unsets `GEV_INTERNAL_SHELL_COMMAND` before user source, and ends with `eval -- "$__gev_internal_command"` as its final statement. No post-evaluation status handling or `exit` remains for user source to shadow. Private-variable removal before user source and its absence from the user command environment remain verified.
+  - Regression added before the runner change: `native_git_bash_runner_matches_direct_bash_semantics` in `ai/src/exec/windows/tests/transport.rs`. It first failed on `exit() { echo shadowed; }; false` with transport `Exited(0)` and output `shadowed\n` against direct Bash `Exited(1)` and empty output; it passes after the fix.
+  - It compares transport outcome and output to direct `bash --noprofile --norc -c` for nine cases: exit-function shadowing, ordinary success, ordinary failure, explicit `exit 7`, `exec` replacement (nested Bash `exit 9`), EXIT trap preserving status, EXIT trap overriding status to 3, `set -e`, and multiline commands.
+- Additional narrow correction — Windows argument quoting helper: `push_windows_quoted_arg` now doubles backslashes immediately before the closing quote. Deterministic unit test `command_line_quoting_handles_spaces_quotes_and_trailing_backslashes` covers quoted arguments ending in one or two backslashes and a trailing backslash after an escaped quote; unquoted arguments are unchanged.
+- Verification at corrective implementation revision `52fd4ed3b41e15f8bdc462d9ac012f48f91a1914` (Windows host):
+  - `cargo test --manifest-path ai/Cargo.toml --lib transport --offline -- --test-threads=1`: 24 passed, 0 failed (14 integration + 10 unit; includes the new native regression).
+  - `cargo test --manifest-path ai/Cargo.toml --lib exec::windows --offline -- --test-threads=1`: 144 passed, 0 failed, 36.43s.
+  - `cargo test --manifest-path ai/Cargo.toml --lib --offline -- --test-threads=1`: 562 passed, 0 failed, 57.35s.
+  - `rustfmt --edition 2021 --check` on the two changed Rust files and `git diff --check`: clean.
+  - No shared-code files changed (only `ai/src/exec/windows/transport.rs` and `ai/src/exec/windows/tests/transport.rs` plus records), so no Unix shared-code regressions were required.
+- Host/shell details measured for C1 on the development host (not retroactively attributed to the original implementation report, which did not record them): Windows 11 Home `10.0.26300.10251` x86_64-pc-windows-msvc; rustc/cargo `1.100.0`; Git Bash `C:\Program Files\Git\bin\bash.exe`, `GNU bash, version 5.2.12(1)-release (x86_64-pc-windows-msys)`; PowerShell `7.6.11`; `git version 2.39.0.windows.1`.
+- Hana's deferred findings are preserved unchanged: `pwsh` name+PE identification; ~32k UTF-16 Git Bash / ~12k source-character PowerShell effective Windows command ceilings below the 128 KiB proposal bound; undocumented/unasserted Git Bash launcher-added environment and PowerShell startup variables not policy-removed; console creation unverified for GUI/console parents; SE2b.3 integration obligations retained. No supervisor/custody/reader redesign, resolver/environment-policy change, SE2b.3 integration, full CI dispatch or stability campaign was performed.
+
+## Original decisions (revision 7daa8cc)
 
 - Pin Git Bash resolution to known Git for Windows install roots (`bin\bash.exe` launcher with `usr\bin\bash.exe` and `cmd\git.exe` install layout) and verified native PATH candidates; reject WSL paths (`System32`, `Sysnative`, `WindowsApps`) and arbitrary `bash.exe`.
 - Fixed Git Bash runner: `--noprofile --norc -c <constant runner>`, command transported only through `GEV_INTERNAL_SHELL_COMMAND`, private env variable removed from user shell env/exports before evaluation (`eval --`), status preserved across cleanup.
@@ -37,7 +60,7 @@
 - Reserve/remove `GEV_INTERNAL_SHELL_COMMAND` from prepared environment source/additions; inject only inside Git Bash transport.
 - No console creation flag change; no new crates; no CLI/editor/daemon/gevh enablement; no SE2b.3 integration.
 
-## Requirements checklist
+## Original requirements checklist (revision 7daa8cc)
 
 - [x] Windows resolver: explicit selection precedence, verified native Git Bash then pwsh discovery, PATH ordering/empty/relative skip, WSL and arbitrary bash rejection, explicit sh/unsupported/5.1 refusal.
 - [x] Git Bash fixed runner transport with `GEV_INTERNAL_SHELL_COMMAND`, private-variable removal, quoting/multiline/metacharacter/Unicode fidelity, >8 KiB commands.
