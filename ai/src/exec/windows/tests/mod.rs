@@ -1,3 +1,4 @@
+mod console;
 mod joint;
 mod launcher;
 pub(crate) mod registered;

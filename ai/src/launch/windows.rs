@@ -301,6 +301,9 @@ pub(crate) fn encode_environment(env: &Environment) -> Result<Option<Vec<u16>>, 
 mod native_tests;
 
 #[cfg(test)]
+mod console_probe_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::launch::{Console, Stdio};
