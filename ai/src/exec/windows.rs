@@ -2313,7 +2313,7 @@ struct ConfirmedFailureRollback {
 /// output fields or running hidden destructive cleanup.
 struct AcquisitionGuard {
     reservation: Option<CustodyReservation<WindowsBackend>>,
-    deposit: CustodyDeposit<WindowsBackend>,
+    deposit: Option<CustodyDeposit<WindowsBackend>>,
     lease: Option<WindowsLease>,
     state: AcquisitionState,
 }
@@ -2326,7 +2326,7 @@ impl AcquisitionGuard {
     ) -> AcquisitionGuard {
         AcquisitionGuard {
             reservation: Some(reservation),
-            deposit,
+            deposit: Some(deposit),
             lease: Some(lease),
             state: AcquisitionState::NotAttempted,
         }
@@ -2409,19 +2409,28 @@ impl AcquisitionGuard {
     /// allocation, validation, callback, test hook or fallible conversion
     /// occurs here.
     fn into_published(mut self) -> PublishedProcess {
+        let deposit = self
+            .deposit
+            .take()
+            .expect("acquisition guard retains one deposit authority");
         self.state = AcquisitionState::Published;
         PublishedProcess {
             lease: self.lease.take(),
-            deposit: self.deposit.clone(),
+            deposit: Some(deposit),
             reservation: self.reservation.take(),
         }
     }
 
     /// Deposit actual residual ownership without running active cleanup.
     fn deposit_residual(&mut self, lease: WindowsLease) {
-        // on_owned_drop installs the shared LeaseOwner before any backend
-        // hook. Do not move the sole lease into a catch_unwind closure.
-        self.deposit.on_owned_drop(lease);
+        // on_owned_drop consumes this single-use authority and installs the
+        // shared LeaseOwner before any backend hook. Do not move the sole
+        // lease into a catch_unwind closure.
+        let deposit = self
+            .deposit
+            .take()
+            .expect("acquisition guard retains one deposit authority");
+        deposit.on_owned_drop(lease);
     }
 
     /// Confirm the complete pre-arm/no-spawn disposal and settlement while
@@ -2626,7 +2635,7 @@ impl ArmedProcessOutputSlot {
 /// cleanup or closing handles.
 pub(crate) struct PublishedProcess {
     lease: Option<WindowsLease>,
-    deposit: CustodyDeposit<WindowsBackend>,
+    deposit: Option<CustodyDeposit<WindowsBackend>>,
     reservation: Option<CustodyReservation<WindowsBackend>>,
 }
 
@@ -2653,8 +2662,13 @@ impl PublishedProcess {
         match (lease, reservation) {
             (Some(lease), Some(reservation)) => reservation.settle(lease, last_error, live_members),
             (Some(lease), None) => {
-                self.deposit.on_owned_drop(lease);
-                Some(self.deposit.id())
+                let deposit = self
+                    .deposit
+                    .take()
+                    .expect("published process retains one deposit authority");
+                let id = deposit.id();
+                deposit.on_owned_drop(lease);
+                Some(id)
             }
             (None, Some(reservation)) => {
                 let id = reservation.id();
@@ -2674,7 +2688,11 @@ impl PublishedProcess {
         let Some(lease) = self.lease.take() else {
             return;
         };
-        self.deposit.on_owned_drop(lease);
+        let deposit = self
+            .deposit
+            .take()
+            .expect("published process retains one deposit authority");
+        deposit.on_owned_drop(lease);
     }
 }
 
@@ -6937,7 +6955,7 @@ fn main() {
             let published = PublishedProcess {
                 lease: (!missing).then_some(pre.lease),
                 reservation: Some(pre.reservation),
-                deposit: pre.deposit,
+                deposit: Some(pre.deposit),
             };
             assert_eq!(published.settle(None, None), Some(id));
             let report = wait_for_phase(&registry, dispatch, CustodyPhase::Failed);

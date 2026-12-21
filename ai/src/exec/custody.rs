@@ -101,6 +101,13 @@
 //!   serialized through entry state with lock order `registry map ->
 //!   entry state -> quarantine`; stale publication never overwrites a
 //!   barrier-releasing report.
+//! - Deposit capabilities are single-consumption handles. A claim is
+//!   authorized only from `Active` (running/cleaning) or
+//!   `AwaitingDeposit` (failed/abandoned); repeated or invalid claims
+//!   never reset, overwrite or release existing ownership. Missing-entry
+//!   and duplicate retentions are paired with visible charged entries so
+//!   admission and shutdown fail closed; valid reservation paths remain
+//!   bounded by capacity.
 //! - No cleanup, blocking I/O, waits, signals or external callbacks run
 //!   under registry locks.
 //! - Terminal reports are retained until the holder acknowledges them;
@@ -451,6 +458,23 @@ enum TerminalOperation {
     DisposeAbandoned,
 }
 
+#[derive(Debug, Clone)]
+enum DepositClaimRejection {
+    MissingEntry,
+    EntryMismatch,
+    InvalidOwner(ResourceState),
+}
+
+#[derive(Clone, Copy)]
+enum RetentionKind {
+    /// A terminal hook failed for an entry that should still be registered.
+    TerminalFailure,
+    /// A late deposit arrived after its entry was removed as empty/evicted.
+    MissingDeposit,
+    /// A repeated/concurrent deposit claim arrived for an existing owner.
+    InvalidDeposit,
+}
+
 impl TerminalOperation {
     fn name(self) -> &'static str {
         match self {
@@ -547,10 +571,10 @@ struct EntryState {
     /// pressure. Set only by [`CustodyRegistry::acknowledge`], never
     /// by producer-side completion.
     holder_observed: bool,
-    /// Number of live [`CustodyDeposit`] handles that could still deliver
-    /// a late owner. A handle alone never charges an empty reservation; it
-    /// qualifies whether a post-fork relinquished entry still has a
-    /// possible deliverer.
+    /// Number of live single-use [`CustodyDeposit`] capabilities that could
+    /// still deliver a late owner. A handle alone never charges an empty
+    /// reservation; it qualifies whether a post-fork relinquished entry
+    /// still has a possible deliverer.
     live_deposit_handles: usize,
 }
 
@@ -700,11 +724,17 @@ struct RegistryInner<B: CustodyBackend> {
     /// recording the terminal transition, and live entries are never
     /// silently lost.
     quarantine: Mutex<HashMap<CustodyId, LeaseOwner<B>>>,
-    /// Preallocated for at most one terminal residual per charged entry. The terminal
-    /// report/barrier state is already final and is never rewritten; the
-    /// actual lease is retained with the original panic diagnostic so it
-    /// is never silently freed or dropped through a destructive
-    /// destructor, and no duplicate terminal disposal is initiated.
+    /// At most one terminal residual per charged entry on valid paths.
+    /// Every retained lease is paired with a visible charged entry: a
+    /// missing-entry arrival resurrects its original entry, while an
+    /// unexpected duplicate claim gets its own charged diagnostic entry
+    /// rather than an entryless or hidden retention. Caller-contract
+    /// violations can therefore exceed the original reservation capacity,
+    /// but admission and shutdown still see every retained lease and fail
+    /// closed. The terminal report/barrier state is never rewritten; the
+    /// actual lease is retained with the original diagnostic so it is
+    /// never silently freed or dropped through a destructive destructor,
+    /// and no duplicate terminal disposal is initiated.
     terminal_retained: Mutex<Vec<TerminalRetention<B>>>,
 }
 
@@ -750,11 +780,14 @@ impl<B: CustodyBackend> RegistryInner<B> {
     /// core explicitly drops the contained lease. On panic the actual
     /// lease is retained intact (no destructor, no retry/duplicate
     /// disposal) with its original panic text; terminal report and
-    /// barrier state are not rewritten. Caller must hold no registry
-    /// lock.
+    /// barrier state are not rewritten. A missing destination is
+    /// resurrected as a charged retained entry with the shared report
+    /// identity, never as an entryless retention. Success never clears an
+    /// existing retained ownership. Caller must hold no registry lock.
     fn finish_terminal(
         &self,
         id: CustodyId,
+        shared: &EntryShared,
         lease: LeaseOwner<B>,
         operation: TerminalOperation,
     ) {
@@ -780,16 +813,17 @@ impl<B: CustodyBackend> RegistryInner<B> {
                 // can hide the report but cannot detach a charged entry.
                 let _ = catch_hook(|| drop(lease.take()));
                 let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-                let evicted = match map.entries.get(&id) {
-                    Some(shared) => {
+                let mut evicted = false;
+                if let Some(entry) = map.entries.get(&id) {
+                    if Arc::ptr_eq(&entry.state, &shared.state) {
                         let mut s = shared.lock();
-                        s.owner = ResourceState::Disposed;
-                        s.report_evicted
+                        // Never release a charge over another retained owner.
+                        if !matches!(s.owner, ResourceState::Retained { .. }) {
+                            s.owner = ResourceState::Disposed;
+                            evicted = s.report_evicted;
+                        }
                     }
-                    // Defensive only: correct entry synchronization keeps
-                    // the destination present through terminal publication.
-                    None => false,
-                };
+                }
                 if evicted {
                     map.remove(id);
                 }
@@ -798,12 +832,15 @@ impl<B: CustodyBackend> RegistryInner<B> {
             Ok(Some(reason)) => (reason.to_owned(), None),
             Err(payload) => (panic_payload_message(payload.as_ref()), Some(payload)),
         };
-        let Some(shared) = self.shared_for_entry(id) else {
-            self.push_terminal_retention(id, lease, operation.name(), reason, payload);
-            return;
-        };
-        let mut s = shared.lock();
-        self.retain_terminal(&mut s, id, lease, operation.name(), reason, payload);
+        self.retain_unexpected_owner(
+            id,
+            shared,
+            lease,
+            operation.name(),
+            reason,
+            payload,
+            RetentionKind::TerminalFailure,
+        );
     }
 
     fn retain_terminal(
@@ -831,16 +868,113 @@ impl<B: CustodyBackend> RegistryInner<B> {
         reason: String,
         payload: Option<Box<dyn std::any::Any + Send>>,
     ) {
-        self.terminal_retained
+        let mut retained = self
+            .terminal_retained
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(TerminalRetention {
-                id,
-                lease,
+            .unwrap_or_else(|e| e.into_inner());
+        debug_assert!(
+            !retained.iter().any(|r| r.id == id),
+            "one terminal retention per charged entry"
+        );
+        retained.push(TerminalRetention {
+            id,
+            lease,
+            operation,
+            panic: reason,
+            _payload: payload,
+        });
+    }
+
+    /// Retain an unexpected owner in an existing charged entry when valid,
+    /// otherwise in a new visibly charged diagnostic entry. Lock order is
+    /// map -> entry -> terminal retention; no backend hook runs here.
+    fn retain_unexpected_owner(
+        &self,
+        source_id: CustodyId,
+        source_shared: &EntryShared,
+        lease: LeaseOwner<B>,
+        operation: &'static str,
+        reason: String,
+        payload: Option<Box<dyn std::any::Any + Send>>,
+        kind: RetentionKind,
+    ) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(kind, RetentionKind::TerminalFailure)
+            && map
+                .entries
+                .get(&source_id)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.state, &source_shared.state))
+        {
+            let mut s = source_shared.lock();
+            if !matches!(s.owner, ResourceState::Retained { .. }) {
+                self.retain_terminal(&mut s, source_id, lease, operation, reason, payload);
+                return;
+            }
+        }
+        if matches!(
+            kind,
+            RetentionKind::TerminalFailure | RetentionKind::MissingDeposit
+        ) && !map.entries.contains_key(&source_id)
+        {
+            let dispatch_id = {
+                let mut s = source_shared.lock();
+                let previous_error = s.last_error.take();
+                let diagnostic = if matches!(kind, RetentionKind::TerminalFailure) {
+                    format!("custody entry missing when terminal publication failed; {reason}")
+                } else {
+                    reason.clone()
+                };
+                s.owner = ResourceState::Retained {
+                    operation,
+                    reason: reason.clone(),
+                    panicked: payload.is_some(),
+                };
+                s.phase = CustodyPhase::Failed;
+                s.control = None;
+                s.report_evicted = false;
+                s.abandon_requested = false;
+                s.holder_observed = false;
+                s.last_error = Some(merge_error(previous_error, diagnostic));
+                s.dispatch_id
+            };
+            map.entries.insert(source_id, source_shared.clone());
+            if !map.by_dispatch.contains_key(&dispatch_id) {
+                map.by_dispatch.insert(dispatch_id, source_id);
+            }
+            self.push_terminal_retention(source_id, lease, operation, reason, payload);
+            return;
+        }
+        let (execution_id, dispatch_id, leader_exit_known, live_members) = {
+            let s = source_shared.lock();
+            (
+                s.execution_id,
+                s.dispatch_id,
+                s.leader_exit_known,
+                s.live_members,
+            )
+        };
+        let synthetic_id = CustodyId(self.next_id.fetch_add(1, Ordering::SeqCst));
+        let synthetic = EntryShared::new(execution_id, dispatch_id, ExecControl::new());
+        {
+            let mut s = synthetic.lock();
+            s.owner = ResourceState::Retained {
                 operation,
-                panic: reason,
-                _payload: payload,
-            });
+                reason: reason.clone(),
+                panicked: payload.is_some(),
+            };
+            s.phase = CustodyPhase::Failed;
+            s.control = None;
+            s.leader_exit_known = leader_exit_known;
+            s.live_members = live_members;
+            s.last_error = Some(format!(
+                "unexpected retained ownership for custody {source_id:?}: {reason}"
+            ));
+        }
+        map.entries.insert(synthetic_id, synthetic);
+        if !map.by_dispatch.contains_key(&dispatch_id) {
+            map.by_dispatch.insert(dispatch_id, synthetic_id);
+        }
+        self.push_terminal_retention(synthetic_id, lease, operation, reason, payload);
     }
 
     /// Dispose of a lease removed after its entry already recorded a
@@ -850,6 +984,7 @@ impl<B: CustodyBackend> RegistryInner<B> {
     fn dispose_after_terminal(
         &self,
         id: CustodyId,
+        shared: &EntryShared,
         lease: LeaseOwner<B>,
         phase: CustodyPhase,
     ) {
@@ -858,7 +993,7 @@ impl<B: CustodyBackend> RegistryInner<B> {
             CustodyPhase::Reclaimed => TerminalOperation::ReleaseReclaimed,
             _ => TerminalOperation::DisposeAbandoned,
         };
-        self.finish_terminal(id, lease, operation);
+        self.finish_terminal(id, shared, lease, operation);
     }
 
     /// Insert the actual lease into quarantine, then publish the terminal
@@ -908,7 +1043,7 @@ impl<B: CustodyBackend> RegistryInner<B> {
             }
         };
         if let Some(lease) = lease_to_dispose {
-            self.dispose_after_terminal(id, lease, released_phase.unwrap());
+            self.dispose_after_terminal(id, shared, lease, released_phase.unwrap());
         }
     }
 }
@@ -1353,7 +1488,7 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
         };
         if let Some(lease) = lease {
             self.inner
-                .dispose_after_terminal(id, lease, CustodyPhase::Abandoned);
+                .dispose_after_terminal(id, shared, lease, CustodyPhase::Abandoned);
         }
         Some(report)
     }
@@ -1377,18 +1512,35 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
     /// backend observation. This serializes with empty rollback (same
     /// map -> entry lock order) and keeps the ownership obligation charged
     /// and visible until the actual lease reaches a terminal transition.
-    fn claim_in_flight_deposit(&self, id: CustodyId, shared: &EntryShared) -> bool {
+    /// Only an Active or AwaitingDeposit owner authorizes a transfer; every
+    /// other owner state rejects a repeated or invalid claim without
+    /// mutating the existing ownership.
+    fn claim_in_flight_deposit(
+        &self,
+        id: CustodyId,
+        shared: &EntryShared,
+    ) -> Result<(), DepositClaimRejection> {
         let map = self.map_lock();
-        let present = map
-            .entries
-            .get(&id)
-            .is_some_and(|entry| Arc::ptr_eq(&entry.state, &shared.state));
-        if !present {
-            return false;
+        let Some(entry) = map.entries.get(&id) else {
+            return Err(DepositClaimRejection::MissingEntry);
+        };
+        if !Arc::ptr_eq(&entry.state, &shared.state) {
+            return Err(DepositClaimRejection::EntryMismatch);
         }
         let mut s = shared.lock();
-        s.owner = ResourceState::Depositing;
-        true
+        let authorized = match (&s.owner, s.phase) {
+            (ResourceState::Active, CustodyPhase::Running | CustodyPhase::Cleaning) => true,
+            (ResourceState::AwaitingDeposit, CustodyPhase::Failed | CustodyPhase::Abandoned) => {
+                true
+            }
+            _ => false,
+        };
+        if authorized {
+            s.owner = ResourceState::Depositing;
+            Ok(())
+        } else {
+            Err(DepositClaimRejection::InvalidOwner(s.owner.clone()))
+        }
     }
 
     /// Explicit terminal transition from the post-fork deposit guard
@@ -1397,18 +1549,34 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
     /// actual lease stays in core ownership.
     fn finish_unwound(&self, id: CustodyId, shared: &EntryShared, lease: B::Lease) {
         let mut lease = LeaseOwner::new(lease);
-        if !self.claim_in_flight_deposit(id, shared) {
-            // Defensive only: the deposit claim and rollback share the map
-            // lock, so a reachable late deposit must still have its entry.
-            // Retain the sole actual owner with a diagnostic rather than
-            // panicking or forgetting it.
-            self.inner.push_terminal_retention(
-                id,
-                lease,
-                "late_deposit_unclaimed",
-                "custody entry missing when deposit arrived; actual lease retained".to_string(),
-                None,
-            );
+        if let Err(rejection) = self.claim_in_flight_deposit(id, shared) {
+            let disarm_panic = self.inner.disarm_protected(&mut lease);
+            let (kind, operation, mut reason) = match rejection {
+                DepositClaimRejection::MissingEntry => (
+                    RetentionKind::MissingDeposit,
+                    "late_deposit_unclaimed",
+                    "custody entry missing when late deposit arrived after rollback or eviction; actual lease retained".to_string(),
+                ),
+                DepositClaimRejection::EntryMismatch => (
+                    RetentionKind::InvalidDeposit,
+                    "duplicate_deposit",
+                    format!(
+                        "deposit claim rejected: custody {id:?} maps to a different entry; actual lease retained"
+                    ),
+                ),
+                DepositClaimRejection::InvalidOwner(owner) => (
+                    RetentionKind::InvalidDeposit,
+                    "duplicate_deposit",
+                    format!(
+                        "deposit claim rejected: custody {id:?} owner is {owner:?}, not Active or AwaitingDeposit; actual lease retained"
+                    ),
+                ),
+            };
+            if let Some(disarm) = disarm_panic {
+                reason = format!("{reason}; {disarm}");
+            }
+            self.inner
+                .retain_unexpected_owner(id, shared, lease, operation, reason, None, kind);
             return;
         }
         let observation = match catch_hook(|| self.inner.backend.observe(lease.get())) {
@@ -1452,11 +1620,8 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
                         }
                     }
                 }
-                self.inner.finish_terminal(
-                    id,
-                    lease,
-                    TerminalOperation::ReleaseReclaimed,
-                );
+                self.inner
+                    .finish_terminal(id, shared, lease, TerminalOperation::ReleaseReclaimed);
             }
             BackendObservedState::OwnershipLost => {
                 let leader_exit_known = observation.leader_exit_known;
@@ -1503,6 +1668,7 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
                     }
                     self.inner.finish_terminal(
                         id,
+                        shared,
                         lease,
                         TerminalOperation::ReleaseOwnershipLost,
                     );
@@ -1730,6 +1896,7 @@ impl<B: CustodyBackend> CustodyReservation<B> {
                 );
                 self.registry.inner.finish_terminal(
                     self.id,
+                    &self.shared,
                     lease,
                     TerminalOperation::ReleaseReclaimed,
                 );
@@ -1777,6 +1944,7 @@ impl<B: CustodyBackend> CustodyReservation<B> {
                     );
                     self.registry.inner.finish_terminal(
                         self.id,
+                        &self.shared,
                         lease,
                         TerminalOperation::ReleaseOwnershipLost,
                     );
@@ -1903,7 +2071,7 @@ impl<B: CustodyBackend> CustodyReservation<B> {
         if let Some(phase) = released_phase {
             self.registry
                 .inner
-                .dispose_after_terminal(self.id, lease, phase);
+                .dispose_after_terminal(self.id, &self.shared, lease, phase);
             return Some(self.id);
         }
         {
@@ -1936,6 +2104,7 @@ impl<B: CustodyBackend> CustodyReservation<B> {
         if let Some(lease) = lease_to_dispose {
             self.registry.inner.dispose_after_terminal(
                 self.id,
+                &self.shared,
                 lease,
                 released_phase.unwrap(),
             );
@@ -1978,10 +2147,19 @@ impl<B: CustodyBackend> Drop for CustodyReservation<B> {
     }
 }
 
-/// Inert-on-Drop deposit guard carried by a post-fork owned lease.
-/// If the owner unwinds before explicit settlement, the lease is
-/// preserved in registry quarantine and the entry becomes a queryable
-/// failure instead of running a hidden second cleanup attempt.
+/// Single-consumption deposit authority carried by a post-fork owned lease
+/// or an emergency ownership link. If the owner unwinds before explicit
+/// settlement, the lease is preserved in registry quarantine and the entry
+/// becomes a queryable failure instead of running a hidden second cleanup
+/// attempt. Cloning creates another independently consumable emergency
+/// capability; repeated or concurrent claims are rejected by ownership state
+/// rather than overwriting an existing owner.
+///
+/// Drop acquires the registry map lock and then the entry lock. A deposit
+/// handle must never be dropped while the same thread holds the registry map
+/// or entry lock; production transfers and emergency links drop handles
+/// outside every registry lock (consuming `on_owned_drop` drops its authority
+/// only after the transfer returns and has released all locks).
 pub(crate) struct CustodyDeposit<B: CustodyBackend> {
     registry: CustodyRegistry<B>,
     id: CustodyId,
@@ -2011,7 +2189,7 @@ impl<B: CustodyBackend> CustodyDeposit<B> {
         self.id
     }
 
-    pub(crate) fn on_owned_drop(&self, lease: B::Lease) {
+    pub(crate) fn on_owned_drop(self, lease: B::Lease) {
         self.registry.finish_unwound(self.id, &self.shared, lease);
     }
 }
@@ -2129,7 +2307,7 @@ fn reclaimer_main<B: CustodyBackend>(
                     }
                 };
                 if let Some(lease) = lease_to_dispose {
-                    core.dispose_after_terminal(id, lease, released_phase.unwrap());
+                    core.dispose_after_terminal(id, &shared, lease, released_phase.unwrap());
                 }
                 continue 'run;
             }
@@ -2148,10 +2326,12 @@ fn reclaimer_main<B: CustodyBackend>(
                     let PendingLease {
                         id,
                         lease: owned,
+                        shared,
                         ..
                     } = lease;
                     core.finish_terminal(
                         id,
+                        &shared,
                         owned.into_owner(),
                         TerminalOperation::ReleaseReclaimed,
                     );
@@ -2160,10 +2340,12 @@ fn reclaimer_main<B: CustodyBackend>(
                     let PendingLease {
                         id,
                         lease: owned,
+                        shared,
                         ..
                     } = lease;
                     core.finish_terminal(
                         id,
+                        &shared,
                         owned.into_owner(),
                         TerminalOperation::ReleaseOwnershipLost,
                     );
@@ -2449,6 +2631,7 @@ fn reclaim_attempt<B: CustodyBackend>(
 /// set. Ownership loss transitions without any further attempt against
 /// that identity. Disposal occurs only after the transition is recorded.
 fn reclaim_abandon<B: CustodyBackend>(core: &RegistryInner<B>, mut lease: PendingLease<B>) {
+    let shared = lease.shared.clone();
     let initial = match catch_hook(|| core.backend.observe(lease.lease.owner_mut().get())) {
         Ok(initial) => initial,
         Err(panic) => {
@@ -2474,6 +2657,7 @@ fn reclaim_abandon<B: CustodyBackend>(core: &RegistryInner<B>, mut lease: Pendin
             }
             core.finish_terminal(
                 lease.id,
+                &shared,
                 lease.lease.into_owner(),
                 TerminalOperation::DisposeAbandoned,
             );
@@ -2494,6 +2678,7 @@ fn reclaim_abandon<B: CustodyBackend>(core: &RegistryInner<B>, mut lease: Pendin
         }
         core.finish_terminal(
             lease.id,
+            &shared,
             lease.lease.into_owner(),
             TerminalOperation::ReleaseReclaimed,
         );
@@ -2518,6 +2703,7 @@ fn reclaim_abandon<B: CustodyBackend>(core: &RegistryInner<B>, mut lease: Pendin
         }
         core.finish_terminal(
             lease.id,
+            &shared,
             lease.lease.into_owner(),
             TerminalOperation::DisposeAbandoned,
         );
@@ -2534,6 +2720,7 @@ fn reclaim_abandon<B: CustodyBackend>(core: &RegistryInner<B>, mut lease: Pendin
                 // fact. Release through the protected terminal path.
                 core.finish_terminal(
                     lease.id,
+                    &shared,
                     lease.lease.into_owner(),
                     TerminalOperation::ReleaseReclaimed,
                 );
@@ -2556,6 +2743,7 @@ fn reclaim_abandon<B: CustodyBackend>(core: &RegistryInner<B>, mut lease: Pendin
             }
             core.finish_terminal(
                 lease.id,
+                &shared,
                 lease.lease.into_owner(),
                 TerminalOperation::DisposeAbandoned,
             );
@@ -2588,12 +2776,14 @@ fn reclaim_abandon<B: CustodyBackend>(core: &RegistryInner<B>, mut lease: Pendin
     if reaped {
         core.finish_terminal(
             lease.id,
+            &shared,
             lease.lease.into_owner(),
             TerminalOperation::ReleaseReclaimed,
         );
     } else {
         core.finish_terminal(
             lease.id,
+            &shared,
             lease.lease.into_owner(),
             TerminalOperation::DisposeAbandoned,
         );
@@ -4921,20 +5111,47 @@ mod tests {
         let backend = FakeBackend::new();
         let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
 
-        // A terminal hook panic with a missing entry must retain the sole
-        // actual lease with its original diagnostic instead of panicking
-        // through a map index or dropping the LeaseOwner.
+        // A terminal hook panic with a missing entry must resurrect a
+        // charged, attributable entry with the original diagnostic instead
+        // of panicking through a map index or dropping the LeaseOwner.
+        let reservation = reserve(&registry, 1);
+        let missing = reservation.id();
+        let missing_shared = reservation.shared.clone();
+        reservation.cancel_no_spawn();
+        assert!(registry.status(missing).is_none());
         let lease = backend.new_reclaimed_lease(None);
         let lease_id = lease.id();
         backend.panic_release_reclaimed(lease_id, 1);
-        let missing = CustodyId(999);
         registry.inner.finish_terminal(
             missing,
+            &missing_shared,
             LeaseOwner::new(lease),
             TerminalOperation::ReleaseReclaimed,
         );
         assert_eq!(backend.drops(), 0);
         assert_eq!(backend.undisarmed_drops(), 0);
+        let rows = registry.resources();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let row = &rows[0];
+        assert_eq!(row.report.custody_id, missing);
+        assert!(row.charged, "{row:?}");
+        assert!(
+            matches!(
+                &row.owner,
+                ResourceState::Retained {
+                    operation: "release_reclaimed",
+                    reason,
+                    panicked: true,
+                } if reason.contains("release_reclaimed panicked")
+            ),
+            "{row:?}"
+        );
+        let diagnostic = row.report.last_error.as_deref().unwrap_or("");
+        assert!(diagnostic.contains("entry missing"), "{diagnostic}");
+        assert!(
+            diagnostic.contains("release_reclaimed panicked"),
+            "{diagnostic}"
+        );
         let retained = registry.inner.terminal_retained.lock().unwrap();
         assert_eq!(retained.len(), 1);
         assert_eq!(retained[0].id, missing);
@@ -4942,9 +5159,10 @@ mod tests {
         assert!(retained[0].panic.contains("release_reclaimed panicked"));
         drop(retained);
 
-        // A late deposit whose entry was already removed is defensively
-        // retained with a diagnostic rather than panicking or forgetting it.
-        let reservation = reserve(&registry, 1);
+        // A late deposit whose entry was already removed is resurrected as
+        // a separately charged diagnostic entry rather than panicking or
+        // forgetting the actual lease.
+        let reservation = reserve(&registry, 2);
         let id = reservation.id();
         let deposit = reservation.deposit_handle();
         reservation.cancel_no_spawn();
@@ -4955,11 +5173,602 @@ mod tests {
         assert_eq!(backend.disposed_abandoned(), Vec::<u64>::new());
         assert_eq!(backend.drops(), 0);
         assert_eq!(backend.undisarmed_drops(), 0);
+        let rows = registry.resources();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let late_row = rows
+            .iter()
+            .find(|r| r.report.custody_id == id)
+            .expect("late deposit entry");
+        assert!(late_row.charged, "{late_row:?}");
+        let diagnostic = late_row.report.last_error.as_deref().unwrap_or("");
+        assert!(diagnostic.contains("entry missing"), "{diagnostic}");
+        assert!(diagnostic.contains("retained"), "{diagnostic}");
         let retained = registry.inner.terminal_retained.lock().unwrap();
         assert_eq!(retained.len(), 2);
-        assert_eq!(retained[1].id, id);
-        assert_eq!(retained[1].operation, "late_deposit_unclaimed");
-        assert_eq!(retained[1].lease.get().id(), late_id);
-        assert!(retained[1].panic.contains("entry missing"));
+        let late_retention = retained
+            .iter()
+            .find(|r| r.id == id)
+            .expect("late retention");
+        assert_eq!(late_retention.operation, "late_deposit_unclaimed");
+        assert_eq!(late_retention.lease.get().id(), late_id);
+        assert!(late_retention.panic.contains("entry missing"));
+        drop(retained);
+        assert!(matches!(
+            registry.shutdown(Duration::ZERO),
+            ShutdownOutcome::Outstanding(ref rows)
+                if rows.len() == 2
+                    && rows.iter().any(|r| r.custody_id == missing)
+                    && rows.iter().any(|r| r.custody_id == id)
+        ));
+    }
+
+    #[test]
+    fn b4_repeated_late_deposits_after_empty_rollback_are_visible_and_fail_closed() {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 1);
+        let mut late_owners = Vec::new();
+        for dispatch in 1..=5u64 {
+            let reservation = match registry.reserve(
+                DispatchId(dispatch),
+                ExecutionId(dispatch),
+                ExecControl::new(),
+            ) {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    assert!(error.contains("capacity"), "{error}");
+                    break;
+                }
+            };
+            let id = reservation.id();
+            let deposit = reservation.deposit_handle();
+            reservation.cancel_no_spawn();
+            let lease = backend.new_residual_lease();
+            let lease_id = lease.id();
+            deposit.on_owned_drop(lease);
+            late_owners.push((id, lease_id));
+        }
+        assert_eq!(
+            late_owners.len(),
+            1,
+            "capacity-one registry admitted {} repeated late deposits; resources={:?}, terminal_retained={}",
+            late_owners.len(),
+            registry.resources(),
+            terminal_retained_len(&registry)
+        );
+        let (id, lease_id) = late_owners[0];
+        let rows = registry.resources();
+        assert_eq!(
+            rows.len(),
+            1,
+            "late owner must have a visible charged entry: {rows:?}"
+        );
+        let row = &rows[0];
+        assert_eq!(row.report.custody_id, id);
+        assert_eq!(row.report.dispatch_id, DispatchId(1));
+        assert_eq!(row.report.execution_id, ExecutionId(1));
+        assert!(row.charged, "{row:?}");
+        assert!(
+            matches!(row.owner, ResourceState::Retained { .. }),
+            "{row:?}"
+        );
+        let diagnostic = row.report.last_error.as_deref().unwrap_or("");
+        assert!(diagnostic.contains("entry missing"), "{diagnostic}");
+        assert!(diagnostic.contains("retained"), "{diagnostic}");
+        assert!(
+            registry.status(id).is_some(),
+            "diagnostic report must remain visible"
+        );
+        assert!(matches!(
+            registry.shutdown(Duration::ZERO),
+            ShutdownOutcome::Outstanding(ref rows)
+                if rows.len() == 1
+                    && rows[0].custody_id == id
+                    && rows[0].last_error.as_deref().is_some_and(|e| e.contains("entry missing"))
+        ));
+        assert_eq!(terminal_retained_len(&registry), 1);
+        {
+            let retained = registry.inner.terminal_retained.lock().unwrap();
+            assert_eq!(retained[0].id, id);
+            assert_eq!(retained[0].operation, "late_deposit_unclaimed");
+            assert_eq!(retained[0].lease.get().id(), lease_id);
+            assert!(retained[0].panic.contains("entry missing"));
+        }
+        assert!(quarantine_lease_ids(&registry).is_empty());
+        assert_eq!(backend.observe_calls(), 0);
+        assert_eq!(backend.release_reclaimed_calls(), 0);
+        assert_eq!(backend.dispose_calls(), 0);
+        assert_eq!(backend.drops(), 0);
+        assert_eq!(backend.undisarmed_drops(), 0);
+    }
+
+    #[test]
+    fn b5_duplicate_residual_deposit_preserves_quarantine() {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 1);
+        let reservation = reserve(&registry, 1);
+        let id = reservation.id();
+        let first = reservation.deposit_handle();
+        let duplicate = first.clone();
+        let lease_a = backend.new_residual_lease();
+        let lease_a_id = lease_a.id();
+        first.on_owned_drop(lease_a);
+        let failed = registry.status(id).expect("quarantined report");
+        assert_eq!(failed.phase, CustodyPhase::Failed, "{failed:?}");
+        assert_eq!(quarantine_lease_ids(&registry), vec![lease_a_id]);
+        let first_row = registry
+            .resources()
+            .into_iter()
+            .find(|r| r.report.custody_id == id)
+            .expect("quarantined row");
+        assert!(first_row.charged);
+        assert_eq!(first_row.owner, ResourceState::Quarantined);
+
+        let lease_b = backend.new_residual_lease();
+        let lease_b_id = lease_b.id();
+        duplicate.on_owned_drop(lease_b);
+        let rows = registry.resources();
+        assert_eq!(
+            rows.len(),
+            2,
+            "duplicate ownership must be separately charged and visible: {rows:?}"
+        );
+        let original = rows
+            .iter()
+            .find(|r| r.report.custody_id == id)
+            .expect("original row");
+        assert!(original.charged, "{original:?}");
+        assert_eq!(original.owner, ResourceState::Quarantined);
+        assert_eq!(quarantine_lease_ids(&registry), vec![lease_a_id]);
+        let rejected = rows
+            .iter()
+            .find(|r| r.report.custody_id != id)
+            .expect("rejected duplicate row");
+        assert!(rejected.charged, "{rejected:?}");
+        assert_eq!(rejected.report.dispatch_id, DispatchId(1));
+        assert_eq!(rejected.report.execution_id, ExecutionId(1));
+        assert_eq!(rejected.report.phase, CustodyPhase::Failed);
+        assert!(
+            matches!(
+                &rejected.owner,
+                ResourceState::Retained { operation: "duplicate_deposit", reason, .. }
+                    if reason.contains(&format!("{id:?}"))
+            ),
+            "{rejected:?}"
+        );
+        let diagnostic = rejected.report.last_error.as_deref().unwrap_or("");
+        assert!(diagnostic.contains("unexpected"), "{diagnostic}");
+        assert!(diagnostic.contains("retained"), "{diagnostic}");
+        assert_eq!(terminal_retained_len(&registry), 1);
+        {
+            let retained = registry.inner.terminal_retained.lock().unwrap();
+            assert_eq!(retained[0].id, rejected.report.custody_id);
+            assert_eq!(retained[0].operation, "duplicate_deposit");
+            assert_eq!(retained[0].lease.get().id(), lease_b_id);
+            assert!(retained[0].panic.contains(&format!("{id:?}")));
+        }
+        assert_eq!(backend.observe_calls(), 1, "duplicate must not be observed");
+        assert_eq!(backend.release_reclaimed_calls(), 0);
+        assert_eq!(backend.dispose_calls(), 0);
+        assert_eq!(backend.drops(), 0);
+        assert_eq!(backend.undisarmed_drops(), 0);
+        assert!(registry
+            .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+            .is_err());
+        assert!(matches!(
+            registry.shutdown(Duration::ZERO),
+            ShutdownOutcome::Outstanding(ref rows) if rows.len() == 2
+        ));
+
+        let abandoned = registry.abandon(id).expect("recorded abandonment");
+        assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+        assert!(abandoned.resources_not_reclaimed);
+        assert_eq!(backend.disposed_abandoned(), vec![lease_a_id]);
+        assert_eq!(backend.dispose_calls(), 1);
+        assert_eq!(backend.drops(), 1);
+        assert_eq!(backend.undisarmed_drops(), 0);
+        assert_eq!(quarantine_lease_ids(&registry), Vec::<u64>::new());
+        assert_eq!(terminal_retained_len(&registry), 1);
+        let rows = registry.resources();
+        assert!(
+            !rows
+                .iter()
+                .find(|r| r.report.custody_id == id)
+                .expect("abandoned original")
+                .charged
+        );
+        let retained_row = rows
+            .iter()
+            .find(|r| r.report.custody_id == rejected.report.custody_id)
+            .expect("retained duplicate still visible");
+        assert!(retained_row.charged, "{retained_row:?}");
+        assert!(matches!(
+            registry.shutdown(Duration::MAX),
+            ShutdownOutcome::Outstanding(ref rows)
+                if rows.len() == 1
+                    && rows[0].custody_id == rejected.report.custody_id
+        ));
+    }
+
+    #[test]
+    fn b5_duplicate_successful_deposit_preserves_retained_owner() {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 1);
+        let lease_a = backend.new_reclaimed_lease(None);
+        let lease_a_id = lease_a.id();
+        backend.panic_release_reclaimed(lease_a_id, usize::MAX);
+        let reservation = reserve(&registry, 1);
+        let id = reservation.id();
+        let first = reservation.deposit_handle();
+        let duplicate = first.clone();
+        first.on_owned_drop(lease_a);
+        let original = registry
+            .resources()
+            .into_iter()
+            .find(|r| r.report.custody_id == id)
+            .expect("retained original owner");
+        assert!(original.charged);
+        assert!(
+            matches!(
+                &original.owner,
+                ResourceState::Retained {
+                    operation: "release_reclaimed",
+                    reason,
+                    panicked: true,
+                } if reason.contains("release_reclaimed panicked")
+            ),
+            "{original:?}"
+        );
+        assert_eq!(backend.release_reclaimed_calls(), 1);
+        assert_eq!(terminal_retained_len(&registry), 1);
+        drop(reservation);
+
+        let lease_b = backend.new_reclaimed_lease(None);
+        let lease_b_id = lease_b.id();
+        duplicate.on_owned_drop(lease_b);
+        let rows = registry.resources();
+        assert_eq!(
+            rows.len(),
+            2,
+            "duplicate successful deposit must not release the retained charge: {rows:?}"
+        );
+        let original = rows
+            .iter()
+            .find(|r| r.report.custody_id == id)
+            .expect("original retained row");
+        assert!(original.charged, "{original:?}");
+        assert_eq!(original.report.phase, CustodyPhase::Reclaimed);
+        assert!(matches!(
+            &original.owner,
+            ResourceState::Retained {
+                operation: "release_reclaimed",
+                reason,
+                panicked: true,
+            } if reason.contains("release_reclaimed panicked")
+        ));
+        let rejected = rows
+            .iter()
+            .find(|r| r.report.custody_id != id)
+            .expect("rejected duplicate row");
+        assert!(rejected.charged, "{rejected:?}");
+        assert_eq!(rejected.report.phase, CustodyPhase::Failed);
+        assert!(
+            matches!(
+                &rejected.owner,
+                ResourceState::Retained { operation: "duplicate_deposit", reason, .. }
+                    if reason.contains(&format!("{id:?}"))
+            ),
+            "{rejected:?}"
+        );
+        assert_eq!(
+            backend.release_reclaimed_calls(),
+            1,
+            "duplicate must not run a terminal release hook"
+        );
+        assert_eq!(backend.observe_calls(), 1);
+        assert!(backend.released_reclaimed().is_empty());
+        assert_eq!(backend.dispose_calls(), 0);
+        assert_eq!(backend.drops(), 0);
+        assert_eq!(backend.undisarmed_drops(), 0);
+        assert_eq!(terminal_retained_len(&registry), 2);
+        {
+            let retained = registry.inner.terminal_retained.lock().unwrap();
+            let original_retention = retained
+                .iter()
+                .find(|r| r.id == id)
+                .expect("original retention preserved");
+            assert_eq!(original_retention.lease.get().id(), lease_a_id);
+            assert!(original_retention
+                .panic
+                .contains("release_reclaimed panicked"));
+            let rejected_retention = retained
+                .iter()
+                .find(|r| r.id == rejected.report.custody_id)
+                .expect("rejected retention visible");
+            assert_eq!(rejected_retention.operation, "duplicate_deposit");
+            assert_eq!(rejected_retention.lease.get().id(), lease_b_id);
+        }
+        assert!(registry
+            .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+            .is_err());
+        assert!(matches!(
+            registry.shutdown(Duration::ZERO),
+            ShutdownOutcome::Outstanding(ref rows)
+                if rows.len() == 2
+                    && rows.iter().any(|r| r.custody_id == id)
+                    && rows.iter().any(|r| r.custody_id == rejected.report.custody_id)
+        ));
+    }
+
+    #[test]
+    fn b5_concurrent_duplicate_deposit_preserves_in_flight_owner() {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 1);
+        let reservation = reserve(&registry, 1);
+        let id = reservation.id();
+        let first = reservation.deposit_handle();
+        let duplicate = first.clone();
+        let lease_a = backend.new_residual_lease();
+        let lease_a_id = lease_a.id();
+        let gate = backend.gate_observe(lease_a_id);
+        let worker = std::thread::spawn(move || first.on_owned_drop(lease_a));
+        assert!(gate.wait_entered(Duration::from_secs(2)));
+        let in_flight = registry
+            .resources()
+            .into_iter()
+            .find(|r| r.report.custody_id == id)
+            .expect("in-flight row");
+        assert!(in_flight.charged);
+        assert_eq!(in_flight.owner, ResourceState::Depositing);
+
+        let lease_b = backend.new_reclaimed_lease(None);
+        let lease_b_id = lease_b.id();
+        duplicate.on_owned_drop(lease_b);
+        let rows = registry.resources();
+        assert_eq!(
+            rows.len(),
+            2,
+            "duplicate claim must not reset or hide the in-flight owner: {rows:?}"
+        );
+        let original = rows
+            .iter()
+            .find(|r| r.report.custody_id == id)
+            .expect("in-flight original");
+        assert!(original.charged, "{original:?}");
+        assert_eq!(original.owner, ResourceState::Depositing);
+        let rejected = rows
+            .iter()
+            .find(|r| r.report.custody_id != id)
+            .expect("rejected duplicate row");
+        assert!(rejected.charged, "{rejected:?}");
+        assert_eq!(rejected.report.phase, CustodyPhase::Failed);
+        assert!(
+            matches!(
+                &rejected.owner,
+                ResourceState::Retained { operation: "duplicate_deposit", reason, .. }
+                    if reason.contains(&format!("{id:?}"))
+            ),
+            "{rejected:?}"
+        );
+        assert_eq!(backend.observe_calls(), 1);
+        assert_eq!(backend.release_reclaimed_calls(), 0);
+        assert!(backend.released_reclaimed().is_empty());
+        assert_eq!(backend.drops(), 0);
+        assert_eq!(backend.undisarmed_drops(), 0);
+        assert!(quarantine_lease_ids(&registry).is_empty());
+        assert_eq!(terminal_retained_len(&registry), 1);
+        {
+            let retained = registry.inner.terminal_retained.lock().unwrap();
+            assert_eq!(retained[0].id, rejected.report.custody_id);
+            assert_eq!(retained[0].operation, "duplicate_deposit");
+            assert_eq!(retained[0].lease.get().id(), lease_b_id);
+        }
+        assert!(registry
+            .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+            .is_err());
+        assert!(matches!(
+            registry.shutdown(Duration::ZERO),
+            ShutdownOutcome::Outstanding(ref rows) if rows.len() == 2
+        ));
+
+        gate.release();
+        worker.join().expect("in-flight deposit worker");
+        let rows = registry.resources();
+        let original = rows
+            .iter()
+            .find(|r| r.report.custody_id == id)
+            .expect("original after publication");
+        assert!(original.charged, "{original:?}");
+        assert_eq!(original.owner, ResourceState::Quarantined);
+        assert_eq!(quarantine_lease_ids(&registry), vec![lease_a_id]);
+        let rejected = rows
+            .iter()
+            .find(|r| r.report.custody_id != id)
+            .expect("rejected duplicate after publication");
+        assert!(rejected.charged, "{rejected:?}");
+        assert_eq!(terminal_retained_len(&registry), 1);
+        assert_eq!(
+            backend.observe_calls(),
+            1,
+            "only the authorized lease is observed"
+        );
+        assert_eq!(backend.release_reclaimed_calls(), 0);
+        assert_eq!(backend.drops(), 0);
+
+        let abandoned = registry.abandon(id).expect("abandon original");
+        assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+        assert_eq!(backend.disposed_abandoned(), vec![lease_a_id]);
+        assert_eq!(backend.dispose_calls(), 1);
+        assert_eq!(backend.drops(), 1);
+        assert_eq!(backend.undisarmed_drops(), 0);
+        assert_eq!(quarantine_lease_ids(&registry), Vec::<u64>::new());
+        assert_eq!(terminal_retained_len(&registry), 1);
+        assert!(matches!(
+            registry.shutdown(Duration::MAX),
+            ShutdownOutcome::Outstanding(ref rows)
+                if rows.len() == 1
+                    && rows[0].custody_id == rejected.report.custody_id
+        ));
+    }
+
+    #[test]
+    fn b5_repeated_missing_entry_deposit_gets_separate_charged_retention() {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 1);
+        let reservation = reserve(&registry, 1);
+        let id = reservation.id();
+        let first = reservation.deposit_handle();
+        let duplicate = first.clone();
+        reservation.cancel_no_spawn();
+        let lease_a = backend.new_residual_lease();
+        let lease_a_id = lease_a.id();
+        first.on_owned_drop(lease_a);
+        let restored = registry
+            .resources()
+            .into_iter()
+            .find(|r| r.report.custody_id == id)
+            .expect("missing entry resurrected");
+        assert!(restored.charged, "{restored:?}");
+        assert!(
+            matches!(
+                &restored.owner,
+                ResourceState::Retained {
+                    operation: "late_deposit_unclaimed",
+                    ..
+                }
+            ),
+            "{restored:?}"
+        );
+
+        let lease_b = backend.new_residual_lease();
+        let lease_b_id = lease_b.id();
+        duplicate.on_owned_drop(lease_b);
+        let rows = registry.resources();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let restored = rows
+            .iter()
+            .find(|r| r.report.custody_id == id)
+            .expect("restored original");
+        assert!(restored.charged, "{restored:?}");
+        assert!(
+            matches!(
+                &restored.owner,
+                ResourceState::Retained {
+                    operation: "late_deposit_unclaimed",
+                    ..
+                }
+            ),
+            "{restored:?}"
+        );
+        let rejected = rows
+            .iter()
+            .find(|r| r.report.custody_id != id)
+            .expect("rejected repeated deposit");
+        assert!(rejected.charged, "{rejected:?}");
+        assert!(
+            matches!(
+                &rejected.owner,
+                ResourceState::Retained { operation: "duplicate_deposit", reason, .. }
+                    if reason.contains(&format!("{id:?}"))
+            ),
+            "{rejected:?}"
+        );
+        assert_eq!(backend.observe_calls(), 0);
+        assert_eq!(backend.release_reclaimed_calls(), 0);
+        assert_eq!(backend.dispose_calls(), 0);
+        assert_eq!(backend.drops(), 0);
+        assert_eq!(backend.undisarmed_drops(), 0);
+        assert!(quarantine_lease_ids(&registry).is_empty());
+        assert_eq!(terminal_retained_len(&registry), 2);
+        {
+            let retained = registry.inner.terminal_retained.lock().unwrap();
+            let first_retention = retained
+                .iter()
+                .find(|r| r.id == id)
+                .expect("restored retention");
+            assert_eq!(first_retention.operation, "late_deposit_unclaimed");
+            assert_eq!(first_retention.lease.get().id(), lease_a_id);
+            let duplicate_retention = retained
+                .iter()
+                .find(|r| r.id == rejected.report.custody_id)
+                .expect("duplicate retention");
+            assert_eq!(duplicate_retention.operation, "duplicate_deposit");
+            assert_eq!(duplicate_retention.lease.get().id(), lease_b_id);
+        }
+        assert!(registry
+            .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+            .is_err());
+        assert!(matches!(
+            registry.shutdown(Duration::ZERO),
+            ShutdownOutcome::Outstanding(ref rows) if rows.len() == 2
+        ));
+    }
+
+    #[test]
+    fn b5_duplicate_after_completed_transfer_is_charged_and_visible() {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 1);
+        let reservation = reserve(&registry, 1);
+        let id = reservation.id();
+        let first = reservation.deposit_handle();
+        let duplicate = first.clone();
+        let lease_a = backend.new_reclaimed_lease(None);
+        let lease_a_id = lease_a.id();
+        first.on_owned_drop(lease_a);
+        let completed = registry
+            .resources()
+            .into_iter()
+            .find(|r| r.report.custody_id == id)
+            .expect("completed original");
+        assert!(!completed.charged, "{completed:?}");
+        assert_eq!(completed.owner, ResourceState::Disposed);
+        assert_eq!(backend.released_reclaimed(), vec![lease_a_id]);
+        drop(reservation);
+
+        let lease_b = backend.new_reclaimed_lease(None);
+        let lease_b_id = lease_b.id();
+        duplicate.on_owned_drop(lease_b);
+        let rows = registry.resources();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let original = rows
+            .iter()
+            .find(|r| r.report.custody_id == id)
+            .expect("original completed row");
+        assert!(!original.charged, "{original:?}");
+        assert_eq!(original.owner, ResourceState::Disposed);
+        let rejected = rows
+            .iter()
+            .find(|r| r.report.custody_id != id)
+            .expect("rejected invalid deposit");
+        assert!(rejected.charged, "{rejected:?}");
+        assert_eq!(rejected.report.phase, CustodyPhase::Failed);
+        assert!(
+            matches!(
+                &rejected.owner,
+                ResourceState::Retained { operation: "duplicate_deposit", reason, .. }
+                    if reason.contains(&format!("{id:?}"))
+            ),
+            "{rejected:?}"
+        );
+        assert_eq!(backend.observe_calls(), 1);
+        assert_eq!(backend.release_reclaimed_calls(), 1);
+        assert_eq!(backend.dispose_calls(), 0);
+        assert_eq!(backend.drops(), 1);
+        assert_eq!(backend.undisarmed_drops(), 0);
+        assert_eq!(terminal_retained_len(&registry), 1);
+        {
+            let retained = registry.inner.terminal_retained.lock().unwrap();
+            assert_eq!(retained[0].id, rejected.report.custody_id);
+            assert_eq!(retained[0].operation, "duplicate_deposit");
+            assert_eq!(retained[0].lease.get().id(), lease_b_id);
+        }
+        assert!(registry
+            .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+            .is_err());
+        assert!(matches!(
+            registry.shutdown(Duration::ZERO),
+            ShutdownOutcome::Outstanding(ref rows)
+                if rows.len() == 1
+                    && rows[0].custody_id == rejected.report.custody_id
+        ));
     }
 }
