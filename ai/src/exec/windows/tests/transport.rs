@@ -42,12 +42,44 @@ fn fake_git_root(base: &Path, name: &str) -> PathBuf {
 fn fake_pwsh_dir(base: &Path, name: &str) -> (PathBuf, PathBuf) {
     let dir = base.join(name);
     let pwsh = dir.join("pwsh.exe");
-    write_pe(&pwsh);
+    fs::create_dir_all(&dir).unwrap();
+    fs::copy(resolve_native(ShellSelection::Explicit("pwsh")).executable, &pwsh).unwrap();
     (dir, pwsh)
 }
 
 fn path_env(path: &str) -> Vec<(OsString, OsString)> {
     vec![(OsString::from("PATH"), OsString::from(path))]
+}
+
+#[test]
+fn empty_environment_has_both_terminators() {
+    assert_eq!(build_windows_environment_block(&[]).unwrap(), [0, 0]);
+}
+
+#[test]
+fn renamed_or_unversioned_pe_is_never_powershell7() {
+    let dir = crate::temp::TestDir::new("se2b3-impostor");
+    let path = dir.path().join("pwsh.exe");
+    let env = path_env(dir.path().to_str().unwrap());
+    let req = prepared_request(
+        ResolvedShell { dialect: ExecDialect::PowerShell7, executable: path.clone() },
+        "exit 0",
+        dir.path().to_owned(),
+        env.clone(),
+    );
+    for fake in [None, Some("System32/WindowsPowerShell/v1.0/powershell.exe")] {
+        if let Some(relative) = fake {
+            fs::copy(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(relative), &path)
+                .unwrap();
+        } else {
+            write_pe(&path);
+        }
+        for selection in [ShellSelection::Auto, ShellSelection::Explicit("pwsh"),
+            ShellSelection::Explicit(path.to_str().unwrap())] {
+            assert!(resolve_windows_shell(selection, &env).is_err());
+        }
+        assert!(spec_from_prepared(&req).is_err());
+    }
 }
 
 fn env_value<'a>(env: &'a [(OsString, OsString)], name: &str) -> Option<&'a OsStr> {
@@ -797,6 +829,7 @@ fn native_git_bash_environment_isolation_credentials_and_private_variable() {
     let mut prepared_env = build_child_environment(
         &base_env(&[
             ("KEEP_ME", "visible"),
+            ("HOME", "/prepared-home"),
             ("SYNTHETIC_API_KEY", "secret-value"),
             ("BASH_ENV", script.to_str().unwrap()),
             ("ENV", script.to_str().unwrap()),
@@ -843,6 +876,14 @@ env | sort"#;
     );
     assert_eq!(result.cleanup, CleanupStatus::Complete);
     let text = &result.output.text;
+    // Git for Windows derives these entries after CreateProcessW. It
+    // preserves an explicit HOME and adds Git tools ahead of System32.
+    let value = |name: &str| text.lines().find_map(|line| line.strip_prefix(name)).unwrap();
+    assert_eq!(value("HOME="), "/prepared-home");
+    assert!(!value("MSYSTEM=").is_empty());
+    assert!(!value("EXEPATH=").is_empty());
+    let path = value("PATH=").to_ascii_lowercase();
+    assert!(path.find("/usr/bin").unwrap() < path.find("/windows/system32").unwrap());
     for expected in [
         "keep=visible",
         "added=yes",

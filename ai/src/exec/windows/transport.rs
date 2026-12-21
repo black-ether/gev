@@ -63,17 +63,20 @@ pub(crate) const GIT_BASH_RUNNER: &str = concat!(
 );
 
 /// Windows `CreateProcessW` command-line ceiling, counted in UTF-16 code
-/// units including the terminating NUL.
-pub(crate) const WINDOWS_COMMAND_LINE_MAX_UTF16: usize = 32_767;
+/// units including the terminating NUL. PowerShell's Base64 expansion
+/// leaves roughly 12k UTF-16 source units, depending on executable path.
+pub const WINDOWS_COMMAND_LINE_MAX_UTF16: usize = 32_767;
 
 /// Documented Windows `CreateProcessW` environment-block ceiling, counted in
 /// UTF-16 code units including the final double NUL. This is a conservative
 /// transport capacity distinct from the 128 KiB proposal-source ceiling.
-pub(crate) const WINDOWS_ENV_BLOCK_MAX_UTF16: usize = 32_767;
+/// Git Bash source must fit the space remaining after the prepared
+/// environment, private variable name, separator and terminators.
+pub const WINDOWS_ENV_BLOCK_MAX_UTF16: usize = 32_767;
 
 /// How the shell was selected for Windows resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ShellSelection<'a> {
+pub enum ShellSelection<'a> {
     /// No explicit selection: verified native Git Bash preferred, then
     /// PowerShell 7.
     Auto,
@@ -263,11 +266,65 @@ fn find_git_bash(env: &[(OsString, OsString)]) -> Option<PathBuf> {
     None
 }
 
+/// Check the version resource without executing a discovery probe. This
+/// rejects accidentally renamed binaries, including Windows PowerShell
+/// 5.1 (generation only). Metadata is not a proof of authenticity.
+fn verified_pwsh(path: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
+    };
+
+    if !path_has_name(path, "pwsh.exe") || !is_pe_executable(path) {
+        return false;
+    }
+    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: absolute, terminated path. The DWORD-aligned buffer lives
+    // through all queries and holds at least the advertised byte count.
+    let size = unsafe { GetFileVersionInfoSizeW(name.as_ptr(), std::ptr::null_mut()) };
+    if size == 0 {
+        return false;
+    }
+    let mut data = vec![0u32; (size as usize).div_ceil(4)];
+    if unsafe { GetFileVersionInfoW(name.as_ptr(), 0, size, data.as_mut_ptr().cast()) } == 0 {
+        return false;
+    }
+    let query = |key: &str| {
+        let key: Vec<_> = key.encode_utf16().chain([0]).collect();
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0;
+        // SAFETY: valid version block, terminated key and writable outputs.
+        let ok = unsafe {
+            VerQueryValueW(data.as_ptr().cast(), key.as_ptr(), &mut ptr, &mut len)
+        };
+        (ok != 0 && !ptr.is_null()).then_some((ptr, len as usize))
+    };
+    let Some((fixed, bytes)) = query("\\") else { return false };
+    if bytes < std::mem::size_of::<VS_FIXEDFILEINFO>() {
+        return false;
+    }
+    // SAFETY: the root query returned a full fixed version record.
+    let info = unsafe { fixed.cast::<VS_FIXEDFILEINFO>().read_unaligned() };
+    if info.dwSignature != 0xfeef04bd || info.dwProductVersionMS >> 16 != 7 {
+        return false;
+    }
+    let Some((translations, bytes)) = query(r"\VarFileInfo\Translation") else { return false };
+    if bytes < 4 {
+        return false;
+    }
+    // SAFETY: read the first language/code-page pair (two WORDs).
+    let [lang, page] = unsafe { translations.cast::<[u16; 2]>().read_unaligned() };
+    let key = format!(r"\StringFileInfo\{lang:04x}{page:04x}\ProductName");
+    let Some((product, units)) = query(&key) else { return false };
+    // SAFETY: string queries return UTF-16 code units including the NUL.
+    units == 11 && unsafe { product.cast::<[u16; 11]>().read_unaligned() }
+        .into_iter().eq("PowerShell\0".encode_utf16())
+}
+
 fn find_pwsh(env: &[(OsString, OsString)]) -> Option<PathBuf> {
     let path = env_value(env, "PATH");
     for directory in split_windows_path(path) {
         let candidate = directory.join("pwsh.exe");
-        if is_pe_executable(&candidate) {
+        if verified_pwsh(&candidate) {
             return Some(candidate);
         }
     }
@@ -354,9 +411,9 @@ fn resolve_pwsh_explicit_path(path: &Path, raw: &str) -> Result<ResolvedShell, S
             ))
         }
     }
-    if !is_pe_executable(path) {
+    if !verified_pwsh(path) {
         return Err(format!(
-            "explicit shell executable '{raw}' does not exist or is not a native executable; \
+            "explicit shell executable '{raw}' is not verified PowerShell 7; \
              refusing rather than substituting"
         ));
     }
@@ -370,7 +427,7 @@ fn resolve_pwsh_explicit_path(path: &Path, raw: &str) -> Result<ResolvedShell, S
 /// the pinned [`ResolvedShell`]. Explicit supported selections are honoured
 /// exactly or refused; automatic discovery checks verified native Git Bash
 /// first, then PowerShell 7.
-pub(crate) fn resolve_windows_shell(
+pub fn resolve_windows_shell(
     selection: ShellSelection<'_>,
     env: &[(OsString, OsString)],
 ) -> Result<ResolvedShell, String> {
@@ -459,14 +516,14 @@ pub(crate) fn resolve_windows_shell(
 /// The complete child environment produced together with a resolved Windows
 /// shell, used by the preparation layer above the executor.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PreparedShellEnv {
+pub struct PreparedShellEnv {
     pub shell: ResolvedShell,
     pub env: Vec<(OsString, OsString)>,
 }
 
 /// Build the J-1 child environment from the supplied host source and
 /// resolve the Windows shell against that prepared environment's PATH.
-pub(crate) fn prepare_shell_and_env(
+pub fn prepare_shell_and_env(
     selection: ShellSelection<'_>,
     source_env: &[(OsString, OsString)],
     credential_vars: &[OsString],
@@ -534,6 +591,9 @@ pub(crate) fn build_windows_environment_block(
         })
         .collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    if entries.is_empty() {
+        return Ok(vec![0, 0]);
+    }
     let mut block = Vec::new();
     for (_, _, name, value) in entries {
         block.extend(name.encode_wide());
@@ -743,10 +803,9 @@ fn recheck_pinned_executable(req: &PreparedExecRequest) -> Result<(), String> {
                     );
                 }
             }
-            if !is_pe_executable(&req.shell.executable) {
+            if !verified_pwsh(&req.shell.executable) {
                 return Err(
-                    "pinned PowerShell 7 executable does not exist or is not a native \
-                     executable; refusing"
+                    "pinned executable lacks verified PowerShell 7 metadata; refusing"
                         .to_string(),
                 );
             }
@@ -1139,8 +1198,7 @@ mod tests {
         assert!(!err.contains("xxxxxxxx"), "{err}");
 
         // PowerShell 7 command-line boundary after Base64 expansion.
-        let pwsh = root_path.join("pwsh.exe");
-        std::fs::write(&pwsh, b"MZfixture").unwrap();
+        let pwsh = find_pwsh(&std::env::vars_os().collect::<Vec<_>>()).unwrap();
         let make_pwsh = |command: String| PreparedExecRequest {
             shell: ResolvedShell {
                 dialect: ExecDialect::PowerShell7,
