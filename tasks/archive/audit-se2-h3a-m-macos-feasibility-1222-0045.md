@@ -105,14 +105,65 @@ the macOS-gated body is type-checked for the first time by the
 runner — a compile failure there is a fixture defect, to be
 fixed and re-dispatched, not evidence about the platform.
 
-## Native observations
+## Native observations (run 50850043136, both jobs completed)
 
-**Pending** — run `50850043136` was in progress when this record
-was written, per the assignment's instruction to record the run
-ID and stop rather than poll. The per-case observations are the
-workflow artifact `h3a-macos-probe-output.txt` (one per runner);
-they are deliberately not summarised here from anything but that
-artifact.
+Added 2026-12-22 after Jojo asked for the failure to be checked.
+Source: the two job logs of run `50850043136` (identical in
+structure; figures below are per-runner where they differ).
+
+Environment: macos-15 = macOS 15.8.3 (24H241), Darwin 24.6.0,
+arm64; macos-15-intel = x86_64 (same OS family). Runner limits:
+RLIMIT_NOFILE soft 10240, hard INF; kern.maxfiles 30720;
+kern.maxfilesperproc 10240 (arm) / 46080 (intel, derived from
+the dense sweep's syscall count).
+
+- **M1**: `close_range`, `closefrom`, `pipe2` ABSENT by dlsym on
+  both runners; `posix_spawn` present. pipe()+fcntl CLOEXEC
+  round trip OK. `proc_pidinfo` self-enumeration contains the
+  sentinel; note the sizing call overestimates (1360 bytes
+  offered, 96 bytes = 12 entries actually returned on arm) —
+  enumeration code must size from the second call's return, as
+  the fixture does.
+- **M1/M6 — THE one failure**: the control `posix_spawn` (no
+  flag) reported helper_exit=0, expected 42. Root cause is a
+  fixture defect, not platform behaviour: the posix_spawn argv
+  omitted `--ignored`, so the re-exec'd harness *skipped* the
+  `#[ignore]`d checkfd helper and exited 0 without checking
+  anything (the nested "test m4_checkfd_helper ... ignored" line
+  is visible in the log). The flagged direction therefore also
+  had no valid evidence in this run — its exit 0 was vacuous.
+  M4's spawns included `--ignored`, which is why M4's identical
+  check worked. Fix: `538c57f` adds the missing argument;
+  re-dispatched as run `50944224127` (in progress at this
+  correction). M6 evidence is pending that run.
+- **M2**: CONSISTENT on both runners, both modes. The fd-300
+  sentinel survives soft→64 and soft+hard→(64,64) lowering
+  (`setrlimit` rc=0 in both), `proc_pidinfo` still enumerates
+  it, and the combined bound covers it (10240 via
+  kern.maxfilesperproc; the lowered hard limit of 64 does not
+  drag the bound down because the bound takes the max of its
+  components). `proc_pidinfo` on an invalid pid returns 0 with
+  errno 3 (ESRCH); a one-entry buffer returns exactly one entry
+  (8 bytes).
+- **M3**: SPARSE_OK on both (exec'd image held fds 0,1,2 plus
+  ls's own two; sentinels at 50/51 gone). FAILURE_OK: handshake
+  record (stage 8, errno 9) and no exec — note the errno is
+  EBADF, not the EINVAL the fixture author expected: Darwin's
+  fcntl validates the descriptor before the command, so the
+  broken sweep's first failure is at the first closed fd. The
+  reporting path is what was under test and it is proven.
+  DENSE_OK: 5,000 descriptors opened; sweep cost **2.157 ms**
+  (arm, bound 10240, 10,237 syscalls) and **26.731 ms** (intel,
+  bound 46080, 46,077 syscalls) — tens-of-ms order or better,
+  inside the M5 threshold.
+- **M4**: positive control 15/15 captures on both runners;
+  ungated race **228/300** (arm) and **240/300** (intel)
+  captures — the pipe()/fcntl window is wide open on native
+  macOS; gated **0/200** on both; EOF harm 1.018 s / 1.130 s
+  (non-CLOEXEC writer) vs 544 µs / 491 µs (CLOEXEC).
+
+Net: every M5 condition except M6 is met on both runners. M6
+awaits run `50944224127`.
 
 ## Unresolved limitations (regardless of probe outcome)
 
