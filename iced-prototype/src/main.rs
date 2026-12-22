@@ -26,6 +26,7 @@ enum Screen {
     #[default]
     Cards,
     Diagram,
+    Timeline,
 }
 
 #[derive(Default)]
@@ -52,6 +53,8 @@ fn boot() -> (State, Task<Message>) {
         State {
             screen: if std::env::args().any(|a| a == "--diagram") {
                 Screen::Diagram
+            } else if std::env::args().any(|a| a == "--timeline") {
+                Screen::Timeline
             } else {
                 Screen::Cards
             },
@@ -249,6 +252,13 @@ fn view(state: &State) -> Element<'_, Message> {
             .color(MUTED),
         ]
         .spacing(16),
+        Screen::Timeline => column![
+            screen_switch(state.screen),
+            Canvas::new(Timeline)
+                .width(Length::Fill)
+                .height(700),
+        ]
+        .spacing(16),
     };
 
     container(content)
@@ -267,9 +277,11 @@ fn screen_switch<'a>(screen: Screen) -> Element<'a, Message> {
     row![
         button(text("Cards")).on_press(Message::Show(Screen::Cards)),
         button(text("Diagram")).on_press(Message::Show(Screen::Diagram)),
+        button(text("Timeline")).on_press(Message::Show(Screen::Timeline)),
         text(match screen {
             Screen::Cards => "report cards (screenshot replica)",
             Screen::Diagram => "tree diagram on canvas (click nodes)",
+            Screen::Timeline => "session sequence diagram (curved/dashed arrows)",
         })
         .size(14)
         .color(MUTED),
@@ -469,6 +481,120 @@ impl canvas::Program<Message> for Diagram {
                 align_y: iced::alignment::Vertical::Center,
                 ..canvas::Text::default()
             });
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+
+// ---------------------------------------------------------------------
+// Session sequence diagram (Jo's challenging one): lifelines, event
+// dots, curved solid/dashed arrows with arrowheads. Quadratic bezier
+// per arrow; arrowhead is a triangle aligned to the curve tangent
+// at its end (direction from control point to end point).
+// ---------------------------------------------------------------------
+
+struct Timeline;
+
+const TEAL: Color = Color::from_rgb8(0x0e, 0x9b, 0x8a);
+const DOT: Color = Color::from_rgb8(0x5f, 0x74, 0x8c);
+
+/// (from, control, to, label, label_pos, dashed)
+const ARROWS: &[((f32, f32), (f32, f32), (f32, f32), &str, (f32, f32), bool)] = &[
+    ((206.0, 300.0), (377.0, 165.0), (549.0, 300.0), "Spawn", (377.0, 205.0), false),
+    ((206.0, 600.0), (360.0, 520.0), (549.0, 450.0), "Observe", (300.0, 470.0), true),
+    ((601.0, 600.0), (772.0, 465.0), (944.0, 600.0), "Delegate", (772.0, 505.0), false),
+];
+
+impl canvas::Program<Message> for Timeline {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        frame.scale(Diagram::scale(bounds));
+        // black backdrop like the screenshot
+        frame.fill(
+            &Path::rectangle(Point::new(0.0, 0.0), Size::new(1150.0, 700.0)),
+            Color::BLACK,
+        );
+
+        let sessions = [(180.0, "Session A"), (575.0, "Session B"), (970.0, "Session C")];
+        let rows = [150.0, 300.0, 450.0, 600.0];
+
+        // Lifelines.
+        for (x, _) in sessions {
+            frame.stroke(
+                &Path::line(Point::new(x, 110.0), Point::new(x, 640.0)),
+                Stroke::default()
+                    .with_color(Color::from_rgb8(0x33, 0x33, 0x33))
+                    .with_width(5.0),
+            );
+        }
+
+        // Arrows under the dots.
+        for &(from, ctrl, to, label, label_pos, dashed) in ARROWS {
+            let curve = Path::new(|p| {
+                p.move_to(Point::new(from.0, from.1));
+                p.quadratic_curve_to(Point::new(ctrl.0, ctrl.1), Point::new(to.0, to.1));
+            });
+            let mut stroke = Stroke::default().with_color(TEAL).with_width(4.0);
+            if dashed {
+                stroke.line_dash = canvas::LineDash {
+                    segments: &[12.0, 10.0],
+                    offset: 0,
+                };
+            }
+            frame.stroke(&curve, stroke);
+
+            // Arrowhead: triangle pointing along ctrl -> to tangent.
+            let (dx, dy) = (to.0 - ctrl.0, to.1 - ctrl.1);
+            let len = (dx * dx + dy * dy).sqrt();
+            let (ux, uy) = (dx / len, dy / len);
+            let (px, py) = (-uy, ux);
+            let tip = Point::new(to.0, to.1);
+            let base = Point::new(to.0 - ux * 42.0, to.1 - uy * 42.0);
+            let head = Path::new(|p| {
+                p.move_to(tip);
+                p.line_to(Point::new(base.x + px * 20.0, base.y + py * 20.0));
+                p.line_to(Point::new(base.x - px * 20.0, base.y - py * 20.0));
+                p.close();
+            });
+            frame.fill(&head, TEAL);
+
+            frame.fill_text(canvas::Text {
+                content: label.to_string(),
+                position: Point::new(label_pos.0, label_pos.1),
+                color: TEAL,
+                size: 27.0.into(),
+                align_x: iced::alignment::Horizontal::Center.into(),
+                align_y: iced::alignment::Vertical::Center,
+                ..canvas::Text::default()
+            });
+        }
+
+        // Headers and event dots on top.
+        for (x, name) in sessions {
+            frame.fill_text(canvas::Text {
+                content: name.to_string(),
+                position: Point::new(x, 45.0),
+                color: FG,
+                size: 38.0.into(),
+                font: bold(),
+                align_x: iced::alignment::Horizontal::Center.into(),
+                align_y: iced::alignment::Vertical::Center,
+                ..canvas::Text::default()
+            });
+            for y in rows {
+                frame.fill(&Path::circle(Point::new(x, y), 26.0), DOT);
+            }
         }
 
         vec![frame.into_geometry()]
