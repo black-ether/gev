@@ -45,24 +45,31 @@
 //!   descriptor exists (SE2a.1-C1/B1): `pipe2(O_CLOEXEC)` and
 //!   `F_DUPFD_CLOEXEC` on Linux/Android; on platforms without an
 //!   atomic form (macOS), descriptor creation through the fork is
-//!   serialised by a parent-side mutex held only by
-//!   `execute_process` callers. Nonblocking mode is applied only
-//!   to the supervisor's read ends; the child's stdout/stderr
-//!   write end stays blocking. This isolation covers this
-//!   module's own concurrency. It is NOT host-wide isolation: a
-//!   fork performed by unrelated host code can still capture a
-//!   not-yet-CLOEXEC descriptor on non-atomic platforms. On
-//!   Linux, forward inheritance is closed in the child itself
-//!   (SE2-H3b-L): `close_unrelated_descriptors` closes every
-//!   inherited descriptor except 0/1/2 and the CLOEXEC handshake
-//!   writer immediately before `execve`, failing closed through
-//!   the handshake if the `close_range` syscall is unavailable
-//!   or denied — so Linux shell execution requires a permitted
-//!   `close_range` (normally kernel ≥ 5.9). On non-Linux
-//!   platforms the child still inherits any unrelated host
-//!   descriptors the host created without CLOEXEC, and that
-//!   residual window must be resolved or explicitly accepted
-//!   before host enablement there. (Signal state is handled separately: since
+//!   serialised by the shared host launch gate
+//!   (`crate::spawn_gate`, SE2-H3b-M), which the other CLI launch
+//!   participants also take around their spawns — so the reverse
+//!   inheritance window is closed host-wide for gated
+//!   participants, not just inside this module. Host code that
+//!   spawns without the gate remains outside that protection;
+//!   the gate's module docs list the participants and the
+//!   deferred ones. Nonblocking mode is applied only to the
+//!   supervisor's read ends; the child's stdout/stderr write end
+//!   stays blocking. Forward inheritance is closed in the child
+//!   itself. On Linux (SE2-H3b-L): `close_unrelated_descriptors`
+//!   closes every inherited descriptor except 0/1/2 and the
+//!   CLOEXEC handshake writer immediately before `execve`,
+//!   failing closed through the handshake if the `close_range`
+//!   syscall is unavailable or denied — so Linux shell execution
+//!   requires a permitted `close_range` (normally kernel ≥ 5.9).
+//!   On macOS (SE2-H3b-M): Darwin has no `close_range`, so the
+//!   child marks every descriptor below the parent-established
+//!   bound CLOEXEC (`sweep_unrelated_descriptors`) and `execve`
+//!   applies the marks; a bound that cannot be established, or a
+//!   marking failure, fails closed through the same handshake
+//!   stage. On other Unix platforms the child still inherits any
+//!   unrelated host descriptors the host created without
+//!   CLOEXEC, and that residual must be resolved or explicitly
+//!   accepted before host enablement there. (Signal state is handled separately: since
 //!   SE2a.2 the pre-exec child resets its signal mask to empty
 //!   and inherited `SIG_IGN` dispositions to the default — see
 //!   `reset_child_signal_state`.)
@@ -158,12 +165,6 @@ pub const FINAL_DRAIN_MAX_BYTES: usize = 1024 * 1024;
 pub const OUTPUT_READ_CHUNK: usize = 8192;
 
 const READ_CHUNKS_PER_TURN: usize = 16;
-
-/// Serialises pipe creation through fork on platforms without
-/// atomic close-on-exec pipe creation (SE2a.1-C1/B1). Parent-side
-/// only; never acquired after `fork` in the child.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-static SPAWN_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Deterministic fault seams for SE2a.3 tests. Each flag is
 /// inert in production: nothing outside tests sets them, and
@@ -428,23 +429,22 @@ where
         return finish(ExecOutcome::Cancelled, CleanupStatus::Complete);
     }
 
-    // SE2a.1-C1 (B1): platforms without atomic close-on-exec pipe
-    // creation (macOS has no pipe2) serialise descriptor creation
-    // through the fork and the parent's closing of the child's ends,
-    // so two execute_process calls in this process can never capture
-    // each other's not-yet-CLOEXEC descriptors. The guard is held
-    // only by the parent thread; the forked child never acquires it
-    // (exec_child does not touch it, and execve replaces the image).
-    // This covers executor-internal concurrency only: a fork by an
-    // unrelated host subsystem that creates its own descriptors
-    // non-atomically can still interleave on such platforms, and an
-    // execute_process fork can still inherit unrelated host
-    // descriptors that the host itself created without CLOEXEC.
-    // Host-wide descriptor isolation is therefore NOT claimed; the
-    // residual window must be resolved or explicitly accepted
-    // before host enablement (see module docs).
+    // SE2a.1-C1 (B1), generalised in SE2-H3b-M: platforms without
+    // atomic close-on-exec pipe creation (macOS has no pipe2)
+    // serialise descriptor creation through the fork and the
+    // parent's closing of the child's ends. The executor takes the
+    // shared host launch gate (crate::spawn_gate) for exactly the
+    // span it always had — the other CLI participants in that gate
+    // (extension posix_spawn, document/rrg spawn) can therefore no
+    // longer capture the executor's not-yet-CLOEXEC descriptors
+    // either, and the executor cannot capture theirs. The guard is
+    // held only by the parent thread; the forked child never
+    // acquires it (exec_child does not touch it, and execve
+    // replaces the image). Host code that spawns without the gate
+    // remains outside this protection (see module docs and the
+    // spawn_gate participant list).
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let _spawn_guard = SPAWN_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _spawn_guard = crate::spawn_gate::acquire();
     let pipes = match SpawnPipes::new() {
         Ok(pipes) => pipes,
         Err(reason) => return finish(ExecOutcome::SpawnFailed(reason), CleanupStatus::Complete),
@@ -452,6 +452,28 @@ where
     if control.is_cancelled() {
         return finish(ExecOutcome::Cancelled, CleanupStatus::Complete);
     }
+
+    // SE2-H3b-M (macOS): the forward-inheritance closure bound is
+    // established in the parent, after the spawn pipes exist (so
+    // they are part of the enumerated inventory) and before the
+    // fork, inside the launch-gate span — no gated participant can
+    // create descriptors between enumeration and fork. Without a
+    // defensible bound the spawn fails closed here, before any
+    // fork: the child performs no enumeration of its own.
+    #[cfg(target_os = "macos")]
+    let close_bound = match macos_close_bound() {
+        Some(bound) => bound,
+        None => {
+            return finish(
+                ExecOutcome::SpawnFailed(
+                    "macOS descriptor closure bound could not be established".to_string(),
+                ),
+                CleanupStatus::Complete,
+            )
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let close_bound: i32 = 0;
 
     let out_read_raw = pipes.out_read.raw();
     let err_read_raw = pipes.err_read.raw();
@@ -490,6 +512,7 @@ where
                 out_read_raw,
                 out_write_raw,
                 stdin_read_raw,
+                close_bound,
             )
         }
     }
@@ -1847,6 +1870,170 @@ unsafe fn close_unrelated_descriptors(error_write: i32) {
     }
 }
 
+/// Mark every descriptor in `[3, bound)` close-on-exec in the
+/// forked child, except the exec-error handshake writer
+/// (`error_write`, already CLOEXEC; it closes at a successful
+/// `execve`, whose EOF the parent reads as exec success).
+///
+/// macOS only (SE2-H3b-M, per H3a-R1 as natively verified in
+/// H3a-M): Darwin has no `close_range` or `closefrom`, so marking
+/// is the only in-child mechanism — `execve` applies all the
+/// marks atomically. `EBADF` means the descriptor is absent (the
+/// table is sparse) and is skipped; `EINTR` retries the same
+/// descriptor, never skips it; any other failure is reported
+/// through the handshake as `STAGE_CLOSE_FDS` and the child exits
+/// without executing — the same fail-closed contract as the Linux
+/// closure. `fcntl` is async-signal-safe and the loop performs no
+/// allocation and no enumeration: the bound arrives from the
+/// parent. Worst case is `bound - 3` syscalls (measured in
+/// H3a-M: 2.0 ms at bound 10240 on ARM, 26.7 ms at bound 46080
+/// on Intel).
+#[cfg(target_os = "macos")]
+unsafe fn sweep_unrelated_descriptors(bound: i32, error_write: i32) {
+    let mut fd: i32 = 3;
+    while fd < bound {
+        if fd != error_write {
+            loop {
+                if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0 {
+                    break;
+                }
+                let errno = child_errno();
+                if errno == libc::EBADF {
+                    break;
+                }
+                if errno == libc::EINTR {
+                    continue;
+                }
+                write_child_error(error_write, STAGE_CLOSE_FDS, errno);
+            }
+        }
+        fd += 1;
+    }
+}
+
+/// Combine the macOS closure-bound components into the exclusive
+/// sweep bound `[3, bound)`, or fail closed (`None`).
+///
+/// The enumeration component is mandatory: without a parent-side
+/// inventory there is no defensible bound. The other components
+/// only raise it: `kern.maxfilesperproc` (an allocation cap — on
+/// its own it would say nothing about descriptors already open,
+/// H3a-R1) and the hard `RLIMIT_NOFILE` when finite. Taking the
+/// maximum is what makes the bound survive the H3a-M findings: a
+/// descriptor opened above a subsequently lowered soft *or* hard
+/// limit stays open, is seen by the enumeration, and is covered
+/// because the bound is at least `highest + 1` and is not dragged
+/// down by the lowered limit that a limit-only bound would use.
+///
+/// The residual is documented, not hidden: enumeration is not an
+/// atomic fork-time inventory. Between enumeration and fork the
+/// executor itself allocates nothing (the spawn pipes already
+/// exist and are enumerated), gated host participants cannot
+/// create descriptors (the launch gate is held across the span),
+/// and any descriptor another thread nevertheless creates gets
+/// the lowest free number — at most `highest + 1` per allocation,
+/// and in practice far below the `kern.maxfilesperproc`
+/// component. A descriptor could escape the bound only if it was
+/// already open above every component — i.e. inherited from a
+/// parent started under a higher `kern.maxfilesperproc` that was
+/// later lowered by a privileged actor, the one configuration
+/// H3a-M could not test on shared runners.
+#[cfg(any(target_os = "macos", test))]
+fn combine_close_bound(
+    highest_enumerated: Option<i32>,
+    max_files_per_proc: Option<i64>,
+    hard_limit: Option<i64>,
+) -> Option<i32> {
+    let highest = highest_enumerated?;
+    let mut bound: i64 = (highest as i64).checked_add(1)?;
+    if let Some(value) = max_files_per_proc {
+        bound = bound.max(value);
+    }
+    if let Some(value) = hard_limit {
+        bound = bound.max(value);
+    }
+    if bound < 3 || bound > i32::MAX as i64 {
+        return None;
+    }
+    Some(bound as i32)
+}
+
+/// Enumerate this process's open descriptors via
+/// `proc_pidinfo(PROC_PIDLISTFDS)`. Parent-side only (allocation
+/// is expected here). The sizing call overestimates (H3a-M:
+/// 1360 bytes offered for 12 actual entries), so the inventory
+/// is taken from the second call's return value, with slack for
+/// descriptors opened between the two calls.
+#[cfg(target_os = "macos")]
+fn enumerate_own_fds() -> Option<Vec<i32>> {
+    unsafe {
+        let sizing = libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDLISTFDS,
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        if sizing <= 0 {
+            return None;
+        }
+        let entry = libc::PROC_PIDLISTFD_SIZE;
+        let capacity = (sizing / entry) as usize + 64;
+        let mut buffer: Vec<libc::proc_fdinfo> = Vec::with_capacity(capacity);
+        let written = libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDLISTFDS,
+            0,
+            buffer.as_mut_ptr() as *mut libc::c_void,
+            (capacity as i32) * entry,
+        );
+        if written <= 0 {
+            return None;
+        }
+        buffer.set_len((written / entry) as usize);
+        Some(buffer.iter().map(|info| info.proc_fd).collect())
+    }
+}
+
+/// Establish the macOS closure bound in the parent (SE2-H3b-M):
+/// enumerate first — failure fails the spawn closed — then
+/// combine with the sysctl and hard-limit components.
+#[cfg(target_os = "macos")]
+fn macos_close_bound() -> Option<i32> {
+    let fds = enumerate_own_fds()?;
+    let highest = fds.iter().max().copied()?;
+    let max_files_per_proc = {
+        let name = b"kern.maxfilesperproc\0";
+        let mut value: i32 = 0;
+        let mut len = std::mem::size_of::<i32>();
+        let rc = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr() as *const libc::c_char,
+                &mut value as *mut i32 as *mut libc::c_void,
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && len == std::mem::size_of::<i32>() {
+            Some(value as i64)
+        } else {
+            None
+        }
+    };
+    let hard_limit = unsafe {
+        let mut limits: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) == 0
+            && limits.rlim_max != libc::RLIM_INFINITY
+        {
+            Some(limits.rlim_max as i64)
+        } else {
+            None
+        }
+    };
+    combine_close_bound(Some(highest), max_files_per_proc, hard_limit)
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn exec_child(
     executable: *const libc::c_char,
@@ -1858,6 +2045,10 @@ unsafe fn exec_child(
     output_read: i32,
     output_write: i32,
     stdin_read: i32,
+    // The macOS closure bound, established by the parent before
+    // the fork (SE2-H3b-M). Unused on other platforms: Linux closes
+    // by range, not by bound.
+    _close_bound: i32,
 ) -> ! {
     libc::close(error_read);
     libc::close(output_read);
@@ -1894,6 +2085,14 @@ unsafe fn exec_child(
     // happened to hold open can leak into the executed program.
     #[cfg(target_os = "linux")]
     close_unrelated_descriptors(error_write);
+    // macOS forward-inheritance closure (SE2-H3b-M): Darwin has no
+    // close_range, so the child instead marks every descriptor in
+    // [3, bound) CLOEXEC — except the handshake writer, which is
+    // already CLOEXEC and must survive until execve — and execve
+    // then closes them all at once. The bound was established by
+    // the parent before the fork; the child enumerates nothing.
+    #[cfg(target_os = "macos")]
+    sweep_unrelated_descriptors(_close_bound, error_write);
     libc::execve(executable, argv, envp);
     write_child_error(error_write, STAGE_EXEC, child_errno())
 }

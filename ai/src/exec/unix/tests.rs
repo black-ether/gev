@@ -873,3 +873,42 @@ fn post_fork_reservation_drop_preserves_entry_and_is_abandonable() {
         ShutdownOutcome::Drained
     ));
 }
+
+// ---- SE2-H3b-M: macOS closure-bound combination ----
+// The pure combination is platform-neutral, so these run on every
+// platform even though only macOS consumes the result.
+
+#[test]
+fn close_bound_requires_enumeration() {
+    assert_eq!(combine_close_bound(None, Some(10240), Some(10240)), None);
+    assert_eq!(combine_close_bound(None, None, None), None);
+}
+
+#[test]
+fn close_bound_is_highest_plus_one_at_minimum() {
+    assert_eq!(combine_close_bound(Some(2), None, None), Some(3));
+    assert_eq!(combine_close_bound(Some(300), None, None), Some(301));
+}
+
+#[test]
+fn close_bound_takes_the_maximum_component() {
+    assert_eq!(
+        combine_close_bound(Some(300), Some(10240), Some(64)),
+        Some(10240)
+    );
+    assert_eq!(combine_close_bound(Some(300), None, Some(65535)), Some(65535));
+    // A lowered hard limit must not drag the bound below the
+    // enumerated inventory (H3a-M: the descriptor survives).
+    assert_eq!(combine_close_bound(Some(300), None, Some(64)), Some(301));
+}
+
+#[test]
+fn close_bound_rejects_overflow_and_absurd_components() {
+    assert_eq!(combine_close_bound(Some(i32::MAX), None, None), None);
+    assert_eq!(
+        combine_close_bound(Some(300), Some(i64::MAX), None),
+        None
+    );
+    // A negative component can never lower the bound.
+    assert_eq!(combine_close_bound(Some(300), Some(-5), None), Some(301));
+}

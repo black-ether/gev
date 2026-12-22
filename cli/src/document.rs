@@ -470,11 +470,24 @@ fn run_rrg_process(
     rrg: &Path,
     snapshot_path: &Path,
 ) -> std::io::Result<std::process::Output> {
-    Command::new(rrg)
+    let mut command = Command::new(rrg);
+    command
         .args(["--json", "-d", "32"])
         .arg(snapshot_path)
-        .stdin(Stdio::null())
-        .output()
+        .stdin(Stdio::null());
+    // SE2-H3b-M (macOS): the shared host launch gate covers the
+    // spawn only — std's internal pipe creation for the captured
+    // stdout/stderr is part of the spawn on macOS — and is
+    // released before the wait drains the output. This replaces
+    // Command::output(), which would have held any gate across
+    // the child's whole execution. Linux needs no gate (atomic
+    // CLOEXEC creation).
+    let child = {
+        #[cfg(target_os = "macos")]
+        let _launch_gate = gev_ai::spawn_gate::acquire();
+        command.spawn()?
+    };
+    child.wait_with_output()
 }
 
 fn run_rrg_outline(rrg: &Path, snapshot_path: &Path) -> RrgOutcome {

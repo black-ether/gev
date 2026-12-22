@@ -732,6 +732,14 @@ fn spawn(
     let argv = pointers(&args);
     let envp = pointers(&env);
     let mut pid = 0;
+    // SE2-H3b-M (macOS): take the shared host launch gate around
+    // the spawn only, so this spawn cannot capture another
+    // participant's not-yet-CLOEXEC descriptors and the executor
+    // cannot capture this child's. The guard drops at the end of
+    // this function — the wait lives in UnixChild::wait, outside
+    // the gate. Linux needs no gate (atomic CLOEXEC creation).
+    #[cfg(target_os = "macos")]
+    let _launch_gate = gev_ai::spawn_gate::acquire();
     // The path, argv and envp are NUL-terminated and live throughout spawn.
     // Inherited descriptors and cwd need no file actions. Unlike execvp,
     // posix_spawn by path returns ENOEXEC without invoking a shell.

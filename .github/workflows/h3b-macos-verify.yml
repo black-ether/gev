@@ -1,0 +1,62 @@
+# SE2-H3b-M — targeted native macOS verification for the
+# descriptor-inheritance implementation (marking sweep + shared
+# launch gate). Runs only the affected suites on the same macOS
+# runner labels as test.yml. Not the full test/packaging matrix.
+#
+# Trigger note: workflow_dispatch requires the workflow file to
+# exist on the default branch, which it does not yet, so the
+# push trigger below is the interim equivalent — scoped to this
+# one branch and to the files this milestone changes.
+name: h3b-macos-verify
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/se2-host-safety]
+    paths:
+      - ai/src/exec/unix.rs
+      - ai/src/exec/unix/tests.rs
+      - ai/src/spawn_gate.rs
+      - ai/src/lib.rs
+      - ai/tests/se2h3b_macos.rs
+      - cli/src/extensions.rs
+      - cli/src/document.rs
+      - .github/workflows/h3b-macos-verify.yml
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: environment
+        run: |
+          sw_vers || true
+          uname -a
+          sysctl kern.maxfilesperproc kern.maxfiles || true
+          echo "ulimit -Sn: $(ulimit -Sn)  ulimit -Hn: $(ulimit -Hn)"
+          rustc --version
+      - name: gev-ai unit tests (gate + bound)
+        working-directory: ai
+        run: cargo test --lib
+      - name: SE2-H3b-M production-path tests
+        working-directory: ai
+        run: cargo test --test se2h3b_macos -- --nocapture --test-threads=1
+      - name: Unix executor regression suites
+        working-directory: ai
+        run: |
+          cargo test --test se2a1_unix --test se2a1_unix_probes --test se2a1_unix_reclamation
+          cargo test --test se2a2_unix
+          cargo test --test se2a3_unix
+          cargo test --test se2h2_unix -- --test-threads=1
+      - name: gev-cli tests (extension + document/rrg paths)
+        working-directory: cli
+        run: cargo test --no-fail-fast

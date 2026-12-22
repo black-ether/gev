@@ -149,6 +149,8 @@ pub mod statefile;
 pub mod client;
 pub mod context;
 pub mod exec;
+#[cfg(unix)]
+pub mod spawn_gate;
 #[cfg(windows)]
 pub mod launch;
 pub mod gevcard;
