@@ -1,6 +1,50 @@
 # SE2-H-C2 — macOS descriptor closure corrections
 
+## Report
+
+- **Outcome:** partly done — all four corrections implemented
+  and pushed on the corrective branch; focused native
+  verification dispatched and pending.
+- **What changed:** `ai/src/exec/unix.rs` (bound combination,
+  inventory, a cancel/deadline recheck, a test-only seam),
+  `ai/src/exec/unix/tests.rs` (bound unit tests),
+  `ai/tests/se2h3b_macos.rs` (five new native tests, header
+  updated), the H3b verification workflow (branch trigger).
+  No Windows, Linux-behaviour, daemon or editor changes.
+- **How:** the sweep bound now requires a complete inventory
+  (checked `proc_pidinfo` sizing/shape, saturation retry with
+  a doubling floor, fail closed) **and** a mandatory
+  allocation component (`kern.maxfilesperproc` or a finite
+  hard `RLIMIT_NOFILE`); enumeration alone refuses before
+  fork — the E1 `(300, None, None) → 301` counterexample now
+  returns `None`. Cancellation and deadline are rechecked
+  after that preparation, before fork. A macOS-only test seam
+  (`exec::unix::test_hooks`, inert unless armed) drives the
+  production child's EINTR retry and stage-8 failure, the
+  parent's inventory failure, and a blocked preparation for
+  the cancellation window; a barrier test races descriptor
+  churn against the inventory-to-fork interval.
+- **Verification:** local Linux — gev-ai lib 456/456, exit 0
+  (bound unit tests included); the macOS-only production code
+  (hooks, mark seam, sweep, inventory) type-checked standalone
+  for `aarch64-apple-darwin` against a libc shim, no errors.
+  Native: run **51012611206** at `ebf2b7c`, queued on both
+  macOS runners when recorded; results pending, polling stops
+  here. The full macOS test file cannot be compiled on this
+  Linux VM, so its first compile is the native run's.
+- **Left over:** the native results. Remaining stated
+  assumption (not a claim beyond it): the bound's proof holds
+  while the allocation caps in force at fork do not exceed
+  the values read during preparation — no unprivileged actor
+  can raise either cap; a privileged actor raising
+  `kern.maxfilesperproc` inside the interval is outside the
+  guarantee, and privileged lowering remains natively
+  untested on shared runners. Dependency boundaries are
+  accounted in the C2.4 section; the future obligations named
+  there stand.
+
 - Agent: Ether.
+- Completed: 2026-12-22 16:37:54 +0800.
 - Started: 2026-12-22 16:34:37 +0800 (assignment received 16:12;
   readiness was blocked until 16:33 on the missing E1 record —
   it existed only on Jojo's local `feat/se2-host-safety` at
