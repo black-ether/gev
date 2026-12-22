@@ -269,14 +269,16 @@ fn m1_platform_primitives() {
     let arg1 = CString::new("--exact").unwrap();
     let arg2 = CString::new("m4_checkfd_helper").unwrap();
     let arg3 = CString::new("--nocapture").unwrap();
+    let arg4 = CString::new("--ignored").unwrap();
     let env_target = CString::new(format!("GEV_H3AM_TARGET_FD={tr}")).unwrap();
     let env_path = CString::new("PATH=/usr/bin:/bin").unwrap();
     for (label, cloexec_default) in [("control-no-flag", false), ("CLOEXEC_DEFAULT", true)] {
-        let mut argv: [*mut c_char; 5] = [
+        let mut argv: [*mut c_char; 6] = [
             arg0.as_ptr() as *mut c_char,
             arg1.as_ptr() as *mut c_char,
             arg2.as_ptr() as *mut c_char,
             arg3.as_ptr() as *mut c_char,
+            arg4.as_ptr() as *mut c_char,
             std::ptr::null_mut(),
         ];
         let mut envp: [*mut c_char; 3] = [
