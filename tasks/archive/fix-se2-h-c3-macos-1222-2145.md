@@ -1,18 +1,30 @@
 # SE2-H-C3 — macOS descriptor exclusion
 
+## Done locally · native verification pending
+
+[Implementation `8142087fc6ae1f0d49934717471c47d69aab8950`](https://github.com/black-ether/gev/commit/8142087fc6ae1f0d49934717471c47d69aab8950) addresses H-E2 findings 3 and 6 on `feat/se2-host-safety`. The parent now measures the forked child's allocated descriptor table and the child fails closed without a valid bound. Fault controls require `test-support`.
+
+Both Darwin targets passed scoped production and test compilation. Two validator checks and 18 Linux model cases passed, including real gate contention, late duplication, deadline and cancellation precedence before and after fork, and registered settlement.
+
+The implementation push triggered [focused run 51076086515](https://github.com/black-ether/gev/actions/runs/51076086515) for `macos-15` and `macos-15-intel`. I retrieved the run ID by implementation SHA and stopped there. Native production checks, unit, H3b, Unix regression and CLI suites remain unverified. Acceptance and host enablement remain separate. Hosts stay disabled.
+
+The proof relies on XNU reporting allocated slots and the controlled fork child making no new inheritable allocations outside stdio. Two transient pipe descriptors are required. Tables above 65,536 slots are refused. Disposable Windows and WSL harnesses were removed.
+
 Agent: Codex
 
 Started: 2026-12-22 21:45:20 +08:00
+
+Completed: 2026-12-22 22:01:11 +08:00
 
 ## Requirements
 
 - [x] Fail closed on unproved macOS descriptor exclusion and isolate test controls.
 - [x] Exercise the actual gate, descriptor, control and registered settlement boundaries.
-- [ ] Verify locally, push and dispatch focused native verification for both architectures.
+- [x] Verify locally, push and dispatch focused native verification for both architectures.
 
 ## Scope and authority
 
-Started clean after fetching origin. HEAD and `origin/feat/se2-host-safety` were both [8ae10767fae4338f604475c378a01f87f25b437b](../archive/eval-se2-h-e2-host-safety-1222-2123.md). Only E2 findings 3 and 6 are in scope. I confirmed the amended authorities in `../gev-docs` against the E2 SHA-256 values at entry and again after local verification.
+Started clean after fetching origin. HEAD and `origin/feat/se2-host-safety` were both [8ae10767fae4338f604475c378a01f87f25b437b](eval-se2-h-e2-host-safety-1222-2123.md). Only E2 findings 3 and 6 are in scope. I confirmed the amended authorities in `../gev-docs` against the E2 SHA-256 values at entry and again after local verification.
 
 | File | SHA-256 |
 | --- | --- |
