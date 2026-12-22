@@ -7,7 +7,9 @@
 //! click the button. Everything is typed Elm-style messages.
 
 use iced::font::{Family, Weight};
+use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
 use iced::widget::{button, checkbox, column, container, image, row, slider, text, Space};
+use iced::{mouse, Point, Rectangle, Renderer, Size};
 use iced::{Background, Border, Color, Element, Font, Length, Task, Theme};
 
 const BG: Color = Color::from_rgb8(0x05, 0x0b, 0x12);
@@ -19,8 +21,17 @@ const BLUE: Color = Color::from_rgb8(0x7d, 0xb8, 0xf0);
 const FG: Color = Color::from_rgb8(0xe8, 0xf1, 0xf5);
 const MUTED: Color = Color::from_rgb8(0x9f, 0xb4, 0xc0);
 
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+enum Screen {
+    #[default]
+    Cards,
+    Diagram,
+}
+
 #[derive(Default)]
 struct State {
+    screen: Screen,
+    selected_node: Option<usize>,
     /// PowerShell share driven by the slider (starts at ~23.2%).
     ps_share: f32,
     show_caveats: bool,
@@ -29,6 +40,8 @@ struct State {
 
 #[derive(Debug, Clone)]
 enum Message {
+    Show(Screen),
+    NodeClicked(usize),
     Slider(f32),
     ToggleCaveats(bool),
     Clicked,
@@ -37,6 +50,12 @@ enum Message {
 fn boot() -> (State, Task<Message>) {
     (
         State {
+            screen: if std::env::args().any(|a| a == "--diagram") {
+                Screen::Diagram
+            } else {
+                Screen::Cards
+            },
+            selected_node: None,
             ps_share: 23.2,
             show_caveats: true,
             clicks: 0,
@@ -47,6 +66,8 @@ fn boot() -> (State, Task<Message>) {
 
 fn update(state: &mut State, message: Message) {
     match message {
+        Message::Show(screen) => state.screen = screen,
+        Message::NodeClicked(i) => state.selected_node = Some(i),
         Message::Slider(v) => state.ps_share = v,
         Message::ToggleCaveats(v) => state.show_caveats = v,
         Message::Clicked => state.clicks += 1,
@@ -204,13 +225,31 @@ fn view(state: &State) -> Element<'_, Message> {
     .spacing(28)
     .align_y(iced::Alignment::Center);
 
-    let content = column![
-        headline,
-        subtitle,
-        row![left, right].spacing(22),
-        controls,
-    ]
-    .spacing(24);
+    let content = match state.screen {
+        Screen::Cards => column![
+            screen_switch(state.screen),
+            headline,
+            subtitle,
+            row![left, right].spacing(22),
+            controls,
+        ]
+        .spacing(24),
+        Screen::Diagram => column![
+            screen_switch(state.screen),
+            Canvas::new(Diagram {
+                selected: state.selected_node,
+            })
+            .width(Length::Fill)
+            .height(700),
+            text(match state.selected_node {
+                Some(i) => format!("selected: {} (click another node)", NODES[i].title),
+                None => "click a node".to_string(),
+            })
+            .size(15)
+            .color(MUTED),
+        ]
+        .spacing(16),
+    };
 
     container(content)
         .padding(36)
@@ -223,10 +262,223 @@ fn view(state: &State) -> Element<'_, Message> {
         .into()
 }
 
+
+fn screen_switch<'a>(screen: Screen) -> Element<'a, Message> {
+    row![
+        button(text("Cards")).on_press(Message::Show(Screen::Cards)),
+        button(text("Diagram")).on_press(Message::Show(Screen::Diagram)),
+        text(match screen {
+            Screen::Cards => "report cards (screenshot replica)",
+            Screen::Diagram => "tree diagram on canvas (click nodes)",
+        })
+        .size(14)
+        .color(MUTED),
+    ]
+    .spacing(12)
+    .align_y(iced::Alignment::Center)
+    .into()
+}
+
+// ---------------------------------------------------------------------
+// Tree diagram (Jo's custody-registry screenshot) on iced canvas:
+// elbow connectors, rounded nodes, legend, click-to-select.
+// Coordinates are in a 1150x700 design space, scaled to fit.
+// ---------------------------------------------------------------------
+
+struct Node {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    title: &'static str,
+    sub: &'static str,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Accepted,
+    Scope,
+    Neutral,
+}
+
+impl Kind {
+    fn border(self) -> Color {
+        match self {
+            Kind::Accepted => Color::from_rgb8(0x1d, 0xb8, 0x5a),
+            Kind::Scope => Color::from_rgb8(0xe8, 0x86, 0x0c),
+            Kind::Neutral => Color::from_rgb8(0x5a, 0x5a, 0x5a),
+        }
+    }
+    fn fill(self) -> Color {
+        match self {
+            Kind::Accepted => Color::from_rgb8(0x03, 0x1a, 0x0c),
+            Kind::Scope => Color::from_rgb8(0x1d, 0x10, 0x02),
+            Kind::Neutral => Color::from_rgb8(0x10, 0x10, 0x10),
+        }
+    }
+    fn sub_color(self) -> Color {
+        match self {
+            Kind::Accepted => Color::from_rgb8(0x2e, 0xc4, 0x6b),
+            Kind::Scope => Color::from_rgb8(0xf0, 0x8c, 0x1a),
+            Kind::Neutral => FG,
+        }
+    }
+}
+
+const NODES: &[Node] = &[
+    Node { x: 275.0, y: 10.0, w: 600.0, h: 95.0, title: "Shared custody registry", sub: "Accepted", kind: Kind::Accepted },
+    Node { x: 40.0, y: 205.0, w: 470.0, h: 110.0, title: "Unix backend", sub: "Accepted", kind: Kind::Accepted },
+    Node { x: 640.0, y: 205.0, w: 470.0, h: 110.0, title: "Windows backend", sub: "SE2b.1 \u{2014} Next", kind: Kind::Scope },
+    Node { x: 380.0, y: 410.0, w: 360.0, h: 105.0, title: "Process supervision", sub: "Job Object", kind: Kind::Scope },
+    Node { x: 770.0, y: 410.0, w: 340.0, h: 105.0, title: "Reader", sub: "Overlapped I/O", kind: Kind::Scope },
+    Node { x: 240.0, y: 585.0, w: 820.0, h: 75.0, title: "Windows lease \u{2014} independent settlement", sub: "", kind: Kind::Neutral },
+];
+
+/// Elbow connector polylines in design coordinates.
+const LINKS: &[&[(f32, f32)]] = &[
+    // registry -> unix / windows
+    &[(575.0, 105.0), (575.0, 160.0), (275.0, 160.0), (275.0, 205.0)],
+    &[(575.0, 160.0), (875.0, 160.0), (875.0, 205.0)],
+    // windows -> supervision / reader
+    &[(875.0, 315.0), (875.0, 365.0), (560.0, 365.0), (560.0, 410.0)],
+    &[(875.0, 365.0), (940.0, 365.0), (940.0, 410.0)],
+    // supervision / reader -> lease
+    &[(560.0, 515.0), (560.0, 550.0), (650.0, 550.0), (650.0, 585.0)],
+    &[(940.0, 515.0), (940.0, 550.0), (650.0, 550.0)],
+];
+
+struct Diagram {
+    selected: Option<usize>,
+}
+
+impl Diagram {
+    fn scale(bounds: Rectangle) -> f32 {
+        (bounds.width / 1150.0).min(bounds.height / 700.0)
+    }
+}
+
+impl canvas::Program<Message> for Diagram {
+    type State = ();
+
+    fn update(
+        &self,
+        _state: &mut (),
+        event: &canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        let canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event
+        else {
+            return None;
+        };
+        let pos = cursor.position_in(bounds)?;
+        let s = Self::scale(bounds);
+        let (x, y) = (pos.x / s, pos.y / s);
+        NODES
+            .iter()
+            .position(|n| x >= n.x && x <= n.x + n.w && y >= n.y && y <= n.y + n.h)
+            .map(|i| canvas::Action::publish(Message::NodeClicked(i)).and_capture())
+    }
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let s = Self::scale(bounds);
+        frame.scale(s);
+
+        // Connectors first, under the nodes.
+        for link in LINKS {
+            let path = Path::new(|p| {
+                p.move_to(Point::new(link[0].0, link[0].1));
+                for &(x, y) in &link[1..] {
+                    p.line_to(Point::new(x, y));
+                }
+            });
+            frame.stroke(
+                &path,
+                Stroke::default()
+                    .with_color(Color::from_rgb8(0x66, 0x66, 0x66))
+                    .with_width(2.0),
+            );
+        }
+
+        for (i, node) in NODES.iter().enumerate() {
+            let rect = Path::rounded_rectangle(
+                Point::new(node.x, node.y),
+                Size::new(node.w, node.h),
+                16.0.into(),
+            );
+            frame.fill(&rect, node.kind.fill());
+            let selected = self.selected == Some(i);
+            frame.stroke(
+                &rect,
+                Stroke::default()
+                    .with_color(if selected { FG } else { node.kind.border() })
+                    .with_width(if selected { 4.0 } else { 2.0 }),
+            );
+            let cx = node.x + node.w / 2.0;
+            let title_y = if node.sub.is_empty() {
+                node.y + node.h / 2.0
+            } else {
+                node.y + node.h / 2.0 - 20.0
+            };
+            frame.fill_text(canvas::Text {
+                content: node.title.to_string(),
+                position: Point::new(cx, title_y),
+                color: FG,
+                size: 30.0.into(),
+                font: bold(),
+                align_x: iced::alignment::Horizontal::Center.into(),
+                align_y: iced::alignment::Vertical::Center,
+                ..canvas::Text::default()
+            });
+            if !node.sub.is_empty() {
+                frame.fill_text(canvas::Text {
+                    content: node.sub.to_string(),
+                    position: Point::new(cx, node.y + node.h / 2.0 + 22.0),
+                    color: node.kind.sub_color(),
+                    size: 24.0.into(),
+                    align_x: iced::alignment::Horizontal::Center.into(),
+                    align_y: iced::alignment::Vertical::Center,
+                    ..canvas::Text::default()
+                });
+            }
+        }
+
+        // Legend.
+        for (x, color, label) in [
+            (430.0, Kind::Accepted.border(), "Accepted"),
+            (590.0, Kind::Scope.border(), "Implementation scope"),
+        ] {
+            frame.fill(
+                &Path::circle(Point::new(x, 685.0), 6.0),
+                color,
+            );
+            frame.fill_text(canvas::Text {
+                content: label.to_string(),
+                position: Point::new(x + 14.0, 685.0),
+                color: MUTED,
+                size: 17.0.into(),
+                align_y: iced::alignment::Vertical::Center,
+                ..canvas::Text::default()
+            });
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
 fn main() -> iced::Result {
     iced::application(boot, update, view)
         .title("gev — iced prototype")
-        .window_size((1280.0, 760.0))
+        .window_size((1280.0, 860.0))
         .theme(|_: &State| Theme::Dark)
         .run()
 }
