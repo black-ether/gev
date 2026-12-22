@@ -1,0 +1,19 @@
+[package]
+name = "gev-iced-prototype"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "gev-iced"
+path = "src/main.rs"
+
+[dependencies]
+# Pinned: iced is 0.x and breaks APIs between minor releases.
+# tiny-skia = software renderer (no GPU needed); wgpu is the
+# alternative default. image/svg/markdown are opt-in widgets.
+iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "thread-pool", "x11", "wayland", "crisp", "fira-sans", "image-without-codecs", "svg", "markdown", "canvas"] }
+# Only the codecs gev needs; iced's "image" feature enables every format.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[profile.release]
+strip = true
