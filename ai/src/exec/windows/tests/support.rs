@@ -110,6 +110,8 @@ extern "system" {
     fn CreateEventW(attrs: *const core::ffi::c_void, manual: BOOL, initial: BOOL, name: *const u16) -> HANDLE;
     fn SetEvent(handle: HANDLE) -> BOOL;
     fn GetLastError() -> u32;
+    fn VirtualAlloc(address: *mut core::ffi::c_void, size: usize, allocation_type: u32, protect: u32) -> *mut core::ffi::c_void;
+    fn VirtualFree(address: *mut core::ffi::c_void, size: usize, free_type: u32) -> BOOL;
     fn GetConsoleWindow() -> HANDLE;
     fn GetConsoleCP() -> u32;
     fn GetConsoleOutputCP() -> u32;
@@ -271,6 +273,239 @@ fn main() {
             write_atomic(&args[5], "OK");
             thread::sleep(Duration::from_millis(30000));
             let _ = (inner_job, desc_handle);
+            std::process::exit(0);
+        }
+        Some("process_spawn") => {
+            let count: usize = args[2].parse().unwrap();
+            let hold_ms: u64 = args[3].parse().unwrap();
+            println!("SPAWN_BEGIN pid={}", std::process::id());
+            let exe = std::env::current_exe().expect("current exe");
+            let mut children = Vec::new();
+            let mut ok = 0usize;
+            let mut fail = 0usize;
+            for index in 0..count {
+                match Command::new(&exe)
+                    .arg("silent")
+                    .arg(hold_ms.to_string())
+                    .spawn()
+                {
+                    Ok(child) => {
+                        println!("SPAWN_OK index={index} pid={}", child.id());
+                        children.push(child);
+                        ok += 1;
+                    }
+                    Err(error) => {
+                        println!(
+                            "SPAWN_FAIL index={index} raw={:?} error={}",
+                            error.raw_os_error(),
+                            error
+                        );
+                        fail += 1;
+                    }
+                }
+            }
+            println!("SPAWN_TOTAL ok={ok} fail={fail}");
+            let _ = std::io::stdout().flush();
+            thread::sleep(Duration::from_millis(hold_ms));
+            for mut child in children {
+                if let Err(error) = child.wait() {
+                    println!("SPAWN_WAIT_FAIL error={error}");
+                }
+            }
+            println!("SPAWN_DONE");
+            let _ = std::io::stdout().flush();
+            std::process::exit(0);
+        }
+        Some("nested_limit") => {
+            let attempts: usize = args[2].parse().unwrap();
+            let hold_ms: u64 = args[3].parse().unwrap();
+            println!("NESTED_BEGIN pid={}", std::process::id());
+            let inner_job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+            if inner_job.is_null() {
+                println!("NESTED_CREATE_FAIL error={}", unsafe { GetLastError() });
+                std::process::exit(90);
+            }
+            let exe = std::env::current_exe().expect("current exe");
+            let mut children = Vec::new();
+            let mut spawned = 0usize;
+            let mut spawn_fail = 0usize;
+            let mut assigned = 0usize;
+            let mut assign_fail = 0usize;
+            for index in 0..attempts {
+                match Command::new(&exe)
+                    .arg("silent")
+                    .arg(hold_ms.to_string())
+                    .spawn()
+                {
+                    Ok(child) => {
+                        let pid = child.id();
+                        spawned += 1;
+                        let handle = unsafe { OpenProcess(0x0001 | 0x0100 | 0x1000, 0, pid) };
+                        if handle.is_null() {
+                            println!(
+                                "NESTED_ASSIGN_FAIL index={index} pid={pid} error=open:{}",
+                                unsafe { GetLastError() }
+                            );
+                            assign_fail += 1;
+                        } else {
+                            let ok = unsafe { AssignProcessToJobObject(inner_job, handle) };
+                            if ok == 0 {
+                                println!(
+                                    "NESTED_ASSIGN_FAIL index={index} pid={pid} error={}",
+                                    unsafe { GetLastError() }
+                                );
+                                assign_fail += 1;
+                            } else {
+                                println!("NESTED_OK index={index} pid={pid}");
+                                assigned += 1;
+                            }
+                            unsafe { CloseHandle(handle) };
+                        }
+                        children.push(child);
+                    }
+                    Err(error) => {
+                        println!(
+                            "NESTED_SPAWN_FAIL index={index} raw={:?} error={}",
+                            error.raw_os_error(),
+                            error
+                        );
+                        spawn_fail += 1;
+                    }
+                }
+            }
+            println!(
+                "NESTED_TOTAL spawned={spawned} spawn_fail={spawn_fail} assigned={assigned} assign_fail={assign_fail}"
+            );
+            let _ = std::io::stdout().flush();
+            thread::sleep(Duration::from_millis(hold_ms));
+            for mut child in children {
+                let _ = child.wait();
+            }
+            println!("NESTED_DONE");
+            let _ = std::io::stdout().flush();
+            std::process::exit(0);
+        }
+        Some("memory_alloc") => {
+            let chunk: usize = args[2].parse().unwrap();
+            let attempts: usize = args[3].parse().unwrap();
+            let hold_ms: u64 = args[4].parse().unwrap();
+            println!(
+                "ALLOC_BEGIN pid={} chunk_bytes={} attempts={}",
+                std::process::id(),
+                chunk,
+                attempts
+            );
+            let mut allocations: Vec<*mut core::ffi::c_void> = Vec::new();
+            let mut ok = 0usize;
+            let mut fail_at: Option<usize> = None;
+            let mut fail_error: Option<u32> = None;
+            for index in 0..attempts {
+                let ptr = unsafe {
+                    VirtualAlloc(ptr::null_mut(), chunk, 0x1000 | 0x2000, 0x04)
+                };
+                if ptr.is_null() {
+                    let error = unsafe { GetLastError() };
+                    println!("ALLOC_FAIL index={index} error={error}");
+                    fail_at = Some(index);
+                    fail_error = Some(error);
+                    break;
+                }
+                // Touch the first and last page so the allocation is real.
+                unsafe {
+                    *(ptr as *mut u8) = 1;
+                    *((ptr as *mut u8).add(chunk - 1)) = 1;
+                }
+                println!("ALLOC_OK index={index} ptr=0x{:X}", ptr as usize);
+                allocations.push(ptr);
+                ok += 1;
+            }
+            println!(
+                "ALLOC_TOTAL ok={ok} committed_bytes={} fail_at={:?} fail_error={:?}",
+                ok.saturating_mul(chunk),
+                fail_at,
+                fail_error
+            );
+            let _ = std::io::stdout().flush();
+            thread::sleep(Duration::from_millis(hold_ms));
+            for ptr in allocations {
+                unsafe {
+                    VirtualFree(ptr, 0, 0x8000);
+                }
+            }
+            println!("ALLOC_END");
+            let _ = std::io::stdout().flush();
+            std::process::exit(if fail_at.is_some() { 17 } else { 0 });
+        }
+        Some("memory_parent") => {
+            let count: usize = args[2].parse().unwrap();
+            let chunk: usize = args[3].parse().unwrap();
+            let hold_ms: u64 = args[4].parse().unwrap();
+            println!(
+                "TREE_BEGIN pid={} children={} chunk_bytes={}",
+                std::process::id(),
+                count,
+                chunk
+            );
+            let exe = std::env::current_exe().expect("current exe");
+            let mut children = Vec::new();
+            for index in 0..count {
+                match Command::new(&exe)
+                    .arg("memory_alloc")
+                    .arg(chunk.to_string())
+                    .arg("1")
+                    .arg(hold_ms.to_string())
+                    .spawn()
+                {
+                    Ok(child) => {
+                        println!("TREE_SPAWN_OK index={index} pid={}", child.id());
+                        children.push((index, child));
+                    }
+                    Err(error) => {
+                        println!(
+                            "TREE_SPAWN_FAIL index={index} raw={:?} error={}",
+                            error.raw_os_error(),
+                            error
+                        );
+                    }
+                }
+            }
+            for (index, mut child) in children {
+                match child.wait() {
+                    Ok(status) => println!(
+                        "TREE_WAIT index={index} success={} code={:?}",
+                        status.success(),
+                        status.code()
+                    ),
+                    Err(error) => println!("TREE_WAIT_FAIL index={index} error={error}"),
+                }
+            }
+            println!("TREE_DONE");
+            let _ = std::io::stdout().flush();
+            std::process::exit(0);
+        }
+        Some("console_hold") => {
+            let ready = &args[2];
+            let hold_ms: u64 = args[3].parse().unwrap();
+            let hwnd = unsafe { GetConsoleWindow() };
+            let mut processes = [0u32; 16];
+            let process_count = unsafe {
+                GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32)
+            };
+            let open = console_open("CONOUT$");
+            println!(
+                "CONSOLE_HOLD_BEGIN pid={} window={} console_process_count={process_count} open_conout={open}",
+                std::process::id(),
+                if hwnd.is_null() {
+                    "none".to_string()
+                } else {
+                    format!("0x{:X}", hwnd as usize)
+                }
+            );
+            let _ = std::io::stdout().flush();
+            write_atomic(ready, "OK");
+            thread::sleep(Duration::from_millis(hold_ms));
+            println!("CONSOLE_HOLD_END");
+            let _ = std::io::stdout().flush();
             std::process::exit(0);
         }
         Some("console_probe") => {

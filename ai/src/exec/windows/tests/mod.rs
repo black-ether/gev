@@ -9,6 +9,7 @@ mod ownership;
 mod prelaunch;
 mod resources;
 mod job_limits;
+mod resource_verification;
 mod supervision;
 mod emergency;
 
