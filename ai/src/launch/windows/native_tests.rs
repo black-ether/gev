@@ -307,3 +307,21 @@ fn creation_and_preparation_errors() {
         reference.raw_os_error()
     );
 }
+
+#[test]
+fn native_environment_preserves_windows_special_entry_in_child() {
+    let mut request = spec(&[]);
+    request.env = Environment::Replace(vec![
+        (OsString::from("=C:"), OsString::from(r"C:\Users\special")),
+        (OsString::from("GEV_SPECIAL_TEST"), OsString::from("kept")),
+    ]);
+    let report = report(request);
+    assert!(report.env.contains(&(
+        OsString::from("=C:"),
+        OsString::from(r"C:\Users\special")
+    )));
+    assert!(report.env.contains(&(
+        OsString::from("GEV_SPECIAL_TEST"),
+        OsString::from("kept")
+    )));
+}

@@ -242,17 +242,31 @@ fn compare_keys(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
     }
 }
 
+/// Ordinary Windows environment names reject `=`. Hidden special entries
+/// begin with `=` and have no further `=`, such as the inherited per-drive
+/// current-directory entries (`=C:`) carried in CreateProcessW blocks.
+fn valid_environment_name(key: &[u16]) -> bool {
+    if key.is_empty() || key.contains(&0) {
+        return false;
+    }
+    match key.split_first() {
+        Some((&first, rest)) if first == b'=' as u16 => {
+            !rest.is_empty() && !rest.contains(&(b'=' as u16))
+        }
+        _ => !key.contains(&(b'=' as u16)),
+    }
+}
+
 /// Encode the complete replacement without applying the command-line or
 /// ANSI environment limit to CreateProcessW's Unicode environment block.
+/// Ordinary names retain validation; legitimate hidden special entries such
+/// as `=C:` are preserved. The separate prepared shell-environment contract
+/// remains stricter and is not widened by this launcher encoding.
 pub(crate) fn encode_environment_block(env: &[(OsString, OsString)]) -> Result<Vec<u16>, String> {
     let mut entries = Vec::with_capacity(env.len());
     for (index, (name, value)) in env.iter().enumerate() {
         let key: Vec<_> = name.encode_wide().collect();
-        if key.is_empty()
-            || i32::try_from(key.len()).is_err()
-            || key.contains(&0)
-            || key.contains(&(b'=' as u16))
-        {
+        if i32::try_from(key.len()).is_err() || !valid_environment_name(&key) {
             return Err(format!(
                 "launch environment entry {index} has an invalid name"
             ));
@@ -536,6 +550,35 @@ mod tests {
         for env in invalid_cases {
             assert!(encode_environment_block(&env).is_err());
             assert!(build_windows_environment_block(&env).is_err());
+        }
+
+        // The restricted launcher preserves Windows hidden special entries,
+        // including inherited drive-current-directory entries; the separate
+        // prepared shell-environment contract stays stricter.
+        let special = vec![
+            (OsString::from("=C:"), OsString::from(r"C:\work")),
+            (OsString::from("=D:"), OsString::from(r"D:\other")),
+            (OsString::from("Path"), OsString::from(r"C:\Windows")),
+        ];
+        let launch_block = encode_environment_block(&special).unwrap();
+        assert_eq!(
+            decode_environment_block(&launch_block),
+            vec![
+                r"=C:=C:\work",
+                r"=D:=D:\other",
+                r"Path=C:\Windows"
+            ]
+        );
+        let prepared_error = build_windows_environment_block(&special)
+            .expect_err("prepared shell contract rejects '=' names");
+        assert!(prepared_error.contains("unrepresentable name"), "{prepared_error}");
+
+        for malformed in [
+            vec![(OsString::from("="), OsString::from("x"))],
+            vec![(OsString::from("=A=B"), OsString::from("x"))],
+            vec![(OsString::from("=="), OsString::from("x"))],
+        ] {
+            assert!(encode_environment_block(&malformed).is_err());
         }
     }
 

@@ -20,13 +20,17 @@ use crate::exec::{
     ExecutionId, PreparedExecRequest, ResolvedShell,
 };
 use std::ffi::OsString;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
 use windows_sys::Win32::System::JobObjects::{
-    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
+use windows_sys::Win32::System::Threading::OpenProcess;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -483,6 +487,131 @@ fn active_process_limit_enforced_with_control_and_nested_job_containment() {
     assert!(spawned + 1 <= 4, "nested active cap: {total}");
     assert!(samples.peak_active <= 5, "{samples:?}");
     assert!(samples.peak_pids.iter().any(|p| p.contains("conhost.exe")));
+}
+
+#[test]
+fn genuine_nested_job_grandchildren_and_flag_off_controls() {
+    let _fixture = fixture_guard();
+    let dir = temp_dir("h4c-genuine-controls");
+    let _cleanup = CleanupDir(dir.clone());
+
+    // Genuine nested job: the outer leader spawns a child that joins an inner
+    // job before creating grandchildren. The inner-job member's children
+    // remain bounded by the ancestor job's active-process limit.
+    test_seams::reset_operation_counters();
+    test_seams::arm_resource_policy(small_policy(4, MIB, None));
+    test_seams::arm_measurement_snapshot(exact_snapshot(64 * MIB));
+    let registry = Arc::new(WindowsOwnershipRegistry::fixture());
+    let dispatch = fresh_dispatch();
+    let args = vec![
+        "nested_grandchildren".to_string(),
+        "3".to_string(),
+        "700".to_string(),
+    ];
+    let (run, output, samples) = run_direct(
+        registry.clone(),
+        dispatch,
+        &args,
+        &dir,
+        Duration::from_secs(10),
+    );
+    assert_eq!(run.result.outcome, ExecOutcome::Exited(0), "{output}");
+    assert_reclaimed(&registry, dispatch, &run.result, "genuine nested control");
+    assert!(
+        output_line(&output, "GRAND_JOIN ").contains("ok"),
+        "inner job join failed:\n{output}"
+    );
+    let total = output_line(&output, "GRAND_TOTAL ");
+    let spawned = token_u32(total, "spawned");
+    let fail = token_u32(total, "fail");
+    assert_eq!(spawned, 2, "nested grandchildren:\n{output}");
+    assert_eq!(fail, 1, "nested grandchildren:\n{output}");
+    assert_eq!(spawned + fail, 3, "{output}");
+    assert!(samples.peak_active <= 5, "{samples:?}");
+    println!(
+        "H4C genuine-nested-limit: limit=4 {total} peak_active={} peak_members={:?}",
+        samples.peak_active, samples.peak_pids
+    );
+
+    // Flag-off control: the same leader/children topology under a job with
+    // KILL_ON_JOB_CLOSE and JOB_MEMORY set but ACTIVE_PROCESS unset. The
+    // ActiveProcessLimit field is deliberately 3 yet ignored without its flag.
+    let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+    let job = OwnedHandle::from_null_on_failure(raw).expect("flag-off control job");
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY;
+    info.BasicLimitInformation.ActiveProcessLimit = 3;
+    info.JobMemoryLimit = usize::try_from(256 * MIB).expect("control ceiling fits usize");
+    let configured = unsafe {
+        SetInformationJobObject(
+            job.raw().expect("job raw"),
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    assert_ne!(
+        configured, 0,
+        "configure flag-off job failed: {}",
+        unsafe { GetLastError() }
+    );
+    let ready = dir.join("flag-off.ready");
+    let trigger = dir.join("flag-off.trigger");
+    let helper = Command::new(helper_exe())
+        .args([
+            "process_spawn_wait",
+            "3",
+            "300",
+            ready.to_string_lossy().as_ref(),
+            trigger.to_string_lossy().as_ref(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn flag-off helper");
+    let pid: u32 = wait_for_file(&ready, Duration::from_secs(3))
+        .trim()
+        .parse()
+        .expect("helper pid");
+    let process = unsafe { OpenProcess(0x0001 | 0x0100 | 0x1000, 0, pid) };
+    assert!(
+        !process.is_null(),
+        "open flag-off helper failed: {}",
+        unsafe { GetLastError() }
+    );
+    let assigned = unsafe {
+        windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(
+            job.raw().expect("job raw"),
+            process,
+        )
+    };
+    let assign_error = unsafe { GetLastError() };
+    unsafe { CloseHandle(process) };
+    assert_ne!(
+        assigned, 0,
+        "assign flag-off helper to job failed: {assign_error}"
+    );
+    std::fs::write(&trigger, "go").expect("release flag-off helper");
+    let result = helper.wait_with_output().expect("flag-off helper completes");
+    let output = String::from_utf8_lossy(&result.stdout);
+    assert!(result.status.success(), "{output}");
+    let total = output_line(&output, "SPAWN_TOTAL ");
+    assert_eq!(token_u32(total, "ok"), 3, "{output}");
+    assert_eq!(token_u32(total, "fail"), 0, "{output}");
+    let readback = query_job_extended_limits(job.raw().expect("job raw"))
+        .expect("query flag-off job limits");
+    assert_eq!(
+        readback.BasicLimitInformation.LimitFlags,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY
+    );
+    // Without ACTIVE_PROCESS, Windows ignores the submitted field and
+    // reports zero on readback; all three children still spawned.
+    assert_eq!(readback.BasicLimitInformation.ActiveProcessLimit, 0);
+    job.close().expect("close flag-off job");
+    println!(
+        "H4C flag-off-control: flags=0x2200 active_field=3 {total} assigned=true"
+    );
 }
 
 #[test]

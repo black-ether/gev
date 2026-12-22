@@ -34,8 +34,10 @@ pub(super) struct WindowsResourcePolicy {
 }
 
 /// Candidate operating limits sized from the measured snapshot. The lease
-/// applies these exact values to the private Job Object before assignment and
-/// resume; callers never recompute them.
+/// submits these exact values to the private Job Object before assignment and
+/// resume; callers never recompute them. Windows `JobMemoryLimit` readback and
+/// enforcement are page-granular: an exact odd-page submitted commit limit can
+/// read back lower after the OS rounds the effective limit down to whole pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SizedResourceLimits {
     pub(super) active_process_limit: u32,
@@ -159,8 +161,10 @@ impl WindowsResourcePolicy {
                 self.commit_admission_floor / MIB,
             ));
         }
-        // Candidate ceiling: half of the measured available commit, optionally
-        // capped. No lower clamp; an admitted 1 GiB floor is already >= 512 MiB.
+        // Candidate ceiling: exact half of the measured available commit,
+        // optionally capped. This is the exact byte value submitted to the job;
+        // Windows may round the effective JobMemoryLimit readback down to a
+        // page boundary. No lower clamp; an admitted 1 GiB floor is >= 512 MiB.
         let half = snapshot.available_commit_bytes / 2;
         let job_commit_limit = match self.job_commit_cap {
             Some(cap) => half.min(cap),
