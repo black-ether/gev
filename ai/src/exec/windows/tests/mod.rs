@@ -7,6 +7,7 @@ mod transport;
 mod support;
 mod ownership;
 mod prelaunch;
+mod resources;
 mod supervision;
 mod emergency;
 

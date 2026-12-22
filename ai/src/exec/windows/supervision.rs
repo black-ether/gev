@@ -25,6 +25,7 @@ use super::lease::{
 };
 use super::native::{call_resume_thread, ProcThreadAttributeList};
 use super::registry::WindowsOwnershipRegistry;
+use super::resources::{self, WindowsResourcePolicy};
 use super::spec::{
     pre_spawn_run, validate_absolute_path, validate_command_line, validate_environment_block,
     WindowsProcessRun, WindowsProcessSpec,
@@ -261,10 +262,12 @@ pub(crate) fn execute_process(
     spec: &mut WindowsProcessSpec,
     control: ExecControl,
 ) -> WindowsProcessRun {
-    execute_with_output(
+    let policy = resources::configured_policy();
+    execute_with_output_using_policy(
         registry,
         dispatch_id,
         spec,
+        &policy,
         control,
         OutputLimits::default(),
         &[],
@@ -278,6 +281,32 @@ pub(crate) fn execute_with_output(
     registry: &WindowsOwnershipRegistry,
     dispatch_id: DispatchId,
     spec: &mut WindowsProcessSpec,
+    control: ExecControl,
+    limits: OutputLimits,
+    secrets: &[String],
+    progress: &mut dyn FnMut(&BoundedCollector),
+) -> WindowsProcessRun {
+    let policy = resources::configured_policy();
+    execute_with_output_using_policy(
+        registry,
+        dispatch_id,
+        spec,
+        &policy,
+        control,
+        limits,
+        secrets,
+        progress,
+    )
+}
+
+/// Shared supervisor entry carrying the executor's single resource policy.
+/// H4a measures and applies admission once before reservation; H4b consumes
+/// the admitted limits during private Job Object configuration.
+pub(super) fn execute_with_output_using_policy(
+    registry: &WindowsOwnershipRegistry,
+    dispatch_id: DispatchId,
+    spec: &mut WindowsProcessSpec,
+    policy: &WindowsResourcePolicy,
     control: ExecControl,
     limits: OutputLimits,
     secrets: &[String],
@@ -392,6 +421,23 @@ pub(crate) fn execute_with_output(
             ExecOutcome::TimedOut,
         );
     }
+
+    // Measure exact system commit and apply admission before any custody
+    // reservation, Job Object or process creation. The same snapshot sizes
+    // the candidate limits carried to lease setup in H4b; no second measure
+    // occurs after this point.
+    let _admitted_resources = match resources::measure_and_admit(policy) {
+        Ok(plan) => plan,
+        Err(reason) => {
+            return finish_prelaunch_run(
+                &mut setup,
+                execution_id,
+                timeout_clamped,
+                started,
+                ExecOutcome::SpawnFailed(reason),
+            );
+        }
+    };
 
     #[cfg(test)]
     if test_seams::PANIC_BEFORE_RESERVE.swap(false, std::sync::atomic::Ordering::SeqCst) {

@@ -73,6 +73,7 @@ mod lease;
 mod registry;
 mod acquisition;
 mod native;
+mod resources;
 mod spec;
 mod supervision;
 

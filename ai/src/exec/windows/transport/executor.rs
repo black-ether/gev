@@ -8,7 +8,8 @@ use super::super::super::{
     ExecOutcome, ExecResult, ExecutionSink, OutputExcerpt, OutputSnapshot, PreparedExecRequest,
     ShellExecutor, ShutdownOutcome,
 };
-use super::super::{execute_with_output, WindowsOwnershipRegistry};
+use super::super::resources::{self, WindowsResourcePolicy};
+use super::super::{execute_with_output_using_policy, WindowsOwnershipRegistry};
 use super::encoding::spec_from_prepared;
 
 /// Minimum interval between coalesced progress snapshots.
@@ -82,6 +83,7 @@ impl Drop for ProgressMailbox<'_> {
 pub struct WindowsShellExecutor {
     registry: WindowsOwnershipRegistry,
     pub(super) mailboxes: Mailboxes,
+    resource_policy: WindowsResourcePolicy,
 }
 
 impl WindowsShellExecutor {
@@ -89,6 +91,7 @@ impl WindowsShellExecutor {
         Self {
             registry: WindowsOwnershipRegistry::new(),
             mailboxes: Mutex::default(),
+            resource_policy: resources::configured_policy(),
         }
     }
 
@@ -114,7 +117,13 @@ impl ShellExecutor for WindowsShellExecutor {
         control: ExecControl,
         _sink: Arc<dyn ExecutionSink>,
     ) -> ExecResult {
-        run_prepared(&self.registry, &self.mailboxes, &req, control)
+        run_prepared(
+            &self.registry,
+            &self.mailboxes,
+            &self.resource_policy,
+            &req,
+            control,
+        )
     }
 
     fn custody_status(&self, id: CustodyId) -> Option<CustodyReport> {
@@ -158,6 +167,7 @@ impl ShellExecutor for WindowsShellExecutor {
 fn run_prepared(
     registry: &WindowsOwnershipRegistry,
     mailboxes: &Mailboxes,
+    resource_policy: &WindowsResourcePolicy,
     req: &PreparedExecRequest,
     control: ExecControl,
 ) -> ExecResult {
@@ -186,10 +196,11 @@ fn run_prepared(
         Ok(mailbox) => mailbox,
         Err(reason) => return failed(reason),
     };
-    execute_with_output(
+    execute_with_output_using_policy(
         registry,
         req.dispatch_id,
         &mut spec,
+        resource_policy,
         control,
         req.output_limits,
         req.redaction.secrets(),
@@ -207,5 +218,6 @@ pub(crate) fn execute_prepared(
 ) -> ExecResult {
     let mut req = req.clone();
     req.dispatch_id = dispatch_id;
-    run_prepared(registry, &Mutex::default(), &req, control)
+    let policy = resources::configured_policy();
+    run_prepared(registry, &Mutex::default(), &policy, &req, control)
 }

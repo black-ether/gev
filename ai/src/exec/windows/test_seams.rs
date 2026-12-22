@@ -1,5 +1,8 @@
 use std::cell::Cell;
 use std::collections::HashMap;
+
+use super::native::SystemCommitCounters;
+use super::resources::WindowsResourcePolicy;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -30,6 +33,10 @@ static FORCED_RESUME: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 static JOB_QUERY_FAILURE: Mutex<Option<(u32, usize)>> = Mutex::new(None);
 static FORCED_JOB_CREATION_FAILURE: Mutex<Option<u32>> = Mutex::new(None);
 static FORCED_JOB_CONFIGURATION_FAILURE: Mutex<Option<u32>> = Mutex::new(None);
+static FORCED_MEASUREMENT_FAILURE: Mutex<Option<u32>> = Mutex::new(None);
+static FORCED_MEASUREMENT_SNAPSHOT: Mutex<Option<SystemCommitCounters>> = Mutex::new(None);
+static FORCED_RESOURCE_POLICY: Mutex<Option<WindowsResourcePolicy>> = Mutex::new(None);
+static MEASUREMENT_CALLS: AtomicUsize = AtomicUsize::new(0);
 static FORCED_ATTRIBUTE_LIST_FAILURE: Mutex<Option<u32>> = Mutex::new(None);
 static CLEANUP_PANIC_MESSAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static CAPTURED_SPAWN: Mutex<Option<CapturedSpawn>> = Mutex::new(None);
@@ -278,6 +285,53 @@ pub(crate) fn take_attribute_list_failure() -> Option<u32> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()
+}
+
+pub(super) fn arm_measurement_failure(error: u32) {
+    *FORCED_MEASUREMENT_FAILURE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(error);
+}
+
+pub(super) fn take_measurement_failure() -> Option<u32> {
+    FORCED_MEASUREMENT_FAILURE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+pub(super) fn arm_measurement_snapshot(counters: SystemCommitCounters) {
+    *FORCED_MEASUREMENT_SNAPSHOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(counters);
+}
+
+pub(super) fn take_measurement_snapshot() -> Option<SystemCommitCounters> {
+    FORCED_MEASUREMENT_SNAPSHOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+pub(super) fn arm_resource_policy(policy: WindowsResourcePolicy) {
+    *FORCED_RESOURCE_POLICY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(policy);
+}
+
+pub(super) fn resource_policy(default: WindowsResourcePolicy) -> WindowsResourcePolicy {
+    FORCED_RESOURCE_POLICY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or(default)
+}
+
+pub(super) fn note_measurement_call() {
+    MEASUREMENT_CALLS.fetch_add(1, Ordering::SeqCst);
+}
+
+pub(super) fn measurement_calls() -> usize {
+    MEASUREMENT_CALLS.load(Ordering::SeqCst)
 }
 
 pub(crate) fn arm_handle_probe_failure(error: u32) {
@@ -530,6 +584,7 @@ pub(crate) fn reset_operation_counters() {
     TERMINATE_JOB_CALLS.store(0, Ordering::SeqCst);
     TERMINATE_PROCESS_CALLS.store(0, Ordering::SeqCst);
     GLOBAL_CLOSE_ATTEMPTS.store(0, Ordering::SeqCst);
+    MEASUREMENT_CALLS.store(0, Ordering::SeqCst);
     CHILD_HANDLES_CLOSED.store(false, Ordering::SeqCst);
     JOB_TERMINATION_OBSERVATIONS
         .lock()
@@ -568,6 +623,15 @@ pub(crate) fn reset_fixture_state() {
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
     *FORCED_JOB_CONFIGURATION_FAILURE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    *FORCED_MEASUREMENT_FAILURE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    *FORCED_MEASUREMENT_SNAPSHOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    *FORCED_RESOURCE_POLICY
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
     *FORCED_ATTRIBUTE_LIST_FAILURE

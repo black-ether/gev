@@ -81,6 +81,11 @@ ai/src/exec/windows/{native,spec,supervision}.rs
                     raw Win32 wrappers; process specification and pre-spawn
                     validation; supervision ordering, terminal cause,
                     execution and cleanup proofs
+ai/src/exec/windows/resources.rs
+                    private exact system-commit measurement, checked page
+                    arithmetic, candidate internal policy sizing and
+                    pre-spawn admission (no approved defaults; per-job OS
+                    limits remain separate)
 ai/src/exec/windows/transport.rs  Windows transport module root: shell
                     resolution, prepared-request transport and the concrete
                     WindowsShellExecutor facade (crate-visible as
@@ -184,21 +189,30 @@ src/detect.rs    language detection (+ rules.rs, lines.rs)
   process/job supervision, the overlapped reader, combined
   settlement and a concrete `WindowsShellExecutor` facade over
   shell resolution and transport (`windows.rs` with private
-  `handle`, `lease`, `registry`, `acquisition`, `native`, `spec`
-  and `supervision` modules; `windows/transport.rs` with private
-  `resolution`, `encoding` and `executor` modules; crate-visible
-  as `exec::windows`, publicly re-exported on Windows as
-  `exec::windows_shell` and `exec::WindowsShellExecutor`). The
-  Windows registry is anchored for the process lifetime —
-  recreating a facade cannot reset the budget, and its shutdown is
-  a process-exit operation, never per-session teardown. No host
-  attaches an executor yet. Production host enablement requires
-  host-appropriate system-resource protection and lifecycle
-  integration, plus host-wide reverse-inheritance protection on
-  Windows and verification of console-creation behaviour for
-  GUI/console parents. Custody capacity bounds authorized
-  ownership, not total system-resource consumption. Embedded
-  executor shutdown remains process-terminal.
+  `handle`, `lease`, `registry`, `acquisition`, `native`,
+  `resources`, `spec` and `supervision` modules;
+  `windows/transport.rs` with private `resolution`, `encoding`
+  and `executor` modules; crate-visible as `exec::windows`,
+  publicly re-exported on Windows as `exec::windows_shell` and
+  `exec::WindowsShellExecutor`). The Windows registry is anchored
+  for the process lifetime — recreating a facade cannot reset the
+  budget, and its shutdown is a process-exit operation, never
+  per-session teardown. Windows dispatch measures exact system
+  commit once before custody reservation and process creation,
+  fails closed without a custody charge when measurement or
+  admission is unusable, and sizes one internal candidate policy
+  value that holds unapproved verification inputs (no profile or
+  configuration surface). Measured headroom is advisory rather
+  than reserved capacity; custody capacity remains an ownership
+  bound, not total system-resource consumption; per-job operating
+  system limits remain H4b work. Hidden-console infrastructure
+  remains a normal job member. No host attaches an executor yet.
+  Production host enablement requires the remaining
+  host-appropriate system-resource protection (per-job OS limits
+  and approved policy values) and lifecycle integration, plus
+  host-wide reverse-inheritance protection on Windows and
+  verification of console-creation behaviour for GUI/console
+  parents. Embedded executor shutdown remains process-terminal.
 - **gev ↔ gev-editor is a registry dispatch, not a sibling
   call.** `gev open`/`new` resolve the registration under the
   config root and spawn argv-only with a cleared environment,

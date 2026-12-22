@@ -8,6 +8,7 @@ use windows_sys::Win32::System::JobObjects::{
     IsProcessInJob, JobObjectBasicAccountingInformation, QueryInformationJobObject,
     TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
 };
+use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::Threading::{
     DeleteProcThreadAttributeList, GetExitCodeProcess, InitializeProcThreadAttributeList,
     ResumeThread, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
@@ -109,6 +110,51 @@ impl ProcThreadAttributeList {
 impl Drop for ProcThreadAttributeList {
     fn drop(&mut self) {
         self.delete();
+    }
+}
+
+
+/// Exact page counters returned by the system commit measurement API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SystemCommitCounters {
+    pub(super) commit_total_pages: u64,
+    pub(super) commit_limit_pages: u64,
+    pub(super) page_size: u64,
+}
+
+/// Query exact system-wide commit totals and limit with `GetPerformanceInfo`.
+/// The Win32 failure code is preserved; no fallback value is synthesized.
+pub(super) fn query_system_commit() -> Result<SystemCommitCounters, u32> {
+    #[cfg(test)]
+    {
+        test_seams::note_measurement_call();
+        if let Some(code) = test_seams::take_measurement_failure() {
+            return Err(code);
+        }
+        if let Some(counters) = test_seams::take_measurement_snapshot() {
+            return Ok(counters);
+        }
+    }
+    let mut info = PERFORMANCE_INFORMATION {
+        cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..PERFORMANCE_INFORMATION::default()
+    };
+    // SAFETY: `info` is a writable structure of the declared size and `cb`
+    // matches its initialized length; no other pointer is passed.
+    let ok = unsafe {
+        GetPerformanceInfo(
+            &mut info as *mut PERFORMANCE_INFORMATION,
+            std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
+        )
+    };
+    if ok != 0 {
+        Ok(SystemCommitCounters {
+            commit_total_pages: info.CommitTotal as u64,
+            commit_limit_pages: info.CommitLimit as u64,
+            page_size: info.PageSize as u64,
+        })
+    } else {
+        Err(unsafe { GetLastError() })
     }
 }
 
