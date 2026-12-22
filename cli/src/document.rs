@@ -474,7 +474,12 @@ fn run_rrg_process(
     command
         .args(["--json", "-d", "32"])
         .arg(snapshot_path)
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        // SE2-H3b-M-R1: output() configured these implicitly;
+        // spawn() inherits unless told, which leaked rrg's
+        // stdout/stderr into the CLI's own and captured nothing.
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     // SE2-H3b-M (macOS): the shared host launch gate covers the
     // spawn only — std's internal pipe creation for the captured
     // stdout/stderr is part of the spawn on macOS — and is
