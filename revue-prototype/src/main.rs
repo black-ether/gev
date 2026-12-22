@@ -1,0 +1,266 @@
+//! Scratch prototype: revue as a possible gev front end.
+//!
+//! Deliberately thin. The UI owns no AI logic: Enter spawns
+//! `gev "<question>"` (path from $GEV_BIN, default `gev`), a reader
+//! thread forwards stdout chunks over a channel, and `Event::Tick`
+//! drains the channel into the markdown transcript. `--demo` fakes a
+//! streaming answer so the UI can be judged without a model.
+//!
+//! A real front end would host gev-ai's `Session` and poll it on
+//! Tick instead of shelling out; the subprocess route is used here
+//! because it needs no production-crate changes, and because the
+//! chunk timing it exposes is itself evidence (gev prints the final
+//! answer to stdout, so chunks may arrive whole).
+
+use revue::prelude::*;
+use std::io::Read;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::Instant;
+
+enum Msg {
+    Chunk(String),
+    Stderr(String),
+}
+
+struct Front {
+    transcript: String,
+    input: Input,
+    status: String,
+    rx: Option<Receiver<Msg>>,
+    child: Option<Child>,
+    started: Option<Instant>,
+    chunks: usize,
+    bytes: usize,
+    demo: bool,
+    demo_tokens: Vec<&'static str>,
+    demo_next: usize,
+    ticks: u64,
+}
+
+impl Front {
+    fn new(demo: bool) -> Self {
+        Self {
+            transcript: String::from(
+                "# gev\n\nAsk below. Enter sends the question to `gev`; \
+                 the answer renders here as markdown.\n",
+            ),
+            input: Input::new().placeholder("Ask gev...  (q quits when empty)"),
+            status: if demo {
+                "demo mode: Enter streams a fake answer".into()
+            } else {
+                "ready".into()
+            },
+            rx: None,
+            child: None,
+            started: None,
+            chunks: 0,
+            bytes: 0,
+            demo,
+            demo_tokens: Vec::new(),
+            demo_next: 0,
+            ticks: 0,
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.rx.is_some() || self.demo_next < self.demo_tokens.len()
+    }
+
+    fn ask(&mut self) {
+        let question = self.input.text().trim().to_string();
+        if question.is_empty() || self.busy() {
+            return;
+        }
+        self.input.clear();
+        self.transcript
+            .push_str(&format!("\n\n---\n\n**You:** {question}\n\n"));
+        self.chunks = 0;
+        self.bytes = 0;
+        self.started = Some(Instant::now());
+
+        if self.demo {
+            self.demo_tokens = vec![
+                "## Answer\n\n",
+                "This is a **fake streaming** answer, ",
+                "appended a few tokens per tick, ",
+                "to judge whether the markdown pane ",
+                "follows the tail and reflows cleanly.\n\n",
+                "- first point\n",
+                "- second point with `inline code`\n",
+                "- third point, a longer one that should wrap at the pane width without breaking the layout\n\n",
+                "```rust\nfn main() {\n    println!(\"hello from gev\");\n}\n```\n\n",
+                "> A block quote to check styling.\n",
+            ];
+            self.demo_next = 0;
+            self.status = "streaming (demo)...".into();
+            return;
+        }
+
+        let gev = std::env::var("GEV_BIN").unwrap_or_else(|_| "gev".into());
+        let spawned = Command::new(&gev)
+            .arg(&question)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        match spawned {
+            Ok(mut child) => {
+                let (tx, rx) = channel::<Msg>();
+                if let Some(mut out) = child.stdout.take() {
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            match out.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    let s = String::from_utf8_lossy(&buf[..n]).into_owned();
+                                    if tx.send(Msg::Chunk(s)).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                if let Some(mut err) = child.stderr.take() {
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        let mut s = String::new();
+                        let _ = err.read_to_string(&mut s);
+                        if !s.trim().is_empty() {
+                            let _ = tx.send(Msg::Stderr(s));
+                        }
+                    });
+                }
+                self.rx = Some(rx);
+                self.child = Some(child);
+                self.status = format!("asking {gev} ...");
+            }
+            Err(e) => {
+                self.transcript
+                    .push_str(&format!("> could not spawn `{gev}`: {e}\n"));
+                self.status = "spawn failed (set GEV_BIN)".into();
+            }
+        }
+    }
+
+    /// Drain subprocess messages / advance the demo stream.
+    /// Returns true when the UI needs a redraw.
+    fn on_tick(&mut self) -> bool {
+        self.ticks += 1;
+        let mut dirty = false;
+
+        if self.demo_next < self.demo_tokens.len() && self.ticks % 4 == 0 {
+            let tok = self.demo_tokens[self.demo_next];
+            self.demo_next += 1;
+            self.chunks += 1;
+            self.bytes += tok.len();
+            self.transcript.push_str(tok);
+            dirty = true;
+            if self.demo_next == self.demo_tokens.len() {
+                self.finish("demo done");
+            }
+        }
+
+        if let Some(rx) = &self.rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(Msg::Chunk(s)) => {
+                        self.chunks += 1;
+                        self.bytes += s.len();
+                        self.transcript.push_str(&s);
+                        dirty = true;
+                    }
+                    Ok(Msg::Stderr(s)) => {
+                        // gev progress/errors go to stderr; keep them
+                        // visible in the transcript, not just status.
+                        for line in s.lines() {
+                            let line = line.trim();
+                            if !line.is_empty() {
+                                self.transcript.push_str(&format!("> {line}\n"));
+                            }
+                        }
+                        dirty = true;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        if self.rx.is_some() {
+            if let Some(child) = &mut self.child {
+                if let Ok(Some(status)) = child.try_wait() {
+                    // Give the reader threads a beat to flush, then close.
+                    self.child = None;
+                    self.rx = None;
+                    self.finish(&format!("gev exited {}", status.code().unwrap_or(-1)));
+                    dirty = true;
+                }
+            }
+        }
+        dirty
+    }
+
+    fn finish(&mut self, what: &str) {
+        let secs = self
+            .started
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        self.status = format!(
+            "{what}: {} chunk(s), {} bytes, {:.2}s",
+            self.chunks, self.bytes, secs
+        );
+        self.started = None;
+    }
+}
+
+impl View for Front {
+    fn render(&self, ctx: &mut RenderContext) {
+        let layout = vstack()
+            .gap(1)
+            .child_sized(
+                Text::new("gev — revue front-end prototype").bold().fg(Color::CYAN),
+                1,
+            )
+            .child_flex(
+                Border::rounded()
+                    .title("Transcript")
+                    .child(markdown(&self.transcript)),
+                1.0,
+            )
+            .child_sized(Border::rounded().child(self.input.clone()), 3)
+            .child_sized(
+                Text::new(format!(
+                    "{}   |   Enter: ask   q/Ctrl+C: quit",
+                    self.status
+                ))
+                .fg(Color::rgb(128, 128, 128)),
+                1,
+            );
+        layout.render(ctx);
+    }
+}
+
+fn main() -> Result<()> {
+    let demo = std::env::args().any(|a| a == "--demo");
+    let mut app = App::builder().build();
+    app.run(Front::new(demo), |event, state, app| match event {
+        Event::Tick => state.on_tick(),
+        Event::Key(key) if key.key == Key::Char('c') && key.ctrl => {
+            app.quit();
+            false
+        }
+        Event::Key(key) if key.key == Key::Char('q') && state.input.text().is_empty() => {
+            app.quit();
+            false
+        }
+        Event::Key(key) if key.key == Key::Enter => {
+            state.ask();
+            true
+        }
+        Event::Key(key) => state.input.handle_key(&key.key),
+        _ => false,
+    })
+}

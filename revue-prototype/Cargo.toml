@@ -1,0 +1,26 @@
+# Scratch prototype only (branch scratch/revue-frontend-prototype).
+# Evaluates revue 3.19.0 as a possible gev front end. Not part of any
+# production package: standalone workspace, no production crate depends
+# on it, and it depends on no production crate (it shells out to `gev`).
+[workspace]
+
+[package]
+name = "gev-revue-prototype"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Scratch prototype: revue TUI front end shelling out to gev"
+
+[[bin]]
+name = "gev-revue"
+path = "src/main.rs"
+
+[dependencies]
+# Pinned exactly, following the repo convention. Minimal feature set:
+# no async runtime, no config, no tree-sitter syntax highlighting,
+# no image/clipboard/http. Markdown only (pulldown-cmark, which gev
+# already evaluated for its own renderer).
+revue = { version = "=3.19.0", default-features = false, features = ["markdown"] }
+
+[profile.release]
+strip = true
