@@ -165,6 +165,17 @@ the dense sweep's syscall count).
 Net: every M5 condition except M6 is met on both runners. M6
 awaits run `50944224127`.
 
+**Closing update (2026-12-22):** run `50944224127` completed
+**success on both runners** — all 6 probe tests pass. M1/M6 now
+has real evidence: control spawn inherits the target
+(helper_exit=42), `POSIX_SPAWN_CLOEXEC_DEFAULT` strips it
+(helper_exit=0). Repeat figures on arm: dense sweep 2.004 ms,
+ungated race 236/300, gated 0/200, M2 CONSISTENT both modes.
+With that, **all M5 conditions are met on both runners**; the
+conditional recommendation in this record is confirmed, subject
+to the outstanding sysctl-lowering item under Unresolved
+limitations.
+
 ## Unresolved limitations (regardless of probe outcome)
 
 1. `kern.maxfilesperproc` lowering: untested — needs an isolated
