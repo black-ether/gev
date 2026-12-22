@@ -21,6 +21,7 @@ on:
       - ai/tests/se2h3b_macos.rs
       - cli/src/extensions.rs
       - cli/src/document.rs
+      - cli/tests/cli_pipes.rs
       - .github/workflows/h3b-macos-verify.yml
 
 permissions:
@@ -57,6 +58,16 @@ jobs:
           cargo test --test se2a2_unix
           cargo test --test se2a3_unix
           cargo test --test se2h2_unix -- --test-threads=1
+      - name: concurrent daemon starts, bounded repetitions (R3)
+        working-directory: cli
+        run: |
+          cargo test --test cli_pipes --no-run
+          BIN=$(ls -t ../target/debug/build/gev-cli/*/out/cli_pipes-* | grep -v '\.d$' | head -1)
+          echo "test binary: $BIN"
+          for i in $(seq 1 10); do
+            echo "--- repetition $i ---"
+            "$BIN" --exact daemon_concurrent_starts_report_success_once --nocapture
+          done
       - name: gev-cli tests (extension + document/rrg paths)
         working-directory: cli
         run: cargo test --no-fail-fast

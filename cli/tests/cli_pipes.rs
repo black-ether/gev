@@ -276,7 +276,7 @@ impl TempHome {
         std::fs::create_dir_all(&workdir).unwrap();
         let mut cmd = self.base_command(Path::new(env!("CARGO_BIN_EXE_gev")));
         cmd.args(args).current_dir(&workdir);
-        cmd.output().expect("the gev binary runs")
+        cmd.output_gated().expect("the gev binary runs")
     }
 
     /// Run the real `gev` binary with piped stdin:
@@ -346,11 +346,52 @@ impl Drop for TempHome {
     }
 }
 
+/// SE2-H3b-M-R3 (macOS): std's Darwin pipe creation is not
+/// atomic — `pipe()` is followed by a separate CLOEXEC mark — so
+/// two ungated spawns in this process can inherit each other's
+/// not-yet-marked pipe writers, and a long-lived child (the
+/// daemon) can carry one, delaying EOF for a sibling's reader
+/// (Codex's SE2-H3b-M-R2 investigation). Every subprocess
+/// creation in this binary therefore goes through the shared
+/// launch gate on macOS: held across the spawn only, released
+/// before any wait, read, drain or cleanup. On other platforms
+/// these helpers are the plain std calls, unchanged.
+trait GateSpawn {
+    fn spawn_gated(&mut self) -> std::io::Result<std::process::Child>;
+    fn output_gated(&mut self) -> std::io::Result<Output>;
+    fn status_gated(&mut self) -> std::io::Result<std::process::ExitStatus>;
+}
+
+impl GateSpawn for Command {
+    fn spawn_gated(&mut self) -> std::io::Result<std::process::Child> {
+        #[cfg(target_os = "macos")]
+        let _gate = gev_ai::spawn_gate::acquire();
+        self.spawn()
+    }
+
+    fn output_gated(&mut self) -> std::io::Result<Output> {
+        // output() configures stdin as null and stdout/stderr as
+        // piped when the caller configured none of them; neither
+        // call site configures any, so set all three explicitly
+        // and the split spawn + wait_with_output is exact.
+        self.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        self.spawn_gated()?.wait_with_output()
+    }
+
+    fn status_gated(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        // status() is spawn + wait with stdio inherited; spawn
+        // inherits by default, so nothing to configure.
+        self.spawn_gated()?.wait()
+    }
+}
+
 fn spawn_with_stdin(cmd: &mut Command, stdin_bytes: &[u8]) -> Output {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("the gev binary spawns");
+    let mut child = cmd.spawn_gated().expect("the gev binary spawns");
     child
         .stdin
         .take()
@@ -720,7 +761,7 @@ fn fake_rrg_master() -> Arc<MasterFixture> {
         .arg(&source)
         .arg("-o")
         .arg(&out)
-        .status()
+        .status_gated()
         .expect("rustc runs to build the fake rrg");
     assert!(status.success(), "the fake rrg compiles");
     let master = Arc::new(MasterFixture {
@@ -1172,7 +1213,7 @@ fn a_missing_file_is_a_named_failure() {
             .arg(&doc)
             .env("FAKE_RRG_RECORD", &control_record)
             .env("FAKE_RRG_EVENT_HANDLE", &handle)
-            .output()
+            .output_gated()
             .unwrap();
         assert!(control.status.success());
         let control_text = std::fs::read_to_string(&control_record).unwrap();
@@ -1309,7 +1350,7 @@ impl DaemonChild {
             cmd.env(name, value);
         }
         let mut child = Self(cmd.arg("--serve-ai").stdin(Stdio::null())
-            .stdout(Stdio::piped()).spawn().unwrap());
+            .stdout(Stdio::piped()).spawn_gated().unwrap());
         let mut line = String::new();
         BufReader::new(child.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
         assert_eq!(line.trim_end(), "gev: AI daemon ready");
@@ -2047,7 +2088,7 @@ fn c2_detached_turn_with_need_disabled_collects_the_final_answer() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_gated()
         .unwrap();
     // The turn id is reported on stderr at dispatch.
     let mut turn_id = String::new();
@@ -2413,7 +2454,7 @@ fn daemon_persistent_session_survives_a_killed_client_turn() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_gated()
         .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while stub.bodies().is_empty() {
@@ -2556,7 +2597,7 @@ fn daemon_detached_turn_completes_after_client_death_and_attach_collects() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_gated()
         .unwrap();
     // The turn id is reported on stderr at dispatch.
     let mut turn_id = String::new();
@@ -2969,7 +3010,7 @@ fn daemon_unacknowledged_attach_never_collects_the_record() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_gated()
         .unwrap();
     let mut turn_id = String::new();
     {
@@ -3281,7 +3322,7 @@ fn daemon_cancel_turn_releases_a_detached_execution() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_gated()
         .unwrap();
     let mut turn_id = String::new();
     {
@@ -3423,7 +3464,7 @@ fn daemon_releases_execution_promptly_after_client_disconnect_mid_silence() {
         .args(["--backend", "daemon", "what is this?"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .spawn()
+        .spawn_gated()
         .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while stub.bodies().is_empty() {
@@ -3765,7 +3806,7 @@ fn daemon_refuses_concurrent_asks_and_cancels_on_client_exit() {
     let mut active = DaemonChild(home.base_command(exe)
         .args(["--backend", "daemon", "--log", "first question"])
         .env("GEV_AI_LOG_DIR", &logs).stdin(Stdio::null()).stdout(Stdio::null())
-        .stderr(Stdio::null()).spawn().unwrap());
+        .stderr(Stdio::null()).spawn_gated().unwrap());
     partial_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let busy = home.run(&["--backend", "daemon", "second question"]);
     assert_eq!(busy.status.code(), Some(1));
@@ -3807,7 +3848,7 @@ fn daemon_refuses_concurrent_asks_and_cancels_on_client_exit() {
             .args(["--backend", "daemon", "--log", "second question"])
             .env("GEV_AI_LOG_DIR", &follow_logs)
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-            .spawn().unwrap();
+            .spawn_gated().unwrap();
         // Admitted: the daemon creates the follow-up
         // session's log. Refused Busy: the attempt
         // exits; retry until the bound deadline.
@@ -4225,7 +4266,7 @@ fn daemon_cmd_env(
     }
     log_stage(format!("RUN gev {args:?}"));
     let started = std::time::Instant::now();
-    let mut child = cmd.spawn().expect("the gev binary spawns");
+    let mut child = cmd.spawn_gated().expect("the gev binary spawns");
     let (out_tx, out_rx) = std::sync::mpsc::channel();
     let mut out_pipe = child.stdout.take().expect("stdout is piped");
     let out_thread = std::thread::spawn(move || {
@@ -4499,7 +4540,7 @@ fn daemon_status_and_stop_refusal_while_busy() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_gated()
         .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while stub.bodies().is_empty() {
@@ -4644,7 +4685,7 @@ fn daemon_stop_confirms_for_unreaped_zombie() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("the foreground daemon spawns");
+    let mut child = cmd.spawn_gated().expect("the foreground daemon spawns");
     let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
     out.read_line(&mut line).expect("the ready line arrives");
