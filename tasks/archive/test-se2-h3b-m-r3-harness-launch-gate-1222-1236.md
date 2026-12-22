@@ -96,10 +96,9 @@ helpers reduce to the plain std calls.
 - Native: push of the correction re-fires
   `h3b-macos-verify.yml`, which now also runs the concurrent
   test for 10 bounded repetitions before the full gev-cli
-  suite on both runners. Run ID: **recorded in the delivery
-  report** (dispatched after this record's first commit, per
-  the R1 pattern). Results pending at record time; polling
-  stops here. EOF outcomes in that run must be read apart from
+  suite on both runners. Corrected revision `617922a`; run
+  ID **`50973864976`**, queued when recorded. Results pending
+  at record time; polling stops here. EOF outcomes in that run must be read apart from
   the separately discovered daemon log-opening failure
   (R2 §Separate finding), which this correction does not
   address.
