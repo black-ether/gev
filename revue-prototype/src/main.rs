@@ -13,6 +13,7 @@
 //! answer to stdout, so chunks may arrive whole).
 
 use revue::prelude::*;
+use revue::widget::Slider; // not in the prelude in 3.19.0
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
@@ -243,7 +244,117 @@ impl View for Front {
     }
 }
 
+
+// ---------------------------------------------------------------------
+// --showcase: charts + interactive elements + the image gap.
+// Answers "can it do HTML-like UI?" concretely: bar chart, sparkline
+// and gauge render from live state; slider/checkbox/buttons are real
+// widgets but event routing is manual (the app matches keys/mouse and
+// mutates state — there is no DOM-style onClick bubbling); the Image
+// widget exists behind the `image` feature but paints placeholder
+// cells only in 3.19.0 (Kitty escape built, never emitted), so this
+// panel shows that placeholder behaviour as text instead of enabling
+// a feature that cannot display a picture yet.
+// ---------------------------------------------------------------------
+
+struct Showcase {
+    value: f64,       // 0..=100, driven by Left/Right and mouse wheel
+    animate: bool,    // Space toggles chart animation
+    ticks: u64,
+    history: Vec<f64>,
+}
+
+impl Showcase {
+    fn new() -> Self {
+        Self { value: 65.0, animate: true, ticks: 0, history: vec![40.0, 55.0, 48.0, 62.0] }
+    }
+}
+
+impl View for Showcase {
+    fn render(&self, ctx: &mut RenderContext) {
+        let t = self.ticks as f64 * 0.08;
+        let wave = if self.animate { t.sin() * 20.0 } else { 0.0 };
+        let chart = BarChart::new()
+            .bar("ask", (120.0 + wave).round())
+            .bar("pipe", (180.0 - wave * 0.5).round())
+            .bar("edit", (150.0 + wave * 0.3).round())
+            .bar("shell", self.value * 2.0)
+            .show_values(true)
+            .fg(Color::GREEN);
+        let left = Border::rounded().title("Charts (live)").child(
+            vstack()
+                .gap(1)
+                .child_flex(chart, 1.0)
+                .child_sized(Sparkline::new(self.history.clone()).fg(Color::CYAN), 1)
+                .child_sized(Gauge::new().value(self.value / 100.0).label("load"), 1),
+        );
+        let right = Border::rounded().title("Interactive").child(
+            vstack()
+                .gap(1)
+                .child_sized(
+                    Slider::new().value(self.value).range(0.0, 100.0)
+                        .label("shell").show_value(true).focused(true),
+                    1,
+                )
+                .child_sized(Checkbox::new("animate charts (Space)").checked(self.animate), 1)
+                .child_sized(
+                    hstack().gap(2)
+                        .child_sized(Button::primary("Ask"), 7)
+                        .child_sized(Button::new("Cancel"), 10),
+                    1,
+                )
+                .child_sized(Text::new("Left/Right or mouse wheel: slider"), 1)
+                .child_flex(
+                    Border::rounded().title("Image").child(Text::new(
+                        "Image widget: placeholder only in 3.19.0\n(no Kitty/Sixel output yet)",
+                    )),
+                    1.0,
+                ),
+        );
+        vstack()
+            .gap(1)
+            .child_sized(Text::new("gev — revue showcase: charts / interactive / image").bold().fg(Color::CYAN), 1)
+            .child_flex(hstack().gap(1).child_flex(left, 1.0).child_flex(right, 1.0), 1.0)
+            .child_sized(Text::new("q: quit"), 1)
+            .render(ctx);
+    }
+}
+
+fn run_showcase() -> Result<()> {
+    let mut app = App::builder().build();
+    app.run(Showcase::new(), |event, state, app| match event {
+        Event::Tick => {
+            state.ticks += 1;
+            if state.animate && state.ticks % 6 == 0 {
+                state.history.push(state.value);
+                if state.history.len() > 40 { state.history.remove(0); }
+                true
+            } else { state.animate }
+        }
+        Event::Key(key) if key.key == Key::Char('q') => { app.quit(); false }
+        Event::Key(key) if key.key == Key::Left => {
+            state.value = (state.value - 5.0).max(0.0); true
+        }
+        Event::Key(key) if key.key == Key::Right => {
+            state.value = (state.value + 5.0).min(100.0); true
+        }
+        Event::Key(key) if key.key == Key::Char(' ') => {
+            state.animate = !state.animate; true
+        }
+        Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollUp => {
+            state.value = (state.value + 5.0).min(100.0); true
+        }
+        Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollDown => {
+            state.value = (state.value - 5.0).max(0.0); true
+        }
+        _ => false,
+    })
+}
+
 fn main() -> Result<()> {
+    if std::env::args().any(|a| a == "--showcase") {
+        return run_showcase();
+    }
     let demo = std::env::args().any(|a| a == "--demo");
     let mut app = App::builder().build();
     app.run(Front::new(demo), |event, state, app| match event {

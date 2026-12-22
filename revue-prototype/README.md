@@ -16,6 +16,7 @@ and `Session::poll` fits revue's `Event::Tick`).
 cd revue-prototype
 cargo run --release            # Enter asks `gev` (GEV_BIN overrides path)
 cargo run --release -- --demo  # fake streaming answer, no model needed
+cargo run --release -- --showcase  # charts + slider/checkbox/buttons + image gap
 ```
 
 Keys: Enter = ask, `q` (empty input) or Ctrl+C = quit.
