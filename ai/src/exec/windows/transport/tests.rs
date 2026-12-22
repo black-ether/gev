@@ -106,6 +106,19 @@ fn powershell_encoded_command_is_utf16le_base64() {
 }
 
 #[test]
+fn powershell_command_source_sets_only_utf8_console_output() {
+    let command = "Write-Output '世界'";
+    assert_eq!(
+        powershell_command_source(command),
+        format!("{POWERSHELL_UTF8_OUTPUT_PREAMBLE}\n{command}")
+    );
+    assert!(POWERSHELL_UTF8_OUTPUT_PREAMBLE.contains("[Console]::OutputEncoding"));
+    assert!(POWERSHELL_UTF8_OUTPUT_PREAMBLE.contains("[System.Text.UTF8Encoding]::new($false)"));
+    assert!(!POWERSHELL_UTF8_OUTPUT_PREAMBLE.contains("InputEncoding"));
+    assert!(!POWERSHELL_UTF8_OUTPUT_PREAMBLE.contains("$OutputEncoding"));
+}
+
+#[test]
 fn command_line_quoting_handles_spaces_quotes_and_trailing_backslashes() {
     let args = vec![
         OsString::from("plain"),
@@ -235,7 +248,9 @@ fn production_git_bash_and_powershell_command_lines_keep_their_shapes() {
             OsString::from("-NoProfile"),
             OsString::from("-NonInteractive"),
             OsString::from("-EncodedCommand"),
-            OsString::from(powershell_encoded_command(command)),
+            OsString::from(powershell_encoded_command(&powershell_command_source(
+                command
+            ))),
         ]
     );
 }

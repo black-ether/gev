@@ -247,6 +247,24 @@ pub(super) fn powershell_encoded_command(command: &str) -> String {
     base64_encode(&bytes)
 }
 
+/// Prepended as its own statement before user source so `[Console]::Out` and
+/// `[Console]::Error` use BOM-free UTF-8 regardless of the console code page
+/// PowerShell inherited. `[Console]::InputEncoding` is not changed because
+/// stdin is NUL and unrelated to captured output; `$OutputEncoding` is already
+/// UTF-8 in PowerShell 7 and governs input to native commands, not console
+/// writes.
+pub(super) const POWERSHELL_UTF8_OUTPUT_PREAMBLE: &str =
+    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)";
+
+pub(super) fn powershell_command_source(command: &str) -> String {
+    let mut source =
+        String::with_capacity(POWERSHELL_UTF8_OUTPUT_PREAMBLE.len() + 1 + command.len());
+    source.push_str(POWERSHELL_UTF8_OUTPUT_PREAMBLE);
+    source.push('\n');
+    source.push_str(command);
+    source
+}
+
 pub(super) fn git_bash_invocation_args() -> Vec<OsString> {
     vec![
         OsString::from("--noprofile"),
@@ -262,7 +280,9 @@ fn powershell_invocation_args(command: &str) -> Vec<OsString> {
         OsString::from("-NoProfile"),
         OsString::from("-NonInteractive"),
         OsString::from("-EncodedCommand"),
-        OsString::from(powershell_encoded_command(command)),
+        OsString::from(powershell_encoded_command(&powershell_command_source(
+            command,
+        ))),
     ]
 }
 

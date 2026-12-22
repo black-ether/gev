@@ -27,7 +27,9 @@
 //! MSYSTEM, EXEPATH, HOME (unless prepared) and Git's PATH prefix
 //! after the explicit environment is installed. PowerShell 7 uses
 //! `-NoLogo -NoProfile -NonInteractive -EncodedCommand` with UTF-16LE
-//! Base64 source; `-ExecutionPolicy Bypass` is never used.
+//! Base64 source that begins with a BOM-free UTF-8 `[Console]::OutputEncoding`
+//! statement, so captured stdout and stderr are UTF-8 regardless of the
+//! inherited console code page; `-ExecutionPolicy Bypass` is never used.
 //!
 //! Transport capacity is validated against the exact UTF-16 command line
 //! (including terminator) and environment block (including terminators)
@@ -56,8 +58,8 @@ pub(crate) use executor::execute_prepared;
 
 #[cfg(test)]
 use encoding::{
-    base64_encode, build_windows_command_line, git_bash_invocation_args, powershell_encoded_command,
-    sanitize_transport_env,
+    base64_encode, build_windows_command_line, git_bash_invocation_args, powershell_command_source,
+    powershell_encoded_command, sanitize_transport_env, POWERSHELL_UTF8_OUTPUT_PREAMBLE,
 };
 #[cfg(test)]
 use executor::ProgressMailbox;

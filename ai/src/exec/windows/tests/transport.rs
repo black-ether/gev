@@ -19,6 +19,7 @@ use crate::exec::{
 };
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -527,10 +528,12 @@ fn transport_spec_powershell_args_encoding_and_private_variable_isolation() {
         !line.contains(command),
         "source must be encoded, not raw: {line}"
     );
-    // Base64 of UTF-16LE "Write-Output 'ok'; exit 0".
+    // Base64 of UTF-16LE preamble + newline + "Write-Output 'ok'; exit 0".
     assert_eq!(
         line.rsplit(' ').next(),
-        Some("VwByAGkAdABlAC0ATwB1AHQAcAB1AHQAIAAnAG8AawAnADsAIABlAHgAaQB0ACAAMAA="),
+        Some(
+            "WwBDAG8AbgBzAG8AbABlAF0AOgA6AE8AdQB0AHAAdQB0AEUAbgBjAG8AZABpAG4AZwAgAD0AIABbAFMAeQBzAHQAZQBtAC4AVABlAHgAdAAuAFUAVABGADgARQBuAGMAbwBkAGkAbgBnAF0AOgA6AG4AZQB3ACgAJABmAGEAbABzAGUAKQAKAFcAcgBpAHQAZQAtAE8AdQB0AHAAdQB0ACAAJwBvAGsAJwA7ACAAZQB4AGkAdAAgADAA"
+        ),
         "{line}"
     );
     let env_entries = decode_env_block(&spec.environment_block);
@@ -1033,6 +1036,65 @@ $d = "line1`nline2"
     }
     assert!(registry.status_for_dispatch(dispatch).is_none());
     assert!(registry.resources().is_empty());
+}
+
+#[test]
+fn native_powershell7_transport_utf8_output_under_legacy_console_code_page() {
+    let _fixture = fixture_guard();
+    let shell = resolve_native(ShellSelection::Explicit("pwsh"));
+    let root = crate::temp::TestDir::new("pwsh-legacy-console-cp");
+    let cwd = root.path().join("work");
+    fs::create_dir_all(&cwd).unwrap();
+    let stdout_text = "世界 stdout é";
+    let stderr_text = "世界 stderr é";
+    let command =
+        format!("[Console]::Out.Write('{stdout_text}')\n[Console]::Error.Write('{stderr_text}')");
+    let req = prepared_request(shell, &command, cwd.clone(), base_env(&[]));
+    let spec = spec_from_prepared(&req).unwrap();
+    let command_line = decode_command_line(&spec.command_line);
+    let env: Vec<(OsString, OsString)> = decode_env_block(&spec.environment_block)
+        .into_iter()
+        .map(|entry| {
+            let (name, value) = entry.split_once('=').expect("KEY=VALUE environment entry");
+            (OsString::from(name), OsString::from(value))
+        })
+        .collect();
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let shell_program = system_root.join("System32").join("cmd.exe");
+    for code_page in [437u32, 1252u32] {
+        let script = cwd.join(format!("run-{code_page}.cmd"));
+        fs::write(
+            &script,
+            format!("@echo off\r\nchcp {code_page} >nul\r\n{command_line}\r\n"),
+        )
+        .unwrap();
+        let raw = format!("/d /s /c \"\"{}\"\"", script.display());
+        let output = std::process::Command::new(&shell_program)
+            .raw_arg(&raw)
+            .env_clear()
+            .envs(env.iter().cloned())
+            .creation_flags(0x0800_0000)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "code page {code_page}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            stdout_text,
+            "stdout code page {code_page}"
+        );
+        assert_eq!(
+            &output.stdout,
+            stdout_text.as_bytes(),
+            "stdout bytes code page {code_page}"
+        );
+        assert_eq!(
+            &output.stderr,
+            stderr_text.as_bytes(),
+            "stderr bytes code page {code_page}"
+        );
+    }
 }
 
 #[test]
