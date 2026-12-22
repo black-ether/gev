@@ -202,17 +202,25 @@ src/detect.rs    language detection (+ rules.rs, lines.rs)
   fails closed without a custody charge when measurement or
   admission is unusable, and sizes one internal candidate policy
   value that holds unapproved verification inputs (no profile or
-  configuration surface). Measured headroom is advisory rather
+  configuration surface). The exact sized active-process and
+  aggregate job-commit limits are installed on the private Job
+  Object before process creation, assignment and resume, beside
+  `KILL_ON_JOB_CLOSE`; installation failure fails closed through
+  the existing no-process cleanup/custody path, and retained
+  leases keep their configured limits until disposal. Candidate
+  values remain unapproved verification inputs: active-process
+  256, 1 GiB available-commit floor, 50% job-commit ceiling, 16
+  GiB cap, no lower clamp. Measured headroom is advisory rather
   than reserved capacity; custody capacity remains an ownership
-  bound, not total system-resource consumption; per-job operating
-  system limits remain H4b work. Hidden-console infrastructure
-  remains a normal job member. No host attaches an executor yet.
-  Production host enablement requires the remaining
-  host-appropriate system-resource protection (per-job OS limits
-  and approved policy values) and lifecycle integration, plus
-  host-wide reverse-inheritance protection on Windows and
-  verification of console-creation behaviour for GUI/console
-  parents. Embedded executor shutdown remains process-terminal.
+  bound, not total system-resource consumption; the job ceiling
+  is per execution and does not reserve or sum across jobs.
+  Hidden-console infrastructure remains a normal job member with
+  no exemption. No host attaches an executor yet. Production
+  host enablement requires approved policy values and host
+  lifecycle integration, plus host-wide reverse-inheritance
+  protection on Windows and verification of console-creation
+  behaviour for GUI/console parents. Embedded executor shutdown
+  remains process-terminal.
 - **gev ↔ gev-editor is a registry dispatch, not a sibling
   call.** `gev open`/`new` resolve the registration under the
   config root and spawn argv-only with a cleared environment,

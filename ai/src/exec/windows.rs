@@ -3,7 +3,8 @@
 //!
 //! This module owns native Windows handle primitives, the durable
 //! pre-creation custody boundary, suspended `CreateProcessW` containment in a
-//! private kill-on-close Job Object, assignment/resume state separation,
+//! private kill-on-close Job Object carrying active-process and aggregate
+//! job-commit limits, assignment/resume state separation,
 //! cancellation/deadline supervision, and process/job termination proof.
 //! Captured runs install the private [reader] before acquisition. The
 //! supervisor borrows a bounded collector and sink only for this execution.

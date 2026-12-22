@@ -5,8 +5,9 @@ use windows_sys::Win32::Foundation::{
     WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::JobObjects::{
-    IsProcessInJob, JobObjectBasicAccountingInformation, QueryInformationJobObject,
-    TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    IsProcessInJob, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
 };
 use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::Threading::{
@@ -153,6 +154,53 @@ pub(super) fn query_system_commit() -> Result<SystemCommitCounters, u32> {
             commit_limit_pages: info.CommitLimit as u64,
             page_size: info.PageSize as u64,
         })
+    } else {
+        Err(unsafe { GetLastError() })
+    }
+}
+
+/// Apply one initialized extended Job Object limit structure. The Win32
+/// failure code is preserved; no fallback limit is synthesized.
+pub(super) fn set_job_extended_limits(
+    job: HANDLE,
+    info: &JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+) -> Result<(), u32> {
+    // SAFETY: `job` is a checked owned handle and `info` is a valid
+    // initialized structure of the declared length.
+    let ok = unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(unsafe { GetLastError() })
+    }
+}
+
+/// Query the configured extended limits from a checked owned Job Object.
+pub(super) fn query_job_extended_limits(
+    job: HANDLE,
+) -> Result<JOBOBJECT_EXTENDED_LIMIT_INFORMATION, u32> {
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    let mut returned = 0u32;
+    // SAFETY: `job` is a checked owned handle and `info` is a writable
+    // structure of the supplied size; `returned` is a valid optional pointer.
+    let ok = unsafe {
+        QueryInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &mut info as *mut _ as *mut std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            &mut returned,
+        )
+    };
+    if ok != 0 {
+        Ok(info)
     } else {
         Err(unsafe { GetLastError() })
     }

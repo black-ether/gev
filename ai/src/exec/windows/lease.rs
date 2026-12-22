@@ -5,8 +5,8 @@ use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_INVALID_HANDLE, HANDLE, HANDLE_FLAG_INHERIT,
 };
 use windows_sys::Win32::System::JobObjects::{
-    CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 
 use super::super::custody::{
@@ -23,10 +23,12 @@ use super::handle::{
     HandleCloseOutcome, HandleIdentityProbe, OwnedHandle, SettlementHandle,
 };
 use super::reader::{self, ReaderLease};
+use super::resources::SizedResourceLimits;
 use super::{
     exit_code_of_process, pre_spawn_run, process_is_in_job, probe_handle_identity,
-    query_job_active_processes, terminate_job_handle, terminate_process_handle,
-    wait_process_handle, WindowsProcessRun, SUPERVISOR_POLL_SLICE, TERMINATION_SETTLEMENT_BOUND,
+    query_job_active_processes, set_job_extended_limits, terminate_job_handle,
+    terminate_process_handle, wait_process_handle, WindowsProcessRun, SUPERVISOR_POLL_SLICE,
+    TERMINATION_SETTLEMENT_BOUND,
 };
 
 #[cfg(test)]
@@ -481,7 +483,10 @@ pub(super) fn finish_prelaunch_run(
     run
 }
 
-pub(super) fn install_private_job(setup: &mut PrelaunchSetup<'_>) -> Result<(), String> {
+pub(super) fn install_private_job(
+    setup: &mut PrelaunchSetup<'_>,
+    limits: SizedResourceLimits,
+) -> Result<(), String> {
     assert!(setup.job.is_none());
     #[cfg(test)]
     if let Some(code) = test_seams::take_job_creation_failure() {
@@ -504,43 +509,52 @@ pub(super) fn install_private_job(setup: &mut PrelaunchSetup<'_>) -> Result<(), 
         test_seams::note_setup_job(raw);
         test_seams::maybe_protect_setup_job(raw);
     }
-    configure_private_job(setup.job.as_ref().unwrap())
+    configure_private_job(setup.job.as_ref().unwrap(), limits)
 }
 
-fn configure_private_job(job: &OwnedHandle) -> Result<(), String> {
+fn configure_private_job(
+    job: &OwnedHandle,
+    limits: SizedResourceLimits,
+) -> Result<(), String> {
     #[cfg(test)]
     if let Some(code) = test_seams::take_job_configuration_failure() {
         return Err(format!(
             "private Job Object limit configuration failed (Win32 error {code})"
         ));
     }
+    let job_commit_limit = usize::try_from(limits.job_commit_limit).map_err(|_| {
+        format!(
+            "private Job Object limit configuration failed: job commit limit {} exceeds platform addressable range",
+            limits.job_commit_limit
+        )
+    })?;
     let job_raw = job.raw().expect("valid job handle");
     let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    // SAFETY: `job_raw` is a valid owned job handle and `info` is a valid
-    // initialized structure of the declared length.
-    let ok = unsafe {
-        SetInformationJobObject(
-            job_raw,
-            JobObjectExtendedLimitInformation,
-            &info as *const _ as *const std::ffi::c_void,
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )
-    };
-    if ok == 0 {
-        let code = unsafe { GetLastError() };
-        return Err(format!(
-            "private Job Object limit configuration failed (Win32 error {code})"
-        ));
-    }
-    Ok(())
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        | JOB_OBJECT_LIMIT_JOB_MEMORY;
+    info.BasicLimitInformation.ActiveProcessLimit = limits.active_process_limit;
+    info.JobMemoryLimit = job_commit_limit;
+    set_job_extended_limits(job_raw, &info).map_err(|code| {
+        format!("private Job Object limit configuration failed (Win32 error {code})")
+    })
 }
 
 #[cfg(test)]
 pub(super) fn create_private_job() -> Result<OwnedHandle, String> {
+    create_private_job_with_limits(SizedResourceLimits {
+        active_process_limit: super::resources::ACTIVE_PROCESS_LIMIT_CANDIDATE,
+        job_commit_limit: super::resources::JOB_COMMIT_CAP_BYTES_CANDIDATE,
+    })
+}
+
+#[cfg(test)]
+pub(super) fn create_private_job_with_limits(
+    limits: SizedResourceLimits,
+) -> Result<OwnedHandle, String> {
     let mut slot = None;
     let mut setup = PrelaunchSetup::new(&mut slot);
-    install_private_job(&mut setup)?;
+    install_private_job(&mut setup, limits)?;
     Ok(setup.job.take().unwrap())
 }
 

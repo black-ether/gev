@@ -79,7 +79,7 @@ impl Drop for ProgressMailbox<'_> {
 /// Session polls single-slot mailboxes. No host progress sink runs on
 /// the supervisor thread and no progress thread owns terminal delivery.
 /// Host enablement still requires process-wide reverse-inheritance
-/// protection and separate system resource limits.
+/// protection, approved resource policy values and host lifecycle wiring.
 pub struct WindowsShellExecutor {
     registry: WindowsOwnershipRegistry,
     pub(super) mailboxes: Mailboxes,

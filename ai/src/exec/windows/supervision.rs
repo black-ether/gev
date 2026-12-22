@@ -300,8 +300,8 @@ pub(crate) fn execute_with_output(
 }
 
 /// Shared supervisor entry carrying the executor's single resource policy.
-/// H4a measures and applies admission once before reservation; H4b consumes
-/// the admitted limits during private Job Object configuration.
+/// Admission is measured once before reservation; the exact sized limits
+/// are installed on the private Job Object before creation or execution.
 pub(super) fn execute_with_output_using_policy(
     registry: &WindowsOwnershipRegistry,
     dispatch_id: DispatchId,
@@ -423,10 +423,10 @@ pub(super) fn execute_with_output_using_policy(
     }
 
     // Measure exact system commit and apply admission before any custody
-    // reservation, Job Object or process creation. The same snapshot sizes
-    // the candidate limits carried to lease setup in H4b; no second measure
+    // reservation, Job Object or process creation. The exact sized limits
+    // from this one snapshot are carried to lease setup; no second measure
     // occurs after this point.
-    let _admitted_resources = match resources::measure_and_admit(policy) {
+    let admitted_resources = match resources::measure_and_admit(policy) {
         Ok(plan) => plan,
         Err(reason) => {
             return finish_prelaunch_run(
@@ -457,7 +457,7 @@ pub(super) fn execute_with_output_using_policy(
     };
     setup.install_admission(pre);
 
-    if let Err(mut reason) = install_private_job(&mut setup) {
+    if let Err(mut reason) = install_private_job(&mut setup, admitted_resources.limits) {
         // Keep the job in its guarded slot even if the first close unwinds.
         if let Some(message) = disposal_residual_message(
             "private Job Object cleanup", close_optional_owned(&mut setup.job),

@@ -4,8 +4,9 @@
 //! before custody reservation and process creation. The snapshot is advisory:
 //! it is not reserved machine capacity and another process may consume
 //! headroom immediately after it is taken. Custody capacity remains a
-//! separate ownership-accounting bound, and operating-system job limits are
-//! configured by the lease only in H4b.
+//! separate ownership-accounting bound. The sized limits are installed on the
+//! private Job Object before process creation or execution and remain with
+//! the lease through settlement and retained custody.
 //!
 //! The single internal policy value holds candidate verification inputs, not
 //! approved product defaults. Final values require explicit owner approval;
@@ -32,8 +33,9 @@ pub(super) struct WindowsResourcePolicy {
     pub(super) job_commit_cap: Option<u64>,
 }
 
-/// Candidate operating limits sized from the measured snapshot. H4b applies
-/// these values to the private Job Object before assignment and resume.
+/// Candidate operating limits sized from the measured snapshot. The lease
+/// applies these exact values to the private Job Object before assignment and
+/// resume; callers never recompute them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SizedResourceLimits {
     pub(super) active_process_limit: u32,
