@@ -534,6 +534,8 @@ fn configure_private_job(
         | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
         | JOB_OBJECT_LIMIT_JOB_MEMORY;
     info.BasicLimitInformation.ActiveProcessLimit = limits.active_process_limit;
+    // Submit the exact sized bytes; Windows readback/enforcement rounds the
+    // effective JobMemoryLimit down to whole pages when it is not page-aligned.
     info.JobMemoryLimit = job_commit_limit;
     set_job_extended_limits(job_raw, &info).map_err(|code| {
         format!("private Job Object limit configuration failed (Win32 error {code})")

@@ -203,11 +203,15 @@ src/detect.rs    language detection (+ rules.rs, lines.rs)
   admission is unusable, and sizes one internal candidate policy
   value that holds unapproved verification inputs (no profile or
   configuration surface). The exact sized active-process and
-  aggregate job-commit limits are installed on the private Job
-  Object before process creation, assignment and resume, beside
-  `KILL_ON_JOB_CLOSE`; installation failure fails closed through
-  the existing no-process cleanup/custody path, and retained
-  leases keep their configured limits until disposal. Candidate
+  aggregate job-commit limits are computed from that snapshot and
+  submitted to the private Job Object before process creation,
+  assignment and resume, beside `KILL_ON_JOB_CLOSE`;
+  `JobMemoryLimit` readback/enforcement is page-granular, so the
+  effective limit rounds an odd-page submitted byte value down to
+  the measured page size while the sized submission remains exact.
+  Installation failure fails closed through the existing
+  no-process cleanup/custody path, and retained leases keep their
+  configured limits until disposal. Candidate
   values remain unapproved verification inputs: active-process
   256, 1 GiB available-commit floor, 50% job-commit ceiling, 16
   GiB cap, no lower clamp. Measured headroom is advisory rather

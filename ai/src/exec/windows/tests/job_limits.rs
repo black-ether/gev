@@ -42,6 +42,7 @@ fn small_admitted_policy(active_process_limit: u32) -> WindowsResourcePolicy {
 #[test]
 fn configured_private_job_installs_exact_flags_and_admitted_values() {
     let _fixture = fixture_guard();
+    // This submitted limit is whole pages, so effective readback equals it.
     let limits = SizedResourceLimits {
         active_process_limit: 7,
         job_commit_limit: 3 * MIB + 4096,
@@ -295,4 +296,61 @@ fn hidden_console_process_completes_with_resource_limits_installed() {
     assert_eq!(test_seams::measurement_calls(), 1);
     assert!(registry.resources().iter().all(|row| !row.charged));
     let _ = stdout_read.close();
+}
+
+#[test]
+fn odd_page_submitted_commit_reads_back_page_granular_effective_limit() {
+    let _fixture = fixture_guard();
+    let registry = Arc::new(WindowsOwnershipRegistry::fixture());
+    let dispatch = fresh_dispatch();
+    let dir = temp_dir("job-limits-odd-page");
+    let exe = helper_exe();
+    let page_size = 4096u64;
+    let available_pages = 262_145u64;
+    let available = available_pages * page_size;
+    let submitted = available / 2;
+    assert_eq!(available, 1_073_745_920);
+    assert_eq!(submitted, 536_872_960);
+    assert_eq!(submitted % page_size, 2048);
+    let effective = submitted - (submitted % page_size);
+    assert_eq!(effective, 536_870_912);
+
+    test_seams::arm_resource_policy(small_admitted_policy(256));
+    test_seams::arm_measurement_snapshot(SystemCommitCounters {
+        commit_total_pages: 1024,
+        commit_limit_pages: 1024 + available_pages,
+        page_size,
+    });
+    test_seams::arm_capture_setup_job();
+    test_seams::arm_pre_resume_barrier();
+    let spec = make_spec(
+        ExecutionId(dispatch.0),
+        &exe,
+        &["exit".to_string(), "0".to_string()],
+        &dir,
+        &simple_env(),
+        Duration::from_secs(5),
+        test_child_stdio(),
+    );
+    let (rx, thread) = spawn_supervisor(registry.clone(), dispatch, spec, ExecControl::new());
+    wait_pre_resume_barrier_entered();
+    assert_eq!(test_seams::measurement_calls(), 1);
+    let job_raw = test_seams::setup_job_raw().expect("setup job recorded") as HANDLE;
+    let info = query_job_extended_limits(job_raw).expect("query odd-page job limits");
+    assert_eq!(info.BasicLimitInformation.LimitFlags, expected_limit_flags());
+    assert_eq!(info.BasicLimitInformation.ActiveProcessLimit, 256);
+    assert_eq!(info.JobMemoryLimit, effective as usize);
+    assert!(info.JobMemoryLimit < submitted as usize);
+    test_seams::release_pre_resume_barrier();
+    let run = await_supervisor(rx, thread, Duration::from_secs(5));
+    assert_eq!(run.result.outcome, ExecOutcome::Exited(0));
+    assert_eq!(run.result.cleanup, CleanupStatus::Complete);
+    assert!(run.result.custody_id.is_none());
+    assert_eq!(test_seams::measurement_calls(), 1);
+    let report = registry
+        .status_for_dispatch(dispatch)
+        .expect("completed dispatch report");
+    assert_eq!(report.phase, CustodyPhase::Reclaimed);
+    registry.acknowledge(report.custody_id);
+    assert!(registry.resources().iter().all(|row| !row.charged));
 }

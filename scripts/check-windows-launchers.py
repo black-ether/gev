@@ -151,7 +151,7 @@ ALLOWLIST = dict(
         entry(
             "cli/src/document.rs",
             "command-new",
-            "Command::new(rrg)",
+            "let mut command = Command::new(rrg);",
             "production-non-windows",
             "non-Windows embedded gev CLI (rrg outline generation)",
             "Inside #[cfg(not(windows))]; Windows calls the restricted launcher in run_rrg_process; non-Windows behavior is unchanged.",

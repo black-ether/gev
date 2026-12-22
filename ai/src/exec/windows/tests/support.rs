@@ -107,6 +107,7 @@ extern "system" {
     fn CreateJobObjectW(attrs: *const core::ffi::c_void, name: *const u16) -> HANDLE;
     fn AssignProcessToJobObject(job: HANDLE, process: HANDLE) -> BOOL;
     fn OpenProcess(access: u32, inherit: BOOL, pid: u32) -> HANDLE;
+    fn GetCurrentProcess() -> HANDLE;
     fn CreateEventW(attrs: *const core::ffi::c_void, manual: BOOL, initial: BOOL, name: *const u16) -> HANDLE;
     fn SetEvent(handle: HANDLE) -> BOOL;
     fn GetLastError() -> u32;
@@ -313,6 +314,124 @@ fn main() {
                 }
             }
             println!("SPAWN_DONE");
+            let _ = std::io::stdout().flush();
+            std::process::exit(0);
+        }
+        Some("process_spawn_wait") => {
+            let count: usize = args[2].parse().unwrap();
+            let hold_ms: u64 = args[3].parse().unwrap();
+            let ready = &args[4];
+            let trigger = &args[5];
+            write_atomic(ready, &std::process::id().to_string());
+            if !wait_for_path(trigger, 10000) {
+                std::process::exit(11);
+            }
+            println!("SPAWN_BEGIN pid={}", std::process::id());
+            let exe = std::env::current_exe().expect("current exe");
+            let mut children = Vec::new();
+            let mut ok = 0usize;
+            let mut fail = 0usize;
+            for index in 0..count {
+                match Command::new(&exe)
+                    .arg("silent")
+                    .arg(hold_ms.to_string())
+                    .spawn()
+                {
+                    Ok(child) => {
+                        println!("SPAWN_OK index={index} pid={}", child.id());
+                        children.push(child);
+                        ok += 1;
+                    }
+                    Err(error) => {
+                        println!(
+                            "SPAWN_FAIL index={index} raw={:?} error={}",
+                            error.raw_os_error(),
+                            error
+                        );
+                        fail += 1;
+                    }
+                }
+            }
+            println!("SPAWN_TOTAL ok={ok} fail={fail}");
+            let _ = std::io::stdout().flush();
+            thread::sleep(Duration::from_millis(hold_ms));
+            for mut child in children {
+                if let Err(error) = child.wait() {
+                    println!("SPAWN_WAIT_FAIL error={error}");
+                }
+            }
+            println!("SPAWN_DONE");
+            let _ = std::io::stdout().flush();
+            std::process::exit(0);
+        }
+        Some("nested_grandchildren") => {
+            let attempts = &args[2];
+            let hold_ms = &args[3];
+            println!("GRAND_BEGIN leader_pid={}", std::process::id());
+            let exe = std::env::current_exe().expect("current exe");
+            let status = Command::new(&exe)
+                .arg("inner_job_grandchildren")
+                .arg(attempts)
+                .arg(hold_ms)
+                .status();
+            match status {
+                Ok(status) => println!("GRAND_LEADER_CHILD exit={:?}", status.code()),
+                Err(error) => {
+                    println!("GRAND_LEADER_CHILD_FAIL error={error}");
+                    std::process::exit(92);
+                }
+            }
+            println!("GRAND_DONE");
+            let _ = std::io::stdout().flush();
+            std::process::exit(0);
+        }
+        Some("inner_job_grandchildren") => {
+            let attempts: usize = args[2].parse().unwrap();
+            let hold_ms: u64 = args[3].parse().unwrap();
+            println!("GRAND_CHILD_BEGIN pid={}", std::process::id());
+            let inner_job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+            if inner_job.is_null() {
+                println!("GRAND_CREATE_FAIL error={}", unsafe { GetLastError() });
+                std::process::exit(90);
+            }
+            let current = unsafe { GetCurrentProcess() };
+            if unsafe { AssignProcessToJobObject(inner_job, current) } == 0 {
+                println!("GRAND_JOIN_FAIL error={}", unsafe { GetLastError() });
+                std::process::exit(91);
+            }
+            println!("GRAND_JOIN ok");
+            let exe = std::env::current_exe().expect("current exe");
+            let mut children = Vec::new();
+            let mut spawned = 0usize;
+            let mut spawn_fail = 0usize;
+            for index in 0..attempts {
+                match Command::new(&exe)
+                    .arg("silent")
+                    .arg(hold_ms.to_string())
+                    .spawn()
+                {
+                    Ok(child) => {
+                        println!("GRAND_OK index={index} pid={}", child.id());
+                        children.push(child);
+                        spawned += 1;
+                    }
+                    Err(error) => {
+                        println!(
+                            "GRAND_FAIL index={index} raw={:?} error={}",
+                            error.raw_os_error(),
+                            error
+                        );
+                        spawn_fail += 1;
+                    }
+                }
+            }
+            println!("GRAND_TOTAL spawned={spawned} fail={spawn_fail}");
+            let _ = std::io::stdout().flush();
+            thread::sleep(Duration::from_millis(hold_ms));
+            for mut child in children {
+                let _ = child.wait();
+            }
+            println!("GRAND_CHILD_DONE");
             let _ = std::io::stdout().flush();
             std::process::exit(0);
         }

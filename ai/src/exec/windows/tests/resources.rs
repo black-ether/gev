@@ -122,6 +122,21 @@ fn ceiling_is_half_available_with_optional_cap_and_no_lower_clamp() {
 }
 
 #[test]
+fn odd_page_ceiling_keeps_exact_submitted_bytes_before_os_page_granularity() {
+    let _fixture = fixture_guard();
+    let page_size = 4096u64;
+    let available_pages = 262_145u64;
+    let available = available_pages * page_size;
+    let plan = small_policy(1, None)
+        .size(snapshot_available(available))
+        .unwrap();
+    assert_eq!(plan.snapshot.available_commit_bytes, available);
+    assert_eq!(plan.limits.job_commit_limit, available / 2);
+    assert_eq!(plan.limits.job_commit_limit, 536_872_960);
+    assert_eq!(plan.limits.job_commit_limit % page_size, 2048);
+}
+
+#[test]
 fn invalid_policy_values_and_unusable_ceiling_fail_closed() {
     let _fixture = fixture_guard();
     let snapshot = snapshot_available(4096);
