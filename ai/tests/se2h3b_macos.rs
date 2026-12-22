@@ -1,43 +1,20 @@
 //! SE2-H3b-M — macOS descriptor inheritance safety (production
 //! paths).
 //!
-//! Native macOS evidence for the CLOEXEC marking sweep and the
-//! shared launch gate (see `ai/src/exec/unix.rs` and
-//! `ai/src/spawn_gate.rs`): unrelated descriptors the host holds
-//! open without CLOEXEC must not survive into the executed
-//! program, the parent-established enumeration bound must reach
-//! descriptors above lowered soft and hard limits, and gated host
-//! spawns must not capture executor descriptors.
-//!
-//! Descriptor state is process-wide, so every test in this file
-//! serialises on `FD_LOCK`. Limit changes are process-wide and
-//! (for the hard limit) irreversible, so those cases run in an
-//! isolated re-exec of this test binary, never in the shared
-//! runner.
-//!
-//! Coverage history: at H3b-M a *marking* failure inside the
-//! child had no native fault injector on Darwin (no seccomp),
-//! and bound *acquisition* failure was covered only by the
-//! `combine_close_bound` unit tests. SE2-H-C2 (SE2-H-E1
-//! findings 3 and 6) closed both gaps with a test-only seam in
-//! the production path (`gev_ai::exec::unix::test_hooks`): the
-//! final tests in this file drive inventory failure before
-//! fork, EINTR-then-success marking, an unexpected marking
-//! errno to stage 8 / `SpawnFailed` with no exec, a
-//! cancellation landed inside the preparation window, and a
-//! barrier-forced overlap of descriptor churn with the
-//! inventory-to-fork interval.
+//! Exercise the production child-table bound, marking sweep and shared
+//! launch gate. FD_LOCK protects process-wide sentinels and injected
+//! faults. Hard-limit cases run only in isolated subprocesses.
 #![cfg(target_os = "macos")]
 
-use gev_ai::exec::unix::{execute_process, test_hooks, UnixProcessSpec};
-use gev_ai::exec::{CleanupStatus, ExecControl, ExecOutcome, ExecutionId};
-use std::collections::BTreeSet;
+use gev_ai::exec::unix::{execute_process, test_hooks, CustodyRegistry, UnixProcessSpec};
+use gev_ai::exec::{
+    CleanupStatus, CustodyPhase, DispatchId, ExecControl, ExecOutcome, ExecutionId, ShutdownOutcome,
+};
 use std::ffi::{CString, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 static FD_LOCK: Mutex<()> = Mutex::new(());
@@ -367,52 +344,81 @@ fn descriptors_above_lowered_hard_limit_are_excluded() {
     assert!(status.success(), "hard-limit fixture failed: {status}");
 }
 
-/// The fd inventory a stranger process sees in its own image.
-fn stranger_fd_set() -> BTreeSet<i32> {
-    let out = Command::new("/bin/ls")
-        .arg("/dev/fd")
-        .output()
-        .expect("stranger spawn failed");
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .filter_map(|token| token.parse::<i32>().ok())
-        .collect()
+// Use raw fork/exec, not a spawn API that may close descriptors for us.
+// No allocations in the fork child. The parent releases the gate before wait.
+fn stranger_sees(fd: i32, gate: Option<std::sync::MutexGuard<'static, ()>>) -> bool {
+    let prog = CString::new("/bin/sh").unwrap();
+    let opt = CString::new("-c").unwrap();
+    let script = CString::new(format!("test -e /dev/fd/{fd}")).unwrap();
+    let args = [
+        prog.as_ptr(),
+        opt.as_ptr(),
+        script.as_ptr(),
+        std::ptr::null(),
+    ];
+    let env = [std::ptr::null::<libc::c_char>()];
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        unsafe {
+            libc::execve(prog.as_ptr(), args.as_ptr(), env.as_ptr());
+            libc::_exit(127);
+        }
+    }
+    drop(gate);
+    assert!(pid > 0);
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    assert!(libc::WIFEXITED(status));
+    match libc::WEXITSTATUS(status) {
+        0 => true,
+        1 => false,
+        code => panic!("stranger failed: {code}"),
+    }
 }
 
-/// Test 5 (concurrency): while an execution is running, unrelated
-/// stranger spawns see exactly their baseline fd inventory — the
-/// executor's pipe descriptors never leak into them (the launch
-/// gate plus atomic-in-effect CLOEXEC discipline).
 #[test]
-fn concurrent_unrelated_spawns_do_not_capture_executor_pipes() {
+fn gate_excludes_stranger_at_pipe_creation_but_releases_before_wait() {
     let _lock = FD_LOCK.lock().unwrap();
     let temp = TempDir::new("strangers");
     let cwd = fs::canonicalize(temp.path()).unwrap();
-    let baseline = stranger_fd_set();
-    assert!(!baseline.is_empty(), "stranger baseline must be non-empty");
-
-    let exec_thread = std::thread::spawn(move || {
-        let mut cap = Vec::new();
-        let result = run(
-            spec(
-                "/bin/sh",
-                vec![s("-c"), s("sleep 3")],
-                &cwd,
-                Duration::from_secs(10),
-            ),
-            &mut cap,
+    let release = cwd.join("release");
+    let (send, recv) = std::sync::mpsc::channel();
+    let (entered, blocked) = std::sync::mpsc::channel();
+    let competitor = std::thread::spawn(move || {
+        let fd = recv.recv_timeout(Duration::from_secs(10)).unwrap();
+        // A real failed try_lock on this thread in the unmarked window.
+        assert!(gev_ai::spawn_gate::contended());
+        entered.send(()).unwrap();
+        let gate = gev_ai::spawn_gate::acquire();
+        assert!(
+            !stranger_sees(fd, Some(gate)),
+            "gated stranger captured writer"
         );
-        assert_eq!(result.outcome, ExecOutcome::Exited(0));
+        fs::write(release, b"ok").unwrap();
     });
-    std::thread::sleep(Duration::from_millis(300));
-    for i in 0..15 {
-        let seen = stranger_fd_set();
-        assert_eq!(
-            seen, baseline,
-            "stranger {i} saw a different fd inventory during execution"
+    test_hooks::on_pipe(move |fd| {
+        assert!(!fd_has_cloexec(fd));
+        send.send(fd).unwrap();
+        blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(
+            stranger_sees(fd, None),
+            "ungated control missed the actual writer"
         );
-    }
-    exec_thread.join().unwrap();
+    });
+    test_hooks::on_prepared(|| assert!(gev_ai::spawn_gate::contended()));
+    // The command can finish only after the competing spawn completes.
+    let result = run(
+        spec(
+            "/bin/sh",
+            vec![s("-c"), s("until [ -f release ]; do sleep 0.05; done")],
+            &cwd,
+            Duration::from_secs(15),
+        ),
+        &mut Vec::new(),
+    );
+    competitor.join().unwrap();
+    assert_eq!(result.outcome, ExecOutcome::Exited(0));
+    assert_eq!(result.cleanup, CleanupStatus::Complete);
 }
 
 /// Test 6a (unsafe positive control): a raw fork/exec with NO
@@ -472,7 +478,7 @@ fn positive_control_without_sweep_inherits_sentinel() {
     let mut status: i32 = 0;
     assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
     assert!(
-        out.contains("INHERITED"),
+        out.trim() == "INHERITED",
         "positive control failed: uncontrolled child did not inherit: {out}"
     );
     close_fd(sentinel);
@@ -541,10 +547,9 @@ fn positive_control_inherited_writer_delays_eof() {
 }
 
 /// Test 7/8 (gate, production level): a participant panicking
-/// while holding the gate must not block later execution, and the
-/// executor must not hold the gate across child execution.
+/// while holding the gate must not block later execution.
 #[test]
-fn gate_panic_and_release_discipline() {
+fn poisoned_gate_is_reusable() {
     let _lock = FD_LOCK.lock().unwrap();
     let temp = TempDir::new("gate");
     let cwd = fs::canonicalize(temp.path()).unwrap();
@@ -562,40 +567,12 @@ fn gate_panic_and_release_discipline() {
         &mut cap,
     );
     assert_eq!(result.outcome, ExecOutcome::Exited(0));
-
-    // The gate is free while a child executes: a 3-second
-    // execution must not block acquisition.
-    let exec_cwd = cwd.clone();
-    let exec_thread = std::thread::spawn(move || {
-        let mut cap = Vec::new();
-        let result = run(
-            spec(
-                "/bin/sh",
-                vec![s("-c"), s("sleep 3")],
-                &exec_cwd,
-                Duration::from_secs(10),
-            ),
-            &mut cap,
-        );
-        assert_eq!(result.outcome, ExecOutcome::Exited(0));
-    });
-    std::thread::sleep(Duration::from_millis(400));
-    let t0 = Instant::now();
-    let _gate = gev_ai::spawn_gate::acquire();
-    let waited = t0.elapsed();
-    drop(_gate);
-    assert!(
-        waited < Duration::from_secs(2),
-        "gate was held across child execution: waited {waited:?}"
-    );
-    exec_thread.join().unwrap();
 }
 
 /// Production sweep overhead: with ~2,000 extra descriptors open
 /// in the host, a trivial execution must still complete quickly.
 /// The printed figures record the actual per-run cost on the
-/// runner (the sweep component scales with the bound — 10240 on
-/// ARM runners, 46080 on Intel runners per H3a-M).
+/// runner. The sweep now scales with the copied child table.
 #[test]
 fn production_sweep_overhead_is_bounded() {
     let _lock = FD_LOCK.lock().unwrap();
@@ -635,11 +612,6 @@ fn production_sweep_overhead_is_bounded() {
     }
 }
 
-// ---- SE2-H-C2: production-path fault and overlap coverage ----
-// (SE2-H-E1 findings 3 and 6.) The hooks are process-global, so
-// these tests hold FD_LOCK like every other test in this file
-// and disarm on every path.
-
 fn touch_spec(cwd: &Path, marker: &Path) -> UnixProcessSpec {
     spec(
         "/usr/bin/touch",
@@ -649,36 +621,62 @@ fn touch_spec(cwd: &Path, marker: &Path) -> UnixProcessSpec {
     )
 }
 
-/// Inventory failure must refuse the spawn in the parent,
-/// before any fork: SpawnFailed naming the bound, no command
-/// execution, cleanup complete, and the executor stays usable.
+// Use a one-slot registry to detect both stale reports and hidden charges.
+// A pre-fork return rolls back the reservation. A post-fork error must
+// produce a real terminal report and permit another reservation.
+fn registered(spec: UnixProcessSpec, control: ExecControl, forked: bool) -> ExecOutcome {
+    let registry = CustodyRegistry::with_capacity(1);
+    let reservation = registry
+        .reserve(DispatchId(1), spec.execution_id, control.clone())
+        .unwrap();
+    let id = reservation.id();
+    let before = test_hooks::forks();
+    let result = test_hooks::registered(spec, control, reservation);
+    test_hooks::disarm_all();
+    assert_eq!(test_hooks::forks() - before, usize::from(forked));
+    assert_eq!(result.cleanup, CleanupStatus::Complete);
+    assert_eq!(result.custody_id, None);
+    if forked {
+        let report = registry.status(id).unwrap();
+        assert_eq!(report.phase, CustodyPhase::Reclaimed);
+        assert!(report.leader_exit_known);
+        assert_eq!(report.live_members, Some(0));
+        registry.acknowledge(id);
+    } else {
+        assert!(registry.status(id).is_none());
+        assert!(registry.status_for_dispatch(DispatchId(1)).is_none());
+    }
+    assert!(registry.outstanding().is_empty());
+    let next = registry
+        .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+        .unwrap();
+    next.cancel_no_spawn();
+    assert!(matches!(
+        registry.shutdown(Duration::from_secs(2)),
+        ShutdownOutcome::Drained
+    ));
+    result.outcome
+}
+
 #[test]
-fn inventory_failure_refuses_before_fork() {
+fn short_child_table_response_fails_closed_and_reclaims() {
     let _lock = FD_LOCK.lock().unwrap();
-    let temp = TempDir::new("invfail");
+    let temp = TempDir::new("short");
     let cwd = fs::canonicalize(temp.path()).unwrap();
     let marker = cwd.join("ran");
-
-    test_hooks::arm_inventory_failure();
-    let mut cap = Vec::new();
-    let result = run(touch_spec(&cwd, &marker), &mut cap);
-    test_hooks::disarm_all();
-    match &result.outcome {
-        ExecOutcome::SpawnFailed(reason) => {
-            assert!(
-                reason.contains("closure bound"),
-                "unexpected refusal: {reason}"
-            )
-        }
-        other => panic!("expected SpawnFailed, got {other:?}"),
-    }
-    assert_eq!(result.cleanup, CleanupStatus::Complete);
-    assert!(!marker.exists(), "command ran despite inventory failure");
-
-    let mut cap = Vec::new();
-    let result = run(touch_spec(&cwd, &marker), &mut cap);
-    assert_eq!(result.outcome, ExecOutcome::Exited(0));
-    assert!(marker.exists(), "executor unusable after refusal");
+    test_hooks::arm_short_query();
+    let outcome = registered(touch_spec(&cwd, &marker), ExecControl::new(), true);
+    assert!(
+        matches!(&outcome, ExecOutcome::SpawnFailed(reason)
+        if reason.contains("close unrelated descriptors")),
+        "{outcome:?}"
+    );
+    assert!(!marker.exists());
+    assert_eq!(
+        registered(touch_spec(&cwd, &marker), ExecControl::new(), true),
+        ExecOutcome::Exited(0)
+    );
+    assert!(marker.exists());
 }
 
 /// An EINTR on a mark attempt must retry the same descriptor,
@@ -691,7 +689,7 @@ fn mark_eintr_is_retried_and_spawn_succeeds() {
     let cwd = fs::canonicalize(temp.path()).unwrap();
     let sentinel = open_sentinel_file(&cwd);
 
-    test_hooks::arm_mark_eintr_once();
+    test_hooks::arm_mark_eintr_once(sentinel);
     let report = report_fds(&cwd, &[sentinel]);
     test_hooks::disarm_all();
     assert!(
@@ -712,10 +710,8 @@ fn mark_failure_is_stage8_spawnfailed_without_exec() {
     let marker = cwd.join("ran");
 
     test_hooks::arm_mark_failure();
-    let mut cap = Vec::new();
-    let result = run(touch_spec(&cwd, &marker), &mut cap);
-    test_hooks::disarm_all();
-    match &result.outcome {
+    let outcome = registered(touch_spec(&cwd, &marker), ExecControl::new(), true);
+    match &outcome {
         ExecOutcome::SpawnFailed(reason) => {
             assert!(
                 reason.contains("close unrelated descriptors"),
@@ -724,7 +720,6 @@ fn mark_failure_is_stage8_spawnfailed_without_exec() {
         }
         other => panic!("expected SpawnFailed, got {other:?}"),
     }
-    assert_eq!(result.cleanup, CleanupStatus::Complete);
     assert!(!marker.exists(), "command ran despite marking failure");
 
     let mut cap = Vec::new();
@@ -733,120 +728,115 @@ fn mark_failure_is_stage8_spawnfailed_without_exec() {
     assert!(marker.exists(), "executor unusable after stage-8 failure");
 }
 
-/// A cancellation landing during the parent-side preparation
-/// (here: while the inventory is blocked by the test hook) must
-/// be observed by the recheck after preparation, before fork:
-/// the outcome is Cancelled and the command never runs.
 #[test]
-fn cancellation_during_bound_preparation_refuses_spawn() {
+fn prepared_cancellation_expiry_and_precedence_roll_back_without_fork() {
     let _lock = FD_LOCK.lock().unwrap();
-    let temp = TempDir::new("cancelprep");
+    let temp = TempDir::new("preflight");
     let cwd = fs::canonicalize(temp.path()).unwrap();
     let marker = cwd.join("ran");
-
-    test_hooks::arm_inventory_block();
-    let control = ExecControl::new();
-    let thread_control = control.clone();
-    let thread_cwd = cwd.clone();
-    let thread_marker = marker.clone();
-    let handle = std::thread::spawn(move || {
-        let mut cap = Vec::new();
-        execute_process(
-            touch_spec(&thread_cwd, &thread_marker),
-            thread_control,
-            |bytes| cap.extend_from_slice(bytes),
-        )
-    });
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !test_hooks::inventory_entered() {
-        assert!(Instant::now() < deadline, "inventory was never entered");
-        std::thread::sleep(Duration::from_millis(5));
+    for (cancel, expire) in [(true, false), (false, true), (true, true)] {
+        let mut command = touch_spec(&cwd, &marker);
+        let control = ExecControl::new();
+        let signal = control.clone();
+        if expire {
+            command.timeout = Duration::from_millis(20);
+        }
+        let timeout = command.timeout;
+        let (entered, observed) = std::sync::mpsc::channel();
+        test_hooks::on_prepared(move || {
+            if expire {
+                // The monotonic command clock began before this callback.
+                std::thread::sleep(timeout + Duration::from_millis(5));
+            }
+            if cancel {
+                signal.cancel();
+            }
+            entered.send(()).unwrap();
+        });
+        let outcome = registered(command, control, false);
+        observed.try_recv().unwrap();
+        assert_eq!(
+            outcome,
+            if cancel {
+                ExecOutcome::Cancelled
+            } else {
+                ExecOutcome::TimedOut
+            }
+        );
+        assert!(!marker.exists());
     }
-    control.cancel();
-    test_hooks::release_inventory();
-    let result = handle.join().unwrap();
-    test_hooks::disarm_all();
-    assert_eq!(
-        result.outcome,
-        ExecOutcome::Cancelled,
-        "cancellation during preparation was not observed before fork"
-    );
-    assert_eq!(result.cleanup, CleanupStatus::Complete);
-    assert!(!marker.exists(), "command ran despite cancellation");
 }
 
-/// Forced overlap (barrier release, no steady-state sleep):
-/// while a churn thread continuously allocates descriptors —
-/// including fresh high targets above the inventoried maximum —
-/// and spawns ungated strangers, repeated executor spawns must
-/// never report the churn sentinel or the current high target
-/// as inherited. This exercises the inventory-to-fork interval
-/// the allocation-bound component exists to cover.
 #[test]
-fn barrier_overlap_churn_never_enters_spawned_commands() {
+fn stop_during_child_table_query_withholds_exec_and_reclaims() {
     let _lock = FD_LOCK.lock().unwrap();
-    let temp = TempDir::new("overlap");
+    let temp = TempDir::new("withheld");
     let cwd = fs::canonicalize(temp.path()).unwrap();
-    let sentinel = open_sentinel_file(&cwd);
-    let high_target = Arc::new(AtomicI32::new(-1));
-    let stop = Arc::new(AtomicBool::new(false));
-    let barrier = Arc::new(Barrier::new(2));
-
-    let churn = {
-        let high_target = Arc::clone(&high_target);
-        let stop = Arc::clone(&stop);
-        let barrier = Arc::clone(&barrier);
-        let cwd = cwd.clone();
-        std::thread::spawn(move || {
-            barrier.wait();
-            let mut i = 0;
-            while !stop.load(Ordering::SeqCst) {
-                // Fresh high descriptor above any inventory the
-                // executor just took: an intervening allocation.
-                let target = 1200 + (i % 400);
-                if unsafe { libc::dup2(sentinel, target) } == target {
-                    high_target.store(target, Ordering::SeqCst);
-                }
-                // Ungated stranger spawn: descriptor churn plus
-                // a fork outside the launch gate.
-                let _ = Command::new("/bin/ls")
-                    .arg("/dev/fd")
-                    .output();
-                if high_target.load(Ordering::SeqCst) == target {
-                    close_fd(target);
-                    high_target.store(-1, Ordering::SeqCst);
-                }
-                let scratch = open_sentinel_file(&cwd);
-                close_fd(scratch);
-                i += 1;
+    let marker = cwd.join("ran");
+    for (cancel, expire) in [(true, false), (false, true), (true, true)] {
+        let mut command = touch_spec(&cwd, &marker);
+        if expire {
+            command.timeout = Duration::from_millis(500);
+        }
+        test_hooks::stop_during_query(cancel, expire);
+        let outcome = registered(command, ExecControl::new(), true);
+        assert_eq!(
+            outcome,
+            if cancel {
+                ExecOutcome::Cancelled
+            } else {
+                ExecOutcome::TimedOut
             }
-        })
-    };
-
-    barrier.wait();
-    for round in 0..40 {
-        let target = high_target.load(Ordering::SeqCst);
-        let mut fds = vec![sentinel];
-        if target > 0 {
-            fds.push(target);
-        }
-        let report = report_fds(&cwd, &fds);
-        assert!(
-            report.contains(&format!("CLOSED {sentinel}")),
-            "round {round}: churn sentinel inherited: {report}"
         );
-        if target > 0 {
-            assert!(
-                report.contains(&format!("CLOSED {target}")),
-                "round {round}: intervening high allocation {target} inherited: {report}"
-            );
-        }
+        assert!(!marker.exists());
     }
-    stop.store(true, Ordering::SeqCst);
-    churn.join().unwrap();
-    let target = high_target.load(Ordering::SeqCst);
-    if target > 0 {
-        close_fd(target);
+}
+
+// Force E2's targeted duplication and subsequent lowering *after* pipe
+// preparation. A fresh process isolates both hard limits and table growth.
+#[test]
+fn final_window_duplication_above_lowered_hard_limit() {
+    if std::env::var_os("GEV_C3_DUP_FIXTURE").is_none() {
+        let _lock = FD_LOCK.lock().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "final_window_duplication_above_lowered_hard_limit",
+                "--nocapture",
+            ])
+            .env("GEV_C3_DUP_FIXTURE", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("C3-verified-200"));
+        return;
     }
-    close_fd(sentinel);
+    let temp = TempDir::new("latefd");
+    let cwd = fs::canonicalize(temp.path()).unwrap();
+    let base = open_sentinel_file(&cwd);
+    let high = 200;
+    test_hooks::on_prepared(move || {
+        assert!(!fd_is_open(high));
+        std::thread::spawn(move || {
+            assert_eq!(unsafe { libc::dup2(base, high) }, high);
+            let limits = libc::rlimit {
+                rlim_cur: 64,
+                rlim_max: 64,
+            };
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limits) }, 0);
+            assert!(!fd_has_cloexec(high));
+        })
+        .join()
+        .unwrap();
+    });
+    let report = report_fds(&cwd, &[high]);
+    assert!(!fd_has_cloexec(high));
+    assert!(
+        stranger_sees(high, None),
+        "positive control missed the high fd"
+    );
+    assert_eq!(report.trim(), "CLOSED 200");
+    close_fd(high);
+    close_fd(base);
+    println!("C3-verified-200");
 }

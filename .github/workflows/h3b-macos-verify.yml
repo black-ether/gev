@@ -15,6 +15,7 @@ on:
     branches: [feat/se2-host-safety, fix/se2-h-c2-macos-closure]
     paths:
       - ai/src/exec/unix.rs
+      - ai/src/exec/unix/darwin.rs
       - ai/src/exec/unix/tests.rs
       - ai/src/spawn_gate.rs
       - ai/src/lib.rs
@@ -45,12 +46,15 @@ jobs:
           sysctl kern.maxfilesperproc kern.maxfiles || true
           echo "ulimit -Sn: $(ulimit -Sn)  ulimit -Hn: $(ulimit -Hn)"
           rustc --version
+      - name: Check production without test hooks
+        working-directory: ai
+        run: cargo check --locked --lib
       - name: gev-ai unit tests (gate + bound)
         working-directory: ai
         run: cargo test --lib
       - name: SE2-H3b-M production-path tests
         working-directory: ai
-        run: cargo test --test se2h3b_macos -- --nocapture --test-threads=1
+        run: cargo test --locked --features test-support --test se2h3b_macos -- --nocapture
       - name: Unix executor regression suites
         working-directory: ai
         run: |

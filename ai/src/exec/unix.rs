@@ -63,7 +63,7 @@
 //!   requires a permitted `close_range` (normally kernel ≥ 5.9).
 //!   On macOS (SE2-H3b-M): Darwin has no `close_range`, so the
 //!   child marks every descriptor below the parent-established
-//!   bound CLOEXEC (`sweep_unrelated_descriptors`) and `execve`
+//!   bound CLOEXEC (`darwin::sweep`) and `execve`
 //!   applies the marks; a bound that cannot be established, or a
 //!   marking failure, fails closed through the same handshake
 //!   stage. On other Unix platforms the child still inherits any
@@ -453,37 +453,20 @@ where
         return finish(ExecOutcome::Cancelled, CleanupStatus::Complete);
     }
 
-    // SE2-H3b-M (macOS): the forward-inheritance closure bound is
-    // established in the parent, after the spawn pipes exist (so
-    // they are part of the enumerated inventory) and before the
-    // fork, inside the launch-gate span — no gated participant can
-    // create descriptors between enumeration and fork. Without a
-    // defensible bound the spawn fails closed here, before any
-    // fork: the child performs no enumeration of its own.
+    // Darwin: prepare the private child-bound channel under the
+    // same gate as all other pipes. Recheck controls after ALL
+    // preparation. A simultaneous cancellation wins over expiry.
     #[cfg(target_os = "macos")]
-    let close_bound = match macos_close_bound() {
-        Some(bound) => bound,
-        None => {
-            return finish(
-                ExecOutcome::SpawnFailed(
-                    "macOS descriptor closure bound could not be established".to_string(),
-                ),
-                CleanupStatus::Complete,
-            )
-        }
+    let bound_pipe = match darwin::BoundPipe::new() {
+        Ok(pipe) => pipe,
+        Err(reason) => return finish(ExecOutcome::SpawnFailed(reason), CleanupStatus::Complete),
     };
-    #[cfg(not(target_os = "macos"))]
-    let close_bound: i32 = 0;
-
-    // SE2-H-C2 (SE2-H-E1 finding 6): the preparation above —
-    // enumeration, allocation and two limit queries — is new
-    // work between the previous check and the fork. Recheck
-    // cancellation and the deadline after it, before the fork,
-    // so a cancellation landing during preparation still
-    // refuses the spawn instead of being observed only by the
-    // supervision loop after the child exists.
+    #[cfg(target_os = "macos")]
+    let bound_fds = bound_pipe.ends();
     #[cfg(target_os = "macos")]
     {
+        #[cfg(feature = "test-support")]
+        test_hooks::prepared();
         if control.is_cancelled() {
             return finish(ExecOutcome::Cancelled, CleanupStatus::Complete);
         }
@@ -504,6 +487,8 @@ where
     let envp_ptr = prepared.env_ptrs.as_ptr();
     let cwd_ptr = prepared.cwd.as_ptr();
 
+    #[cfg(all(target_os = "macos", feature = "test-support"))]
+    test_hooks::forking();
     let leader_pid = unsafe { libc::fork() };
     if leader_pid < 0 {
         let errno = last_errno();
@@ -531,7 +516,8 @@ where
                 out_read_raw,
                 out_write_raw,
                 stdin_read_raw,
-                close_bound,
+                #[cfg(target_os = "macos")]
+                bound_fds,
             )
         }
     }
@@ -540,6 +526,12 @@ where
     drop(pipes.out_write);
     drop(pipes.err_write);
     drop(pipes.stdin_read);
+    #[cfg(target_os = "macos")]
+    let _withheld_writer = bound_pipe.send_unless_stopped(
+        leader_pid,
+        &control,
+        started.checked_add(spec.timeout),
+    );
     // The child's ends are closed in the parent and every pipe end
     // is now CLOEXEC in both processes: the serialised creation
     // window (non-atomic platforms) is over.
@@ -1450,6 +1442,8 @@ fn make_pipe() -> Result<(Fd, Fd), String> {
     }
     let read = Fd(raw[0]);
     let write = Fd(raw[1]);
+    #[cfg(all(target_os = "macos", feature = "test-support"))]
+    test_hooks::pipe_created(write.raw());
     let read = lift_fd(read)?;
     let write = lift_fd(write)?;
     Ok((read, write))
@@ -1889,358 +1883,11 @@ unsafe fn close_unrelated_descriptors(error_write: i32) {
     }
 }
 
-/// Mark every descriptor in `[3, bound)` close-on-exec in the
-/// forked child, except the exec-error handshake writer
-/// (`error_write`, already CLOEXEC; it closes at a successful
-/// `execve`, whose EOF the parent reads as exec success).
-///
-/// macOS only (SE2-H3b-M, per H3a-R1 as natively verified in
-/// H3a-M): Darwin has no `close_range` or `closefrom`, so marking
-/// is the only in-child mechanism — `execve` applies all the
-/// marks atomically. `EBADF` means the descriptor is absent (the
-/// table is sparse) and is skipped; `EINTR` retries the same
-/// descriptor, never skips it; any other failure is reported
-/// through the handshake as `STAGE_CLOSE_FDS` and the child exits
-/// without executing — the same fail-closed contract as the Linux
-/// closure. `fcntl` is async-signal-safe and the loop performs no
-/// allocation and no enumeration: the bound arrives from the
-/// parent. Worst case is `bound - 3` syscalls (measured in
-/// H3a-M: 2.0 ms at bound 10240 on ARM, 26.7 ms at bound 46080
-/// on Intel).
 #[cfg(target_os = "macos")]
-unsafe fn sweep_unrelated_descriptors(bound: i32, error_write: i32) {
-    let mut fd: i32 = 3;
-    while fd < bound {
-        if fd != error_write {
-            loop {
-                if mark_cloexec(fd) == 0 {
-                    break;
-                }
-                let errno = child_errno();
-                if errno == libc::EBADF {
-                    break;
-                }
-                if errno == libc::EINTR {
-                    continue;
-                }
-                write_child_error(error_write, STAGE_CLOSE_FDS, errno);
-            }
-        }
-        fd += 1;
-    }
-}
-
-/// One `fcntl(F_SETFD, FD_CLOEXEC)` mark attempt (macOS). The
-/// test seam (SE2-H-E1 finding 6) lives here: with no fault
-/// armed this is exactly the libc call; the armed modes exist
-/// only so native tests can drive the sweep's EINTR retry and
-/// its unexpected-errno stage-8 path through the production
-/// child. The seam is a single atomic load on the real path and
-/// performs no allocation, so the child's async-signal-safety
-/// contract is unchanged.
-#[cfg(target_os = "macos")]
-unsafe fn mark_cloexec(fd: i32) -> i32 {
-    match test_hooks::mark_fault() {
-        test_hooks::MARK_FAULT_EIO => {
-            *libc::__error() = libc::EIO;
-            -1
-        }
-        test_hooks::MARK_FAULT_EINTR_ONCE => {
-            if test_hooks::consume_eintr() {
-                *libc::__error() = libc::EINTR;
-                -1
-            } else {
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC)
-            }
-        }
-        _ => libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC),
-    }
-}
-
-/// Test-only fault and synchronisation hooks for the macOS
-/// closure path (SE2-H-C2, closing the SE2-H-E1 finding-6
-/// verification gap: Darwin has no syscall filter, so the
-/// marking failure and inventory failure branches cannot be
-/// forced from outside the process). Every hook is inert unless
-/// a test arms it; no production code path arms them. They are
-/// process-global, so the macOS test suites serialise on their
-/// existing descriptor lock.
-#[cfg(target_os = "macos")]
-pub mod test_hooks {
-    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-
-    pub const MARK_FAULT_NONE: i32 = 0;
-    pub const MARK_FAULT_EINTR_ONCE: i32 = 1;
-    pub const MARK_FAULT_EIO: i32 = 2;
-
-    static MARK_FAULT: AtomicI32 = AtomicI32::new(MARK_FAULT_NONE);
-    static EINTR_SPENT: AtomicBool = AtomicBool::new(false);
-    static INVENTORY_FAIL: AtomicBool = AtomicBool::new(false);
-    static INVENTORY_BLOCKED: AtomicBool = AtomicBool::new(false);
-    static INVENTORY_ENTERED: AtomicBool = AtomicBool::new(false);
-    static INVENTORY_RELEASE: AtomicBool = AtomicBool::new(false);
-
-    /// Arm the mark seam: the first mark attempt in the next
-    /// swept child fails with `EINTR` (the sweep must retry the
-    /// same descriptor and the spawn must succeed).
-    pub fn arm_mark_eintr_once() {
-        EINTR_SPENT.store(false, Ordering::SeqCst);
-        MARK_FAULT.store(MARK_FAULT_EINTR_ONCE, Ordering::SeqCst);
-    }
-
-    /// Arm the mark seam: every mark attempt fails with `EIO`,
-    /// an errno the sweep neither skips nor retries — it must
-    /// report stage 8 and the spawn must fail closed.
-    pub fn arm_mark_failure() {
-        MARK_FAULT.store(MARK_FAULT_EIO, Ordering::SeqCst);
-    }
-
-    /// Make the parent-side descriptor inventory fail, so the
-    /// spawn refuses before fork.
-    pub fn arm_inventory_failure() {
-        INVENTORY_FAIL.store(true, Ordering::SeqCst);
-    }
-
-    /// Make the parent-side inventory pause until
-    /// `release_inventory`, so a test can land a cancellation
-    /// inside the preparation window.
-    pub fn arm_inventory_block() {
-        INVENTORY_ENTERED.store(false, Ordering::SeqCst);
-        INVENTORY_RELEASE.store(false, Ordering::SeqCst);
-        INVENTORY_BLOCKED.store(true, Ordering::SeqCst);
-    }
-
-    pub fn inventory_entered() -> bool {
-        INVENTORY_ENTERED.load(Ordering::SeqCst)
-    }
-
-    pub fn release_inventory() {
-        INVENTORY_RELEASE.store(true, Ordering::SeqCst);
-    }
-
-    /// Disarm every hook. Tests call this on all exit paths.
-    pub fn disarm_all() {
-        MARK_FAULT.store(MARK_FAULT_NONE, Ordering::SeqCst);
-        INVENTORY_FAIL.store(false, Ordering::SeqCst);
-        INVENTORY_BLOCKED.store(false, Ordering::SeqCst);
-        INVENTORY_RELEASE.store(true, Ordering::SeqCst);
-    }
-
-    pub(crate) fn mark_fault() -> i32 {
-        MARK_FAULT.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn consume_eintr() -> bool {
-        !EINTR_SPENT.swap(true, Ordering::SeqCst)
-    }
-
-    pub(crate) fn inventory_fail_armed() -> bool {
-        INVENTORY_FAIL.load(Ordering::SeqCst)
-    }
-
-    /// Called from the inventory path when the block hook is
-    /// armed: announce entry, then wait for the test's release
-    /// (bounded, so a crashed test cannot wedge the suite).
-    pub(crate) fn inventory_block_point() {
-        if !INVENTORY_BLOCKED.load(Ordering::SeqCst) {
-            return;
-        }
-        INVENTORY_ENTERED.store(true, Ordering::SeqCst);
-        for _ in 0..3_000 {
-            if INVENTORY_RELEASE.load(Ordering::SeqCst) {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-    }
-}
-
-/// Combine the macOS closure-bound components into the exclusive
-/// sweep bound `[3, bound)`, or fail closed (`None`).
-///
-/// SE2-H-C2 (SE2-H-E1 finding 3): the bound must cover two
-/// disjoint classes, and each class needs its own component.
-///
-/// - Descriptors already open at inventory time are covered by
-///   the enumeration component: every one of them is at most
-///   `highest`, and the exclusive sweep reaches `highest`
-///   because the bound is at least `highest + 1`. This is also
-///   what preserves descriptors opened above a subsequently
-///   lowered soft or hard limit: lowering never closes them,
-///   the inventory still sees them, and the maximum is never
-///   dragged down by the lowered limit.
-/// - Descriptors allocated *after* the inventory, by any thread
-///   including non-participants in the launch gate, are covered
-///   by an allocation component. A new descriptor number is
-///   always below the allocation caps in force at allocation
-///   time: `kern.maxfilesperproc` (a system-wide per-process
-///   ceiling on the descriptor number space) and, when finite,
-///   the hard `RLIMIT_NOFILE` (a process cannot allocate at or
-///   above it; raising the soft limit is bounded by it). The
-///   sweep bound is the maximum of the components, so it
-///   strictly exceeds every descriptor number either cap
-///   permits.
-///
-/// Enumeration alone is therefore **not** accepted (the E1
-/// counterexample: `(Some(300), None, None) → 301` left fd 301 —
-/// the first number a concurrent dense allocation can take —
-/// outside the exclusive sweep). With no allocation component
-/// readable, there is no reliable bound on intervening
-/// allocations and the spawn refuses before fork.
-///
-/// The guarantee's stated scope: the allocation caps are read
-/// during preparation, and the argument holds while the caps in
-/// force at fork do not exceed the values read. No unprivileged
-/// actor can break that — the hard limit can only be lowered
-/// without privilege, and `kern.maxfilesperproc` is writable
-/// only by root. A privileged actor *raising*
-/// `kern.maxfilesperproc` between the read and the fork is
-/// outside the guarantee; that residual is recorded here, not
-/// hidden. (The previously recorded residual — a descriptor
-/// inherited from a parent started under a higher cap that was
-/// later lowered — is covered by the enumeration component
-/// whenever the descriptor is still open at inventory time.)
-#[cfg(any(target_os = "macos", test))]
-fn combine_close_bound(
-    highest_enumerated: Option<i32>,
-    max_files_per_proc: Option<i64>,
-    hard_limit: Option<i64>,
-) -> Option<i32> {
-    let highest = highest_enumerated?;
-    // An allocation component is mandatory: at least one of the
-    // two caps must be readable and positive. A non-positive
-    // component is not a cap and does not count.
-    let allocation = [max_files_per_proc, hard_limit]
-        .into_iter()
-        .flatten()
-        .filter(|value| *value > 0)
-        .max()?;
-    let mut bound: i64 = (highest as i64).checked_add(1)?;
-    bound = bound.max(allocation);
-    if bound < 3 || bound > i32::MAX as i64 {
-        return None;
-    }
-    Some(bound as i32)
-}
-
-/// Enumerate this process's open descriptors via
-/// `proc_pidinfo(PROC_PIDLISTFDS)`. Parent-side only (allocation
-/// is expected here).
-///
-/// SE2-H-C2 (SE2-H-E1 finding 3): the kernel may return a
-/// positive but partial list when the buffer is too small, and
-/// a buffer filled to exactly its capacity is ambiguous between
-/// "complete" and "truncated" (XNU's list implementation). The
-/// inventory is accepted only from a fill that returns strictly
-/// fewer bytes than the buffer holds — at the fill instant the
-/// buffer provably held the whole table. Sizing and byte counts
-/// are checked (positive, a whole number of entries, no
-/// overflow); saturation retries with a fresh sizing, at most
-/// `INVENTORY_ATTEMPTS` times; any shape violation or exhausted
-/// retries fail closed (`None`), refusing the spawn before
-/// fork.
-#[cfg(target_os = "macos")]
-fn enumerate_own_fds() -> Option<Vec<i32>> {
-    const INVENTORY_ATTEMPTS: usize = 4;
-    if test_hooks::inventory_fail_armed() {
-        return None;
-    }
-    test_hooks::inventory_block_point();
-    let entry = libc::PROC_PIDLISTFD_SIZE;
-    if entry <= 0 {
-        return None;
-    }
-    // Growth floor for retries: a saturated attempt at least
-    // doubles the next buffer, so a stable table whose size
-    // exactly equals the sizing estimate cannot loop on the
-    // ambiguity forever.
-    let mut floor_entries: usize = 0;
-    for _ in 0..INVENTORY_ATTEMPTS {
-        let sizing = unsafe {
-            libc::proc_pidinfo(
-                libc::getpid(),
-                libc::PROC_PIDLISTFDS,
-                0,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        // Response shape: a positive whole number of entries,
-        // and a byte size the buffer arithmetic can hold.
-        if sizing <= 0 || sizing % entry != 0 {
-            return None;
-        }
-        let capacity = ((sizing / entry) as usize).max(floor_entries);
-        let capacity_bytes = i32::try_from((capacity as i64).checked_mul(entry as i64)?).ok()?;
-        let mut buffer: Vec<libc::proc_fdinfo> = Vec::with_capacity(capacity);
-        let written = unsafe {
-            libc::proc_pidinfo(
-                libc::getpid(),
-                libc::PROC_PIDLISTFDS,
-                0,
-                buffer.as_mut_ptr() as *mut libc::c_void,
-                capacity_bytes,
-            )
-        };
-        if written < 0 || written % entry != 0 || written > capacity_bytes {
-            return None;
-        }
-        if written == capacity_bytes {
-            // Possibly saturated: the list may continue past
-            // the buffer. Retry with a fresh sizing and a
-            // doubled growth floor.
-            floor_entries = capacity.checked_mul(2)?;
-            continue;
-        }
-        // written < capacity: complete at the fill instant.
-        let count = (written / entry) as usize;
-        if count == 0 {
-            return None;
-        }
-        unsafe { buffer.set_len(count) };
-        return Some(buffer.iter().map(|info| info.proc_fd).collect());
-    }
-    None
-}
-
-/// Establish the macOS closure bound in the parent (SE2-H3b-M):
-/// enumerate first — failure fails the spawn closed — then
-/// combine with the sysctl and hard-limit components.
-#[cfg(target_os = "macos")]
-fn macos_close_bound() -> Option<i32> {
-    let fds = enumerate_own_fds()?;
-    let highest = fds.iter().max().copied()?;
-    let max_files_per_proc = {
-        let name = b"kern.maxfilesperproc\0";
-        let mut value: i32 = 0;
-        let mut len = std::mem::size_of::<i32>();
-        let rc = unsafe {
-            libc::sysctlbyname(
-                name.as_ptr() as *const libc::c_char,
-                &mut value as *mut i32 as *mut libc::c_void,
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc == 0 && len == std::mem::size_of::<i32>() {
-            Some(value as i64)
-        } else {
-            None
-        }
-    };
-    let hard_limit = unsafe {
-        let mut limits: libc::rlimit = std::mem::zeroed();
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) == 0
-            && limits.rlim_max != libc::RLIM_INFINITY
-        {
-            Some(limits.rlim_max as i64)
-        } else {
-            None
-        }
-    };
-    combine_close_bound(Some(highest), max_files_per_proc, hard_limit)
-}
+mod darwin;
+#[cfg(all(target_os = "macos", feature = "test-support"))]
+#[doc(hidden)]
+pub use darwin::test_hooks;
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn exec_child(
@@ -2253,10 +1900,7 @@ unsafe fn exec_child(
     output_read: i32,
     output_write: i32,
     stdin_read: i32,
-    // The macOS closure bound, established by the parent before
-    // the fork (SE2-H3b-M). Unused on other platforms: Linux closes
-    // by range, not by bound.
-    _close_bound: i32,
+    #[cfg(target_os = "macos")] bound_fds: (i32, i32),
 ) -> ! {
     libc::close(error_read);
     libc::close(output_read);
@@ -2293,14 +1937,11 @@ unsafe fn exec_child(
     // happened to hold open can leak into the executed program.
     #[cfg(target_os = "linux")]
     close_unrelated_descriptors(error_write);
-    // macOS forward-inheritance closure (SE2-H3b-M): Darwin has no
-    // close_range, so the child instead marks every descriptor in
-    // [3, bound) CLOEXEC — except the handshake writer, which is
-    // already CLOEXEC and must survive until execve — and execve
-    // then closes them all at once. The bound was established by
-    // the parent before the fork; the child enumerates nothing.
     #[cfg(target_os = "macos")]
-    sweep_unrelated_descriptors(_close_bound, error_write);
+    {
+        let bound = darwin::receive(bound_fds, error_write);
+        darwin::sweep(bound, error_write);
+    }
     libc::execve(executable, argv, envp);
     write_child_error(error_write, STAGE_EXEC, child_errno())
 }

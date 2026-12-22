@@ -55,6 +55,16 @@ pub fn acquire() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Distinguish contention from a poisoned but available gate.
+#[cfg(all(target_os = "macos", feature = "test-support"))]
+#[doc(hidden)]
+pub fn contended() -> bool {
+    matches!(
+        LAUNCH_GATE.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::acquire;
