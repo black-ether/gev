@@ -524,6 +524,9 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
   `editor_bindings_keep_a_restricted_installation_restricted`,
   `exit_codes_propagate_exactly`,
   `the_cli_source_never_invokes_a_shell` (a source-level pin).
+  
+  - **Subprocess I/O:** Replacing `Command::output()` with `spawn()` and `wait_with_output()` must preserve the implicit stdio configuration explicitly. rrg uses null stdin and separate piped stdout/stderr; extension delegation inherits stdio. `wait_with_output()` does not establish capture retroactively. SE2-H3b-M-R1 demonstrated that losing these settings leaks outline JSON into CLI stdout and silently breaks document structure retrieval.
+
 
 ### Darwin extension staging and launch
 
@@ -624,16 +627,12 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
   round-trip. Test code is code; on a cross-platform project it is
   where platform APIs concentrate.
 
-### Test counts are reported decomposed, per package
+### Test results account for every required target
 
-- **Invariant:** Test results are reported per package and per
-  target (rrg / gev-ai / gev-editor lib / gev-editor bin /
-  integration / gev-cli), never as one bare aggregate. Windows
-  totals run **lower** than Linux totals because some tests are
-  platform-gated — that delta is expected and is not a failure.
-- **Why:** An aggregate hides which package regressed, and a
-  Linux-vs-Windows total comparison has produced false alarms in
-  both directions.
+- **Invariant:** Test results are reported per package and per target, never as one bare aggregate. Every required target is explicitly accounted for as passed, failed, or not run. A target skipped because an earlier suite failed is **NOT RUN**, not implicitly passed. Windows totals may differ from Linux totals because of platform-gated tests.
+- **Verification:** Use `--no-fail-fast` for broad Cargo regression runs. Explicitly invoke affected test targets during targeted verification. An environmental failure must be resolved and the affected verification completed before claiming a pass.
+- **Why / what failed:** During SE2-H3b-M, unrelated ENOSPC failures in the CLI binary tests prevented Cargo from reaching `cli_pipes`. The reported 166 passing tests concealed an unexecuted integration suite containing six real subprocess regressions. Native macOS verification exposed them; all six were subsequently reproduced locally.
+
 
 ### Parallel is the default; serial is a diagnostic
 
