@@ -15,27 +15,29 @@
 //! isolated re-exec of this test binary, never in the shared
 //! runner.
 //!
-//! One coverage limit is recorded honestly: a *marking* failure
-//! inside the child (an `fcntl` error other than EBADF/EINTR)
-//! has no syscall-level fault injector on Darwin (no seccomp),
-//! so that branch is covered by the shared `write_child_error`
-//! path — the same handshake code the Linux `close_range` failure
-//! tests exercise natively — and by the H3a-M broken-sweep
-//! fixture, which proved the stage-8 record shape against the
-//! production stage constant. Bound *acquisition* failure is
-//! covered by the `combine_close_bound` unit tests in
-//! `ai/src/exec/unix/tests.rs` (enumeration missing → no bound →
-//! the parent fails the spawn closed before any fork).
+//! Coverage history: at H3b-M a *marking* failure inside the
+//! child had no native fault injector on Darwin (no seccomp),
+//! and bound *acquisition* failure was covered only by the
+//! `combine_close_bound` unit tests. SE2-H-C2 (SE2-H-E1
+//! findings 3 and 6) closed both gaps with a test-only seam in
+//! the production path (`gev_ai::exec::unix::test_hooks`): the
+//! final tests in this file drive inventory failure before
+//! fork, EINTR-then-success marking, an unexpected marking
+//! errno to stage 8 / `SpawnFailed` with no exec, a
+//! cancellation landed inside the preparation window, and a
+//! barrier-forced overlap of descriptor churn with the
+//! inventory-to-fork interval.
 #![cfg(target_os = "macos")]
 
-use gev_ai::exec::unix::{execute_process, UnixProcessSpec};
+use gev_ai::exec::unix::{execute_process, test_hooks, UnixProcessSpec};
 use gev_ai::exec::{CleanupStatus, ExecControl, ExecOutcome, ExecutionId};
 use std::collections::BTreeSet;
 use std::ffi::{CString, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 static FD_LOCK: Mutex<()> = Mutex::new(());
@@ -631,4 +633,220 @@ fn production_sweep_overhead_is_bounded() {
     for fd in fds {
         close_fd(fd);
     }
+}
+
+// ---- SE2-H-C2: production-path fault and overlap coverage ----
+// (SE2-H-E1 findings 3 and 6.) The hooks are process-global, so
+// these tests hold FD_LOCK like every other test in this file
+// and disarm on every path.
+
+fn touch_spec(cwd: &Path, marker: &Path) -> UnixProcessSpec {
+    spec(
+        "/usr/bin/touch",
+        vec![marker.as_os_str().to_os_string()],
+        cwd,
+        Duration::from_secs(10),
+    )
+}
+
+/// Inventory failure must refuse the spawn in the parent,
+/// before any fork: SpawnFailed naming the bound, no command
+/// execution, cleanup complete, and the executor stays usable.
+#[test]
+fn inventory_failure_refuses_before_fork() {
+    let _lock = FD_LOCK.lock().unwrap();
+    let temp = TempDir::new("invfail");
+    let cwd = fs::canonicalize(temp.path()).unwrap();
+    let marker = cwd.join("ran");
+
+    test_hooks::arm_inventory_failure();
+    let mut cap = Vec::new();
+    let result = run(touch_spec(&cwd, &marker), &mut cap);
+    test_hooks::disarm_all();
+    match &result.outcome {
+        ExecOutcome::SpawnFailed(reason) => {
+            assert!(
+                reason.contains("closure bound"),
+                "unexpected refusal: {reason}"
+            )
+        }
+        other => panic!("expected SpawnFailed, got {other:?}"),
+    }
+    assert_eq!(result.cleanup, CleanupStatus::Complete);
+    assert!(!marker.exists(), "command ran despite inventory failure");
+
+    let mut cap = Vec::new();
+    let result = run(touch_spec(&cwd, &marker), &mut cap);
+    assert_eq!(result.outcome, ExecOutcome::Exited(0));
+    assert!(marker.exists(), "executor unusable after refusal");
+}
+
+/// An EINTR on a mark attempt must retry the same descriptor,
+/// never skip it: the spawn succeeds and the sentinel is still
+/// excluded.
+#[test]
+fn mark_eintr_is_retried_and_spawn_succeeds() {
+    let _lock = FD_LOCK.lock().unwrap();
+    let temp = TempDir::new("eintr");
+    let cwd = fs::canonicalize(temp.path()).unwrap();
+    let sentinel = open_sentinel_file(&cwd);
+
+    test_hooks::arm_mark_eintr_once();
+    let report = report_fds(&cwd, &[sentinel]);
+    test_hooks::disarm_all();
+    assert!(
+        report.contains(&format!("CLOSED {sentinel}")),
+        "sentinel survived despite EINTR retry: {report}"
+    );
+    close_fd(sentinel);
+}
+
+/// An unexpected marking errno must surface through the
+/// handshake as stage 8: SpawnFailed naming the closure stage,
+/// no command execution, cleanup complete.
+#[test]
+fn mark_failure_is_stage8_spawnfailed_without_exec() {
+    let _lock = FD_LOCK.lock().unwrap();
+    let temp = TempDir::new("markfail");
+    let cwd = fs::canonicalize(temp.path()).unwrap();
+    let marker = cwd.join("ran");
+
+    test_hooks::arm_mark_failure();
+    let mut cap = Vec::new();
+    let result = run(touch_spec(&cwd, &marker), &mut cap);
+    test_hooks::disarm_all();
+    match &result.outcome {
+        ExecOutcome::SpawnFailed(reason) => {
+            assert!(
+                reason.contains("close unrelated descriptors"),
+                "expected the stage-8 closure stage, got: {reason}"
+            )
+        }
+        other => panic!("expected SpawnFailed, got {other:?}"),
+    }
+    assert_eq!(result.cleanup, CleanupStatus::Complete);
+    assert!(!marker.exists(), "command ran despite marking failure");
+
+    let mut cap = Vec::new();
+    let result = run(touch_spec(&cwd, &marker), &mut cap);
+    assert_eq!(result.outcome, ExecOutcome::Exited(0));
+    assert!(marker.exists(), "executor unusable after stage-8 failure");
+}
+
+/// A cancellation landing during the parent-side preparation
+/// (here: while the inventory is blocked by the test hook) must
+/// be observed by the recheck after preparation, before fork:
+/// the outcome is Cancelled and the command never runs.
+#[test]
+fn cancellation_during_bound_preparation_refuses_spawn() {
+    let _lock = FD_LOCK.lock().unwrap();
+    let temp = TempDir::new("cancelprep");
+    let cwd = fs::canonicalize(temp.path()).unwrap();
+    let marker = cwd.join("ran");
+
+    test_hooks::arm_inventory_block();
+    let control = ExecControl::new();
+    let thread_control = control.clone();
+    let thread_cwd = cwd.clone();
+    let thread_marker = marker.clone();
+    let handle = std::thread::spawn(move || {
+        let mut cap = Vec::new();
+        execute_process(
+            touch_spec(&thread_cwd, &thread_marker),
+            thread_control,
+            |bytes| cap.extend_from_slice(bytes),
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !test_hooks::inventory_entered() {
+        assert!(Instant::now() < deadline, "inventory was never entered");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    control.cancel();
+    test_hooks::release_inventory();
+    let result = handle.join().unwrap();
+    test_hooks::disarm_all();
+    assert_eq!(
+        result.outcome,
+        ExecOutcome::Cancelled,
+        "cancellation during preparation was not observed before fork"
+    );
+    assert_eq!(result.cleanup, CleanupStatus::Complete);
+    assert!(!marker.exists(), "command ran despite cancellation");
+}
+
+/// Forced overlap (barrier release, no steady-state sleep):
+/// while a churn thread continuously allocates descriptors —
+/// including fresh high targets above the inventoried maximum —
+/// and spawns ungated strangers, repeated executor spawns must
+/// never report the churn sentinel or the current high target
+/// as inherited. This exercises the inventory-to-fork interval
+/// the allocation-bound component exists to cover.
+#[test]
+fn barrier_overlap_churn_never_enters_spawned_commands() {
+    let _lock = FD_LOCK.lock().unwrap();
+    let temp = TempDir::new("overlap");
+    let cwd = fs::canonicalize(temp.path()).unwrap();
+    let sentinel = open_sentinel_file(&cwd);
+    let high_target = Arc::new(AtomicI32::new(-1));
+    let stop = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(Barrier::new(2));
+
+    let churn = {
+        let high_target = Arc::clone(&high_target);
+        let stop = Arc::clone(&stop);
+        let barrier = Arc::clone(&barrier);
+        let cwd = cwd.clone();
+        std::thread::spawn(move || {
+            barrier.wait();
+            let mut i = 0;
+            while !stop.load(Ordering::SeqCst) {
+                // Fresh high descriptor above any inventory the
+                // executor just took: an intervening allocation.
+                let target = 1200 + (i % 400);
+                if unsafe { libc::dup2(sentinel, target) } == target {
+                    high_target.store(target, Ordering::SeqCst);
+                }
+                // Ungated stranger spawn: descriptor churn plus
+                // a fork outside the launch gate.
+                let _ = Command::new("/bin/ls")
+                    .arg("/dev/fd")
+                    .output();
+                if high_target.load(Ordering::SeqCst) == target {
+                    close_fd(target);
+                    high_target.store(-1, Ordering::SeqCst);
+                }
+                let scratch = open_sentinel_file(&cwd);
+                close_fd(scratch);
+                i += 1;
+            }
+        })
+    };
+
+    barrier.wait();
+    for round in 0..40 {
+        let target = high_target.load(Ordering::SeqCst);
+        let mut fds = vec![sentinel];
+        if target > 0 {
+            fds.push(target);
+        }
+        let report = report_fds(&cwd, &fds);
+        assert!(
+            report.contains(&format!("CLOSED {sentinel}")),
+            "round {round}: churn sentinel inherited: {report}"
+        );
+        if target > 0 {
+            assert!(
+                report.contains(&format!("CLOSED {target}")),
+                "round {round}: intervening high allocation {target} inherited: {report}"
+            );
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    churn.join().unwrap();
+    let target = high_target.load(Ordering::SeqCst);
+    if target > 0 {
+        close_fd(target);
+    }
+    close_fd(sentinel);
 }

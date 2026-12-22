@@ -12,7 +12,7 @@ name: h3b-macos-verify
 on:
   workflow_dispatch:
   push:
-    branches: [feat/se2-host-safety]
+    branches: [feat/se2-host-safety, fix/se2-h-c2-macos-closure]
     paths:
       - ai/src/exec/unix.rs
       - ai/src/exec/unix/tests.rs

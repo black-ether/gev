@@ -15,28 +15,64 @@
 
 ## Requirements checklist
 
-- [ ] C2.1 Bound proof: complete inventory (checked sizing and
+- [x] C2.1 Bound proof: complete inventory (checked sizing and
   response shape, saturation detection, bounded retry, fail
   closed) AND a mandatory allocation bound — enumeration alone
   is refused. Existing high descriptors above lowered limits
   stay supported. Proof scope and the privileged-cap residual
   stated explicitly.
-- [ ] C2.2 Native production-path gaps closed via a test-only
+- [x] C2.2 Native production-path gaps closed via a test-only
   seam at the mark operation: inventory failure before fork;
   EINTR then success; unexpected marking errno → stage 8,
   SpawnFailed, no exec marker, custody settled. Overlap forced
   with a barrier around acquisition and the inventory-to-fork
-  interval.
-- [ ] C2.3 Cancellation and deadline rechecked after the
+  interval. (Implemented; native exercise pending the run
+  below.)
+- [x] C2.3 Cancellation and deadline rechecked after the
   parent-side preparation and before fork; the window is
   exercised by a native test.
-- [ ] C2.4 Dependency launch paths accounted for (crossterm
-  `tput` fallback; Linux keyring `unixexec` transport):
-  current reachable overlap distinguished from future
-  host-integration obligations.
+- [x] C2.4 Dependency launch paths accounted for (below).
 - [ ] Focused native macOS ARM + Intel verification;
   existing inheritance/stdio/handshake/cleanup/gate/high-fd
   coverage retained. No full CI, no merge.
+
+## C2.4 — Dependency launch-path accounting (E1 finding 7)
+
+**crossterm `tput` fallback (macOS and Linux).** Reachable
+today from CLI credential setup
+(`cli/src/ask.rs` → `prepare.rs` → `setup.rs` → `prompt.rs`)
+and the model picker: on a failed terminal-size query,
+crossterm 0.29 spawns `tput` via `Command::output`, outside
+the launch gate. **Current reachable overlap with an executor
+launch window: none.** Setup runs in the CLI process before
+any dispatch; shell execution runs under the daemon/Session
+host — a different process with its own descriptor table —
+and within the CLI process, setup precedes any in-process
+execution in time. **Future host-integration obligation:**
+before any integration that (a) places credential or approval
+prompts (Plan D9) in a process hosting a live executor, or
+(b) attaches an embedded route so setup and execution share a
+process and can interleave, the `tput` fallback must join the
+launch gate or be proven unable to overlap a launch window.
+Until then it is a recorded non-participant, in the class the
+`spawn_gate` documentation already names.
+
+**Linux keyring `unixexec` transport.** gevcard's Linux
+keyring selection can reach Secret Service over zbus; a
+session address selecting `unixexec` spawns a transport child
+outside the gate. **Current reachable overlap with the
+executor's closure guarantee: none that can break it.** The
+Linux executor creates its pipes atomically (`pipe2`
+`O_CLOEXEC`) and closes in the child by `close_range`, which
+is bound-independent and closes inherited transport
+descriptors whenever they were created; no inventory and no
+gate participate on Linux. The transport child is a
+credential-path spawn outside executor custody; its host
+boundary belongs to the gevcard/credential host's own review,
+not to H3. **Future obligation:** if a Linux mechanism ever
+replaces `close_range` with a bounded sweep, the keyring
+transport becomes a launch-window participant and must be
+re-audited at that point.
 
 ## Original prompt (SE2-H-C2, 2026-12-22)
 
