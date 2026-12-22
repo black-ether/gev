@@ -475,6 +475,25 @@ where
     #[cfg(not(target_os = "macos"))]
     let close_bound: i32 = 0;
 
+    // SE2-H-C2 (SE2-H-E1 finding 6): the preparation above —
+    // enumeration, allocation and two limit queries — is new
+    // work between the previous check and the fork. Recheck
+    // cancellation and the deadline after it, before the fork,
+    // so a cancellation landing during preparation still
+    // refuses the spawn instead of being observed only by the
+    // supervision loop after the child exists.
+    #[cfg(target_os = "macos")]
+    {
+        if control.is_cancelled() {
+            return finish(ExecOutcome::Cancelled, CleanupStatus::Complete);
+        }
+        if let Some(deadline) = started.checked_add(spec.timeout) {
+            if Instant::now() >= deadline {
+                return finish(ExecOutcome::TimedOut, CleanupStatus::Complete);
+            }
+        }
+    }
+
     let out_read_raw = pipes.out_read.raw();
     let err_read_raw = pipes.err_read.raw();
     let out_write_raw = pipes.out_write.raw();
@@ -1894,7 +1913,7 @@ unsafe fn sweep_unrelated_descriptors(bound: i32, error_write: i32) {
     while fd < bound {
         if fd != error_write {
             loop {
-                if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0 {
+                if mark_cloexec(fd) == 0 {
                     break;
                 }
                 let errno = child_errno();
@@ -1911,33 +1930,176 @@ unsafe fn sweep_unrelated_descriptors(bound: i32, error_write: i32) {
     }
 }
 
+/// One `fcntl(F_SETFD, FD_CLOEXEC)` mark attempt (macOS). The
+/// test seam (SE2-H-E1 finding 6) lives here: with no fault
+/// armed this is exactly the libc call; the armed modes exist
+/// only so native tests can drive the sweep's EINTR retry and
+/// its unexpected-errno stage-8 path through the production
+/// child. The seam is a single atomic load on the real path and
+/// performs no allocation, so the child's async-signal-safety
+/// contract is unchanged.
+#[cfg(target_os = "macos")]
+unsafe fn mark_cloexec(fd: i32) -> i32 {
+    match test_hooks::mark_fault() {
+        test_hooks::MARK_FAULT_EIO => {
+            *libc::__error() = libc::EIO;
+            -1
+        }
+        test_hooks::MARK_FAULT_EINTR_ONCE => {
+            if test_hooks::consume_eintr() {
+                *libc::__error() = libc::EINTR;
+                -1
+            } else {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC)
+            }
+        }
+        _ => libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC),
+    }
+}
+
+/// Test-only fault and synchronisation hooks for the macOS
+/// closure path (SE2-H-C2, closing the SE2-H-E1 finding-6
+/// verification gap: Darwin has no syscall filter, so the
+/// marking failure and inventory failure branches cannot be
+/// forced from outside the process). Every hook is inert unless
+/// a test arms it; no production code path arms them. They are
+/// process-global, so the macOS test suites serialise on their
+/// existing descriptor lock.
+#[cfg(target_os = "macos")]
+pub mod test_hooks {
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+    pub const MARK_FAULT_NONE: i32 = 0;
+    pub const MARK_FAULT_EINTR_ONCE: i32 = 1;
+    pub const MARK_FAULT_EIO: i32 = 2;
+
+    static MARK_FAULT: AtomicI32 = AtomicI32::new(MARK_FAULT_NONE);
+    static EINTR_SPENT: AtomicBool = AtomicBool::new(false);
+    static INVENTORY_FAIL: AtomicBool = AtomicBool::new(false);
+    static INVENTORY_BLOCKED: AtomicBool = AtomicBool::new(false);
+    static INVENTORY_ENTERED: AtomicBool = AtomicBool::new(false);
+    static INVENTORY_RELEASE: AtomicBool = AtomicBool::new(false);
+
+    /// Arm the mark seam: the first mark attempt in the next
+    /// swept child fails with `EINTR` (the sweep must retry the
+    /// same descriptor and the spawn must succeed).
+    pub fn arm_mark_eintr_once() {
+        EINTR_SPENT.store(false, Ordering::SeqCst);
+        MARK_FAULT.store(MARK_FAULT_EINTR_ONCE, Ordering::SeqCst);
+    }
+
+    /// Arm the mark seam: every mark attempt fails with `EIO`,
+    /// an errno the sweep neither skips nor retries — it must
+    /// report stage 8 and the spawn must fail closed.
+    pub fn arm_mark_failure() {
+        MARK_FAULT.store(MARK_FAULT_EIO, Ordering::SeqCst);
+    }
+
+    /// Make the parent-side descriptor inventory fail, so the
+    /// spawn refuses before fork.
+    pub fn arm_inventory_failure() {
+        INVENTORY_FAIL.store(true, Ordering::SeqCst);
+    }
+
+    /// Make the parent-side inventory pause until
+    /// `release_inventory`, so a test can land a cancellation
+    /// inside the preparation window.
+    pub fn arm_inventory_block() {
+        INVENTORY_ENTERED.store(false, Ordering::SeqCst);
+        INVENTORY_RELEASE.store(false, Ordering::SeqCst);
+        INVENTORY_BLOCKED.store(true, Ordering::SeqCst);
+    }
+
+    pub fn inventory_entered() -> bool {
+        INVENTORY_ENTERED.load(Ordering::SeqCst)
+    }
+
+    pub fn release_inventory() {
+        INVENTORY_RELEASE.store(true, Ordering::SeqCst);
+    }
+
+    /// Disarm every hook. Tests call this on all exit paths.
+    pub fn disarm_all() {
+        MARK_FAULT.store(MARK_FAULT_NONE, Ordering::SeqCst);
+        INVENTORY_FAIL.store(false, Ordering::SeqCst);
+        INVENTORY_BLOCKED.store(false, Ordering::SeqCst);
+        INVENTORY_RELEASE.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn mark_fault() -> i32 {
+        MARK_FAULT.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn consume_eintr() -> bool {
+        !EINTR_SPENT.swap(true, Ordering::SeqCst)
+    }
+
+    pub(crate) fn inventory_fail_armed() -> bool {
+        INVENTORY_FAIL.load(Ordering::SeqCst)
+    }
+
+    /// Called from the inventory path when the block hook is
+    /// armed: announce entry, then wait for the test's release
+    /// (bounded, so a crashed test cannot wedge the suite).
+    pub(crate) fn inventory_block_point() {
+        if !INVENTORY_BLOCKED.load(Ordering::SeqCst) {
+            return;
+        }
+        INVENTORY_ENTERED.store(true, Ordering::SeqCst);
+        for _ in 0..3_000 {
+            if INVENTORY_RELEASE.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
 /// Combine the macOS closure-bound components into the exclusive
 /// sweep bound `[3, bound)`, or fail closed (`None`).
 ///
-/// The enumeration component is mandatory: without a parent-side
-/// inventory there is no defensible bound. The other components
-/// only raise it: `kern.maxfilesperproc` (an allocation cap — on
-/// its own it would say nothing about descriptors already open,
-/// H3a-R1) and the hard `RLIMIT_NOFILE` when finite. Taking the
-/// maximum is what makes the bound survive the H3a-M findings: a
-/// descriptor opened above a subsequently lowered soft *or* hard
-/// limit stays open, is seen by the enumeration, and is covered
-/// because the bound is at least `highest + 1` and is not dragged
-/// down by the lowered limit that a limit-only bound would use.
+/// SE2-H-C2 (SE2-H-E1 finding 3): the bound must cover two
+/// disjoint classes, and each class needs its own component.
 ///
-/// The residual is documented, not hidden: enumeration is not an
-/// atomic fork-time inventory. Between enumeration and fork the
-/// executor itself allocates nothing (the spawn pipes already
-/// exist and are enumerated), gated host participants cannot
-/// create descriptors (the launch gate is held across the span),
-/// and any descriptor another thread nevertheless creates gets
-/// the lowest free number — at most `highest + 1` per allocation,
-/// and in practice far below the `kern.maxfilesperproc`
-/// component. A descriptor could escape the bound only if it was
-/// already open above every component — i.e. inherited from a
-/// parent started under a higher `kern.maxfilesperproc` that was
-/// later lowered by a privileged actor, the one configuration
-/// H3a-M could not test on shared runners.
+/// - Descriptors already open at inventory time are covered by
+///   the enumeration component: every one of them is at most
+///   `highest`, and the exclusive sweep reaches `highest`
+///   because the bound is at least `highest + 1`. This is also
+///   what preserves descriptors opened above a subsequently
+///   lowered soft or hard limit: lowering never closes them,
+///   the inventory still sees them, and the maximum is never
+///   dragged down by the lowered limit.
+/// - Descriptors allocated *after* the inventory, by any thread
+///   including non-participants in the launch gate, are covered
+///   by an allocation component. A new descriptor number is
+///   always below the allocation caps in force at allocation
+///   time: `kern.maxfilesperproc` (a system-wide per-process
+///   ceiling on the descriptor number space) and, when finite,
+///   the hard `RLIMIT_NOFILE` (a process cannot allocate at or
+///   above it; raising the soft limit is bounded by it). The
+///   sweep bound is the maximum of the components, so it
+///   strictly exceeds every descriptor number either cap
+///   permits.
+///
+/// Enumeration alone is therefore **not** accepted (the E1
+/// counterexample: `(Some(300), None, None) → 301` left fd 301 —
+/// the first number a concurrent dense allocation can take —
+/// outside the exclusive sweep). With no allocation component
+/// readable, there is no reliable bound on intervening
+/// allocations and the spawn refuses before fork.
+///
+/// The guarantee's stated scope: the allocation caps are read
+/// during preparation, and the argument holds while the caps in
+/// force at fork do not exceed the values read. No unprivileged
+/// actor can break that — the hard limit can only be lowered
+/// without privilege, and `kern.maxfilesperproc` is writable
+/// only by root. A privileged actor *raising*
+/// `kern.maxfilesperproc` between the read and the fork is
+/// outside the guarantee; that residual is recorded here, not
+/// hidden. (The previously recorded residual — a descriptor
+/// inherited from a parent started under a higher cap that was
+/// later lowered — is covered by the enumeration component
+/// whenever the descriptor is still open at inventory time.)
 #[cfg(any(target_os = "macos", test))]
 fn combine_close_bound(
     highest_enumerated: Option<i32>,
@@ -1945,13 +2107,16 @@ fn combine_close_bound(
     hard_limit: Option<i64>,
 ) -> Option<i32> {
     let highest = highest_enumerated?;
+    // An allocation component is mandatory: at least one of the
+    // two caps must be readable and positive. A non-positive
+    // component is not a cap and does not count.
+    let allocation = [max_files_per_proc, hard_limit]
+        .into_iter()
+        .flatten()
+        .filter(|value| *value > 0)
+        .max()?;
     let mut bound: i64 = (highest as i64).checked_add(1)?;
-    if let Some(value) = max_files_per_proc {
-        bound = bound.max(value);
-    }
-    if let Some(value) = hard_limit {
-        bound = bound.max(value);
-    }
+    bound = bound.max(allocation);
     if bound < 3 || bound > i32::MAX as i64 {
         return None;
     }
@@ -1960,39 +2125,82 @@ fn combine_close_bound(
 
 /// Enumerate this process's open descriptors via
 /// `proc_pidinfo(PROC_PIDLISTFDS)`. Parent-side only (allocation
-/// is expected here). The sizing call overestimates (H3a-M:
-/// 1360 bytes offered for 12 actual entries), so the inventory
-/// is taken from the second call's return value, with slack for
-/// descriptors opened between the two calls.
+/// is expected here).
+///
+/// SE2-H-C2 (SE2-H-E1 finding 3): the kernel may return a
+/// positive but partial list when the buffer is too small, and
+/// a buffer filled to exactly its capacity is ambiguous between
+/// "complete" and "truncated" (XNU's list implementation). The
+/// inventory is accepted only from a fill that returns strictly
+/// fewer bytes than the buffer holds — at the fill instant the
+/// buffer provably held the whole table. Sizing and byte counts
+/// are checked (positive, a whole number of entries, no
+/// overflow); saturation retries with a fresh sizing, at most
+/// `INVENTORY_ATTEMPTS` times; any shape violation or exhausted
+/// retries fail closed (`None`), refusing the spawn before
+/// fork.
 #[cfg(target_os = "macos")]
 fn enumerate_own_fds() -> Option<Vec<i32>> {
-    unsafe {
-        let sizing = libc::proc_pidinfo(
-            libc::getpid(),
-            libc::PROC_PIDLISTFDS,
-            0,
-            std::ptr::null_mut(),
-            0,
-        );
-        if sizing <= 0 {
-            return None;
-        }
-        let entry = libc::PROC_PIDLISTFD_SIZE;
-        let capacity = (sizing / entry) as usize + 64;
-        let mut buffer: Vec<libc::proc_fdinfo> = Vec::with_capacity(capacity);
-        let written = libc::proc_pidinfo(
-            libc::getpid(),
-            libc::PROC_PIDLISTFDS,
-            0,
-            buffer.as_mut_ptr() as *mut libc::c_void,
-            (capacity as i32) * entry,
-        );
-        if written <= 0 {
-            return None;
-        }
-        buffer.set_len((written / entry) as usize);
-        Some(buffer.iter().map(|info| info.proc_fd).collect())
+    const INVENTORY_ATTEMPTS: usize = 4;
+    if test_hooks::inventory_fail_armed() {
+        return None;
     }
+    test_hooks::inventory_block_point();
+    let entry = libc::PROC_PIDLISTFD_SIZE;
+    if entry <= 0 {
+        return None;
+    }
+    // Growth floor for retries: a saturated attempt at least
+    // doubles the next buffer, so a stable table whose size
+    // exactly equals the sizing estimate cannot loop on the
+    // ambiguity forever.
+    let mut floor_entries: usize = 0;
+    for _ in 0..INVENTORY_ATTEMPTS {
+        let sizing = unsafe {
+            libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDLISTFDS,
+                0,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        // Response shape: a positive whole number of entries,
+        // and a byte size the buffer arithmetic can hold.
+        if sizing <= 0 || sizing % entry != 0 {
+            return None;
+        }
+        let capacity = ((sizing / entry) as usize).max(floor_entries);
+        let capacity_bytes = i32::try_from((capacity as i64).checked_mul(entry as i64)?).ok()?;
+        let mut buffer: Vec<libc::proc_fdinfo> = Vec::with_capacity(capacity);
+        let written = unsafe {
+            libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDLISTFDS,
+                0,
+                buffer.as_mut_ptr() as *mut libc::c_void,
+                capacity_bytes,
+            )
+        };
+        if written < 0 || written % entry != 0 || written > capacity_bytes {
+            return None;
+        }
+        if written == capacity_bytes {
+            // Possibly saturated: the list may continue past
+            // the buffer. Retry with a fresh sizing and a
+            // doubled growth floor.
+            floor_entries = capacity.checked_mul(2)?;
+            continue;
+        }
+        // written < capacity: complete at the fill instant.
+        let count = (written / entry) as usize;
+        if count == 0 {
+            return None;
+        }
+        unsafe { buffer.set_len(count) };
+        return Some(buffer.iter().map(|info| info.proc_fd).collect());
+    }
+    None
 }
 
 /// Establish the macOS closure bound in the parent (SE2-H3b-M):

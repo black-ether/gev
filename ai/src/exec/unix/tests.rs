@@ -885,9 +885,16 @@ fn close_bound_requires_enumeration() {
 }
 
 #[test]
-fn close_bound_is_highest_plus_one_at_minimum() {
-    assert_eq!(combine_close_bound(Some(2), None, None), Some(3));
-    assert_eq!(combine_close_bound(Some(300), None, None), Some(301));
+fn close_bound_refuses_enumeration_without_an_allocation_bound() {
+    // SE2-H-E1 finding 3 counterexample: with no allocation
+    // component readable, fd 301 — the first number a concurrent
+    // dense allocation can take — sat outside the exclusive
+    // sweep at bound 301. Enumeration alone is refused now.
+    assert_eq!(combine_close_bound(Some(300), None, None), None);
+    assert_eq!(combine_close_bound(Some(2), None, None), None);
+    // A negative component is not a cap and does not count.
+    assert_eq!(combine_close_bound(Some(300), Some(-5), None), None);
+    assert_eq!(combine_close_bound(Some(300), None, Some(0)), None);
 }
 
 #[test]
@@ -898,17 +905,23 @@ fn close_bound_takes_the_maximum_component() {
     );
     assert_eq!(combine_close_bound(Some(300), None, Some(65535)), Some(65535));
     // A lowered hard limit must not drag the bound below the
-    // enumerated inventory (H3a-M: the descriptor survives).
+    // enumerated inventory (H3a-M: the descriptor survives);
+    // the finite hard limit still serves as the allocation
+    // component for intervening allocations.
     assert_eq!(combine_close_bound(Some(300), None, Some(64)), Some(301));
+    // An existing descriptor above both caps (opened before a
+    // lowering) is covered by the enumeration component.
+    assert_eq!(
+        combine_close_bound(Some(20000), Some(10240), Some(64)),
+        Some(20001)
+    );
 }
 
 #[test]
 fn close_bound_rejects_overflow_and_absurd_components() {
-    assert_eq!(combine_close_bound(Some(i32::MAX), None, None), None);
+    assert_eq!(combine_close_bound(Some(i32::MAX), Some(10240), None), None);
     assert_eq!(
         combine_close_bound(Some(300), Some(i64::MAX), None),
         None
     );
-    // A negative component can never lower the bound.
-    assert_eq!(combine_close_bound(Some(300), Some(-5), None), Some(301));
 }
