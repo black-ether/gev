@@ -1640,14 +1640,9 @@ impl Session {
     /// the conversation (and turn ids must never be
     /// reused while the logger remembers them).
     pub fn reset(&mut self) {
-        self.end_request(RequestEndKind::Reset, None);
+        self.disconnect_provider(RequestEndKind::Reset);
         self.transfer_execution_to_custody();
         self.close_turn_cancelled();
-        if let Some(c) = &self.cancel {
-            c.store(true, Ordering::Relaxed);
-        }
-        self.rx = None;
-        self.cancel = None;
         self.history.clear();
         self.cur_reasoning.clear();
         self.cur_answer.clear();
@@ -1701,6 +1696,19 @@ impl Session {
     /// Close the active log turn as `cancelled`, when
     /// one is open (used by `cancel` and `reset`).
     /// Session-internal since A5d.
+    /// Signal and invalidate the current receiver before any logger or
+    /// custody callback. A shell round has no live provider to end.
+    fn disconnect_provider(&mut self, end: RequestEndKind) -> bool {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if self.rx.take().is_none() {
+            return false;
+        }
+        self.end_request(end, None);
+        true
+    }
+
     fn close_turn_cancelled(&mut self) {
         self.active_turn = None;
         self.turn_capabilities = None;
@@ -1728,8 +1736,10 @@ impl Session {
     /// The request's accumulation is consumed by the
     /// claim and the history push, and cleared.
     pub fn cancel(&mut self) -> CancelReport {
-        let in_flight = self.request_facts.is_some();
-        self.end_request(RequestEndKind::Cancelled, None);
+        let in_flight = self.disconnect_provider(RequestEndKind::Cancelled);
+        if !in_flight && self.active_turn.is_none() && self.exec_handle.is_none() {
+            return CancelReport { answer_had_text: false };
+        }
         self.transfer_execution_to_custody();
         if let (true, Some(log), Some(tid)) = (in_flight, self.log.clone(), self.log_turn) {
             let duration_ms = self
@@ -1761,16 +1771,11 @@ impl Session {
             });
         }
         self.close_turn_cancelled();
-        if let Some(c) = &self.cancel {
-            c.store(true, Ordering::Relaxed);
-        }
-        self.rx = None;
-        self.cancel = None;
         let answer_had_text = !self.cur_answer.is_empty();
         if answer_had_text {
             let text = std::mem::take(&mut self.cur_answer);
             self.history.push(ChatMessage::assistant(text));
-        } else if matches!(self.history.last(), Some(m) if m.role == "user") {
+        } else if in_flight && matches!(self.history.last(), Some(m) if m.role == "user") {
             self.history.pop();
         }
         self.cur_reasoning.clear();
@@ -3081,7 +3086,9 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.disconnect_provider(RequestEndKind::Cancelled);
         self.transfer_execution_to_custody();
+        self.close_turn_cancelled();
     }
 }
 
@@ -3252,6 +3259,26 @@ mod b1_guard_tests {
             }
             assert!(!session.execution_active());
         }
+    }
+
+    #[test]
+    fn receiver_only_cancel_retires_once_and_drop_signals_without_joining() {
+        let mut s = Session::new();
+        s.history.push(ChatMessage::user("prior observation".into()));
+        s.history.push(ChatMessage::user("pending question".into()));
+        let (tx, rx) = mpsc::channel();
+        s.rx = Some(rx);
+        s.cancel();
+        s.cancel();
+        assert_eq!(s.history.len(), 1);
+        assert!(tx.send(AiEvent::Done { usage: None }).is_err());
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        s.cancel = Some(cancel.clone());
+        let (tx, rx) = mpsc::channel();
+        s.rx = Some(rx);
+        drop(s);
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(tx.send(AiEvent::Done { usage: None }).is_err());
     }
 
     #[test]
