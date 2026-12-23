@@ -20,6 +20,25 @@ pub struct RetirementSummary {
     pub capture: &'static str,
 }
 
+impl RetirementSummary {
+    pub(crate) fn new(
+        execution_id: ExecutionId,
+        dispatch_id: DispatchId,
+        result: &ExecResult,
+    ) -> Self {
+        Self {
+            execution_id,
+            dispatch_id,
+            outcome: result.outcome.as_str(),
+            exit_code: result.outcome.exit_code(),
+            signal: result.outcome.signal(),
+            duration: result.duration,
+            cleanup: result.cleanup.as_str(),
+            capture: result.output.capture.as_str(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CustodyFailure {
     pub execution_id: ExecutionId,
@@ -71,6 +90,7 @@ pub(crate) fn retain_unconfirmed(
     dispatch: DispatchId,
     executor: Option<Arc<dyn ShellExecutor>>,
     stage: &'static str,
+    summary: Option<RetirementSummary>,
 ) {
     lock(index()).entry(dispatch).or_insert_with(|| {
         Entry(
@@ -82,21 +102,28 @@ pub(crate) fn retain_unconfirmed(
             },
             Root::Failed {
                 _worker: None,
-                _summary: None,
+                _summary: summary,
                 executor,
             },
         )
     });
 }
-pub(crate) struct PollObligation(
-    pub ExecutionId,
-    pub DispatchId,
-    pub Option<Arc<dyn ShellExecutor>>,
-);
+pub(crate) struct PollObligation {
+    pub id: ExecutionId,
+    pub dispatch: DispatchId,
+    pub executor: Option<Arc<dyn ShellExecutor>>,
+    pub summary: Option<RetirementSummary>,
+}
 impl Drop for PollObligation {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            retain_unconfirmed(self.0, self.1, self.2.take(), "result processing");
+            retain_unconfirmed(
+                self.id,
+                self.dispatch,
+                self.executor.take(),
+                "result processing",
+                self.summary.take(),
+            );
         }
     }
 }
@@ -313,7 +340,16 @@ pub fn spawn_custody_joiner(handle: ExecHandle) -> CustodyWatch {
         handle.dispatch_id,
         handle.executor.clone(),
     );
-    match WaiterTicket::launch(state.clone()) {
+    let ticket = WaiterTicket::launch(state.clone());
+    offer_or_retain(state, handle, ticket)
+}
+
+fn offer_or_retain(
+    state: Arc<State>,
+    handle: ExecHandle,
+    ticket: std::io::Result<WaiterTicket>,
+) -> CustodyWatch {
+    match ticket {
         Ok(ticket) => ticket.offer(handle, None),
         Err(_) => {
             state.retain(
@@ -396,16 +432,7 @@ fn run_waiter(state: Arc<State>, wait: mpsc::Receiver<()>) {
     state.hooks.joins.fetch_add(1, Ordering::SeqCst);
     let Offered { handle, result: rx } = claim.work.take().unwrap();
     let result = join_result(handle.worker, state.id, rx);
-    lock(&state.slot).terminal = Some(RetirementSummary {
-        execution_id: state.id,
-        dispatch_id: state.dispatch,
-        outcome: result.outcome.as_str(),
-        exit_code: result.outcome.exit_code(),
-        signal: result.outcome.signal(),
-        duration: result.duration,
-        cleanup: result.cleanup.as_str(),
-        capture: result.output.capture.as_str(),
-    });
+    lock(&state.slot).terminal = Some(RetirementSummary::new(state.id, state.dispatch, &result));
     #[cfg(test)]
     state.hooks.at("joined");
     let proof = state.observe(result.custody_id, result.cleanup == CleanupStatus::Complete);

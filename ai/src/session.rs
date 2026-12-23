@@ -2579,9 +2579,11 @@ impl Session {
         let ExecHandle { worker, execution_id: exec_id, logger, turn_id, timeout_clamped,
             output_limits: limits, redaction_revision: collection_revision, executor: result_executor,
             dispatch_id, .. } = handle;
-        let _obligation = exec::PollObligation(exec_id, dispatch_id, result_executor.clone());
+        let mut obligation = exec::PollObligation { id: exec_id, dispatch: dispatch_id, executor: result_executor.clone(), summary: None };
         drop(ticket); // disconnected empty slot: poll alone owns the join
         let mut result = exec::join_result(worker, exec_id, Some(rx));
+        self.terminal = Some(exec::RetirementSummary::new(exec_id, dispatch_id, &result));
+        obligation.summary = self.terminal.clone();
         self.live_description = None;
         // SE2a.3-C1 custody barrier: the worker has been joined and
         // the result is about to be delivered. A non-Complete result
@@ -3006,11 +3008,11 @@ impl Drop for Session {
         self.transfer_execution_to_custody();
         if !self.token_backed {
             if let (Some((executor, _)), Some((_, id, dispatch))) = (&self.exec_custody, &self.hold_key) {
-                exec::retain_unconfirmed(*id, *dispatch, Some(executor.clone()), "missing registry token");
+                exec::retain_unconfirmed(*id, *dispatch, Some(executor.clone()), "missing registry token", self.terminal.clone());
             }
         }
         if let Some(u) = self.exec_unconfirmed.take() {
-            exec::retain_unconfirmed(u.execution_id, u.dispatch_id, Some(u.executor), "unconfirmed session drop");
+            exec::retain_unconfirmed(u.execution_id, u.dispatch_id, Some(u.executor), "unconfirmed session drop", self.terminal.take());
         }
     }
 }

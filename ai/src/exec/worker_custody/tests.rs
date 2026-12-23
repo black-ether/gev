@@ -104,6 +104,7 @@ fn offer_guard_finishes_publication_if_retiring_thread_unwinds() {
 #[derive(Default)]
 struct Registry {
     row: Mutex<Option<CustodyReport>>,
+    panic_on_lookup: AtomicBool,
     calls: std::sync::atomic::AtomicUsize,
     acks: std::sync::atomic::AtomicUsize,
 }
@@ -117,6 +118,10 @@ impl ShellExecutor for Registry {
         unreachable!()
     }
     fn custody_status(&self, _: CustodyId) -> Option<CustodyReport> {
+        assert!(
+            !self.panic_on_lookup.load(Ordering::SeqCst),
+            "injected registry observer panic"
+        );
         self.calls.fetch_add(1, Ordering::SeqCst);
         lock(&self.row).clone()
     }
@@ -253,6 +258,65 @@ fn worker_return_on_disconnect_and_delivered_result_on_post_send_panic() {
 fn handoff_fault_retains_exactly_one_root_in_subprocess() {
     const ENV: &str = "GEV_B2_WAITER_FAULT";
     if let Ok(stage) = std::env::var(ENV) {
+        if stage == "compat launch" {
+            let (state, _exit) = fixture();
+            let dispatch = state.dispatch;
+            drop(offer_or_retain(
+                state.clone(),
+                handle(&state),
+                Err(std::io::Error::other("injected launch failure")),
+            ));
+            drop(state);
+            let entries = lock(index());
+            assert_eq!(entries.len(), 1);
+            assert!(
+                matches!(&entries[&dispatch].1, Root::Failed { _worker: Some(work), .. } if work.handle.dispatch_id == dispatch)
+            );
+            return;
+        }
+        if stage == "poll" {
+            struct Doc;
+            impl crate::retrieval::HostDocument for Doc {
+                fn source_lines(&self) -> &[String] {
+                    &[]
+                }
+                fn section_entries(&self) -> Vec<crate::retrieval::SectionEntry> {
+                    vec![]
+                }
+                fn find_match_lines(&self, _: &str) -> Vec<usize> {
+                    vec![]
+                }
+            }
+            let registry = Arc::new(Registry::default());
+            registry.panic_on_lookup.store(true, Ordering::SeqCst);
+            let dispatch = DispatchId::mint();
+            let state = State::new(ExecutionId(7), dispatch, Some(registry.clone()));
+            let (ack, exit) = mpsc::channel();
+            *lock(&state.hooks.exit) = Some(ack);
+            let ticket = WaiterTicket::launch(state.clone()).unwrap();
+            let worker = handle(&state);
+            let end = Instant::now() + LIMIT;
+            while !worker.worker.is_finished() {
+                assert!(Instant::now() < end);
+                std::thread::yield_now();
+            }
+            let mut s = crate::session::Session::with_test_worker(worker, ticket);
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.poll(&Doc))).is_err()
+            );
+            exit.recv_timeout(LIMIT).unwrap();
+            assert_eq!(s.execution_hold().unwrap().dispatch_id, dispatch);
+            assert_eq!(s.retirement_summary().unwrap().exit_code, Some(9));
+            drop(s);
+            drop(state);
+            drop(registry);
+            let entries = lock(index());
+            assert_eq!(entries.len(), 1);
+            assert!(
+                matches!(&entries[&dispatch].1, Root::Failed { _worker: None, _summary: Some(s), .. } if s.exit_code == Some(9))
+            );
+            return;
+        }
         let stage = ["entry", "offer", "claim", "joined", "publication"]
             .into_iter()
             .find(|&s| stage == s)
@@ -307,7 +371,15 @@ fn handoff_fault_retains_exactly_one_root_in_subprocess() {
         );
         return;
     }
-    for stage in ["entry", "offer", "claim", "joined", "publication"] {
+    for stage in [
+        "compat launch",
+        "entry",
+        "offer",
+        "claim",
+        "joined",
+        "publication",
+        "poll",
+    ] {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
