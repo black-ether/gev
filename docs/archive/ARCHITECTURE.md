@@ -1,5 +1,8 @@
 # Architecture — rrg / gev
 
+> Historical snapshot. Consult [MAP.md](../../MAP.md) and
+> [ENGINEERING.md](../ENGINEERING.md) for current architecture and contracts.
+
 This document uses the A8i.1 baseline (commit `154a6a4`) with
 the executable routing and discovery changes through A8j.2. It is the onboarding
 reference for a new contributor or coding agent: what the packages
@@ -553,7 +556,7 @@ and the wording differs by platform because the mechanisms differ:
 ### 6.5 `gev ext` — the extension lifecycle
 
 `extensions.rs::run` owns four verbs over the registry described
-in §9 and the [extension specification](extensions/A8J.md):
+in §9 and the [extension specification](../extensions/A8J.md):
 `install` and `remove` (in `extensions/install.rs`), `run`
 (dispatch, §9), and `list`. `list` is a pure report: it resolves
 the registry through the same checked `registry_path` (an absent
@@ -572,7 +575,7 @@ prints its diagnostic collapsed to that one line and the listing
 still exits 0. Only a registry that cannot be enumerated at all
 exits 1. The user-facing lifecycle, diagnostics and editor
 migration steps live in the
-[extension user guide](extensions/README.md).
+[extension user guide](../extensions/README.md).
 
 ## 7. Configuration, state and credentials
 
@@ -737,7 +740,7 @@ same process group, and propagates the child's status. Windows uses
 A missing or broken registration fails before stdin collection or AI
 dispatch. A user grant enables ambient environment inheritance for
 the registered editor. Direct `gev-editor` remains a standalone entry
-point. See the [extension specification](extensions/A8J.md).
+point. See the [extension specification](../extensions/A8J.md).
 
 Structural retrieval independently searches for `rrg` beside `gev`
 and then through PATH in order. It launches the selected file by

@@ -5,12 +5,19 @@ superseded plans and early-development documents. These files are
 evidence and rationale — they explain why the current implementation
 looks the way it does. They are **not** implementation instructions.
 Where an archived record disagrees with the current code, the code
-and the active documentation (`docs/ARCHITECTURE.md`,
-`docs/ENGINEERING.md`, `docs/HANDOFF.md`) win.
+and current documentation ([MAP.md](../../MAP.md),
+[ENGINEERING.md](../ENGINEERING.md)) take precedence.
 
 Nothing in this archive was deleted during the 2026-12-09 cleanup;
 files were moved here intact from the repository root so the root
 stays readable. Git history preserves the original locations.
+
+## Historical development snapshots
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) — A8-era architecture reference,
+  superseded for current navigation by [MAP.md](../../MAP.md).
+- [CURRENT.md](CURRENT.md) — A9 development checkpoint (2026-12-10/11).
+- [HANDOFF.md](HANDOFF.md) — 2026-12-09 development handoff.
 
 ## checkpoints/
 

@@ -1,5 +1,8 @@
 # Current development checkpoint
 
+> Historical snapshot. Consult [MAP.md](../../MAP.md) and
+> [ENGINEERING.md](../ENGINEERING.md) for current architecture and contracts.
+
 **Branch** · `main`. A9.3b (modular managed installation and
 distribution) is implemented, amended per Hana's accepted
 design review, corrected in one bounded pass after Hana's

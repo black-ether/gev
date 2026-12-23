@@ -3,9 +3,8 @@
 This document consolidates the engineering lessons of the rrg / gev
 project: decisions that were paid for with real failures, and that a
 plausible-looking "cleanup" or "convenience" change would silently
-undo. It is organised by invariant, not by chronology. The primary
-evidence lives in the `*-RECOVERY.md` records in the repository root;
-each item names the code or tests that enforce it today. If you change
+undo. It is organised by invariant, not by chronology. Evidence lives in `docs/archive/checkpoints/` and `tasks/archive/`;
+each item names the enforcing code or tests. If you change
 one of these behaviours, you are not refactoring — you are reopening a
 closed incident, and the change needs the same level of justification
 (and, per project discipline, the owner's explicit approval) as the
@@ -297,15 +296,17 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
   `a7f2_reopen_adopts_the_block_on_a_promoted_twin`,
   `a7f2_reopen_preserves_unlanded_intent_and_adopts_foreign_changes`.
 
-### The A8d freshness gate: compare six fields at the dispatch boundary, refuse on any difference
+### Dispatch freshness: refuse changes to the selected profile, provider or effective capabilities
 
 - **Invariant:** Immediately before dispatch — in the editor at the
   top of every `ai_send`, in the CLI between setup and dispatch —
   the installed config is compared against a fresh re-resolution on
-  six fields: provider blocked, provider identity, endpoint, auth
-  method, credential reference, model. **Any** difference refuses the
-  send before transmission and names the change. A model-only change
-  also refuses. The fresh values are never silently adopted for the
+  eight categories: profile identity, provider blocked, provider
+  identity, full endpoint (origin and path), authentication method,
+  credential reference, model, and effective capabilities (`need` and
+  `shell`). **Any** difference refuses the send before transmission
+  and names the change. A model-only or capability-only change also
+  refuses. The fresh values are never silently adopted for the
   refused turn (the editor lands them for the *next* send through
   the ordinary reconcile). An unreadable state file fails the gate
   closed. A freshness refusal never opens the key prompt.
@@ -318,13 +319,15 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
   landing mid-turn (NEED rounds reuse the turn-start-verified
   config; the next turn catches it). Closing these would require
   holding configuration frozen across processes — refused by design,
-  not overlooked.
+  not overlooked. The comparison is field-scoped; it does not compare
+  prompt/policy contents or unrelated providers.
 - **Enforced by:** `freshness_change` / `FreshnessChange` in
-  `ai/src/client.rs`; editor gate `Model::ai_freshness_gate`
-  (`tui/src/app/ai_panel.rs`); CLI gate `verify_fresh_before_dispatch`
-  with `freshness_change_text` (`cli/src/main.rs`). Tests:
-  `a8d_freshness_change_classifies_each_security_field`
-  (`ai/src/client.rs`); `a8d_send_refuses_when_the_provider_was_removed_and_blocked`,
+  `ai/src/client/config.rs`; editor gate `Model::ai_freshness_gate`
+  (`tui/src/app/ai_panel/config.rs`); CLI gate `verify_fresh_before_dispatch`
+  with `freshness_change_text` (`cli/src/prepare.rs`). Tests:
+  `a8d_freshness_change_classifies_each_security_field` and
+  `se1_f_freshness_change_classifies_capability_changes`
+  (`ai/src/client/tests.rs`); `a8d_send_refuses_when_the_provider_was_removed_and_blocked`,
   `a8d_send_refuses_when_the_selection_moved_to_another_provider`,
   `a8d_send_refuses_when_the_endpoint_path_changed`,
   `a8d_send_refuses_when_the_auth_method_changed`,
@@ -332,7 +335,11 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
   `a8d_send_refuses_when_the_model_changed`,
   `a8d_send_proceeds_when_only_an_unrelated_provider_changed`,
   `a8d_send_fails_closed_when_the_state_file_becomes_unreadable`
-  (`tui/src/app/tests.rs`).
+  (`tui/src/app/tests/provider_state.rs`);
+  `se1_f_editor_freshness_gate_refuses_capability_change_without_dispatch`
+  (`tui/src/app/tests/provider_config.rs`);
+  `se1_f_predispatch_refuses_capability_change_after_prepare_with_zero_requests`
+  (`cli/src/tests.rs`).
 
 ---
 
@@ -999,7 +1006,7 @@ implemented behaviour and does not enable a host.
   chain (README line 46 was the live case), Enter landed on the
   target's line instead of the displayed one, and the head's own
   lines fell outside the buffer entirely. Full record:
-  `MD-ENTER-FIX-RECOVERY.md`.
+  `docs/archive/checkpoints/MD-ENTER-FIX-RECOVERY.md`.
 - **Enforced by:** `Model::enter_edit` in
   `tui/src/app/edit_session.rs` (resolves `section_at(…, &path)`
   where `path` is already the head path; the save path re-enters
@@ -1024,7 +1031,7 @@ implemented behaviour and does not enable a host.
   syntax a generated command may use.
 - **Enforced by:** `resolve_command_shell`, `parent_shell`,
   `shell_dialect_for_parent_name`, `detect_shell` in
-  `cli/src/main.rs`. Tests (`cli/src/main.rs`):
+  `cli/src/shell.rs`. Tests (`cli/src/tests.rs`):
   `shell_names_distinguish_the_powershell_dialects`,
   `the_parent_shell_beats_contradictory_env_evidence`,
   `parent_exe_names_map_to_dialects`,
@@ -1034,8 +1041,8 @@ implemented behaviour and does not enable a host.
 
 - **Invariant:** For a CLI ask, stdout carries **only** the final
   answer. Progress, refusals, notes and clipboard sequences go to
-  stderr. Logging is off unless the dedicated leading `--log` flag
-  is given; invocations share no conversation history;
+  stderr. Logging follows the recording policy above; ordinary one-shot
+  invocations share no conversation history;
   invocation-local `--provider` / `--model` overrides apply once
   and never persist, and never fall back to the configured
   selection when their target is gone or blocked.

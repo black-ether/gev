@@ -55,9 +55,8 @@ cli/src/update/            managed install / update / rollback (journaled)
 ### gev-ai — `ai/`
 
 The shared AI engine: provider configuration, credentials, the
-conversation session, the NEED retrieval loop and shell execution. Library only,
-no user-facing surface; both hosts' AI behaviour is identical
-because it all lives here.
+conversation session, the NEED retrieval loop and shell execution.
+Library only; the CLI and editor reuse the same AI engine.
 
 ```text
 ai/src/client.rs    provider config, transport, discovery, freshness gate
@@ -109,7 +108,7 @@ src/detect.rs    language detection (+ rules.rs, lines.rs)
 - **Dependency direction.** gev-ai and rrg depend on nothing in
   the repo; the CLI depends only on gev-ai; the editor alone
   links rrg + gev-ai. CI checks the resolved dependency closure
-  of gev-cli and gev-ai against the boundary in `AGENTS.md`.
+  of gev-cli and gev-ai against the boundary in [ENGINEERING.md](docs/ENGINEERING.md#gev-the-cli-stays-lightweight).
 - **gev ↔ rrg is a subprocess contract, never a link.** For
   `--file`, the CLI snapshots the file, runs the rrg binary, and
   trusts the outline only after verifying its hash and line
@@ -129,8 +128,8 @@ src/detect.rs    language detection (+ rules.rs, lines.rs)
   `gev-ai` owns `ShellExecutor` and the shared custody model;
   Session may hold at most one `ShellExecutor`, and platform
   backends sit behind that boundary. Hosts attach an executor
-  explicitly; no production host attaches one yet. SE3 connects the
-  embedded CLI host. See [shell-execution invariants](docs/ENGINEERING.md#shell-execution-invariants)
+  explicitly; no production host attaches one yet.
+  See [shell-execution invariants](docs/ENGINEERING.md#shell-execution-invariants)
   for detail.
 - **gev ↔ gev-editor is a registry dispatch, not a sibling
   call.** `gev open`/`new` resolve the registration under the

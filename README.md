@@ -212,7 +212,7 @@ to build or test.
 
 ## Tests
 
-Run per package; CI runs the same suites on Linux and Windows:
+Run per package; CI runs the suites on Windows, Linux and both macOS architectures:
 
 ```sh
 cargo test --all                 # in ., ai/, cli/ and tui/
@@ -223,17 +223,15 @@ tests, plus CI steps that keep the AI library's and the CLI's
 dependency closures free of the editor, rrg and tree-sitter
 crates. Details are in the
 [technical reference](docs/TECHNICAL.md#tests) and
-[docs/HANDOFF.md](docs/HANDOFF.md).
+[engineering reference](docs/ENGINEERING.md).
 
 ## Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — how the current
-  system is put together.
-- [docs/ENGINEERING.md](docs/ENGINEERING.md) — invariants and
-  the failures behind them; read before changing credential,
-  state or send-path code.
-- [docs/HANDOFF.md](docs/HANDOFF.md) — current baseline, known
-  debt, and what is stable vs. likely to change.
+- [MAP.md](MAP.md) — current package ownership, source entry points
+  and component relationships.
+- [docs/ENGINEERING.md](docs/ENGINEERING.md) — engineering invariants
+  and the failures behind them; consult the relevant sections before
+  changing affected code.
 - [Extension user guide](docs/extensions/README.md) — installing,
   listing, running and removing extensions, reading `gev ext list`
   diagnostics, and migrating the editor to a registration.

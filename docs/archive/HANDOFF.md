@@ -1,5 +1,8 @@
 # HANDOFF — development handoff to Codex (2026-12-09)
 
+> Historical snapshot. Consult [MAP.md](../../MAP.md) and
+> [ENGINEERING.md](../ENGINEERING.md) for current architecture and contracts.
+
 This document hands the rrg/gev project over for local development
 on Jojo's Windows machine. It states what the product is today, the
 accepted baseline, what is stable, what is known to be unfinished,

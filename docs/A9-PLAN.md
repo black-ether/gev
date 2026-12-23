@@ -10,7 +10,7 @@ and notices in packaging). **A9.0 is complete and accepted** (rename sweep +
 license verification + these amendments). **A9.1a is complete**
 (local installation and development workflow), accepted at
 `cf08c06`. A9.1b verification and acceptance are tracked in
-[CURRENT.md](CURRENT.md). Later slices start only on assignment.
+[CURRENT.md](archive/CURRENT.md). Later slices start only on assignment.
 
 ## Resolved decisions
 
