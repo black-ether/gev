@@ -2410,6 +2410,7 @@ impl Session {
     pub fn shutdown_executor(&self, deadline: Duration) -> Option<ShutdownOutcome> {
         let executor = self.custody_owner_executor()?;
         let local = executor.shutdown(deadline);
+        let drained = matches!(local, ShutdownOutcome::Drained);
         let mut outstanding = match local {
             ShutdownOutcome::Drained => Vec::new(),
             ShutdownOutcome::Outstanding(reports) => reports,
@@ -2421,11 +2422,17 @@ impl Session {
                 outstanding.push(report);
             }
         }
-        if outstanding.is_empty() {
+        // Even a reportless Outstanding is a negative shutdown decision.
+        if drained && outstanding.is_empty() {
             Some(ShutdownOutcome::Drained)
         } else {
             Some(ShutdownOutcome::Outstanding(outstanding))
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn attached_to(&self, expected: &Arc<dyn ShellExecutor>) -> bool {
+        self.executor.as_ref().is_some_and(|e| Arc::ptr_eq(e, expected))
     }
 
     /// SE2a.3: explicitly abandon the custody holding this

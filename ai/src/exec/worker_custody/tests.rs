@@ -67,6 +67,10 @@ fn last_observer_races_offer_claim_join_and_publication() {
             if observer_first {
                 drop(watch.take());
                 assert_eq!(custody_failure(dispatch).unwrap().stage, "in flight");
+                let roots = executor_failures(state.executor.as_ref().unwrap());
+                assert_eq!(roots.len(), 1);
+                assert!(roots[0].in_flight);
+                assert_eq!(roots[0].failure.dispatch_id, dispatch);
             }
             release.send(true).unwrap();
             exit.recv_timeout(LIMIT).unwrap();
@@ -142,8 +146,19 @@ impl ShellExecutor for Registry {
         Some(wrong)
     }
     fn shutdown(&self, _: Duration) -> ShutdownOutcome {
-        unreachable!()
+        ShutdownOutcome::Outstanding(vec![])
     }
+}
+#[test]
+fn empty_outstanding_does_not_become_drained() {
+    let mut session = crate::session::Session::new();
+    session
+        .attach_executor(Arc::new(Registry::default()))
+        .unwrap();
+    assert_eq!(
+        session.shutdown_executor(Duration::ZERO),
+        Some(ShutdownOutcome::Outstanding(vec![]))
+    );
 }
 #[test]
 fn one_recovery_pass_on_orphan_and_late_token_on_surviving_watch() {
@@ -354,6 +369,18 @@ fn handoff_fault_retains_exactly_one_root_in_subprocess() {
         );
         let info = custody_failure(dispatch).unwrap();
         assert_eq!(custody_failures(), vec![info]);
+        let roots = executor_failures(&executor.upgrade().unwrap());
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].failure, info);
+        assert!(!roots[0].in_flight);
+        assert_eq!(
+            roots[0].terminal.as_ref().and_then(|s| s.exit_code),
+            consumed.then_some(9)
+        );
+        assert!(
+            executor_failures(&(Arc::new(Registry::default()) as Arc<dyn ShellExecutor>))
+                .is_empty()
+        );
         let db = lock(index());
         let Root::Failed {
             _worker, _summary, ..

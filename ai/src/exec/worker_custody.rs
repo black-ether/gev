@@ -72,18 +72,49 @@ pub fn custody_failure(id: DispatchId) -> Option<CustodyFailure> {
 pub fn custody_failures() -> Vec<CustodyFailure> {
     lock(index()).values().map(|e| e.0).collect()
 }
+impl Root {
+    fn belongs_to(&self, executor: &Arc<dyn ShellExecutor>) -> bool {
+        match self {
+            Root::Failed {
+                executor: Some(pinned),
+                ..
+            } => Arc::ptr_eq(pinned, executor),
+            Root::InFlight {
+                executor: Some(pinned),
+                ..
+            } => pinned.ptr_eq(&Arc::downgrade(executor)),
+            _ => false,
+        }
+    }
+}
 pub(crate) fn executor_failed(executor: &Arc<dyn ShellExecutor>) -> bool {
-    lock(index()).values().any(|entry| match &entry.1 {
-        Root::Failed {
-            executor: Some(pinned),
-            ..
-        } => Arc::ptr_eq(pinned, executor),
-        Root::InFlight {
-            executor: Some(pinned),
-            ..
-        } => pinned.ptr_eq(&Arc::downgrade(executor)),
-        _ => false,
-    })
+    lock(index())
+        .values()
+        .any(|entry| entry.1.belongs_to(executor))
+}
+
+/// Snapshot the last-holder index without handing the caller a worker or a
+/// watch. An orphan still joining can progress. A retained root cannot.
+#[derive(Debug, Clone)]
+pub struct ExecutorFailure {
+    pub failure: CustodyFailure,
+    pub in_flight: bool,
+    pub terminal: Option<RetirementSummary>,
+}
+
+pub fn executor_failures(executor: &Arc<dyn ShellExecutor>) -> Vec<ExecutorFailure> {
+    lock(index())
+        .values()
+        .filter(|entry| entry.1.belongs_to(executor))
+        .map(|Entry(failure, root)| ExecutorFailure {
+            failure: *failure,
+            in_flight: matches!(root, Root::InFlight { .. }),
+            terminal: match root {
+                Root::Failed { _summary, .. } => _summary.clone(),
+                Root::InFlight { .. } => None,
+            },
+        })
+        .collect()
 }
 pub(crate) fn retain_unconfirmed(
     id: ExecutionId,

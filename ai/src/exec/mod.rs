@@ -1531,6 +1531,7 @@ pub(crate) fn abandon_matching(executor: &Arc<dyn ShellExecutor>, row: &CustodyR
 }
 
 mod worker_custody;
+pub use worker_custody::{executor_failures, ExecutorFailure};
 pub use worker_custody::{custody_failures, custody_failure, spawn_custody_joiner, CustodyFailure, CustodyWatch, RetirementSummary};
 pub(crate) use worker_custody::{executor_failed, join_result, retain_unconfirmed, PollObligation, WaiterTicket};
 
