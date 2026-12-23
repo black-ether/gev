@@ -277,6 +277,14 @@ impl Driver {
                     dispatch: self.session.live_dispatch(),
                 });
             }
+            // The sole mutable poll may have installed a worker or committed
+            // a redispatch while the host was interrupted. Retire that work
+            // before engine delivery or another poll (but never edit a closed turn).
+            if self.active_turn() && cancelled() {
+                self.cancel_observed(&mut observe);
+                emit(Event::Cancelled);
+                return;
+            }
             for outcome in batch {
                 ended |= matches!(outcome, Outcome::TurnEnded);
                 if !emit(Event::Engine(outcome)) {
@@ -296,6 +304,7 @@ impl Driver {
     }
 
     fn cancel_observed(&mut self, observe: &mut impl FnMut(Boundary)) {
+        if !self.active_turn() { return; }
         let streaming = self.session.streaming();
         self.session.cancel();
         if streaming {
@@ -312,8 +321,20 @@ impl Driver {
     }
 
     pub(crate) fn cancel(&mut self) {
-        self.session.cancel();
+        if self.active_turn() { self.session.cancel(); }
     }
+
+    pub(crate) fn active_turn(&self) -> bool {
+        self.session.turn_id().is_some() || self.session.streaming()
+    }
+
+    pub(crate) fn reset(&mut self) { self.session.reset(); }
+    pub(crate) fn hold(&mut self) -> Option<gev_ai::session::ExecutionHold> { self.session.execution_hold() }
+    pub(crate) fn retirement_pending(&self) -> bool { self.session.executor_retirement_pending() }
+    pub(crate) fn cancel_execution(&mut self, id: gev_ai::exec::ExecutionId) -> bool { self.session.cancel_execution(id) }
+    pub(crate) fn terminal(&self) -> Option<gev_ai::exec::RetirementSummary> { self.session.retirement_summary() }
+    pub(crate) fn reports(&self) -> Vec<gev_ai::exec::CustodyReport> { self.session.outstanding_custody() }
+    pub(crate) fn shutdown(&self, budget: Duration) -> Option<gev_ai::exec::ShutdownOutcome> { self.session.shutdown_executor(budget) }
 
     /// Minimal forwarding used only by the private embedded owner; production
     /// routes keep their existing Session attachment behavior in SE3-A.

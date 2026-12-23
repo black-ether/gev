@@ -26,6 +26,8 @@ use gev_ai::exec::WindowsShellExecutor as PlatformExecutor;
 pub(crate) struct EmbeddedOwner {
     executor: Arc<PlatformExecutor>,
     driver: Driver,
+    generation: u64,
+    retiring: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -38,7 +40,124 @@ impl EmbeddedOwner {
         driver
             .attach_shell_executor(attached)
             .map_err(|refusal| format!("embedded shell executor attachment refused: {refusal}"))?;
-        Ok(Self { executor, driver })
+        Ok(Self {
+            executor,
+            driver,
+            generation: 0,
+            retiring: false,
+        })
+    }
+
+    /// Invalidate host callbacks before signalling either kind of worker.
+    fn retire(&mut self, reset: bool) {
+        if !self.retiring {
+            self.generation = self
+                .generation
+                .checked_add(1)
+                .expect("embedded generation exhausted");
+            self.retiring = true;
+            if reset {
+                self.driver.reset();
+            } else {
+                self.driver.cancel();
+            }
+        }
+    }
+
+    fn reusable(&mut self) -> bool {
+        !self.driver.active_turn()
+            && self.driver.hold().is_none()
+            && !self.driver.retirement_pending()
+            && self.pending_deposit_authorities() == Ok(0)
+            && !self.resources().iter().any(|r| r.charged)
+    }
+
+    fn resume(&mut self) -> bool {
+        if !self.reusable() {
+            return false;
+        }
+        self.retiring = false;
+        true
+    }
+
+    fn replace(
+        &mut self,
+        config: gev_ai::client::AiConfig,
+        store: Option<crate::Store>,
+        prompt: &str,
+        scope: gev_ai::exec::ExecScope,
+    ) -> Result<(), String> {
+        if !self.retiring || !self.reusable() {
+            return Err("embedded session has not retired".into());
+        }
+        let mut fresh = Driver::new(config, store, prompt, gev_ai::context::HostPromptKind::Cli);
+        fresh.attach_exec_scope(scope).map_err(|e| e.to_string())?;
+        fresh
+            .attach_shell_executor(self.executor.clone())
+            .map_err(|e| e.to_string())?;
+        self.driver = fresh;
+        self.retiring = false;
+        Ok(())
+    }
+
+    fn cancel_execution(&mut self, generation: u64, id: gev_ai::exec::ExecutionId) -> bool {
+        generation == self.generation && !self.retiring && self.driver.cancel_execution(id)
+    }
+
+    fn drive(
+        &mut self,
+        generation: u64,
+        question: &str,
+        message: String,
+        target: &gev_ai::ailog::TargetInfo,
+        doc: &dyn gev_ai::retrieval::HostDocument,
+        logging: &crate::session_driver::LogSetting,
+        mut cancelled: impl FnMut() -> bool,
+        mut emit: impl FnMut(crate::session_driver::Event) -> bool,
+        observe: impl FnMut(crate::session_driver::Boundary),
+    ) -> Result<(), &'static str> {
+        if self.retiring || generation != self.generation || !self.reusable() {
+            return Err("embedded session unavailable");
+        }
+        let retiring = std::cell::Cell::from_mut(&mut self.retiring);
+        let epoch = std::cell::Cell::from_mut(&mut self.generation);
+        let invalidate = || {
+            if !retiring.replace(true) {
+                epoch.set(
+                    epoch
+                        .get()
+                        .checked_add(1)
+                        .expect("embedded generation exhausted"),
+                );
+            }
+        };
+        self.driver.drive_observed(
+            question,
+            message,
+            target,
+            doc,
+            logging,
+            || {
+                let stop = cancelled();
+                if stop {
+                    invalidate();
+                }
+                stop
+            },
+            |event| {
+                let timeout = matches!(event, crate::session_driver::Event::TimedOut);
+                let delivered = emit(event);
+                if !delivered || timeout {
+                    invalidate();
+                }
+                delivered
+            },
+            observe,
+        );
+        if self.retiring {
+            self.driver.cancel();
+        }
+        Ok(())
     }
 
     pub(crate) fn resources(&self) -> Vec<ResourceStatus> {
@@ -78,14 +197,30 @@ mod tests {
 
     #[test]
     fn embedded_owner_binds_views_are_clean_on_idle_driver() {
-        let driver = Driver::new(
-            AiConfig::default(),
-            None,
-            "",
-            HostPromptKind::Cli,
-        );
-        let owner = EmbeddedOwner::new(driver).expect("owner binds on Unix");
+        let driver = Driver::new(AiConfig::default(), None, "", HostPromptKind::Cli);
+        let mut owner = EmbeddedOwner::new(driver).expect("owner binds on Unix");
         assert!(owner.resources().is_empty());
         assert_eq!(owner.pending_deposit_authorities(), Ok(0));
+        let old = owner.driver.turn_id();
+        let executor = Arc::downgrade(&owner.executor);
+        owner.retire(true);
+        let epoch = owner.generation;
+        owner.retire(true);
+        assert_eq!(owner.generation, epoch);
+        assert!(owner.resume());
+        assert_eq!(owner.driver.turn_id(), old, "reset preserves identity");
+        owner.retire(false);
+        let scope = gev_ai::exec::ExecScope::new(
+            std::env::current_dir().unwrap(),
+            gev_ai::exec::ResolvedShell {
+                dialect: gev_ai::exec::ExecDialect::Sh,
+                executable: "/bin/sh".into(),
+            },
+            vec![],
+        );
+        owner.replace(AiConfig::default(), None, "", scope).unwrap();
+        assert_ne!(owner.driver.turn_id(), old);
+        assert!(Arc::ptr_eq(&owner.executor, &executor.upgrade().unwrap()));
+        assert!(!owner.cancel_execution(epoch, gev_ai::exec::ExecutionId(1)));
     }
 }
