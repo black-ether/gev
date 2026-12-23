@@ -28,10 +28,12 @@ Verify, archive, commit after complete each major step and push at the end. Stop
 
 ## Checkpoints
 - [x] Embedded asynchronous AiLogger storage mode
-- [ ] Bounded reservations, producer encoding and writer ownership
+- [x] Bounded reservations, producer encoding and writer ownership
 - [ ] Private destination and sidecar creation
 - [ ] Redaction before queue admission
 - [ ] Ordered publication, explicit degradation and bounded closure
 - [ ] Deterministic failure-isolation tests and required native verification
 
 Windows gev-ai lib ailog passed 24. Storage split and isolated thread transport are private pending wiring. Entry clock read after initial branch and workflow check. Baseline 13e790e, Windows locked release gev.exe 9,455,616 bytes.
+
+Windows gev-ai lib ailog passed 25 including exact ledger limits and queued discard. Charged single buffers include both alternatives and stay owned through flush.
