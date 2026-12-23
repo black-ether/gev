@@ -622,3 +622,339 @@ fn retained_charge_survives_report_eviction_and_concurrent_admission() {
     assert!(matches!(registry.shutdown(Duration::ZERO),
         ShutdownOutcome::Outstanding(r) if r.len() == 1 && r[0].custody_id == id));
 }
+
+// ---- SE3-A atomic closure races and every charged ownership state ----
+
+#[test]
+fn se3_a_shutdown_races_reserve_and_bind_atomically_on_embedded_core() {
+    use crate::exec::custody::se3_seams;
+    use std::sync::Barrier;
+
+    for iteration in 0..16u64 {
+        let registry = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 2);
+        let bound = registry.bind_embedded().expect("bind");
+        let barrier = Arc::new(Barrier::new(2));
+        let racer = bound.clone();
+        let race_barrier = barrier.clone();
+        let dispatch = iteration + 1;
+        let reserve_thread = std::thread::spawn(move || {
+            race_barrier.wait();
+            racer.reserve(
+                DispatchId(dispatch),
+                ExecutionId(dispatch),
+                ExecControl::new(),
+            )
+        });
+        barrier.wait();
+        let outcome = registry.shutdown(Duration::ZERO);
+        let reserved = reserve_thread.join().expect("reserve thread");
+        match reserved {
+            Ok(reservation) => {
+                assert!(
+                    matches!(outcome, ShutdownOutcome::Outstanding(_)),
+                    "iteration {iteration}: admitted reserve must be observed by shutdown"
+                );
+                reservation.cancel_no_spawn();
+                assert!(matches!(
+                    registry.shutdown(Duration::from_millis(10)),
+                    ShutdownOutcome::Drained
+                ));
+            }
+            Err(reason) => {
+                assert!(reason.contains("shut down"), "{reason}");
+                assert!(matches!(outcome, ShutdownOutcome::Drained));
+            }
+        }
+    }
+
+    for iteration in 0..16u64 {
+        let registry = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 2);
+        let binder = registry.clone();
+        let barrier = Arc::new(Barrier::new(2));
+        let race_barrier = barrier.clone();
+        let bind_thread = std::thread::spawn(move || {
+            race_barrier.wait();
+            binder.bind_embedded()
+        });
+        barrier.wait();
+        let outcome = registry.shutdown(Duration::ZERO);
+        let bound = bind_thread.join().expect("bind thread");
+        assert!(matches!(outcome, ShutdownOutcome::Drained));
+        match bound {
+            Ok(bound_handle) => {
+                let err = bound_handle
+                    .reserve(
+                        DispatchId(iteration + 1),
+                        ExecutionId(iteration + 1),
+                        ExecControl::new(),
+                    )
+                    .err()
+                    .expect("closed core refuses admission");
+                assert!(err.contains("shut down"), "{err}");
+            }
+            Err(reason) => assert!(reason.contains("shut down"), "{reason}"),
+        }
+    }
+
+    // Bind holds the map lock before publishing; shutdown blocks behind it,
+    // then closes the now-bound core under the same lock.
+    let registry = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 2);
+    let gate = se3_seams::arm_bind(&registry);
+    let binder = registry.clone();
+    let bind_thread = std::thread::spawn(move || binder.bind_embedded());
+    assert!(gate.wait_entered(Duration::from_secs(2)));
+    let shutdown_registry = registry.clone();
+    let shutdown_thread = std::thread::spawn(move || {
+        shutdown_registry.shutdown(Duration::ZERO)
+    });
+    std::thread::sleep(Duration::from_millis(10));
+    assert!(
+        !shutdown_thread.is_finished(),
+        "shutdown must serialize behind bind's held map lock"
+    );
+    gate.release();
+    let bound = bind_thread.join().unwrap().expect("bind wins lock first");
+    assert!(matches!(
+        shutdown_thread.join().unwrap(),
+        ShutdownOutcome::Drained
+    ));
+    assert!(bound
+        .reserve(DispatchId(1), ExecutionId(1), ExecControl::new())
+        .is_err());
+    assert!(bound.bind_embedded().is_err());
+}
+
+#[test]
+fn se3_a_embedded_admission_refuses_every_charged_state_and_admits_after_release() {
+    // 1. Active Running row seeded before binding.
+    {
+        let registry = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 2);
+        let reservation = reserve(&registry, 1);
+        let id = reservation.id();
+        let bound = registry.bind_embedded().expect("bind with running row");
+        let err = bound
+            .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+            .err()
+            .expect("running row blocks embedded admission");
+        assert!(err.contains("settled"), "{err}");
+        assert_eq!(registry.resources().len(), 1);
+        assert!(registry.status_for_dispatch(DispatchId(2)).is_none());
+        assert_eq!(registry.resources()[0].report.custody_id, id);
+        reservation.cancel_no_spawn();
+        assert!(registry.resources().is_empty());
+        let next = bound
+            .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+            .expect("admit after rollback");
+        next.cancel_no_spawn();
+    }
+
+    // 2. Failed phase with owner Disposed (post-fork drop then last deposit
+    // dropped) still holds the barrier and blocks admission until explicit
+    // recorded abandonment.
+    {
+        let registry = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 2);
+        let reservation = reserve(&registry, 1);
+        let id = reservation.id();
+        let deposit = reservation.deposit_handle();
+        reservation.mark_post_fork();
+        drop(reservation);
+        drop(deposit);
+        let row = registry.resources().into_iter().next().expect("failed row");
+        assert!(row.charged, "{row:?}");
+        assert_eq!(row.owner, ResourceState::Disposed);
+        assert_eq!(row.report.phase, CustodyPhase::Failed);
+        let bound = registry.bind_embedded().expect("bind with failed row");
+        let err = bound
+            .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+            .err()
+            .expect("failed barrier blocks admission");
+        assert!(err.contains("settled"), "{err}");
+        let abandoned = registry.abandon(id).expect("explicit abandonment");
+        assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+        assert!(!registry.resources()[0].charged);
+        let next = bound
+            .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+            .expect("recorded abandonment releases the charge");
+        next.cancel_no_spawn();
+    }
+
+    // 3. Clean unacknowledged report pressure at 2 * capacity refuses before
+    // eviction/insertion, leaving both reports intact.
+    {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 1);
+        let first = settle_inline_reclaimed(&registry, &backend, 1);
+        let second = settle_inline_reclaimed(&registry, &backend, 2);
+        assert_eq!(registry.resources().len(), 2);
+        let bound = registry.bind_embedded().expect("bind at report pressure");
+        let err = bound
+            .reserve(DispatchId(3), ExecutionId(3), ExecControl::new())
+            .err()
+            .expect("unacknowledged report pressure refuses");
+        assert!(err.contains("report capacity exhausted"), "{err}");
+        assert_eq!(registry.resources().len(), 2);
+        assert!(registry.status(first).is_some());
+        assert!(registry.status(second).is_some());
+        assert!(registry.status_for_dispatch(DispatchId(3)).is_none());
+    }
+
+    // 4. Acknowledged/evicted charged retained row blocks admission without
+    // further eviction or row loss.
+    {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
+        let lease = backend.new_reclaimed_lease(None);
+        backend.panic_release_reclaimed(lease.id(), 1);
+        let first = reserve(&registry, 1);
+        let id1 = first.id();
+        first.mark_post_fork();
+        first.begin_cleanup_attempt(false);
+        assert_eq!(first.settle(lease, None, None), None);
+        assert_eq!(registry.status(id1).unwrap().phase, CustodyPhase::Reclaimed);
+        registry.acknowledge(id1);
+        std::thread::sleep(Duration::from_millis(5));
+        for dispatch in 2..=4u64 {
+            let id = settle_inline_reclaimed(&registry, &backend, dispatch);
+            registry.acknowledge(id);
+        }
+        assert_eq!(registry.resources().len(), 4);
+        let fifth = reserve(&registry, 5);
+        let fifth_id = fifth.id();
+        let retained = registry
+            .resources()
+            .into_iter()
+            .find(|r| r.report.custody_id == id1)
+            .expect("retained row survives eviction flag");
+        assert!(retained.charged && retained.report_evicted, "{retained:?}");
+        assert!(matches!(retained.owner, ResourceState::Retained { .. }));
+        fifth.cancel_no_spawn();
+        assert_eq!(registry.resources().len(), 4);
+        let bound = registry.bind_embedded().expect("bind with charged evicted row");
+        let before: Vec<_> = registry
+            .resources()
+            .into_iter()
+            .map(|r| {
+                (
+                    r.report.custody_id,
+                    r.owner,
+                    r.charged,
+                    r.report_evicted,
+                )
+            })
+            .collect();
+        let err = bound
+            .reserve(DispatchId(6), ExecutionId(6), ExecControl::new())
+            .err()
+            .expect("evicted charged retained row blocks admission");
+        assert!(err.contains("settled"), "{err}");
+        let after: Vec<_> = registry
+            .resources()
+            .into_iter()
+            .map(|r| {
+                (
+                    r.report.custody_id,
+                    r.owner,
+                    r.charged,
+                    r.report_evicted,
+                )
+            })
+            .collect();
+        assert_eq!(before, after, "refusal must not evict or mutate rows");
+        assert!(registry.status_for_dispatch(DispatchId(6)).is_none());
+        assert!(registry.status_for_dispatch(DispatchId(1)).is_some());
+        assert_eq!(fifth_id, fifth_id);
+    }
+
+    // 5. Depositing row gated during publication blocks admission, then
+    // explicit disposal allows reuse.
+    {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
+        let reservation = reserve(&registry, 1);
+        let id = reservation.id();
+        let deposit = reservation.deposit_handle();
+        let lease = backend.new_residual_lease();
+        let lease_id = lease.id();
+        let gate = backend.gate_observe(lease_id);
+        let worker = std::thread::spawn(move || deposit.on_owned_drop(lease));
+        assert!(gate.wait_entered(Duration::from_secs(2)));
+        assert_eq!(registry.resources()[0].owner, ResourceState::Depositing);
+        let bound = registry.bind_embedded().expect("bind while depositing");
+        let err = bound
+            .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+            .err()
+            .expect("depositing row blocks admission");
+        assert!(err.contains("settled"), "{err}");
+        assert_eq!(registry.resources()[0].owner, ResourceState::Depositing);
+        gate.release();
+        worker.join().unwrap();
+        assert_eq!(registry.resources().len(), 1);
+        assert!(registry.resources()[0].charged);
+        let abandoned = registry.abandon(id).expect("abandon quarantined lease");
+        assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+        assert!(!registry.resources()[0].charged);
+        let next = bound
+            .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+            .expect("reuse after recorded disposal");
+        next.cancel_no_spawn();
+    }
+
+    // 6. OwnershipLost residual row (no live lease in the caller) blocks
+    // admission until explicit recorded abandonment disposes it.
+    {
+        let backend = FakeBackend::new();
+        let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
+        let lease = backend.new_lease_with(false, true, true, true, None);
+        let lease_id = lease.id();
+        let reservation = reserve(&registry, 1);
+        let id = reservation.id();
+        reservation.mark_post_fork();
+        reservation.begin_cleanup_attempt(false);
+        assert_eq!(reservation.settle(lease, None, None), Some(id));
+        assert_eq!(
+            registry.status(id).expect("lost report").phase,
+            CustodyPhase::OwnershipLost
+        );
+        let bound = registry.bind_embedded().expect("bind with lost row");
+        let err = bound
+            .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+            .err()
+            .expect("ownership-lost barrier blocks admission");
+        assert!(err.contains("settled"), "{err}");
+        assert_eq!(registry.resources().len(), 1);
+        let abandoned = registry.abandon(id).expect("abandon lost row");
+        assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+        assert!(!registry.resources()[0].charged);
+        assert_eq!(backend.disposed_abandoned(), vec![lease_id]);
+        let next = bound
+            .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+            .expect("admission reopens after recorded abandonment");
+        next.cancel_no_spawn();
+    }
+
+    // 7. Windows unknown-acquisition with disposed setup keeps admission and
+    // shutdown unresolved without inventing a lease.
+    #[cfg(windows)]
+    {
+        let registry = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 2);
+        let reservation = reserve(&registry, 1);
+        let _id = reservation.id();
+        reservation.mark_post_fork();
+        reservation.note_unknown_acquisition();
+        reservation.fail_unwound_without_lease("unknown acquisition fixture");
+        let row = registry.resources().into_iter().next().unwrap();
+        assert!(row.charged, "{row:?}");
+        assert_eq!(row.owner, ResourceState::UnknownAcquisition);
+        let bound = registry.bind_embedded().expect("bind with unknown acquisition");
+        let err = bound
+            .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+            .err()
+            .expect("unknown acquisition blocks admission");
+        assert!(err.contains("settled"), "{err}");
+        assert_eq!(registry.resources().len(), 1);
+        assert!(matches!(
+            bound.shutdown(Duration::ZERO),
+            ShutdownOutcome::Outstanding(_)
+        ));
+    }
+}

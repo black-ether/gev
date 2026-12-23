@@ -143,13 +143,35 @@ use std::io;
 use std::mem;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+#[cfg(feature = "test-support")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::{
     CleanupFailure, CleanupStatus, CustodyId, CustodyPhase, CustodyReport, DispatchId, ExecControl,
-    ExecOutcome, ExecResult, ExecutionId, OutputExcerpt, ShutdownOutcome,
+    ExecOutcome, ExecResult, ExecutionId, OutputExcerpt, ResourceStatus, ShutdownOutcome,
 };
+
+#[cfg(feature = "test-support")]
+static FORK_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Doc-hidden native reservation-path verification helpers. Present only in
+/// `test-support` builds; production builds carry no counter.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod test_support {
+    use super::FORK_ATTEMPTS;
+    use std::sync::atomic::Ordering;
+
+    pub fn fork_attempts() -> usize {
+        FORK_ATTEMPTS.load(Ordering::SeqCst)
+    }
+
+    pub fn reset_fork_attempts() {
+        FORK_ATTEMPTS.store(0, Ordering::SeqCst);
+    }
+}
 
 /// Maximum `poll` wait between supervision checks (10 ms).
 pub const SUPERVISOR_POLL_SLICE: Duration = Duration::from_millis(10);
@@ -487,6 +509,8 @@ where
     let envp_ptr = prepared.env_ptrs.as_ptr();
     let cwd_ptr = prepared.cwd.as_ptr();
 
+    #[cfg(feature = "test-support")]
+    FORK_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
     #[cfg(all(target_os = "macos", feature = "test-support"))]
     test_hooks::forking();
     let leader_pid = unsafe { libc::fork() };
@@ -1097,6 +1121,26 @@ impl CustodyRegistry {
         CustodyRegistry {
             inner: super::custody::CustodyRegistry::with_backend_capacity(UnixBackend, capacity),
         }
+    }
+
+    /// Return a handle bound to this registry instance as an embedded host
+    /// core. Binding is once per shared instance and sticky; the original
+    /// handle and older clones stay unbound and are refused once bound.
+    pub fn for_embedded_host(&self) -> Result<CustodyRegistry, String> {
+        self.inner
+            .bind_embedded()
+            .map(|inner| CustodyRegistry { inner })
+    }
+
+    /// All ownership rows, including exceptional diagnostics sharing a
+    /// dispatch and charged rows whose barrier report has expired.
+    pub fn resources(&self) -> Vec<ResourceStatus> {
+        self.inner.resources()
+    }
+
+    /// Read-only live deposit-authority fence view for host reporting.
+    pub fn pending_deposit_authorities(&self) -> Result<usize, String> {
+        self.inner.pending_deposit_authorities()
     }
 
     pub fn reserve(

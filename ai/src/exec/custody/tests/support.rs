@@ -116,6 +116,7 @@ pub(super) struct FakeInner {
     reader_cleanups: Mutex<Vec<u64>>,
     gates: Mutex<HashMap<u64, Arc<AttemptGate>>>,
     observe_gates: Mutex<HashMap<u64, Arc<AttemptGate>>>,
+    disarm_gates: Mutex<HashMap<u64, Arc<AttemptGate>>>,
     released_reclaimed: Mutex<Vec<u64>>,
     released_lost: Mutex<Vec<u64>>,
     disposed_abandoned: Mutex<Vec<u64>>,
@@ -149,6 +150,7 @@ impl FakeBackend {
                 reader_cleanups: Mutex::new(Vec::new()),
                 gates: Mutex::new(HashMap::new()),
                 observe_gates: Mutex::new(HashMap::new()),
+                disarm_gates: Mutex::new(HashMap::new()),
                 released_reclaimed: Mutex::new(Vec::new()),
                 released_lost: Mutex::new(Vec::new()),
                 disposed_abandoned: Mutex::new(Vec::new()),
@@ -271,6 +273,19 @@ impl FakeBackend {
         });
         self.inner
             .observe_gates
+            .lock()
+            .unwrap()
+            .insert(id, gate.clone());
+        AttemptGateHandle { gate }
+    }
+
+    pub(super) fn gate_disarm(&self, id: u64) -> AttemptGateHandle {
+        let gate = Arc::new(AttemptGate {
+            entered: (Mutex::new(false), Condvar::new()),
+            release: (Mutex::new(false), Condvar::new()),
+        });
+        self.inner
+            .disarm_gates
             .lock()
             .unwrap()
             .insert(id, gate.clone());
@@ -537,6 +552,22 @@ impl CustodyBackend for FakeBackend {
     }
 
     fn disarm_drop(&self, lease: &mut FakeLease) {
+        let gate = self.inner.disarm_gates.lock().unwrap().remove(&lease.id);
+        if let Some(gate) = gate {
+            {
+                let (mutex, condvar) = &gate.entered;
+                let mut entered = mutex.lock().unwrap();
+                *entered = true;
+                condvar.notify_all();
+            }
+            {
+                let (mutex, condvar) = &gate.release;
+                let mut released = mutex.lock().unwrap();
+                while !*released {
+                    released = condvar.wait(released).unwrap();
+                }
+            }
+        }
         self.inner.disarm_calls.lock().unwrap().push(lease.id);
         if Self::should_panic(&self.inner.panic_disarm, lease.id) {
             panic!("test backend disarm_drop panicked for lease {}", lease.id);

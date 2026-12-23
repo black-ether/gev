@@ -133,6 +133,7 @@ mod clipboard;
 mod command;
 mod daemon;
 mod document;
+mod embedded;
 mod extensions;
 mod model_cmd;
 mod model_picker;

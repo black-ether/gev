@@ -1103,3 +1103,368 @@ fn b5_duplicate_after_completed_transfer_is_charged_and_visible() {
                 && rows[0].custody_id == rejected.report.custody_id
     ));
 }
+
+// ---- SE3-A embedded binding, admission fence and deposit authority races ----
+
+#[test]
+fn se3_a_embedded_binding_is_sticky_and_refuses_old_rebound_and_faulted_handles() {
+    let backend = FakeBackend::new();
+    let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
+    let old = registry.clone();
+    let bound = registry.bind_embedded().expect("first bind succeeds");
+
+    // The original handle and older clones remain unbound and are refused
+    // on the bound core with no map mutation.
+    let err = registry
+        .reserve(DispatchId(1), ExecutionId(1), ExecControl::new())
+        .err()
+        .expect("original handle refused after bind");
+    assert!(err.contains("unbound"), "{err}");
+    let err = old
+        .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+        .err()
+        .expect("old clone refused after bind");
+    assert!(err.contains("unbound"), "{err}");
+    assert!(registry.resources().is_empty());
+    assert!(registry.status_for_dispatch(DispatchId(1)).is_none());
+    assert!(registry.status_for_dispatch(DispatchId(2)).is_none());
+
+    // Clones of the bound handle inherit the marker.
+    let bound_clone = bound.clone();
+    let reservation = bound_clone
+        .reserve(DispatchId(3), ExecutionId(3), ExecControl::new())
+        .expect("bound clone reserves");
+    reservation.cancel_no_spawn();
+    assert_eq!(bound.pending_deposit_authorities(), Ok(0));
+
+    // Second bind, bind from an unbound sibling and bind from a bound handle
+    // are all refused; the registry stays bound.
+    assert!(bound.bind_embedded().is_err());
+    assert!(bound_clone.bind_embedded().is_err());
+    assert!(old.bind_embedded().is_err());
+    assert!(registry.bind_embedded().is_err());
+
+    // Shutdown under the same map lock refuses later binding.
+    let closed = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 1);
+    assert!(matches!(
+        closed.shutdown(Duration::ZERO),
+        ShutdownOutcome::Drained
+    ));
+    let err = closed.bind_embedded().err().expect("bind after close refused");
+    assert!(err.contains("shut down"), "{err}");
+
+    // A sticky accounting fault refuses binding and the read-only view.
+    let faulted = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 1);
+    faulted.inner.set_deposit_accounting_fault();
+    let err = faulted.bind_embedded().err().expect("bind with fault refused");
+    assert!(err.contains("fault"), "{err}");
+    assert!(faulted.pending_deposit_authorities().is_err());
+    assert!(faulted.bind_embedded().is_err());
+}
+
+#[test]
+fn se3_a_bind_and_reserve_races_are_linearized_under_the_map_lock() {
+    use crate::exec::custody::se3_seams;
+
+    for iteration in 0..8 {
+        // Bind holds the map lock first: old-handle reserve blocks, then is
+        // refused as unbound once binding publishes the sticky flag.
+        let registry = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 2);
+        let old = registry.clone();
+        let gate = se3_seams::arm_bind(&registry);
+        let binder = registry.clone();
+        let bind_thread = std::thread::spawn(move || binder.bind_embedded());
+        assert!(
+            gate.wait_entered(Duration::from_secs(2)),
+            "iteration {iteration}: bind did not reach the map-lock seam"
+        );
+        let reserver = old.clone();
+        let reserve_thread = std::thread::spawn(move || {
+            reserver.reserve(DispatchId(1), ExecutionId(1), ExecControl::new())
+        });
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(
+            !reserve_thread.is_finished(),
+            "iteration {iteration}: old reserve must block on the held map lock"
+        );
+        gate.release();
+        let bound = bind_thread.join().unwrap().expect("bind succeeds");
+        let refused = reserve_thread
+            .join()
+            .unwrap()
+            .err()
+            .expect("old handle refused after bind");
+        assert!(refused.contains("unbound"), "{refused}");
+        assert!(registry.resources().is_empty());
+        assert!(registry.status_for_dispatch(DispatchId(1)).is_none());
+        let next = bound
+            .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+            .expect("bound handle reserved");
+        next.cancel_no_spawn();
+    }
+
+    for iteration in 0..8 {
+        // Old-handle reserve pauses before acquiring the map lock; binding
+        // completes first and the later reserve is refused as unbound.
+        let registry = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 2);
+        let old = registry.clone();
+        let gate = se3_seams::arm_reserve_before_lock(&registry);
+        let reserver = old.clone();
+        let reserve_thread = std::thread::spawn(move || {
+            reserver.reserve(DispatchId(1), ExecutionId(1), ExecControl::new())
+        });
+        assert!(
+            gate.wait_entered(Duration::from_secs(2)),
+            "iteration {iteration}: reserve did not reach the pre-lock seam"
+        );
+        let bound = registry
+            .bind_embedded()
+            .expect("bind wins while old reserve is paused before map lock");
+        gate.release();
+        let refused = reserve_thread
+            .join()
+            .unwrap()
+            .err()
+            .expect("old handle refused after bind");
+        assert!(refused.contains("unbound"), "{refused}");
+        assert!(registry.resources().is_empty());
+        assert!(registry.status_for_dispatch(DispatchId(1)).is_none());
+        let next = bound
+            .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+            .expect("bound handle reserved");
+        next.cancel_no_spawn();
+    }
+}
+
+#[test]
+fn se3_a_two_bound_reservations_are_serialized_into_exactly_one_admission() {
+    use crate::exec::custody::se3_seams;
+
+    let registry = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 4);
+    let bound = registry.bind_embedded().expect("bind");
+    let gate = se3_seams::arm_reserve_before_insert(&registry);
+    let first_registry = bound.clone();
+    let first = std::thread::spawn(move || {
+        first_registry.reserve(DispatchId(1), ExecutionId(1), ExecControl::new())
+    });
+    assert!(gate.wait_entered(Duration::from_secs(2)));
+    let second_registry = bound.clone();
+    let second = std::thread::spawn(move || {
+        second_registry.reserve(DispatchId(2), ExecutionId(1), ExecControl::new())
+    });
+    std::thread::sleep(Duration::from_millis(10));
+    assert!(
+        !second.is_finished(),
+        "second reservation must serialize behind the map lock"
+    );
+    gate.release();
+    let one = first.join().unwrap();
+    let two = second.join().unwrap();
+    let (winner, winner_dispatch, loser_error, loser_dispatch) = match (one, two) {
+        (Ok(winner), Err(loser_error)) => (winner, DispatchId(1), loser_error, DispatchId(2)),
+        (Err(loser_error), Ok(winner)) => (winner, DispatchId(2), loser_error, DispatchId(1)),
+        (Ok(_), Ok(_)) => panic!("both reservations succeeded"),
+        (Err(_), Err(_)) => panic!("both reservations failed"),
+    };
+    assert!(loser_error.contains("settled"), "{loser_error}");
+    assert_eq!(registry.resources().len(), 1);
+    assert!(registry.status_for_dispatch(winner_dispatch).is_some());
+    assert!(registry.status_for_dispatch(loser_dispatch).is_none());
+    winner.cancel_no_spawn();
+    assert!(registry.resources().is_empty());
+    assert!(registry.status_for_dispatch(winner_dispatch).is_none());
+}
+
+#[test]
+fn se3_a_deposit_authorities_fence_rollback_clone_late_publication_and_reuse() {
+    // Unused capability held across empty rollback blocks admission until
+    // its single Drop releases the fence; true Reclaimed release admits
+    // the next execution.
+    let backend = FakeBackend::new();
+    let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
+    let bound = registry.bind_embedded().expect("bind");
+    let reservation = bound
+        .reserve(DispatchId(1), ExecutionId(1), ExecControl::new())
+        .expect("reserve");
+    let id = reservation.id();
+    let deposit = reservation.deposit_handle();
+    assert_eq!(bound.pending_deposit_authorities(), Ok(1));
+    reservation.cancel_no_spawn();
+    assert!(bound.status(id).is_none());
+    let refused = bound
+        .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+        .err()
+        .expect("live capability fences admission");
+    assert!(refused.contains("deposit authorit"), "{refused}");
+    drop(deposit);
+    assert_eq!(bound.pending_deposit_authorities(), Ok(0));
+    assert!(bound.resources().is_empty());
+    let next = bound
+        .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+        .expect("reuse after unused capability drop");
+    let next_id = next.id();
+    next.mark_post_fork();
+    next.begin_cleanup_attempt(false);
+    let lease = backend.new_reclaimed_lease(None);
+    assert_eq!(next.settle(lease, None, None), None);
+    assert_eq!(bound.status(next_id).unwrap().phase, CustodyPhase::Reclaimed);
+    let after = bound
+        .reserve(DispatchId(3), ExecutionId(3), ExecControl::new())
+        .expect("reuse only after true release");
+    after.cancel_no_spawn();
+    assert_eq!(bound.pending_deposit_authorities(), Ok(0));
+
+    // Clone plus rollback: the fence stays raised until both capabilities
+    // are gone; a late publication restores a charged row before decrement.
+    let backend = FakeBackend::new();
+    let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
+    let bound = registry.bind_embedded().expect("bind");
+    let reservation = bound
+        .reserve(DispatchId(1), ExecutionId(1), ExecControl::new())
+        .expect("reserve");
+    let id = reservation.id();
+    let first = reservation.deposit_handle();
+    let second = first.clone();
+    assert_eq!(bound.pending_deposit_authorities(), Ok(2));
+    reservation.cancel_no_spawn();
+    assert!(bound.status(id).is_none());
+    assert!(bound
+        .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+        .is_err());
+    drop(first);
+    assert_eq!(bound.pending_deposit_authorities(), Ok(1));
+    assert!(bound
+        .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+        .is_err());
+    let lease = backend.new_residual_lease();
+    let lease_id = lease.id();
+    second.on_owned_drop(lease);
+    assert_eq!(bound.pending_deposit_authorities(), Ok(0));
+    let rows = bound.resources();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].charged, "{rows:?}");
+    assert_eq!(rows[0].report.custody_id, id);
+    assert_eq!(rows[0].report.phase, CustodyPhase::Failed);
+    assert!(matches!(
+        &rows[0].owner,
+        ResourceState::Retained {
+            operation: "late_deposit_unclaimed",
+            ..
+        }
+    ));
+    let refused = bound
+        .reserve(DispatchId(3), ExecutionId(3), ExecControl::new())
+        .err()
+        .expect("late published owner keeps admission closed");
+    assert!(refused.contains("settled"), "{refused}");
+    assert_eq!(bound.resources().len(), 1);
+    let retained = bound.inner.terminal_retained.lock().unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].lease.get().id(), lease_id);
+}
+
+#[test]
+fn se3_a_publication_disarm_gate_keeps_fence_closed_until_retention_publishes() {
+    let backend = FakeBackend::new();
+    let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
+    let bound = registry.bind_embedded().expect("bind");
+    let reservation = bound
+        .reserve(DispatchId(1), ExecutionId(1), ExecControl::new())
+        .expect("reserve");
+    let id = reservation.id();
+    let deposit = reservation.deposit_handle();
+    reservation.cancel_no_spawn();
+    assert!(bound.status(id).is_none());
+    let lease = backend.new_residual_lease();
+    let lease_id = lease.id();
+    let gate = backend.gate_disarm(lease_id);
+    let worker = std::thread::spawn(move || deposit.on_owned_drop(lease));
+    assert!(gate.wait_entered(Duration::from_secs(2)));
+    assert!(bound.resources().is_empty());
+    assert_eq!(bound.pending_deposit_authorities(), Ok(1));
+    let refused = bound
+        .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+        .err()
+        .expect("in-flight publication keeps admission closed");
+    assert!(refused.contains("deposit authorit"), "{refused}");
+    assert!(bound.resources().is_empty());
+    gate.release();
+    worker.join().unwrap();
+    assert_eq!(bound.pending_deposit_authorities(), Ok(0));
+    let rows = bound.resources();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].charged);
+    assert_eq!(rows[0].report.custody_id, id);
+    assert!(matches!(
+        &rows[0].owner,
+        ResourceState::Retained {
+            operation: "late_deposit_unclaimed",
+            ..
+        }
+    ));
+    let refused = bound
+        .reserve(DispatchId(3), ExecutionId(3), ExecControl::new())
+        .err()
+        .expect("retained late owner keeps admission closed");
+    assert!(refused.contains("settled"), "{refused}");
+    assert_eq!(bound.resources().len(), 1);
+}
+
+#[test]
+fn se3_a_duplicate_late_deposits_stay_charged_and_block_embedded_admission() {
+    let backend = FakeBackend::new();
+    let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
+    let bound = registry.bind_embedded().expect("bind");
+    let reservation = bound
+        .reserve(DispatchId(1), ExecutionId(1), ExecControl::new())
+        .expect("reserve");
+    let id = reservation.id();
+    let first = reservation.deposit_handle();
+    let second = first.clone();
+    reservation.cancel_no_spawn();
+    let lease_a = backend.new_residual_lease();
+    let lease_b = backend.new_residual_lease();
+    first.on_owned_drop(lease_a);
+    assert_eq!(bound.pending_deposit_authorities(), Ok(1));
+    assert!(bound
+        .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+        .is_err());
+    second.on_owned_drop(lease_b);
+    assert_eq!(bound.pending_deposit_authorities(), Ok(0));
+    let rows = bound.resources();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|r| r.charged));
+    assert!(rows.iter().all(|r| {
+        r.report.dispatch_id == DispatchId(1)
+            && r.report.execution_id == ExecutionId(1)
+            && r.report.phase == CustodyPhase::Failed
+    }));
+    let original = rows
+        .iter()
+        .find(|r| r.report.custody_id == id)
+        .expect("resurrected original row");
+    assert!(matches!(
+        &original.owner,
+        ResourceState::Retained {
+            operation: "late_deposit_unclaimed",
+            ..
+        }
+    ));
+    let duplicate = rows
+        .iter()
+        .find(|r| r.report.custody_id != id)
+        .expect("synthetic duplicate diagnostic row");
+    assert!(matches!(
+        &duplicate.owner,
+        ResourceState::Retained {
+            operation: "duplicate_deposit",
+            ..
+        }
+    ));
+    let refused = bound
+        .reserve(DispatchId(3), ExecutionId(3), ExecControl::new())
+        .err()
+        .expect("duplicate charged rows block admission");
+    assert!(refused.contains("settled"), "{refused}");
+    assert_eq!(bound.resources().len(), 2);
+}

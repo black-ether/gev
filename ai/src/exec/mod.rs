@@ -20,6 +20,7 @@ use super::ailog::{
 
 pub mod collector;
 pub(crate) mod custody;
+pub use custody::{ResourceState, ResourceStatus};
 #[cfg(any(test, feature = "test-support"))]
 pub mod mock;
 #[cfg(unix)]

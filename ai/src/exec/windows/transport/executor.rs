@@ -95,12 +95,29 @@ impl WindowsShellExecutor {
         }
     }
 
+    /// Construct the embedded facade over the one process-anchored core,
+    /// binding a private clone once. Older/recreated `new()` facades remain
+    /// unbound and are refused; a second bind or bind after shutdown fails.
+    pub fn for_embedded_host() -> Result<Self, String> {
+        Ok(Self {
+            registry: WindowsOwnershipRegistry::for_embedded_host()?,
+            mailboxes: Mutex::default(),
+            resource_policy: resources::configured_policy(),
+        })
+    }
+
     /// All ownership rows, including exceptional diagnostics sharing
     /// a dispatch and charged rows whose barrier report has expired.
     /// Keep a concrete facade for this view when attaching to Session.
     /// An empty outstanding-custody list alone cannot prove reclamation.
     pub fn resources(&self) -> Vec<ResourceStatus> {
         self.registry.resources()
+    }
+
+    /// Read-only live deposit-authority fence view for host reporting;
+    /// `Err` means accounting is unresolved and must not be treated as zero.
+    pub fn pending_deposit_authorities(&self) -> Result<usize, String> {
+        self.registry.pending_deposit_authorities()
     }
 }
 

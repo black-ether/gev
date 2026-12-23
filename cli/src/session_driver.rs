@@ -250,6 +250,23 @@ impl Driver {
     pub(crate) fn cancel(&mut self) {
         self.session.cancel();
     }
+
+    /// Minimal forwarding used only by the private embedded owner; production
+    /// routes keep their existing Session attachment behavior in SE3-A.
+    pub(crate) fn attach_shell_executor(
+        &mut self,
+        executor: std::sync::Arc<dyn gev_ai::exec::ShellExecutor>,
+    ) -> Result<(), gev_ai::session::LoggerAttachRefusal> {
+        self.session.attach_executor(executor)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn attach_exec_scope(
+        &mut self,
+        scope: gev_ai::exec::ExecScope,
+    ) -> Result<(), gev_ai::session::LoggerAttachRefusal> {
+        self.session.attach_exec_scope(scope)
+    }
 }
 
 /// Only a final answer reaches stdout, even when NEED replies arrived first.

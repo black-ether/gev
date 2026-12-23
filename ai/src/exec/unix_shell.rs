@@ -76,8 +76,8 @@ use super::unix::{
 use super::{
     build_child_environment, env_names_equal, CleanupStatus, CustodyId, CustodyReport, DispatchId,
     ExecControl, ExecDialect, ExecOutcome, ExecResult, ExecutionSink, OutputExcerpt,
-    OutputSnapshot, PreparedExecRequest, ResolvedShell, ShellExecutor, ShutdownOutcome,
-    StreamCaptureReport, StreamStop, MAX_SHELL_TIMEOUT_S,
+    OutputSnapshot, PreparedExecRequest, ResolvedShell, ResourceStatus, ShellExecutor,
+    ShutdownOutcome, StreamCaptureReport, StreamStop, MAX_SHELL_TIMEOUT_S,
 };
 
 /// How the shell was selected for resolution.
@@ -567,6 +567,26 @@ impl UnixShellExecutor {
             registry,
             mailboxes: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Construct a fresh executor whose registry instance is bound once as
+    /// an embedded host core. This process route owns a single instance;
+    /// there is no process-global Unix registry.
+    pub fn for_embedded_host() -> Result<UnixShellExecutor, String> {
+        let registry = CustodyRegistry::new().for_embedded_host()?;
+        Ok(UnixShellExecutor::with_registry(registry))
+    }
+
+    /// All ownership rows, including exceptional diagnostics sharing a
+    /// dispatch and charged rows whose barrier report has expired.
+    pub fn resources(&self) -> Vec<ResourceStatus> {
+        self.registry.resources()
+    }
+
+    /// Read-only live deposit-authority fence view for host reporting;
+    /// `Err` means accounting is unresolved and must not be treated as zero.
+    pub fn pending_deposit_authorities(&self) -> Result<usize, String> {
+        self.registry.pending_deposit_authorities()
     }
 
     /// A handle to this executor's custody registry. The

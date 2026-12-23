@@ -16,20 +16,40 @@ pub(crate) struct WindowsOwnershipRegistry {
     isolated_fixture: bool,
 }
 
+/// The one process-lifetime Windows core. It stays unbound; only private
+/// clones returned by `for_embedded_host` carry the sticky bound marker.
+fn anchored_core() -> &'static CustodyRegistry<WindowsBackend> {
+    static CORE: std::sync::OnceLock<CustodyRegistry<WindowsBackend>> =
+        std::sync::OnceLock::new();
+    CORE.get_or_init(|| CustodyRegistry::anchored(WindowsBackend))
+}
+
 impl WindowsOwnershipRegistry {
     /// Production facades share the actual bounded registry. Recreating
     /// a facade cannot reset a charge, lose dispatch lookup or bypass
     /// shutdown. The process anchor owns no additional resource pool.
     pub(crate) fn new() -> WindowsOwnershipRegistry {
-        static CORE: std::sync::OnceLock<CustodyRegistry<WindowsBackend>> =
-            std::sync::OnceLock::new();
         WindowsOwnershipRegistry {
-            registry: CORE
-                .get_or_init(|| CustodyRegistry::anchored(WindowsBackend))
-                .clone(),
+            registry: anchored_core().clone(),
             #[cfg(test)]
             isolated_fixture: false,
         }
+    }
+
+    /// Return a facade holding a private clone of the process-anchored core
+    /// bound once for embedded host use. Older or recreated `new()` facades
+    /// remain unbound and are refused once binding succeeds; a second bind
+    /// or bind after process-terminal shutdown is refused.
+    pub(crate) fn for_embedded_host() -> Result<WindowsOwnershipRegistry, String> {
+        Ok(WindowsOwnershipRegistry {
+            registry: anchored_core().clone().bind_embedded()?,
+            #[cfg(test)]
+            isolated_fixture: false,
+        })
+    }
+
+    pub(crate) fn pending_deposit_authorities(&self) -> Result<usize, String> {
+        self.registry.pending_deposit_authorities()
     }
 
     #[cfg(test)]

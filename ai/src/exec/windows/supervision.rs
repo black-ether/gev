@@ -554,6 +554,8 @@ pub(super) fn execute_with_output_using_policy(
         | EXTENDED_STARTUPINFO_PRESENT
         | CREATE_UNICODE_ENVIRONMENT;
     let acquire_result = armed.acquire_process(|outputs| {
+        #[cfg(feature = "test-support")]
+        super::PROCESS_CREATION_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // SAFETY: every pointer refers to stable storage prepared above and
         // live across this raw CreateProcessW invocation; the closure only
         // returns the raw BOOL with no intervening fallible work.

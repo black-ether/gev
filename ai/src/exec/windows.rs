@@ -69,6 +69,12 @@ mod combined;
 mod reader;
 pub mod transport;
 
+/// Doc-hidden native reservation-path verification counter. Present only in
+/// `test-support` builds; production builds carry no counter.
+#[cfg(feature = "test-support")]
+static PROCESS_CREATION_ATTEMPTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 mod handle;
 mod lease;
 mod registry;

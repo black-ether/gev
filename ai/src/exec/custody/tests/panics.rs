@@ -529,3 +529,154 @@ fn terminal_release_panics_keep_proven_evidence_and_retain_lease() {
     ));
     assert_eq!(backend.undisarmed_drops(), 0);
 }
+
+// ---- SE3-A publication unwind, checked accounting and poison recovery ----
+
+#[test]
+fn se3_a_publication_unwind_fails_closed_without_decrement_or_fabricated_row() {
+    let backend = FakeBackend::new();
+    let registry = CustodyRegistry::with_backend_capacity(backend.clone(), 2);
+    let bound = registry.bind_embedded().expect("bind");
+    let reservation = bound
+        .reserve(DispatchId(1), ExecutionId(1), ExecControl::new())
+        .expect("reserve");
+    let id = reservation.id();
+    let first = reservation.deposit_handle();
+    let second = first.clone();
+    reservation.cancel_no_spawn();
+    assert!(bound.status(id).is_none());
+    assert_eq!(bound.pending_deposit_authorities(), Ok(2));
+
+    crate::exec::custody::se3_seams::arm_publication_panic(id);
+    let lease = backend.new_residual_lease();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        first.on_owned_drop(lease)
+    }));
+    assert!(unwound.is_err(), "injected publication panic must unwind");
+    assert!(
+        bound.pending_deposit_authorities().is_err(),
+        "publication unwind must set the sticky accounting fault"
+    );
+    assert!(
+        bound.resources().is_empty(),
+        "an incomplete publication must not fabricate a row"
+    );
+    assert_eq!(backend.drops(), 0, "the retained lease is not destructively dropped");
+    let refused = bound
+        .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+        .err()
+        .expect("fault keeps embedded admission closed");
+    assert!(refused.contains("fault"), "{refused}");
+
+    // The sibling clone is still live, but the sticky fault never clears and
+    // its ordinary Drop cannot reopen admission or double-decrement.
+    drop(second);
+    assert!(bound.pending_deposit_authorities().is_err());
+    assert!(bound
+        .reserve(DispatchId(3), ExecutionId(3), ExecControl::new())
+        .is_err());
+    assert!(bound.resources().is_empty());
+}
+
+#[test]
+fn se3_a_checked_deposit_accounting_overflow_and_underflow_fail_closed() {
+    // Overflow at registration returns an uncounted capability whose Drop
+    // does not underflow or clear the sticky fault.
+    {
+        let registry = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 2);
+        registry
+            .inner
+            .deposit_authorities
+            .store(usize::MAX, Ordering::SeqCst);
+        let reservation = reserve(&registry, 1);
+        let deposit = reservation.deposit_handle();
+        assert!(registry.pending_deposit_authorities().is_err());
+        let err = registry
+            .bind_embedded()
+            .err()
+            .expect("faulted registry cannot bind");
+        assert!(err.contains("fault"), "{err}");
+        drop(deposit);
+        assert_eq!(
+            registry
+                .inner
+                .deposit_authorities
+                .load(Ordering::SeqCst),
+            usize::MAX,
+            "an uncounted capability must not decrement"
+        );
+        assert!(registry.pending_deposit_authorities().is_err());
+        reservation.cancel_no_spawn();
+    }
+
+    // Underflow during Drop sets the sticky fault and leaves the count at 0.
+    {
+        let registry = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 2);
+        let reservation = reserve(&registry, 1);
+        let deposit = reservation.deposit_handle();
+        assert_eq!(registry.pending_deposit_authorities(), Ok(1));
+        registry
+            .inner
+            .deposit_authorities
+            .store(0, Ordering::SeqCst);
+        drop(deposit);
+        assert!(registry.pending_deposit_authorities().is_err());
+        assert_eq!(
+            registry
+                .inner
+                .deposit_authorities
+                .load(Ordering::SeqCst),
+            0
+        );
+        assert!(registry.bind_embedded().is_err());
+        reservation.cancel_no_spawn();
+    }
+}
+
+#[test]
+fn se3_a_poisoned_map_and_entry_locks_recover_without_hidden_admission() {
+    let registry = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 2);
+    let reservation = reserve(&registry, 1);
+    let id = reservation.id();
+    let bound = registry.bind_embedded().expect("bind");
+
+    let poisoned_map = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = registry.inner.map.lock().expect("fresh map lock");
+        panic!("poison map fixture");
+    }));
+    assert!(poisoned_map.is_err());
+    assert!(registry.inner.map.is_poisoned());
+
+    let refused = bound
+        .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+        .err()
+        .expect("poison recovery still sees the charged row");
+    assert!(refused.contains("settled"), "{refused}");
+    assert_eq!(registry.resources().len(), 1);
+
+    let poisoned_entry = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = registry.inner.shared_for_entry(id).expect("entry");
+        let _guard = shared.lock();
+        panic!("poison entry fixture");
+    }));
+    assert!(poisoned_entry.is_err());
+    assert!(
+        registry
+            .inner
+            .shared_for_entry(id)
+            .expect("entry")
+            .state
+            .is_poisoned()
+    );
+    let refused = bound
+        .reserve(DispatchId(3), ExecutionId(3), ExecControl::new())
+        .err()
+        .expect("poisoned entry lock still reports charged");
+    assert!(refused.contains("settled"), "{refused}");
+    reservation.cancel_no_spawn();
+    assert!(registry.resources().is_empty());
+    let next = bound
+        .reserve(DispatchId(4), ExecutionId(4), ExecControl::new())
+        .expect("poison recovery admits only after release");
+    next.cancel_no_spawn();
+}

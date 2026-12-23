@@ -3857,3 +3857,74 @@ fn a8e_followup_first_run_never_asks_an_auth_type_either() {
     assert_eq!(added.auth, gev_ai::client::AuthMethod::Stored);
     assert_eq!(stub.dropped(), 0);
 }
+
+// ---- SE3-A private embedded owner structural pin ----
+
+fn collect_rust_sources(
+    dir: &Path,
+    out: &mut Vec<(PathBuf, String)>,
+) {
+    for entry in std::fs::read_dir(dir).expect("cli src directory") {
+        let entry = entry.expect("cli src entry");
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rust_sources(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            let text = std::fs::read_to_string(&path).expect("read cli source");
+            out.push((path, text));
+        }
+    }
+}
+
+#[test]
+fn se3_a_embedded_owner_is_the_only_platform_executor_construction_site() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut sources = Vec::new();
+    collect_rust_sources(&src, &mut sources);
+    let embedded = include_str!("embedded.rs");
+    assert_eq!(
+        embedded.matches("for_embedded_host").count(),
+        1,
+        "embedded owner has one construction site"
+    );
+    for forbidden in [
+        "impl Clone",
+        "derive(Clone",
+        "impl Deref",
+        "into_session",
+        "pub(crate) fn driver",
+        "pub(crate) fn session",
+        "pub(crate) fn executor",
+    ] {
+        assert!(
+            !embedded.contains(forbidden),
+            "private embedded owner must not expose escape hatch: {forbidden}"
+        );
+    }
+    for (path, text) in &sources {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name == "embedded.rs" || name == "tests.rs" {
+            continue;
+        }
+        for forbidden in [
+            "UnixShellExecutor",
+            "WindowsShellExecutor",
+            "execute_process",
+            "CustodyRegistry",
+            "for_embedded_host",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "{} must not construct/name `{forbidden}` outside the private embedded owner",
+                path.display()
+            );
+        }
+        if name != "session_driver.rs" {
+            assert!(
+                !text.contains("ShellExecutor"),
+                "{} must not name `ShellExecutor` outside the private owner/Driver forwarding",
+                path.display()
+            );
+        }
+    }
+}

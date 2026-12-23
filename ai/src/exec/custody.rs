@@ -123,7 +123,7 @@
 //!   dropped remains the documented limitation.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -634,6 +634,9 @@ impl EntryShared {
 struct RegistryMap {
     entries: HashMap<CustodyId, EntryShared>,
     by_dispatch: HashMap<DispatchId, CustodyId>,
+    /// Sticky embedded-host marker, written under the map lock and never
+    /// cleared. Ordinary/unbound registries leave this false.
+    embedded_bound: bool,
 }
 
 impl RegistryMap {
@@ -736,9 +739,23 @@ struct RegistryInner<B: CustodyBackend> {
     /// never silently freed or dropped through a destructive destructor,
     /// and no duplicate terminal disposal is initiated.
     terminal_retained: Mutex<Vec<TerminalRetention<B>>>,
+    /// Live `CustodyDeposit` capabilities (originals and clones) across
+    /// entry removal. Admission fence only; never a charge, lease or
+    /// report. Incremented before exposure, decremented exactly once in
+    /// `Drop` under the map lock after entry cleanup/publication.
+    deposit_authorities: AtomicUsize,
+    /// Sticky checked-accounting inconsistency (overflow/underflow or a
+    /// publication unwind). Embedded binding, admission and the read-only
+    /// pending view fail closed; ordinary unbound admission does not
+    /// consult this flag.
+    deposit_accounting_fault: AtomicBool,
 }
 
 impl<B: CustodyBackend> RegistryInner<B> {
+    fn set_deposit_accounting_fault(&self) {
+        self.deposit_accounting_fault.store(true, Ordering::SeqCst);
+    }
+
     /// Invoke disarm_drop outside all registry locks with the lease still
     /// owned by `lease`. Returns the preserved panic text on failure; the
     /// caller still retains the actual lease.
@@ -1053,12 +1070,17 @@ impl<B: CustodyBackend> RegistryInner<B> {
 /// entries remain.
 pub(crate) struct CustodyRegistry<B: CustodyBackend> {
     inner: Arc<RegistryInner<B>>,
+    /// Immutable per-handle marker: true only for the bound handle
+    /// returned by `bind_embedded` and clones made from it. The original
+    /// handle used to bind stays unbound.
+    caller_bound: bool,
 }
 
 impl<B: CustodyBackend> Clone for CustodyRegistry<B> {
     fn clone(&self) -> Self {
         CustodyRegistry {
             inner: Arc::clone(&self.inner),
+            caller_bound: self.caller_bound,
         }
     }
 }
@@ -1090,17 +1112,64 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
                 map: Mutex::new(RegistryMap {
                     entries: HashMap::new(),
                     by_dispatch: HashMap::new(),
+                    embedded_bound: false,
                 }),
                 reclaimer_tx: Mutex::new(None),
                 reclaimer_join: Mutex::new(None),
                 quarantine: Mutex::new(HashMap::with_capacity(capacity.max(1))),
                 terminal_retained: Mutex::new(Vec::with_capacity(capacity.max(1))),
+                deposit_authorities: AtomicUsize::new(0),
+                deposit_accounting_fault: AtomicBool::new(false),
             }),
+            caller_bound: false,
         }
     }
 
     fn map_lock(&self) -> std::sync::MutexGuard<'_, RegistryMap> {
         self.inner.map.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Bind this registry instance as an embedded host core once. The
+    /// embedded flag is sticky under the map lock; the caller's handle is
+    /// not mutated, only the returned handle (and its clones) carries the
+    /// bound marker. A closed, already-bound or accounting-faulted core is
+    /// refused without changing any flag.
+    pub fn bind_embedded(&self) -> Result<CustodyRegistry<B>, String> {
+        let mut map = self.map_lock();
+        #[cfg(test)]
+        crate::exec::custody::se3_seams::maybe_block_bind(&self.inner);
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(
+                "custody registry is shut down; embedded binding refused".to_string(),
+            );
+        }
+        if self.caller_bound {
+            return Err("custody handle is already embedded-bound; second binding refused".to_string());
+        }
+        if map.embedded_bound {
+            return Err("custody registry is already embedded-bound; second binding refused".to_string());
+        }
+        if self.inner.deposit_accounting_fault.load(Ordering::SeqCst) {
+            return Err(
+                "custody deposit accounting faulted; embedded binding refused".to_string(),
+            );
+        }
+        map.embedded_bound = true;
+        Ok(CustodyRegistry {
+            inner: Arc::clone(&self.inner),
+            caller_bound: true,
+        })
+    }
+
+    /// Read-only view of live deposit capabilities for host health/exit
+    /// reporting. `Err` means the accounting is faulted/inconsistent and
+    /// must never be treated as zero.
+    pub fn pending_deposit_authorities(&self) -> Result<usize, String> {
+        if self.inner.deposit_accounting_fault.load(Ordering::SeqCst) {
+            Err("custody deposit authority accounting faulted; pending count is unresolved".to_string())
+        } else {
+            Ok(self.inner.deposit_authorities.load(Ordering::SeqCst))
+        }
     }
 
     /// Ensure the single reclaimer thread exists. Called at reserve time
@@ -1192,6 +1261,8 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
             );
         }
         self.ensure_reclaimer()?;
+        #[cfg(test)]
+        crate::exec::custody::se3_seams::maybe_block_reserve_before_lock(&self.inner);
         // Admission closure and entry insertion are atomic under the
         // registry map lock: shutdown sets `closed` under the same
         // lock before it evaluates outstanding entries.
@@ -1201,6 +1272,38 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
                 "custody registry is shut down; execution refused before spawn".to_string(),
             );
         }
+        let active = map.entries.values().filter(|s| s.lock().charged()).count();
+        if map.embedded_bound {
+            if !self.caller_bound {
+                return Err(
+                    "embedded custody registry refuses an unbound executor handle; \
+                     execution refused before spawn"
+                        .to_string(),
+                );
+            }
+            if self.inner.deposit_accounting_fault.load(Ordering::SeqCst) {
+                return Err(
+                    "embedded custody registry deposit accounting faulted; \
+                     execution refused before spawn"
+                        .to_string(),
+                );
+            }
+            if active != 0 {
+                return Err(format!(
+                    "embedded custody registry requires the previous execution's \
+                     ownership to be settled ({active} charged); execution refused before spawn"
+                ));
+            }
+            let authorities = self.inner.deposit_authorities.load(Ordering::SeqCst);
+            if authorities != 0 {
+                return Err(format!(
+                    "embedded custody registry has {authorities} live deposit authorities; \
+                     execution refused before spawn"
+                ));
+            }
+        }
+        #[cfg(test)]
+        crate::exec::custody::se3_seams::maybe_block_reserve_before_insert(&self.inner);
         if map.by_dispatch.contains_key(&dispatch_id) {
             return Err(
                 "dispatch identity already has a registered custody entry; \
@@ -1208,7 +1311,6 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
                     .to_string(),
             );
         }
-        let active = map.entries.values().filter(|s| s.lock().charged()).count();
         if active >= self.inner.capacity {
             return Err(format!(
                 "custody registry capacity exhausted ({active} charged of {}); execution refused before spawn",
@@ -1550,6 +1652,8 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
     fn finish_unwound(&self, id: CustodyId, shared: &EntryShared, lease: B::Lease) {
         let mut lease = LeaseOwner::new(lease);
         if let Err(rejection) = self.claim_in_flight_deposit(id, shared) {
+            #[cfg(test)]
+            crate::exec::custody::se3_seams::maybe_panic_before_missing_entry_retention(id);
             let disarm_panic = self.inner.disarm_protected(&mut lease);
             let (kind, operation, mut reason) = match rejection {
                 DepositClaimRejection::MissingEntry => (
@@ -1717,10 +1821,12 @@ impl<B: CustodyBackend> CustodyReservation<B> {
     }
 
     pub(crate) fn deposit_handle(&self) -> CustodyDeposit<B> {
-        let deposit = CustodyDeposit {
+        let mut deposit = CustodyDeposit {
             registry: self.registry.clone(),
             id: self.id,
             shared: self.shared.clone(),
+            counted: false,
+            publish: DepositPublish::Unused,
         };
         deposit.register();
         deposit
@@ -2160,18 +2266,34 @@ impl<B: CustodyBackend> Drop for CustodyReservation<B> {
 /// or entry lock; production transfers and emergency links drop handles
 /// outside every registry lock (consuming `on_owned_drop` drops its authority
 /// only after the transfer returns and has released all locks).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DepositPublish {
+    /// A live capability that has not consumed itself as a late publisher.
+    Unused,
+    /// `on_owned_drop` is inside publication; a Drop during this state
+    /// means publication unwound and must fail closed without releasing
+    /// the admission fence.
+    Publishing,
+    /// Publication returned normally; the implicit Drop may decrement.
+    Published,
+}
+
 pub(crate) struct CustodyDeposit<B: CustodyBackend> {
     registry: CustodyRegistry<B>,
     id: CustodyId,
     shared: EntryShared,
+    counted: bool,
+    publish: DepositPublish,
 }
 
 impl<B: CustodyBackend> Clone for CustodyDeposit<B> {
     fn clone(&self) -> Self {
-        let cloned = Self {
+        let mut cloned = Self {
             registry: self.registry.clone(),
             id: self.id,
             shared: self.shared.clone(),
+            counted: false,
+            publish: DepositPublish::Unused,
         };
         cloned.register();
         cloned
@@ -2179,9 +2301,42 @@ impl<B: CustodyBackend> Clone for CustodyDeposit<B> {
 }
 
 impl<B: CustodyBackend> CustodyDeposit<B> {
-    fn register(&self) {
+    fn register(&mut self) {
         let mut s = self.shared.lock();
-        s.live_deposit_handles = s.live_deposit_handles.saturating_add(1);
+        // Checked registry counter first, then the existing per-entry live
+        // count while holding only the entry lock (no map lock on the
+        // post-fork path). The capability is exposed only after both
+        // increments succeed; any failure is sticky/fail-closed.
+        let registry_incremented = self
+            .registry
+            .inner
+            .deposit_authorities
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1))
+            .is_ok();
+        if !registry_incremented {
+            self.registry.inner.set_deposit_accounting_fault();
+            self.counted = false;
+            return;
+        }
+        match s.live_deposit_handles.checked_add(1) {
+            Some(next) => {
+                s.live_deposit_handles = next;
+                self.counted = true;
+            }
+            None => {
+                self.registry.inner.set_deposit_accounting_fault();
+                if self
+                    .registry
+                    .inner
+                    .deposit_authorities
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_err()
+                {
+                    self.registry.inner.set_deposit_accounting_fault();
+                }
+                self.counted = false;
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -2189,16 +2344,31 @@ impl<B: CustodyBackend> CustodyDeposit<B> {
         self.id
     }
 
-    pub(crate) fn on_owned_drop(self, lease: B::Lease) {
+    pub(crate) fn on_owned_drop(mut self, lease: B::Lease) {
+        self.publish = DepositPublish::Publishing;
         self.registry.finish_unwound(self.id, &self.shared, lease);
+        self.publish = DepositPublish::Published;
     }
 }
 
 impl<B: CustodyBackend> Drop for CustodyDeposit<B> {
     fn drop(&mut self) {
+        if self.publish == DepositPublish::Publishing {
+            // Publication itself unwound. The native owner may be lost and
+            // no truthful row was published; keep the admission fence closed
+            // permanently without taking locks or panicking during unwind.
+            self.registry.inner.set_deposit_accounting_fault();
+            return;
+        }
+        if !self.counted {
+            return;
+        }
         let mut map = self.registry.map_lock();
         let mut s = self.shared.lock();
-        s.live_deposit_handles = s.live_deposit_handles.saturating_sub(1);
+        match s.live_deposit_handles.checked_sub(1) {
+            Some(next) => s.live_deposit_handles = next,
+            None => self.registry.inner.set_deposit_accounting_fault(),
+        }
         let clear_awaiting =
             s.live_deposit_handles == 0 && s.owner == ResourceState::AwaitingDeposit;
         if clear_awaiting {
@@ -2210,6 +2380,15 @@ impl<B: CustodyBackend> Drop for CustodyDeposit<B> {
         drop(s);
         if remove_evicted {
             map.remove(self.id);
+        }
+        if self
+            .registry
+            .inner
+            .deposit_authorities
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_err()
+        {
+            self.registry.inner.set_deposit_accounting_fault();
         }
     }
 }
@@ -2787,6 +2966,163 @@ fn reclaim_abandon<B: CustodyBackend>(core: &RegistryInner<B>, mut lease: Pendin
             lease.lease.into_owner(),
             TerminalOperation::DisposeAbandoned,
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod se3_seams {
+    use super::{CustodyBackend, CustodyId, CustodyRegistry, RegistryInner};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct OperationGate {
+        entered: (Mutex<bool>, Condvar),
+        release: (Mutex<bool>, Condvar),
+    }
+
+    impl OperationGate {
+        fn new() -> Arc<OperationGate> {
+            Arc::new(OperationGate {
+                entered: (Mutex::new(false), Condvar::new()),
+                release: (Mutex::new(false), Condvar::new()),
+            })
+        }
+
+        fn block(&self) {
+            {
+                let (mutex, condvar) = &self.entered;
+                let mut entered = mutex.lock().unwrap_or_else(|e| e.into_inner());
+                *entered = true;
+                condvar.notify_all();
+            }
+            {
+                let (mutex, condvar) = &self.release;
+                let mut released = mutex.lock().unwrap_or_else(|e| e.into_inner());
+                while !*released {
+                    released = condvar.wait(released).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+
+        fn release(&self) {
+            let (mutex, condvar) = &self.release;
+            let mut released = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            *released = true;
+            condvar.notify_all();
+        }
+    }
+
+    pub(crate) struct GateHandle {
+        gate: Arc<OperationGate>,
+    }
+
+    impl GateHandle {
+        pub(crate) fn wait_entered(&self, timeout: Duration) -> bool {
+            let (mutex, condvar) = &self.gate.entered;
+            let deadline = Instant::now() + timeout;
+            let mut entered = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            while !*entered {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let (guard, _) = condvar
+                    .wait_timeout(entered, deadline - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                entered = guard;
+            }
+            true
+        }
+
+        pub(crate) fn release(&self) {
+            self.gate.release();
+        }
+    }
+
+    impl Drop for GateHandle {
+        fn drop(&mut self) {
+            self.gate.release();
+        }
+    }
+
+    static BIND_GATES: Mutex<Vec<(usize, Arc<OperationGate>)>> = Mutex::new(Vec::new());
+    static RESERVE_LOCK_GATES: Mutex<Vec<(usize, Arc<OperationGate>)>> = Mutex::new(Vec::new());
+    static RESERVE_INSERT_GATES: Mutex<Vec<(usize, Arc<OperationGate>)>> = Mutex::new(Vec::new());
+    static PUBLICATION_PANIC_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn arm(
+        gates: &'static Mutex<Vec<(usize, Arc<OperationGate>)>>,
+        target: usize,
+    ) -> GateHandle {
+        let gate = OperationGate::new();
+        gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((target, Arc::clone(&gate)));
+        GateHandle { gate }
+    }
+
+    fn maybe_block(gates: &Mutex<Vec<(usize, Arc<OperationGate>)>>, target: usize) {
+        let gate = {
+            let mut gates = gates.lock().unwrap_or_else(|e| e.into_inner());
+            gates
+                .iter()
+                .position(|(armed, _)| *armed == target)
+                .map(|position| gates.remove(position).1)
+        };
+        if let Some(gate) = gate {
+            gate.block();
+        }
+    }
+
+    fn target<B: CustodyBackend>(inner: &Arc<RegistryInner<B>>) -> usize {
+        Arc::as_ptr(inner) as usize
+    }
+
+    pub(crate) fn arm_bind<B: CustodyBackend>(registry: &CustodyRegistry<B>) -> GateHandle {
+        arm(&BIND_GATES, target(&registry.inner))
+    }
+
+    pub(crate) fn arm_reserve_before_lock<B: CustodyBackend>(
+        registry: &CustodyRegistry<B>,
+    ) -> GateHandle {
+        arm(&RESERVE_LOCK_GATES, target(&registry.inner))
+    }
+
+    pub(crate) fn arm_reserve_before_insert<B: CustodyBackend>(
+        registry: &CustodyRegistry<B>,
+    ) -> GateHandle {
+        arm(&RESERVE_INSERT_GATES, target(&registry.inner))
+    }
+
+    pub(super) fn maybe_block_bind<B: CustodyBackend>(inner: &Arc<RegistryInner<B>>) {
+        maybe_block(&BIND_GATES, target(inner));
+    }
+
+    pub(super) fn maybe_block_reserve_before_lock<B: CustodyBackend>(
+        inner: &Arc<RegistryInner<B>>,
+    ) {
+        maybe_block(&RESERVE_LOCK_GATES, target(inner));
+    }
+
+    pub(super) fn maybe_block_reserve_before_insert<B: CustodyBackend>(
+        inner: &Arc<RegistryInner<B>>,
+    ) {
+        maybe_block(&RESERVE_INSERT_GATES, target(inner));
+    }
+
+    pub(crate) fn arm_publication_panic(id: CustodyId) {
+        PUBLICATION_PANIC_ID.store(id.0, Ordering::SeqCst);
+    }
+
+    pub(super) fn maybe_panic_before_missing_entry_retention(id: CustodyId) {
+        if PUBLICATION_PANIC_ID
+            .compare_exchange(id.0, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            panic!("se3 test seam: publication panic before missing-entry retention");
+        }
     }
 }
 

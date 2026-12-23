@@ -48,6 +48,22 @@ pub use encoding::{
     WINDOWS_ENV_BLOCK_MAX_UTF16,
 };
 pub use executor::{WindowsShellExecutor, SNAPSHOT_MIN_INTERVAL, SNAPSHOT_MIN_NEW_BYTES};
+
+/// Doc-hidden native reservation-path verification helpers. Present only in
+/// `test-support` builds; production builds carry no counter.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod test_support {
+    use std::sync::atomic::Ordering;
+
+    pub fn process_creation_attempts() -> usize {
+        super::super::PROCESS_CREATION_ATTEMPTS.load(Ordering::SeqCst)
+    }
+
+    pub fn reset_process_creation_attempts() {
+        super::super::PROCESS_CREATION_ATTEMPTS.store(0, Ordering::SeqCst);
+    }
+}
 #[allow(unused_imports)]
 pub(crate) use encoding::{
     build_windows_environment_block, spec_from_prepared, validate_prepared_env,
