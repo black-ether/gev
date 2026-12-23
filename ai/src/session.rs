@@ -1716,14 +1716,18 @@ impl Session {
     /// Signal and invalidate the current receiver before any logger or
     /// custody callback. A shell round has no live provider to end.
     fn disconnect_provider(&mut self, end: RequestEndKind) -> bool {
+        if !self.signal_and_disconnect() { return false; }
+        self.end_request(end, None);
+        true
+    }
+
+    /// Drop has no consumer for a facts snapshot or history edits. In
+    /// particular it must not wait behind worker delivery to the logger.
+    fn signal_and_disconnect(&mut self) -> bool {
         if let Some(cancel) = self.cancel.take() {
             cancel.store(true, Ordering::Release);
         }
-        if self.rx.take().is_none() {
-            return false;
-        }
-        self.end_request(end, None);
-        true
+        self.rx.take().is_some()
     }
 
     fn close_turn_cancelled(&mut self) {
@@ -3017,7 +3021,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.disconnect_provider(RequestEndKind::Cancelled);
+        self.signal_and_disconnect();
         self.transfer_execution_to_custody();
         if !self.token_backed {
             if let (Some((executor, _)), Some((_, id, dispatch))) = (&self.exec_custody, &self.hold_key) {
@@ -3027,7 +3031,6 @@ impl Drop for Session {
         if let Some(u) = self.exec_unconfirmed.take() {
             exec::retain_unconfirmed(u.execution_id, u.dispatch_id, Some(u.executor), "unconfirmed session drop");
         }
-        self.close_turn_cancelled();
     }
 }
 

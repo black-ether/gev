@@ -119,7 +119,10 @@ impl EmbeddedOwner {
         mut emit: impl FnMut(crate::session_driver::Event) -> bool,
         mut observe: impl FnMut(crate::session_driver::Boundary),
     ) -> Result<(), &'static str> {
-        if self.retiring || generation != self.generation || !self.reusable() {
+        // Only resuming/replacing a retired owner uses the independent A
+        // fence. Ordinary sends retain B1's backend reserve/refusal path.
+        if self.retiring || generation != self.generation || self.driver.active_turn()
+            || self.driver.hold().is_some() || self.driver.retirement_pending() {
             return Err("embedded session unavailable");
         }
         let retiring = std::cell::Cell::from_mut(&mut self.retiring);

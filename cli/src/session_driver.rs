@@ -270,14 +270,13 @@ impl Driver {
             debug_assert!(after == before || after == before + 1);
             let started = after != before;
             let completed = streaming && (started || !self.session.streaming());
+            let boundary = (completed || started).then(|| Boundary {
+                ended: completed.then(|| self.session.last_request()).flatten(),
+                started: started.then(|| self.session.current_request()).flatten(),
+                dispatch: self.session.live_dispatch(),
+            });
             let interrupted = self.active_turn() && cancelled();
-            if completed || started {
-                observe(Boundary {
-                    ended: completed.then(|| self.session.last_request()).flatten(),
-                    started: started.then(|| self.session.current_request()).flatten(),
-                    dispatch: self.session.live_dispatch(),
-                });
-            }
+            if let Some(boundary) = boundary { observe(boundary); }
             // The sole mutable poll may have installed a worker or committed
             // a redispatch while the host was interrupted. Retire that work
             // before engine delivery or another poll (but never edit a closed turn).

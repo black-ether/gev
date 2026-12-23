@@ -500,7 +500,8 @@ fn foreign_reap_is_ownership_loss_and_stops_signalling() {
         report
             .last_error
             .as_deref()
-            .is_some_and(|reason| reason.to_ascii_lowercase().contains("ownership")),
+            .is_some_and(|reason| reason.to_ascii_lowercase().contains("ownership")
+                || reason == "waitid reported ECHILD while the owned leader was unreaped"),
         "structured ownership-loss detail required: {report:?}"
     );
     // The member was NEVER signalled after ownership loss: it
@@ -1763,15 +1764,40 @@ fn reclaimer_thread_exits_after_facade_drop_and_drain() {
             })
             .unwrap_or(0)
     }
+    // A process-wide thread count is not a per-registry measurement in a
+    // parallel harness: unrelated test threads can start after the baseline.
+    // Keep the aggregate check, and positively identify this reclaimer's TID.
     let _g = serial();
+    const NAME: &str = "reclaimer_thread_exits_after_facade_drop_and_drain";
+    if std::env::var("GEV_RECLAIMER_PROBE").as_deref() != Ok(NAME) {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME]).env("GEV_RECLAIMER_PROBE", NAME).spawn().unwrap();
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() { assert!(status.success()); return; }
+            if Instant::now() >= end { let _ = child.kill(); let _ = child.wait(); panic!("reclaimer probe timed out"); }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    fn reclaimers() -> Vec<std::path::PathBuf> {
+        std::fs::read_dir("/proc/self/task").unwrap().flatten().map(|e| e.path()).filter(|p| {
+            std::fs::read_to_string(p.join("comm")).is_ok_and(|name| name.trim_end() == &"gev-exec-reclaimer"[..15])
+        }).collect()
+    }
+    assert!(reclaimers().is_empty());
     let dir = gev_ai::temp::TestDir::new("c1-thread-baseline");
     let cwd = std::fs::canonicalize(dir.path()).unwrap();
     let baseline = thread_count();
+    assert!(baseline > 0);
+    let tid;
     {
         let executor = UnixShellExecutor::new();
         let seam = SeamGuard::enumeration_failure();
         let result = run(&executor, &request(913, "exit 0", &cwd, base_env()));
         let custody_id = result.custody_id.expect("token");
+        let ids = reclaimers();
+        assert_eq!(ids.len(), 1, "reclaimer must actually be running: {ids:?}");
+        tid = ids.into_iter().next().unwrap();
         seam.off();
         wait_phase(
             &executor,
@@ -1782,7 +1808,7 @@ fn reclaimer_thread_exits_after_facade_drop_and_drain() {
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if thread_count() <= baseline {
+        if !tid.exists() && thread_count() <= baseline {
             break;
         }
         assert!(

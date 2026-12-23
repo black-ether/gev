@@ -1500,6 +1500,38 @@ fn b2_waiter_launch_refuses_before_execution_and_has_no_hold() {
 }
 
 #[test]
+fn b2_id_cancel_before_or_after_exit_and_expiry_preserves_the_winner() {
+    for before in [true, false] {
+        for timeout in [true, false] {
+            let tmp = TempDir::new("b2-id-race");
+            let stub = start_stub(vec![reply_one(&shell_json("echo x", None, None)), reply_one("final")]);
+            let cfg = config(&tmp, &stub.base_url, false, true);
+            let mock = Arc::new(MockExecutor::new());
+            mock.script_outcome(if timeout { ExecOutcome::TimedOut } else { ExecOutcome::Exited(3) });
+            let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(mock.clone()));
+            let entry = gate_worker(&mut session);
+            let (sent, queued) = std::sync::mpsc::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            session.gate_worker_return(sent, gate);
+            assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+            let (_, id, view) = wait_dispatch(&mut session, &EmptyDoc);
+            if before { assert!(session.cancel_execution(id)); }
+            entry.send(()).unwrap();
+            queued.recv_timeout(Duration::from_secs(5)).unwrap();
+            if !before { assert!(session.cancel_execution(id)); }
+            release.send(()).unwrap();
+            let batch = wait_turn_end(&mut session, &EmptyDoc);
+            let expected = if before { "cancelled" } else if timeout { "timed_out" } else { "exited" };
+            assert_eq!(batch.iter().filter(|o| matches!(o, Outcome::ExecutionCompleted { execution_id, result } if *execution_id == id && result.outcome == expected)).count(), 1);
+            assert_eq!(mock.calls(), usize::from(!before));
+            assert!(!session.cancel_execution(id));
+            assert_eq!(session.last_request().unwrap().origin.turn, view.origin.turn);
+            assert_eq!(session.request_ordinal(), 2);
+        }
+    }
+}
+
+#[test]
 fn b2_queued_result_does_not_join_in_poll_and_has_one_retirement_owner() {
     use gev_ai::session::HoldStage;
     for logging in [false, true] {
