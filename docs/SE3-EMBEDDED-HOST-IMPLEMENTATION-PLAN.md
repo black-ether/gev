@@ -534,6 +534,33 @@ service, Gevh importer, new provider wire format or general migration of other h
 
 ## C · Embedded ask only
 
+## Forward compatibility — Live CLI progress
+
+SE3 must preserve the ability to implement a live CLI progress renderer after shell execution integration is complete.
+
+The CLI must be able to observe session activity incrementally while an agent turn is running, rather than receiving only the completed turn result.
+
+Preserve or expose existing event boundaries for:
+
+- Turn start and completion.
+- Model request and response.
+- Tool invocation and completion.
+- Shell command identity, result, exit status and duration.
+- Provider-reported token usage.
+- Steering within an existing turn.
+
+Event observation must not depend on session logging being enabled.
+
+Preserve consistent event semantics across embedded and daemon execution. Do not introduce a separate agent loop for CLI presentation.
+
+Keep execution and presentation independent. The session engine must not own terminal formatting, progress phrases, Git inspection or file-read summaries.
+
+Do not implement the progress renderer, Git modification detection or command summarization as part of SE3.
+
+Inspect existing event and transport capabilities before introducing new interfaces. Avoid speculative abstractions or unnecessary protocol changes.
+
+Report any SE3 design decision that would prevent incremental observation or require substantial execution-engine changes to support it later.
+
 ### C1. Establish reachable launch boundaries before attachment
 
 Use [H-E2's reachability
