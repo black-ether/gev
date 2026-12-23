@@ -3931,6 +3931,16 @@ fn se3_a_embedded_owner_is_the_only_platform_executor_construction_site() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(super) fn with_retirement_provider(check: impl FnOnce(gev_ai::client::AiConfig, Option<Store>, &gev_ai::ailog::TargetInfo)) {
+    const SHELL: &str = "<:SHELL_Start:>\n{\"command\":\"echo fixture\"}\n<:SHELL_End:>";
+    let stub = start_flow_replies(true, vec![SHELL, SHELL]);
+    let (home, _) = se1_f_profile_home("embedded-retirement", &stub, "provider = \"Flow Alpha\"\n[capabilities]\nshell = true\n");
+    let (cfg, store, _) = prepare(&mut ScriptedPrompt::new(), &home.ai(), Some(&home.state()), &Selection::NONE).unwrap();
+    check(cfg, store, &Turn::bare("question").target);
+    assert_eq!(stub.dropped.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 #[test]
 fn driver_observes_shell_and_redispatch_before_forwarding_the_batch() {
     use crate::session_driver::{Driver, Event, LogSetting, Output};

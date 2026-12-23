@@ -1738,24 +1738,12 @@ impl Session {
         }
     }
 
-    /// Cancel the in-flight request: the panel's old
-    /// `ai_cancel` engine half, in its original order.
-    /// The research log's `request_end` is claimed
-    /// from here, with the partial response taken from
-    /// the stream accumulators (the worker, still
-    /// blocked on the stream, would otherwise claim it
-    /// later and less completely; the logger's claim
-    /// set makes this exactly-once either way), and
-    /// the turn closes as cancelled. The request is
-    /// then stopped — its flag set, its receiver
-    /// dropped, so nothing it sends afterwards can
-    /// reach a later request or conversation — and
-    /// the history rules apply: a partial answer is
-    /// kept as the assistant's message; with no answer
-    /// text, the pending user message leaves history
-    /// instead, so the wire record stays well-formed.
-    /// The request's accumulation is consumed by the
-    /// claim and the history push, and cleared.
+    /// Retire active work once. Signal the provider and invalidate its
+    /// receiver before snapshotting partial facts or touching the logger.
+    /// The logger's claim set arbitrates with a worker that ends concurrently.
+    /// Keep a partial assistant answer; otherwise remove the pending user
+    /// message of a live request, never a previous shell observation just
+    /// because an already-ended turn received another cancellation.
     pub fn cancel(&mut self) -> CancelReport {
         let in_flight = self.disconnect_provider(RequestEndKind::Cancelled);
         if !in_flight && self.active_turn.is_none() && self.exec_handle.is_none() {
@@ -2452,8 +2440,8 @@ impl Session {
     /// Returns `None` when no custody is held.
     pub fn abandon_custody(&mut self) -> Option<CustodyReport> {
         if let Some((executor, custody_id)) = self.exec_custody.clone() {
-            self.held_token_report(&executor, custody_id)?;
-            let report = executor.abandon_custody(custody_id).filter(|r| self.hold_key.as_ref().is_some_and(|k| r.dispatch_id == k.2 && r.custody_id == custody_id));
+            let held = self.held_token_report(&executor, custody_id)?;
+            let report = exec::abandon_matching(&executor, &held);
             match &report {
                 Some(r) if r.phase.releases_barrier() => {
                     executor.acknowledge_custody(custody_id);
@@ -2470,22 +2458,15 @@ impl Session {
         }
         if let Some(unconfirmed) = self.exec_unconfirmed.clone() {
             if let Some(report) = unconfirmed.recover() {
-                let result = unconfirmed.executor.abandon_custody(report.custody_id);
-                match &result {
-                    Some(r) if r.phase.releases_barrier() => {
-                        unconfirmed.executor.acknowledge_custody(report.custody_id);
-                        self.exec_unconfirmed = None;
-                    }
-                    Some(_) => {
-                        self.exec_unconfirmed = None;
-                        self.token_backed = true;
-                        self.exec_custody =
-                            Some((unconfirmed.executor.clone(), report.custody_id));
-                    }
-                    None => {
-                        // Keep the fail-closed unconfirmed barrier when
-                        // the executor could not record abandonment.
-                    }
+                // Once known, the token stays known even if the callback
+                // returns no row or an unrelated releasing row.
+                self.exec_unconfirmed = None;
+                self.token_backed = true;
+                self.exec_custody = Some((unconfirmed.executor.clone(), report.custody_id));
+                let result = exec::abandon_matching(&unconfirmed.executor, &report);
+                if result.as_ref().is_some_and(|r| r.phase.releases_barrier()) {
+                    unconfirmed.executor.acknowledge_custody(report.custody_id);
+                    self.exec_custody = None;
                 }
                 return result;
             }

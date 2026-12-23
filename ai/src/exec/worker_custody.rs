@@ -514,7 +514,16 @@ impl CustodyWatch {
         };
         drop(s);
         if let Some(row) = state.lookup(token) {
-            return state.executor.as_ref()?.abandon_custody(row.custody_id);
+            if joined {
+                lock(&state.slot).proof = Proof::Token(row.custody_id, true);
+            }
+            let executor = state.executor.as_ref()?;
+            let reply = abandon_matching(executor, &row)?;
+            if joined && reply.phase.releases_barrier() {
+                executor.acknowledge_custody(row.custody_id);
+                lock(&state.slot).proof = Proof::Settled;
+            }
+            return Some(reply);
         }
         if !joined || token.is_some() {
             return None;

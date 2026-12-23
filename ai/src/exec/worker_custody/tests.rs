@@ -131,7 +131,10 @@ impl ShellExecutor for Registry {
         self.acks.fetch_add(1, Ordering::SeqCst);
     }
     fn abandon_custody(&self, _: CustodyId) -> Option<CustodyReport> {
-        unreachable!()
+        let mut wrong = lock(&self.row).clone()?;
+        wrong.dispatch_id = DispatchId::mint();
+        wrong.phase = CustodyPhase::Abandoned;
+        Some(wrong)
     }
     fn shutdown(&self, _: Duration) -> ShutdownOutcome {
         unreachable!()
@@ -196,6 +199,12 @@ fn one_recovery_pass_on_orphan_and_late_token_on_surviving_watch() {
             *lock(&registry.row) = Some(row.clone());
             assert!(watch.outstanding());
             assert_eq!(watch.status(), (true, Some(row.custody_id)));
+            assert!(
+                watch.abandon_custody().is_none(),
+                "mismatched abandonment is not evidence"
+            );
+            assert!(watch.outstanding());
+            assert_eq!(registry.acks.load(Ordering::SeqCst), 0);
             row.phase = CustodyPhase::Reclaimed;
             row.dispatch_id = DispatchId::mint();
             *lock(&registry.row) = Some(row.clone());

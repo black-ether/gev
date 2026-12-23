@@ -121,8 +121,12 @@ impl EmbeddedOwner {
     ) -> Result<(), &'static str> {
         // Only resuming/replacing a retired owner uses the independent A
         // fence. Ordinary sends retain B1's backend reserve/refusal path.
-        if self.retiring || generation != self.generation || self.driver.active_turn()
-            || self.driver.hold().is_some() || self.driver.retirement_pending() {
+        if self.retiring
+            || generation != self.generation
+            || self.driver.active_turn()
+            || self.driver.hold().is_some()
+            || self.driver.retirement_pending()
+        {
             return Err("embedded session unavailable");
         }
         let retiring = std::cell::Cell::from_mut(&mut self.retiring);
@@ -199,12 +203,104 @@ impl EmbeddedOwner {
     }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use gev_ai::client::AiConfig;
     use gev_ai::context::HostPromptKind;
 
+    #[test]
+    fn replacement_waits_for_worker_before_reserve_and_reuses_only_same_executor() {
+        use crate::session_driver::{Event, LogSetting};
+        use gev_ai::session::{AnswerDisposition, HoldStage, Outcome};
+        use std::time::{Duration, Instant};
+        crate::tests::with_retirement_provider(|cfg, store, target| {
+            let scope = gev_ai::exec::ExecScope::new(
+                std::env::current_dir().unwrap(),
+                gev_ai::exec::ResolvedShell {
+                    dialect: gev_ai::exec::ExecDialect::Bash,
+                    executable: std::env::current_exe().unwrap(),
+                },
+                vec![],
+            );
+            let driver = Driver::new(cfg.clone(), store.clone(), "", HostPromptKind::Cli);
+            let mut owner = EmbeddedOwner::new(driver).unwrap();
+            owner.driver.attach_exec_scope(scope.clone()).unwrap();
+            let pinned = Arc::downgrade(&owner.executor);
+            let mut previous: Option<gev_ai::session::ExecutionHold> = None;
+            for round in 0..2 {
+                let (release, gate) = std::sync::mpsc::channel();
+                owner.driver.gate_next_worker(gate);
+                let epoch = owner.generation;
+                owner
+                    .drive(
+                        epoch,
+                        "question",
+                        "question".into(),
+                        target,
+                        &crate::document::EmptyDoc,
+                        &LogSetting::Off,
+                        || false,
+                        |event| {
+                            !matches!(
+                                event,
+                                Event::Engine(Outcome::AnswerCompleted {
+                                    disposition: AnswerDisposition::DiscardedShell,
+                                    ..
+                                })
+                            )
+                        },
+                        |_| {},
+                    )
+                    .unwrap();
+                assert!(owner.retiring && owner.generation != epoch);
+                assert!(!owner.driver.active_turn());
+                let hold = owner.driver.hold().unwrap();
+                assert_eq!(hold.stage, HoldStage::Transferring);
+                assert_eq!(owner.pending_deposit_authorities(), Ok(0));
+                assert!(owner.resources().is_empty());
+                assert!(!owner.resume());
+                assert!(owner
+                    .replace(cfg.clone(), store.clone(), "", scope.clone())
+                    .is_err());
+                assert!(owner
+                    .drive(
+                        epoch,
+                        "stale",
+                        "stale".into(),
+                        target,
+                        &crate::document::EmptyDoc,
+                        &LogSetting::Off,
+                        || false,
+                        |_| panic!("retired generation delivered"),
+                        |_| panic!("retired observation")
+                    )
+                    .is_err());
+                if let Some(old) = previous.take() {
+                    assert_eq!(old.execution_id, hold.execution_id);
+                    assert_ne!(old.dispatch_id, hold.dispatch_id);
+                    assert_ne!(old.origin.session_id, hold.origin.session_id);
+                }
+                previous = Some(hold);
+                release.send(()).unwrap();
+                let end = Instant::now() + Duration::from_secs(5);
+                while owner.driver.hold().is_some() {
+                    assert!(Instant::now() < end);
+                    std::thread::yield_now();
+                }
+                assert_eq!(owner.driver.terminal().unwrap().outcome, "cancelled");
+                if round == 0 {
+                    owner
+                        .replace(cfg.clone(), store.clone(), "", scope.clone())
+                        .unwrap();
+                }
+                assert!(Arc::ptr_eq(&owner.executor, &pinned.upgrade().unwrap()));
+            }
+        });
+    }
+
+    #[cfg(unix)]
     #[test]
     fn embedded_owner_binds_views_are_clean_on_idle_driver() {
         let driver = Driver::new(AiConfig::default(), None, "", HostPromptKind::Cli);

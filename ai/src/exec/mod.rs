@@ -1522,6 +1522,14 @@ pub(crate) fn recover_dispatch_custody(
     })
 }
 
+/// Never acknowledge or release a dispatch based on another row returned by
+/// a replaceable executor's abandonment callback.
+pub(crate) fn abandon_matching(executor: &Arc<dyn ShellExecutor>, row: &CustodyReport) -> Option<CustodyReport> {
+    executor.abandon_custody(row.custody_id).filter(|r| {
+        (r.dispatch_id, r.execution_id, r.custody_id) == (row.dispatch_id, row.execution_id, row.custody_id)
+    })
+}
+
 mod worker_custody;
 pub use worker_custody::{custody_failures, custody_failure, spawn_custody_joiner, CustodyFailure, CustodyWatch, RetirementSummary};
 pub(crate) use worker_custody::{executor_failed, join_result, retain_unconfirmed, PollObligation, WaiterTicket};

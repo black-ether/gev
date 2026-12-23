@@ -316,6 +316,11 @@ impl Driver {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn gate_next_worker(&mut self, gate: std::sync::mpsc::Receiver<()>) {
+        self.session.gate_next_worker(gate);
+    }
+
     pub(crate) fn wait_for_worker(&mut self) {
         self.session.wait_for_request_worker();
     }
