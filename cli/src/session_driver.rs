@@ -270,6 +270,7 @@ impl Driver {
             debug_assert!(after == before || after == before + 1);
             let started = after != before;
             let completed = streaming && (started || !self.session.streaming());
+            let interrupted = self.active_turn() && cancelled();
             if completed || started {
                 observe(Boundary {
                     ended: completed.then(|| self.session.last_request()).flatten(),
@@ -280,7 +281,7 @@ impl Driver {
             // The sole mutable poll may have installed a worker or committed
             // a redispatch while the host was interrupted. Retire that work
             // before engine delivery or another poll (but never edit a closed turn).
-            if self.active_turn() && cancelled() {
+            if interrupted {
                 self.cancel_observed(&mut observe);
                 emit(Event::Cancelled);
                 return;
@@ -332,8 +333,11 @@ impl Driver {
     pub(crate) fn hold(&mut self) -> Option<gev_ai::session::ExecutionHold> { self.session.execution_hold() }
     pub(crate) fn retirement_pending(&self) -> bool { self.session.executor_retirement_pending() }
     pub(crate) fn cancel_execution(&mut self, id: gev_ai::exec::ExecutionId) -> bool { self.session.cancel_execution(id) }
+    #[allow(dead_code)] // private lifecycle projection; no production attachment
     pub(crate) fn terminal(&self) -> Option<gev_ai::exec::RetirementSummary> { self.session.retirement_summary() }
+    #[allow(dead_code)]
     pub(crate) fn reports(&self) -> Vec<gev_ai::exec::CustodyReport> { self.session.outstanding_custody() }
+    #[allow(dead_code)]
     pub(crate) fn shutdown(&self, budget: Duration) -> Option<gev_ai::exec::ShutdownOutcome> { self.session.shutdown_executor(budget) }
 
     /// Minimal forwarding used only by the private embedded owner; production

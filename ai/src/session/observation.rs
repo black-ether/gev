@@ -106,7 +106,13 @@ impl DispatchDescription {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HoldStage { Live, ResultPending, Transferring, Held, Unconfirmed }
+pub enum HoldStage {
+    Live,
+    ResultPending,
+    Transferring,
+    Held,
+    Unconfirmed,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionHold {
@@ -121,8 +127,15 @@ impl Session {
     pub fn execution_hold(&mut self) -> Option<ExecutionHold> {
         self.refresh_custody_hold();
         let (origin, execution_id, dispatch_id) = self.hold_key.as_ref()?;
-        let (stage, token) = if let Some(handle) = &self.exec_handle {
-            (if handle.worker.is_finished() { HoldStage::ResultPending } else { HoldStage::Live }, None)
+        let (stage, token) = if let Some(LiveWorker { handle, .. }) = &self.exec_handle {
+            (
+                if handle.worker.is_finished() {
+                    HoldStage::ResultPending
+                } else {
+                    HoldStage::Live
+                },
+                None,
+            )
         } else if let Some(watch) = &self.custody {
             match watch.status() {
                 (false, _) => (HoldStage::Transferring, None),
@@ -133,12 +146,23 @@ impl Session {
             (HoldStage::Held, Some(*id))
         } else if self.exec_unconfirmed.is_some() || exec::custody_failure(*dispatch_id).is_some() {
             (HoldStage::Unconfirmed, None)
-        } else { return None; };
-        Some(ExecutionHold { origin: origin.clone(), execution_id: *execution_id, dispatch_id: *dispatch_id, stage, token })
+        } else {
+            return None;
+        };
+        Some(ExecutionHold {
+            origin: origin.clone(),
+            execution_id: *execution_id,
+            dispatch_id: *dispatch_id,
+            stage,
+            token,
+        })
     }
 
     pub fn retirement_summary(&self) -> Option<exec::RetirementSummary> {
-        self.custody.as_ref().and_then(CustodyWatch::summary).or_else(|| self.terminal.clone())
+        self.custody
+            .as_ref()
+            .and_then(CustodyWatch::summary)
+            .or_else(|| self.terminal.clone())
     }
 
     /// Also covers last-holder failures from a different Session attached to

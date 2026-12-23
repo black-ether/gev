@@ -618,6 +618,16 @@ archived acceptance records remain the evidence.
   requests directly when the host supplies an executor and scope.
   Session exposes read-only request and dispatch observations without
   a per-command decision API.
+- **Retirement.** Session prearms a one-shot custody waiter before starting
+  a shell worker. Normal polling takes only a finished worker; reset, cancel
+  and Drop signal and transfer the same pinned handle instead. The waiter
+  joins once, publishes a content-free terminal summary, and exits after one
+  registry recovery pass. Later refresh is caller-driven. A last-observer
+  transfer is indexed weakly until publication; irrecoverable handoff or
+  otherwise unowned, unconfirmed evidence is held for process lifetime. The
+  private embedded owner fences reuse on both Session retirement and the
+  independent authority/resource views. None of this attaches a production
+  executor or performs per-Session executor shutdown.
 - **Shared custody model.** Platform backends supervise under the one
   custody model in `ai/src/exec/custody.rs`. Capacity is reserved
   before native acquisition, and one ownership charge follows each

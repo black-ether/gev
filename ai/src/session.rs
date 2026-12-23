@@ -599,6 +599,13 @@ impl ExecutionSink for MailboxSink {
     }
 }
 
+/// Installed atomically. The ticket never travels inside the worker handle.
+struct LiveWorker {
+    handle: ExecHandle,
+    ticket: exec::WaiterTicket,
+    rx: Receiver<ExecResult>,
+}
+
 struct ExecProgress {
     executor: Arc<dyn ShellExecutor>,
     dispatch_id: DispatchId,
@@ -612,6 +619,12 @@ struct UnconfirmedCustody {
     dispatch_id: DispatchId,
     execution_id: ExecutionId,
     started: Instant,
+}
+
+impl UnconfirmedCustody {
+    fn recover(&self) -> Option<CustodyReport> {
+        exec::recover_dispatch_custody(&self.executor, self.execution_id, self.dispatch_id)
+    }
 }
 
 /// One AI conversation's engine-owned state. Exactly
@@ -780,8 +793,9 @@ pub struct Session {
     #[cfg(feature = "test-support")]
     return_gate: Option<(mpsc::Sender<()>, Receiver<()>)>,
     /// The live execution owned by Session (A9).
-    exec_handle: Option<ExecHandle>,
-    waiter: Option<exec::WaiterTicket>,
+    #[cfg(test)]
+    waiter_exit: Option<mpsc::Sender<()>>,
+    exec_handle: Option<LiveWorker>,
     hold_key: Option<(RequestOrigin, ExecutionId, DispatchId)>,
     terminal: Option<exec::RetirementSummary>,
     /// Completion barrier for an execution transferred to custody
@@ -801,10 +815,6 @@ pub struct Session {
     /// the result delivered.
     exec_custody: Option<(Arc<dyn ShellExecutor>, CustodyId)>,
     token_backed: bool,
-    /// The pinned executor of the live execution (SE2a.3):
-    /// custody queries and progress pulls for the in-flight
-    /// dispatch go through it, never through a later attachment.
-    live_executor: Option<Arc<dyn ShellExecutor>>,
     /// Progress forwarding source for the live execution
     /// (SE2a.3-C1): executor, dispatch identity, bounded session
     /// mailbox (populated by the MailboxSink handed to every
@@ -817,8 +827,6 @@ pub struct Session {
     /// or recoverable per-dispatch report (SE2a.3-C1). Keeps the
     /// barrier fail-closed instead of silently releasing it.
     exec_unconfirmed: Option<UnconfirmedCustody>,
-    /// Terminal result channel from the live worker.
-    exec_result_rx: Option<Receiver<ExecResult>>,
     /// Observation context (dialect + effective cwd) for the
     /// live execution; taken when its result is processed.
     exec_observation: Option<(ExecDialect, PathBuf)>,
@@ -900,17 +908,16 @@ impl Session {
             fail_waiter: false,
             #[cfg(feature = "test-support")]
             return_gate: None,
+            #[cfg(test)]
+            waiter_exit: None,
             exec_handle: None,
-            waiter: None,
             hold_key: None,
             terminal: None,
             custody: None,
             exec_custody: None,
             token_backed: false,
             exec_unconfirmed: None,
-            live_executor: None,
             exec_progress: None,
-            exec_result_rx: None,
             exec_observation: None,
             shell_exec_seq: 0,
             turn_request_seq: 0,
@@ -1124,7 +1131,7 @@ impl Session {
     /// B13; decision 1).
     fn execution_attachment_refusal(&self) -> Option<LoggerAttachRefusal> {
         if self.executor_retirement_pending() { return Some(LoggerAttachRefusal::CustodyOutstanding); }
-        if self.exec_handle.is_some() || self.exec_result_rx.is_some() {
+        if self.exec_handle.is_some() {
             return Some(LoggerAttachRefusal::ExecutionActive);
         }
         if self.exec_custody.is_some()
@@ -1153,6 +1160,7 @@ impl Session {
         if let Some(refusal) = self.execution_attachment_refusal() {
             return Err(refusal);
         }
+        if exec::executor_failed(&exec) { return Err(LoggerAttachRefusal::CustodyOutstanding); }
         self.executor = Some(exec);
         Ok(())
     }
@@ -1429,9 +1437,7 @@ impl Session {
             }
         }
         if let Some(unconfirmed) = &self.exec_unconfirmed {
-            if let Some(report) =
-                exec::recover_dispatch_custody(&unconfirmed.executor, unconfirmed.dispatch_id)
-            {
+            if let Some(report) = unconfirmed.recover() {
                 let executor = unconfirmed.executor.clone();
                 if report.phase.releases_barrier() {
                     executor.acknowledge_custody(report.custody_id);
@@ -1468,7 +1474,7 @@ impl Session {
         if let Some(unconfirmed) = &self.exec_unconfirmed {
             return Some(unconfirmed.executor.clone());
         }
-        if let Some(executor) = &self.live_executor {
+        if let Some(executor) = self.exec_handle.as_ref().and_then(|w| w.handle.executor.as_ref()) {
             return Some(executor.clone());
         }
         if let Some(executor) = self.custody.as_ref().and_then(CustodyWatch::executor) {
@@ -1504,7 +1510,6 @@ impl Session {
     fn execution_active(&self) -> bool {
         self.executor.as_ref().is_some_and(exec::executor_failed)
             || self.exec_handle.is_some()
-            || self.exec_result_rx.is_some()
             || self.exec_custody.is_some()
             || self.exec_unconfirmed.is_some()
             || self
@@ -1805,6 +1810,15 @@ impl Session {
 
     // ---- Shell execution lifecycle (SE1) ----------------
 
+    #[cfg(test)]
+    pub(crate) fn with_test_worker(handle: ExecHandle, ticket: exec::WaiterTicket) -> Session {
+        let mut session = Session::new();
+        session.executor = handle.executor.clone();
+        session.hold_key = Some((session.request_origin(), handle.execution_id, handle.dispatch_id));
+        session.exec_handle = Some(LiveWorker { handle, ticket, rx: mpsc::channel().1 });
+        session
+    }
+
     fn next_execution_id(&mut self) -> ExecutionId {
         self.shell_exec_seq += 1;
         ExecutionId(self.shell_exec_seq)
@@ -1975,16 +1989,11 @@ impl Session {
     /// outstanding execution (refusing new turns) until cleanup and
     /// joining complete; a contract violation keeps the barrier held.
     fn transfer_execution_to_custody(&mut self) {
-        if let Some(handle) = self.exec_handle.take() {
+        if let Some(LiveWorker { handle, ticket, rx }) = self.exec_handle.take() {
             handle.control.cancel();
-            let rx = self.exec_result_rx.take();
-            let ticket = self.waiter.take().expect("published worker has an armed waiter");
-            self.custody = Some(ticket.offer(handle, rx));
+            self.custody = Some(ticket.offer(handle, Some(rx)));
             self.exec_progress = None;
             self.exec_observation = None;
-            // The joiner/watch now owns the pinned executor; do not
-            // leave a stale live_executor on the Session after transfer.
-            self.live_executor = None;
         }
     }
 
@@ -2222,7 +2231,7 @@ impl Session {
         if std::mem::take(&mut self.fail_waiter) { return Err("could not start shell custody waiter"); }
         #[cfg(feature = "test-support")]
         let return_gate = self.return_gate.take();
-        let ticket = exec::WaiterTicket::arm(id, dispatch_id, pinned_executor.clone())
+        let ticket = exec::WaiterTicket::arm(id, dispatch_id, pinned_executor.clone(), #[cfg(test)] self.waiter_exit.take())
             .map_err(|_| "could not start shell custody waiter")?;
         #[cfg(feature = "test-support")]
         if std::mem::take(&mut self.fail_spawn) {
@@ -2305,15 +2314,7 @@ impl Session {
         let worker = std::thread::Builder::new()
             .spawn(run)
             .map_err(|_| SPAWN_FAILURE)?;
-        self.hold_key = Some((description.origin.clone(), id, dispatch_id));
-        self.terminal = None;
-        self.waiter = Some(ticket);
-        self.live_description = Some((collection_revision, description));
-        self.live_executor = Some(pinned_executor.clone());
-        self.exec_progress = Some(progress);
-        self.exec_observation = Some(observation);
-        self.exec_handle = Some(
-            ExecHandle::new(
+        let handle = ExecHandle::new(
                 worker,
                 control,
                 id,
@@ -2324,15 +2325,19 @@ impl Session {
             )
             .with_redaction_revision(collection_revision)
             .with_executor(pinned_executor)
-            .with_dispatch_id(dispatch_id),
-        );
-        self.exec_result_rx = Some(rx);
+            .with_dispatch_id(dispatch_id);
+        self.exec_handle = Some(LiveWorker { handle, ticket, rx });
+        self.hold_key = Some((description.origin.clone(), id, dispatch_id));
+        self.terminal = None;
+        self.live_description = Some((collection_revision, description));
+        self.exec_progress = Some(progress);
+        self.exec_observation = Some(observation);
         Ok(())
     }
 
     /// Signal only the matching live execution. Stale IDs are inert.
     pub fn cancel_execution(&mut self, id: ExecutionId) -> bool {
-        if let Some(handle) = &self.exec_handle {
+        if let Some(LiveWorker { handle, .. }) = &self.exec_handle {
             if handle.execution_id == id {
                 handle.control.cancel();
                 return true;
@@ -2350,9 +2355,7 @@ impl Session {
             return self.held_token_report(executor, *custody_id);
         }
         if let Some(unconfirmed) = &self.exec_unconfirmed {
-            if let Some(report) =
-                exec::recover_dispatch_custody(&unconfirmed.executor, unconfirmed.dispatch_id)
-            {
+            if let Some(report) = unconfirmed.recover() {
                 return Some(report);
             }
             return Some(Self::unconfirmed_pending_report(unconfirmed));
@@ -2377,9 +2380,7 @@ impl Session {
             }
         };
         if let Some(unconfirmed) = &self.exec_unconfirmed {
-            if let Some(report) =
-                exec::recover_dispatch_custody(&unconfirmed.executor, unconfirmed.dispatch_id)
-            {
+            if let Some(report) = unconfirmed.recover() {
                 if !report.phase.releases_barrier() {
                     push_unique(&mut reports, report);
                 }
@@ -2464,10 +2465,7 @@ impl Session {
             return report;
         }
         if let Some(unconfirmed) = self.exec_unconfirmed.clone() {
-            if let Some(report) = exec::recover_dispatch_custody(
-                &unconfirmed.executor,
-                unconfirmed.dispatch_id,
-            ) {
+            if let Some(report) = unconfirmed.recover() {
                 let result = unconfirmed.executor.abandon_custody(report.custody_id);
                 match &result {
                     Some(r) if r.phase.releases_barrier() => {
@@ -2589,15 +2587,16 @@ impl Session {
 
     /// Process the live execution's terminal result once, non-blocking.
     fn poll_execution_result(&mut self, outcomes: &mut Vec<Outcome>) {
-        if !self.exec_handle.as_ref().is_some_and(|h| h.worker.is_finished()) {
+        if !self.exec_handle.as_ref().is_some_and(|w| w.handle.worker.is_finished()) {
             return;
         }
+        let LiveWorker { handle, ticket, rx } = self.exec_handle.take().unwrap();
         let ExecHandle { worker, execution_id: exec_id, logger, turn_id, timeout_clamped,
             output_limits: limits, redaction_revision: collection_revision, executor: result_executor,
-            dispatch_id, .. } = self.exec_handle.take().unwrap();
+            dispatch_id, .. } = handle;
         let _obligation = exec::PollObligation(exec_id, dispatch_id, result_executor.clone());
-        drop(self.waiter.take()); // disconnected empty slot: poll alone owns the join
-        let mut result = exec::join_result(worker, exec_id, self.exec_result_rx.take());
+        drop(ticket); // disconnected empty slot: poll alone owns the join
+        let mut result = exec::join_result(worker, exec_id, Some(rx));
         self.live_description = None;
         // SE2a.3-C1 custody barrier: the worker has been joined and
         // the result is about to be delivered. A non-Complete result
@@ -2608,11 +2607,10 @@ impl Session {
         // barrier-releasing phase (Confirmed Reclaimed or recorded
         // Abandoned) is observed.
         self.exec_progress = None;
-        self.live_executor = None;
         if let Some(executor) = result_executor {
             if result.custody_id.is_none() {
                 if result.cleanup != CleanupStatus::Complete {
-                    if let Some(report) = exec::recover_dispatch_custody(&executor, dispatch_id) {
+                    if let Some(report) = exec::recover_dispatch_custody(&executor, exec_id, dispatch_id) {
                         result.custody_id = Some(report.custody_id);
                     } else {
                         self.exec_unconfirmed = Some(UnconfirmedCustody {
@@ -2623,7 +2621,7 @@ impl Session {
                         });
                     }
                 } else if let Some(report) =
-                    exec::recover_dispatch_custody(&executor, dispatch_id)
+                    exec::recover_dispatch_custody(&executor, exec_id, dispatch_id)
                 {
                     // The holder consumed a clean result whose terminal
                     // report was reclaimed inline; acknowledge it so
@@ -3147,7 +3145,7 @@ mod b1_guard_tests {
             session.start_execution(request, executor.clone()).unwrap();
             let mut outcomes = vec![];
             let end = Instant::now() + Duration::from_secs(12);
-            while session.exec_result_rx.is_some() {
+            while session.exec_handle.is_some() {
                 session.poll_execution_result(&mut outcomes);
                 assert!(Instant::now() < end);
                 std::thread::sleep(Duration::from_millis(5));
@@ -3202,6 +3200,42 @@ mod b1_guard_tests {
         }
     }
 
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn worker_launch_failure_and_poll_winner_disarm_their_waiter() {
+        for fail in [true, false] {
+            let mut s = Session::new();
+            let mock = Arc::new(exec::mock::MockExecutor::new());
+            let weak = Arc::downgrade(&mock);
+            let (ack, exit) = mpsc::channel();
+            s.waiter_exit = Some(ack);
+            s.fail_spawn = fail;
+            let dispatch = DispatchId::mint();
+            let req = PreparedExecRequest {
+                execution_id: ExecutionId(7), dispatch_id: dispatch, command: "echo x".into(),
+                shell: ResolvedShell { dialect: ExecDialect::Bash, executable: std::env::current_exe().unwrap() },
+                cwd: std::env::current_dir().unwrap(), env: vec![], timeout: Duration::from_secs(1), timeout_clamped: false,
+                output_limits: OutputLimits::default(), redaction: RedactionConfig::default(),
+            };
+            assert_eq!(s.start_execution(req, mock.clone()).is_err(), fail);
+            let mut outcomes = vec![];
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while s.exec_handle.is_some() {
+                s.poll_execution_result(&mut outcomes);
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            assert_eq!(mock.calls(), usize::from(!fail));
+            assert_eq!(outcomes.iter().filter(|o| matches!(o, Outcome::ExecutionCompleted { .. })).count(), usize::from(!fail));
+            exit.recv_timeout(Duration::from_secs(5)).expect("disarmed waiter exits");
+            assert!(s.execution_hold().is_none());
+            drop(s);
+            drop(mock);
+            assert!(weak.upgrade().is_none());
+            assert!(exec::custody_failure(dispatch).is_none());
+        }
+    }
+
     #[test]
     fn receiver_only_cancel_retires_once_and_drop_signals_without_joining() {
         let mut s = Session::new();
@@ -3237,8 +3271,9 @@ mod b1_guard_tests {
             None,
             0,
         );
-        session.exec_handle = Some(handle);
-        session.exec_result_rx = Some(rx);
+        let executor = Arc::new(exec::mock::MockExecutor::new());
+        let ticket = exec::WaiterTicket::arm(handle.execution_id, handle.dispatch_id, executor.clone(), None).unwrap();
+        session.exec_handle = Some(LiveWorker { handle, ticket, rx });
         let request = PreparedExecRequest {
             execution_id: ExecutionId(2),
             dispatch_id: DispatchId::mint(),
@@ -3254,8 +3289,7 @@ mod b1_guard_tests {
             output_limits: OutputLimits::default(),
             redaction: RedactionConfig::default(),
         };
-        let control = session.exec_handle.as_ref().unwrap().control.clone();
-        let executor = Arc::new(exec::mock::MockExecutor::new());
+        let control = session.exec_handle.as_ref().unwrap().handle.control.clone();
         assert!(session.start_execution(request, executor.clone()).is_err());
         assert_eq!(executor.calls(), 0);
         assert!(session.cancel_execution(ExecutionId(1)));
@@ -3264,27 +3298,20 @@ mod b1_guard_tests {
             session
                 .exec_handle
                 .as_ref()
-                .expect("live handle retained")
+                .expect("live handle retained").handle
                 .execution_id,
             ExecutionId(1)
-        );
-        assert!(
-            session.exec_result_rx.is_some(),
-            "live result receiver not overwritten"
         );
         tx.send(ExecResult::new(ExecutionId(1), ExecOutcome::Exited(0)))
             .unwrap();
         assert_eq!(
-            session
-                .exec_result_rx
-                .take()
-                .unwrap()
+            session.exec_handle.as_ref().unwrap().rx
                 .recv()
                 .unwrap()
                 .execution_id,
             ExecutionId(1)
         );
         let handle = session.exec_handle.take().expect("handle");
-        let _ = handle.worker.join();
+        let _ = handle.handle.worker.join();
     }
 }

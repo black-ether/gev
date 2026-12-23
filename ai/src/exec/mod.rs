@@ -1513,13 +1513,12 @@ fn parked_result(execution_id: ExecutionId, outcome: ExecOutcome, cleanup: Clean
 /// reclaimed by callers).
 pub(crate) fn recover_dispatch_custody(
     executor: &Arc<dyn ShellExecutor>,
+    execution_id: ExecutionId,
     dispatch_id: DispatchId,
 ) -> Option<CustodyReport> {
-    executor.custody_status_for_dispatch(dispatch_id).filter(|r| r.dispatch_id == dispatch_id).or_else(|| {
-        executor
-            .outstanding_custody()
-            .into_iter()
-            .find(|r| r.dispatch_id == dispatch_id)
+    let matches = |r: &CustodyReport| r.dispatch_id == dispatch_id && r.execution_id == execution_id;
+    executor.custody_status_for_dispatch(dispatch_id).filter(matches).or_else(|| {
+        executor.outstanding_custody().into_iter().find(matches)
     })
 }
 

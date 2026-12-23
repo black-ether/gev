@@ -209,7 +209,7 @@ impl State {
         let e = self.executor.as_ref()?;
         match token {
             Some(id) => e.custody_status(id).filter(|r| r.custody_id == id),
-            None => recover_dispatch_custody(e, self.dispatch),
+            None => recover_dispatch_custody(e, self.id, self.dispatch),
         }
         .filter(|r| r.dispatch_id == self.dispatch && r.execution_id == self.id)
     }
@@ -245,8 +245,14 @@ impl WaiterTicket {
         id: ExecutionId,
         dispatch: DispatchId,
         executor: Arc<dyn ShellExecutor>,
+        #[cfg(test)] exit: Option<mpsc::Sender<()>>,
     ) -> std::io::Result<Self> {
-        Self::launch(State::new(id, dispatch, Some(executor)))
+        let state = State::new(id, dispatch, Some(executor));
+        #[cfg(test)]
+        {
+            *lock(&state.hooks.exit) = exit;
+        }
+        Self::launch(state)
     }
     fn launch(state: Arc<State>) -> std::io::Result<Self> {
         let (wake, wait) = mpsc::channel();
@@ -261,11 +267,11 @@ impl WaiterTicket {
         handle: ExecHandle,
         result: Option<mpsc::Receiver<ExecResult>>,
     ) -> CustodyWatch {
+        let watch = CustodyWatch(Arc::new(Observer(self.state.clone())));
         let mut offer = OfferGuard {
             ticket: self,
             work: Some(Offered { handle, result }),
         };
-        let watch = CustodyWatch(Arc::new(Observer(offer.ticket.state.clone())));
         #[cfg(test)]
         offer.ticket.state.hooks.at("before publish");
         offer.publish();
@@ -276,7 +282,7 @@ impl WaiterTicket {
 }
 
 /// If the offering thread unwinds, offer the handle before the sender's
-/// destructor wakes the waiter. The last-watch destructor can run first.
+/// destructor wakes the waiter, with the returned watch still alive.
 struct OfferGuard {
     ticket: WaiterTicket,
     work: Option<Offered>,

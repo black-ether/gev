@@ -254,16 +254,15 @@ fn handoff_fault_retains_exactly_one_root_in_subprocess() {
         let dispatch = state.dispatch;
         let (entered, release) = gate(&state, stage);
         let ticket = WaiterTicket::launch(state.clone()).unwrap();
-        let handle = handle(&state);
+        let session = crate::session::Session::with_test_worker(handle(&state), ticket);
         if stage == "entry" {
             entered.recv_timeout(LIMIT).unwrap();
             release.send(false).unwrap();
             exit.recv_timeout(LIMIT).unwrap();
-            drop(ticket.offer(handle, None));
+            drop(session); // failed waiter before direct Session destruction
         } else {
-            let watch = ticket.offer(handle, None);
+            drop(session); // last observer gone while the waiter is paused
             entered.recv_timeout(LIMIT).unwrap();
-            drop(watch);
             release.send(false).unwrap();
             exit.recv_timeout(LIMIT).unwrap();
         }
@@ -276,6 +275,10 @@ fn handoff_fault_retains_exactly_one_root_in_subprocess() {
         drop(state);
         assert!(weak.upgrade().is_none());
         assert!(executor_failed(&executor.upgrade().unwrap()));
+        assert_eq!(
+            crate::session::Session::new().attach_executor(executor.upgrade().unwrap()),
+            Err(crate::session::LoggerAttachRefusal::CustodyOutstanding)
+        );
         let info = custody_failure(dispatch).unwrap();
         assert_eq!(custody_failures(), vec![info]);
         let db = lock(index());

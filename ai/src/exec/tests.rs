@@ -108,7 +108,7 @@ fn custody_watch_outstanding_is_idempotent_after_confirmed_settlement() {
     let result = mock.execute(req, ExecControl::new(), Arc::new(NullSink));
     let id = result.custody_id.expect("mock custody token");
     let executor: Arc<dyn ShellExecutor> = mock.clone();
-    let ticket = WaiterTicket::arm(ExecutionId(7), dispatch, executor.clone()).unwrap();
+    let ticket = WaiterTicket::arm(ExecutionId(7), dispatch, executor.clone(), None).unwrap();
     let handle = ExecHandle::new(std::thread::spawn(move || result), ExecControl::new(), ExecutionId(7), false, OutputLimits::default(), None, 0).with_executor(executor).with_dispatch_id(dispatch);
     let watch = ticket.offer(handle, None);
     let until = Instant::now() + Duration::from_secs(3);

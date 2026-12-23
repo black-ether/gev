@@ -1457,6 +1457,30 @@ fn se1_observation_budget_binds_before_attempt_cap() {
 }
 
 #[test]
+fn b2_retire_before_consuming_provider_done_never_dispatches() {
+    for logging in [true, false] {
+        let tmp = TempDir::new("b2-unpolled-done");
+        let (go, gate) = std::sync::mpsc::channel();
+        let stub = start_stub_gated(vec![reply_one(&shell_json("echo x", None, None))], Some(gate));
+        let cfg = config(&tmp, &stub.base_url, false, true);
+        let mock = Arc::new(MockExecutor::new());
+        let log = logging.then(|| make_logger(&tmp));
+        let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), log.clone(), Some(mock.clone()));
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        wait_until("provider entered", Duration::from_secs(5), || !lock_unpoisoned(&stub.bodies).is_empty());
+        go.send(()).unwrap();
+        session.wait_for_request_worker(); // Done is queued, not consumed by Session
+        session.cancel();
+        session.cancel();
+        assert_eq!(session.last_request().unwrap().end, Some(gev_ai::session::RequestEndKind::Cancelled));
+        assert!(session.poll(&EmptyDoc).is_empty());
+        assert!(session.history().is_empty() && session.execution_hold().is_none());
+        assert_eq!(mock.calls(), 0);
+        if let Some(log) = log { assert!(events_of(&events(&log), "execution_start").is_empty()); }
+    }
+}
+
+#[test]
 fn b2_waiter_launch_refuses_before_execution_and_has_no_hold() {
     let tmp = TempDir::new("b2-waiter-refusal");
     let stub = start_stub(vec![reply_one(&shell_json("echo x", None, None)), reply_one("answer")]);

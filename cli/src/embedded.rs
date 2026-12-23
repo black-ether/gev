@@ -35,6 +35,9 @@ impl EmbeddedOwner {
     /// Build and bind the one embedded executor for this route, then attach a
     /// clone of the same `Arc` to the driver's fresh idle Session.
     pub(crate) fn new(mut driver: Driver) -> Result<Self, String> {
+        if driver.active_turn() || driver.hold().is_some() || driver.retirement_pending() {
+            return Err("embedded owner requires an idle driver".into());
+        }
         let executor = Arc::new(PlatformExecutor::for_embedded_host()?);
         let attached: Arc<dyn ShellExecutor> = executor.clone();
         driver
@@ -114,7 +117,7 @@ impl EmbeddedOwner {
         logging: &crate::session_driver::LogSetting,
         mut cancelled: impl FnMut() -> bool,
         mut emit: impl FnMut(crate::session_driver::Event) -> bool,
-        observe: impl FnMut(crate::session_driver::Boundary),
+        mut observe: impl FnMut(crate::session_driver::Boundary),
     ) -> Result<(), &'static str> {
         if self.retiring || generation != self.generation || !self.reusable() {
             return Err("embedded session unavailable");
@@ -152,7 +155,11 @@ impl EmbeddedOwner {
                 }
                 delivered
             },
-            observe,
+            |boundary| {
+                if !retiring.get() {
+                    observe(boundary);
+                }
+            },
         );
         if self.retiring {
             self.driver.cancel();
