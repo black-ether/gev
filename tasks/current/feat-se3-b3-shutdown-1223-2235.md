@@ -43,5 +43,5 @@ Stop at the B3 completion gate.
 ## Requirements
 
 - [x] Preserve executor shutdown decisions and scoped worker failure evidence
-- [ ] Implement bounded process shutdown and deterministic lifecycle tests
+- [x] Implement bounded process shutdown and deterministic lifecycle tests
 - [ ] Verify native shutdown and regression suites at the B3 gate

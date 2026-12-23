@@ -3932,12 +3932,42 @@ fn se3_a_embedded_owner_is_the_only_platform_executor_construction_site() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub(super) fn with_retirement_provider(check: impl FnOnce(gev_ai::client::AiConfig, Option<Store>, &gev_ai::ailog::TargetInfo)) {
+fn isolated_owner_test() -> bool {
+    let current = std::thread::current();
+    let name = current.name().unwrap();
+    if std::env::var("GEV_OWNER_TEST").as_deref() == Ok(name) { return true; }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name]).env("GEV_OWNER_TEST", name).spawn().unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success());
+            return false;
+        }
+        if start.elapsed() > std::time::Duration::from_secs(20) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("owner watchdog expired");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn embedded_owner_binds_views_are_clean_on_idle_driver() {
+    if isolated_owner_test() { crate::embedded::tests::idle(); }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn replacement_waits_for_worker_before_reserve_and_reuses_only_same_executor() {
+    if !isolated_owner_test() { return; }
     const SHELL: &str = "<:SHELL_Start:>\n{\"command\":\"echo fixture\"}\n<:SHELL_End:>";
     let stub = start_flow_replies(true, vec![SHELL, SHELL]);
     let (home, _) = se1_f_profile_home("embedded-retirement", &stub, "provider = \"Flow Alpha\"\n[capabilities]\nshell = true\n");
     let (cfg, store, _) = prepare(&mut ScriptedPrompt::new(), &home.ai(), Some(&home.state()), &Selection::NONE).unwrap();
-    check(cfg, store, &Turn::bare("question").target);
+    crate::embedded::tests::replacement(cfg, store, &Turn::bare("question").target, &crate::document::EmptyDoc);
     assert_eq!(stub.dropped.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 

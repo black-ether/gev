@@ -87,6 +87,11 @@ pub struct WindowsShellExecutor {
 }
 
 impl WindowsShellExecutor {
+    #[cfg(feature = "test-support")]
+    pub fn shutdown_probe(&self) -> impl crate::exec::shutdown_probe::Probe {
+        self.registry.registry.clone()
+    }
+
     pub fn new() -> Self {
         Self {
             registry: WindowsOwnershipRegistry::new(),

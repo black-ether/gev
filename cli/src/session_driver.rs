@@ -66,6 +66,10 @@ pub(crate) struct Boundary<'a> {
 /// Session ownership is independent of the event consumer and the transport.
 pub(crate) struct Driver {
     session: Session,
+    #[cfg(test)]
+    pub(crate) timeout: Option<Duration>,
+    #[cfg(test)]
+    pub(crate) disconnect: bool,
 }
 
 impl Driver {
@@ -105,7 +109,13 @@ impl Driver {
         if let Some(store) = store {
             session.attach_store(store);
         }
-        Self { session }
+        Self {
+            session,
+            #[cfg(test)]
+            timeout: None,
+            #[cfg(test)]
+            disconnect: false,
+        }
     }
 
     /// A driver over a session the host retained from an
@@ -193,9 +203,24 @@ impl Driver {
         target: &TargetInfo,
         doc: &dyn HostDocument,
         logging: &LogSetting,
+        cancelled: impl FnMut() -> bool,
+        emit: impl FnMut(Event) -> bool,
+        observe: impl FnMut(Boundary),
+    ) {
+        self.drive_capturing(question, first_message, target, doc, logging, cancelled, emit, observe, |_, _| {});
+    }
+
+    pub(crate) fn drive_capturing(
+        &mut self,
+        question: &str,
+        first_message: String,
+        target: &TargetInfo,
+        doc: &dyn HostDocument,
+        logging: &LogSetting,
         mut cancelled: impl FnMut() -> bool,
         mut emit: impl FnMut(Event) -> bool,
         mut observe: impl FnMut(Boundary),
+        mut capture: impl FnMut(&[Outcome], &Session),
     ) {
         if cancelled() {
             // A cancellation observed before the drive
@@ -255,7 +280,12 @@ impl Driver {
             return;
         }
 
-        let deadline = Instant::now() + TURN_TIMEOUT;
+        let timeout = TURN_TIMEOUT;
+        #[cfg(test)]
+        let timeout = self.timeout.unwrap_or(timeout);
+        #[cfg(test)]
+        if self.disconnect { self.session.disconnect_fixture(); }
+        let deadline = Instant::now() + timeout;
         loop {
             if cancelled() {
                 self.cancel_observed(&mut observe);
@@ -266,6 +296,9 @@ impl Driver {
             let before = self.session.request_ordinal();
             let streaming = self.session.streaming();
             let batch = self.session.poll(doc);
+            // A completed poll may already have committed the answer. Capture
+            // that fact before any fallible observation or partial delivery.
+            capture(&batch, &self.session);
             let after = self.session.request_ordinal();
             debug_assert!(after == before || after == before + 1);
             let started = after != before;
@@ -314,6 +347,11 @@ impl Driver {
                 dispatch: None,
             });
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_session(&mut self) -> &mut Session {
+        &mut self.session
     }
 
     #[cfg(test)]

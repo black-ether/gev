@@ -2431,8 +2431,32 @@ impl Session {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn disconnect_fixture(&mut self) {
+        self.rx = Some(mpsc::channel().1);
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn attached_to(&self, expected: &Arc<dyn ShellExecutor>) -> bool {
         self.executor.as_ref().is_some_and(|e| Arc::ptr_eq(e, expected))
+    }
+
+    /// Exercise the real handoff with a failing producer and no native row.
+    #[cfg(feature = "test-support")]
+    pub fn transfer_unconfirmed_fixture(&mut self, token: Option<CustodyId>) {
+        let executor = self.executor.clone().unwrap();
+        let id = ExecutionId(17);
+        let dispatch = DispatchId::mint();
+        let ticket = exec::WaiterTicket::arm(id, dispatch, executor.clone(), #[cfg(test)] None).unwrap();
+        let worker = std::thread::spawn(move || {
+            let Some(token) = token else { panic!("injected worker failure") };
+            let mut result = ExecResult::new(id, ExecOutcome::Exited(7));
+            result.custody_id = Some(token);
+            result
+        });
+        let handle = ExecHandle::new(worker, ExecControl::new(), id, false, Default::default(), None, 1)
+            .with_dispatch_id(dispatch).with_executor(executor);
+        self.hold_key = Some((self.request_origin(), id, dispatch));
+        self.custody = Some(ticket.offer(handle, None));
     }
 
     /// SE2a.3: explicitly abandon the custody holding this

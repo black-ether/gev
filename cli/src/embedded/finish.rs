@@ -1,0 +1,243 @@
+use super::diagnostics::{Diagnostics, FlushWindow};
+use super::health::{Health, Snapshot};
+use super::*;
+
+const BUDGET: Duration = Duration::from_secs(3);
+
+pub(super) trait Clock {
+    fn elapsed(&self) -> Duration;
+    fn pause(&self, time: Duration);
+    fn remaining(&self) -> Duration {
+        BUDGET.saturating_sub(self.elapsed())
+    }
+}
+
+impl Clock for Instant {
+    fn elapsed(&self) -> Duration {
+        Instant::elapsed(self)
+    }
+    fn pause(&self, time: Duration) {
+        std::thread::sleep(time);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Turn {
+    pub answer: AnswerSink,
+    pub failed: bool,
+    pub interrupted: bool,
+    pub commands: Vec<RetirementSummary>,
+}
+
+pub(super) struct Completion {
+    pub original: i32,
+    pub answer: Option<String>,
+    pub commands: Vec<RetirementSummary>,
+    pub health: Health,
+    pub interrupted: bool,
+    pub registry: Duration,
+    pub retirement: Duration,
+    pub flush: Duration,
+    pub acknowledged: bool,
+}
+
+impl Completion {
+    /// Consume the only delivery opportunity, including on a short write
+    /// followed by failure. Neither the answer nor the original outcome
+    /// depends on whether a warning reached stderr.
+    pub fn deliver(self, mut output: impl Write) -> i32 {
+        let delivered = self.answer.is_some_and(|s| {
+            let newline = !s.ends_with('\n');
+            output.write_all(s.as_bytes()).is_ok()
+                && (!newline || output.write_all(b"\n").is_ok())
+                && output.flush().is_ok()
+        });
+        if !self.health.clean() {
+            3
+        } else if self.interrupted {
+            130
+        } else if !delivered || self.original != 0 {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+impl EmbeddedOwner {
+    fn snapshot(&mut self) -> Snapshot {
+        let mut hold = self.driver.hold();
+        // Terminal publication may race the watch's refresh and status
+        // reads. Recheck a tokenless terminal once after that publication.
+        if matches!(
+            hold.as_ref().map(|h| h.stage),
+            Some(gev_ai::session::HoldStage::Unconfirmed)
+        ) {
+            hold = self.driver.hold();
+        }
+        let reports = self.driver.reports();
+        let failures = self.failures();
+        // Read publishers before rows. A rolled-back reservation can still
+        // acquire a charged row until its final deposit authority is gone.
+        let pending = self.pending_deposit_authorities();
+        let resources = self.resources();
+        Snapshot {
+            hold,
+            reports,
+            failures,
+            pending,
+            resources,
+        }
+    }
+
+    pub(super) fn finish(
+        mut self,
+        interrupt: &AtomicBool,
+        sink: Option<Diagnostics>,
+        clock: impl Clock,
+    ) -> Completion {
+        let original = if self.turn.interrupted {
+            130
+        } else if self.turn.failed || self.turn.answer.committed().is_none() {
+            1
+        } else {
+            0
+        };
+        let mut health = Health::default();
+        // A cancellation callback can have invalidated the epoch already.
+        // Never reset history or cancel a committed answer here.
+        let retired = catch_unwind(AssertUnwindSafe(|| {
+            if self.retiring {
+                self.driver.cancel();
+            } else {
+                self.retire(false);
+            }
+        }));
+        health.uncertain = retired.is_err() || self.driver.active_turn();
+        let before = clock.elapsed();
+        let shutdown = catch_unwind(AssertUnwindSafe(|| {
+            if self.attached {
+                if let Some(outcome) = self.driver.shutdown(clock.remaining()) {
+                    return outcome;
+                }
+                // None proves no delegation, but contradicts installation.
+                health.uncertain = true;
+            }
+            self.executor.shutdown(clock.remaining())
+        }));
+        let registry = clock.elapsed().saturating_sub(before);
+        match shutdown {
+            Ok(decision) => health.record(decision),
+            Err(_) => health.uncertain = true, // delegation uncertain: never try again
+        }
+
+        loop {
+            let Ok(view) = catch_unwind(AssertUnwindSafe(|| self.snapshot())) else {
+                health.uncertain = true;
+                break;
+            };
+            let wait = clock.remaining().min(Duration::from_millis(5));
+            if !view.progressing() || wait.is_zero() {
+                health.reconcile(view);
+                break;
+            }
+            clock.pause(wait);
+        }
+        if let Some(last) = self.driver.terminal() {
+            if !self
+                .turn
+                .commands
+                .iter()
+                .any(|r| r.dispatch_id == last.dispatch_id)
+            {
+                self.turn.commands.push(last);
+            }
+        }
+        let retirement = clock.elapsed().saturating_sub(registry);
+        let summary = health.warning();
+        let window = FlushWindow(Instant::now());
+        let acknowledged = sink.is_some_and(|s| s.finish(summary, &window));
+        let flush = window.0.elapsed();
+        Completion {
+            answer: self.turn.answer.committed().map(str::to_owned),
+            commands: self.turn.commands,
+            original,
+            interrupted: self.turn.interrupted || interrupt.load(Ordering::SeqCst),
+            health,
+            registry,
+            retirement,
+            flush,
+            acknowledged,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    #[derive(Default)]
+    struct Broken {
+        bytes: Vec<u8>,
+        writes: usize,
+        flush_failure: bool,
+    }
+    impl Write for Broken {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            if self.flush_failure {
+                return self.bytes.write(b);
+            }
+            if self.writes == 1 {
+                return self.bytes.write(&b[..2]);
+            }
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+    #[test]
+    fn answer_bytes_once_even_on_partial_write_flush_or_higher_status() {
+        for (unresolved, interrupted, expected) in [
+            (false, false, 1),
+            (false, true, 130),
+            (true, false, 3),
+            (true, true, 3),
+        ] {
+            let make = || Completion {
+                original: 0,
+                answer: Some("answer\n".into()),
+                commands: vec![],
+                health: Health {
+                    shutdown: Some(gev_ai::exec::ShutdownOutcome::Drained),
+                    pending: Some(Ok(0)),
+                    uncertain: unresolved,
+                    ..Default::default()
+                },
+                interrupted,
+                registry: Duration::ZERO,
+                retirement: Duration::ZERO,
+                flush: Duration::ZERO,
+                acknowledged: false,
+            };
+            let mut partial = Broken::default();
+            assert_eq!(make().deliver(&mut partial), expected);
+            assert_eq!(partial.writes, 2);
+            assert_eq!(partial.bytes, b"an");
+            let mut flush = Broken {
+                flush_failure: true,
+                ..Default::default()
+            };
+            assert_eq!(make().deliver(&mut flush), expected);
+            assert_eq!(flush.bytes, b"answer\n");
+            let mut ok = vec![];
+            assert_eq!(
+                make().deliver(&mut ok),
+                if expected == 1 { 0 } else { expected }
+            );
+            assert_eq!(ok, b"answer\n");
+        }
+    }
+}

@@ -1,0 +1,449 @@
+//! Shared by the CLI test build and the self-spawning integration harness.
+use super::*;
+use crate::session_driver::LogSetting;
+use gev_ai::client::{AiConfig, AuthMethod};
+use gev_ai::exec::shutdown_probe::{Probe, Stage};
+use gev_ai::exec::{CustodyId, ExecScope, ShutdownOutcome};
+use gev_ai::session::{AnswerDisposition, Session};
+use std::cell::{Cell, RefCell};
+use std::io::{BufRead, BufReader, Read};
+use std::sync::mpsc;
+
+struct Empty;
+impl gev_ai::retrieval::HostDocument for Empty {
+    fn source_lines(&self) -> &[String] {
+        &[]
+    }
+    fn section_entries(&self) -> Vec<gev_ai::retrieval::SectionEntry> {
+        vec![]
+    }
+    fn find_match_lines(&self, _: &str) -> Vec<usize> {
+        vec![]
+    }
+}
+
+fn config(case: &str) -> AiConfig {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut cfg = AiConfig::default();
+    cfg.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    cfg.capabilities.shell = true;
+    cfg.auth = AuthMethod::None;
+    cfg.api_key_env.clear();
+    if case == "send" {
+        cfg.model.clear();
+    }
+    if case == "retry" {
+        cfg.auth = AuthMethod::Env;
+        cfg.api_key_env = "GEV_FIXTURE_TOKEN".into();
+    }
+    let native = matches!(
+        case,
+        "native" | "queued" | "before" | "interrupt" | "emitter" | "panic"
+    );
+    let error = case == "provider";
+    let stalled = matches!(case, "timeout" | "disconnect" | "stop");
+    std::thread::spawn(move || {
+        for n in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut input = BufReader::new(&stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if input.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            if input.read_exact(&mut vec![0; length]).is_err() {
+                return;
+            }
+            if stalled {
+                let _ = input.read(&mut [0]);
+                return;
+            }
+            let content = if native && n == 0 {
+                "<:SHELL_Start:>\n{\"command\":\"exit 7\"}\n<:SHELL_End:>"
+            } else {
+                "answer"
+            };
+            let event = serde_json::json!({"choices":[{"delta":{"content":content}}]});
+            let body = format!("data: {event}\n\ndata: [DONE]\n\n");
+            let status = if error { "400 Bad Request" } else { "200 OK" };
+            let _ = write!(stream,"HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    cfg
+}
+
+fn scope() -> ExecScope {
+    #[cfg(unix)]
+    {
+        use gev_ai::exec::{ExecDialect, ResolvedShell};
+        ExecScope::new(
+            std::env::current_dir().unwrap(),
+            ResolvedShell {
+                dialect: ExecDialect::Sh,
+                executable: "/bin/sh".into(),
+            },
+            vec![("PATH".into(), "/usr/bin:/bin".into())],
+        )
+    }
+    #[cfg(windows)]
+    {
+        use gev_ai::exec::windows_shell::{prepare_shell_and_env, ShellSelection};
+        let env = ["Path", "SystemRoot"].map(|key| (key.into(), std::env::var_os(key).unwrap()));
+        let p = prepare_shell_and_env(ShellSelection::Explicit("pwsh"), &env, &[], &[]).unwrap();
+        ExecScope::new(std::env::current_dir().unwrap(), p.shell, p.env)
+    }
+}
+
+fn probe(owner: &EmbeddedOwner) -> impl Probe + Send + 'static {
+    #[cfg(unix)]
+    {
+        owner.executor.registry().shutdown_probe()
+    }
+    #[cfg(windows)]
+    {
+        owner.executor.shutdown_probe()
+    }
+}
+
+fn watchdog(mut ready: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::yield_now();
+    }
+}
+
+fn assert_closed(executor: &PlatformExecutor) {
+    use gev_ai::exec::{
+        DispatchId, ExecControl, ExecOutcome, ExecutionId, NullSink, PreparedExecRequest,
+    };
+    let s = scope();
+    let r = executor.execute(
+        PreparedExecRequest {
+            command: "exit 0".into(),
+            shell: s.shell,
+            env: s.env,
+            cwd: s.base_cwd,
+            execution_id: ExecutionId(101),
+            dispatch_id: DispatchId::mint(),
+            timeout: Duration::from_secs(2),
+            timeout_clamped: false,
+            output_limits: Default::default(),
+            redaction: Default::default(),
+        },
+        ExecControl::new(),
+        Arc::new(NullSink),
+    );
+    assert!(
+        matches!(&r.outcome, ExecOutcome::SpawnFailed(reason) if reason.contains("shut down")),
+        "{:?}",
+        r.outcome
+    );
+}
+
+pub(crate) fn child(case: &str, outstanding: bool) -> i32 {
+    let stop = AtomicBool::new(false);
+    let sink = diagnostics::Diagnostics::stderr().unwrap();
+    let owner = EmbeddedOwner::bind(config(case), None, "").unwrap();
+    let executor = owner.executor.clone();
+    let core = probe(&owner);
+    if case == "partial" {
+        // Losing the only watch leaves a B2 root on this exact Arc. The
+        // real attachment refuses it, so shutdown must be direct.
+        let mut lost = Session::new();
+        lost.attach_executor(executor.clone()).unwrap();
+        lost.transfer_unconfirmed_fixture(Some(CustodyId(91)));
+        drop(lost);
+        watchdog(|| owner.failures().iter().any(|r| !r.in_flight));
+    }
+    let mut entered = false;
+    let mut observed = false;
+    let mut release = None;
+    let mut held = None;
+    let completion = owner.run_bound(&stop, Some(sink), |owner| {
+        entered = true;
+        if case == "partial" {
+            unreachable!();
+        }
+        if case == "setup" {
+            observed = true;
+            if outstanding {
+                core.stage(Stage::Failed)();
+            }
+            return Err("post-bind setup");
+        }
+        if matches!(case, "missing" | "no-row") {
+            owner
+                .driver
+                .test_session()
+                .transfer_unconfirmed_fixture((case == "missing").then_some(CustodyId(92)));
+            observed = true;
+            return Err("handoff");
+        }
+        let stage = match case {
+            "running" => Some(Stage::Running),
+            "fault" => Some(Stage::Fault),
+            "evicted" => Some(Stage::Evicted),
+            "disposing" => Some(Stage::Disposing),
+            "delegation" => Some(Stage::Panic),
+            _ => None,
+        };
+        if let Some(stage) = stage {
+            held = Some(core.stage(stage));
+            observed = true;
+            return Err("fixture");
+        }
+        owner.driver.attach_exec_scope(scope()).unwrap();
+        let mut sent = None;
+        if matches!(case, "before" | "queued") {
+            let (tx, gate) = mpsc::channel();
+            if case == "before" {
+                owner.driver.gate_next_worker(gate);
+                release = Some(tx);
+            } else {
+                let (ready, rx) = mpsc::channel();
+                sent = Some(rx);
+                owner.driver.test_session().gate_worker_return(ready, gate);
+                let closed = probe(owner);
+                std::thread::spawn(move || {
+                    watchdog(|| closed.closed());
+                    tx.send(()).unwrap();
+                });
+            }
+        }
+        if case == "timeout" || case == "stop" {
+            owner.driver.timeout = Some(Duration::ZERO);
+        }
+        if case == "disconnect" {
+            owner.driver.disconnect = true;
+        }
+        let message = if case == "retry" {
+            "x".repeat(100_000)
+        } else {
+            "question".into()
+        };
+        let target = gev_ai::ailog::TargetInfo {
+            kind: "document",
+            ranges: vec![],
+            breadcrumb: String::new(),
+        };
+        let mut armed = false;
+        let logging = if case == "logger" {
+            LogSetting::MissingDirectory
+        } else {
+            LogSetting::Off
+        };
+        owner.drive(
+            0,
+            "question",
+            message,
+            &target,
+            &Empty,
+            &logging,
+            &stop,
+            |event| {
+                match event {
+                    Event::Dispatched if case == "stop" => {
+                        stop.store(true, Ordering::SeqCst);
+                        stop.store(true, Ordering::SeqCst);
+                    }
+                    Event::Diagnostic(_) if case == "retry" => {
+                        std::env::remove_var("GEV_FIXTURE_TOKEN");
+                        armed = true;
+                    }
+                    Event::Diagnostic(_) if case == "logger" => observed = true,
+                    Event::Failed(_) if case == "send" || (case == "retry" && armed) => {
+                        observed = true
+                    }
+                    Event::TimedOut if case == "timeout" => observed = true,
+                    Event::Cancelled if matches!(case, "interrupt" | "stop") => observed = true,
+                    Event::Engine(Outcome::Notice(_)) if case == "provider" => observed = true,
+                    Event::Engine(Outcome::Disconnected) if case == "disconnect" => observed = true,
+                    Event::Engine(Outcome::ExecutionCompleted { .. }) if case == "interrupt" => {
+                        stop.store(true, Ordering::SeqCst);
+                    }
+                    Event::Engine(Outcome::AnswerCompleted {
+                        disposition: AnswerDisposition::DiscardedShell,
+                        ..
+                    }) if matches!(case, "before" | "queued") => {
+                        if let Some(rx) = sent.take() {
+                            rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                        }
+                        observed = true;
+                        return false;
+                    }
+                    Event::Engine(Outcome::AnswerCompleted {
+                        disposition: AnswerDisposition::Final,
+                        ..
+                    }) => {
+                        if outstanding {
+                            core.stage(Stage::Failed)();
+                        }
+                        if case == "late-stop" {
+                            stop.store(true, Ordering::SeqCst);
+                        }
+                        if case != "logger" {
+                            observed = true;
+                        }
+                        if case == "emitter" {
+                            return false;
+                        }
+                        if case == "panic" {
+                            panic!("private unwind canary");
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            },
+            |_| {},
+        )?;
+        if outstanding
+            && !matches!(
+                case,
+                "native" | "emitter" | "late-stop" | "logger" | "full" | "closed" | "answer"
+            )
+        {
+            core.stage(Stage::Failed)();
+        }
+        Ok(())
+    });
+    assert_eq!(entered, case != "partial");
+    assert!(observed || !entered, "case {case} did not reach boundary");
+    let (budgets, abandons) = core.calls();
+    assert_eq!((budgets.len(), abandons), (1, 0));
+    assert!(budgets[0] <= Duration::from_secs(3));
+    assert!(completion.registry + completion.retirement <= Duration::from_secs(5));
+    assert!(completion.flush <= Duration::from_secs(1));
+    if case == "running" {
+        assert!(completion.registry >= Duration::from_millis(2900));
+    }
+    if case == "before" {
+        assert!(completion.retirement >= Duration::from_millis(2900));
+        assert!(matches!(
+            completion.health.shutdown,
+            Some(ShutdownOutcome::Drained)
+        ));
+        assert!(executor.resources().is_empty());
+        release.take().unwrap().send(()).unwrap();
+    }
+    if case == "partial" {
+        let root = completion
+            .health
+            .rows
+            .values()
+            .next()
+            .unwrap()
+            .failure
+            .as_ref()
+            .unwrap();
+        assert_eq!(root.terminal.as_ref().unwrap().exit_code, Some(7));
+    }
+    if let Some(done) = held {
+        done();
+    }
+    if case != "delegation" {
+        assert!(core.closed());
+        assert_closed(&executor);
+        #[cfg(windows)]
+        assert_closed(&PlatformExecutor::new());
+        assert!(EmbeddedOwner::bind(AiConfig::default(), None, "").is_err());
+    }
+    if matches!(
+        case,
+        "native" | "queued" | "emitter" | "panic" | "interrupt"
+    ) {
+        assert_eq!(completion.commands.len(), 1);
+        let result = &completion.commands[0];
+        assert_eq!(result.exit_code, Some(7));
+        assert!(result.duration > Duration::ZERO);
+    }
+    if matches!(case, "full" | "closed") {
+        assert!(!completion.acknowledged);
+        if case == "full" {
+            assert!(completion.flush >= Duration::from_millis(95));
+        }
+    }
+    if outstanding {
+        assert!(completion.registry + completion.retirement < Duration::from_secs(2));
+    }
+    let original = match case {
+        "answer" | "native" | "late-stop" | "logger" | "closed" | "full" => 0,
+        "interrupt" | "stop" => 130,
+        _ => 1,
+    };
+    assert_eq!(completion.original, original);
+    completion.deliver(std::io::stdout().lock())
+}
+
+pub(crate) fn arithmetic(case: &str) {
+    struct Fake {
+        elapsed: Cell<Duration>,
+        release: RefCell<Option<Box<dyn FnOnce() + Send>>>,
+    }
+    impl finish::Clock for Fake {
+        fn elapsed(&self) -> Duration {
+            self.elapsed.get()
+        }
+        fn pause(&self, d: Duration) {
+            assert_eq!(d, Duration::from_millis(2));
+            self.elapsed.set(self.elapsed.get() + d);
+            if let Some(release) = self.release.take() {
+                release();
+            }
+        }
+    }
+    let mut owner = EmbeddedOwner::bind(AiConfig::default(), None, "").unwrap();
+    let core = probe(&owner);
+    let mut pending = None;
+    let mut release = None;
+    match case {
+        "late" => release = Some(core.stage(Stage::Late)),
+        "pending" => pending = Some(core.stage(Stage::Pending)),
+        "released" => release = Some(core.stage(Stage::Pending)),
+        "none" => owner.attached = true,
+        "zero" => {}
+        _ => unreachable!(),
+    }
+    let ms = if case == "zero" { 4000 } else { 2998 };
+    let done = owner.finish(
+        &AtomicBool::new(false),
+        None,
+        Fake {
+            elapsed: Cell::new(Duration::from_millis(ms)),
+            release: RefCell::new(release),
+        },
+    );
+    assert_eq!(
+        core.calls(),
+        (vec![Duration::from_millis(3000u64.saturating_sub(ms))], 0)
+    );
+    assert!(core.closed());
+    assert_eq!(done.health.clean(), matches!(case, "zero" | "released"));
+    if case == "late" {
+        assert_eq!(done.health.pending, Some(Ok(0)));
+        assert!(
+            done.health
+                .rows
+                .values()
+                .next()
+                .unwrap()
+                .resource
+                .as_ref()
+                .unwrap()
+                .charged
+        );
+    }
+    if let Some(release) = pending {
+        assert_eq!(done.health.pending, Some(Ok(1)));
+        release();
+    }
+}

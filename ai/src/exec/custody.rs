@@ -712,6 +712,8 @@ enum ReclaimMsg<B: CustodyBackend> {
 }
 
 struct RegistryInner<B: CustodyBackend> {
+    #[cfg(feature = "test-support")]
+    probe: shutdown_probe::Counts,
     anchored: bool,
     backend: B,
     capacity: usize,
@@ -1104,6 +1106,8 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
     pub fn with_backend_capacity(backend: B, capacity: usize) -> CustodyRegistry<B> {
         CustodyRegistry {
             inner: Arc::new(RegistryInner {
+                #[cfg(feature = "test-support")]
+                probe: Default::default(),
                 anchored: false,
                 backend,
                 capacity: capacity.max(1),
@@ -1448,6 +1452,8 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
     /// teardown: a recreated executor facade shares the same registry and
     /// cannot reopen admission.
     pub fn shutdown(&self, deadline: Duration) -> ShutdownOutcome {
+        #[cfg(feature = "test-support")]
+        self.inner.probe.record(deadline);
         // An unrepresentable deadline permits one snapshot. It cannot
         // turn bounded shutdown into an unlimited wait for native proof.
         let start = Instant::now();
@@ -1515,6 +1521,8 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
     /// entries are cancelled and wait for their settlement/transfer path
     /// to record the transition.
     pub fn abandon(&self, id: CustodyId) -> Option<CustodyReport> {
+        #[cfg(feature = "test-support")]
+        self.inner.probe.abandoned.fetch_add(1, Ordering::SeqCst);
         let shared = self.map_lock().entries.get(&id).cloned()?;
         let existing = {
             let mut s = shared.lock();
@@ -2401,6 +2409,9 @@ impl<B: CustodyBackend> Drop for CustodyDeposit<B> {
         }
     }
 }
+
+#[cfg(feature = "test-support")]
+pub mod shutdown_probe;
 
 struct PendingLease<B: CustodyBackend> {
     id: CustodyId,

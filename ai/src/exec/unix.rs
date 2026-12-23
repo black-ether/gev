@@ -1111,6 +1111,11 @@ pub struct CustodyRegistry {
 }
 
 impl CustodyRegistry {
+    #[cfg(feature = "test-support")]
+    pub fn shutdown_probe(&self) -> impl super::shutdown_probe::Probe {
+        self.inner.clone()
+    }
+
     pub fn new() -> CustodyRegistry {
         CustodyRegistry {
             inner: super::custody::CustodyRegistry::new_with_backend(UnixBackend),
