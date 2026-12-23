@@ -30,7 +30,7 @@ Verify, archive, commit after complete each major step and push at the end. Stop
 - [x] Embedded asynchronous AiLogger storage mode
 - [x] Bounded reservations, producer encoding and writer ownership
 - [x] Private destination and sidecar creation
-- [ ] Redaction before queue admission
+- [x] Redaction before queue admission
 - [ ] Ordered publication, explicit degradation and bounded closure
 - [ ] Deterministic failure-isolation tests and required native verification
 
@@ -39,3 +39,5 @@ Windows gev-ai lib ailog passed 24. Storage split and isolated thread transport 
 Windows gev-ai lib ailog passed 25 including exact ledger limits and queued discard. Charged single buffers include both alternatives and stay owned through flush.
 
 Windows gev-ai lib embedded passed 3 including exclusive creation and simultaneous reading. Wdk_Foundation and Wdk_Storage_FileSystem enable handle-relative NtCreateFile and NtQuerySecurityObject. No new package.
+
+Windows gev-ai lib embedded passed 4. Inspected pre-admission bytes for raw and escaped overlapping keys, digest basis and unsafe dynamic keys. Linux ext4 gev-ai lib embedded passed 3 at c645adf.

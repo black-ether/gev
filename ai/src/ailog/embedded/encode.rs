@@ -1,0 +1,453 @@
+//! Two passes over borrowed evidence. Only the second pass owns data,
+//! and it cannot grow the reserved allocation.
+use super::*;
+use serde_json::ser::Formatter;
+use serde_json::Value;
+type Result<T = ()> = io::Result<T>;
+const BAD: io::ErrorKind = io::ErrorKind::InvalidData;
+
+pub(super) struct Snapshot {
+    pub revision: u64,
+    patterns: Vec<String>,
+}
+
+impl Snapshot {
+    // Two concurrent encoders, each with at most 32 KiB including
+    // both raw and JSON-escaped spellings and the vector indices.
+    pub fn get(set: &SecretSet) -> Option<Self> {
+        let state = set.inner.lock().ok()?;
+        let mut left = (32usize * 1024)
+            .checked_sub(state.secrets.len().checked_mul(2 * size_of::<String>())?)?;
+        let mut patterns = Vec::new();
+        patterns.try_reserve_exact(state.secrets.len() * 2).ok()?;
+        for raw in &state.secrets {
+            left = left.checked_sub(raw.len().checked_mul(7)?.checked_add(2)?)?;
+            patterns.push(raw.clone());
+        }
+        let revision = state.revision;
+        drop(state);
+        for i in 0..patterns.len() {
+            let raw = &patterns[i];
+            let mut bytes = Vec::with_capacity(6 * raw.len() + 2);
+            serde_json::to_writer(&mut bytes, raw).ok()?;
+            if bytes.len() != raw.len() + 2 {
+                bytes.pop();
+                bytes.remove(0);
+                patterns.push(String::from_utf8(bytes).ok()?);
+            }
+        }
+        patterns.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
+        Some(Self { revision, patterns })
+    }
+}
+
+pub(super) struct Encoder<'a> {
+    out: &'a mut dyn Write,
+    secrets: &'a Snapshot,
+    hits: usize,
+    work: usize,
+    input: usize,
+}
+
+impl<'a> Encoder<'a> {
+    fn new(out: &'a mut dyn Write, secrets: &'a Snapshot) -> Self {
+        Self {
+            out,
+            secrets,
+            hits: 0,
+            work: 64 * MIB,
+            input: 4 * MIB,
+        }
+    }
+    fn consume(&mut self, n: usize) -> Result {
+        self.input = self.input.checked_sub(n).ok_or(BAD)?;
+        Ok(())
+    }
+    fn matching(&mut self, tail: &str) -> Result<usize> {
+        for pat in &self.secrets.patterns {
+            self.work = self.work.checked_sub(1).ok_or(BAD)?;
+            if tail.as_bytes()[0] == pat.as_bytes()[0] {
+                self.work = self.work.checked_sub(pat.len()).ok_or(BAD)?;
+                if tail.starts_with(pat) {
+                    return Ok(pat.len());
+                }
+            }
+        }
+        Ok(0)
+    }
+    fn string(&mut self, s: &str, json: bool) -> Result {
+        self.consume(s.len())?;
+        if json {
+            self.out.write_all(b"\"")?
+        }
+        let mut rest = s;
+        let mut pos = 0;
+        while pos < rest.len() && !self.secrets.patterns.is_empty() {
+            let n = self.matching(&rest[pos..])?;
+            if n == 0 {
+                pos += rest[pos..].chars().next().unwrap().len_utf8();
+                continue;
+            }
+            fragment(self.out, &rest[..pos], json)?;
+            self.out.write_all(b"[redacted]")?;
+            self.hits += 1;
+            rest = &rest[pos + n..];
+            pos = 0;
+        }
+        fragment(self.out, rest, json)?;
+        if json {
+            self.out.write_all(b"\"")?
+        }
+        Ok(())
+    }
+    pub fn field(&mut self, key: &str, value: impl serde::Serialize) -> Result {
+        write!(self.out, ",\"{key}\":")?;
+        serde_json::to_writer(&mut self.out, &value)?;
+        Ok(())
+    }
+    pub fn text(&mut self, key: &str, value: &str) -> Result {
+        write!(self.out, ",\"{key}\":")?;
+        self.string(value, true)
+    }
+    pub fn optional(&mut self, key: &str, value: Option<&str>) -> Result {
+        match value {
+            Some(s) => self.text(key, s),
+            None => self.field(key, ()),
+        }
+    }
+    pub fn raw(&mut self, bytes: &'static [u8]) -> Result {
+        self.out.write_all(bytes)
+    }
+    pub fn value(&mut self, key: &str, v: &Value) -> Result {
+        write!(self.out, ",\"{key}\":")?;
+        self.json(v, 0)
+    }
+    pub fn members(&mut self, v: &Value, depth: usize) -> Result {
+        let mut comma = depth == 0;
+        for (key, value) in v.as_object().ok_or(BAD)? {
+            self.consume(key.len())?;
+            if depth == 0 && matches!(key.as_str(), "ts" | "session_id" | "kind" | "redactions") {
+                return Err(BAD.into());
+            }
+            if !schema_key(key) && !self.secrets.patterns.is_empty() {
+                for (i, _) in key.char_indices() {
+                    if self.matching(&key[i..])? != 0 {
+                        return Err(BAD.into());
+                    }
+                }
+            }
+            if comma {
+                self.raw(b",")?
+            }
+            comma = true;
+            serde_json::to_writer(&mut self.out, key)?;
+            self.raw(b":")?;
+            if key == "role" && matches!(value.as_str(), Some("system" | "user" | "assistant")) {
+                serde_json::to_writer(&mut self.out, value)?;
+            } else {
+                self.json(value, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+    fn json(&mut self, v: &Value, depth: usize) -> Result {
+        self.consume(1)?;
+        if depth > 32 {
+            return Err(BAD.into());
+        }
+        match v {
+            Value::String(s) => self.string(s, true),
+            Value::Array(items) => {
+                self.raw(b"[")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i != 0 {
+                        self.raw(b",")?
+                    }
+                    self.json(item, depth + 1)?;
+                }
+                self.raw(b"]")
+            }
+            Value::Object(_) => {
+                self.raw(b"{")?;
+                self.members(v, depth + 1)?;
+                self.raw(b"}")
+            }
+            _ => Ok(serde_json::to_writer(&mut self.out, v)?),
+        }
+    }
+    pub fn prompt_hash(&mut self, s: &str) -> Result {
+        let mut hash = Hash(Sha256::new());
+        let mut projection = Encoder::new(&mut hash, self.secrets);
+        projection.string(s, false)?;
+        self.hits += projection.hits;
+        self.field("system_prompt_extra_sha256", hex(hash.0.finish()))
+    }
+}
+
+struct Hash(Sha256);
+impl Write for Hash {
+    fn write(&mut self, b: &[u8]) -> Result<usize> {
+        self.0.update(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> Result {
+        Ok(())
+    }
+}
+fn hex(bytes: [u8; 32]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(64);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+fn schema_key(s: &str) -> bool {
+    matches!(
+        s,
+        "model"
+            | "messages"
+            | "role"
+            | "content"
+            | "stream"
+            | "stream_options"
+            | "include_usage"
+            | "provider"
+            | "profile"
+            | "profile_source"
+            | "base_url"
+            | "gev_version"
+            | "api_key_env"
+            | "auth"
+            | "key_present"
+            | "system_prompt_extra"
+            | "system_prompt_extra_chars"
+            | "context_policy"
+            | "request_params"
+            | "soft_cap_tokens"
+            | "max_fetch_rounds"
+            | "log_dir"
+            | "host"
+            | "file"
+            | "title"
+            | "repository"
+            | "capabilities"
+            | "need"
+            | "shell"
+            | "user_prompt_applied"
+            | "host_prompt_kind"
+            | "input_tokens"
+            | "output_tokens"
+            | "prompt_tokens"
+            | "completion_tokens"
+            | "total_tokens"
+            | "cost"
+            | "reasoning_tokens"
+            | "completion_tokens_details"
+            | "prompt_tokens_details"
+            | "cached_tokens"
+            | "temperature"
+            | "max_tokens"
+            | "top_p"
+    )
+}
+
+// serde_json's string formatter writes the quotes itself. Suppress only
+// those delimiters so adjacent clean runs need no intermediate String.
+struct Fragment;
+impl Formatter for Fragment {
+    fn begin_string<W: ?Sized + Write>(&mut self, _: &mut W) -> Result {
+        Ok(())
+    }
+    fn end_string<W: ?Sized + Write>(&mut self, _: &mut W) -> Result {
+        Ok(())
+    }
+}
+fn fragment(mut out: &mut dyn Write, s: &str, json: bool) -> Result {
+    if !json {
+        return out.write_all(s.as_bytes());
+    }
+    serde::Serialize::serialize(
+        s,
+        &mut serde_json::Serializer::with_formatter(&mut out, Fragment),
+    )?;
+    Ok(())
+}
+
+pub(super) enum Payload<'a> {
+    Request(&'a Value, &'a [u8]),
+    Text(&'a str),
+    Response(&'a str, &'a str, Option<&'a str>, bool),
+    Missing,
+}
+
+impl Payload<'_> {
+    fn project(&self, e: &mut Encoder) -> Result {
+        match self {
+            Self::Request(v, wire) => {
+                if wire.len() > 3 * MIB {
+                    return Err(BAD.into());
+                }
+                e.json(v, 0)
+            }
+            Self::Text(s) => e.string(s, false),
+            Self::Response(content, reasoning, need, partial) => {
+                e.raw(b"{\"content\":")?;
+                e.string(content, true)?;
+                e.text("reasoning", reasoning)?;
+                e.optional("need", *need)?;
+                e.field("partial", partial)?;
+                e.raw(b"}")
+            }
+            Self::Missing => Err(BAD.into()),
+        }
+    }
+}
+
+pub(super) struct Event<'a> {
+    pub session: &'a str,
+    pub kind: &'static str,
+    pub class: Class,
+    pub side: Option<(&'a str, Payload<'a>)>,
+}
+
+impl Event<'_> {
+    pub fn prepare(
+        &self,
+        ledger: &Credits,
+        snapshot: &Snapshot,
+        fields: &impl Fn(&mut Encoder, bool) -> Result,
+    ) -> Option<(Unit, bool)> {
+        let stamp = rfc3339_utc(SystemTime::now());
+        let header = format!(
+            "{{\"ts\":\"{stamp}\",\"session_id\":\"{}\",\"kind\":\"{}\"",
+            self.session, self.kind
+        );
+        let prefix = |w: &mut dyn Write, reduced| -> Result<usize> {
+            w.write_all(header.as_bytes())?;
+            let mut e = Encoder::new(w, snapshot);
+            fields(&mut e, reduced)?;
+            Ok(e.hits)
+        };
+        let key = if self.kind == "request_end" {
+            "response"
+        } else {
+            "payload"
+        };
+        let mut payload = None;
+        if let Some((name, body)) = &self.side {
+            let mut n = Counter::default();
+            let mut e = Encoder::new(&mut n, snapshot);
+            if body.project(&mut e).is_ok() {
+                let hits = e.hits;
+                let len = match body {
+                    Payload::Request(_, wire) if hits == 0 => wire.len(),
+                    _ => n.0,
+                };
+                payload = Some((*name, body, len, hits));
+            }
+        }
+        for reduced in [false, true] {
+            let mut count = Counter::default();
+            let Ok(hits) = prefix(&mut count, reduced) else {
+                continue;
+            };
+            // Covers both tails, digest, generated path, flags, counts and LF.
+            let base = count
+                .0
+                .checked_add(if self.side.is_some() { 512 } else { 64 })?;
+            if let Some((name, body, len, changes)) = payload {
+                if let Some(mut u) = Unit::new(
+                    ledger,
+                    self.class,
+                    base.checked_add(len)?.checked_add(name.len())?,
+                ) {
+                    u.write_all(name.as_bytes()).ok()?;
+                    u.name = name.len();
+                    match body {
+                        Payload::Request(_, wire) if changes == 0 => u.write_all(wire).ok()?,
+                        _ => body.project(&mut Encoder::new(&mut u, snapshot)).ok()?,
+                    }
+                    u.payload = u.data.len();
+                    prefix(&mut u, reduced).ok()?;
+                    u.success = u.data.len();
+                    write!(u, ",\"{key}\":\"payloads/{name}\"").ok()?;
+                    if changes > 0 {
+                        u.write_all(b",\"redacted\":true").ok()?
+                    }
+                    if let Payload::Request(_, wire) = body {
+                        let digest = sha256_hex(&u.data[u.name..u.payload]);
+                        write!(u, ",\"sha256\":\"{digest}\"").ok()?;
+                        if changes > 0 {
+                            u.write_all(b",\"sha256_basis\":\"stored_payload\"").ok()?
+                        }
+                        if len != wire.len() {
+                            write!(u, ",\"stored_bytes\":{len}").ok()?
+                        }
+                    }
+                    finish(&mut u, hits + changes).ok()?;
+                    u.failure = u.data.len();
+                    write!(u, ",\"{key}\":null,\"payload_omitted\":\"storage\"").ok()?;
+                    finish(&mut u, hits).ok()?;
+                    return Some((u, reduced));
+                }
+            }
+            if let Some(mut u) = Unit::new(ledger, self.class, base) {
+                prefix(&mut u, reduced).ok()?;
+                if self.side.is_some() {
+                    write!(u, ",\"{key}\":null,\"payload_omitted\":\"unavailable\"").ok()?
+                }
+                finish(&mut u, hits).ok()?;
+                u.failure = u.data.len();
+                return Some((u, reduced || self.side.is_some()));
+            }
+        }
+        None
+    }
+}
+fn finish(u: &mut Unit, hits: usize) -> Result {
+    if hits > 0 {
+        write!(u, ",\"redactions\":{hits}")?
+    }
+    u.write_all(b"}\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scrub_both_alternatives_before_submission() {
+        let set = SecretSet::new();
+        set.add(Some("secret"));
+        set.add(Some("secret\nkey"));
+        let snap = Snapshot::get(&set).unwrap();
+        let ledger = Credits::default();
+        let body = serde_json::json!({"messages":[{"role":"user","content":"secret\nkey"}]});
+        let wire = serde_json::to_vec(&body).unwrap();
+        let event = Event {
+            session: "id",
+            kind: "request_start",
+            class: Class::Ordinary,
+            side: Some(("a.json", Payload::Request(&body, &wire))),
+        };
+        let (u, lost) = event
+            .prepare(&ledger, &snap, &|e, _| e.text("model", r#"secret\nkey"#))
+            .unwrap();
+        assert!(!lost);
+        let all = std::str::from_utf8(&u.data).unwrap();
+        assert!(!all.contains("secret"));
+        assert!(!all.contains(&sha256_hex(&wire)));
+        assert!(!all.contains("[redacted]key"));
+        let v: Value = serde_json::from_slice(&u.data[u.payload..u.failure]).unwrap();
+        assert_eq!(v["redactions"], 2);
+        assert_eq!(v["sha256_basis"], "stored_payload");
+        assert_eq!(v["sha256"], sha256_hex(&u.data[u.name..u.payload]));
+        let unsafe_key = serde_json::json!({"mysecret":42});
+        assert!(event
+            .prepare(&ledger, &snap, &|e, _| e.value("usage", &unsafe_key))
+            .is_none());
+        drop(u);
+        assert_eq!(ledger.lock().unwrap().regular.bytes, 0);
+    }
+}

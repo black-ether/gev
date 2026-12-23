@@ -396,3 +396,5 @@ fn exclusive_private_files() {
     assert!(std::fs::read(dir.join("events.jsonl")).unwrap().is_empty());
     assert!(Files::open(&base.join(".."), "other").is_err());
 }
+mod encode;
+use encode::*;
