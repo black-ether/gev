@@ -3002,6 +3002,19 @@ fn se1_b1c_cancel_turn_slow_cleanup_blocks_until_joined() {
 
 #[test]
 fn se1_b1c_cleanup_violation_keeps_barrier_and_reports_failure() {
+    // Last-observer loss of this tokenless result intentionally leaves a
+    // process-lifetime failure. Do not create that root in the parallel suite.
+    const NAME: &str = "se1_b1c_cleanup_violation_keeps_barrier_and_reports_failure";
+    if std::env::var("GEV_B2_UNCONFIRMED_DROP").as_deref() != Ok(NAME) {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME]).env("GEV_B2_UNCONFIRMED_DROP", NAME).spawn().unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() { assert!(status.success()); return; }
+            if Instant::now() >= end { let _ = child.kill(); let _ = child.wait(); panic!("unconfirmed drop timed out"); }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     let tmp = TempDir::new("b1c-badcleanup");
     let stub = start_stub(vec![reply_one(&shell_json("echo one", None, None))]);
     let cfg = config(&tmp, &stub.base_url, false, true);
@@ -3023,7 +3036,8 @@ fn se1_b1c_cleanup_violation_keeps_barrier_and_reports_failure() {
     wait_until("custody execution_end", Duration::from_secs(5), || {
         !events_of(&events(&logger), "execution_end").is_empty()
     });
-    std::thread::sleep(Duration::from_millis(50));
+    wait_until("joined terminal evidence", Duration::from_secs(5), || session.retirement_summary().is_some());
+    let dispatch = session.execution_hold().unwrap().dispatch_id;
     let evs = events(&logger);
     let ends = events_of(&evs, "execution_end");
     assert_eq!(ends.len(), 1);
@@ -3044,6 +3058,13 @@ fn se1_b1c_cleanup_violation_keeps_barrier_and_reports_failure() {
         "unresolved cleanup keeps logger attachment refused"
     );
     assert!(Arc::ptr_eq(session.logger().unwrap(), &logger));
+    let weak = Arc::downgrade(&exec);
+    drop(session);
+    drop(exec);
+    let failures = gev_ai::exec::custody_failures();
+    assert_eq!(failures.len(), 1);
+    assert_eq!((failures[0].execution_id, failures[0].dispatch_id, failures[0].stage), (id1, dispatch, "unobserved terminal"));
+    assert_eq!(Session::new().attach_executor(weak.upgrade().unwrap()), Err(LoggerAttachRefusal::CustodyOutstanding));
 }
 
 fn attested_snap(text: &str, truncated: bool, boundary_safe_redaction: bool) -> OutputSnapshot {
