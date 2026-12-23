@@ -1457,6 +1457,84 @@ fn se1_observation_budget_binds_before_attempt_cap() {
 }
 
 #[test]
+fn b2_waiter_launch_refuses_before_execution_and_has_no_hold() {
+    let tmp = TempDir::new("b2-waiter-refusal");
+    let stub = start_stub(vec![reply_one(&shell_json("echo x", None, None)), reply_one("answer")]);
+    let cfg = config(&tmp, &stub.base_url, false, true);
+    let mock = Arc::new(MockExecutor::new());
+    let logger = make_logger(&tmp);
+    let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), Some(logger.clone()), Some(mock.clone()));
+    session.fail_next_waiter_spawn();
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let batch = wait_turn_end(&mut session, &EmptyDoc);
+    assert_eq!(batch.iter().filter(|o| matches!(o, Outcome::ExecutionRefused { .. })).count(), 1);
+    assert_eq!(mock.calls(), 0);
+    assert!(session.execution_hold().is_none() && session.live_dispatch().is_none());
+    let evs = events(&logger);
+    assert_eq!(events_of(&evs, "execution_attempt").len(), 1);
+    assert!(events_of(&evs, "execution_start").is_empty() && events_of(&evs, "execution_end").is_empty());
+}
+
+#[test]
+fn b2_queued_result_does_not_join_in_poll_and_has_one_retirement_owner() {
+    use gev_ai::session::HoldStage;
+    for logging in [false, true] {
+        for winner in ["poll", "cancel", "reset", "drop"] {
+            let tmp = TempDir::new("b2-queued-result");
+            let mut replies = vec![reply_one(&shell_json("echo x", None, None))];
+            if winner == "poll" { replies.push(reply_one("final")); }
+            let stub = start_stub(replies);
+            let cfg = config(&tmp, &stub.base_url, false, true);
+            let mock = Arc::new(MockExecutor::new());
+            mock.script_outcome(ExecOutcome::Exited(7));
+            let logger = logging.then(|| make_logger(&tmp));
+            let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), logger.clone(), Some(mock.clone()));
+            let (sent, wait) = std::sync::mpsc::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            session.gate_worker_return(sent, gate);
+            assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+            let (_, id, view) = wait_dispatch(&mut session, &EmptyDoc);
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            let hold = session.execution_hold().unwrap();
+            assert_eq!((hold.execution_id, hold.dispatch_id), (id, view.dispatch_id));
+            assert_eq!(hold.origin, view.origin);
+            assert!(session.poll(&EmptyDoc).iter().all(|o| !matches!(o, Outcome::ExecutionCompleted { .. })));
+            if winner == "poll" {
+                release.send(()).unwrap();
+                wait_until("result pending", Duration::from_secs(5), || session.execution_hold().unwrap().stage == HoldStage::ResultPending);
+                let batch = wait_turn_end(&mut session, &EmptyDoc);
+                assert_eq!(batch.iter().filter(|o| matches!(o, Outcome::ExecutionCompleted { result, .. } if result.exit_code == Some(7))).count(), 1);
+                assert_eq!(session.request_ordinal(), 2);
+            } else if winner == "drop" {
+                drop(session);
+                assert_eq!(gev_ai::exec::custody_failure(view.dispatch_id).unwrap().stage, "in flight");
+                release.send(()).unwrap();
+                wait_until("last observer retirement", Duration::from_secs(5), || gev_ai::exec::custody_failure(view.dispatch_id).is_none());
+            } else {
+                if winner == "cancel" { session.cancel(); session.cancel(); } else { session.reset(); session.reset(); }
+                assert_eq!(session.execution_hold().unwrap().stage, HoldStage::Transferring);
+                assert!(!session.cancel_execution(id));
+                assert!(!session.streaming());
+                assert!(session.turn_id().is_none());
+                assert_eq!(session.live_dispatch().unwrap().dispatch_id, view.dispatch_id);
+                release.send(()).unwrap();
+                wait_until("retired result", Duration::from_secs(5), || session.execution_hold().is_none());
+                let summary = session.retirement_summary().unwrap();
+                assert_eq!((summary.execution_id, summary.dispatch_id, summary.exit_code), (id, view.dispatch_id, Some(7)));
+                assert!(session.poll(&EmptyDoc).is_empty());
+                assert!(session.live_dispatch().is_none());
+            }
+            if let Some(log) = logger {
+                let evs = events(&log);
+                assert_eq!(events_of(&evs, "execution_start").len(), 1);
+                assert_eq!(events_of(&evs, "execution_end").len(), 1);
+            }
+            assert_eq!(lock_unpoisoned(&stub.bodies).len(), if winner == "poll" { 2 } else { 1 });
+        }
+    }
+}
+
+#[test]
 fn se1_malformed_and_refused_attempts_count_together() {
     let tmp = TempDir::new("mixedcount");
     let stub = start_stub(vec![

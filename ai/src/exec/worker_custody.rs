@@ -261,19 +261,31 @@ impl WaiterTicket {
         handle: ExecHandle,
         result: Option<mpsc::Receiver<ExecResult>>,
     ) -> CustodyWatch {
-        let watch = CustodyWatch(Arc::new(Observer(self.state.clone())));
-        let mut s = lock(&self.state.slot);
-        let work = Offered { handle, result };
-        if matches!(s.phase, Phase::WaiterLost) {
-            self.state.retain(&mut s, Some(work), "before offer");
-        } else {
-            s.phase = Phase::Offered(work);
-        }
-        drop(s);
-        drop(self);
+        let mut offer = OfferGuard { ticket: self, work: Some(Offered { handle, result }) };
+        let watch = CustodyWatch(Arc::new(Observer(offer.ticket.state.clone())));
+        #[cfg(test)] offer.ticket.state.hooks.at("before publish");
+        offer.publish();
+        #[cfg(test)] offer.ticket.state.hooks.at("after publish");
         watch
     }
 }
+
+/// If the offering thread unwinds, offer the handle before the sender's
+/// destructor wakes the waiter. The last-watch destructor can run first.
+struct OfferGuard { ticket: WaiterTicket, work: Option<Offered> }
+impl OfferGuard {
+    fn publish(&mut self) {
+        let Some(work) = self.work.take() else { return };
+        let state = &self.ticket.state;
+        let mut s = lock(&state.slot);
+        if matches!(s.phase, Phase::WaiterLost) { state.retain(&mut s, Some(work), "before offer"); }
+        else {
+            s.phase = Phase::Offered(work);
+            state.classify(&mut s);
+        }
+    }
+}
+impl Drop for OfferGuard { fn drop(&mut self) { self.publish(); } }
 
 // Also covers caller-created handles: Builder never owns the only handle.
 pub fn spawn_custody_joiner(handle: ExecHandle) -> CustodyWatch {
@@ -464,9 +476,10 @@ impl CustodyWatch {
         if s.abandoned.is_some() {
             return s.abandoned.clone();
         }
-        if !matches!(s.phase, Phase::Done) {
-            return None;
+        if matches!(s.phase, Phase::Retained) {
+            return None; // a failed handoff is a process-lifetime hold
         }
+        let joined = matches!(s.phase, Phase::Done);
         let token = match s.proof {
             Proof::Settled => return None,
             Proof::Token(id, _) => Some(id),
@@ -476,7 +489,7 @@ impl CustodyWatch {
         if let Some(row) = state.lookup(token) {
             return state.executor.as_ref()?.abandon_custody(row.custody_id);
         }
-        if token.is_some() {
+        if !joined || token.is_some() {
             return None;
         }
         let row = self.unknown(CustodyPhase::Abandoned);

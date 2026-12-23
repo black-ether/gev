@@ -775,6 +775,10 @@ pub struct Session {
     worker_gate: Option<Receiver<()>>,
     #[cfg(feature = "test-support")]
     fail_spawn: bool,
+    #[cfg(feature = "test-support")]
+    fail_waiter: bool,
+    #[cfg(feature = "test-support")]
+    return_gate: Option<(mpsc::Sender<()>, Receiver<()>)>,
     /// The live execution owned by Session (A9).
     exec_handle: Option<ExecHandle>,
     waiter: Option<exec::WaiterTicket>,
@@ -892,6 +896,10 @@ impl Session {
             worker_gate: None,
             #[cfg(feature = "test-support")]
             fail_spawn: false,
+            #[cfg(feature = "test-support")]
+            fail_waiter: false,
+            #[cfg(feature = "test-support")]
+            return_gate: None,
             exec_handle: None,
             waiter: None,
             hold_key: None,
@@ -1046,19 +1054,7 @@ impl Session {
     /// live execution, transferred custody, then the
     /// active turn (provider inference / turn processing).
     fn logger_attach_refusal(&self) -> Option<LoggerAttachRefusal> {
-        if self.exec_handle.is_some() || self.exec_result_rx.is_some() {
-            return Some(LoggerAttachRefusal::ExecutionActive);
-        }
-        if self.exec_custody.is_some()
-            || self.exec_unconfirmed.is_some()
-            || self
-                .custody
-                .as_ref()
-                .map(CustodyWatch::outstanding)
-                .unwrap_or(false)
-        {
-            return Some(LoggerAttachRefusal::CustodyOutstanding);
-        }
+        if let Some(reason) = self.execution_attachment_refusal() { return Some(reason); }
         if self.active_turn.is_some() || self.rx.is_some() {
             return Some(LoggerAttachRefusal::TurnActive);
         }
@@ -1127,6 +1123,7 @@ impl Session {
     /// execution is live or its custody is unresolved (SE2a.3-C1,
     /// B13; decision 1).
     fn execution_attachment_refusal(&self) -> Option<LoggerAttachRefusal> {
+        if self.executor_retirement_pending() { return Some(LoggerAttachRefusal::CustodyOutstanding); }
         if self.exec_handle.is_some() || self.exec_result_rx.is_some() {
             return Some(LoggerAttachRefusal::ExecutionActive);
         }
@@ -2168,6 +2165,14 @@ impl Session {
         self.fail_spawn = true;
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn fail_next_waiter_spawn(&mut self) { self.fail_waiter = true; }
+
+    #[cfg(feature = "test-support")]
+    pub fn gate_worker_return(&mut self, sent: mpsc::Sender<()>, release: Receiver<()>) {
+        self.return_gate = Some((sent, release));
+    }
+
     fn start_execution(
         &mut self,
         request: PreparedExecRequest,
@@ -2213,6 +2218,10 @@ impl Session {
         #[cfg(feature = "test-support")]
         let gate = self.worker_gate.take();
         const SPAWN_FAILURE: &str = "could not start shell execution worker";
+        #[cfg(feature = "test-support")]
+        if std::mem::take(&mut self.fail_waiter) { return Err("could not start shell custody waiter"); }
+        #[cfg(feature = "test-support")]
+        let return_gate = self.return_gate.take();
         let ticket = exec::WaiterTicket::arm(id, dispatch_id, pinned_executor.clone())
             .map_err(|_| "could not start shell custody waiter")?;
         #[cfg(feature = "test-support")]
@@ -2286,6 +2295,11 @@ impl Session {
             result.execution_id = execution_id;
             result.timeout_clamped = timeout_clamped;
             let _ = tx.send(result.clone());
+            #[cfg(feature = "test-support")]
+            if let Some((sent, release)) = return_gate {
+                let _ = sent.send(());
+                let _ = release.recv_timeout(Duration::from_secs(10));
+            }
             result
         };
         let worker = std::thread::Builder::new()
