@@ -1653,7 +1653,10 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
         let mut lease = LeaseOwner::new(lease);
         if let Err(rejection) = self.claim_in_flight_deposit(id, shared) {
             #[cfg(test)]
-            crate::exec::custody::se3_seams::maybe_panic_before_missing_entry_retention(id);
+            crate::exec::custody::se3_seams::maybe_panic_before_missing_entry_retention(
+                &self.inner,
+                id,
+            );
             let disarm_panic = self.inner.disarm_protected(&mut lease);
             let (kind, operation, mut reason) = match rejection {
                 DepositClaimRejection::MissingEntry => (
@@ -2972,7 +2975,6 @@ fn reclaim_abandon<B: CustodyBackend>(core: &RegistryInner<B>, mut lease: Pendin
 #[cfg(test)]
 pub(crate) mod se3_seams {
     use super::{CustodyBackend, CustodyId, CustodyRegistry, RegistryInner};
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
@@ -3049,7 +3051,7 @@ pub(crate) mod se3_seams {
     static BIND_GATES: Mutex<Vec<(usize, Arc<OperationGate>)>> = Mutex::new(Vec::new());
     static RESERVE_LOCK_GATES: Mutex<Vec<(usize, Arc<OperationGate>)>> = Mutex::new(Vec::new());
     static RESERVE_INSERT_GATES: Mutex<Vec<(usize, Arc<OperationGate>)>> = Mutex::new(Vec::new());
-    static PUBLICATION_PANIC_ID: AtomicU64 = AtomicU64::new(0);
+    static PUBLICATION_PANIC_GATES: Mutex<Vec<(usize, CustodyId)>> = Mutex::new(Vec::new());
 
     fn arm(
         gates: &'static Mutex<Vec<(usize, Arc<OperationGate>)>>,
@@ -3112,15 +3114,32 @@ pub(crate) mod se3_seams {
         maybe_block(&RESERVE_INSERT_GATES, target(inner));
     }
 
-    pub(crate) fn arm_publication_panic(id: CustodyId) {
-        PUBLICATION_PANIC_ID.store(id.0, Ordering::SeqCst);
+    pub(crate) fn arm_publication_panic<B: CustodyBackend>(
+        registry: &CustodyRegistry<B>,
+        id: CustodyId,
+    ) {
+        PUBLICATION_PANIC_GATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((target(&registry.inner), id));
     }
 
-    pub(super) fn maybe_panic_before_missing_entry_retention(id: CustodyId) {
-        if PUBLICATION_PANIC_ID
-            .compare_exchange(id.0, 0, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
+    pub(super) fn maybe_panic_before_missing_entry_retention<B: CustodyBackend>(
+        inner: &Arc<RegistryInner<B>>,
+        id: CustodyId,
+    ) {
+        let armed = {
+            let mut gates = PUBLICATION_PANIC_GATES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            gates
+                .iter()
+                .position(|(target_registry, target_id)| {
+                    *target_registry == target(inner) && *target_id == id
+                })
+                .map(|position| gates.remove(position))
+        };
+        if armed.is_some() {
             panic!("se3 test seam: publication panic before missing-entry retention");
         }
     }

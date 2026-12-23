@@ -547,7 +547,7 @@ fn se3_a_publication_unwind_fails_closed_without_decrement_or_fabricated_row() {
     assert!(bound.status(id).is_none());
     assert_eq!(bound.pending_deposit_authorities(), Ok(2));
 
-    crate::exec::custody::se3_seams::arm_publication_panic(id);
+    crate::exec::custody::se3_seams::arm_publication_panic(&bound, id);
     let lease = backend.new_residual_lease();
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         first.on_owned_drop(lease)
@@ -576,6 +576,66 @@ fn se3_a_publication_unwind_fails_closed_without_decrement_or_fabricated_row() {
         .reserve(DispatchId(3), ExecutionId(3), ExecControl::new())
         .is_err());
     assert!(bound.resources().is_empty());
+}
+
+#[test]
+fn se3_a_publication_panic_seam_is_isolated_by_registry_identity_and_custody_id() {
+    let backend_a = FakeBackend::new();
+    let registry_a = CustodyRegistry::with_backend_capacity(backend_a.clone(), 2);
+    let bound_a = registry_a.bind_embedded().expect("bind A");
+    let backend_b = FakeBackend::new();
+    let registry_b = CustodyRegistry::with_backend_capacity(backend_b.clone(), 2);
+    let bound_b = registry_b.bind_embedded().expect("bind B");
+
+    let reservation_a = bound_a
+        .reserve(DispatchId(1), ExecutionId(1), ExecControl::new())
+        .expect("reserve A");
+    let id_a = reservation_a.id();
+    assert_eq!(id_a, CustodyId(1));
+    let reservation_b = bound_b
+        .reserve(DispatchId(1), ExecutionId(1), ExecControl::new())
+        .expect("reserve B");
+    let id_b = reservation_b.id();
+    assert_eq!(id_b, id_a, "both registries issue the same first custody id");
+
+    let deposit_a = reservation_a.deposit_handle();
+    reservation_a.cancel_no_spawn();
+    let deposit_b = reservation_b.deposit_handle();
+    reservation_b.cancel_no_spawn();
+
+    // Arm only registry A's equal-id missing-entry publication path.
+    crate::exec::custody::se3_seams::arm_publication_panic(&bound_a, id_a);
+
+    // Registry B has the same CustodyId(1) but must not consume A's seam or
+    // fault its own accounting; its late publication retains a normal row.
+    let lease_b = backend_b.new_residual_lease();
+    let published_b = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        deposit_b.on_owned_drop(lease_b)
+    }));
+    assert!(published_b.is_ok(), "B must not trip A's panic seam");
+    assert_eq!(bound_b.pending_deposit_authorities(), Ok(0));
+    let rows_b = bound_b.resources();
+    assert_eq!(rows_b.len(), 1, "{rows_b:?}");
+    assert!(rows_b[0].charged);
+    assert_eq!(rows_b[0].report.custody_id, id_b);
+    assert!(matches!(
+        &rows_b[0].owner,
+        ResourceState::Retained {
+            operation: "late_deposit_unclaimed",
+            ..
+        }
+    ));
+
+    // Registry A's own equal-id publication still hits its armed seam.
+    let lease_a = backend_a.new_residual_lease();
+    let published_a = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        deposit_a.on_owned_drop(lease_a)
+    }));
+    assert!(published_a.is_err(), "A's armed seam must still fire");
+    assert!(bound_a.pending_deposit_authorities().is_err());
+    assert!(bound_a.resources().is_empty());
+    assert_eq!(bound_b.pending_deposit_authorities(), Ok(0));
+    assert_eq!(bound_b.resources().len(), 1);
 }
 
 #[test]
