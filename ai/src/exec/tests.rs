@@ -104,27 +104,15 @@ fn custody_watch_outstanding_is_idempotent_after_confirmed_settlement() {
         output_limits: OutputLimits::default(),
         redaction: RedactionConfig::default(),
     };
+    let dispatch = req.dispatch_id;
     let result = mock.execute(req, ExecControl::new(), Arc::new(NullSink));
     let id = result.custody_id.expect("mock custody token");
     let executor: Arc<dyn ShellExecutor> = mock.clone();
-    let state = Arc::new(CustodyState {
-        done: AtomicBool::new(true),
-        settled: AtomicBool::new(false),
-        // The reported defect state: a stale cleanup-failed flag must
-        // not survive confirmed token settlement.
-        cleanup_failed: AtomicBool::new(true),
-        custody: std::sync::Mutex::new(Some(HeldCustody {
-            executor: executor.clone(),
-            id,
-            acknowledged: false,
-        })),
-        executor: std::sync::Mutex::new(Some(executor)),
-        execution_id: ExecutionId(7),
-        dispatch_id: DispatchId::mint(),
-        started: Instant::now(),
-        unconfirmed_abandoned: std::sync::Mutex::new(None),
-    });
-    let watch = CustodyWatch { state };
+    let ticket = WaiterTicket::arm(ExecutionId(7), dispatch, executor.clone()).unwrap();
+    let handle = ExecHandle::new(std::thread::spawn(move || result), ExecControl::new(), ExecutionId(7), false, OutputLimits::default(), None, 0).with_executor(executor).with_dispatch_id(dispatch);
+    let watch = ticket.offer(handle, None);
+    let until = Instant::now() + Duration::from_secs(3);
+    while watch.summary().is_none() { assert!(Instant::now() < until); std::thread::yield_now(); }
     assert!(!watch.outstanding(), "first observation sees confirmed settlement");
     assert!(
         !watch.outstanding(),

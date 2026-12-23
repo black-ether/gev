@@ -627,101 +627,68 @@ fn retained_charge_survives_report_eviction_and_concurrent_admission() {
 
 #[test]
 fn se3_a_shutdown_races_reserve_and_bind_atomically_on_embedded_core() {
-    use crate::exec::custody::se3_seams;
-    use std::sync::Barrier;
-
-    for iteration in 0..16u64 {
+    use super::super::se3_seams as gates;
+    let timeout = Duration::from_secs(3);
+    // First park the contender at the actual map-lock attempt (after the
+    // reserve fast-path check). Then close while holding that same lock.
+    for bind in [false, true] {
         let registry = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 2);
-        let bound = registry.bind_embedded().expect("bind");
-        let barrier = Arc::new(Barrier::new(2));
-        let racer = bound.clone();
-        let race_barrier = barrier.clone();
-        let dispatch = iteration + 1;
-        let reserve_thread = std::thread::spawn(move || {
-            race_barrier.wait();
-            racer.reserve(
-                DispatchId(dispatch),
-                ExecutionId(dispatch),
-                ExecControl::new(),
-            )
+        let contender = if bind { registry.clone() } else { registry.bind_embedded().unwrap() };
+        let attempt = if bind { gates::arm_attempt(&registry) } else { gates::arm_reserve_before_lock(&registry) };
+        let loser = std::thread::spawn(move || if bind { contender.bind_embedded().err() } else {
+            contender.reserve(DispatchId(1), ExecutionId(1), ExecControl::new()).err()
         });
-        barrier.wait();
-        let outcome = registry.shutdown(Duration::ZERO);
-        let reserved = reserve_thread.join().expect("reserve thread");
-        match reserved {
-            Ok(reservation) => {
-                assert!(
-                    matches!(outcome, ShutdownOutcome::Outstanding(_)),
-                    "iteration {iteration}: admitted reserve must be observed by shutdown"
-                );
-                reservation.cancel_no_spawn();
-                assert!(matches!(
-                    registry.shutdown(Duration::from_millis(10)),
-                    ShutdownOutcome::Drained
-                ));
-            }
-            Err(reason) => {
-                assert!(reason.contains("shut down"), "{reason}");
-                assert!(matches!(outcome, ShutdownOutcome::Drained));
-            }
-        }
+        assert!(attempt.wait_entered(timeout));
+        let snapshot = gates::arm_snapshot(&registry);
+        let shutdown = registry.clone();
+        let winner = std::thread::spawn(move || shutdown.shutdown(Duration::ZERO));
+        assert!(snapshot.wait_entered(timeout));
+        attempt.release();
+        snapshot.release();
+        assert!(matches!(winner.join().unwrap(), ShutdownOutcome::Drained));
+        assert!(loser.join().unwrap().unwrap().contains("shut down"));
     }
-
-    for iteration in 0..16u64 {
+    // Reverse each lock order. Keep the reservation alive through the
+    // snapshot: shutdown must actually signal its Running control.
+    for bind in [false, true] {
         let registry = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 2);
-        let binder = registry.clone();
-        let barrier = Arc::new(Barrier::new(2));
-        let race_barrier = barrier.clone();
-        let bind_thread = std::thread::spawn(move || {
-            race_barrier.wait();
-            binder.bind_embedded()
+        let first = if bind { registry.clone() } else { registry.bind_embedded().unwrap() };
+        let control = ExecControl::new();
+        let c = control.clone();
+        let inside = if bind { gates::arm_bind(&registry) } else { gates::arm_reserve_before_insert(&registry) };
+        let winner = std::thread::spawn(move || if bind { first.bind_embedded().unwrap(); None } else {
+            Some(first.reserve(DispatchId(1), ExecutionId(1), c).unwrap())
         });
-        barrier.wait();
-        let outcome = registry.shutdown(Duration::ZERO);
-        let bound = bind_thread.join().expect("bind thread");
-        assert!(matches!(outcome, ShutdownOutcome::Drained));
-        match bound {
-            Ok(bound_handle) => {
-                let err = bound_handle
-                    .reserve(
-                        DispatchId(iteration + 1),
-                        ExecutionId(iteration + 1),
-                        ExecControl::new(),
-                    )
-                    .err()
-                    .expect("closed core refuses admission");
-                assert!(err.contains("shut down"), "{err}");
-            }
-            Err(reason) => assert!(reason.contains("shut down"), "{reason}"),
-        }
+        assert!(inside.wait_entered(timeout));
+        let attempt = gates::arm_attempt(&registry);
+        let shutdown = registry.clone();
+        let closer = std::thread::spawn(move || shutdown.shutdown(Duration::ZERO));
+        assert!(attempt.wait_entered(timeout));
+        attempt.release();
+        inside.release();
+        let reservation = winner.join().unwrap();
+        assert_eq!(matches!(closer.join().unwrap(), ShutdownOutcome::Outstanding(_)), !bind);
+        assert_eq!(control.is_cancelled(), !bind);
+        if let Some(r) = reservation { r.cancel_no_spawn(); }
+        assert!(registry.bind_embedded().is_err());
+        assert!(registry.reserve(DispatchId(2), ExecutionId(2), ExecControl::new()).is_err());
     }
-
-    // Bind holds the map lock before publishing; shutdown blocks behind it,
-    // then closes the now-bound core under the same lock.
     let registry = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 2);
-    let gate = se3_seams::arm_bind(&registry);
+    let inside = gates::arm_reserve_before_insert(&registry);
+    let ordinary = registry.clone();
+    let worker = std::thread::spawn(move || reserve(&ordinary, 1));
+    assert!(inside.wait_entered(timeout));
+    let attempt = gates::arm_attempt(&registry);
     let binder = registry.clone();
-    let bind_thread = std::thread::spawn(move || binder.bind_embedded());
-    assert!(gate.wait_entered(Duration::from_secs(2)));
-    let shutdown_registry = registry.clone();
-    let shutdown_thread = std::thread::spawn(move || {
-        shutdown_registry.shutdown(Duration::ZERO)
-    });
-    std::thread::sleep(Duration::from_millis(10));
-    assert!(
-        !shutdown_thread.is_finished(),
-        "shutdown must serialize behind bind's held map lock"
-    );
-    gate.release();
-    let bound = bind_thread.join().unwrap().expect("bind wins lock first");
-    assert!(matches!(
-        shutdown_thread.join().unwrap(),
-        ShutdownOutcome::Drained
-    ));
-    assert!(bound
-        .reserve(DispatchId(1), ExecutionId(1), ExecControl::new())
-        .is_err());
-    assert!(bound.bind_embedded().is_err());
+    let binding = std::thread::spawn(move || binder.bind_embedded().unwrap());
+    assert!(attempt.wait_entered(timeout));
+    attempt.release();
+    inside.release();
+    let row = worker.join().unwrap();
+    let bound = binding.join().unwrap();
+    assert!(bound.reserve(DispatchId(2), ExecutionId(2), ExecControl::new()).is_err());
+    row.cancel_no_spawn();
+    bound.reserve(DispatchId(2), ExecutionId(2), ExecControl::new()).unwrap().cancel_no_spawn();
 }
 
 #[test]

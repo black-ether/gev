@@ -1135,6 +1135,8 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
     /// bound marker. A closed, already-bound or accounting-faulted core is
     /// refused without changing any flag.
     pub fn bind_embedded(&self) -> Result<CustodyRegistry<B>, String> {
+        #[cfg(test)]
+        se3_seams::at_lock_attempt(&self.inner);
         let mut map = self.map_lock();
         #[cfg(test)]
         crate::exec::custody::se3_seams::maybe_block_bind(&self.inner);
@@ -1451,8 +1453,12 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
         let start = Instant::now();
         let until = start.checked_add(deadline).unwrap_or(start);
         let shareds: Vec<EntryShared> = {
+            #[cfg(test)]
+            se3_seams::at_lock_attempt(&self.inner);
             let map = self.map_lock();
             self.inner.closed.store(true, Ordering::SeqCst);
+            #[cfg(test)]
+            se3_seams::at_shutdown_snapshot(&self.inner);
             map.entries.values().cloned().collect()
         };
         for shared in &shareds {
@@ -3047,6 +3053,13 @@ pub(crate) mod se3_seams {
             self.gate.release();
         }
     }
+
+    static ATTEMPT: Mutex<Vec<(usize, Arc<OperationGate>)>> = Mutex::new(Vec::new());
+    static SNAPSHOT: Mutex<Vec<(usize, Arc<OperationGate>)>> = Mutex::new(Vec::new());
+    pub(crate) fn arm_attempt<B: CustodyBackend>(r: &CustodyRegistry<B>) -> GateHandle { arm(&ATTEMPT, target(&r.inner)) }
+    pub(super) fn at_lock_attempt<B: CustodyBackend>(inner: &Arc<RegistryInner<B>>) { maybe_block(&ATTEMPT, target(inner)); }
+    pub(crate) fn arm_snapshot<B: CustodyBackend>(r: &CustodyRegistry<B>) -> GateHandle { arm(&SNAPSHOT, target(&r.inner)) }
+    pub(super) fn at_shutdown_snapshot<B: CustodyBackend>(inner: &Arc<RegistryInner<B>>) { maybe_block(&SNAPSHOT, target(inner)); }
 
     static BIND_GATES: Mutex<Vec<(usize, Arc<OperationGate>)>> = Mutex::new(Vec::new());
     static RESERVE_LOCK_GATES: Mutex<Vec<(usize, Arc<OperationGate>)>> = Mutex::new(Vec::new());

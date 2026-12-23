@@ -105,7 +105,48 @@ impl DispatchDescription {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldStage { Live, ResultPending, Transferring, Held, Unconfirmed }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionHold {
+    pub origin: RequestOrigin,
+    pub execution_id: ExecutionId,
+    pub dispatch_id: DispatchId,
+    pub stage: HoldStage,
+    pub token: Option<CustodyId>,
+}
+
 impl Session {
+    pub fn execution_hold(&mut self) -> Option<ExecutionHold> {
+        self.refresh_custody_hold();
+        let (origin, execution_id, dispatch_id) = self.hold_key.as_ref()?;
+        let (stage, token) = if let Some(handle) = &self.exec_handle {
+            (if handle.worker.is_finished() { HoldStage::ResultPending } else { HoldStage::Live }, None)
+        } else if let Some(watch) = &self.custody {
+            match watch.status() {
+                (false, _) => (HoldStage::Transferring, None),
+                (true, Some(id)) => (HoldStage::Held, Some(id)),
+                (true, None) => (HoldStage::Unconfirmed, None),
+            }
+        } else if let Some((_, id)) = self.exec_custody.as_ref() {
+            (HoldStage::Held, Some(*id))
+        } else if self.exec_unconfirmed.is_some() || exec::custody_failure(*dispatch_id).is_some() {
+            (HoldStage::Unconfirmed, None)
+        } else { return None; };
+        Some(ExecutionHold { origin: origin.clone(), execution_id: *execution_id, dispatch_id: *dispatch_id, stage, token })
+    }
+
+    pub fn retirement_summary(&self) -> Option<exec::RetirementSummary> {
+        self.custody.as_ref().and_then(CustodyWatch::summary).or_else(|| self.terminal.clone())
+    }
+
+    /// Also covers last-holder failures from a different Session attached to
+    /// this same executor. A clean registry snapshot is not enough for reuse.
+    pub fn executor_retirement_pending(&self) -> bool {
+        self.executor.as_ref().is_some_and(exec::executor_failed)
+    }
+
     pub fn live_dispatch(&self) -> Option<DispatchDescription> {
         let (revision, description) = self.live_description.as_ref()?;
         let mut view = description.clone();
