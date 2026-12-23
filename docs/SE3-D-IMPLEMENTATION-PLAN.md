@@ -2,7 +2,8 @@
 
 ## Decision and scope
 
-Implement **D1 → D2 → D3 → C** on the accepted A/B contracts. The baseline is
+The accepted architecture and delivery order are **D1 → D2 → D3 → C** on the accepted
+A/B contracts. The baseline is
 `shell-execution` at `a7688de`, also the starting point of `feat/se3-d-recording`.
 The [master plan, section D](SE3-EMBEDDED-HOST-IMPLEMENTATION-PLAN.md#d--recording-storage-and-degradation)
 governs. The supplied full cross-platform pass is baseline evidence. All gates below are for
@@ -227,11 +228,12 @@ a string path is racy.
    sidecar **before** selecting its reference in the event. Any failure selects null
    (`payload` or `response`), omits the digest, increments errors and records the reason.
    An unreferenced private partial file may remain. Never reuse it.
-4. `request_start` currently computes `sha256_hex(body)` before scrubbing. For embedded
-   SHELL use only the exact stored scrubbed bytes, `sha256_basis = "stored_payload"`.
-   Preserve `bytes` as request size and distinguish stored size when different. For clean
-   shell-off bytes preserve existing fields and digest. For a changed embedded sidecar
-   propose the same stored-byte hash and basis even with SHELL off (review below). Omit
+4. `request_start` currently computes `sha256_hex(body)` before scrubbing. For every
+   embedded recording, including shell-off sessions, compute SHA-256 over the exact
+   stored bytes when scrubbing changes a fingerprinted payload and label it
+   `sha256_basis = "stored_payload"`. Preserve existing hashes for unchanged payloads
+   and the healthy legacy shell-off field set. Preserve `bytes` as request size and
+   distinguish stored size when different. Omit
    unavailable hashes. Audit `turn_effective_record`'s prompt hash as well, computing only
    from safe projection when sensitive. No hash of omitted or unsanitized sensitive evidence.
 5. Write one UTF-8 object and LF in FIFO order. Flush each event for live visibility.
@@ -242,6 +244,11 @@ a string path is racy.
    releases credits. No synchronous retries, alternate sink or claim of persistence on enqueue.
 
 ### D1 completion gate
+
+With SHELL both enabled and disabled, independently hash the referenced sidecar bytes.
+For changed payloads verify the stored digest and basis and absence of the original digest.
+For unchanged payloads compare against the existing hash and healthy legacy fields.
+For omitted or failed payloads assert a null reference and no digest.
 
 Use controllable storage operations inside ailog plus actual private roots. Gate each open,
 write, flush and close with entered/release acknowledgements. Hold one dequeued unit, fill
@@ -267,13 +274,24 @@ unaccounted allocations, a broken reference, writer access to producer state or 
 Keep the envelope `ts`, `session_id`, `kind`, numeric `turn_id`, current JSON names and
 types. Extend embedded fields through private projections so users constructing the existing
 public structs and the synchronous SE1 mock path remain compatible. Record timestamps at
-production, never when the disk unblocks. In embedded SHELL sessions add a monotonic
-`record_seq` at logical commit, starting at one, including failed offers and suppressed ends.
-It orders evidence within a recording only.
+production, never when the disk unblocks.
+
+**Session owns turn and round identity.** Use `Session::request_origin` and the frozen
+`RequestOrigin { session_id, turn, request }` from the committed turn and logical
+`turn_request_seq` for request records, retrieval links and execution origins. Carry that
+identity through redispatch, cancellation and transfer. Never derive it from logger counters,
+enqueue success, persisted event counts or reader ordinals. A lost record leaves a gap.
+
+**Every embedded recording tracks logical order**, including NEED-only, ordinary explicit
+logging and generation. Advance `record_seq` from one exactly once per claimed logical event,
+including projection/encoding losses, rejected offers and suppressed ends. Commit a failure
+as a counted loss even if encoding produced no buffer. Duplicate claims and sidecar fallback
+consume no additional sequence. Keep the counter internal on healthy legacy shell-off records.
+Expose it on embedded SHELL records and report gaps on degradation as specified below.
 
 | Producer | Required logical transition and persisted evidence |
 |---|---|
-| `Session::send → dispatch_with` | `session_start`, optional title `metadata_update`, `turn_start` with effective config, then `request_start` before the first provider worker. Record effective SHELL alongside NEED for SHELL turns. No turn on refusal or soft-cap warning. Use the committed numeric sequence and `turn_request_seq`, assert agreement with `log_req_seq`. |
+| `Session::send → dispatch_with` | `session_start`, optional title `metadata_update`, `turn_start` with effective config, then `request_start` before the first provider worker. Record effective SHELL alongside NEED for SHELL turns. No turn on refusal or soft-cap warning. Use the Session origin even when a preceding record was lost. |
 | `run_request`, `cancel`, reset/disconnect | Keep timing publication before trace and terminal send. Claim `request_end` once by (turn, request), preserving outcome, HTTP status, duration, TTFT, optional raw usage and response `content/reasoning/need/partial`. Distinguish cancellation's host timing from transport facts. A reset can precede a late worker end. Preserve a disconnect gap if no terminal trace exists. Never invent a successful response. |
 | `finish_done → do_fetch` | A completed NEED response that really fetches gives a single `retrieval` linked by turn, completed `request_id` and per-turn `retrieval_id`, with lines, bytes, duration and optional result. Follow-up gets a new request number. The parsed response hint alone cannot establish execution. |
 | `finish_shell_request`, `refuse_shell_attempt`, `start_execution` errors | Claim one `execution_attempt` with Session-local `execution_id`, `executed: false`, `refused` or `malformed`, safe reason and additive `origin_turn`, `origin_request`. No pair. Cover malformed/validation, no executor/scope, invalid cwd, live/retiring refusal, exhaustion, waiter arm and worker spawn failure. Never emit `denied`. |
@@ -302,6 +320,16 @@ registry refusal **inside** execute belongs to the started pair. No new prefligh
    publication. No I/O or wait for recording between join and publication. Only poll delivers
    `ExecutionCompleted`, inserts history and may redispatch. Late transfer can only record
    and settle. A retained/unjoinable handle remains B evidence.
+
+   **B2 publication is unconditional after join and custody observation.** In
+   `run_waiter` retain the terminal summary and proof independently of recording. Contain
+   all recording-only work from projection through encoding and submission within a narrow
+   fallible boundary outside the slot lock. Catch recording unwinds there. On failure mark
+   loss best-effort without another fallible logging call. Every branch reaches the same
+   B2 publication of proof, `Phase::Done` and `state.classify` exactly once. Never return
+   early, unwind through `Claim`, or convert a recording fault into retained custody.
+   Keep the offer before publication so finish can include available late evidence.
+   Apply the same isolation to poll so recording cannot trip `PollObligation`.
 3. Pin identity and clamp from the handle. Reuse `exec/collector.rs::normalize_excerpt`
    and Session revision checks, including a second normalization after redaction. Check
    reported truncation, omitted counts and actual oversize even for replacement executors.
@@ -386,6 +414,20 @@ joins, claims, actual writes, amendments and releases. Check repeated identical 
 reserved turn gaps, same local ID in another Session, all refusal paths, rechecks, worker
 and executor panic, redispatch refusal and a nonzero child followed by an answer. Compare
 normal and transferred projections for identical inputs. No second end or late history.
+
+Gate `run_waiter` at joined and publication. Inject a returned error and a caught unwind
+separately at terminal projection, encoding and submission, plus full and disconnected
+queues. For settled and unresolved fixtures, hold storage blocked and require publication
+and waiter exit under watchdog before release. Compare against recording off. Assert one
+join, exactly one proof publication, identical summary, watch classification, failure roots
+and B3 health, with no duplicate end, false release or extra retention. Fail D2 if any
+recording fault prevents publication.
+
+Across all embedded modes force a lost logical event between two successful offers.
+Inspect the internal sequence, first loss and next writable report, including shell-off
+legacy field checks. Compare Session origins and live boundaries with recording off,
+healthy and degraded across burned turn IDs, missing request records and redispatch.
+Require identical turn/request identities and links for surviving evidence.
 
 Split short, overlapping, JSON-sensitive and multibyte secrets at every chunk, UTF-8, ANSI,
 escape, head/tail and notice boundary. Register during collection and between encoding and
@@ -661,15 +703,13 @@ current shell playback support.
    writable sink, consumer break or result dependent on recording. Full candidate CI,
    real-provider smoke and repeated maximum-turn disk growth are E evidence.
 
-## Decisions for review and handoff
+## Accepted decisions and handoff
 
-* **One compatibility edge needs owner review.** For changed shell-off embedded request
-  payloads, preserving the previous pre-scrub hash conflicts with exact sidecar verification
-  and privacy. Recommend the D1 stored-byte rule with an additive basis for those records.
-  Keep healthy unchanged shell-off logs identical, all disabled paths empty, and synchronous
-  daemon/editor behavior unchanged. If strict byte parity is required even for redacted
-  shell-off logs, settle this before enabling D3. Never publish a sensitive raw fingerprint
-  as a workaround.
+* The owner approved D1's stored-payload SHA-256 rule for changed embedded payloads,
+  including shell-off sessions. Unchanged hashes and healthy legacy fields stay compatible.
+  D2 requires logical sequencing in every embedded recording, Session-native turn and round
+  identities, and unconditional B2 terminal custody publication through recording failures.
+  Keep all disabled paths empty and synchronous daemon/editor behavior unchanged.
 * The readiness limit, scratch/table bounds, two protected footer slots and optional
   next-request link are proposed implementation choices to validate at the gates.
   No owner change to the master queue totals, logging policy, custody or exit rules is needed.
