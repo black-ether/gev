@@ -2589,121 +2589,16 @@ impl Session {
 
     /// Process the live execution's terminal result once, non-blocking.
     fn poll_execution_result(&mut self, outcomes: &mut Vec<Outcome>) {
-        if self.exec_handle.as_ref().is_some_and(|h| !h.worker.is_finished()) {
+        if !self.exec_handle.as_ref().is_some_and(|h| h.worker.is_finished()) {
             return;
         }
-        let received = match &self.exec_result_rx {
-            Some(rx) => match rx.try_recv() {
-                Ok(result) => Some(Ok(result)),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err(())),
-            },
-            None => None,
-        };
-        let Some(received) = received else { return };
-        let _obligation = self.exec_handle.as_ref().map(|h| exec::PollObligation(h.execution_id, h.dispatch_id, h.executor.clone()));
+        let ExecHandle { worker, execution_id: exec_id, logger, turn_id, timeout_clamped,
+            output_limits: limits, redaction_revision: collection_revision, executor: result_executor,
+            dispatch_id, .. } = self.exec_handle.take().unwrap();
+        let _obligation = exec::PollObligation(exec_id, dispatch_id, result_executor.clone());
         drop(self.waiter.take()); // disconnected empty slot: poll alone owns the join
+        let mut result = exec::join_result(worker, exec_id, self.exec_result_rx.take());
         self.live_description = None;
-        self.exec_result_rx = None;
-        let handle = self.exec_handle.take();
-        let (
-            mut result,
-            logger,
-            turn_id,
-            exec_id,
-            timeout_clamped,
-            limits,
-            collection_revision,
-            mut result_executor,
-            dispatch_id,
-        ) = match (received, handle)
-        {
-            (Ok(mut result), Some(handle)) => {
-                let ExecHandle {
-                    worker,
-                    control: _,
-                    execution_id,
-                    timeout_clamped,
-                    output_limits,
-                    logger,
-                    turn_id,
-                    redaction_revision,
-                    executor,
-                    dispatch_id,
-                } = handle;
-                if worker.join().is_err() {
-                    result.cleanup = CleanupStatus::Failed(CleanupFailure::unattempted("worker panicked after result delivery"));
-                }
-                (
-                    result,
-                    logger,
-                    turn_id,
-                    execution_id,
-                    timeout_clamped,
-                    output_limits,
-                    redaction_revision,
-                    executor,
-                    dispatch_id,
-                )
-            }
-            (Ok(result), None) => {
-                let id = result.execution_id;
-                let clamped = result.timeout_clamped;
-                (
-                    result,
-                    self.log.clone(),
-                    self.current_turn_for_records(),
-                    id,
-                    clamped,
-                    OutputLimits::default(),
-                    u64::MAX,
-                    None,
-                    DispatchId(0),
-                )
-            }
-            (Err(()), Some(handle)) => {
-                let ExecHandle {
-                    worker,
-                    control: _,
-                    execution_id,
-                    timeout_clamped,
-                    output_limits,
-                    logger,
-                    turn_id,
-                    redaction_revision,
-                    executor,
-                    dispatch_id,
-                } = handle;
-                let joined = worker.join();
-                let result = match joined {
-                    Ok(result) => result,
-                    Err(_) => {
-                        let mut r = ExecResult::new(
-                            execution_id,
-                            ExecOutcome::Uncertain(
-                                "execution worker terminated unexpectedly".to_string(),
-                            ),
-                        );
-                        r.cleanup = CleanupStatus::Failed(CleanupFailure::unattempted(
-                            "execution worker terminated unexpectedly; custody preserved for registry observation",
-                        ));
-                        r
-                    }
-                };
-                (
-                    result,
-                    logger,
-                    turn_id,
-                    execution_id,
-                    timeout_clamped,
-                    output_limits,
-                    redaction_revision,
-                    executor,
-                    dispatch_id,
-                )
-            }
-            (Err(()), None) => return,
-        };
         // SE2a.3-C1 custody barrier: the worker has been joined and
         // the result is about to be delivered. A non-Complete result
         // with no token recovers custody by the globally unique
@@ -2712,13 +2607,7 @@ impl Session {
         // releasing. A token follows the registry until a
         // barrier-releasing phase (Confirmed Reclaimed or recorded
         // Abandoned) is observed.
-        let previous_progress = self.exec_progress.take();
-        if result_executor.is_none() {
-            result_executor = previous_progress
-                .as_ref()
-                .map(|p| p.executor.clone())
-                .or_else(|| self.live_executor.take());
-        }
+        self.exec_progress = None;
         self.live_executor = None;
         if let Some(executor) = result_executor {
             if result.custody_id.is_none() {

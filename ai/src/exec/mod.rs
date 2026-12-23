@@ -1525,7 +1525,7 @@ pub(crate) fn recover_dispatch_custody(
 
 mod worker_custody;
 pub use worker_custody::{custody_failures, custody_failure, spawn_custody_joiner, CustodyFailure, CustodyWatch, RetirementSummary};
-pub(crate) use worker_custody::{WaiterTicket, PollObligation, retain_unconfirmed, executor_failed};
+pub(crate) use worker_custody::{executor_failed, join_result, retain_unconfirmed, PollObligation, WaiterTicket};
 
 /// Normalize an absolute/relative path lexically without touching
 /// the filesystem: resolves `.`/`..` components against a base.

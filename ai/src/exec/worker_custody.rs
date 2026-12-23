@@ -261,31 +261,44 @@ impl WaiterTicket {
         handle: ExecHandle,
         result: Option<mpsc::Receiver<ExecResult>>,
     ) -> CustodyWatch {
-        let mut offer = OfferGuard { ticket: self, work: Some(Offered { handle, result }) };
+        let mut offer = OfferGuard {
+            ticket: self,
+            work: Some(Offered { handle, result }),
+        };
         let watch = CustodyWatch(Arc::new(Observer(offer.ticket.state.clone())));
-        #[cfg(test)] offer.ticket.state.hooks.at("before publish");
+        #[cfg(test)]
+        offer.ticket.state.hooks.at("before publish");
         offer.publish();
-        #[cfg(test)] offer.ticket.state.hooks.at("after publish");
+        #[cfg(test)]
+        offer.ticket.state.hooks.at("after publish");
         watch
     }
 }
 
 /// If the offering thread unwinds, offer the handle before the sender's
 /// destructor wakes the waiter. The last-watch destructor can run first.
-struct OfferGuard { ticket: WaiterTicket, work: Option<Offered> }
+struct OfferGuard {
+    ticket: WaiterTicket,
+    work: Option<Offered>,
+}
 impl OfferGuard {
     fn publish(&mut self) {
         let Some(work) = self.work.take() else { return };
         let state = &self.ticket.state;
         let mut s = lock(&state.slot);
-        if matches!(s.phase, Phase::WaiterLost) { state.retain(&mut s, Some(work), "before offer"); }
-        else {
+        if matches!(s.phase, Phase::WaiterLost) {
+            state.retain(&mut s, Some(work), "before offer");
+        } else {
             s.phase = Phase::Offered(work);
             state.classify(&mut s);
         }
     }
 }
-impl Drop for OfferGuard { fn drop(&mut self) { self.publish(); } }
+impl Drop for OfferGuard {
+    fn drop(&mut self) {
+        self.publish();
+    }
+}
 
 // Also covers caller-created handles: Builder never owns the only handle.
 pub fn spawn_custody_joiner(handle: ExecHandle) -> CustodyWatch {
@@ -325,6 +338,30 @@ impl Drop for Claim {
         }
     }
 }
+pub(crate) fn join_result(
+    worker: std::thread::JoinHandle<ExecResult>,
+    id: ExecutionId,
+    rx: Option<mpsc::Receiver<ExecResult>>,
+) -> ExecResult {
+    match worker.join() {
+        Ok(result) => result,
+        Err(_) => {
+            let failed = CleanupStatus::Failed(CleanupFailure::unattempted(
+                "execution worker terminated unexpectedly",
+            ));
+            let mut result = rx.and_then(|r| r.try_recv().ok()).unwrap_or_else(|| {
+                parked_result(
+                    id,
+                    ExecOutcome::Uncertain("execution worker panicked".into()),
+                    failed.clone(),
+                )
+            });
+            result.cleanup = failed;
+            result
+        }
+    }
+}
+
 fn run_waiter(state: Arc<State>, wait: mpsc::Receiver<()>) {
     #[cfg(test)]
     let _exit = ExitAck(lock(&state.hooks.exit).take());
@@ -352,23 +389,7 @@ fn run_waiter(state: Arc<State>, wait: mpsc::Receiver<()>) {
     #[cfg(test)]
     state.hooks.joins.fetch_add(1, Ordering::SeqCst);
     let Offered { handle, result: rx } = claim.work.take().unwrap();
-    let result = match handle.worker.join() {
-        Ok(result) => result,
-        Err(_) => {
-            let failed = CleanupStatus::Failed(CleanupFailure::unattempted(
-                "execution worker terminated unexpectedly",
-            ));
-            let mut result = rx.and_then(|r| r.try_recv().ok()).unwrap_or_else(|| {
-                parked_result(
-                    state.id,
-                    ExecOutcome::Uncertain("execution worker panicked".into()),
-                    failed.clone(),
-                )
-            });
-            result.cleanup = failed;
-            result
-        }
-    };
+    let result = join_result(handle.worker, state.id, rx);
     lock(&state.slot).terminal = Some(RetirementSummary {
         execution_id: state.id,
         dispatch_id: state.dispatch,

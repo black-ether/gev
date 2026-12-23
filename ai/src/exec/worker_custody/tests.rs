@@ -83,6 +83,164 @@ fn last_observer_races_offer_claim_join_and_publication() {
     }
 }
 #[test]
+fn offer_guard_finishes_publication_if_retiring_thread_unwinds() {
+    for stage in ["before publish", "after publish"] {
+        let (state, exit) = fixture();
+        let dispatch = state.dispatch;
+        let (entered, release) = gate(&state, stage);
+        let ticket = WaiterTicket::launch(state.clone()).unwrap();
+        let handle = handle(&state);
+        let retiring = std::thread::spawn(move || drop(ticket.offer(handle, None)));
+        entered.recv_timeout(LIMIT).unwrap();
+        release.send(false).unwrap();
+        assert!(retiring.join().is_err());
+        exit.recv_timeout(LIMIT).unwrap();
+        assert_eq!(state.hooks.joins.load(Ordering::SeqCst), 1);
+        assert_eq!(state.hooks.publications.load(Ordering::SeqCst), 1);
+        assert!(custody_failure(dispatch).is_none());
+    }
+}
+
+#[derive(Default)]
+struct Registry {
+    row: Mutex<Option<CustodyReport>>,
+    calls: std::sync::atomic::AtomicUsize,
+    acks: std::sync::atomic::AtomicUsize,
+}
+impl ShellExecutor for Registry {
+    fn execute(
+        &self,
+        _: PreparedExecRequest,
+        _: ExecControl,
+        _: Arc<dyn ExecutionSink>,
+    ) -> ExecResult {
+        unreachable!()
+    }
+    fn custody_status(&self, _: CustodyId) -> Option<CustodyReport> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        lock(&self.row).clone()
+    }
+    fn custody_status_for_dispatch(&self, _: DispatchId) -> Option<CustodyReport> {
+        self.custody_status(CustodyId(5))
+    }
+    fn outstanding_custody(&self) -> Vec<CustodyReport> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        vec![]
+    }
+    fn acknowledge_custody(&self, _: CustodyId) {
+        self.acks.fetch_add(1, Ordering::SeqCst);
+    }
+    fn abandon_custody(&self, _: CustodyId) -> Option<CustodyReport> {
+        unreachable!()
+    }
+    fn shutdown(&self, _: Duration) -> ShutdownOutcome {
+        unreachable!()
+    }
+}
+#[test]
+fn one_recovery_pass_on_orphan_and_late_token_on_surviving_watch() {
+    for orphan in [true, false] {
+        let registry = Arc::new(Registry::default());
+        let (id, dispatch) = (ExecutionId(5), DispatchId::mint());
+        let state = State::new(id, dispatch, Some(registry.clone()));
+        let (done, exit) = mpsc::channel();
+        *lock(&state.hooks.exit) = Some(done);
+        let (entered, release) = gate(&state, "joined");
+        let mut row = unconfirmed_custody_report(
+            id,
+            dispatch,
+            Instant::now(),
+            CustodyPhase::Unresolved,
+            String::new(),
+        );
+        row.custody_id = CustodyId(5);
+        let worker = std::thread::spawn(move || {
+            parked_result(
+                id,
+                ExecOutcome::Exited(7),
+                CleanupStatus::Failed(CleanupFailure::unattempted("injected")),
+            )
+        });
+        let handle = ExecHandle::new(
+            worker,
+            ExecControl::new(),
+            id,
+            false,
+            OutputLimits::default(),
+            None,
+            0,
+        )
+        .with_executor(registry.clone())
+        .with_dispatch_id(dispatch);
+        let mut watch = Some(
+            WaiterTicket::launch(state.clone())
+                .unwrap()
+                .offer(handle, None),
+        );
+        entered.recv_timeout(LIMIT).unwrap();
+        if orphan {
+            drop(watch.take());
+            *lock(&registry.row) = Some(row.clone());
+        }
+        release.send(true).unwrap();
+        exit.recv_timeout(LIMIT).unwrap();
+        assert_eq!(state.hooks.publications.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            registry.calls.load(Ordering::SeqCst),
+            if orphan { 1 } else { 2 }
+        );
+        // The waiter is gone even with a non-releasing row. All further
+        // queries below are made explicitly by the surviving observer.
+        if let Some(watch) = watch {
+            assert_eq!(watch.status(), (true, None));
+            *lock(&registry.row) = Some(row.clone());
+            assert!(watch.outstanding());
+            assert_eq!(watch.status(), (true, Some(row.custody_id)));
+            row.phase = CustodyPhase::Reclaimed;
+            row.dispatch_id = DispatchId::mint();
+            *lock(&registry.row) = Some(row.clone());
+            assert!(
+                watch.outstanding(),
+                "wrong dispatch cannot release known token"
+            );
+            *lock(&registry.row) = None;
+            assert!(watch.outstanding(), "missing known row is not reclaimed");
+            row.dispatch_id = dispatch;
+            *lock(&registry.row) = Some(row);
+            assert!(!watch.outstanding());
+            *lock(&registry.row) = None;
+            assert!(!watch.outstanding());
+            assert_eq!(registry.acks.load(Ordering::SeqCst), 1);
+        }
+        assert!(custody_failure(dispatch).is_none());
+        let weak = Arc::downgrade(&state);
+        drop(state);
+        assert!(weak.upgrade().is_none());
+        if orphan {
+            assert_eq!(registry.calls.load(Ordering::SeqCst), 1);
+        }
+    }
+}
+#[test]
+fn worker_return_on_disconnect_and_delivered_result_on_post_send_panic() {
+    let id = ExecutionId(11);
+    for delivered in [true, false] {
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = ExecResult::new(id, ExecOutcome::Exited(8));
+            if delivered {
+                tx.send(result).unwrap();
+                panic!("private post-send payload");
+            }
+            drop(tx);
+            result
+        });
+        let result = join_result(worker, id, Some(rx));
+        assert_eq!(result.outcome.exit_code(), Some(8));
+        assert_eq!(result.cleanup == CleanupStatus::Complete, !delivered);
+    }
+}
+#[test]
 fn handoff_fault_retains_exactly_one_root_in_subprocess() {
     const ENV: &str = "GEV_B2_WAITER_FAULT";
     if let Ok(stage) = std::env::var(ENV) {
