@@ -108,7 +108,7 @@ ai/src/manage.rs    provider definition management over ai.toml
 ai/src/gevcard.rs   credential store (file / keyring backends)
 ai/src/persist.rs   locked atomic persistence (+ statefile.rs, aistate.rs)
 ai/src/paths.rs     the one config-root resolution chain
-ai/src/ailog.rs     research logging (opt-in now; SE3 agent-mode default or explicit override)
+ai/src/ailog.rs     research logging
 ```
 
 Private child modules under `windows/` and `windows/transport/` are internal
@@ -173,41 +173,13 @@ src/detect.rs    language detection (+ rules.rs, lines.rs)
   `Finished` → `Released` → EOF. Network configuration belongs
   to the executing runtime — a frontend's proxy settings do not
   affect a running daemon. The editor never uses this path.
-- **Shell execution is a replaceable executor under shared
-  custody, not yet host-enabled.** No production host attaches an
-  executor yet; the profile `shell` capability defaults off. SE2-H host
-  safety has independent H-E3 acceptance (evaluated at `8142087`;
-  later PowerShell UTF-8 correction) but does not enable a host. At
-  the current code level Session mints the dispatch identity and
-  holds at most one `ShellExecutor`, absent by default; the current
-  approval-specific interfaces are obsolete. Unix process groups
-  and Windows Job Objects with an overlapped reader supervise under
-  the shared custody model in `ai/src/exec/custody.rs`. Windows uses
-  fixed internal owner-approved resource defaults (active-process
-  256, 1 GiB available-commit floor, 50% job-commit ceiling, 16 GiB
-  cap, no lower clamp) with no configuration surface; Unix accepts
-  no equivalent process-count or memory limits or admission checks
-  and no Windows-equivalent containment claim. Physical Ctrl+Break
-  routing and separate Windows Console Host versus Windows Terminal
-  default-terminal compatibility testing remain deferred. Embedded
-  executor shutdown remains process-terminal.
-- **SE3 is the next host-enablement gate (planned policy, not
-  current implemented behaviour).** SE3 will enforce single-execution
-  admission, retain the concrete executor for bounded shutdown and
-  unresolved-custody reporting (exit code 3), cover launch paths,
-  and establish that explicit effective `SHELL` capability authorizes
-  autonomous execution without per-command consent; daemon and
-  editor shell execution remain refused during SE3, and obsolete
-  approval-specific interfaces are removed. SE3 will also preserve
-  capability freshness and cancellation, generation-only `gev -c`,
-  mode-dependent logging defaults (agentic NEED or SHELL invocations
-  log by default; ordinary Q&A and `gev -c` stay off by default;
-  explicit logging overrides remain supported), and execution
-  recording/redaction/spill/quota/degradation and platform/real-
-  provider verification. See [shell-execution invariants](docs/ENGINEERING.md#shell-execution-invariants),
-  [SE3-A plan](docs/SE3-A-IMPLEMENTATION-PLAN.md), [H-E1](tasks/archive/eval-se2-h-e1-host-safety-1222-1429.md),
-  [H-E2](tasks/archive/eval-se2-h-e2-host-safety-1222-2123.md), [H-E3](tasks/archive/eval-se2-h-e3-macos-1222-2215.md),
-  and the [PowerShell UTF-8 correction](tasks/archive/fix-powershell-utf8-1223-0026.md).
+- **Shell execution is a replaceable executor owned by `gev-ai`.**
+  `gev-ai` owns `ShellExecutor` and the shared custody model;
+  Session may hold at most one `ShellExecutor`, and platform
+  backends sit behind that boundary. Hosts attach an executor
+  explicitly; no production host attaches one yet. SE3 connects the
+  embedded CLI host. See [shell-execution invariants](docs/ENGINEERING.md#shell-execution-invariants)
+  for detail.
 - **gev ↔ gev-editor is a registry dispatch, not a sibling
   call.** `gev open`/`new` resolve the registration under the
   config root and spawn argv-only with a cleared environment,
