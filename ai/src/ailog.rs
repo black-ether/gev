@@ -43,6 +43,9 @@
 //! `log_errors`) and swallowed; logging can never
 //! fail a request, the panel, or the process.
 
+#[allow(dead_code)] // Until the private destination and producer are wired.
+mod embedded;
+
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -823,10 +826,21 @@ enum PayloadKind {
 pub struct AiLogger {
     dir: PathBuf,
     session_id: String,
-    inner: Mutex<Inner>,
+    secrets: SecretSet,
+    storage: Storage,
+}
+
+enum Storage {
+    Sync(Mutex<Inner>),
 }
 
 impl AiLogger {
+    fn synchronous(&self) -> &Mutex<Inner> {
+        match &self.storage {
+            Storage::Sync(inner) => inner,
+        }
+    }
+
     /// Create the session directory under `base`
     /// (`<base>/<stamp>-<id>/` plus its `payloads/`)
     /// and open its `events.jsonl`. `None` when the
@@ -854,12 +868,14 @@ impl AiLogger {
         let file = crate::temp::private_file_mode(&mut options)
             .open(dir.join("events.jsonl"))
             .ok()?;
+        let secrets = SecretSet::new();
         Some(Arc::new(AiLogger {
+            secrets: secrets.clone(),
             dir,
             session_id,
-            inner: Mutex::new(Inner {
+            storage: Storage::Sync(Mutex::new(Inner {
                 file: Some(file),
-                secrets: SecretSet::new(),
+                secrets,
                 errors: 0,
                 turns: HashMap::new(),
                 finalized: HashMap::new(),
@@ -873,7 +889,7 @@ impl AiLogger {
                 session_end_written: false,
                 recorded_title: None,
                 recorded_repository: None,
-            }),
+            })),
         }))
     }
 
@@ -890,8 +906,7 @@ impl AiLogger {
     /// from everything it records. The value itself is
     /// kept only in memory, only for this.
     pub fn add_secret(&self, secret: Option<&str>) {
-        let inner = self.inner.lock().unwrap();
-        inner.secrets.add(secret);
+        self.secrets.add(secret);
     }
 
     /// The shared secret set this logger scrubs with: a
@@ -899,13 +914,12 @@ impl AiLogger {
     /// registrations made on either side protect the
     /// model-facing observation path as well.
     pub fn secret_set(&self) -> SecretSet {
-        let inner = self.inner.lock().unwrap();
-        inner.secrets.clone()
+        self.secrets.clone()
     }
 
     /// How many record writes have failed so far.
     pub fn log_errors(&self) -> u64 {
-        self.inner.lock().unwrap().errors
+        self.synchronous().lock().unwrap().errors
     }
 
     // -- scrubbing ------------------------------------
@@ -1082,7 +1096,7 @@ impl AiLogger {
     /// and seeds the log's recorded-title state so a
     /// later attach does not duplicate it.
     pub fn session_start(&self, fields: serde_json::Value) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.synchronous().lock().unwrap();
         if let Some(title) = fields.get("title") {
             inner.recorded_title = Some(match title {
                 serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
@@ -1109,7 +1123,7 @@ impl AiLogger {
     /// instance because `session_start` carried it), no event
     /// is written.
     pub fn repository_update(&self, repository: Option<serde_json::Value>) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.synchronous().lock().unwrap();
         let target = match repository {
             Some(serde_json::Value::Null) | None => None,
             Some(value) => Some(value),
@@ -1140,7 +1154,7 @@ impl AiLogger {
     /// (for instance because `session_start` carried it),
     /// no event is written.
     pub fn metadata_update(&self, title: Option<&str>) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.synchronous().lock().unwrap();
         let target = title.filter(|t| !t.is_empty()).map(str::to_string);
         if inner.recorded_title.as_ref() == Some(&target) {
             return;
@@ -1166,7 +1180,7 @@ impl AiLogger {
         target: &TargetInfo,
         effective: serde_json::Value,
     ) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.synchronous().lock().unwrap();
         inner.turns.insert(
             turn_id,
             TurnAgg {
@@ -1214,7 +1228,7 @@ impl AiLogger {
     ) {
         let name = format!("t{turn_id}-r{request_id}-request.json");
         let sha = sha256_hex(body);
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.synchronous().lock().unwrap();
         let written = Self::write_payload(&mut inner, &self.dir, &name, body, PayloadKind::Json);
         let mut fields = serde_json::json!({
             "turn_id": turn_id,
@@ -1238,7 +1252,7 @@ impl AiLogger {
     /// false — the client worker and the panel's
     /// cancellation path race to claim it.
     pub fn request_end(&self, end: RequestEnd) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.synchronous().lock().unwrap();
         if !inner.ended_requests.insert((end.turn_id, end.request_id)) {
             return false;
         }
@@ -1330,7 +1344,7 @@ impl AiLogger {
         duration_ms: u64,
     ) {
         let name = format!("t{turn_id}-ret{retrieval_id}-result.txt");
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.synchronous().lock().unwrap();
         let written = Self::write_payload(
             &mut inner,
             &self.dir,
@@ -1383,7 +1397,7 @@ impl AiLogger {
     /// executor is called; `process_started` is false because
     /// this marks dispatch, not confirmed OS process start.
     pub fn execution_start(&self, rec: ExecutionStartRecord) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.synchronous().lock().unwrap();
         let mut amend = None;
         if let Some(agg) = inner.turns.get_mut(&rec.turn_id) {
             agg.shell_attempts += 1;
@@ -1417,7 +1431,7 @@ impl AiLogger {
     /// disposition (`refused` / `malformed`, historically also `denied`) and reason.
     /// Never accompanied by start/end records.
     pub fn execution_attempt(&self, rec: ExecutionAttemptRecord) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.synchronous().lock().unwrap();
         if !inner.attempted_executions.insert(rec.execution_id) {
             return false;
         }
@@ -1446,7 +1460,7 @@ impl AiLogger {
     /// (`execution_end`): exactly once per execution id; a second
     /// call is a no-op returning false.
     pub fn execution_end(&self, rec: ExecutionEndRecord) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.synchronous().lock().unwrap();
         if !inner.ended_executions.insert(rec.execution_id) {
             return false;
         }
@@ -1486,7 +1500,7 @@ impl AiLogger {
     /// turn's aggregates, summed from the request and
     /// retrieval records this logger has seen.
     pub fn turn_end(&self, turn_id: u64, outcome: &str) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.synchronous().lock().unwrap();
         let agg = inner.turns.remove(&turn_id).unwrap_or_default();
         let duration_ms = agg
             .started
@@ -1534,7 +1548,7 @@ impl AiLogger {
     /// totals). Best-effort and once-only: also called
     /// from `Drop`, so an explicit call is optional.
     pub fn session_end(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.synchronous().lock().unwrap();
         if inner.session_end_written {
             return;
         }
@@ -2148,7 +2162,7 @@ mod tests {
             request_id: 1,
             need_enabled: true,
         };
-        let lock = logger.inner.lock().unwrap();
+        let lock = logger.synchronous().lock().unwrap();
         let facts = RequestFacts::new();
         let (tx, rx) = mpsc::channel();
         // Invalid URL gives a deterministic transport error without network access.
