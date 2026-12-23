@@ -54,68 +54,22 @@ cli/src/update/            managed install / update / rollback (journaled)
 
 ### gev-ai — `ai/`
 
-The shared AI engine: provider configuration, credentials, the conversation session, the NEED retrieval loop and shell execution. Library only, no user-facing surface. Shared AI semantics live here; hosts own presentation, interaction and lifecycle integration.
+The shared AI engine: provider configuration, credentials, the
+conversation session, the NEED retrieval loop and shell execution. Library only,
+no user-facing surface; both hosts' AI behaviour is identical
+because it all lives here.
 
 ```text
 ai/src/client.rs    provider config, transport, discovery, freshness gate
 ai/src/session.rs   conversation session + NEED loop (+ context.rs, retrieval.rs)
-ai/src/exec/mod.rs  shell-execution contract: executor trait, request
-                    grammar, bounded collector (exec/collector.rs); tests in
-                    exec/tests.rs
-ai/src/exec/custody.rs  shared bounded custody registry: one ownership
-                    charge per dispatch, recovery, abandonment, shutdown;
-                    grouped tests in custody/tests/{support,lifecycle,panics,deposits}.rs
-ai/src/exec/unix.rs, unix_shell.rs  Unix process-group supervision and
-                    the Unix ShellExecutor (Unix targets only); Unix tests
-                    in unix/tests.rs
-ai/src/exec/windows.rs  Windows module root: process/job supervision,
-                    overlapped reader (reader.rs), combined settlement
-                    (combined.rs), anchored ownership registry, acquisition
-                    and native wrappers (Windows targets only, crate-private)
-ai/src/exec/windows/{handle,lease,registry,acquisition}.rs
-                    handle ownership/close state and settlement handles;
-                    WindowsLease, backend cleanup, job setup and prelaunch
-                    state; process-lifetime registry anchor; pre-creation
-                    ownership guards and PublishedProcess emergency cleanup
-ai/src/exec/windows/{native,spec,supervision}.rs
-                    raw Win32 wrappers; process specification and pre-spawn
-                    validation; supervision ordering, terminal cause,
-                    execution and cleanup proofs
-ai/src/exec/windows/resources.rs
-                    private exact system-commit measurement, checked page
-                    arithmetic, fixed internal policy sizing using the
-                    approved initial defaults and pre-spawn admission
-                    (per-job OS limits remain separate)
-ai/src/exec/windows/transport.rs  Windows transport module root: shell
-                    resolution, prepared-request transport and the concrete
-                    WindowsShellExecutor facade (crate-visible as
-                    exec::windows::transport; publicly re-exported on
-                    Windows as exec::windows_shell and
-                    exec::WindowsShellExecutor)
-ai/src/exec/windows/transport/{resolution,encoding,executor}.rs
-                    shell selection and Git Bash/PowerShell verification;
-                    prepared environment, UTF-16 command-line/environment
-                    encoding and spec preparation; WindowsShellExecutor,
-                    progress mailbox and execution dispatch
-ai/src/exec/windows/test_seams.rs, test_fixture_support.rs
-                    #[cfg(test)] deterministic seams and worker-thread
-                    accounting; Windows test groups in windows/tests/
-                    (mod, support, ownership, prelaunch, supervision,
-                    emergency, joint, registered, stability, transport),
-                    transport/tests.rs and reader/tests.rs
+ai/src/exec/        shell-execution contract, custody, platform executors
 ai/src/profile.rs   named configuration profiles and capabilities
 ai/src/manage.rs    provider definition management over ai.toml
 ai/src/gevcard.rs   credential store (file / keyring backends)
 ai/src/persist.rs   locked atomic persistence (+ statefile.rs, aistate.rs)
 ai/src/paths.rs     the one config-root resolution chain
-ai/src/ailog.rs     research logging
+ai/src/ailog.rs     research logging (off unless enabled)
 ```
-
-Private child modules under `windows/` and `windows/transport/` are internal
-navigation boundaries, not public surfaces; the module roots preserve the
-existing crate-visible and re-export paths. Test-only modules are
-`#[cfg(test)]`; the custody, Unix and exec-root contract production bodies
-remain in their single files.
 
 ### gev-editor — `tui/`
 
@@ -156,8 +110,6 @@ src/detect.rs    language detection (+ rules.rs, lines.rs)
   the repo; the CLI depends only on gev-ai; the editor alone
   links rrg + gev-ai. CI checks the resolved dependency closure
   of gev-cli and gev-ai against the boundary in `AGENTS.md`.
-  gev-ai's platform supervision uses pinned `libc` (Unix) and
-  `windows-sys` (Windows) only.
 - **gev ↔ rrg is a subprocess contract, never a link.** For
   `--file`, the CLI snapshots the file, runs the rrg binary, and
   trusts the outline only after verifying its hash and line
