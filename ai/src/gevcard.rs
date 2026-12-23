@@ -213,7 +213,7 @@ use super::client::{
 use super::persist::{self, PersistError, TransactOpts, VerifiedOutcome};
 
 #[cfg(windows)]
-mod winacl;
+pub(crate) mod winacl;
 
 mod keyring;
 

@@ -305,3 +305,94 @@ mod accounting {
         );
     }
 }
+
+#[cfg(unix)]
+#[path = "embedded/unix.rs"]
+mod native;
+#[cfg(windows)]
+#[path = "embedded/windows.rs"]
+mod native;
+
+use std::fs::File;
+use std::path::Component;
+const DENIED: io::ErrorKind = io::ErrorKind::PermissionDenied;
+
+struct Files {
+    native: native::Root,
+    payloads: File,
+    events: File,
+}
+
+fn absolute(path: &Path) -> io::Result<PathBuf> {
+    if path.as_os_str().is_empty()
+        || path.as_os_str().len() > 4096
+        || path.components().any(|c| c == Component::ParentDir)
+    {
+        return Err(DENIED.into());
+    }
+    if path.is_absolute() {
+        return Ok(path.into());
+    }
+    if path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_))) {
+        return Err(DENIED.into());
+    }
+    Ok(std::env::current_dir()?.join(path))
+}
+
+impl Files {
+    fn open(base: &Path, session: &str) -> io::Result<(PathBuf, Self)> {
+        let base = absolute(base)?;
+        if base.as_os_str().len() > 4096 || base.components().count() > 128 {
+            return Err(DENIED.into());
+        }
+        let mut native = native::Root::open(&base)?;
+        for component in base.components() {
+            if let Component::Normal(name) = component {
+                native.descend(name, false)?;
+            }
+        }
+        native.descend(session.as_ref(), true)?;
+        let parent = native.parent();
+        let payloads = native.create(parent, "payloads", true)?;
+        let events = native.create(parent, "events.jsonl", false)?;
+        Ok((
+            base.join(session),
+            Self {
+                native,
+                payloads,
+                events,
+            },
+        ))
+    }
+}
+
+impl Destination for Files {
+    fn payload(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
+        let mut file = self.native.create(&self.payloads, name, false)?;
+        file.write_all(data)?;
+        file.flush()?;
+        native::close(file)
+    }
+    fn events(&mut self) -> &mut dyn Write {
+        &mut self.events
+    }
+}
+
+#[test]
+fn exclusive_private_files() {
+    let tmp = crate::temp::TestDir::new("embedded");
+    #[cfg(unix)]
+    let base = tmp.canonicalize().unwrap().join("logs");
+    #[cfg(windows)]
+    let base = tmp.join("logs");
+    let (dir, mut files) = Files::open(&base, "fresh").unwrap();
+    assert!(Files::open(&base, "fresh").is_err());
+    files.payload("a.txt", b"original").unwrap();
+    assert!(files.payload("a.txt", b"replacement").is_err());
+    assert_eq!(
+        std::fs::read(dir.join("payloads/a.txt")).unwrap(),
+        b"original"
+    );
+    assert!(std::fs::read(dir.join("events.jsonl")).unwrap().is_empty());
+    assert!(Files::open(&base.join(".."), "other").is_err());
+}

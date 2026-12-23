@@ -1095,3 +1095,109 @@ mod tests {
         assert!(verify_landed(&target));
     }
 }
+
+/// Creation and handle verification for embedded recording. Unlike the
+/// credential store, fresh objects allow exactly the current user.
+pub(crate) struct RecordingAcl {
+    descriptor: DescriptorBuf,
+    principals: Principals,
+}
+
+impl RecordingAcl {
+    pub(crate) fn new() -> io::Result<Self> {
+        let principals = Principals::new()?;
+        let descriptor = build_descriptor(
+            &principals.user,
+            &[(&principals.user, FILE_ALL_ACCESS)],
+            true,
+        )?;
+        Ok(Self {
+            descriptor,
+            principals,
+        })
+    }
+
+    pub(crate) fn descriptor(&self) -> PSECURITY_DESCRIPTOR {
+        self.descriptor.as_ptr()
+    }
+
+    pub(crate) fn verifies(&self, handle: HANDLE, fresh: bool, anchor: bool) -> bool {
+        use windows_sys::Wdk::Storage::FileSystem::NtQuerySecurityObject;
+        // Bound even adversarial existing ACLs. Pointers below borrow this
+        // aligned kernel-returned self-relative descriptor for this call.
+        let mut buf = [0u64; 1024];
+        let sd = buf.as_mut_ptr().cast();
+        let mut size = 0;
+        let mut owner = std::ptr::null_mut();
+        let mut acl = std::ptr::null_mut();
+        let (mut defaulted, mut present, mut control, mut revision) = (0, 0, 0, 0);
+        unsafe {
+            if NtQuerySecurityObject(
+                handle,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                sd,
+                8192,
+                &mut size,
+            ) != 0
+                || GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) == 0
+                || owner.is_null()
+                || GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted) == 0
+                || present == 0
+                || acl.is_null()
+                || GetSecurityDescriptorControl(sd, &mut control, &mut revision) == 0
+            {
+                return false;
+            }
+            if fresh {
+                if EqualSid(owner, self.principals.user.as_psid()) == 0
+                    || control & SE_DACL_PROTECTED == 0
+                    || (*acl).AceCount != 1
+                {
+                    return false;
+                }
+            } else if !self.principals.is_intended(owner) {
+                // The Windows system volume root is normally TrustedInstaller-owned.
+                if !anchor
+                    || !well_known_sid(&[
+                        80, 956008885, 3418522649, 1831038044, 1853292631, 2271478464,
+                    ])
+                    .is_ok_and(|sid| EqualSid(owner, sid.as_psid()) != 0)
+                {
+                    return false;
+                }
+            }
+
+            for i in 0..(*acl).AceCount {
+                let mut ptr = std::ptr::null_mut();
+                if GetAce(acl, i.into(), &mut ptr) == 0 || ptr.is_null() {
+                    return false;
+                }
+                let header = &*ptr.cast::<ACE_HEADER>();
+                if !fresh && (header.AceType == 1 || header.AceFlags & 8 != 0) {
+                    continue;
+                }
+                if header.AceType != ACE_TYPE_ALLOWED {
+                    return false;
+                }
+                let ace = &*ptr.cast::<ACCESS_ALLOWED_ACE>();
+                let sid = &ace.SidStart as *const u32 as PSID;
+                if fresh {
+                    return header.AceFlags == 0
+                        && ace.Mask == FILE_ALL_ACCESS
+                        && EqualSid(sid, self.principals.user.as_psid()) != 0;
+                }
+                // Standard drive roots allow users to create directories,
+                // but never allow substitution of an existing child.
+                let mask = if anchor {
+                    WRITE_LIKE_MASK & !6
+                } else {
+                    WRITE_LIKE_MASK
+                };
+                if !self.principals.is_intended(sid) && ace.Mask & mask != 0 {
+                    return false;
+                }
+            }
+            !fresh
+        }
+    }
+}
