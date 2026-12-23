@@ -592,6 +592,186 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
 
 ---
 
+## Shell execution invariants
+
+Shell execution is implemented as a replaceable executor under the shared
+custody registry, but **no production host attaches an executor yet**.
+The profile `shell` capability defaults off. SE2-H host safety has
+independent H-E3 acceptance (evaluated at `8142087`), with the later
+PowerShell 7 UTF-8 transport correction on the current baseline; neither
+acceptance nor that correction enables a host. The detailed SE3-A
+admission design is in the [SE3-A implementation plan](SE3-A-IMPLEMENTATION-PLAN.md);
+archived acceptance records remain the evidence.
+
+### Current executor ownership and custody
+
+- **Session ownership.** At the current code level, Session mints the
+  dispatch identity and holds at most one `ShellExecutor`, absent by
+  default. The profile `shell` capability defaults off. The current
+  code still contains the pre-SE3 approval-specific interfaces; those
+  are obsolete under the SE3 policy below and are removed during SE3,
+  not preserved or reintroduced.
+- **Shared custody model.** Platform backends supervise under the one
+  custody model in `ai/src/exec/custody.rs`. Capacity is reserved
+  before native acquisition, and one ownership charge follows each
+  dispatch through recovery, retention and abandonment. Exceptional
+  retained owners are separately accounted for, and retained ownership
+  stays visible until safe disposal. Acknowledgment, report eviction,
+  an empty `outstanding()` view, a returned result or a lost lookup
+  never establish release; unresolved custody and ownership loss stay
+  charged. Abandonment is explicit and recorded, never automatic.
+  Existing capacity and report limits and the lock order
+  (`registry map -> entry state -> retention`, with no backend hook,
+  logging, I/O, native call or foreign callback under registry locks;
+  `CustodyDeposit` drop stays map -> entry) remain in force.
+- **Recovery.** The registry reclaimer recovers retained or quarantined
+  ownership without inventing proof; ownership loss cannot guarantee
+  containment. Acknowledgment is restricted to barrier-releasing
+  phases and cannot make an unresolved report evictable.
+
+### Platform backends
+
+- **Unix.** `ai/src/exec/unix.rs` supplies the process-group supervisor
+  and `ai/src/exec/unix_shell.rs` the `UnixShellExecutor` over the
+  accepted session/group, signal reset, stdio, cwd, stdin-EOF and
+  merged-output contract. Lifecycle, cancellation, timeout, descriptor
+  isolation, cleanup and custody guarantees remain in force.
+- **Windows.** `ai/src/exec/windows.rs` supplies process/Job Object
+  supervision, the overlapped reader and combined settlement;
+  `windows/transport.rs` supplies shell resolution and transport, with
+  a concrete `WindowsShellExecutor` facade. Private modules are
+  `handle`, `lease`, `registry`, `acquisition`, `native`, `resources`,
+  `spec` and `supervision`, plus `resolution`, `encoding` and `executor`
+  under `windows/transport/`; the root is crate-visible as
+  `exec::windows` and publicly re-exported on Windows as
+  `exec::windows_shell` and `exec::WindowsShellExecutor`. The
+  PowerShell 7 transport establishes BOM-free UTF-8 console output so
+  captured stdout/stderr stay UTF-8 under legacy console code pages.
+- **Windows registry anchoring.** The Windows ownership registry is
+  anchored for the process lifetime: recreating a facade cannot reset
+  the budget, and shutdown is a process-exit operation, never
+  per-session teardown. Embedded executor shutdown remains
+  process-terminal. Production host enablement additionally requires
+  host lifecycle integration and host-wide reverse-inheritance
+  protection on Windows.
+
+### Windows resource admission and Job Object limits
+
+- **Measurement and admission.** Windows dispatch measures exact
+  system commit once before custody reservation and process creation,
+  and fails closed without a custody charge when measurement or
+  admission is unusable. It sizes one fixed internal policy value
+  using the owner-approved initial defaults (no profile or
+  configuration surface): active-process 256, 1 GiB available-commit
+  floor, 50% job-commit ceiling, 16 GiB cap, no lower clamp. Measured
+  headroom is advisory rather than reserved capacity; custody capacity
+  remains an ownership bound, not total system-resource consumption;
+  the job ceiling is per execution and does not reserve or sum across
+  jobs.
+- **Job Object limits.** The exact sized active-process and aggregate
+  job-commit limits are computed from that snapshot and submitted to
+  the private Job Object before process creation, assignment and
+  resume, beside `KILL_ON_JOB_CLOSE`. `JobMemoryLimit` readback and
+  enforcement are page-granular, so the effective limit rounds an
+  odd-page submitted byte value down to the measured page size while
+  the sized submission remains exact. Installation failure fails
+  closed through the existing no-process cleanup/custody path, and
+  retained leases keep their configured limits until disposal.
+- **Membership limit.** The process limit is enforced by native
+  process creation, not as an absolute total-membership guarantee:
+  system-created infrastructure can push observed membership above the
+  limit, while all associated processes remain subject to job
+  accounting, termination, settlement and custody. Hidden-console
+  infrastructure remains a normal job member with no exemption.
+  Future user-configurable resource policies remain deferred.
+
+### Unix lifecycle, accepted limitations and macOS proof
+
+- **Accepted Unix resource limitations.** Initial host integration on
+  Linux/macOS has no equivalent process-count limits, memory limits or
+  resource admission checks, and makes no claim of Windows-equivalent
+  containment. Existing lifecycle, cancellation, timeout, descriptor
+  isolation and custody guarantees remain in force. Unix resource
+  protection (including monitor-and-kill) is deferred to research
+  without a commitment.
+- **macOS descriptor proof and fail-closed cases.** The macOS
+  descriptor proof depends on XNU allocated-slot (`fd_nfiles`)
+  semantics. Descriptor tables above 65,536 slots, hosts unable to
+  spare two transient pipe descriptors, or a signal interrupting the
+  child's single bound read fail closed and may refuse execution.
+  Descriptor isolation remains executor-scoped; host-wide isolation
+  remains a host-enablement gate.
+- **Test-support fault-hook isolation.** Test-support fault hooks remain
+  process-global atomics isolated by the feature gate and production
+  compile check; production builds must compile without them.
+- **Deferred terminal compatibility testing.** Physical Ctrl+Break
+  keyboard routing and separate Windows Console Host versus Windows
+  Terminal as default terminal remain deferred; generated Ctrl+Break
+  API evidence does not establish either.
+
+### SE3 host-enablement obligations (planned, not implemented)
+
+Everything in this section is planned SE3 work. It is not current
+implemented behaviour and does not enable a host.
+
+- **Single-execution admission.** Before any host attaches an executor,
+  SE3 must enforce one live execution across the embedded host,
+  including unresolved and retained custody (including hidden and
+  evicted charged rows, and rows hidden from `outstanding()` or
+  evicted reports), with admission exclusion atomic with reservation
+  rather than snapshot-then-reserve. Future concurrent hosts need
+  aggregate policy across jobs. The detailed design is in the
+  [SE3-A implementation plan](SE3-A-IMPLEMENTATION-PLAN.md).
+- **Retention, shutdown and exit reporting.** Host wiring must retain
+  the concrete executor for `resources()`, call bounded executor
+  shutdown explicitly on every relevant process exit path without
+  per-session Windows shutdown or automatic abandonment, surface
+  unresolved custody with exit code 3 taking precedence over answer
+  outcomes, bound report size while accounting for blocking stderr/log
+  I/O, and test `Drained` and `Outstanding` separately.
+- **Launch-path coverage and deferred launch work.** Before attachment,
+  recheck and cover every first-party and dependency launch path
+  (including prompt/resize `tput`, credential keyring `unixexec` and
+  dispatch/refusal sites) with the required gate or restricted Windows
+  launch. Host-wide reverse-inheritance protection on Windows remains
+  required. Deferred launch work remains for daemon self-start forward
+  descriptor exclusion, macOS spawn-gate participation including `ps`,
+  Windows detached launch safety, the separate concurrent daemon
+  log-open refusal investigation, editor Git's own host gate, and
+  general Unix extension forward hardening.
+
+### SE3 capability policy, freshness, logging and verification (planned)
+
+- **Authorization policy.** SE3 policy is that explicit effective
+  `SHELL` capability authorizes autonomous execution, with no
+  per-command consent, approval cards, confirmation prompts or approval
+  APIs. SE3 will remove the obsolete approval-specific interfaces and
+  will not require interactive-terminal consent; independently
+  necessary host safety requirements remain. Daemon and editor shell
+  execution remain refused during SE3.
+- **Freshness and cancellation.** SE3 will preserve SE1-F acceptance
+  and capability freshness (pinned prepared request, cwd and
+  executable recheck, effective capability comparison at the dispatch
+  boundary and committed-turn capability snapshot), Ctrl+C bridging
+  and cancellation, and generation-only `gev -c` (never executes a
+  generated command).
+- **Logging defaults and overrides.** Current logging remains opt-in
+  for the CLI via `--log` and editor-configured via `log_dir`; explicit
+  overrides (`GEV_AI_LOG_DIR`, `ai.toml` `log_dir`, with explicit empty
+  disabling) remain supported. SE3 will change the default only:
+  agentic invocations with effective NEED or SHELL capabilities log by
+  default; ordinary question-and-answer and `gev -c` do not log by
+  default; explicit logging overrides remain supported in both
+  directions.
+- **Recording, redaction, spill and degradation.** SE3 will complete
+  SE0 A7–A11 execution-start, execution-end and attempt recording,
+  redaction, the 8 MiB spill bound or compliant omission, aggregate
+  quotas, disk and slow-sink degradation, platform tests and
+  real-provider smoke. Artifact quotas, spill limits and disk-failure
+  degradation remain distinct from H4 commit admission.
+
+---
+
 ## Windows & testing discipline
 
 ### HTTP test fixtures use blocking sockets — always
