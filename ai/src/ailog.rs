@@ -2135,6 +2135,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn transport_timing_precedes_blocked_trace_and_terminal_event() {
+        use crate::client::{spawn_request_traced_with_facts, AiConfig, AiEvent, RequestFacts};
+        use std::sync::{atomic::AtomicBool, mpsc};
+        use std::time::{Duration, Instant};
+
+        let (logger, _, _base) = temp_logger(None);
+        let trace = RequestTrace {
+            logger: logger.clone(),
+            turn_id: 1,
+            request_id: 1,
+            need_enabled: true,
+        };
+        let lock = logger.inner.lock().unwrap();
+        let facts = RequestFacts::new();
+        let (tx, rx) = mpsc::channel();
+        // Invalid URL gives a deterministic transport error without network access.
+        let cfg = AiConfig {
+            base_url: "invalid url".into(),
+            ..Default::default()
+        };
+        let worker = spawn_request_traced_with_facts(
+            cfg,
+            None,
+            vec![],
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            Some(trace),
+            Some(facts.clone()),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let timing = loop {
+            if let Some(timing) = facts.observation().0 {
+                break timing;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(timing.1, None);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(lock);
+        worker.join().unwrap();
+        assert!(matches!(rx.recv().unwrap(), AiEvent::Error(_)));
+        assert_eq!(facts.observation().0, Some(timing));
+    }
+
     fn temp_logger(secret: Option<&str>) -> (Arc<AiLogger>, PathBuf, crate::temp::TestDir) {
         let base = crate::temp::TestDir::new("gev-ailog-test");
         let logger = AiLogger::create(base.path()).expect("logger created");

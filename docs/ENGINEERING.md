@@ -614,10 +614,10 @@ archived acceptance records remain the evidence.
 
 - **Session ownership.** At the current code level, Session mints the
   dispatch identity and holds at most one `ShellExecutor`, absent by
-  default. The profile `shell` capability defaults off. The current
-  code still contains the pre-SE3 approval-specific interfaces; those
-  are obsolete under the SE3 policy below and are removed during SE3,
-  not preserved or reintroduced.
+  default. The profile `shell` capability defaults off. SE3-B1 dispatches authorized
+  requests directly when the host supplies an executor and scope.
+  Session exposes read-only request and dispatch observations without
+  a per-command decision API.
 - **Shared custody model.** Platform backends supervise under the one
   custody model in `ai/src/exec/custody.rs`. Capacity is reserved
   before native acquisition, and one ownership charge follows each
@@ -752,8 +752,8 @@ implemented behaviour and does not enable a host.
 - **Authorization policy.** SE3 policy is that explicit effective
   `SHELL` capability authorizes autonomous execution, with no
   per-command consent, approval cards, confirmation prompts or approval
-  APIs. SE3 will remove the obsolete approval-specific interfaces and
-  will not require interactive-terminal consent; independently
+  APIs. SE3-B1 removed the approval-specific interfaces.
+  Interactive-terminal consent is not required. Independently
   necessary host safety requirements remain. Daemon and editor shell
   execution remain refused during SE3.
 - **Freshness and cancellation.** SE3 will preserve SE1-F acceptance

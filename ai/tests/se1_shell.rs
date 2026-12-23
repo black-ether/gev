@@ -4274,3 +4274,58 @@ fn missing_scope_refuses_without_worker() {
     wait_turn_end(&mut session, &EmptyDoc);
     assert_eq!(mock.calls(), 0);
 }
+
+#[test]
+fn pinned_cwd_is_rechecked_and_refusal_details_never_echo_the_path() {
+    for logging in [false, true] {
+        let tmp = TempDir::new("cwd-recheck");
+        let secret = "secret-directory";
+        let cwd = tmp.0.join(secret);
+        std::fs::create_dir(&cwd).unwrap();
+        let command = reply_one(&shell_json("echo test", Some(secret), None));
+        let stub = start_stub(vec![command.clone(), command, reply_one("done")]);
+        let cfg = config(&tmp, &stub.base_url, false, true);
+        let mock = Arc::new(MockExecutor::new());
+        let logger = logging.then(|| make_logger(&tmp));
+        let mut session = shell_session(
+            &cfg,
+            scope(&tmp, shell_file(&tmp)),
+            logger.clone(),
+            Some(mock.clone()),
+        );
+        session.add_secret(Some(secret));
+        let release = gate_worker(&mut session);
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let (_, _, view) = wait_dispatch(&mut session, &EmptyDoc);
+        assert!(view.cwd.text.contains("[redacted]"));
+        assert!(!view.cwd.text.contains(secret));
+        std::fs::remove_dir(cwd).unwrap();
+        release.send(()).unwrap();
+        let outcomes = wait_turn_end(&mut session, &EmptyDoc);
+        let mut seen = vec![];
+        for event in outcomes {
+            match event {
+                Outcome::ExecutionCompleted { result, .. } => {
+                    assert_eq!(result.outcome, "spawn_failed");
+                    assert!(!result.reason.unwrap().contains(secret));
+                    seen.push("worker");
+                }
+                Outcome::ExecutionRefused { reason, .. } => {
+                    assert!(!reason.contains(secret));
+                    assert!(reason.contains("working directory"));
+                    seen.push("refused");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(seen, ["worker", "refused"]);
+        assert_eq!(mock.calls(), 0);
+        if let Some(logger) = logger {
+            let rows = events(&logger);
+            assert!(!format!("{rows:?}").contains(secret));
+            for kind in ["execution_start", "execution_end", "execution_attempt"] {
+                assert_eq!(events_of(&rows, kind).len(), 1);
+            }
+        }
+    }
+}

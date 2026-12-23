@@ -4,7 +4,7 @@ Started: 2026-12-23T17:53:14+08:00 (first clock capture after opening Flowork an
 ## Requirements
 
 - [ ] Direct dispatch and removal, including native consumer migration
-- [ ] Preserve incremental observation, safe dispatch metadata and request timing
+- [x] Preserve incremental observation, safe dispatch metadata and request timing
 - [ ] Verify locally, archive, commit and push B1 only
 
 ## Original prompt
