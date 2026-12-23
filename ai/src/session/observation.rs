@@ -1,0 +1,247 @@
+//! Poll-boundary observations, independent of recording and IPC.
+use super::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestOrigin {
+    pub session_id: String,
+    pub turn: u64,
+    pub request: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestEndKind {
+    Done,
+    Error,
+    Disconnected,
+    Cancelled,
+    Reset,
+}
+
+#[derive(Clone, Debug)]
+pub struct RequestSnapshot {
+    pub origin: RequestOrigin,
+    pub end: Option<RequestEndKind>,
+    pub host_elapsed: Duration,
+    pub provider_duration_ms: Option<u64>,
+    pub ttft_ms: Option<u64>,
+    pub status: Option<u16>,
+    pub usage: Option<Usage>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DisplayField {
+    pub text: String,
+    pub truncated: bool,
+    pub withheld: bool,
+}
+
+impl DisplayField {
+    fn withheld() -> Self {
+        Self {
+            text: String::new(),
+            truncated: false,
+            withheld: true,
+        }
+    }
+
+    fn new(input: Option<&str>, secrets: &[String], limit: usize) -> Self {
+        let Some(input) = input else {
+            return Self::withheld();
+        };
+        let (clean, _) = redact_with(secrets, input);
+        let mut text = String::new();
+        let mut cut = 0;
+        const MARKER: &str = "…";
+        for c in clean.chars() {
+            if c.is_control()
+                || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+            {
+                text.extend(c.escape_unicode());
+            } else {
+                text.push(c);
+            }
+            if text.len() + MARKER.len() <= limit {
+                cut = text.len();
+            } else if text.len() > limit {
+                text.truncate(cut);
+                text.push_str(MARKER);
+                return Self {
+                    text,
+                    truncated: true,
+                    withheld: false,
+                };
+            }
+        }
+        Self {
+            text,
+            truncated: false,
+            withheld: false,
+        }
+    }
+}
+
+/// Describes a committed worker. Native acquisition may still fail.
+#[derive(Clone, Debug)]
+pub struct DispatchDescription {
+    pub origin: RequestOrigin,
+    pub execution_id: ExecutionId,
+    pub dispatch_id: DispatchId,
+    pub dialect: ExecDialect,
+    pub command: DisplayField,
+    pub cwd: DisplayField,
+}
+
+impl DispatchDescription {
+    pub(super) fn new(origin: RequestOrigin, req: &PreparedExecRequest) -> Self {
+        let secrets = req.redaction.secrets();
+        Self {
+            origin,
+            execution_id: req.execution_id,
+            dispatch_id: req.dispatch_id,
+            dialect: req.shell.dialect,
+            command: DisplayField::new(Some(&req.command), secrets, 1024),
+            cwd: DisplayField::new(req.cwd.to_str(), secrets, 512),
+        }
+    }
+}
+
+impl Session {
+    pub fn live_dispatch(&self) -> Option<DispatchDescription> {
+        let (revision, description) = self.live_description.as_ref()?;
+        let mut view = description.clone();
+        if self.secrets.revision() != *revision {
+            view.command = DisplayField::withheld();
+            view.cwd = DisplayField::withheld();
+        }
+        Some(view)
+    }
+
+    pub fn request_ordinal(&self) -> u64 {
+        self.turn_request_seq
+    }
+
+    pub(super) fn request_origin(&self) -> RequestOrigin {
+        RequestOrigin {
+            session_id: self.id.clone(),
+            turn: self.turn_seq,
+            request: self.turn_request_seq,
+        }
+    }
+
+    pub fn current_request(&self) -> Option<RequestSnapshot> {
+        let facts = self.request_facts.as_ref()?;
+        let (timing, usage) = facts.observation();
+        Some(RequestSnapshot {
+            origin: self.request_origin(),
+            end: None,
+            host_elapsed: self.log_req_started?.elapsed(),
+            provider_duration_ms: timing.map(|t| t.0),
+            ttft_ms: timing.and_then(|t| t.1),
+            status: facts.status(),
+            usage,
+        })
+    }
+
+    pub fn last_request(&self) -> Option<&RequestSnapshot> {
+        self.last_request.as_ref()
+    }
+
+    pub(super) fn end_request(&mut self, end: RequestEndKind, usage: Option<Usage>) {
+        if let Some(mut snapshot) = self.current_request() {
+            snapshot.end = Some(end);
+            snapshot.usage = usage.or(snapshot.usage);
+            self.last_request = Some(snapshot);
+        }
+        self.request_facts = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn fields_redact_before_clipping_and_keep_escape_sequences_whole() {
+        let secrets = vec!["secret-canary".to_owned()];
+        let input = format!("{}secret-canary", "界".repeat(340));
+        let field = DisplayField::new(Some(&input), &secrets, 1024);
+        assert!(field.truncated && field.text.len() <= 1024);
+        assert!(!field.text.contains("secr"));
+        let input = format!("{}\n\u{202e}next", "界".repeat(169));
+        let field = DisplayField::new(Some(&input), &[], 512);
+        assert_eq!(field.text, format!("{}…", "界".repeat(169)));
+        assert!(field.truncated);
+        let field = DisplayField::new(Some("a\n\u{202e}\x1b"), &[], 1024);
+        assert_eq!(field.text, r"a\u{a}\u{202e}\u{1b}");
+        assert!(DisplayField::new(None, &[], 512).withheld);
+    }
+
+    #[test]
+    fn partial_facts_freeze_once_and_late_writes_stay_retired() {
+        for kind in [
+            RequestEndKind::Error,
+            RequestEndKind::Disconnected,
+            RequestEndKind::Cancelled,
+            RequestEndKind::Reset,
+        ] {
+            let mut session = Session::new();
+            let facts = RequestFacts::new();
+            facts.record_usage(serde_json::json!({"cost":0.5, "prompt_tokens":9}));
+            session.request_facts = Some(facts.clone());
+            session.log_req_started = Some(Instant::now() - Duration::from_secs(2));
+            let (tx, rx) = mpsc::channel();
+            session.rx = Some(rx);
+            match kind {
+                RequestEndKind::Error => {
+                    facts.record_timing(43, Some(11));
+                    tx.send(AiEvent::Error("failure".into())).unwrap();
+                    session.poll(&Empty);
+                }
+                RequestEndKind::Disconnected => {
+                    drop(tx);
+                    assert!(matches!(
+                        session.poll(&Empty).as_slice(),
+                        [Outcome::Disconnected, Outcome::TurnEnded]
+                    ));
+                }
+                RequestEndKind::Cancelled => {
+                    session.cancel();
+                }
+                RequestEndKind::Reset => session.reset(),
+                RequestEndKind::Done => unreachable!(),
+            }
+            facts.record_timing(999, None);
+            facts.record_usage(serde_json::json!({"prompt_tokens":100}));
+            let last = session.last_request().unwrap();
+            assert_eq!(last.end, Some(kind));
+            assert_eq!(
+                last.provider_duration_ms,
+                (kind == RequestEndKind::Error).then_some(43)
+            );
+            assert_eq!(last.ttft_ms, (kind == RequestEndKind::Error).then_some(11));
+            assert!(last.host_elapsed >= Duration::from_secs(2));
+            let usage = last.usage.as_ref().unwrap();
+            assert_eq!(usage.prompt_tokens, Some(9));
+            assert_eq!(usage.completion_tokens, None);
+            assert_eq!(usage.cost, Some(0.5));
+            assert!(session.current_request().is_none());
+            session.request_facts = Some(RequestFacts::new());
+            let next = session.current_request().unwrap();
+            assert!(next.usage.is_none() && next.provider_duration_ms.is_none());
+        }
+    }
+
+    struct Empty;
+    impl HostDocument for Empty {
+        fn source_lines(&self) -> &[String] {
+            &[]
+        }
+        fn section_entries(&self) -> Vec<crate::retrieval::SectionEntry> {
+            vec![]
+        }
+        fn find_match_lines(&self, _: &str) -> Vec<usize> {
+            vec![]
+        }
+    }
+}

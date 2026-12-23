@@ -148,6 +148,9 @@ fn run_request(
     facts: Option<&RequestFacts>,
 ) {
     let outcome = run_stream(cfg, key, body, tx, cancel, facts);
+    if let Some(facts) = facts {
+        facts.record_timing(outcome.duration_ms, outcome.ttft_ms);
+    }
     if let Some(t) = trace {
         // C2 classification: a NEED line is recorded
         // as an executed retrieval request only when
@@ -211,8 +214,7 @@ fn run_request(
 /// and usage instead of claiming `status: None` for a
 /// request whose headers had already arrived (E2
 /// B2.4). The worker remains the exact recorder when
-/// it claims `request_end` itself; this cell only
-/// closes the claim race.
+/// it claims `request_end` itself; this cell also exposes transport timing before trace I/O.
 #[derive(Clone, Default)]
 pub struct RequestFacts {
     inner: Arc<std::sync::Mutex<RequestFactsInner>>,
@@ -222,6 +224,7 @@ pub struct RequestFacts {
 struct RequestFactsInner {
     status: Option<u16>,
     usage: Option<serde_json::Value>,
+    timing: Option<(u64, Option<u64>)>,
 }
 
 impl RequestFacts {
@@ -237,13 +240,24 @@ impl RequestFacts {
         self.inner.lock().ok().and_then(|f| f.usage.clone())
     }
 
+    pub(crate) fn record_timing(&self, duration_ms: u64, ttft_ms: Option<u64>) {
+        if let Ok(mut f) = self.inner.lock() {
+            f.timing = Some((duration_ms, ttft_ms));
+        }
+    }
+
+    pub(crate) fn observation(&self) -> (Option<(u64, Option<u64>)>, Option<Usage>) {
+        let f = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (f.timing, f.usage.as_ref().map(Usage::from_provider))
+    }
+
     fn record_status(&self, status: u16) {
         if let Ok(mut f) = self.inner.lock() {
             f.status = Some(status);
         }
     }
 
-    fn record_usage(&self, usage: serde_json::Value) {
+    pub(crate) fn record_usage(&self, usage: serde_json::Value) {
         if let Ok(mut f) = self.inner.lock() {
             f.usage = Some(usage);
         }
@@ -450,12 +464,7 @@ fn process_sse_line(
         if let Some(facts) = facts {
             facts.record_usage(u.clone());
         }
-        partial.usage = Some(Usage {
-            prompt_tokens: u.get("prompt_tokens").and_then(|t| t.as_u64()),
-            completion_tokens: u.get("completion_tokens").and_then(|t| t.as_u64()),
-            cost: u.get("cost").and_then(|c| c.as_f64()),
-            raw: Some(u.clone()),
-        });
+        partial.usage = Some(Usage::from_provider(u));
     }
     let Some(delta) = v
         .pointer("/choices/0/delta")

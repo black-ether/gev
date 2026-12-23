@@ -295,8 +295,6 @@ fn tags(outcomes: &[Outcome]) -> Vec<String> {
             Outcome::Notice(_) => "notice".to_string(),
             Outcome::Disconnected => "disconnected".to_string(),
             Outcome::TurnEnded => "turn-ended".to_string(),
-            Outcome::ApprovalRequested { .. } => "approval-requested".to_string(),
-            Outcome::ExecutionDenied { .. } => "execution-denied".to_string(),
             Outcome::ExecutionRefused { .. } => "execution-refused".to_string(),
             Outcome::ExecutionCompleted { .. } => "execution-completed".to_string(),
         })

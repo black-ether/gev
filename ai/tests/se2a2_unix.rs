@@ -459,7 +459,7 @@ fn assert_unusable_candidate_rejected(path_env: &str, unusable: &Path, expected:
         .is_err(),
         "explicit unusable candidate must refuse"
     );
-    // Post-approval: a pinned unusable executable is refused at
+    // Post-dispatch: a pinned unusable executable is refused at
     // translation — never substituted with the usable candidate.
     let mut req = request(
         "printf ok",

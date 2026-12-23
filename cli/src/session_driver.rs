@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use gev_ai::ailog::TargetInfo;
 use gev_ai::client::{AiConfig, ChatMessage};
 use gev_ai::retrieval::HostDocument;
-use gev_ai::session::{AnswerSink, Outcome, SendOutcome, Session};
+use gev_ai::session::{
+    AnswerSink, DispatchDescription, Outcome, RequestSnapshot, SendOutcome, Session,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::Store;
@@ -51,6 +53,14 @@ pub(crate) enum Event {
     TimedOut,
     Finished,
     Released,
+}
+
+/// Private, synchronous observations. Never serialized into daemon events.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct Boundary<'a> {
+    pub ended: Option<&'a RequestSnapshot>,
+    pub started: Option<RequestSnapshot>,
+    pub dispatch: Option<DispatchDescription>,
 }
 
 /// Session ownership is independent of the event consumer and the transport.
@@ -161,8 +171,31 @@ impl Driver {
         target: &TargetInfo,
         doc: &dyn HostDocument,
         logging: &LogSetting,
+        cancelled: impl FnMut() -> bool,
+        emit: impl FnMut(Event) -> bool,
+    ) {
+        self.drive_observed(
+            question,
+            first_message,
+            target,
+            doc,
+            logging,
+            cancelled,
+            emit,
+            |_| {},
+        );
+    }
+
+    pub(crate) fn drive_observed(
+        &mut self,
+        question: &str,
+        first_message: String,
+        target: &TargetInfo,
+        doc: &dyn HostDocument,
+        logging: &LogSetting,
         mut cancelled: impl FnMut() -> bool,
         mut emit: impl FnMut(Event) -> bool,
+        mut observe: impl FnMut(Boundary),
     ) {
         if cancelled() {
             // A cancellation observed before the drive
@@ -212,23 +245,42 @@ impl Driver {
                 return;
             }
         }
+        observe(Boundary {
+            ended: None,
+            started: self.session.current_request(),
+            dispatch: None,
+        });
         if !emit(Event::Dispatched) {
-            self.session.cancel();
+            self.cancel_observed(&mut observe);
             return;
         }
 
         let deadline = Instant::now() + TURN_TIMEOUT;
         loop {
             if cancelled() {
-                self.session.cancel();
+                self.cancel_observed(&mut observe);
                 emit(Event::Cancelled);
                 return;
             }
             let mut ended = false;
-            for outcome in self.session.poll(doc) {
+            let before = self.session.request_ordinal();
+            let streaming = self.session.streaming();
+            let batch = self.session.poll(doc);
+            let after = self.session.request_ordinal();
+            debug_assert!(after == before || after == before + 1);
+            let started = after != before;
+            let completed = streaming && (started || !self.session.streaming());
+            if completed || started {
+                observe(Boundary {
+                    ended: completed.then(|| self.session.last_request()).flatten(),
+                    started: started.then(|| self.session.current_request()).flatten(),
+                    dispatch: self.session.live_dispatch(),
+                });
+            }
+            for outcome in batch {
                 ended |= matches!(outcome, Outcome::TurnEnded);
                 if !emit(Event::Engine(outcome)) {
-                    self.session.cancel();
+                    self.cancel_observed(&mut observe);
                     return;
                 }
             }
@@ -240,6 +292,18 @@ impl Driver {
                 return;
             }
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn cancel_observed(&mut self, observe: &mut impl FnMut(Boundary)) {
+        let streaming = self.session.streaming();
+        self.session.cancel();
+        if streaming {
+            observe(Boundary {
+                ended: self.session.last_request(),
+                started: None,
+                dispatch: None,
+            });
         }
     }
 

@@ -1414,7 +1414,7 @@ impl AiLogger {
 
     /// Record a non-dispatched shell attempt (`execution_attempt`):
     /// exactly once per execution id, `executed: false`, with the
-    /// disposition (`denied` / `refused` / `malformed`) and reason.
+    /// disposition (`refused` / `malformed`, historically also `denied`) and reason.
     /// Never accompanied by start/end records.
     pub fn execution_attempt(&self, rec: ExecutionAttemptRecord) -> bool {
         let mut inner = self.inner.lock().unwrap();

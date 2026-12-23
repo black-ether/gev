@@ -488,9 +488,7 @@ impl Model {
             // SE1 execution lifecycle outcomes: hosts that do not
             // wire shell execution yet ignore them (no execution
             // wiring in SE1).
-            ai::Outcome::ApprovalRequested { .. }
-            | ai::Outcome::ExecutionDenied { .. }
-            | ai::Outcome::ExecutionRefused { .. }
+            ai::Outcome::ExecutionRefused { .. }
             | ai::Outcome::ExecutionCompleted { .. } => {}
         }
     }

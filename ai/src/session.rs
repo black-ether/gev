@@ -34,7 +34,8 @@
 //! marking, the "cancelled" notice), driven by the
 //! returned [`CancelReport`].
 
-use std::collections::VecDeque;
+mod observation;
+pub use observation::*;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,9 +54,8 @@ use super::client::{
 use super::context::{append_shell_layer, est_messages_tokens, system_content_configured};
 use super::exec::collector::normalize_excerpt;
 use super::exec::{
-    self, ApprovalRequest, CleanupFailure, CleanupStatus, CustodyId, CustodyPhase, CustodyReport,
-    CustodyWatch, DispatchId, ExecControl, ExecDialect, ExecHandle, ExecOutcome, ExecResult,
-    ExecScope,
+    self, CleanupFailure, CleanupStatus, CustodyId, CustodyPhase, CustodyReport, CustodyWatch,
+    DispatchId, ExecControl, ExecDialect, ExecHandle, ExecOutcome, ExecResult, ExecScope,
     ExecutionId, ExecutionSink, NullSink, OutputLimits, OutputSnapshot, PreparedExecRequest,
     RedactionConfig, ShellExecutor, ShutdownOutcome, StreamCaptureReport,
 };
@@ -70,7 +70,7 @@ pub const SOFT_CAP_TOKENS: usize = 8_000;
 pub const MAX_FETCH_ROUNDS: usize = 4;
 
 /// Shell attempts allowed per turn (SE1 localised policy):
-/// counts every SHELL attempt — executed, malformed, denied,
+/// counts every SHELL attempt — executed, malformed,
 /// refused (no executor) and failed.
 pub const MAX_SHELL_ATTEMPTS: usize = 16;
 
@@ -151,8 +151,6 @@ pub enum Refusal {
 pub enum LoggerAttachRefusal {
     /// A provider turn is active (inference or turn processing).
     TurnActive,
-    /// A shell execution approval request is pending.
-    ApprovalPending,
     /// A live shell execution is in progress.
     ExecutionActive,
     /// An execution transferred to custody or its cleanup is unresolved.
@@ -163,7 +161,6 @@ impl std::fmt::Display for LoggerAttachRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::TurnActive => "a turn is active",
-            Self::ApprovalPending => "an execution approval is pending",
             Self::ExecutionActive => "a shell execution is live",
             Self::CustodyOutstanding => "transferred execution custody or cleanup is unresolved",
         })
@@ -269,7 +266,7 @@ pub enum AnswerDisposition {
     /// A SHELL reply (request, malformed attempt or
     /// refused attempt): protocol output, never the
     /// turn's answer, so its transcript entry is
-    /// discarded. The approval/refusal/completion
+    /// discarded. The refusal/completion
     /// outcomes follow.
     DiscardedShell,
 }
@@ -397,20 +394,7 @@ pub enum Outcome {
     /// is already written). Informational: the host
     /// has nothing to apply.
     TurnEnded,
-    /// A prepared SHELL request is awaiting a host
-    /// decision. `request` is the display-safe
-    /// projection (never the environment map). The
-    /// worker starts only from `Session::approve`.
-    ApprovalRequested {
-        execution_id: ExecutionId,
-        request: ApprovalRequest,
-    },
-    /// The host denied the pending request
-    /// (`Session::deny`); no worker ran.
-    ExecutionDenied { execution_id: ExecutionId },
-    /// The request was refused (no executor, no scope,
-    /// invalid cwd, budget exhaustion, or a stale/
-    /// invalidated approval); no worker ran.
+    /// A malformed or refused request. No worker ran.
     ExecutionRefused {
         execution_id: ExecutionId,
         reason: String,
@@ -501,10 +485,8 @@ enum PollEnd {
     /// drain (a fetch round or the cap redispatch):
     /// the turn continues on the new receiver.
     Redispatched,
-    /// A SHELL request produced a pending approval: the
-    /// provider request completed, the turn stays open and
-    /// waits for the host's one-shot decision.
-    AwaitingApproval,
+    /// Provider finished, turn remains open on the execution worker.
+    Running,
 }
 
 /// What a host needs to know after a
@@ -524,18 +506,6 @@ pub struct CancelReport {
     /// answer entry exists host-side exactly when
     /// this is true.
     pub answer_had_text: bool,
-}
-
-/// One prepared request awaiting the host's one-shot decision
-/// (A10). Session holds at most one. The executor and request are
-/// pinned when the approval is prepared: changing the Session's
-/// executor attachment afterwards cannot alter this approval's
-/// execution.
-struct PendingApproval {
-    execution_id: ExecutionId,
-    origin: (u64, u64),
-    request: PreparedExecRequest,
-    executor: Option<Arc<dyn ShellExecutor>>,
 }
 
 /// Progress sink wrapper: each `OutputSnapshot` is a complete,
@@ -699,7 +669,7 @@ pub struct Session {
     cancel: Option<Arc<AtomicBool>>,
     worker: Option<std::thread::JoinHandle<()>>,
     /// Facts the in-flight worker publishes as it
-    /// observes them (HTTP status, usage), so the
+    /// observes them (HTTP status, usage and timing), so the
     /// cancellation claim below records the real
     /// values instead of `status: None` when headers
     /// had already arrived (E2 B2.4).
@@ -799,8 +769,12 @@ pub struct Session {
     /// attached; owned by Session otherwise, so redaction works
     /// independently of persistent logging.
     secrets: SecretSet,
-    /// At most one pending approval (A10).
-    pending_approval: Option<PendingApproval>,
+    last_request: Option<RequestSnapshot>,
+    live_description: Option<(u64, DispatchDescription)>,
+    #[cfg(feature = "test-support")]
+    worker_gate: Option<Receiver<()>>,
+    #[cfg(feature = "test-support")]
+    fail_spawn: bool,
     /// The live execution owned by Session (A9).
     exec_handle: Option<ExecHandle>,
     /// Completion barrier for an execution transferred to custody
@@ -811,7 +785,7 @@ pub struct Session {
     /// SE2a.3 registry custody barrier: set when a delivered
     /// result carried a custody token whose registry phase has
     /// not released the barrier. The Session barrier (send /
-    /// approval / attach / conflicting execution refusals) stays
+    /// dispatch / attach / conflicting execution refusals) stays
     /// held while this is present; `poll` refreshes it from the
     /// executor's custody status without ever blocking on
     /// cleanup. Distinct from `custody` above (the SE1 worker
@@ -840,9 +814,6 @@ pub struct Session {
     /// Observation context (dialect + effective cwd) for the
     /// live execution; taken when its result is processed.
     exec_observation: Option<(ExecDialect, PathBuf)>,
-    /// Authorisation-decision outcomes produced outside
-    /// `poll` (deny etc.) and delivered on the next drain.
-    deferred_outcomes: VecDeque<Outcome>,
     /// Per-session execution identity sequence (never reset).
     shell_exec_seq: u64,
     /// Per-turn provider request sequence, independent of logging.
@@ -911,7 +882,12 @@ impl Session {
             exec_scope: None,
             exec_sink: Arc::new(NullSink),
             secrets: SecretSet::new(),
-            pending_approval: None,
+            last_request: None,
+            live_description: None,
+            #[cfg(feature = "test-support")]
+            worker_gate: None,
+            #[cfg(feature = "test-support")]
+            fail_spawn: false,
             exec_handle: None,
             custody: None,
             exec_custody: None,
@@ -920,7 +896,6 @@ impl Session {
             exec_progress: None,
             exec_result_rx: None,
             exec_observation: None,
-            deferred_outcomes: VecDeque::new(),
             shell_exec_seq: 0,
             turn_request_seq: 0,
             shell_attempts: 0,
@@ -1027,8 +1002,7 @@ impl Session {
     ///
     /// Attaching or replacing the logger is an
     /// idle-Session configuration operation: while a
-    /// turn is active, an approval is pending, a
-    /// shell execution is live or its transferred
+    /// turn is active, a shell execution is live or its transferred
     /// custody/cleanup is outstanding, this returns
     /// `Err` and mutates nothing — the current logger,
     /// the shared secret-set identity, the pending
@@ -1060,13 +1034,10 @@ impl Session {
     /// The outstanding activity that makes logger
     /// attachment/replacement a refused configuration
     /// change, if any. Ordered so the most specific
-    /// lifecycle state is reported: pending approval,
+    /// lifecycle state is reported:
     /// live execution, transferred custody, then the
     /// active turn (provider inference / turn processing).
     fn logger_attach_refusal(&self) -> Option<LoggerAttachRefusal> {
-        if self.pending_approval.is_some() {
-            return Some(LoggerAttachRefusal::ApprovalPending);
-        }
         if self.exec_handle.is_some() || self.exec_result_rx.is_some() {
             return Some(LoggerAttachRefusal::ExecutionActive);
         }
@@ -1146,9 +1117,7 @@ impl Session {
 
     /// Refusal for executor/scope/sink replacement while an
     /// execution is live or its custody is unresolved (SE2a.3-C1,
-    /// B13; decision 1). Pending approvals remain replaceable
-    /// because the approved executor/scope/request are already
-    /// pinned.
+    /// B13; decision 1).
     fn execution_attachment_refusal(&self) -> Option<LoggerAttachRefusal> {
         if self.exec_handle.is_some() || self.exec_result_rx.is_some() {
             return Some(LoggerAttachRefusal::ExecutionActive);
@@ -1345,9 +1314,6 @@ impl Session {
             return SendOutcome::CapWarning { est_tokens: est };
         }
         self.cap_warned = false;
-        // A pending approval from a previous turn is invalidated
-        // by the new turn commit (A5): it can never start a worker.
-        self.invalidate_pending_approval("superseded by a new turn");
         // The send is committed: the turn starts here,
         // before the first request goes out. The turn
         // sequence advances whether or not a logger is
@@ -1401,7 +1367,14 @@ impl Session {
         // this commit on, the turn executes under
         // exactly these capabilities, whatever edits
         // land while it runs.
-        self.turn_capabilities = Some(cfg.capabilities);
+        let mut capabilities = cfg.capabilities;
+        if matches!(
+            &self.system_prompt,
+            Some((_, crate::context::HostPromptKind::CliCommand))
+        ) {
+            capabilities.shell = false;
+        }
+        self.turn_capabilities = Some(capabilities);
         self.fetch_rounds = 0;
         self.must_answer = false;
         self.turn_request_seq = 0;
@@ -1435,7 +1408,7 @@ impl Session {
     /// SE2a.3: refresh the registry custody hold from the
     /// executor's current status (non-blocking). Called from
     /// `poll` and from the `&mut self` entry points that consult
-    /// the barrier (`send`, `approve`), so a barrier release is
+    /// the barrier (`send`, `start_execution`), so a barrier release is
     /// observed at the first consultation after the registry
     /// confirms it — never on elapsed time, and a missing entry
     /// is never treated as reclaimed.
@@ -1469,6 +1442,7 @@ impl Session {
                 // the settled Session watch so it cannot resurrect the
                 // barrier or retain a stale executor reference.
                 self.custody = None;
+                self.live_description = None;
             }
         }
     }
@@ -1666,16 +1640,14 @@ impl Session {
     /// the conversation (and turn ids must never be
     /// reused while the logger remembers them).
     pub fn reset(&mut self) {
-        self.invalidate_pending_approval("session reset");
+        self.end_request(RequestEndKind::Reset, None);
         self.transfer_execution_to_custody();
-        self.deferred_outcomes.clear();
         self.close_turn_cancelled();
         if let Some(c) = &self.cancel {
             c.store(true, Ordering::Relaxed);
         }
         self.rx = None;
         self.cancel = None;
-        self.request_facts = None;
         self.history.clear();
         self.cur_reasoning.clear();
         self.cur_answer.clear();
@@ -1756,9 +1728,10 @@ impl Session {
     /// The request's accumulation is consumed by the
     /// claim and the history push, and cleared.
     pub fn cancel(&mut self) -> CancelReport {
-        self.invalidate_pending_approval("turn cancelled");
+        let in_flight = self.request_facts.is_some();
+        self.end_request(RequestEndKind::Cancelled, None);
         self.transfer_execution_to_custody();
-        if let (Some(log), Some(tid)) = (self.log.clone(), self.log_turn) {
+        if let (true, Some(log), Some(tid)) = (in_flight, self.log.clone(), self.log_turn) {
             let duration_ms = self
                 .log_req_started
                 .map(|t| t.elapsed().as_millis() as u64)
@@ -1771,10 +1744,13 @@ impl Session {
                 turn_id: tid,
                 request_id: self.log_req_seq,
                 outcome: "cancelled",
-                status: self.request_facts.as_ref().and_then(|f| f.status()),
+                status: self.last_request.as_ref().and_then(|r| r.status),
                 duration_ms,
                 time_to_first_token_ms: ttft_ms,
-                usage: self.request_facts.as_ref().and_then(|f| f.usage()),
+                usage: self
+                    .last_request
+                    .as_ref()
+                    .and_then(|r| r.usage.as_ref()?.raw.clone()),
                 error: None,
                 response: Some(ResponseData {
                     content: self.cur_answer.clone(),
@@ -1790,7 +1766,6 @@ impl Session {
         }
         self.rx = None;
         self.cancel = None;
-        self.request_facts = None;
         let answer_had_text = !self.cur_answer.is_empty();
         if answer_had_text {
             let text = std::mem::take(&mut self.cur_answer);
@@ -1975,41 +1950,6 @@ impl Session {
         }
     }
 
-    /// Outside `poll` (deny/invalidation follow-up): continue the turn
-    /// after inserting the observation or triggering must-answer, and
-    /// close the turn explicitly if the redispatch refuses.
-    fn continue_after_shell_observation(&mut self, observation: String, outcomes: &mut Vec<Outcome>) {
-        if !self.insert_shell_observation(observation) {
-            self.trigger_must_answer();
-        }
-        if let Err(r) = self.dispatch() {
-            self.log_turn_error = true;
-            outcomes.push(Outcome::Notice(format!(
-                "error — {}",
-                mid_turn_refusal_text(r)
-            )));
-            self.cancel = None;
-            self.turn_capabilities = None;
-            self.finish_turn_log();
-            outcomes.push(Outcome::TurnEnded);
-        }
-    }
-
-    /// Invalidate a pending approval (A5/A10): the entry is consumed
-    /// and the attempt records `refused`; a later approve/deny on that
-    /// id is a no-op and never affects a newer pending request.
-    fn invalidate_pending_approval(&mut self, reason: &str) {
-        if let Some(pending) = self.pending_approval.take() {
-            exec::write_execution_attempt(
-                self.log.as_deref(),
-                pending.origin.0,
-                pending.execution_id,
-                "refused",
-                reason,
-            );
-        }
-    }
-
     /// Hand a live execution to the custody joiner (A9.3): set its
     /// cancel flag, then move the handle to the exec module's joiner,
     /// which joins the worker and writes `execution_end`. Works with
@@ -2037,6 +1977,8 @@ impl Session {
         reason: &str,
         outcomes: &mut Vec<Outcome>,
     ) -> PollEnd {
+        let (reason, _) = self.secrets.redact(reason);
+        let reason = reason.as_str();
         exec::write_execution_attempt(
             self.log.as_deref(),
             self.current_turn_for_records(),
@@ -2063,7 +2005,7 @@ impl Session {
     }
 
     /// The SHELL branch of `finish_done`: strict grammar, preparation,
-    /// one-shot pending approval, explicit refusals (no executor / no
+    /// direct dispatch, explicit refusals (no executor / no
     /// scope / invalid cwd / budget exhaustion) or the malformed path.
     fn finish_shell_request(
         &mut self,
@@ -2075,12 +2017,13 @@ impl Session {
         // Attempt cap: the next SHELL reply after MAX_SHELL_ATTEMPTS
         // triggers the existing must-answer path (B8 test 9).
         if self.shell_attempts >= MAX_SHELL_ATTEMPTS {
+            let (reason, _) = self.secrets.redact("shell attempt budget exhausted");
             exec::write_execution_attempt(
                 self.log.as_deref(),
                 self.current_turn_for_records(),
                 execution_id,
                 "refused",
-                "shell attempt budget exhausted",
+                &reason,
             );
             outcomes.push(Outcome::AnswerCompleted {
                 usage,
@@ -2088,7 +2031,7 @@ impl Session {
             });
             outcomes.push(Outcome::ExecutionRefused {
                 execution_id,
-                reason: "shell attempt budget exhausted".to_string(),
+                reason,
             });
             self.trigger_must_answer();
             return self.redispatch_after_shell(outcomes);
@@ -2096,7 +2039,16 @@ impl Session {
         self.shell_attempts += 1;
         let parsed = match exec::parse_shell_request(text) {
             Ok(parsed) => parsed,
-            Err(reason) => {
+            Err(_) => {
+                let (reason, _) = self.secrets.redact("invalid SHELL request");
+                outcomes.push(Outcome::AnswerCompleted {
+                    usage,
+                    disposition: AnswerDisposition::DiscardedShell,
+                });
+                outcomes.push(Outcome::ExecutionRefused {
+                    execution_id,
+                    reason: reason.clone(),
+                });
                 exec::write_execution_attempt(
                     self.log.as_deref(),
                     self.current_turn_for_records(),
@@ -2104,10 +2056,6 @@ impl Session {
                     "malformed",
                     &reason,
                 );
-                outcomes.push(Outcome::AnswerCompleted {
-                    usage,
-                    disposition: AnswerDisposition::DiscardedShell,
-                });
                 let observation = format!(
                     "[gev shell: malformed request — {}; nothing ran]",
                     Self::escape_observation_text(&reason)
@@ -2120,14 +2068,14 @@ impl Session {
         };
         // Absent executor with an enabled capability is an explicit
         // refusal, never a fallback to plain text.
-        if self.executor.is_none() {
+        let Some(executor) = self.executor.clone() else {
             return self.refuse_shell_attempt(
                 usage,
                 execution_id,
                 "no shell executor attached",
                 outcomes,
             );
-        }
+        };
         let Some(scope) = self.exec_scope.clone() else {
             return self.refuse_shell_attempt(
                 usage,
@@ -2141,11 +2089,8 @@ impl Session {
             None => exec::resolve_lexical_path(&scope.base_cwd, Path::new("")),
         };
         if !cwd.is_absolute() || !cwd.is_dir() {
-            let reason = format!(
-                "working directory does not exist or is not a directory: {}",
-                cwd.display()
-            );
-            return self.refuse_shell_attempt(usage, execution_id, &reason, outcomes);
+            let reason = "working directory does not exist or is not a directory";
+            return self.refuse_shell_attempt(usage, execution_id, reason, outcomes);
         }
         let (timeout_s, timeout_clamped) = match parsed.timeout_s {
             Some(s) if s > exec::MAX_SHELL_TIMEOUT_S => {
@@ -2182,67 +2127,40 @@ impl Session {
             output_limits: OutputLimits::default(),
             redaction: RedactionConfig::with_revision(secret_snapshot, secret_revision),
         };
-        let view = ApprovalRequest::from_prepared(&request);
+        if let Err(reason) = self.start_execution(request, executor) {
+            return self.refuse_shell_attempt(usage, execution_id, reason, outcomes);
+        }
         outcomes.push(Outcome::AnswerCompleted {
             usage,
             disposition: AnswerDisposition::DiscardedShell,
         });
-        // A newer request replaces a pending one: the old approval is
-        // invalidated (records refused).
-        if self.pending_approval.is_some() {
-            self.invalidate_pending_approval("superseded by a newer shell request");
-        }
-        self.pending_approval = Some(PendingApproval {
-            execution_id,
-            origin: (self.turn_seq, self.turn_request_seq),
-            request,
-            // Pin the executor at preparation: later attachment
-            // changes cannot alter this approval's execution.
-            executor: self.executor.clone(),
-        });
-        outcomes.push(Outcome::ApprovalRequested {
-            execution_id,
-            request: view,
-        });
-        PollEnd::AwaitingApproval
+        PollEnd::Running
     }
 
-    /// Approve the pending request with this exact execution ID.
-    /// Identity is checked BEFORE consuming the pending entry: a stale
-    /// decision is a no-op and never affects a newer pending request.
-    /// The worker starts only inside this transition; duplicate
-    /// approve/deny calls on the same id find no entry. Defensive
-    /// guard: an approval never overwrites a live execution handle or
-    /// result receiver.
-    pub fn approve(&mut self, id: ExecutionId) -> bool {
+    #[cfg(feature = "test-support")]
+    pub fn gate_next_worker(&mut self, gate: Receiver<()>) {
+        self.worker_gate = Some(gate);
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn fail_next_worker_spawn(&mut self) {
+        self.fail_spawn = true;
+    }
+
+    fn start_execution(
+        &mut self,
+        request: PreparedExecRequest,
+        executor: Arc<dyn ShellExecutor>,
+    ) -> Result<(), &'static str> {
         self.refresh_custody_hold();
         if self.execution_active() {
-            return false;
+            return Err("another execution or its cleanup is still active");
         }
-        let matches = self
-            .pending_approval
-            .as_ref()
-            .map(|p| p.execution_id == id)
-            .unwrap_or(false);
-        if !matches {
-            return false;
-        }
-        let pending = self.pending_approval.take().expect("identity checked");
-        let Some(executor) = pending.executor.clone() else {
-            let mut outcomes = Vec::new();
-            self.refuse_shell_attempt(
-                None,
-                id,
-                "no shell executor attached",
-                &mut outcomes,
-            );
-            self.deferred_outcomes.extend(outcomes);
-            return true;
-        };
+        let id = request.execution_id;
+        let origin = (self.turn_seq, self.turn_request_seq);
+        let description = DispatchDescription::new(self.request_origin(), &request);
         let control = ExecControl::new();
         let (tx, rx) = mpsc::channel();
-        let origin = pending.origin;
-        let request = pending.request.clone();
         let collection_revision = request.redaction.revision();
         let logger = self.log.clone();
         let sink: Arc<dyn ExecutionSink> = Arc::new(RedactingSink {
@@ -2257,19 +2175,28 @@ impl Session {
         });
         let worker_control = control.clone();
         let worker_logger = logger.clone();
-        let worker_request = request.clone();
+        let dispatch_id = request.dispatch_id;
+        let timeout_clamped = request.timeout_clamped;
+        let limits = request.output_limits;
         // SE2a.3-C1: pin the executor and dispatch identity for
         // custody queries and progress pulls for this dispatch.
         let pinned_executor = executor.clone();
-        self.live_executor = Some(pinned_executor.clone());
-        self.exec_progress = Some(ExecProgress {
+        let progress = ExecProgress {
             executor: pinned_executor.clone(),
             dispatch_id: request.dispatch_id,
             mailbox,
             sink,
-        });
-        self.exec_observation = Some((request.shell.dialect, request.cwd.clone()));
-        let worker = std::thread::spawn(move || {
+        };
+        let observation = (request.shell.dialect, request.cwd.clone());
+        let worker_request = request;
+        #[cfg(feature = "test-support")]
+        let gate = self.worker_gate.take();
+        const SPAWN_FAILURE: &str = "could not start shell execution worker";
+        #[cfg(feature = "test-support")]
+        if std::mem::take(&mut self.fail_spawn) {
+            return Err(SPAWN_FAILURE);
+        }
+        let run = move || {
             // Committed execution dispatch: written at worker start,
             // before the executor is called; process_started is false.
             exec::write_execution_start(
@@ -2278,6 +2205,10 @@ impl Session {
                 origin,
                 &worker_request,
             );
+            #[cfg(feature = "test-support")]
+            if let Some(gate) = gate {
+                let _ = gate.recv();
+            }
             let started = Instant::now();
             let execution_id = worker_request.execution_id;
             let timeout_clamped = worker_request.timeout_clamped;
@@ -2333,93 +2264,39 @@ impl Session {
             result.timeout_clamped = timeout_clamped;
             let _ = tx.send(result.clone());
             result
-        });
+        };
+        let worker = std::thread::Builder::new()
+            .spawn(run)
+            .map_err(|_| SPAWN_FAILURE)?;
+        self.live_description = Some((collection_revision, description));
+        self.live_executor = Some(pinned_executor.clone());
+        self.exec_progress = Some(progress);
+        self.exec_observation = Some(observation);
         self.exec_handle = Some(
             ExecHandle::new(
                 worker,
                 control,
                 id,
-                request.timeout_clamped,
-                request.output_limits,
+                timeout_clamped,
+                limits,
                 logger,
                 origin.0,
             )
             .with_redaction_revision(collection_revision)
             .with_executor(pinned_executor)
-            .with_dispatch_id(request.dispatch_id),
+            .with_dispatch_id(dispatch_id),
         );
         self.exec_result_rx = Some(rx);
-        true
+        Ok(())
     }
 
-    /// Deny the pending request with this exact execution ID. Identity
-    /// is checked before consuming; stale denials are no-ops.
-    pub fn deny(&mut self, id: ExecutionId) -> bool {
-        let matches = self
-            .pending_approval
-            .as_ref()
-            .map(|p| p.execution_id == id)
-            .unwrap_or(false);
-        if !matches {
-            return false;
-        }
-        let pending = self.pending_approval.take().expect("identity checked");
-        exec::write_execution_attempt(
-            self.log.as_deref(),
-            pending.origin.0,
-            id,
-            "denied",
-            "denied by host",
-        );
-        let mut outcomes = vec![Outcome::ExecutionDenied { execution_id: id }];
-        self.continue_after_shell_observation(
-            "[gev shell: execution denied by the host; nothing ran]".to_string(),
-            &mut outcomes,
-        );
-        self.deferred_outcomes.extend(outcomes);
-        true
-    }
-
-    /// Cancel an execution by ID. For a live execution this sets its
-    /// execution-local cancel control and returns true; the terminal
-    /// `Cancelled` result still flows back through `poll`. For a
-    /// pending approval ID it cancels the approval (defined
-    /// semantics): the pending entry is consumed, an
-    /// `execution_attempt{refused, reason: "approval cancelled by
-    /// host"}` is recorded, an `ExecutionRefused` outcome is queued
-    /// and the turn continues — no worker runs. Unknown/stale IDs
-    /// return false and change nothing.
+    /// Signal only the matching live execution. Stale IDs are inert.
     pub fn cancel_execution(&mut self, id: ExecutionId) -> bool {
         if let Some(handle) = &self.exec_handle {
             if handle.execution_id == id {
                 handle.control.cancel();
                 return true;
             }
-        }
-        let pending_matches = self
-            .pending_approval
-            .as_ref()
-            .map(|p| p.execution_id == id)
-            .unwrap_or(false);
-        if pending_matches {
-            let pending = self.pending_approval.take().expect("identity checked");
-            exec::write_execution_attempt(
-                self.log.as_deref(),
-                pending.origin.0,
-                id,
-                "refused",
-                "approval cancelled by host",
-            );
-            let mut outcomes = vec![Outcome::ExecutionRefused {
-                execution_id: id,
-                reason: "approval cancelled by host".to_string(),
-            }];
-            self.continue_after_shell_observation(
-                "[gev shell: approval cancelled by host; nothing ran]".to_string(),
-                &mut outcomes,
-            );
-            self.deferred_outcomes.extend(outcomes);
-            return true;
         }
         false
     }
@@ -2679,6 +2556,7 @@ impl Session {
             None => None,
         };
         let Some(received) = received else { return };
+        self.live_description = None;
         self.exec_result_rx = None;
         let handle = self.exec_handle.take();
         let (
@@ -2929,12 +2807,12 @@ impl Session {
         // the barrier clears. This only *queries* status —
         // poll never waits on cleanup.
         self.refresh_custody_hold();
-        // Authorisation-decision outcomes produced outside poll
-        // (deny etc.) drain first.
-        outcomes.extend(self.deferred_outcomes.drain(..));
         // A live execution's terminal result and follow-up dispatch
         // can complete even with no provider request streaming.
         self.poll_execution_result(&mut outcomes);
+        if !outcomes.is_empty() {
+            return outcomes;
+        }
         let Some(rx) = self.rx.take() else {
             return outcomes;
         };
@@ -2952,12 +2830,14 @@ impl Session {
                     outcomes.push(Outcome::AnswerDelta(s));
                 }
                 Ok(AiEvent::Error(msg)) => {
+                    self.end_request(RequestEndKind::Error, None);
                     self.log_turn_error = true;
                     outcomes.push(Outcome::Notice(format!("error — {msg}")));
                     end = PollEnd::Finished;
                     break;
                 }
                 Ok(AiEvent::Done { usage }) => {
+                    self.end_request(RequestEndKind::Done, usage.clone());
                     end = self.finish_done(usage, doc, &mut outcomes);
                     break;
                 }
@@ -2965,6 +2845,7 @@ impl Session {
                 Err(TryRecvError::Disconnected) => {
                     // The worker vanished without a Done
                     // (a panic): surface it, never hang.
+                    self.end_request(RequestEndKind::Disconnected, None);
                     self.log_turn_error = true;
                     outcomes.push(Outcome::Disconnected);
                     end = PollEnd::Finished;
@@ -2984,10 +2865,7 @@ impl Session {
             // the drain; its receiver is already in
             // place and the taken one is spent.
             PollEnd::Redispatched => {}
-            // A SHELL request is awaiting the host's one-shot
-            // approval: the provider request completed, the
-            // turn stays open with its capability snapshot.
-            PollEnd::AwaitingApproval => {
+            PollEnd::Running => {
                 self.cancel = None;
             }
         }
@@ -3203,9 +3081,6 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // Pending approval invalidation and worker custody transfer
-        // on Session drop (A5/A9.3): works with or without a logger.
-        self.invalidate_pending_approval("session closed");
         self.transfer_execution_to_custody();
     }
 }
@@ -3313,12 +3188,6 @@ mod b1_guard_tests {
                 output_limits: OutputLimits::default(),
                 redaction: RedactionConfig::default(),
             };
-            session.pending_approval = Some(PendingApproval {
-                execution_id: id,
-                origin: (1, 1),
-                request,
-                executor: Some(executor.clone()),
-            });
             match case {
                 "reclaim" => test_seams::arm_job_query_failure(5, usize::MAX),
                 "panic" => {
@@ -3327,7 +3196,7 @@ mod b1_guard_tests {
                 }
                 _ => test_seams::arm_panic_before_arming(),
             }
-            assert!(session.approve(id));
+            session.start_execution(request, executor.clone()).unwrap();
             let mut outcomes = vec![];
             let end = Instant::now() + Duration::from_secs(12);
             while session.exec_result_rx.is_some() {
@@ -3386,7 +3255,7 @@ mod b1_guard_tests {
     }
 
     #[test]
-    fn approve_refuses_to_overwrite_live_execution_handle_and_receiver() {
+    fn dispatch_refuses_to_overwrite_live_execution_handle_and_receiver() {
         let mut session = Session::new();
         let (tx, rx) = mpsc::channel::<ExecResult>();
         let handle = ExecHandle::new(
@@ -3417,16 +3286,12 @@ mod b1_guard_tests {
             output_limits: OutputLimits::default(),
             redaction: RedactionConfig::default(),
         };
-        session.pending_approval = Some(PendingApproval {
-            execution_id: ExecutionId(2),
-            origin: (1, 1),
-            request,
-            executor: None,
-        });
-        assert!(
-            !session.approve(ExecutionId(2)),
-            "approve must refuse while an execution handle is live"
-        );
+        let control = session.exec_handle.as_ref().unwrap().control.clone();
+        let executor = Arc::new(exec::mock::MockExecutor::new());
+        assert!(session.start_execution(request, executor.clone()).is_err());
+        assert_eq!(executor.calls(), 0);
+        assert!(session.cancel_execution(ExecutionId(1)));
+        assert!(control.is_cancelled());
         assert_eq!(
             session
                 .exec_handle
@@ -3439,15 +3304,18 @@ mod b1_guard_tests {
             session.exec_result_rx.is_some(),
             "live result receiver not overwritten"
         );
+        tx.send(ExecResult::new(ExecutionId(1), ExecOutcome::Exited(0)))
+            .unwrap();
         assert_eq!(
             session
-                .pending_approval
-                .as_ref()
-                .expect("pending entry left untouched")
+                .exec_result_rx
+                .take()
+                .unwrap()
+                .recv()
+                .unwrap()
                 .execution_id,
-            ExecutionId(2)
+            ExecutionId(1)
         );
-        let _ = tx.send(ExecResult::new(ExecutionId(1), ExecOutcome::Exited(0)));
         let handle = session.exec_handle.take().expect("handle");
         let _ = handle.worker.join();
     }

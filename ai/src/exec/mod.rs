@@ -284,8 +284,7 @@ impl std::fmt::Debug for RedactionConfig {
 }
 
 /// The complete child environment (credential exclusions applied
-/// last) and effective settings preparation pinned before
-/// approval.
+/// last) and effective settings pinned before dispatch.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PreparedExecRequest {
     pub execution_id: ExecutionId,
@@ -319,44 +318,6 @@ impl std::fmt::Debug for PreparedExecRequest {
             .field("output_limits", &self.output_limits)
             .field("redaction", &self.redaction)
             .finish()
-    }
-}
-
-/// The display-safe projection of a prepared request shown in
-/// approval outcomes. It carries the fields approval display
-/// needs (command, resolved shell, cwd, effective timeout,
-/// governing policy) and never the complete environment map.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ApprovalRequest {
-    pub execution_id: ExecutionId,
-    pub command: String,
-    pub dialect: ExecDialect,
-    pub shell_executable: PathBuf,
-    pub cwd: PathBuf,
-    pub timeout_s: u64,
-    pub timeout_clamped: bool,
-    /// The governing policy sentence for display.
-    pub policy: String,
-}
-
-/// The approval policy sentence surfaced with every approval
-/// outcome (the policy itself is host-level; the executor decides
-/// nothing about authorisation).
-pub const APPROVAL_POLICY: &str =
-    "host approval required: one execution ID, one prepared request; execution starts only after explicit approve";
-
-impl ApprovalRequest {
-    pub fn from_prepared(req: &PreparedExecRequest) -> ApprovalRequest {
-        ApprovalRequest {
-            execution_id: req.execution_id,
-            command: req.command.clone(),
-            dialect: req.shell.dialect,
-            shell_executable: req.shell.executable.clone(),
-            cwd: req.cwd.clone(),
-            timeout_s: req.timeout.as_secs(),
-            timeout_clamped: req.timeout_clamped,
-            policy: APPROVAL_POLICY.to_string(),
-        }
     }
 }
 
@@ -1016,7 +977,7 @@ pub const SHELL_INIT_ENV_VARS: &[&str] = &["BASH_ENV", "ENV"];
 /// Shell startup/behaviour controls removed from the prepared
 /// child environment (SE2a.3, decision 6): each of these lets an
 /// inherited or added entry change how the pinned shell parses or
-/// executes the approved command text (startup files, option
+/// executes the prepared command text (startup files, option
 /// presets, `cd`/prompt hooks, xtrace redirection) without
 /// appearing in the command itself. `GEV_TMP_DIR` is removed by
 /// the same decision: the child must not inherit the host's

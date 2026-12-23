@@ -398,19 +398,19 @@ fn drive_until(
     }
 }
 
-fn wait_approval(session: &mut Session, doc: &dyn HostDocument) -> ExecutionId {
-    let outcomes = drive_until(session, doc, |outcomes| {
+fn wait_dispatch(
+    session: &mut Session,
+    doc: &dyn HostDocument,
+) -> gev_ai::session::DispatchDescription {
+    let batch = drive_until(session, doc, |outcomes| {
         outcomes
             .iter()
-            .any(|o| matches!(o, Outcome::ApprovalRequested { .. }))
+            .any(|o| matches!(o, Outcome::AnswerCompleted { .. }))
     });
-    outcomes
+    assert!(!batch
         .iter()
-        .find_map(|o| match o {
-            Outcome::ApprovalRequested { execution_id, .. } => Some(*execution_id),
-            _ => None,
-        })
-        .expect("approval requested")
+        .any(|o| matches!(o, Outcome::ExecutionRefused { .. })));
+    session.live_dispatch().expect("worker installed")
 }
 
 fn wait_turn_end(session: &mut Session, doc: &dyn HostDocument) -> Vec<Outcome> {
@@ -582,9 +582,9 @@ fn helper_two_sessions() {
         send(&mut session1, &cfg1, "first"),
         SendOutcome::Dispatched
     ));
-    let first_id = wait_approval(&mut session1, &doc);
+    let first = wait_dispatch(&mut session1, &doc);
+    let first_id = first.execution_id;
     assert_eq!(first_id, ExecutionId(1), "first Session mints ExecutionId(1)");
-    assert!(session1.approve(first_id));
     wait_ready(&ready, Duration::from_secs(15));
     assert_eq!(native::attempts(), 1);
 
@@ -592,13 +592,14 @@ fn helper_two_sessions() {
         send(&mut session2, &cfg2, "second"),
         SendOutcome::Dispatched
     ));
-    let second_id = wait_approval(&mut session2, &doc);
+    let second = wait_dispatch(&mut session2, &doc);
+    assert_ne!(first.dispatch_id, second.dispatch_id);
+    let second_id = second.execution_id;
     assert_eq!(
         second_id,
         ExecutionId(1),
         "second Session locally mints the same ExecutionId(1)"
     );
-    assert!(session2.approve(second_id));
     let second_outcomes = wait_turn_end(&mut session2, &doc);
     assert!(
         second_outcomes.iter().any(|o| matches!(

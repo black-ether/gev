@@ -1607,10 +1607,6 @@ struct FlowStub {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
-fn flow_json_escape(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
 fn flow_find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
@@ -1620,6 +1616,7 @@ fn flow_serve(
     models_ok: bool,
     heads: &Mutex<Vec<String>>,
     bodies: &Mutex<Vec<String>>,
+    replies: &mut impl Iterator<Item = &'static str>,
 ) -> bool {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -1676,8 +1673,8 @@ fn flow_serve(
         }
     } else {
         let body = format!(
-            "data: {{\"choices\": [{{\"delta\": {{\"content\": \"{}\"}}}}]}}\n\n",
-            flow_json_escape(FLOW_REPLY)
+            "data: {{\"choices\": [{{\"delta\": {{\"content\": {}}}}}]}}\n\n",
+            serde_json::to_string(replies.next().unwrap_or(FLOW_REPLY)).unwrap()
         ) + "data: {\"choices\": [], \"usage\": {\"prompt_tokens\": 42, \"completion_tokens\": 6}}\n\ndata: [DONE]\n\n";
         format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1689,6 +1686,11 @@ fn flow_serve(
 }
 
 fn start_flow_stub(models_ok: bool) -> FlowStub {
+    start_flow_replies(models_ok, vec![])
+}
+
+fn start_flow_replies(models_ok: bool, script: Vec<&'static str>) -> FlowStub {
+    let mut replies = script.into_iter();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let heads = Arc::new(Mutex::new(Vec::new()));
@@ -1708,7 +1710,7 @@ fn start_flow_stub(models_ok: bool) -> FlowStub {
             stream
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
-            if !flow_serve(&mut stream, models_ok, &h, &b) {
+            if !flow_serve(&mut stream, models_ok, &h, &b, &mut replies) {
                 d.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -3927,4 +3929,96 @@ fn se3_a_embedded_owner_is_the_only_platform_executor_construction_site() {
             );
         }
     }
+}
+
+#[test]
+fn driver_observes_shell_and_redispatch_before_forwarding_the_batch() {
+    use crate::session_driver::{Driver, Event, LogSetting, Output};
+    use gev_ai::exec::{mock::MockExecutor, ExecDialect, ExecOutcome, ExecScope, ResolvedShell};
+    use gev_ai::session::{AnswerDisposition, Outcome};
+    use std::cell::Cell;
+    let stub = start_flow_replies(
+        true,
+        vec![
+            "<:SHELL_Start:>\n{\"command\":\"cargo test --lib\"}\n<:SHELL_End:>",
+            FLOW_REPLY,
+        ],
+    );
+    let (home, _) = se1_f_profile_home(
+        "driver-boundaries",
+        &stub,
+        "provider = \"Flow Alpha\"\n[capabilities]\nshell = true\n",
+    );
+    let (cfg, store, _) = prepare(
+        &mut ScriptedPrompt::new(),
+        &home.ai(),
+        Some(&home.state()),
+        &Selection::NONE,
+    )
+    .unwrap();
+    let turn = Turn::bare("question");
+    let mock = Arc::new(MockExecutor::new());
+    mock.script_outcome(ExecOutcome::Exited(9));
+    let mut driver = Driver::new(cfg, store, "", gev_ai::context::HostPromptKind::Cli);
+    driver.attach_shell_executor(mock.clone()).unwrap();
+    driver
+        .attach_exec_scope(ExecScope::new(
+            std::env::current_dir().unwrap(),
+            ResolvedShell {
+                dialect: ExecDialect::Bash,
+                executable: std::env::current_exe().unwrap(),
+            },
+            vec![],
+        ))
+        .unwrap();
+    let phase = Cell::new(0);
+    let mut output = Output::default();
+    let mut starts = vec![];
+    let mut ends = vec![];
+    driver.drive_observed(
+        "question",
+        "question".into(),
+        &turn.target,
+        &crate::document::EmptyDoc,
+        &LogSetting::Off,
+        || false,
+        |event| {
+            match &event {
+                Event::Dispatched => assert_eq!(phase.get(), 1),
+                Event::Engine(Outcome::AnswerCompleted {
+                    disposition: AnswerDisposition::DiscardedShell,
+                    ..
+                }) => assert_eq!(phase.get(), 2),
+                Event::Engine(Outcome::ExecutionCompleted { result, .. }) => {
+                    assert_eq!(phase.get(), 3);
+                    assert_eq!(result.exit_code, Some(9));
+                }
+                Event::Engine(Outcome::TurnEnded) => assert_eq!(phase.get(), 4),
+                _ => {}
+            }
+            output.apply(event);
+            true
+        },
+        |boundary| {
+            phase.set(phase.get() + 1);
+            if let Some(end) = boundary.ended {
+                assert!(end.provider_duration_ms.is_some());
+                assert_eq!(end.usage.as_ref().unwrap().prompt_tokens, Some(42));
+                ends.push(end.origin.request);
+            }
+            if let Some(start) = boundary.started {
+                starts.push(start.origin.request);
+            }
+            if let Some(view) = boundary.dispatch {
+                assert_eq!(phase.get(), 2);
+                assert_eq!(view.command.text, "cargo test --lib");
+                assert_eq!(view.origin.request, 1);
+            }
+        },
+    );
+    assert_eq!(starts, [1, 2]);
+    assert_eq!(ends, starts);
+    assert_eq!(mock.calls(), 1);
+    assert_eq!(output.finish().unwrap(), FLOW_REPLY);
+    assert_eq!(stub.dropped(), 0);
 }

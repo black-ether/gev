@@ -152,7 +152,7 @@ fn contains_shell_markers_detects_either_delimiter() {
 }
 
 #[test]
-fn approval_projection_never_carries_the_environment_map() {
+fn prepared_request_debug_hides_the_environment_map() {
     let req = PreparedExecRequest {
         execution_id: ExecutionId(7),
         dispatch_id: DispatchId::mint(),
@@ -168,18 +168,6 @@ fn approval_projection_never_carries_the_environment_map() {
         output_limits: OutputLimits::default(),
         redaction: RedactionConfig::default(),
     };
-    let view = ApprovalRequest::from_prepared(&req);
-    assert_eq!(view.execution_id, ExecutionId(7));
-    assert_eq!(view.command, "echo hi");
-    assert_eq!(view.dialect, ExecDialect::Bash);
-    assert_eq!(view.shell_executable, PathBuf::from("/bin/bash"));
-    assert_eq!(view.cwd, PathBuf::from("/tmp/work"));
-    assert_eq!(view.timeout_s, 120);
-    assert!(!view.timeout_clamped);
-    assert!(view.policy.contains("approval"));
-    let bytes = serde_json::to_string(&view).unwrap();
-    assert!(!bytes.contains("SECRET"), "{bytes}");
-    assert!(!bytes.contains("SECRET_VAR"), "{bytes}");
     let debug = format!("{req:?}");
     assert!(!debug.contains("SECRET_VALUE"), "env value leaked: {debug}");
     assert!(!debug.contains("SECRET_VAR"), "env name leaked: {debug}");

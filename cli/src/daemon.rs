@@ -3407,22 +3407,56 @@ mod tests {
         let mut bytes = Vec::new();
         let mut first = EventSequence::new(new_session_id());
         first.write(&mut bytes, Event::Dispatched).unwrap();
-        first.write(&mut bytes, Event::Finished).unwrap();
+        use gev_ai::session::{AnswerDisposition, Outcome};
+        let replay = [
+            Event::Engine(Outcome::AnswerCompleted {
+                usage: None,
+                disposition: AnswerDisposition::DiscardedShell,
+            }),
+            Event::Engine(Outcome::ExecutionRefused {
+                execution_id: gev_ai::exec::ExecutionId(1),
+                reason: "no shell executor attached".into(),
+            }),
+            Event::Engine(Outcome::TurnEnded),
+            Event::Finished,
+            Event::Released,
+        ]
+        .map(|event| first.build(event).unwrap());
+        for payload in &replay {
+            write_frame_bytes(&mut bytes, payload).unwrap();
+        }
         let mut second = EventSequence::new(new_session_id());
         second.write(&mut bytes, Event::Dispatched).unwrap();
         let mut events = Cursor::new(bytes);
         let start: SessionEvent = read_frame(&mut events).unwrap();
-        let end: SessionEvent = read_frame(&mut events).unwrap();
+        let mut replayed = Vec::new();
+        for seq in 2..=6 {
+            let frame: SessionEvent = read_frame(&mut events).unwrap();
+            assert_eq!(frame.sequence, seq);
+            assert_eq!(frame.session_id, start.session_id);
+            assert_eq!(frame.turn_id, start.turn_id);
+            replayed.push(frame.event);
+        }
+        assert!(matches!(
+            replayed.as_slice(),
+            [
+                Event::Engine(Outcome::AnswerCompleted {
+                    disposition: AnswerDisposition::DiscardedShell,
+                    ..
+                }),
+                Event::Engine(Outcome::ExecutionRefused { .. }),
+                Event::Engine(Outcome::TurnEnded),
+                Event::Finished,
+                Event::Released,
+            ]
+        ));
         let next: SessionEvent = read_frame(&mut events).unwrap();
-        assert_eq!((start.sequence, end.sequence, next.sequence), (1, 2, 1));
-        assert_eq!(start.session_id, end.session_id);
+        assert_eq!((start.sequence, next.sequence), (1, 1));
         assert_ne!(start.session_id, next.session_id);
         // The turn identity is distinct from the session
         // identity and shared by the turn's events.
         assert_eq!(start.turn_id, format!("{}/1", start.session_id));
-        assert_eq!(start.turn_id, end.turn_id);
         assert_ne!(start.turn_id, next.turn_id);
-        assert!(matches!(end.event, Event::Finished));
     }
 
     #[test]

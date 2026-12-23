@@ -485,7 +485,7 @@ pub struct PreparedShellEnv {
 /// it will run with. A host enabling execution later must
 /// still pass the §5 enablement gates (descriptor audit,
 /// foreign-reaper exclusion, barrier/shutdown handling,
-/// approval/recording flow) — this helper discharges none of
+/// dispatch/recording flow) — this helper discharges none of
 /// them.
 pub fn prepare_shell_and_env(
     selection: ShellSelection<'_>,

@@ -106,6 +106,15 @@ pub struct Usage {
 }
 
 impl Usage {
+    pub(crate) fn from_provider(u: &serde_json::Value) -> Self {
+        Self {
+            prompt_tokens: u.get("prompt_tokens").and_then(|t| t.as_u64()),
+            completion_tokens: u.get("completion_tokens").and_then(|t| t.as_u64()),
+            cost: u.get("cost").and_then(|c| c.as_f64()),
+            raw: Some(u.clone()),
+        }
+    }
+
     /// The muted line under an answer: `· 1,234 in /
     /// 567 out · $0.0040`, with the parts that exist.
     pub fn line(&self) -> String {

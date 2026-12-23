@@ -331,8 +331,8 @@ pub struct Capabilities {
     pub need: bool,
     /// The shell-execution request protocol is active:
     /// a model reply containing the SHELL grammar is an
-    /// execution request (subject to host approval and
-    /// an attached executor). Disabled by default —
+    /// authorized autonomous execution request when a host
+    /// executor is available. Disabled by default —
     /// deliberately asymmetric with `need`: shell
     /// executes, NEED only reads.
     pub shell: bool,

@@ -1117,6 +1117,20 @@ fn stub_scope(dir: &gev_ai::temp::TestDir) -> ExecScope {
     )
 }
 
+fn wait_dispatch(session: &mut Session, doc: &dyn HostDocument) -> ExecutionId {
+    let outcomes = drive_until(session, doc, |o| {
+        o.iter()
+            .any(|o| matches!(o, Outcome::AnswerCompleted { .. }))
+    });
+    assert!(!outcomes
+        .iter()
+        .any(|o| matches!(o, Outcome::ExecutionRefused { .. })));
+    session
+        .live_dispatch()
+        .expect("worker installed")
+        .execution_id
+}
+
 fn drive_until(
     session: &mut Session,
     doc: &dyn HostDocument,
@@ -1154,17 +1168,7 @@ fn run_one_shell_turn(
 ) {
     let outcome = send_question(session, cfg, question);
     assert!(matches!(outcome, SendOutcome::Dispatched), "send: {outcome:?}");
-    let outcomes = drive_until(session, doc, |o| {
-        o.iter().any(|o| matches!(o, Outcome::ApprovalRequested { .. }))
-    });
-    let id = outcomes
-        .iter()
-        .find_map(|o| match o {
-            Outcome::ApprovalRequested { execution_id, .. } => Some(*execution_id),
-            _ => None,
-        })
-        .expect("approval requested");
-    assert!(session.approve(id), "approve succeeds");
+    wait_dispatch(session, doc);
     drive_until(session, doc, |o| {
         o.iter().any(|o| matches!(o, Outcome::TurnEnded))
     });
@@ -1708,17 +1712,7 @@ fn transferred_custody_is_observable_and_abandonable_through_session() {
         send_question(&mut session, &cfg, "run it"),
         SendOutcome::Dispatched
     ));
-    let outcomes = drive_until(&mut session, &doc, |o| {
-        o.iter().any(|o| matches!(o, Outcome::ApprovalRequested { .. }))
-    });
-    let id = outcomes
-        .iter()
-        .find_map(|o| match o {
-            Outcome::ApprovalRequested { execution_id, .. } => Some(*execution_id),
-            _ => None,
-        })
-        .expect("approval");
-    assert!(session.approve(id));
+    wait_dispatch(&mut session, &doc);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !marker.exists() {
         assert!(Instant::now() < deadline, "command never started");
@@ -2243,17 +2237,7 @@ fn host_summary_carries_stream_completeness_and_lower_bound_wording() {
         send_question(&mut session, &cfg, "run it"),
         SendOutcome::Dispatched
     ));
-    let outcomes = drive_until(&mut session, &doc, |o| {
-        o.iter().any(|o| matches!(o, Outcome::ApprovalRequested { .. }))
-    });
-    let id = outcomes
-        .iter()
-        .find_map(|o| match o {
-            Outcome::ApprovalRequested { execution_id, .. } => Some(*execution_id),
-            _ => None,
-        })
-        .expect("approval");
-    assert!(session.approve(id));
+    wait_dispatch(&mut session, &doc);
     let outcomes = drive_until(&mut session, &doc, |o| {
         o.iter().any(|o| matches!(o, Outcome::TurnEnded))
     });
@@ -2362,25 +2346,24 @@ fn attach_operations_refuse_while_active_or_custody_held() {
         send_question(&mut session, &cfg, "go"),
         SendOutcome::Dispatched
     ));
-    let outcomes = drive_until(&mut session, &doc, |o| {
-        o.iter().any(|o| matches!(o, Outcome::ApprovalRequested { .. }))
-    });
-    let id = outcomes
-        .iter()
-        .find_map(|o| match o {
-            Outcome::ApprovalRequested { execution_id, .. } => Some(*execution_id),
-            _ => None,
-        })
-        .expect("approval");
-    // While pending approval, replacement is still allowed (the
-    // approved executor/scope are pinned).
+    let (release, gate) = std::sync::mpsc::channel();
+    session.gate_next_worker(gate);
+    let id = wait_dispatch(&mut session, &doc);
     let replacement = Arc::new(MockExecutor::new());
-    assert!(session.attach_executor(replacement.clone()).is_ok());
-    assert!(session.attach_exec_scope(scope.clone()).is_ok());
-    assert!(session
-        .attach_execution_sink(Arc::new(NullSink))
-        .is_ok());
-    assert!(session.approve(id));
+    assert_eq!(
+        session.attach_executor(replacement.clone()),
+        Err(LoggerAttachRefusal::ExecutionActive)
+    );
+    assert_eq!(
+        session.attach_exec_scope(scope.clone()),
+        Err(LoggerAttachRefusal::ExecutionActive)
+    );
+    assert_eq!(
+        session.attach_execution_sink(Arc::new(NullSink)),
+        Err(LoggerAttachRefusal::ExecutionActive)
+    );
+    assert_eq!(mock.calls(), 0);
+    release.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while mock.calls() == 0 {
         assert!(Instant::now() < deadline, "mock never entered execute");
@@ -2467,17 +2450,7 @@ fn watch_ack_then_evict_does_not_resurrect_session_barrier() {
         send_question(&mut session, &cfg, "run it"),
         SendOutcome::Dispatched
     ));
-    let outcomes = drive_until(&mut session, &doc, |o| {
-        o.iter().any(|o| matches!(o, Outcome::ApprovalRequested { .. }))
-    });
-    let id = outcomes
-        .iter()
-        .find_map(|o| match o {
-            Outcome::ApprovalRequested { execution_id, .. } => Some(*execution_id),
-            _ => None,
-        })
-        .expect("approval");
-    assert!(session.approve(id));
+    wait_dispatch(&mut session, &doc);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !marker.exists() {
         assert!(Instant::now() < deadline, "command never started");
@@ -2868,17 +2841,7 @@ fn reset_panic_before_registration_is_abandonable() {
         send_question(&mut session, &cfg, "run it"),
         SendOutcome::Dispatched
     ));
-    let outcomes = drive_until(&mut session, &doc, |o| {
-        o.iter().any(|o| matches!(o, Outcome::ApprovalRequested { .. }))
-    });
-    let id = outcomes
-        .iter()
-        .find_map(|o| match o {
-            Outcome::ApprovalRequested { execution_id, .. } => Some(*execution_id),
-            _ => None,
-        })
-        .expect("approval");
-    assert!(session.approve(id));
+    wait_dispatch(&mut session, &doc);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !entered.load(std::sync::atomic::Ordering::SeqCst) {
         assert!(Instant::now() < deadline, "wrapper never entered execute");
@@ -3011,17 +2974,7 @@ fn transferred_custody_settlement_clears_stale_executor_references() {
         send_question(&mut session, &cfg, "run it"),
         SendOutcome::Dispatched
     ));
-    let outcomes = drive_until(&mut session, &doc, |o| {
-        o.iter().any(|o| matches!(o, Outcome::ApprovalRequested { .. }))
-    });
-    let id = outcomes
-        .iter()
-        .find_map(|o| match o {
-            Outcome::ApprovalRequested { execution_id, .. } => Some(*execution_id),
-            _ => None,
-        })
-        .expect("approval");
-    assert!(session.approve(id));
+    wait_dispatch(&mut session, &doc);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !marker.exists() {
         assert!(Instant::now() < deadline, "command never started");
