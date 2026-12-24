@@ -2121,6 +2121,12 @@ fn a8g_clean_home_end_to_end_sequence() {
 
     // Step 10 — a --log run: a log tree lands, and
     // neither credential appears anywhere in it.
+    // The registry fixture uses a canonical path, which carries a
+    // verbatim prefix on Windows. Recording takes a native drive path
+    // through its own handle-relative privacy checks.
+    #[cfg(windows)]
+    let logs = layout._guard.join("logs");
+    #[cfg(not(windows))]
     let logs = layout.root.join("logs");
     let logs_str = logs.display().to_string();
     let out = layout.run(
@@ -2129,6 +2135,7 @@ fn a8g_clean_home_end_to_end_sequence() {
         &[("HOME", &home_str), ("USERPROFILE", &home_str), ("GEV_AI_LOG_DIR", &logs_str)],
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(logs.is_dir(), "log directory was not created: {}", stderr(&out));
     let mut stack = vec![logs.clone()];
     let mut log_files = Vec::new();
     while let Some(d) = stack.pop() {
