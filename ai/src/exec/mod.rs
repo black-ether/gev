@@ -1360,7 +1360,10 @@ pub fn write_execution_start(
     req: &PreparedExecRequest,
 ) {
     let Some(logger) = logger else { return };
-    logger.dispatch_start(ExecutionStartRecord {
+    if logger.is_embedded() {
+        return logger.dispatch_start(origin,req);
+    }
+    logger.execution_start(ExecutionStartRecord {
         turn_id,
         execution_id: req.execution_id.0,
         origin_turn: origin.0,
@@ -1374,7 +1377,7 @@ pub fn write_execution_start(
         // Committed execution dispatch, not confirmation that the
         // OS process started.
         process_started: false,
-    }, req.dispatch_id.0);
+    });
 }
 
 pub fn write_execution_attempt(

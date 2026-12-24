@@ -144,7 +144,18 @@ impl<'a> Encoder<'a> {
             {
                 return Err(BAD.into());
             }
-            if depth == 0 && matches!(key.as_str(), "ts" | "session_id" | "kind" | "redactions") {
+            if depth == 0
+                && matches!(
+                    key.as_str(),
+                    "ts" | "session_id"
+                        | "kind"
+                        | "redactions"
+                        | "record_seq"
+                        | "recording_incomplete"
+                        | "first_loss_seq"
+                        | "log_errors"
+                )
+            {
                 return Err(BAD.into());
             }
             if !schema_key(key) && !self.secrets.patterns.is_empty() {
@@ -197,8 +208,18 @@ impl<'a> Encoder<'a> {
             _ => Ok(serde_json::to_writer(&mut self.out, v)?),
         }
     }
+    pub fn rendered(&mut self, value: &str) -> Result {
+        let before = self.hits;
+        self.text("observation", value)?;
+        if self.hits != before {
+            return Err(BAD.into());
+        }
+        Ok(())
+    }
     pub fn check_revision(&self, revision: u64) -> Result {
-        if revision != self.secrets.revision {return Err(BAD.into());}
+        if revision != self.secrets.revision {
+            return Err(BAD.into());
+        }
         Ok(())
     }
     pub fn count(&mut self, n: usize) {
@@ -527,9 +548,9 @@ impl Encoder<'_> {
         match v {
             "answered" | "cap_stopped" | "completed" | "error" | "cancelled" | "refused"
             | "malformed" | "denied" | "lines" | "section" | "find" | "timeout" | "success"
-            | "failed" | "bash" | "pwsh" | "complete" | "omitted" | "none" | "ok" | "exited" => {
-                self.field(k, v)
-            }
+            | "failed" | "bash" | "pwsh" | "complete" | "omitted" | "none" | "ok" | "exited"
+            | "signalled" | "timed_out" | "spawn_failed" | "uncertain" | "truncated"
+            | "survivors_possible" | "powershell" | "zsh" | "sh" => self.field(k, v),
             _ => self.text(k, v),
         }
     }

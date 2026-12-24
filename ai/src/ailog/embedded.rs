@@ -529,6 +529,22 @@ pub(super) use state::Producer;
 pub use state::{bootstrap_embedded_logger, RecordingClose, RecordingStatus};
 use Class::{Lifecycle, Ordinary};
 
+// Borrow the prepared fields individually. The environment and command
+// allocation never become part of the recording queue.
+pub(super) struct Start<'a> {
+    pub turn: u64,
+    pub execution: u64,
+    pub origin: (u64, u64),
+    pub dispatch: Option<u64>,
+    pub command: &'a str,
+    pub dialect: &'a str,
+    pub executable: Option<&'a str>,
+    pub cwd: Option<&'a str>,
+    pub timeout: u64,
+    pub clamped: bool,
+    pub process_started: bool,
+}
+
 impl Producer {
     fn start(&self, v: &Value) -> bool {
         self.submit("session_start", Lifecycle, Action::Seed(v), None, |e, _| {
@@ -758,30 +774,26 @@ impl Producer {
             },
         );
     }
-    pub(super) fn execute(&self, r: &ExecutionStartRecord, dispatch: Option<u64>) {
+    pub(super) fn execute(&self, r: Start<'_>) {
         self.submit(
             "execution_start",
             Lifecycle,
-            Action::Execute(
-                r.turn_id,
-                r.execution_id,
-                dispatch.map(|d| (d, r.origin_request)),
-            ),
+            Action::Execute(r.turn, r.execution, r.dispatch.map(|d| (d, r.origin.1))),
             None,
             |e, _| {
-                e.field("turn_id", r.turn_id)?;
-                e.field("execution_id", r.execution_id)?;
-                e.field("origin_turn", r.origin_turn)?;
-                e.field("origin_request", r.origin_request)?;
-                if let Some(dispatch) = dispatch {
+                e.field("turn_id", r.turn)?;
+                e.field("execution_id", r.execution)?;
+                e.field("origin_turn", r.origin.0)?;
+                e.field("origin_request", r.origin.1)?;
+                if let Some(dispatch) = r.dispatch {
                     e.field("dispatch_id", dispatch)?;
                 }
-                e.text("command", &r.command)?;
-                e.tag("dialect", &r.dialect)?;
-                e.text("executable", &r.executable)?;
-                e.text("cwd", &r.cwd)?;
-                e.field("timeout_s", r.timeout_s)?;
-                e.field("timeout_clamped", r.timeout_clamped)?;
+                e.text("command", r.command)?;
+                e.tag("dialect", r.dialect)?;
+                e.text("executable", r.executable.ok_or(DENIED)?)?;
+                e.text("cwd", r.cwd.ok_or(DENIED)?)?;
+                e.field("timeout_s", r.timeout)?;
+                e.field("timeout_clamped", r.clamped)?;
                 e.field("process_started", r.process_started)
             },
         );
@@ -805,11 +817,20 @@ impl Producer {
             },
         )
     }
-    pub(super) fn end(&self, r: &ExecutionEndRecord, extra: Option<crate::exec::terminal::Evidence<'_>>) -> bool {
+    pub(super) fn end(
+        &self,
+        r: &ExecutionEndRecord,
+        extra: Option<crate::exec::terminal::Evidence<'_>>,
+    ) -> bool {
         self.submit(
             "execution_end",
             Lifecycle,
-            Action::End(r.turn_id, r.execution_id, r.duration_ms, extra.as_ref().map(|x| (x.dispatch,x.request))),
+            Action::End(
+                r.turn_id,
+                r.execution_id,
+                r.duration_ms,
+                extra.as_ref().map(|x| (x.dispatch, x.request)),
+            ),
             None,
             |e, _| {
                 e.field("turn_id", r.turn_id)?;
@@ -827,7 +848,9 @@ impl Producer {
                 e.count(r.redactions);
                 e.tag("cleanup", &r.cleanup)?;
                 e.tag("capture_status", &r.capture_status)?;
-                let Some(x) = &extra else { return e.tag("artifact_status", &r.artifact_status); };
+                let Some(x) = &extra else {
+                    return e.tag("artifact_status", &r.artifact_status);
+                };
                 let o = x.observation;
                 e.check_revision(o.revision)?;
                 e.field("dispatch_id", x.dispatch)?;
@@ -837,25 +860,40 @@ impl Producer {
                 e.field("signal", x.result.outcome.signal())?;
                 e.optional("detail", x.result.outcome.detail())?;
                 e.optional("cleanup_reason", x.result.cleanup.detail())?;
-                e.text("observation", &o.text)?;
+                // Projection uses the same revision. If a new replacement
+                // would change the rendered length, fail closed.
+                e.rendered(&o.text)?;
                 e.field("withheld", o.withheld)?;
                 e.field("truncated", x.result.output.truncated())?;
                 e.field("presentation_truncated", o.clipped)?;
                 e.field("rendered_bytes", o.text.len())?;
-                e.field("rendered_lines", crate::exec::collector::count_lines(&o.text))?;
+                e.field(
+                    "rendered_lines",
+                    crate::exec::collector::count_lines(&o.text),
+                )?;
                 if let Some(s) = x.result.stream {
                     e.raw(b",\"stream\":{")?;
-                    e.raw(if s.complete {b"\"complete\":true"} else {b"\"complete\":false"})?;
-                    e.field("stop",s.stop.as_str())?;
-                    e.field("eof_reached",s.eof_reached)?;
-                    e.field("drain_handed_bytes",s.drain_handed_bytes)?;
-                    e.field("drain_discarded_observed_bytes",s.drain_discarded_observed_bytes)?;
-                    e.field("unobserved_remaining_possible",s.unobserved_remaining_possible)?;
+                    e.raw(if s.complete {
+                        b"\"complete\":true"
+                    } else {
+                        b"\"complete\":false"
+                    })?;
+                    e.field("stop", s.stop.as_str())?;
+                    e.field("eof_reached", s.eof_reached)?;
+                    e.field("drain_handed_bytes", s.drain_handed_bytes)?;
+                    e.field(
+                        "drain_discarded_observed_bytes",
+                        s.drain_discarded_observed_bytes,
+                    )?;
+                    e.field(
+                        "unobserved_remaining_possible",
+                        s.unobserved_remaining_possible,
+                    )?;
                     e.raw(b"}")?;
                 } else {
-                    e.field("stream",())?;
+                    e.field("stream", ())?;
                 }
-                e.field("artifact_status","omitted_redaction_unavailable")
+                e.field("artifact_status", "omitted_redaction_unavailable")
             },
         )
     }
@@ -876,27 +914,53 @@ pub(crate) struct BlockedRecording {
 
 #[cfg(test)]
 impl BlockedRecording {
-    pub fn new(turn:u64) -> Self {
-        let (log,close,rx)=verification::queued();
-        let held=rx.recv().unwrap();
-        log.turn_start(turn,"q",&TargetInfo{kind:"document",ranges:vec![],breadcrumb:String::new()},serde_json::json!({"capabilities":{"shell":true}}));
-        Self{log,close,rx:Some(rx),held,pressure:vec![]}
-    }
-    pub fn fault(&mut self, stage:&'static str, unwind:bool) {
-        let Storage::Embedded(p)=&self.log.storage else {unreachable!()};
-        *p.fault.lock().unwrap()=(stage,unwind);
-        if stage=="disconnect" {self.rx.take();}
-        if stage=="full" {
-            while let Some(u)=Unit::new(&p.ledger,Lifecycle,1) {self.pressure.push(u);}
+    pub fn new(turn: u64) -> Self {
+        let (log, close, rx) = verification::queued();
+        let held = rx.recv().unwrap();
+        log.turn_start(
+            turn,
+            "q",
+            &TargetInfo {
+                kind: "document",
+                ranges: vec![],
+                breadcrumb: String::new(),
+            },
+            serde_json::json!({"capabilities":{"shell":true}}),
+        );
+        Self {
+            log,
+            close,
+            rx: Some(rx),
+            held,
+            pressure: vec![],
         }
     }
-    pub fn release(self)->Vec<Value>{
+    pub fn fault(&mut self, stage: &'static str, unwind: bool) {
+        let Storage::Embedded(p) = &self.log.storage else {
+            unreachable!()
+        };
+        *p.fault.lock().unwrap() = (stage, unwind);
+        if stage == "disconnect" {
+            self.rx.take();
+        }
+        if stage == "full" {
+            while let Some(u) = Unit::new(&p.ledger, Lifecycle, 1) {
+                self.pressure.push(u);
+            }
+        }
+    }
+    pub fn release(self) -> Vec<Value> {
         drop(self.pressure);
         drop(self.close);
-        let Some(rx)=self.rx else {return vec![]};
-        std::iter::once(self.held).chain(rx).map(|u|{
-            assert!(!std::str::from_utf8(&u.data).unwrap().contains("key-canary-123"));
-            serde_json::from_slice(&u.data[u.payload..u.failure]).unwrap()
-        }).collect()
+        let Some(rx) = self.rx else { return vec![] };
+        std::iter::once(self.held)
+            .chain(rx)
+            .map(|u| {
+                assert!(!std::str::from_utf8(&u.data)
+                    .unwrap()
+                    .contains("key-canary-123"));
+                serde_json::from_slice(&u.data[u.payload..u.failure]).unwrap()
+            })
+            .collect()
     }
 }

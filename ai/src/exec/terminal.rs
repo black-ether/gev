@@ -39,9 +39,18 @@ pub(crate) fn bounded_feedback(s: String) -> String {
 }
 
 fn scrub(s: &str, keys: &[String], hits: &mut usize) -> String {
-    let (s, n) = redact_with(keys, s);
+    let (mut clean, n) = redact_with(keys, s);
     *hits = hits.saturating_add(n);
-    s
+    // A registered one-character key can itself occur in the usual
+    // replacement. Never repeatedly expand it across rendering passes.
+    if n > 0 && keys.iter().any(|k| "[redacted]".contains(k)) {
+        clean = clean.replace("[redacted]", "█");
+    }
+    // A replacement may join two surrounding runs to form another key.
+    if keys.iter().any(|k| clean.contains(k)) {
+        return String::new();
+    }
+    clean
 }
 
 fn escape(text: &str) -> String {
@@ -81,7 +90,18 @@ fn normalize(
     limits: OutputLimits,
     collected: u64,
 ) -> Observation {
-    let (keys, revision) = context.secrets.snapshot_with_revision();
+    let (mut keys, revision) = context.secrets.snapshot_with_revision();
+    // A replacement executor can return JSON-escaped text as plain output.
+    for i in 0..keys.len() {
+        let key = &keys[i];
+        if key.len() <= OutputLimits::default().max_bytes {
+            let quoted = serde_json::to_string(key).expect("string");
+            if quoted.len() != key.len() + 2 {
+                keys.push(quoted[1..quoted.len() - 1].to_owned());
+            }
+        }
+    }
+    keys.sort_unstable_by_key(|k| std::cmp::Reverse(k.len()));
     let hits = &mut result.redactions;
     if let ExecOutcome::SpawnFailed(reason) | ExecOutcome::Uncertain(reason) = &mut result.outcome {
         *reason = detail(reason, &keys, hits);
@@ -96,7 +116,7 @@ fn normalize(
         .unwrap_or_else(|| "[cwd omitted]".into());
     let o = &mut result.output;
     normalize_excerpt(o, limits);
-    let withheld =
+    let mut withheld =
         !keys.is_empty() && o.truncated() && (!o.boundary_safe_redaction || revision != collected);
     if withheld {
         withhold(result);
@@ -108,10 +128,16 @@ fn normalize(
             .chars()
             .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
             .collect();
-        o.text = scrub(&safe, &keys, hits);
-        o.sanitised_bytes_produced = o.omitted_bytes.saturating_add(o.text.len());
-        o.sanitised_lines_produced = o.omitted_lines.saturating_add(count_lines(&o.text));
-        normalize_excerpt(o, limits);
+        let projected = scrub(&safe, &keys, hits);
+        if projected.is_empty() && !o.text.is_empty() {
+            withheld = true;
+            withhold(result);
+        } else {
+            o.text = projected;
+            o.sanitised_bytes_produced = o.omitted_bytes.saturating_add(o.text.len());
+            o.sanitised_lines_produced = o.omitted_lines.saturating_add(count_lines(&o.text));
+            normalize_excerpt(o, limits);
+        }
     }
     let (prefix, suffix) = format_execution_observation(context.dialect, &cwd, result, withheld);
     let escaped = escape(&result.output.text);
@@ -119,7 +145,7 @@ fn normalize(
     let output = scrub(&escaped, &keys, hits);
     let sep = if output.is_empty() { "" } else { "\n" };
     let mut text = scrub(&format!("{prefix}{sep}{output}{suffix}"), &keys, hits);
-    let clipped = !fits(&text);
+    let clipped = text.is_empty() || !fits(&text);
     if clipped {
         let notice = if output.contains("[redacted]") {
             "\n[observation truncated to presentation limits, includes [redacted] replacements]"
@@ -134,7 +160,8 @@ fn normalize(
         };
         let kept = collector::presentation(&output, available);
         text = scrub(&format!("{prefix}\n{kept}{notice}{suffix}"), &keys, hits);
-        if !fits(&text) {
+        if text.is_empty() || !fits(&text) {
+            withheld = true;
             text = bounded_feedback(scrub(&frame, &keys, hits));
         }
     }
@@ -233,11 +260,11 @@ fn format_execution_observation(
         }
     }
     let mut out = format!(
-        "[gev executed: {}, cwd {}, {}, {}]",
+        "[gev executed: {}, cwd {}, {}, {}ms]",
         dialect.as_str(),
         cwd,
         summary,
-        format!("{}ms", result.duration.as_millis())
+        result.duration.as_millis()
     );
     // SE2a.3 stream accounting: an incomplete stream capture
     // is stated next to the result, never folded into the

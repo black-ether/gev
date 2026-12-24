@@ -470,9 +470,15 @@ fn run_waiter(state: Arc<State>, wait: mpsc::Receiver<()>) {
     // No slot or registry lock across optional evidence. Publication below
     // is unconditional and uses only the original summary and proof.
     terminal::finish(
-        &mut result, handle.context.as_ref(), state.id, state.dispatch,
-        handle.timeout_clamped, handle.output_limits, handle.redaction_revision,
-        handle.logger.as_deref(), handle.turn_id,
+        &mut result,
+        handle.context.as_ref(),
+        state.id,
+        state.dispatch,
+        handle.timeout_clamped,
+        handle.output_limits,
+        handle.redaction_revision,
+        handle.logger.as_deref(),
+        handle.turn_id,
     );
     #[cfg(test)]
     state.hooks.at("publication");
@@ -640,13 +646,18 @@ impl Drop for ExitAck {
 impl WaiterTicket {
     pub(crate) fn proof_probe(&self) -> impl Fn() -> (usize, usize) {
         let state = self.state.clone();
-        move || (state.hooks.joins.load(Ordering::SeqCst), state.hooks.publications.load(Ordering::SeqCst))
+        move || {
+            (
+                state.hooks.joins.load(Ordering::SeqCst),
+                state.hooks.publications.load(Ordering::SeqCst),
+            )
+        }
     }
 
-    pub(crate) fn pause(&self, at:&'static str) -> (mpsc::Receiver<()>,mpsc::Sender<bool>) {
-        let (entered,wait)=mpsc::channel();
-        let (resume,gate)=mpsc::channel();
-        *lock(&self.state.hooks.gate)=Some((at,entered,gate));
-        (wait,resume)
+    pub(crate) fn pause(&self, at: &'static str) -> (mpsc::Receiver<()>, mpsc::Sender<bool>) {
+        let (entered, wait) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        *lock(&self.state.hooks.gate) = Some((at, entered, gate));
+        (wait, resume)
     }
 }

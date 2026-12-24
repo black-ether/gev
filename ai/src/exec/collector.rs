@@ -1211,3 +1211,32 @@ mod tests {
         }
     }
 }
+
+#[test]
+fn d2_streaming_carry_and_allocated_capacity() {
+    let key = "界\"\\token";
+    let keys = vec![key.to_string(),"界".into(),"~".into()];
+    let text = "界\x1b[0m\"\\token~tail";
+    for i in 0..=text.len() {
+        let mut c=BoundedCollector::with_redaction(OutputLimits::default(),&keys);
+        c.push(&text.as_bytes()[..i]);
+        c.push(&text.as_bytes()[i..]);
+        assert_eq!(c.finish().text,"[redacted][redacted]tail");
+    }
+    let mut c=BoundedCollector::with_redaction(OutputLimits::default(),&keys);
+    let block = vec![b'a';32768];
+    let mut peak=0;
+    let mut carry=0;
+    for _ in 0..257 {
+        c.push(&block);
+        let (len,capacity)=c.redactor.as_ref().unwrap().carry();
+        assert!(len<key.len());
+        carry=carry.max(capacity);
+        peak=peak.max(c.decode_pending.capacity()+c.combine_scratch.capacity()+c.decode_scratch.capacity()
+            +c.sanitize_scratch.capacity()+c.redact_scratch.capacity()+c.full.capacity()
+            +c.head.capacity()+c.tail.capacity()+capacity);
+    }
+    println!("allocated buffers {peak}, carry {carry}, estimated {}", c.peak_working_memory_bytes());
+    assert!(peak<512*1024 && carry<=key.len());
+    assert!(c.finish().truncated());
+}

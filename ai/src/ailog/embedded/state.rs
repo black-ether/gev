@@ -105,7 +105,7 @@ pub(super) fn attach(
     ];
     let producer = Producer {
         #[cfg(test)]
-        fault: Mutex::new(("",false)),
+        fault: Mutex::new(("", false)),
         state: Mutex::new(State {
             channel: Some((pipe.sender, footer)),
             turns: VecDeque::with_capacity(9),
@@ -176,7 +176,7 @@ struct State {
 
 pub(in crate::ailog) struct Producer {
     #[cfg(test)]
-    pub(super) fault: Mutex<(&'static str,bool)>,
+    pub(super) fault: Mutex<(&'static str, bool)>,
     state: Mutex<State>,
     pub(in crate::ailog) errors: Arc<AtomicU64>,
     pub(super) ledger: Credits,
@@ -229,7 +229,7 @@ impl Producer {
 
     #[cfg(test)]
     fn inject(&self, kind: &str, at: &str) -> Option<()> {
-        let (stage,unwind) = *self.fault.lock().unwrap();
+        let (stage, unwind) = *self.fault.lock().unwrap();
         if kind == "execution_end" && stage == at {
             assert!(!unwind, "terminal fault at {at}");
             return None;
@@ -263,7 +263,7 @@ impl Producer {
                     return None;
                 }
                 #[cfg(test)]
-                self.inject(kind,"projection")?;
+                self.inject(kind, "projection")?;
                 let event = Event {
                     session: &self.id,
                     kind,
@@ -271,10 +271,10 @@ impl Producer {
                     side,
                 };
                 #[cfg(test)]
-                self.inject(kind,"snapshot")?;
+                self.inject(kind, "snapshot")?;
                 Snapshot::get(&self.secrets).and_then(|snap| {
                     #[cfg(test)]
-                    self.inject(kind,"encoding")?;
+                    self.inject(kind, "encoding")?;
                     let (unit, reduced) = event.prepare(&self.ledger, &snap, &fields)?;
                     let mut update = Metadata::default();
                     match action {
@@ -544,9 +544,10 @@ impl Producer {
                         // inside the revision guard so neither lock is poisoned.
                         sent = catch_unwind(AssertUnwindSafe(|| {
                             #[cfg(test)]
-                            self.inject(kind,"submission")?;
+                            self.inject(kind, "submission")?;
                             tx.try_send(u).ok()
-                        })).is_ok_and(|v| v.is_some());
+                        }))
+                        .is_ok_and(|v| v.is_some());
                         if sent {
                             *progress = next;
                             metadata.title = update.title.or(metadata.title);

@@ -207,6 +207,11 @@ impl StreamingRedactor {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn carry(&self) -> (usize,usize) {
+        (self.pending.len(),self.pending.capacity())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.secrets.is_empty()
     }
@@ -899,11 +904,21 @@ impl AiLogger {
         }
     }
 
-    pub(crate) fn dispatch_start(&self, rec: ExecutionStartRecord, dispatch: u64) {
+    pub(crate) fn dispatch_start(&self, origin:(u64,u64), req:&crate::exec::PreparedExecRequest) {
         if let Storage::Embedded(p) = &self.storage {
-            p.execute(&rec, Some(dispatch))
-        } else {
-            self.execution_start(rec)
+            p.execute(embedded::Start {
+                turn:origin.0,
+                execution:req.execution_id.0,
+                origin,
+                dispatch:Some(req.dispatch_id.0),
+                command:&req.command,
+                dialect:req.shell.dialect.as_str(),
+                executable:req.shell.executable.to_str(),
+                cwd:req.cwd.to_str(),
+                timeout:req.timeout.as_secs(),
+                clamped:req.timeout_clamped,
+                process_started:false,
+            });
         }
     }
 
@@ -1608,7 +1623,19 @@ impl AiLogger {
     /// this marks dispatch, not confirmed OS process start.
     pub fn execution_start(&self, rec: ExecutionStartRecord) {
         if let Storage::Embedded(p) = &self.storage {
-            return p.execute(&rec, None);
+            return p.execute(embedded::Start {
+                turn:rec.turn_id,
+                execution:rec.execution_id,
+                origin:(rec.origin_turn,rec.origin_request),
+                dispatch:None,
+                command:&rec.command,
+                dialect:&rec.dialect,
+                executable:Some(&rec.executable),
+                cwd:Some(&rec.cwd),
+                timeout:rec.timeout_s,
+                clamped:rec.timeout_clamped,
+                process_started:rec.process_started,
+            });
         }
         let mut inner = self.synchronous().lock().unwrap();
         let mut amend = None;

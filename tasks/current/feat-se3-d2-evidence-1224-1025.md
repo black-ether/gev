@@ -52,3 +52,5 @@ Windows lib ailog passed 43 including shell-off loss, overflow and pre-entry sea
 Windows affected rerun passed lib 82, ai_session 1, se1_shell 41. The first run clipped a positive replacement at the new presentation cut. Retained the marker in the truncation notice and passed the original assertion unchanged. Verified poll and waiter publication against blocked storage, returned errors and unwinds at projection, snapshot, encoding and submission, full and disconnected queues, with settled and unresolved mock reports.
 
 Windows affected filters passed lib 85, ai_session 1 and se1_shell 42. Windows and Linux at 331f5df passed lib 82, ai_session 1, se1_shell 41. Verified late worker entry through cancellation, last drop and seal, explicit gaps, torn and split LF replay and sidecar visibility while the worker is held.
+
+Borrowed embedded command and paths. Checked JSON-escaped secrets and fixed tags. Windows filters passed lib 86, ai_session 1, se1_shell 42. The 8 MiB plus 32 KiB stream measured 105,975 bytes of retained buffer capacity including 9 bytes of redactor carry, versus 104,439 estimated. Linux at 2a9bf82 passed the replay filters.
