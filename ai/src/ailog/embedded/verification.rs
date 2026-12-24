@@ -218,20 +218,6 @@ fn readiness_edges_release_the_single_permit() {
     assert!(!called.load(Ordering::Acquire));
 }
 
-pub(super) fn queued() -> (Arc<AiLogger>, RecordingClose, Receiver<Unit>) {
-    let (sender, rx) = mpsc::sync_channel(SLOTS);
-    let (_, done) = mpsc::sync_channel(1);
-    let pipe = Pipe {
-        sender,
-        dir: PathBuf::new(),
-        done,
-    };
-    let (log, close) = state::attach(&new_session_id(), pipe, Arc::default(), || {
-        Some((vec![Some("key-canary-123".into())], json!({})))
-    })
-    .unwrap();
-    (log, close, rx)
-}
 #[test]
 fn concurrent_encoders_stale_revision_and_seal() {
     for seal in [false, true] {

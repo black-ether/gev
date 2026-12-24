@@ -1,7 +1,7 @@
 # SE3-D2
 
-Agent Codex  
-Started 2026-12-24T10:25:22+08:00 (clock sampled after workflow and branch lookup)  
+Agent Codex
+Started 2026-12-24T10:25:22+08:00 (clock sampled after workflow and branch lookup)
 Resumed 2026-12-24T11:34:02+08:00
 
 ## Original prompt
@@ -54,3 +54,5 @@ Windows affected rerun passed lib 82, ai_session 1, se1_shell 41. The first run 
 Windows affected filters passed lib 85, ai_session 1 and se1_shell 42. Windows and Linux at 331f5df passed lib 82, ai_session 1, se1_shell 41. Verified late worker entry through cancellation, last drop and seal, explicit gaps, torn and split LF replay and sidecar visibility while the worker is held.
 
 Borrowed embedded command and paths. Checked JSON-escaped secrets and fixed tags. Windows filters passed lib 86, ai_session 1, se1_shell 42. The 8 MiB plus 32 KiB stream measured 105,975 bytes of retained buffer capacity including 9 bytes of redactor carry, versus 104,439 estimated. Linux at 2a9bf82 passed the replay filters.
+
+Windows se3_embedded health test passed for poll and transfer with both custody outcomes, across off, healthy, full, disconnected and all four fault stages. Windows targeted lib 86, ai_session 1 and se1_shell 43 passed with a missing first round. CLI changes are test fixtures only.

@@ -44,8 +44,9 @@
 //! fail a request, the panel, or the process.
 
 mod embedded;
-#[cfg(test)]
-pub(crate) use embedded::BlockedRecording;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use embedded::BlockedRecording;
 pub use embedded::{bootstrap_embedded_logger, RecordingClose, RecordingStatus};
 
 use std::collections::{HashMap, HashSet};
@@ -208,8 +209,8 @@ impl StreamingRedactor {
     }
 
     #[cfg(test)]
-    pub(crate) fn carry(&self) -> (usize,usize) {
-        (self.pending.len(),self.pending.capacity())
+    pub(crate) fn carry(&self) -> (usize, usize) {
+        (self.pending.len(), self.pending.capacity())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -583,7 +584,9 @@ impl UsageSums {
     }
 
     fn absorb(&mut self, other: &UsageSums) {
-        if self.incomplete { return; }
+        if self.incomplete {
+            return;
+        }
         let mut failed = other.incomplete;
         let mut acc = |slot: &mut Option<u64>, v: Option<u64>| {
             if let Some(v) = v {
@@ -607,7 +610,9 @@ impl UsageSums {
     /// The sums as a JSON object; a component appears
     /// only when at least one usage object reported it.
     fn to_json(&self) -> serde_json::Value {
-        if self.incomplete { return serde_json::Value::Null; }
+        if self.incomplete {
+            return serde_json::Value::Null;
+        }
         let mut o = serde_json::Map::new();
         if let Some(v) = self.input {
             o.insert("input_tokens".into(), v.into());
@@ -864,10 +869,19 @@ pub(crate) struct Consumption {
 #[derive(serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Feedback {
-    Output { execution_id: u64 },
-    Refusal { execution_id: u64 },
-    Fetched { retrieval_id: u64 },
-    MustAnswer { #[serde(skip_serializing_if = "Option::is_none")] execution_id: Option<u64> },
+    Output {
+        execution_id: u64,
+    },
+    Refusal {
+        execution_id: u64,
+    },
+    Fetched {
+        retrieval_id: u64,
+    },
+    MustAnswer {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        execution_id: Option<u64>,
+    },
 }
 
 pub(crate) struct BorrowedEnd<'a> {
@@ -890,34 +904,42 @@ impl AiLogger {
         }
     }
 
-    pub(crate) fn terminal(&self, rec:ExecutionEndRecord, evidence:crate::exec::terminal::Evidence<'_>) {
+    pub(crate) fn terminal(
+        &self,
+        rec: ExecutionEndRecord,
+        evidence: crate::exec::terminal::Evidence<'_>,
+    ) {
         if let Storage::Embedded(p) = &self.storage {
-            p.end(&rec,Some(evidence));
+            p.end(&rec, Some(evidence));
         } else {
             self.execution_end(rec);
         }
     }
 
-    pub(crate) fn scheduled(&self, turn:u64, registration:(u64,u64,u64), rollback:bool) {
+    pub(crate) fn scheduled(&self, turn: u64, registration: (u64, u64, u64), rollback: bool) {
         if let Storage::Embedded(p) = &self.storage {
-            p.scheduled(turn,registration,rollback);
+            p.scheduled(turn, registration, rollback);
         }
     }
 
-    pub(crate) fn dispatch_start(&self, origin:(u64,u64), req:&crate::exec::PreparedExecRequest) {
+    pub(crate) fn dispatch_start(
+        &self,
+        origin: (u64, u64),
+        req: &crate::exec::PreparedExecRequest,
+    ) {
         if let Storage::Embedded(p) = &self.storage {
             p.execute(embedded::Start {
-                turn:origin.0,
-                execution:req.execution_id.0,
+                turn: origin.0,
+                execution: req.execution_id.0,
                 origin,
-                dispatch:Some(req.dispatch_id.0),
-                command:&req.command,
-                dialect:req.shell.dialect.as_str(),
-                executable:req.shell.executable.to_str(),
-                cwd:req.cwd.to_str(),
-                timeout:req.timeout.as_secs(),
-                clamped:req.timeout_clamped,
-                process_started:false,
+                dispatch: Some(req.dispatch_id.0),
+                command: &req.command,
+                dialect: req.shell.dialect.as_str(),
+                executable: req.shell.executable.to_str(),
+                cwd: req.cwd.to_str(),
+                timeout: req.timeout.as_secs(),
+                clamped: req.timeout_clamped,
+                process_started: false,
             });
         }
     }
@@ -1176,8 +1198,14 @@ impl AiLogger {
             }
         }
         if redactions > 0 {
-            let previous = obj.get("redactions").and_then(serde_json::Value::as_u64).unwrap_or(0);
-            obj.insert("redactions".into(), previous.saturating_add(redactions as u64).into());
+            let previous = obj
+                .get("redactions")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            obj.insert(
+                "redactions".into(),
+                previous.saturating_add(redactions as u64).into(),
+            );
         }
         let line = serde_json::Value::Object(obj).to_string();
         let Some(file) = inner.file.as_mut() else {
@@ -1624,17 +1652,17 @@ impl AiLogger {
     pub fn execution_start(&self, rec: ExecutionStartRecord) {
         if let Storage::Embedded(p) = &self.storage {
             return p.execute(embedded::Start {
-                turn:rec.turn_id,
-                execution:rec.execution_id,
-                origin:(rec.origin_turn,rec.origin_request),
-                dispatch:None,
-                command:&rec.command,
-                dialect:&rec.dialect,
-                executable:Some(&rec.executable),
-                cwd:Some(&rec.cwd),
-                timeout:rec.timeout_s,
-                clamped:rec.timeout_clamped,
-                process_started:rec.process_started,
+                turn: rec.turn_id,
+                execution: rec.execution_id,
+                origin: (rec.origin_turn, rec.origin_request),
+                dispatch: None,
+                command: &rec.command,
+                dialect: &rec.dialect,
+                executable: Some(&rec.executable),
+                cwd: Some(&rec.cwd),
+                timeout: rec.timeout_s,
+                clamped: rec.timeout_clamped,
+                process_started: rec.process_started,
             });
         }
         let mut inner = self.synchronous().lock().unwrap();
@@ -1704,7 +1732,7 @@ impl AiLogger {
     /// call is a no-op returning false.
     pub fn execution_end(&self, rec: ExecutionEndRecord) -> bool {
         if let Storage::Embedded(p) = &self.storage {
-            return p.end(&rec,None);
+            return p.end(&rec, None);
         }
         let mut inner = self.synchronous().lock().unwrap();
         if !inner.ended_executions.insert(rec.execution_id) {

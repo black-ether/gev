@@ -901,10 +901,27 @@ impl Producer {
 #[cfg(test)]
 mod verification;
 
+#[cfg(any(test, feature = "test-support"))]
+fn queued() -> (Arc<AiLogger>, RecordingClose, Receiver<Unit>) {
+    let (sender, rx) = mpsc::sync_channel(SLOTS);
+    let (_, done) = mpsc::sync_channel(1);
+    let pipe = Pipe {
+        sender,
+        dir: PathBuf::new(),
+        done,
+    };
+    let (log, close) = state::attach(&new_session_id(), pipe, Arc::default(), || {
+        Some((vec![Some("key-canary-123".into())], serde_json::json!({})))
+    })
+    .unwrap();
+    (log, close, rx)
+}
+
 // A paused consumer owns the first in-flight unit until the test observes
 // the authoritative join. No filesystem or scheduler timing in this gate.
-#[cfg(test)]
-pub(crate) struct BlockedRecording {
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub struct BlockedRecording {
     pub log: Arc<AiLogger>,
     close: RecordingClose,
     rx: Option<Receiver<Unit>>,
@@ -912,21 +929,11 @@ pub(crate) struct BlockedRecording {
     pressure: Vec<Unit>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl BlockedRecording {
-    pub fn new(turn: u64) -> Self {
-        let (log, close, rx) = verification::queued();
+    pub fn new() -> Self {
+        let (log, close, rx) = queued();
         let held = rx.recv().unwrap();
-        log.turn_start(
-            turn,
-            "q",
-            &TargetInfo {
-                kind: "document",
-                ranges: vec![],
-                breadcrumb: String::new(),
-            },
-            serde_json::json!({"capabilities":{"shell":true}}),
-        );
         Self {
             log,
             close,
@@ -940,6 +947,12 @@ impl BlockedRecording {
             unreachable!()
         };
         *p.fault.lock().unwrap() = (stage, unwind);
+        self.pressure.clear();
+        if stage == "ordinary" {
+            while let Some(u) = Unit::new(&p.ledger, Ordinary, 1) {
+                self.pressure.push(u);
+            }
+        }
         if stage == "disconnect" {
             self.rx.take();
         }
@@ -959,7 +972,9 @@ impl BlockedRecording {
                 assert!(!std::str::from_utf8(&u.data)
                     .unwrap()
                     .contains("key-canary-123"));
-                serde_json::from_slice(&u.data[u.payload..u.failure]).unwrap()
+                let mut bytes = u.data[u.payload..u.failure - 2].to_vec();
+                u.progress.suffix(&mut bytes, &DiskLoss::default()).unwrap();
+                serde_json::from_slice(&bytes).unwrap()
             })
             .collect()
     }

@@ -4,6 +4,23 @@ use crate::exec::{mock::MockExecutor, ResolvedShell};
 
 const LIMIT: Duration = Duration::from_secs(5);
 
+fn recording() -> ailog::BlockedRecording {
+    let fixture = ailog::BlockedRecording::new();
+    let turn = 7;
+    let log = &fixture.log;
+    log.turn_start(
+        turn,
+        "q",
+        &TargetInfo {
+            kind: "document",
+            ranges: vec![],
+            breadcrumb: String::new(),
+        },
+        serde_json::json!({"capabilities":{"shell":true}}),
+    );
+    fixture
+}
+
 fn request(dispatch_id: DispatchId, secrets: &SecretSet) -> PreparedExecRequest {
     PreparedExecRequest {
         execution_id: ExecutionId(4),
@@ -42,7 +59,7 @@ fn d2_recording_cannot_change_join_publication() {
                     if unwind && matches!(stage, "off" | "healthy" | "full" | "disconnect") {
                         continue;
                     }
-                    let mut recording = (stage != "off").then(|| ailog::BlockedRecording::new(7));
+                    let mut recording = (stage != "off").then(|| recording());
                     let mut s = Session::new();
                     if let Some(r) = &recording {
                         s.attach_logger(r.log.clone()).unwrap();
@@ -163,7 +180,7 @@ fn d2_recording_cannot_change_join_publication() {
 #[test]
 fn d2_retirement_before_worker_entry() {
     for seal in [false, true] {
-        let r = ailog::BlockedRecording::new(7);
+        let r = recording();
         let mut s = Session::new();
         s.attach_logger(r.log.clone()).unwrap();
         s.turn_seq = 7;

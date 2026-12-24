@@ -104,7 +104,7 @@ pub(super) fn attach(
         Unit::new(&ledger, Class::Footer, FOOTER)?,
     ];
     let producer = Producer {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         fault: Mutex::new(("", false)),
         state: Mutex::new(State {
             channel: Some((pipe.sender, footer)),
@@ -175,7 +175,7 @@ struct State {
 }
 
 pub(in crate::ailog) struct Producer {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fault: Mutex<(&'static str, bool)>,
     state: Mutex<State>,
     pub(in crate::ailog) errors: Arc<AtomicU64>,
@@ -227,7 +227,7 @@ impl Producer {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn inject(&self, kind: &str, at: &str) -> Option<()> {
         let (stage, unwind) = *self.fault.lock().unwrap();
         if kind == "execution_end" && stage == at {
@@ -262,7 +262,7 @@ impl Producer {
                 if !encode {
                     return None;
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 self.inject(kind, "projection")?;
                 let event = Event {
                     session: &self.id,
@@ -270,10 +270,10 @@ impl Producer {
                     class,
                     side,
                 };
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 self.inject(kind, "snapshot")?;
                 Snapshot::get(&self.secrets).and_then(|snap| {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     self.inject(kind, "encoding")?;
                     let (unit, reduced) = event.prepare(&self.ledger, &snap, &fields)?;
                     let mut update = Metadata::default();
@@ -543,7 +543,7 @@ impl Producer {
                         // A failed offer consumes the claim even on unwind. Catch
                         // inside the revision guard so neither lock is poisoned.
                         sent = catch_unwind(AssertUnwindSafe(|| {
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "test-support"))]
                             self.inject(kind, "submission")?;
                             tx.try_send(u).ok()
                         }))

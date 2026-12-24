@@ -38,12 +38,13 @@ fn config(case: &str) -> AiConfig {
     }
     let native = matches!(
         case,
-        "native" | "queued" | "before" | "interrupt" | "emitter" | "panic"
+        "native" | "d2_transfer" | "queued" | "before" | "interrupt" | "emitter" | "panic"
     );
     let error = case == "provider";
     let stalled = matches!(case, "timeout" | "disconnect" | "stop");
+    let rounds = if case == "d2_transfer" { 1 } else { 2 };
     std::thread::spawn(move || {
-        for n in 0..2 {
+        for n in 0..rounds {
             let (mut stream, _) = listener.accept().unwrap();
             let mut input = BufReader::new(&stream);
             let mut length = 0;
@@ -445,5 +446,111 @@ pub(crate) fn arithmetic(case: &str) {
     if let Some(release) = pending {
         assert_eq!(done.health.pending, Some(Ok(1)));
         release();
+    }
+}
+
+// Feed the unchanged B3 reducer actual Session evidence while the
+// consumer is stopped. No production owner or logging default is involved.
+#[test]
+fn d2_health_survives_recording_faults() {
+    use gev_ai::ailog::{BlockedRecording, TargetInfo};
+    use gev_ai::client::ChatMessage;
+    use gev_ai::exec::{mock::MockExecutor, CustodyPhase, ExecOutcome};
+    use gev_ai::session::SendOutcome;
+    for unresolved in [false, true] {
+        for transfer in [false, true] {
+            for (stage, unwind) in [
+                ("off", false),
+                ("ok", false),
+                ("projection", false),
+                ("projection", true),
+                ("snapshot", false),
+                ("snapshot", true),
+                ("encoding", false),
+                ("encoding", true),
+                ("submission", false),
+                ("submission", true),
+                ("full", false),
+                ("disconnect", false),
+            ] {
+                let mut recording = (stage != "off").then(BlockedRecording::new);
+                let mut s = Session::new();
+                if let Some(r) = &recording {
+                    s.attach_logger(r.log.clone()).unwrap();
+                }
+                let mock = Arc::new(MockExecutor::new());
+                if unresolved {
+                    mock.mint_custody_in_phase(CustodyPhase::Unresolved);
+                }
+                mock.script_outcome(ExecOutcome::Exited(7));
+                let executor: Arc<dyn ShellExecutor> = mock.clone();
+                s.attach_executor(executor.clone()).unwrap();
+                s.attach_exec_scope(ExecScope::new(
+                    std::env::current_dir().unwrap(),
+                    gev_ai::exec::ResolvedShell {
+                        dialect: gev_ai::exec::ExecDialect::Bash,
+                        executable: std::env::current_exe().unwrap(),
+                    },
+                    vec![],
+                ))
+                .unwrap();
+                s.set_config(config(if transfer { "d2_transfer" } else { "native" }));
+                let (ready, wait) = mpsc::channel();
+                let (resume, gate) = mpsc::channel();
+                s.gate_worker_return(ready, gate);
+                let target = TargetInfo {
+                    kind: "document",
+                    ranges: vec![],
+                    breadcrumb: String::new(),
+                };
+                assert_eq!(
+                    s.send("q", vec![ChatMessage::user("q".into())], &target),
+                    SendOutcome::Dispatched
+                );
+                watchdog(|| {
+                    s.poll(&Empty);
+                    s.live_dispatch().is_some()
+                });
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                if let Some(r) = &mut recording {
+                    r.fault(stage, unwind);
+                }
+                if transfer {
+                    s.reset();
+                }
+                resume.send(()).unwrap();
+                watchdog(|| {
+                    if transfer {
+                        s.retirement_summary().is_some()
+                    } else {
+                        s.poll(&Empty)
+                            .iter()
+                            .any(|o| matches!(o, Outcome::TurnEnded))
+                    }
+                });
+                let mut health = health::Health::default();
+                health.record(executor.shutdown(Duration::ZERO));
+                health.reconcile(health::Snapshot {
+                    hold: s.execution_hold(),
+                    reports: s.outstanding_custody(),
+                    failures: gev_ai::exec::executor_failures(&executor),
+                    pending: Ok(0),
+                    resources: vec![],
+                });
+                assert_eq!(health.clean(), !unresolved);
+                assert_eq!(health.rows.len(), usize::from(unresolved));
+                assert_eq!(s.retirement_summary().unwrap().exit_code, Some(7));
+                assert_eq!(mock.calls(), 1);
+                if let Some(id) = mock.last_custody_id() {
+                    assert!(!mock.custody_acknowledged(id));
+                    mock.set_custody_phase(id, CustodyPhase::Reclaimed);
+                    assert!(s.execution_hold().is_none());
+                }
+                if let Some(r) = recording {
+                    assert_eq!(r.log.log_errors() > 0, stage != "ok");
+                    r.release();
+                }
+            }
+        }
     }
 }

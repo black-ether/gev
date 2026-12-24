@@ -19,8 +19,8 @@ use super::ailog::{
 };
 
 pub mod collector;
-pub(crate) mod terminal;
 pub(crate) mod custody;
+pub(crate) mod terminal;
 pub use custody::{ResourceState, ResourceStatus};
 #[cfg(feature = "test-support")]
 pub use custody::shutdown_probe;
@@ -1361,7 +1361,7 @@ pub fn write_execution_start(
 ) {
     let Some(logger) = logger else { return };
     if logger.is_embedded() {
-        return logger.dispatch_start(origin,req);
+        return logger.dispatch_start(origin, req);
     }
     logger.execution_start(ExecutionStartRecord {
         turn_id,
@@ -1398,10 +1398,10 @@ pub fn write_execution_attempt(
 
 pub fn write_execution_end(logger: Option<&AiLogger>, turn_id: u64, result: &ExecResult) {
     let Some(logger) = logger else { return };
-    logger.execution_end(end_record(turn_id,result));
+    logger.execution_end(end_record(turn_id, result));
 }
 
-fn end_record(turn_id:u64,result:&ExecResult) -> ExecutionEndRecord {
+fn end_record(turn_id: u64, result: &ExecResult) -> ExecutionEndRecord {
     ExecutionEndRecord {
         turn_id,
         execution_id: result.execution_id.0,

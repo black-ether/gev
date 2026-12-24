@@ -142,8 +142,12 @@ pub fn normalize_excerpt(excerpt: &mut OutputExcerpt, limits: OutputLimits) {
     let text_lines = count_lines(&text);
     // An inconsistent replacement must not turn reported omissions into
     // complete output simply by understating the produced count.
-    let produced_bytes = excerpt.sanitised_bytes_produced.max(text_bytes.saturating_add(excerpt.omitted_bytes));
-    let produced_lines = excerpt.sanitised_lines_produced.max(text_lines.saturating_add(excerpt.omitted_lines));
+    let produced_bytes = excerpt
+        .sanitised_bytes_produced
+        .max(text_bytes.saturating_add(excerpt.omitted_bytes));
+    let produced_lines = excerpt
+        .sanitised_lines_produced
+        .max(text_lines.saturating_add(excerpt.omitted_lines));
     let over_limits = text_bytes > limits.max_bytes || text_lines > limits.max_lines;
     let (kept, retained_bytes, retained_lines) = if over_limits {
         let kept = retain_sanitised_text(&text, limits);
@@ -168,15 +172,20 @@ pub fn normalize_excerpt(excerpt: &mut OutputExcerpt, limits: OutputLimits) {
 // Presentation has its own smaller budget after reserving framing.
 // Keep escape and replacement tokens atomic at both cuts.
 pub(super) fn presentation(text: &str, limits: OutputLimits) -> String {
-    let mut head = char_boundary_floor(text, limits.head_bytes()).min(line_prefix_end(text, limits.head_lines()));
+    let mut head = char_boundary_floor(text, limits.head_bytes())
+        .min(line_prefix_end(text, limits.head_lines()));
     let mut tail = char_boundary_ceil(text, text.len().saturating_sub(limits.tail_bytes()));
     let excess = count_lines(text).saturating_sub(limits.tail_lines());
     tail = tail.max(line_prefix_end(text, excess)).max(head);
     for token in ["&lt;:SHELL_Start:&gt;", "&lt;:SHELL_End:&gt;", "[redacted]"] {
         for (start, _) in text.match_indices(token) {
             let end = start + token.len();
-            if start < head && head < end {head = start;}
-            if start < tail && tail < end {tail = end;}
+            if start < head && head < end {
+                head = start;
+            }
+            if start < tail && tail < end {
+                tail = end;
+            }
         }
     }
     format!("{}\n[...]\n{}", &text[..head], &text[tail..])
@@ -1215,28 +1224,39 @@ mod tests {
 #[test]
 fn d2_streaming_carry_and_allocated_capacity() {
     let key = "界\"\\token";
-    let keys = vec![key.to_string(),"界".into(),"~".into()];
+    let keys = vec![key.to_string(), "界".into(), "~".into()];
     let text = "界\x1b[0m\"\\token~tail";
     for i in 0..=text.len() {
-        let mut c=BoundedCollector::with_redaction(OutputLimits::default(),&keys);
+        let mut c = BoundedCollector::with_redaction(OutputLimits::default(), &keys);
         c.push(&text.as_bytes()[..i]);
         c.push(&text.as_bytes()[i..]);
-        assert_eq!(c.finish().text,"[redacted][redacted]tail");
+        assert_eq!(c.finish().text, "[redacted][redacted]tail");
     }
-    let mut c=BoundedCollector::with_redaction(OutputLimits::default(),&keys);
-    let block = vec![b'a';32768];
-    let mut peak=0;
-    let mut carry=0;
+    let mut c = BoundedCollector::with_redaction(OutputLimits::default(), &keys);
+    let block = vec![b'a'; 32768];
+    let mut peak = 0;
+    let mut carry = 0;
     for _ in 0..257 {
         c.push(&block);
-        let (len,capacity)=c.redactor.as_ref().unwrap().carry();
-        assert!(len<key.len());
-        carry=carry.max(capacity);
-        peak=peak.max(c.decode_pending.capacity()+c.combine_scratch.capacity()+c.decode_scratch.capacity()
-            +c.sanitize_scratch.capacity()+c.redact_scratch.capacity()+c.full.capacity()
-            +c.head.capacity()+c.tail.capacity()+capacity);
+        let (len, capacity) = c.redactor.as_ref().unwrap().carry();
+        assert!(len < key.len());
+        carry = carry.max(capacity);
+        peak = peak.max(
+            c.decode_pending.capacity()
+                + c.combine_scratch.capacity()
+                + c.decode_scratch.capacity()
+                + c.sanitize_scratch.capacity()
+                + c.redact_scratch.capacity()
+                + c.full.capacity()
+                + c.head.capacity()
+                + c.tail.capacity()
+                + capacity,
+        );
     }
-    println!("allocated buffers {peak}, carry {carry}, estimated {}", c.peak_working_memory_bytes());
-    assert!(peak<512*1024 && carry<=key.len());
+    println!(
+        "allocated buffers {peak}, carry {carry}, estimated {}",
+        c.peak_working_memory_bytes()
+    );
+    assert!(peak < 512 * 1024 && carry <= key.len());
     assert!(c.finish().truncated());
 }

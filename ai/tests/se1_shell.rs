@@ -4279,7 +4279,7 @@ mod se2b3 {
 #[test]
 fn logical_rounds_freeze_usage_and_transport_timing_before_redispatch() {
     use gev_ai::session::{AnswerSink, RequestEndKind};
-    for logging in [false, true] {
+    for mode in ["off", "sync", "embedded", "degraded"] {
         let tmp = TempDir::new("logical-rounds");
         let stub = start_stub(vec![
             "HTTP/1.1 307 Temporary Redirect\r\nLocation: /retry\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
@@ -4295,15 +4295,29 @@ fn logical_rounds_freeze_usage_and_transport_timing_before_redispatch() {
         let mut session = shell_session(
             &cfg,
             scope(&tmp, shell_file(&tmp)),
-            logging.then(|| make_logger(&tmp)),
+            (mode == "sync").then(|| make_logger(&tmp)),
             Some(mock.clone()),
         );
+        let mut recording =
+            matches!(mode, "embedded" | "degraded").then(gev_ai::ailog::BlockedRecording::new);
+        if let Some(r) = &mut recording {
+            session.attach_logger(r.log.clone()).unwrap();
+            if mode == "degraded" {
+                r.fault("ordinary", false);
+            }
+        }
+        session.reserve_turn_id();
+        session.abandon_turn_reservation();
         let doc = fixture_doc();
         assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
         let mut sink = AnswerSink::new();
         let first = session.current_request().unwrap();
+        assert_eq!(first.origin.turn, 2);
         assert_eq!(first.origin.request, 1);
         session.wait_for_request_worker();
+        if let Some(r) = &mut recording {
+            r.fault("ok", false);
+        }
         let timing = session
             .current_request()
             .unwrap()
@@ -4361,6 +4375,24 @@ fn logical_rounds_freeze_usage_and_transport_timing_before_redispatch() {
         assert_eq!(session.request_ordinal(), 3);
         assert!(session.last_request().unwrap().usage.is_none());
         assert_eq!(lock_unpoisoned(&stub.bodies).len(), 4);
+        if let Some(r) = recording {
+            let rows = r.release();
+            let starts = events_of(&rows, "request_start");
+            assert_eq!(starts.len(), if mode == "degraded" { 2 } else { 3 });
+            let last = starts.last().unwrap();
+            assert_eq!(last["turn_id"], 2);
+            assert_eq!(last["request_id"], 3);
+            assert_eq!(last["consumes"]["origin_request"], 2);
+            assert_eq!(last["consumes"]["execution_id"], id.0);
+            let exec = events_of(&rows, "execution_start")[0];
+            assert_eq!(exec["origin_turn"], view.origin.turn);
+            assert_eq!(exec["origin_request"], view.origin.request);
+            assert_eq!(events_of(&rows, "retrieval")[0]["request_id"], 1);
+            if mode == "degraded" {
+                assert_eq!(last["recording_incomplete"], true);
+                assert_eq!(last["suppressed_ends"], 1);
+            }
+        }
     }
 }
 
@@ -4503,7 +4535,12 @@ fn d2_mixed_turn_links_only_the_inserted_message() {
     let cfg = config(&tmp, &stub.base_url, true, true);
     let mock = Arc::new(MockExecutor::new());
     for _ in 0..2 {
-        mock.script_result_with(ExecOutcome::Exited(7), OutputExcerpt::empty(), CleanupStatus::Complete, 0);
+        mock.script_result_with(
+            ExecOutcome::Exited(7),
+            OutputExcerpt::empty(),
+            CleanupStatus::Complete,
+            0,
+        );
     }
     let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(mock));
     #[cfg(windows)]
@@ -4512,64 +4549,99 @@ fn d2_mixed_turn_links_only_the_inserted_message() {
     let base = tmp.0.canonicalize().unwrap().join("logs");
     let (logger, close) = bootstrap_embedded_logger(&base, session.id(), || {
         Some((vec![], serde_json::json!({"capabilities":{"shell":true}})))
-    }).unwrap();
+    })
+    .unwrap();
     session.attach_logger(logger.clone()).unwrap();
     for _ in 0..6 {
         session.reserve_turn_id();
         session.abandon_turn_reservation();
     }
-    let release=gate_worker(&mut session);
+    let release = gate_worker(&mut session);
     assert_eq!(send(&mut session, &cfg, "q"), SendOutcome::Dispatched);
-    drive_until(&mut session,&fixture_doc(),|batch|batch.iter().filter(|o|matches!(o,Outcome::AnswerCompleted{disposition:AnswerDisposition::DiscardedShell,..})).count()==2);
+    drive_until(&mut session, &fixture_doc(), |batch| {
+        batch
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o,
+                    Outcome::AnswerCompleted {
+                        disposition: AnswerDisposition::DiscardedShell,
+                        ..
+                    }
+                )
+            })
+            .count()
+            == 2
+    });
     d2_replay::check_live(&logger);
     release.send(()).unwrap();
     wait_turn_end(&mut session, &fixture_doc());
-    assert_eq!(close.close(Instant::now()+Duration::from_secs(1)), RecordingStatus::Complete);
+    assert_eq!(
+        close.close(Instant::now() + Duration::from_secs(1)),
+        RecordingStatus::Complete
+    );
     d2_replay::check(&logger);
     let rows = events(&logger);
-    assert_eq!(events_of(&rows,"turn_start")[0]["effective"]["capabilities"]["shell"],true);
+    assert_eq!(
+        events_of(&rows, "turn_start")[0]["effective"]["capabilities"]["shell"],
+        true
+    );
     let requests = events_of(&rows, "request_start");
     let bodies = lock_unpoisoned(&stub.bodies);
     assert_eq!(requests.len(), 5);
-    assert_eq!(bodies.len(),5);
-    for (i,row) in requests.iter().enumerate() {
-        assert_eq!(row["turn_id"],7);
-        assert_eq!(row["request_id"],i+1);
+    assert_eq!(bodies.len(), 5);
+    for (i, row) in requests.iter().enumerate() {
+        assert_eq!(row["turn_id"], 7);
+        assert_eq!(row["request_id"], i + 1);
         let wire: serde_json::Value = serde_json::from_slice(&bodies[i]).unwrap();
         assert!(wire.get("consumes").is_none());
-        assert_eq!(std::fs::read(logger.session_dir().join(row["payload"].as_str().unwrap())).unwrap(), bodies[i]);
+        assert_eq!(
+            std::fs::read(logger.session_dir().join(row["payload"].as_str().unwrap())).unwrap(),
+            bodies[i]
+        );
         if i == 0 {
             assert!(row.get("consumes").is_none());
             continue;
         }
         let link = &row["consumes"];
-        assert_eq!(link["origin_turn"],7);
-        assert_eq!(link["origin_request"],i);
-        assert_eq!(link["kind"],["fetched","refusal","output","output"][i-1]);
-        assert_eq!(link["message_index"],wire["messages"].as_array().unwrap().len()-1);
-        if i == 1 { assert_eq!(link["retrieval_id"],1); }
-        else { assert_eq!(link["execution_id"],i-1); }
+        assert_eq!(link["origin_turn"], 7);
+        assert_eq!(link["origin_request"], i);
+        assert_eq!(
+            link["kind"],
+            ["fetched", "refusal", "output", "output"][i - 1]
+        );
+        assert_eq!(
+            link["message_index"],
+            wire["messages"].as_array().unwrap().len() - 1
+        );
+        if i == 1 {
+            assert_eq!(link["retrieval_id"], 1);
+        } else {
+            assert_eq!(link["execution_id"], i - 1);
+        }
     }
-    let attempts = events_of(&rows,"execution_attempt");
-    assert_eq!(attempts.len(),1);
-    assert_eq!(attempts[0]["origin_request"],2);
-    let starts = events_of(&rows,"execution_start");
-    assert_eq!(starts.len(),2);
+    let attempts = events_of(&rows, "execution_attempt");
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0]["origin_request"], 2);
+    let starts = events_of(&rows, "execution_start");
+    assert_eq!(starts.len(), 2);
     assert_ne!(starts[0]["dispatch_id"], starts[1]["dispatch_id"]);
-    assert_eq!(starts[0]["origin_request"],3);
-    assert_eq!(starts[1]["origin_request"],4);
-    let ends = events_of(&rows,"execution_end");
-    assert_eq!(ends.len(),2);
-    for (i,row) in rows.iter().enumerate() {
-        assert_eq!(row["record_seq"],i+1);
+    assert_eq!(starts[0]["origin_request"], 3);
+    assert_eq!(starts[1]["origin_request"], 4);
+    let ends = events_of(&rows, "execution_end");
+    assert_eq!(ends.len(), 2);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["record_seq"], i + 1);
     }
-    for (i,row) in ends.iter().enumerate() {
+    for (i, row) in ends.iter().enumerate() {
         assert_eq!(row["dispatch_id"], starts[i]["dispatch_id"]);
-        assert_eq!(row["origin_request"],starts[i]["origin_request"]);
-        assert_eq!(row["exit_code"],7);
-        assert_eq!(row["artifact_status"],"omitted_redaction_unavailable");
-        let body:serde_json::Value = serde_json::from_slice(&bodies[i+3]).unwrap();
-        assert_eq!(row["observation"], body["messages"].as_array().unwrap().last().unwrap()["content"]);
+        assert_eq!(row["origin_request"], starts[i]["origin_request"]);
+        assert_eq!(row["exit_code"], 7);
+        assert_eq!(row["artifact_status"], "omitted_redaction_unavailable");
+        let body: serde_json::Value = serde_json::from_slice(&bodies[i + 3]).unwrap();
+        assert_eq!(
+            row["observation"],
+            body["messages"].as_array().unwrap().last().unwrap()["content"]
+        );
     }
 }
-

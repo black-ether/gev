@@ -1816,12 +1816,15 @@ impl Session {
     fn record_refusal(&self, id: ExecutionId, disposition: &str, reason: &str) {
         if let Some(log) = &self.log {
             let origin = self.request_origin();
-            log.refusal(ailog::ExecutionAttemptRecord {
-                turn_id: origin.turn,
-                execution_id: id.0,
-                disposition: disposition.into(),
-                reason: reason.into(),
-            }, origin.request);
+            log.refusal(
+                ailog::ExecutionAttemptRecord {
+                    turn_id: origin.turn,
+                    execution_id: id.0,
+                    disposition: disposition.into(),
+                    reason: reason.into(),
+                },
+                origin.request,
+            );
         }
     }
 
@@ -1865,7 +1868,9 @@ impl Session {
     /// mirrors the NEED/cap redispatch error path.
     fn redispatch_after_shell(&mut self, id: ExecutionId, outcomes: &mut Vec<Outcome>) -> PollEnd {
         let source = if self.must_answer {
-            ailog::Feedback::MustAnswer { execution_id: Some(id.0) }
+            ailog::Feedback::MustAnswer {
+                execution_id: Some(id.0),
+            }
         } else {
             ailog::Feedback::Refusal { execution_id: id.0 }
         };
@@ -2493,8 +2498,15 @@ impl Session {
             }
         }
         let observation = exec::terminal::finish(
-            &mut result, context.as_ref(), exec_id, dispatch_id, timeout_clamped, limits,
-            collection_revision, logger.as_deref(), turn_id,
+            &mut result,
+            context.as_ref(),
+            exec_id,
+            dispatch_id,
+            timeout_clamped,
+            limits,
+            collection_revision,
+            logger.as_deref(),
+            turn_id,
         );
         outcomes.push(Outcome::ExecutionCompleted {
             execution_id: exec_id,
@@ -2504,9 +2516,13 @@ impl Session {
             self.trigger_must_answer();
         }
         let source = if self.must_answer {
-            ailog::Feedback::MustAnswer { execution_id: Some(exec_id.0) }
+            ailog::Feedback::MustAnswer {
+                execution_id: Some(exec_id.0),
+            }
         } else {
-            ailog::Feedback::Output { execution_id: exec_id.0 }
+            ailog::Feedback::Output {
+                execution_id: exec_id.0,
+            }
         };
         if let Err(r) = self.dispatch(source) {
             self.log_turn_error = true;
@@ -2798,7 +2814,9 @@ impl Session {
             line_count: fetched.line_count,
         });
         self.history.push(ChatMessage::user(fetched.content));
-        match self.dispatch(ailog::Feedback::Fetched { retrieval_id: self.fetch_rounds as u64 }) {
+        match self.dispatch(ailog::Feedback::Fetched {
+            retrieval_id: self.fetch_rounds as u64,
+        }) {
             Ok(()) => PollEnd::Redispatched,
             Err(r) => {
                 self.log_turn_error = true;
