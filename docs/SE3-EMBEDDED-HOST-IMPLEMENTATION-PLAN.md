@@ -62,18 +62,21 @@ SE1-F `64d5ddd85a09c210deaf1c73a4e54e9a22357806`, verified as an ancestor of thi
 cancellation and joiner can all wait on synchronous logging and D defines the mode-dependent
 logging resolution reused by C. B removes the superseded per-command consent state/interfaces and
 defines the shutdown report and deadline with test sinks. D implements the production sink and
-logging-default resolution. C first proves launch prerequisites and exercises the autonomous
-composition with fixtures. Exercise the production wiring in E on a controlled candidate. Withhold
-release enablement until verification and owner acceptance. The suggested APIs, time budgets and
-queue sizes below are design choices to validate, separate from the owner-approved resource
-defaults.
+logging-default resolution and is accepted locally and architecturally. Outstanding D macOS
+verification moves to E. Proceed with C without waiting for or rerunning D CI. C exercises the
+exact autonomous composition through a test-only entry first. Once the launch eligibility,
+ownership and safety proofs pass, wire the production CLI route and verify it locally within C
+using the existing explicit SHELL configuration. Proceed directly between these steps. SHELL
+remains disabled by default. E owns final cross-platform verification and release acceptance.
+The suggested APIs, time budgets and queue sizes below are design choices to validate, separate
+from the owner-approved resource defaults.
 
 | Slice | Deliverable | Depends on | Completion evidence |
 |---|---|---|---|
 | A | Single owner and atomic admission | Accepted custody and facades | Deterministic races, both native reservation paths |
 | B | Direct dispatch, retirement, obsolete approval-interface removal and exit composition | A | Distinct direct-dispatch/refusal, drained, unresolved and blocked-I/O tests |
 | D | Production recording, mode-dependent logging defaults and no spill | B report and finish contracts | Real records, defaults/overrides, privacy, failure and bounded-memory tests |
-| C | Embedded-only driver, autonomous dispatch and interruption | A, B, D and launch checks below | Native dispatch/interruption and negative-route tests |
+| C | Production embedded ask with opt-in SHELL, autonomous dispatch and interruption | A, B, accepted local D and launch checks below | Test-only composition first, then local native production-route, interruption and negative-route evidence |
 | E | Candidate verification and enablement decision | All preceding slices | Exact-revision platform results and real-provider smoke |
 
 ## A · One owner and one admitted execution
@@ -602,11 +605,12 @@ unattached.
    consent and no fallback to a controlling terminal exists. Preserve independently necessary host
    safety prerequisites (supported target, launch/credential/descriptor safety, setup state where
    an interactive setup event reader could overlap a launch). For an ineligible/unsupported scope
-   leave executor **and** scope absent, explain why on stderr and use Session's existing explicit
-   refusal/observation if asked. Keep D recording for these enabled-but-unattached turns. Never
-   disable the capability silently or fail a plain answer just because the shell is unavailable. If
-   partial composition fails after owner creation, finish via B without sending under a partial
-   setup.
+   leave executor **and** scope absent. Emit a bounded stderr diagnostic at the fallback decision
+   that states SHELL is enabled but execution is unavailable and gives a safe reason, even if the
+   model proposes no command. Distinguish this from the default-off route. Preserve the
+   executor-free ask, effective SHELL, D recording and Session's typed refusal/observation for a
+   proposal. If partial composition fails after owner creation, finish via B without sending under
+   a partial setup.
 4. Pin absolute invocation cwd (never document parent) and one `vars_os` snapshot. Use the same
    checked configuration inputs as the freshness gate to enumerate managed credential **names** in
    gev-ai. Include the selected `api_key_env`, built-in default, flat and named providers, shadowed
@@ -687,6 +691,13 @@ assistant text in the host.
 
 ### C acceptance
 
+* Exercise the test-only composition first. Once the launch eligibility, ownership and safety
+  proofs pass, wire the same composition into the real CLI and exercise the normal production
+  build locally within C. With the existing explicit SHELL configuration, prove autonomous
+  execution and result feedback using a local provider fixture. Cover disabled-by-default
+  behavior and the enabled-but-unattached diagnostic, including an ask with no command proposal.
+  Verify the executor-free fallback and typed refusal on a proposal. Local native verification
+  and independent evaluation remain C development gates.
 * Extend `cli/src/tests.rs` and `cli/tests/se3_embedded.rs`. Script the real driver with a blocking
   local provider fixture, injectable clock, terminal and executor counters. Cover fresh/default
   equivalence and both directions of capability changes before send versus after commit, no
@@ -698,8 +709,8 @@ assistant text in the host.
 * Check silent provider, dispatch worker and redispatch interruption, double Ctrl+C, expiry races,
   a >300 s effective command using a fake clock, queue/display failure and restoration, logging
   failure independent of execution/cleanup, and zero per-command user decisions.
-* Exercise real signals on each native host; terminal input only where independently required for
-  Ctrl+C/interruption. Verify setup resize failure cannot overlap a launch, no consent `tput`,
+* Exercise real signals on available native development hosts, using terminal input where
+  Ctrl+C/interruption requires it. Verify setup resize failure cannot overlap a launch, no consent `tput`,
   credential transport isolation, rrg pipe/EOF behavior, autonomous execution for piped/redirected
   embedded ordinary asks with effective SHELL enabled, and zero execution for `gev -c`, daemon and
   editor. Preserve `cli_delegate::the_cli_source_never_invokes_a_shell`.
@@ -711,10 +722,10 @@ dialect behavior.
 
 ## E · Integrated verification and enablement
 
-Build the candidate on the accepted lineage. Test the exact composition behind a test-only entry
-first. For final verification exercise the real production route in a controlled candidate build
-after owner acceptance of the tested composition to wire it. Keep release enablement separate. No
-per-command approval surface exists; a hidden environment toggle, test hook or alternate executor
+Build the candidate on the accepted lineage with the production route already exercised locally
+in C. Repeat verification against the exact production candidate across the full platform matrix,
+including outstanding macOS coverage from earlier slices, and run the authorized real-provider
+smoke before release acceptance. A hidden environment toggle, test hook or alternate executor
 must never enable a shipping binary.
 
 | Gate | Required evidence |
@@ -743,7 +754,7 @@ restarts work.
 smoke outcome with the implementation review. Confirm the base's pending CI and packaging results
 separately. Require the candidate's platform matrix and independent review of the tested integration
 before release. A missing native leg, unresolved launch path, unaccounted owner, privacy failure,
-blocked cleanup or absent real-provider evidence keeps the affected integration disabled. Recheck
+blocked cleanup or absent real-provider evidence blocks release of the affected integration. Recheck
 the final route if wiring changes the tested revision. Preserve shell-off (`SHELL` disabled)
 defaults, daemon/editor enablement restrictions and the mode-dependent logging defaults after
 enablement.

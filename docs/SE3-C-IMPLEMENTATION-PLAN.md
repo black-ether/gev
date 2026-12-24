@@ -9,9 +9,11 @@ without waiting for or rerunning D CI.
 This plan implements [Section C of the master
 plan](SE3-EMBEDDED-HOST-IMPLEMENTATION-PLAN.md#c--embedded-ask-only) against the current sources.
 The sequence has two steps. Prove launch eligibility and prepare the scope, then exercise the
-complete owned ask with the existing driver and finish path. First exercise that same composition
-through a test-only entry. After owner review of the tested composition, its sole production call is
-exercised in the controlled E candidate. Release enablement remains an E decision.
+complete owned ask with the existing driver and finish path. Exercise the exact composition through
+a test-only entry first. Once the launch eligibility, ownership and safety proofs pass, connect the
+production call and verify a normal CLI build locally in C using the existing explicit SHELL
+configuration. Proceed directly between the two exercises. SHELL remains disabled by default.
+Final cross-platform verification and release acceptance remain in E.
 
 ## 1. Establish eligibility and prepare one scope
 
@@ -111,10 +113,13 @@ private composition. Prepare slow fallible prerequisites before binding. Bind at
 bind) and Windows' anchored registry, and attach the scope and a trait clone of the owner's concrete
 Arc to its fresh Driver. Keep the owner outside the fallible/unwind-catching operation. All returns
 after bind, including partial attachment, stale configuration, pre-send interrupt and provider
-errors, consume it through B3. Send only with a fully attached scope. Pre-bind ineligibility
-(including unsupported target, unresolved shell or unmet launch prerequisite) leaves both scope and
-executor absent, reports why and keeps effective SHELL and D recording. A proposal on that path gets
-Session's explicit refusal and can still yield a final answer. A bind error ends the owned attempt
+errors, consume it through B3. The owned path sends only with a fully attached scope. Pre-bind
+ineligibility (including unsupported target, unresolved shell or unmet launch prerequisite) leaves
+both scope and executor absent and keeps effective SHELL and D recording. Emit a bounded stderr
+diagnostic at the fallback decision that states SHELL is enabled but execution is unavailable and
+gives a safe reason, even if the model proposes no command. The default-off route has no
+unavailability diagnostic. A proposal on the fallback path gets Session's typed
+`ExecutionRefused` and can still yield a final answer. A bind error ends the owned attempt
 with a named failure. Keep A's reserve-time admission, charged-row and outstanding-deposit fences,
 and B2's generation/retirement fencing. The one-shot route adds no public Session replacement.
 [Private owner](../cli/src/embedded.rs) · [A
@@ -233,6 +238,14 @@ snapshots](../ai/src/session/observation.rs)
 
 ## Development gates and E handoff
 
+- Exercise the test-only composition first. After the launch eligibility, ownership and safety
+  proofs pass, connect the ordinary embedded ask in C and run the normal production binary against
+  the local provider fixture. With explicit SHELL, prove a harmless command runs and its result
+  reaches the follow-up request. Repeat with redirected streams. With default configuration,
+  prove zero executions and zero execution-unavailable diagnostics. With SHELL enabled and the
+  scope ineligible, prove zero executions, a bounded unavailability diagnostic even without a
+  proposal, and the typed refusal when a proposal arrives. Keep a plain final answer on the
+  fallback route.
 - Extend `cli/src/tests.rs` and `cli/tests/se3_embedded.rs` at the real driver/owner seams. Use
   blocking local provider fixtures, an injectable monotonic clock and isolated subprocesses for
   signals, the anchor, setup and injected faults. Prove zero requests on both directions of an
@@ -266,9 +279,9 @@ snapshots](../ai/src/session/observation.rs)
   Record exact candidate SHA, commands, native host and evidence, limitations and independent
   evaluation before requesting acceptance. [D delegation
   findings](../tasks/archive/evl-se3-d-e1-1224-1632.md#10-the-two-unexplained-linux-delegation-failures)
-- SE3-E owns the controlled production-route run, the remaining A/B/D macOS verification, C's
-  macOS ARM64 and Intel coverage, the rest of the exact-candidate cross-platform matrix and
-  authorized real-provider smoke. Preserve the accepted platform limitations and report remaining
-  coverage gaps as such.
+- SE3-E repeats the production-route verification on the final candidate and owns the remaining
+  A/B/D macOS verification, C's macOS ARM64 and Intel coverage, the exact-candidate cross-platform
+  matrix, authorized real-provider smoke and release acceptance. Preserve the accepted platform
+  limitations and report remaining coverage gaps as such.
   Leave any route without a defensible launch/ownership path unattached. Local native evidence and
   independent evaluation remain C development gates.
