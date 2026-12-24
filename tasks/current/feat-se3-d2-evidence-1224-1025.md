@@ -1,0 +1,48 @@
+# SE3-D2
+
+Agent Codex  
+Started 2026-12-24T10:25:22+08:00 (clock sampled after workflow and branch lookup)  
+Resumed 2026-12-24T11:34:02+08:00
+
+## Original prompt
+```
+Implement SE3-D2. Follow Flowork.
+
+Continue on `feat/se3-d-recording` from the verified D1 closeout revision. Confirm the scoped Unix CI result and exact tested revision before editing.
+
+Use `docs/SE3-D-IMPLEMENTATION-PLAN.md` as the primary plan. Read Decision and scope, D2, and Cross-repository compatibility contract. Consult D1 interfaces and accepted B contracts as necessary.
+
+Complete D2 only:
+
+- Session-native lifecycle evidence and execution correlation.
+- Shared terminal-result normalization for normal and transferred join winners.
+- Bounded, redacted model and recording observations.
+- Once-only claims, late amendments and explicit recording-loss accounting.
+- Actual next-request result-consumption links.
+- Deterministic lifecycle, privacy, ordering and replay verification.
+
+Preserve the accepted A/B ownership and retirement machinery. Recording projection, secret snapshot, encoding or submission failure must never prevent authoritative terminal custody publication. Verify this deterministically in both join paths.
+
+Keep live observation independent of recording. Preserve provider wire behavior, existing execution budgets and synchronous host compatibility.
+
+Do not enable logging defaults, begin D3, attach production SHELL, modify gevh or introduce a shared crate.
+
+Run affected tests first, then the required native regressions. Account for exact tested revisions, filtered tests and intermittent failures.
+
+Archive, commit and push. Stop at the D2 completion gate. No full CI or merge.
+```
+
+## Follow-up
+```
+Scoped Unix CI passed. Continue SE3-D2 from the current checkpoint.
+```
+
+## Checklist
+- [x] Verified D1 ea4231d39a0afb2eaf6cde6b6f0dc15d146016f5 on branch and run 51489713963 (Ubuntu, Apple Silicon and Intel macOS passed)
+- [x] Session-native lifecycle evidence, execution correlation and next-request links
+- [ ] Once-only claims, late amendments and loss accounting
+- [ ] Shared bounded terminal normalization and unconditional custody publication
+- [ ] Deterministic lifecycle, privacy, ordering and replay verification
+- [ ] Native regressions and closeout
+
+Windows affected filters passed (lib 55, ai_session 1, se1_shell 40). New mixed-turn fixture passed separately, including a burned-ID gap, NEED, malformed feedback and repeated nonzero exits. Windows locked release baseline 9,639,424 bytes.

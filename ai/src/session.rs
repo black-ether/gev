@@ -745,14 +745,8 @@ pub struct Session {
     /// regime and the prompt kind — see
     /// `dispatch_with`.
     system_prompt: Option<(String, crate::context::HostPromptKind)>,
-    /// The active turn's log id, while a turn runs,
-    /// and the per-turn id sequence.
+    /// A committed turn awaiting its recording close.
     log_turn: Option<u64>,
-    log_turn_seq: u64,
-    /// Request / retrieval counters within the
-    /// active turn.
-    log_req_seq: u64,
-    log_ret_seq: u64,
     /// The in-flight request's dispatch instant, and
     /// when its first streamed event reached the
     /// host — the timings a cancellation claim reports
@@ -885,9 +879,6 @@ impl Session {
             log: None,
             system_prompt: None,
             log_turn: None,
-            log_turn_seq: 0,
-            log_req_seq: 0,
-            log_ret_seq: 0,
             log_req_started: None,
             log_first_event: None,
             log_turn_error: false,
@@ -1351,11 +1342,8 @@ impl Session {
         // belongs to; later turns leave it alone.
         self.establish_title(question);
         if let Some(log) = &self.log {
-            self.log_turn_seq = self.turn_seq;
-            let tid = self.log_turn_seq;
+            let tid = committed;
             self.log_turn = Some(tid);
-            self.log_req_seq = 0;
-            self.log_ret_seq = 0;
             self.log_turn_error = false;
             self.log_turn_cap = false;
             // C1 (§9.6): every turn records the
@@ -1393,7 +1381,7 @@ impl Session {
         self.turn_request_seq = 0;
         self.shell_attempts = 0;
         self.shell_observation_bytes = 0;
-        self.dispatch_with(dispatch_key);
+        self.dispatch_with(dispatch_key, None);
         SendOutcome::Dispatched
     }
 
@@ -1532,7 +1520,7 @@ impl Session {
     /// without a key). Session-internal since A5c:
     /// `send` and `poll`'s fetch/cap redispatches
     /// are the only callers of the dispatch pair.
-    fn dispatch(&mut self) -> Result<(), Refusal> {
+    fn dispatch(&mut self, source: ailog::Feedback) -> Result<(), Refusal> {
         let Some(cfg) = self.config.clone() else {
             return Ok(());
         };
@@ -1547,7 +1535,18 @@ impl Session {
             }
             _ => None,
         };
-        self.dispatch_with(key);
+        // Stack-local, so a refused send cannot leak provenance into a later turn.
+        // Each follow-up appended one user message. System prefix shifts it by one.
+        let link = (self.turn_shell_enabled() && self.log.is_some()).then(|| {
+            let origin = self.request_origin();
+            ailog::Consumption {
+                origin_turn: origin.turn,
+                origin_request: origin.request,
+                message_index: self.history.len(),
+                source,
+            }
+        });
+        self.dispatch_with(key, link.as_ref());
         Ok(())
     }
 
@@ -1558,7 +1557,7 @@ impl Session {
     /// resolution happens exactly once per request,
     /// in `send` or `dispatch` — never again in
     /// here).
-    fn dispatch_with(&mut self, key: Option<String>) {
+    fn dispatch_with(&mut self, key: Option<String>, link: Option<&ailog::Consumption>) {
         let Some(cfg) = self.config.clone() else {
             return;
         };
@@ -1607,11 +1606,11 @@ impl Session {
         let typed = build_request_body(&cfg, &messages);
         let body = serde_json::to_vec(&typed).unwrap_or_default();
         let trace = match (self.log.clone(), self.log_turn) {
-            (Some(log), Some(tid)) => {
-                self.log_req_seq += 1;
-                let rid = self.log_req_seq;
+            (Some(log), Some(_)) => {
+                let origin = self.request_origin();
+                let (tid, rid) = (origin.turn, origin.request);
                 self.secrets.add(key.as_deref());
-                log.typed_request(tid, rid, &body, &typed, &cfg);
+                log.typed_request(tid, rid, &body, &typed, &cfg, link);
                 Some(RequestTrace {
                     logger: log,
                     turn_id: tid,
@@ -1761,8 +1760,9 @@ impl Session {
                 .zip(self.log_first_event)
                 .map(|(a, b)| b.duration_since(a).as_millis() as u64);
             log.record_end(ailog::BorrowedEnd {
+                host_timing: true,
                 turn_id: tid,
-                request_id: self.log_req_seq,
+                request_id: self.turn_request_seq,
                 outcome: "cancelled",
                 status: self.last_request.as_ref().and_then(|r| r.status),
                 duration_ms,
@@ -1812,8 +1812,16 @@ impl Session {
         ExecutionId(self.shell_exec_seq)
     }
 
-    fn current_turn_for_records(&self) -> u64 {
-        self.active_turn.unwrap_or(self.turn_seq)
+    fn record_refusal(&self, id: ExecutionId, disposition: &str, reason: &str) {
+        if let Some(log) = &self.log {
+            let origin = self.request_origin();
+            log.refusal(ailog::ExecutionAttemptRecord {
+                turn_id: origin.turn,
+                execution_id: id.0,
+                disposition: disposition.into(),
+                reason: reason.into(),
+            }, origin.request);
+        }
     }
 
     fn escape_observation_text(text: &str) -> String {
@@ -1955,8 +1963,13 @@ impl Session {
 
     /// Dispatch the follow-up provider request after a shell attempt;
     /// mirrors the NEED/cap redispatch error path.
-    fn redispatch_after_shell(&mut self, outcomes: &mut Vec<Outcome>) -> PollEnd {
-        match self.dispatch() {
+    fn redispatch_after_shell(&mut self, id: ExecutionId, outcomes: &mut Vec<Outcome>) -> PollEnd {
+        let source = if self.must_answer {
+            ailog::Feedback::MustAnswer { execution_id: Some(id.0) }
+        } else {
+            ailog::Feedback::Refusal { execution_id: id.0 }
+        };
+        match self.dispatch(source) {
             Ok(()) => PollEnd::Redispatched,
             Err(r) => {
                 self.log_turn_error = true;
@@ -1994,13 +2007,7 @@ impl Session {
     ) -> PollEnd {
         let (reason, _) = self.secrets.redact(reason);
         let reason = reason.as_str();
-        exec::write_execution_attempt(
-            self.log.as_deref(),
-            self.current_turn_for_records(),
-            execution_id,
-            "refused",
-            reason,
-        );
+        self.record_refusal(execution_id, "refused", reason);
         outcomes.push(Outcome::AnswerCompleted {
             usage,
             disposition: AnswerDisposition::DiscardedShell,
@@ -2016,7 +2023,7 @@ impl Session {
         if !self.insert_shell_observation(observation) {
             self.trigger_must_answer();
         }
-        self.redispatch_after_shell(outcomes)
+        self.redispatch_after_shell(execution_id, outcomes)
     }
 
     /// The SHELL branch of `finish_done`: strict grammar, preparation,
@@ -2033,13 +2040,7 @@ impl Session {
         // triggers the existing must-answer path (B8 test 9).
         if self.shell_attempts >= MAX_SHELL_ATTEMPTS {
             let (reason, _) = self.secrets.redact("shell attempt budget exhausted");
-            exec::write_execution_attempt(
-                self.log.as_deref(),
-                self.current_turn_for_records(),
-                execution_id,
-                "refused",
-                &reason,
-            );
+            self.record_refusal(execution_id, "refused", &reason);
             outcomes.push(Outcome::AnswerCompleted {
                 usage,
                 disposition: AnswerDisposition::DiscardedShell,
@@ -2049,7 +2050,7 @@ impl Session {
                 reason,
             });
             self.trigger_must_answer();
-            return self.redispatch_after_shell(outcomes);
+            return self.redispatch_after_shell(execution_id, outcomes);
         }
         self.shell_attempts += 1;
         let parsed = match exec::parse_shell_request(text) {
@@ -2064,13 +2065,7 @@ impl Session {
                     execution_id,
                     reason: reason.clone(),
                 });
-                exec::write_execution_attempt(
-                    self.log.as_deref(),
-                    self.current_turn_for_records(),
-                    execution_id,
-                    "malformed",
-                    &reason,
-                );
+                self.record_refusal(execution_id, "malformed", &reason);
                 let observation = format!(
                     "[gev shell: malformed request — {}; nothing ran]",
                     Self::escape_observation_text(&reason)
@@ -2078,7 +2073,7 @@ impl Session {
                 if !self.insert_shell_observation(observation) {
                     self.trigger_must_answer();
                 }
-                return self.redispatch_after_shell(outcomes);
+                return self.redispatch_after_shell(execution_id, outcomes);
             }
         };
         // Absent executor with an enabled capability is an explicit
@@ -2180,8 +2175,9 @@ impl Session {
             return Err("another execution or its cleanup is still active");
         }
         let id = request.execution_id;
-        let origin = (self.turn_seq, self.turn_request_seq);
-        let description = DispatchDescription::new(self.request_origin(), &request);
+        let producer = self.request_origin();
+        let origin = (producer.turn, producer.request);
+        let description = DispatchDescription::new(producer, &request);
         let control = ExecControl::new();
         let (tx, rx) = mpsc::channel();
         let collection_revision = request.redaction.revision();
@@ -2696,7 +2692,12 @@ impl Session {
         if !self.insert_shell_observation(observation) {
             self.trigger_must_answer();
         }
-        if let Err(r) = self.dispatch() {
+        let source = if self.must_answer {
+            ailog::Feedback::MustAnswer { execution_id: Some(exec_id.0) }
+        } else {
+            ailog::Feedback::Output { execution_id: exec_id.0 }
+        };
+        if let Err(r) = self.dispatch(source) {
             self.log_turn_error = true;
             outcomes.push(Outcome::Notice(format!(
                 "error — {}",
@@ -2919,7 +2920,7 @@ impl Session {
                     usage,
                     disposition: AnswerDisposition::RetainedNeed,
                 });
-                return match self.dispatch() {
+                return match self.dispatch(ailog::Feedback::MustAnswer { execution_id: None }) {
                     Ok(()) => PollEnd::Redispatched,
                     Err(r) => {
                         self.log_turn_error = true;
@@ -2960,7 +2961,6 @@ impl Session {
         // exist — otherwise nothing is recorded, as
         // before.
         if let (Some(log), Some(tid)) = (self.log.clone(), self.log_turn) {
-            self.log_ret_seq += 1;
             let range;
             let (kind, argument) = match &need {
                 Need::Lines(a, b) => {
@@ -2972,8 +2972,8 @@ impl Session {
             };
             log.retrieval(
                 tid,
-                self.log_ret_seq,
-                self.log_req_seq,
+                self.fetch_rounds as u64,
+                self.turn_request_seq,
                 kind,
                 argument,
                 raw_line,
@@ -2987,7 +2987,7 @@ impl Session {
             line_count: fetched.line_count,
         });
         self.history.push(ChatMessage::user(fetched.content));
-        match self.dispatch() {
+        match self.dispatch(ailog::Feedback::Fetched { retrieval_id: self.fetch_rounds as u64 }) {
             Ok(()) => PollEnd::Redispatched,
             Err(r) => {
                 self.log_turn_error = true;
@@ -3010,7 +3010,7 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn stage_logged_request(&mut self, turn: u64, request: u64) {
         self.log_turn = Some(turn);
-        self.log_req_seq = request;
+        self.turn_request_seq = request;
         self.cur_answer = "partial".into();
     }
 

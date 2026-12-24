@@ -36,8 +36,7 @@ pub use windows::transport as windows_shell;
 #[cfg(windows)]
 pub use windows_shell::WindowsShellExecutor;
 
-/// Identity: Session-minted per-session sequence (the
-/// `log_ret_seq` precedent), bound at minting to the completed
+/// Identity: Session-minted per-session sequence, bound at minting to the completed
 /// provider response that produced the request (A10). Never an
 /// OS PID, never derived from command text.
 #[derive(
@@ -1360,7 +1359,7 @@ pub fn write_execution_start(
     req: &PreparedExecRequest,
 ) {
     let Some(logger) = logger else { return };
-    logger.execution_start(ExecutionStartRecord {
+    logger.dispatch_start(ExecutionStartRecord {
         turn_id,
         execution_id: req.execution_id.0,
         origin_turn: origin.0,
@@ -1374,7 +1373,7 @@ pub fn write_execution_start(
         // Committed execution dispatch, not confirmation that the
         // OS process started.
         process_started: false,
-    });
+    }, req.dispatch_id.0);
 }
 
 pub fn write_execution_attempt(

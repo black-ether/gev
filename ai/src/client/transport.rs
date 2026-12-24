@@ -167,6 +167,7 @@ fn run_request(
             None
         };
         t.logger.record_end(crate::ailog::BorrowedEnd {
+            host_timing: false,
             turn_id: t.turn_id,
             request_id: t.request_id,
             outcome: if outcome.cancelled {

@@ -835,7 +835,28 @@ enum Storage {
     Embedded(Box<embedded::Producer>),
 }
 
+/// Never serialized into a provider message.
+#[derive(serde::Serialize)]
+pub(crate) struct Consumption {
+    pub origin_turn: u64,
+    pub origin_request: u64,
+    /// Zero-based in messages, including the system message.
+    pub message_index: usize,
+    #[serde(flatten)]
+    pub source: Feedback,
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Feedback {
+    Output { execution_id: u64 },
+    Refusal { execution_id: u64 },
+    Fetched { retrieval_id: u64 },
+    MustAnswer { #[serde(skip_serializing_if = "Option::is_none")] execution_id: Option<u64> },
+}
+
 pub(crate) struct BorrowedEnd<'a> {
+    pub host_timing: bool,
     pub turn_id: u64,
     pub request_id: u64,
     pub outcome: &'static str,
@@ -848,6 +869,22 @@ pub(crate) struct BorrowedEnd<'a> {
 }
 
 impl AiLogger {
+    pub(crate) fn dispatch_start(&self, rec: ExecutionStartRecord, dispatch: u64) {
+        if let Storage::Embedded(p) = &self.storage {
+            p.execute(&rec, Some(dispatch))
+        } else {
+            self.execution_start(rec)
+        }
+    }
+
+    pub(crate) fn refusal(&self, rec: ExecutionAttemptRecord, request: u64) {
+        if let Storage::Embedded(p) = &self.storage {
+            p.attempt(&rec, Some(request));
+        } else {
+            self.execution_attempt(rec);
+        }
+    }
+
     pub(crate) fn is_embedded(&self) -> bool {
         matches!(self.storage, Storage::Embedded(_))
     }
@@ -898,6 +935,7 @@ impl AiLogger {
         wire: &[u8],
         body: &serde_json::Value,
         cfg: &crate::client::AiConfig,
+        link: Option<&Consumption>,
     ) {
         if let Storage::Embedded(p) = &self.storage {
             return p.request(
@@ -908,6 +946,7 @@ impl AiLogger {
                 &cfg.provider_name,
                 &cfg.model,
                 &cfg.base_url,
+                link,
             );
         }
         self.request_start(t, r, wire, &cfg.provider_name, &cfg.model, &cfg.base_url)
@@ -1329,6 +1368,7 @@ impl AiLogger {
                 provider,
                 model,
                 base_url,
+                None,
             );
         }
         let name = format!("t{turn_id}-r{request_id}-request.json");
@@ -1359,6 +1399,7 @@ impl AiLogger {
     pub fn request_end(&self, end: RequestEnd) -> bool {
         if let Storage::Embedded(p) = &self.storage {
             return p.answer(&BorrowedEnd {
+                host_timing: false,
                 turn_id: end.turn_id,
                 request_id: end.request_id,
                 outcome: end.outcome,
@@ -1536,7 +1577,7 @@ impl AiLogger {
     /// this marks dispatch, not confirmed OS process start.
     pub fn execution_start(&self, rec: ExecutionStartRecord) {
         if let Storage::Embedded(p) = &self.storage {
-            return p.execute(&rec);
+            return p.execute(&rec, None);
         }
         let mut inner = self.synchronous().lock().unwrap();
         let mut amend = None;
@@ -1573,7 +1614,7 @@ impl AiLogger {
     /// Never accompanied by start/end records.
     pub fn execution_attempt(&self, rec: ExecutionAttemptRecord) -> bool {
         if let Storage::Embedded(p) = &self.storage {
-            return p.attempt(&rec);
+            return p.attempt(&rec, None);
         }
         let mut inner = self.synchronous().lock().unwrap();
         if !inner.attempted_executions.insert(rec.execution_id) {

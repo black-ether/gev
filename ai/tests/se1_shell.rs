@@ -4484,3 +4484,70 @@ fn pinned_cwd_is_rechecked_and_refusal_details_never_echo_the_path() {
         }
     }
 }
+
+#[test]
+fn d2_mixed_turn_links_only_the_inserted_message() {
+    use gev_ai::ailog::{bootstrap_embedded_logger, RecordingStatus};
+    let tmp = TempDir::new("mixed");
+    let proposal = shell_json("echo same", None, None);
+    let stub = start_stub(vec![
+        reply_one("NEED: lines 1-1"),
+        reply_one(&shell_text("bad")),
+        reply_one(&proposal),
+        reply_one(&proposal),
+        reply_one("done"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, true, true);
+    let mock = Arc::new(MockExecutor::new());
+    for _ in 0..2 {
+        mock.script_result_with(ExecOutcome::Exited(7), OutputExcerpt::empty(), CleanupStatus::Complete, 0);
+    }
+    let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(mock));
+    let base = tmp.0.join("logs");
+    #[cfg(unix)]
+    let base = tmp.0.canonicalize().unwrap().join("logs");
+    let (logger, close) = bootstrap_embedded_logger(&base, session.id(), || {
+        Some((vec![], serde_json::json!({"capabilities":{"shell":true}})))
+    }).unwrap();
+    session.attach_logger(logger.clone()).unwrap();
+    for _ in 0..6 {
+        session.reserve_turn_id();
+        session.abandon_turn_reservation();
+    }
+    assert_eq!(send(&mut session, &cfg, "q"), SendOutcome::Dispatched);
+    wait_turn_end(&mut session, &fixture_doc());
+    assert_eq!(close.close(Instant::now()+Duration::from_secs(1)), RecordingStatus::Complete);
+    let rows = events(&logger);
+    assert_eq!(events_of(&rows,"turn_start")[0]["effective"]["capabilities"]["shell"],true);
+    let requests = events_of(&rows, "request_start");
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(requests.len(), 5);
+    assert_eq!(bodies.len(),5);
+    for (i,row) in requests.iter().enumerate() {
+        assert_eq!(row["turn_id"],7);
+        assert_eq!(row["request_id"],i+1);
+        let wire: serde_json::Value = serde_json::from_slice(&bodies[i]).unwrap();
+        assert!(wire.get("consumes").is_none());
+        assert_eq!(std::fs::read(logger.session_dir().join(row["payload"].as_str().unwrap())).unwrap(), bodies[i]);
+        if i == 0 {
+            assert!(row.get("consumes").is_none());
+            continue;
+        }
+        let link = &row["consumes"];
+        assert_eq!(link["origin_turn"],7);
+        assert_eq!(link["origin_request"],i);
+        assert_eq!(link["kind"],["fetched","refusal","output","output"][i-1]);
+        assert_eq!(link["message_index"],wire["messages"].as_array().unwrap().len()-1);
+        if i == 1 { assert_eq!(link["retrieval_id"],1); }
+        else { assert_eq!(link["execution_id"],i-1); }
+    }
+    let attempts = events_of(&rows,"execution_attempt");
+    assert_eq!(attempts.len(),1);
+    assert_eq!(attempts[0]["origin_request"],2);
+    let starts = events_of(&rows,"execution_start");
+    assert_eq!(starts.len(),2);
+    assert_ne!(starts[0]["dispatch_id"], starts[1]["dispatch_id"]);
+    assert_eq!(starts[0]["origin_request"],3);
+    assert_eq!(starts[1]["origin_request"],4);
+}
+

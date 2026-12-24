@@ -525,10 +525,14 @@ impl Producer {
                 if let Some((cfg, host, applied)) = &config {
                     e.raw(b",\"effective\":{\"capabilities\":{\"need\":")?;
                     e.raw(if cfg.capabilities.need {
-                        b"true}"
+                        b"true"
                     } else {
-                        b"false}"
+                        b"false"
                     })?;
+                    if cfg.capabilities.shell && *host != crate::context::HostPromptKind::CliCommand {
+                        e.field("shell", true)?;
+                    }
+                    e.raw(b"}")?;
                     e.text("profile", &cfg.profile_name)?;
                     e.field(
                         "profile_source",
@@ -576,6 +580,7 @@ impl Producer {
         provider: &str,
         model: &str,
         url: &str,
+        link: Option<&Consumption>,
     ) {
         let name = format!("t{t}-r{r}-request.json");
         let payload = body.map_or(Payload::Wire(wire), |v| Payload::Request(v, wire));
@@ -588,6 +593,9 @@ impl Producer {
                 e.field("turn_id", t)?;
                 e.field("request_id", r)?;
                 e.field("bytes", wire.len())?;
+                if let Some(link) = link {
+                    e.field("consumes", link)?;
+                }
                 if reduced {
                     return e.field("details_omitted", true);
                 }
@@ -622,6 +630,9 @@ impl Producer {
                 e.tag("outcome", end.outcome)?;
                 e.field("status", end.status)?;
                 e.field("duration_ms", end.duration_ms)?;
+                if end.host_timing {
+                    e.field("duration_source", "host")?;
+                }
                 e.field("time_to_first_token_ms", end.time_to_first_token_ms)?;
                 if end.response.is_none() {
                     e.field("response", ())?
@@ -673,7 +684,7 @@ impl Producer {
             },
         );
     }
-    pub(super) fn execute(&self, r: &ExecutionStartRecord) {
+    pub(super) fn execute(&self, r: &ExecutionStartRecord, dispatch: Option<u64>) {
         self.submit(
             "execution_start",
             Lifecycle,
@@ -684,6 +695,9 @@ impl Producer {
                 e.field("execution_id", r.execution_id)?;
                 e.field("origin_turn", r.origin_turn)?;
                 e.field("origin_request", r.origin_request)?;
+                if let Some(dispatch) = dispatch {
+                    e.field("dispatch_id", dispatch)?;
+                }
                 e.text("command", &r.command)?;
                 e.tag("dialect", &r.dialect)?;
                 e.text("executable", &r.executable)?;
@@ -694,7 +708,7 @@ impl Producer {
             },
         );
     }
-    pub(super) fn attempt(&self, r: &ExecutionAttemptRecord) -> bool {
+    pub(super) fn attempt(&self, r: &ExecutionAttemptRecord, request: Option<u64>) -> bool {
         self.submit(
             "execution_attempt",
             Lifecycle,
@@ -704,6 +718,10 @@ impl Producer {
                 e.field("turn_id", r.turn_id)?;
                 e.field("execution_id", r.execution_id)?;
                 e.field("executed", false)?;
+                if let Some(request) = request {
+                    e.field("origin_turn", r.turn_id)?;
+                    e.field("origin_request", request)?;
+                }
                 e.tag("disposition", &r.disposition)?;
                 e.text("reason", &r.reason)
             },
