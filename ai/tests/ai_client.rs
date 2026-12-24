@@ -214,6 +214,7 @@ fn full_sse_answer_with_reasoning_and_usage() {
             AiEvent::Reasoning(s) => reasoning.push_str(s),
             AiEvent::Token(s) => answer.push_str(s),
             AiEvent::Done { usage: u } => usage = u.clone(),
+            AiEvent::Completed(_) => panic!("unexpected completed event"),
             AiEvent::Error(m) => panic!("unexpected error event: {m}"),
         }
     }

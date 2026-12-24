@@ -2614,6 +2614,15 @@ impl Session {
                     end = self.finish_done(usage, doc, &mut outcomes);
                     break;
                 }
+                Ok(AiEvent::Completed(_)) => {
+                    self.end_request(RequestEndKind::Error, None);
+                    self.log_turn_error = true;
+                    outcomes.push(Outcome::Notice(
+                        self.error_notice("unexpected native completion event"),
+                    ));
+                    end = PollEnd::Finished;
+                    break;
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     // The worker vanished without a Done

@@ -1,0 +1,1309 @@
+//! NT1 Step 1 native wire foundation fixtures. All HTTP
+//! fixtures use blocking sockets and count dropped
+//! connections; production tool-free behavior is pinned
+//! separately in the existing suites.
+
+use gev_ai::client as ai;
+use gev_ai::client::{
+    build_native_request_body, build_request_body, decode_shell_arguments,
+    native_request_body_bytes, request_body_bytes, shell_tool_declaration, spawn_native_request,
+    AiConfig, AiEvent, ChatMessage, CompletedResponse, Message, NativeCall, ReasoningReplay,
+    ToolResult, MAX_NATIVE_ARGUMENTS_BYTES, MAX_NATIVE_CALLS, MAX_NATIVE_ERROR_BODY_BYTES,
+    MAX_NATIVE_REASONING_BYTES, MAX_NATIVE_SSE_LINE_BYTES, MAX_NATIVE_TEXT_BYTES, SHELL_TOOL_NAME,
+};
+use serde_json::{json, Map, Value};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+fn scrub_proxy_env() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for var in [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ] {
+            std::env::remove_var(var);
+        }
+    });
+}
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn cfg(base_url: &str) -> AiConfig {
+    AiConfig {
+        provider_name: "stub".to_string(),
+        base_url: base_url.to_string(),
+        model: "stub/model".to_string(),
+        api_key_env: "GEV_TEST_KEY_THAT_IS_UNSET".to_string(),
+        auth: ai::AuthMethod::Env,
+        credential: String::new(),
+        system_prompt_extra: String::new(),
+        context_policy: ai::ContextPolicy::Full,
+        profile_name: "default".to_string(),
+        capabilities: ai::Capabilities::default(),
+        selection_block: None,
+    }
+}
+
+struct RecordedRequest {
+    #[allow(dead_code)]
+    head: String,
+    body: Vec<u8>,
+}
+
+struct StubScript {
+    parts: Vec<Vec<u8>>,
+    gap: Duration,
+    hold: bool,
+}
+
+impl StubScript {
+    fn close(response: Vec<u8>) -> Self {
+        Self {
+            parts: vec![response],
+            gap: Duration::ZERO,
+            hold: false,
+        }
+    }
+
+    fn close_parts(parts: Vec<Vec<u8>>, gap: Duration) -> Self {
+        Self {
+            parts,
+            gap,
+            hold: false,
+        }
+    }
+
+    fn hold(parts: Vec<Vec<u8>>) -> Self {
+        Self {
+            parts,
+            gap: Duration::ZERO,
+            hold: true,
+        }
+    }
+}
+
+struct Stub {
+    base_url: String,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    dropped: Arc<AtomicUsize>,
+    socket_closed: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Stub {
+    fn requests(&self) -> std::sync::MutexGuard<'_, Vec<RecordedRequest>> {
+        lock_unpoisoned(&self.requests)
+    }
+
+    fn socket_closed(&self) -> bool {
+        self.socket_closed.load(Ordering::SeqCst)
+    }
+
+    fn finish(mut self) {
+        let join = self.join.take().expect("stub join handle");
+        join.join().expect("stub thread");
+        assert_eq!(
+            self.dropped.load(Ordering::SeqCst),
+            0,
+            "blocking fixture dropped a connection"
+        );
+    }
+}
+
+fn start_stub(script: StubScript) -> Stub {
+    scrub_proxy_env();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let socket_closed = Arc::new(AtomicBool::new(false));
+    let recorded = requests.clone();
+    let dropped_stub = dropped.clone();
+    let closed_stub = socket_closed.clone();
+    let join = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        if !read_request(&mut stream, &recorded, &dropped_stub) {
+            return;
+        }
+        for part in &script.parts {
+            if stream.write_all(part).is_err() || stream.flush().is_err() {
+                dropped_stub.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+            if !script.gap.is_zero() {
+                std::thread::sleep(script.gap);
+            }
+        }
+        if script.hold {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut byte = [0u8; 1];
+            loop {
+                match stream.read(&mut byte) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            closed_stub.store(true, Ordering::SeqCst);
+        }
+    });
+    Stub {
+        base_url: format!("http://{addr}/v1"),
+        requests,
+        dropped,
+        socket_closed,
+        join: Some(join),
+    }
+}
+
+fn read_request(
+    stream: &mut TcpStream,
+    recorded: &Arc<Mutex<Vec<RecordedRequest>>>,
+    dropped: &Arc<AtomicUsize>,
+) -> bool {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut body_at = None;
+    while body_at.is_none() {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => {
+                dropped.fetch_add(1, Ordering::SeqCst);
+                return false;
+            }
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = find(&buf, b"\r\n\r\n") {
+                    body_at = Some(pos + 4);
+                }
+            }
+        }
+    }
+    let body_at = body_at.unwrap();
+    let head = String::from_utf8_lossy(&buf[..body_at]).to_string();
+    let len: usize = head
+        .lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .and_then(|v| v.trim().parse().ok())
+        })
+        .unwrap_or(0);
+    while buf.len() < body_at + len {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => {
+                dropped.fetch_add(1, Ordering::SeqCst);
+                return false;
+            }
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let body = buf[body_at..body_at + len].to_vec();
+    lock_unpoisoned(recorded).push(RecordedRequest { head, body });
+    true
+}
+
+fn event(value: Value) -> String {
+    serde_json::to_string(&value).unwrap()
+}
+
+fn choice_event(delta: Value, finish_reason: Option<&str>) -> String {
+    let mut choice = Map::new();
+    choice.insert("delta".into(), delta);
+    if let Some(reason) = finish_reason {
+        choice.insert("finish_reason".into(), json!(reason));
+    }
+    event(json!({"choices": [Value::Object(choice)]}))
+}
+
+fn call_delta(
+    index: u64,
+    id: Option<&str>,
+    kind: Option<&str>,
+    name: Option<&str>,
+    arguments: Option<&str>,
+) -> Value {
+    let mut call = Map::new();
+    call.insert("index".into(), json!(index));
+    if let Some(id) = id {
+        call.insert("id".into(), json!(id));
+    }
+    if let Some(kind) = kind {
+        call.insert("type".into(), json!(kind));
+    }
+    if name.is_some() || arguments.is_some() {
+        let mut function = Map::new();
+        if let Some(name) = name {
+            function.insert("name".into(), json!(name));
+        }
+        if let Some(arguments) = arguments {
+            function.insert("arguments".into(), json!(arguments));
+        }
+        call.insert("function".into(), Value::Object(function));
+    }
+    json!({"tool_calls": [Value::Object(call)]})
+}
+
+fn sse_payloads(payloads: &[String], done: bool) -> Vec<u8> {
+    let mut body = String::new();
+    for payload in payloads {
+        body.push_str("data: ");
+        body.push_str(payload);
+        body.push_str("\n\n");
+    }
+    if done {
+        body.push_str("data: [DONE]\n\n");
+    }
+    body.into_bytes()
+}
+
+fn http_response(
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    declared_len: usize,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {declared_len}\r\nconnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+fn sse_response(payloads: &[String], done: bool) -> Vec<u8> {
+    let body = sse_payloads(payloads, done);
+    http_response(200, "OK", "text/event-stream", body.len(), &body)
+}
+
+fn split_at(response: Vec<u8>, mut cuts: Vec<usize>) -> Vec<Vec<u8>> {
+    cuts.sort_unstable();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for cut in cuts {
+        assert!(cut > start && cut < response.len(), "bad split cut {cut}");
+        parts.push(response[start..cut].to_vec());
+        start = cut;
+    }
+    parts.push(response[start..].to_vec());
+    parts
+}
+
+fn collect_events(rx: &mpsc::Receiver<AiEvent>, timeout: Duration) -> Vec<AiEvent> {
+    let deadline = Instant::now() + timeout;
+    let mut events = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(left) {
+            Ok(event) => {
+                let terminal = matches!(
+                    event,
+                    AiEvent::Completed(_) | AiEvent::Error(_) | AiEvent::Done { .. }
+                );
+                events.push(event);
+                if terminal {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    events
+}
+
+fn run_native_with(stub: &Stub, messages: &[Message], shell: Option<(&str, &str)>) -> Vec<AiEvent> {
+    let cfg = cfg(&stub.base_url);
+    let body = native_request_body_bytes(&cfg, messages, shell);
+    let (tx, rx) = mpsc::channel();
+    let handle = spawn_native_request(cfg, None, body, tx, Arc::new(AtomicBool::new(false)));
+    let events = collect_events(&rx, Duration::from_secs(15));
+    handle.join().unwrap();
+    events
+}
+
+fn run_native(stub: &Stub) -> Vec<AiEvent> {
+    run_native_with(
+        stub,
+        &[Message::user("run it")],
+        Some(("bash", "/pinned/work")),
+    )
+}
+
+fn run_response(response: Vec<u8>) -> (Vec<AiEvent>, Stub) {
+    let stub = start_stub(StubScript::close(response));
+    let events = run_native(&stub);
+    (events, stub)
+}
+
+fn completed(events: &[AiEvent]) -> &CompletedResponse {
+    events
+        .iter()
+        .find_map(|event| match event {
+            AiEvent::Completed(response) => Some(response),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected Completed event, got {events:?}"))
+}
+
+fn error_text(events: &[AiEvent]) -> &str {
+    events
+        .iter()
+        .find_map(|event| match event {
+            AiEvent::Error(message) => Some(message.as_str()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected Error event, got {events:?}"))
+}
+
+fn assert_batch_error(events: &[AiEvent], needle: &str) {
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AiEvent::Completed(_))),
+        "a failed batch must admit zero calls: {events:?}"
+    );
+    let message = error_text(events);
+    assert!(
+        message.contains(needle),
+        "error should contain {needle:?}: {message}"
+    );
+}
+
+fn assert_failure_response(response: Vec<u8>, needle: &str) {
+    let (events, stub) = run_response(response);
+    assert_batch_error(&events, needle);
+    stub.finish();
+}
+
+#[test]
+fn shell_declaration_and_structured_message_encoding_preserve_tool_free_shape() {
+    let cfg = cfg("http://127.0.0.1:1/v1");
+    let declaration = shell_tool_declaration("bash", "/pinned/work");
+    assert_eq!(declaration["type"], "function");
+    assert_eq!(declaration["function"]["name"], SHELL_TOOL_NAME);
+    let description = declaration["function"]["description"].as_str().unwrap();
+    assert!(description.contains("bash"));
+    assert!(description.contains("/pinned/work"));
+    assert!(description.contains("cwd defaults to the pinned invocation directory"));
+    assert!(!description.contains("executable"));
+    assert!(!description.contains("environment"));
+    let schema = &declaration["function"]["parameters"];
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["required"], json!(["command"]));
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["properties"]["command"]["type"], "string");
+    assert_eq!(schema["properties"]["cwd"]["type"], "string");
+    assert_eq!(schema["properties"]["timeout_s"]["type"], "integer");
+    assert_eq!(schema["properties"]["timeout_s"]["minimum"], 1);
+    assert_eq!(
+        schema["properties"].as_object().unwrap().len(),
+        3,
+        "no extra shell overrides are advertised"
+    );
+
+    let old = build_request_body(&cfg, &[ChatMessage::user("hello".to_string())]);
+    let native_free = build_native_request_body(&cfg, &[Message::user("hello")], None);
+    assert_eq!(old, native_free);
+    assert!(native_free.get("tools").is_none());
+    assert_eq!(native_free["stream"], true);
+    assert_eq!(native_free["stream_options"]["include_usage"], true);
+    assert!(native_free.get("usage").is_none());
+    assert_eq!(
+        request_body_bytes(&cfg, &[ChatMessage::user("hello".to_string())]),
+        native_request_body_bytes(&cfg, &[Message::user("hello")], None)
+    );
+
+    let with_shell = build_native_request_body(
+        &cfg,
+        &[Message::user("hello")],
+        Some(("bash", "/pinned/work")),
+    );
+    assert_eq!(with_shell["tools"], json!([declaration]));
+    assert_eq!(with_shell["tools"].as_array().unwrap().len(), 1);
+
+    let call_a = NativeCall {
+        provider_call_id: "call_a".into(),
+        name: "shell".into(),
+        arguments_json: r#"{"command":"echo alpha"}"#.into(),
+        ordinal: 0,
+        decoded_arguments: decode_shell_arguments(r#"{"command":"echo alpha"}"#),
+    };
+    let call_b = NativeCall {
+        provider_call_id: "call_b".into(),
+        name: "shell".into(),
+        arguments_json: r#"{"command":"echo beta"}"#.into(),
+        ordinal: 1,
+        decoded_arguments: decode_shell_arguments(r#"{"command":"echo beta"}"#),
+    };
+    let replay = ReasoningReplay {
+        reasoning_content: Some("think".into()),
+        reasoning_details: Some(vec![
+            json!({"type":"reasoning.text","text":"think","index":0}),
+        ]),
+    };
+    let messages = vec![
+        Message::system("sys"),
+        Message::user("q"),
+        Message::assistant(
+            Some("commentary".into()),
+            Some(replay),
+            vec![call_b, call_a],
+        ),
+        Message::tool_results(vec![
+            ToolResult {
+                provider_call_id: "call_a".into(),
+                invocation_id: 1,
+                status: "completed".into(),
+                bounded_text: "[gev executed: exit 0]\nalpha".into(),
+            },
+            ToolResult {
+                provider_call_id: "call_b".into(),
+                invocation_id: 2,
+                status: "completed".into(),
+                bounded_text: "[gev executed: exit 0]\nbeta".into(),
+            },
+        ]),
+        Message::assistant(None, None, vec![]),
+    ];
+    let body = build_native_request_body(&cfg, &messages, Some(("sh", "/work")));
+    let wire = body["messages"].as_array().unwrap();
+    assert_eq!(wire.len(), 6);
+    assert_eq!(wire[0]["role"], "system");
+    assert_eq!(wire[1]["role"], "user");
+    assert_eq!(wire[2]["role"], "assistant");
+    assert_eq!(wire[2]["content"], "commentary");
+    assert_eq!(wire[2]["reasoning_content"], "think");
+    assert_eq!(wire[2]["reasoning_details"][0]["text"], "think");
+    assert_eq!(wire[2]["tool_calls"][0]["id"], "call_a");
+    assert_eq!(wire[2]["tool_calls"][1]["id"], "call_b");
+    assert_eq!(wire[2]["tool_calls"][0]["type"], "function");
+    assert_eq!(wire[2]["tool_calls"][0]["function"]["name"], "shell");
+    assert_eq!(
+        wire[2]["tool_calls"][0]["function"]["arguments"],
+        r#"{"command":"echo alpha"}"#
+    );
+    assert_eq!(wire[3]["role"], "tool");
+    assert_eq!(wire[3]["tool_call_id"], "call_a");
+    assert_eq!(wire[3]["content"], "[gev executed: exit 0]\nalpha");
+    assert!(wire[3].get("name").is_none());
+    assert_eq!(wire[4]["tool_call_id"], "call_b");
+    assert_eq!(wire[5]["role"], "assistant");
+    assert_eq!(wire[5]["content"], "");
+    assert!(wire[5].get("tool_calls").is_none());
+    assert!(wire[5].get("reasoning_content").is_none());
+}
+
+#[test]
+fn shell_argument_decoding_is_strict() {
+    let valid =
+        decode_shell_arguments(r#"{"command":"  echo hi  ","cwd":"/tmp/work","timeout_s":5}"#)
+            .unwrap();
+    assert_eq!(valid.command, "  echo hi  ");
+    assert_eq!(valid.cwd.as_deref(), Some("/tmp/work"));
+    assert_eq!(valid.timeout_s, Some(5));
+    let empty = decode_shell_arguments(r#"{"command":""}"#).unwrap();
+    assert_eq!(empty.command, "");
+    assert_eq!(empty.cwd, None);
+    assert_eq!(empty.timeout_s, None);
+    let empty_cwd = decode_shell_arguments(r#"{"command":"x","cwd":""}"#).unwrap();
+    assert_eq!(empty_cwd.cwd.as_deref(), Some(""));
+
+    for bad in [
+        "not json",
+        "[]",
+        "{}",
+        r#"{"command":1}"#,
+        r#"{"command":null}"#,
+        r#"{"command":"x","cwd":1}"#,
+        r#"{"command":"x","cwd":null}"#,
+        r#"{"command":"x","timeout_s":0}"#,
+        r#"{"command":"x","timeout_s":-1}"#,
+        r#"{"command":"x","timeout_s":1.5}"#,
+        r#"{"command":"x","timeout_s":"1"}"#,
+        r#"{"command":"x","timeout_s":null}"#,
+        r#"{"command":"x","unknown":true}"#,
+        r#"{"command":"a","command":"b"}"#,
+        r#"{"command":"a\u0000b"}"#,
+        r#"{"command":"x","cwd":"a\u0000b"}"#,
+    ] {
+        assert!(
+            decode_shell_arguments(bad).is_err(),
+            "arguments should be rejected: {bad}"
+        );
+    }
+    let too_long =
+        json!({"command": "x".repeat(gev_ai::exec::MAX_SHELL_COMMAND_BYTES + 1)}).to_string();
+    assert!(decode_shell_arguments(&too_long)
+        .unwrap_err()
+        .contains("source bound"));
+    let duplicate = decode_shell_arguments(r#"{"command":"a","command":"b"}"#).unwrap_err();
+    assert!(duplicate.contains("duplicate JSON field"));
+}
+
+#[test]
+fn split_frames_assemble_a_complete_batch_and_check_request_wire() {
+    let arguments = json!({"command": "echo alpha", "cwd": "/tmp/work"}).to_string();
+    let payloads = [
+        choice_event(json!({"reasoning_content": "checking "}), None),
+        choice_event(json!({"content": "Working."}), None),
+        choice_event(
+            call_delta(
+                0,
+                Some("call_a"),
+                Some("function"),
+                Some("shell"),
+                Some(&arguments),
+            ),
+            None,
+        ),
+        choice_event(json!({}), Some("tool_calls")),
+        event(
+            json!({"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 4, "cost": 0.001}}),
+        ),
+    ];
+    let response = sse_response(&payloads, true);
+    let echo_cut = find(&response, b"echo alpha").unwrap() + 5;
+    let done_cut = find(&response, b"[DONE]").unwrap() + 3;
+    let parts = split_at(response, vec![12, echo_cut, done_cut]);
+    let stub = start_stub(StubScript::close_parts(parts, Duration::from_millis(10)));
+    let events = run_native(&stub);
+    let response = completed(&events);
+    assert_eq!(response.text, "Working.");
+    assert_eq!(response.reasoning, "checking ");
+    assert_eq!(response.calls.len(), 1);
+    let call = &response.calls[0];
+    assert_eq!(call.provider_call_id, "call_a");
+    assert_eq!(call.name, "shell");
+    assert_eq!(call.arguments_json, arguments);
+    assert_eq!(call.ordinal, 0);
+    let decoded = call.decoded_arguments.as_ref().unwrap();
+    assert_eq!(decoded.command, "echo alpha");
+    assert_eq!(decoded.cwd.as_deref(), Some("/tmp/work"));
+    assert_eq!(
+        response
+            .reasoning_replay
+            .as_ref()
+            .unwrap()
+            .reasoning_content
+            .as_deref(),
+        Some("checking ")
+    );
+    assert_eq!(response.finish_reason.as_deref(), Some("tool_calls"));
+    let usage = response.usage.as_ref().unwrap();
+    assert_eq!(usage.prompt_tokens, Some(12));
+    assert_eq!(usage.completion_tokens, Some(4));
+    assert_eq!(usage.cost, Some(0.001));
+    assert!(!events.iter().any(|e| matches!(e, AiEvent::Done { .. })));
+
+    let requests = stub.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(body["model"], "stub/model");
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["stream_options"]["include_usage"], true);
+    assert!(body.get("usage").is_none());
+    assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(body["tools"][0]["function"]["name"], "shell");
+    assert_eq!(
+        body["tools"][0]["function"]["parameters"]["additionalProperties"],
+        false
+    );
+    drop(requests);
+    stub.finish();
+}
+
+#[test]
+fn interleaved_multi_call_response_orders_by_index_and_repeats_identity_aliases() {
+    let payloads = [
+        choice_event(json!({"content": "Working."}), None),
+        choice_event(
+            call_delta(
+                1,
+                Some("call_b"),
+                Some("function"),
+                Some("shell"),
+                Some(r#"{"command":"echo "#),
+            ),
+            None,
+        ),
+        choice_event(
+            call_delta(
+                0,
+                Some("call_a"),
+                Some("function"),
+                Some("shell"),
+                Some(r#"{"command":"echo "#),
+            ),
+            None,
+        ),
+        choice_event(
+            call_delta(
+                1,
+                Some("call_b"),
+                Some("function"),
+                Some("shell"),
+                Some(r#"beta"}"#),
+            ),
+            None,
+        ),
+        choice_event(
+            call_delta(
+                0,
+                Some("call_a"),
+                Some("function"),
+                Some("shell"),
+                Some(r#"alpha"}"#),
+            ),
+            None,
+        ),
+        choice_event(json!({}), Some("tool_calls")),
+        event(
+            json!({"choices": [], "usage": {"prompt_tokens": 20, "completion_tokens": 7, "cost": 0.002}}),
+        ),
+    ];
+    let (events, stub) = run_response(sse_response(&payloads, true));
+    let response = completed(&events);
+    assert_eq!(response.text, "Working.");
+    assert_eq!(response.calls.len(), 2);
+    assert_eq!(response.calls[0].provider_call_id, "call_a");
+    assert_eq!(response.calls[0].ordinal, 0);
+    assert_eq!(
+        response.calls[0]
+            .decoded_arguments
+            .as_ref()
+            .unwrap()
+            .command,
+        "echo alpha"
+    );
+    assert_eq!(response.calls[1].provider_call_id, "call_b");
+    assert_eq!(response.calls[1].ordinal, 1);
+    assert_eq!(
+        response.calls[1]
+            .decoded_arguments
+            .as_ref()
+            .unwrap()
+            .command,
+        "echo beta"
+    );
+    let usage = response.usage.as_ref().unwrap();
+    assert_eq!(usage.prompt_tokens, Some(20));
+    assert_eq!(usage.completion_tokens, Some(7));
+    assert_eq!(usage.cost, Some(0.002));
+    stub.finish();
+}
+
+#[test]
+fn reasoning_aliases_do_not_duplicate_displayed_text_and_usage_trailer_is_collected() {
+    let details_one = json!([{"type": "reasoning.text", "text": "plan", "index": 0}]);
+    let details_two = json!([{"type": "reasoning.summary", "summary": "more", "index": 0}]);
+    let payloads = [
+        choice_event(
+            json!({
+                "reasoning": "plan",
+                "reasoning_content": "plan",
+                "reasoning_details": details_one
+            }),
+            None,
+        ),
+        choice_event(
+            json!({
+                "reasoning": " more",
+                "reasoning_content": " more",
+                "reasoning_details": details_two
+            }),
+            None,
+        ),
+        choice_event(json!({"content": "hello"}), None),
+        choice_event(json!({}), Some("stop")),
+        event(
+            json!({"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2, "cost": 0.0001}}),
+        ),
+    ];
+    let (events, stub) = run_response(sse_response(&payloads, true));
+    let completed_reasoning = events
+        .iter()
+        .filter_map(|event| match event {
+            AiEvent::Reasoning(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    assert_eq!(completed_reasoning, "plan more");
+    let response = completed(&events);
+    assert_eq!(response.text, "hello");
+    assert_eq!(response.reasoning, "plan more");
+    assert_eq!(response.calls.len(), 0);
+    let replay = response.reasoning_replay.as_ref().unwrap();
+    assert_eq!(replay.reasoning_content.as_deref(), Some("plan more"));
+    assert_eq!(
+        replay.reasoning_details.as_ref().unwrap(),
+        &vec![
+            json!({"type": "reasoning.text", "text": "plan", "index": 0}),
+            json!({"type": "reasoning.summary", "summary": "more", "index": 0}),
+        ]
+    );
+    let usage = response.usage.as_ref().unwrap();
+    assert_eq!(usage.prompt_tokens, Some(3));
+    assert_eq!(usage.completion_tokens, Some(2));
+    assert_eq!(usage.cost, Some(0.0001));
+    stub.finish();
+}
+
+#[test]
+fn malformed_arguments_and_unknown_calls_are_correlated_slot_errors() {
+    let payloads = [
+        choice_event(
+            call_delta(
+                0,
+                Some("call_good"),
+                Some("function"),
+                Some("shell"),
+                Some(r#"{"command":"echo ok"}"#),
+            ),
+            None,
+        ),
+        choice_event(
+            call_delta(
+                1,
+                Some("call_bad_json"),
+                Some("function"),
+                Some("shell"),
+                Some(r#"{"command":"#),
+            ),
+            None,
+        ),
+        choice_event(
+            call_delta(
+                2,
+                Some("call_unknown"),
+                Some("function"),
+                Some("other"),
+                Some(r#"{"command":"x"}"#),
+            ),
+            None,
+        ),
+        choice_event(
+            call_delta(
+                3,
+                Some("call_bad_schema"),
+                Some("function"),
+                Some("shell"),
+                Some(r#"{"command":"x","unknown":1}"#),
+            ),
+            None,
+        ),
+        choice_event(
+            call_delta(
+                4,
+                Some("call_dup_json"),
+                Some("function"),
+                Some("shell"),
+                Some(r#"{"command":"a","command":"b"}"#),
+            ),
+            None,
+        ),
+        choice_event(json!({}), Some("tool_calls")),
+    ];
+    let (events, stub) = run_response(sse_response(&payloads, true));
+    let response = completed(&events);
+    assert_eq!(response.calls.len(), 5);
+    assert_eq!(
+        response.calls[0]
+            .decoded_arguments
+            .as_ref()
+            .unwrap()
+            .command,
+        "echo ok"
+    );
+    assert!(response.calls[1]
+        .decoded_arguments
+        .as_ref()
+        .unwrap_err()
+        .contains("invalid JSON"));
+    assert_eq!(response.calls[1].arguments_json, r#"{"command":"#);
+    assert!(response.calls[2]
+        .decoded_arguments
+        .as_ref()
+        .unwrap_err()
+        .contains("unknown tool 'other'"));
+    assert!(response.calls[3]
+        .decoded_arguments
+        .as_ref()
+        .unwrap_err()
+        .contains("unknown field 'unknown'"));
+    assert!(response.calls[4]
+        .decoded_arguments
+        .as_ref()
+        .unwrap_err()
+        .contains("duplicate JSON field"));
+    stub.finish();
+}
+
+#[test]
+fn duplicate_and_ambiguous_call_identities_block_the_batch() {
+    let duplicate_ids = [
+        choice_event(
+            call_delta(
+                0,
+                Some("call_dup"),
+                Some("function"),
+                Some("shell"),
+                Some(r#"{"command":"a"}"#),
+            ),
+            None,
+        ),
+        choice_event(
+            call_delta(
+                1,
+                Some("call_dup"),
+                Some("function"),
+                Some("shell"),
+                Some(r#"{"command":"b"}"#),
+            ),
+            None,
+        ),
+        choice_event(json!({}), Some("tool_calls")),
+    ];
+    assert_failure_response(
+        sse_response(&duplicate_ids, true),
+        "duplicate provider call id",
+    );
+
+    let changed_id = [
+        choice_event(
+            call_delta(
+                0,
+                Some("call_a"),
+                Some("function"),
+                Some("shell"),
+                Some("{"),
+            ),
+            None,
+        ),
+        choice_event(call_delta(0, Some("call_b"), None, None, Some("}")), None),
+        choice_event(json!({}), Some("tool_calls")),
+    ];
+    assert_failure_response(
+        sse_response(&changed_id, true),
+        "ambiguous provider call id",
+    );
+
+    let changed_name = [
+        choice_event(
+            call_delta(
+                0,
+                Some("call_a"),
+                Some("function"),
+                Some("shell"),
+                Some("{"),
+            ),
+            None,
+        ),
+        choice_event(call_delta(0, None, None, Some("other"), Some("}")), None),
+        choice_event(json!({}), Some("tool_calls")),
+    ];
+    assert_failure_response(sse_response(&changed_name, true), "ambiguous function name");
+}
+
+#[test]
+fn malformed_wire_calls_and_sse_data_block_the_batch() {
+    let missing_index = event(json!({
+        "choices": [{"delta": {"tool_calls": [{
+            "id": "call_a",
+            "type": "function",
+            "function": {"name": "shell", "arguments": "{\"command\":\"x\"}"}
+        }]}}]
+    }));
+    assert_failure_response(sse_response(&[missing_index], true), "missing index");
+
+    let wrong_arguments_type = event(json!({
+        "choices": [{"delta": {"tool_calls": [{
+            "index": 0,
+            "id": "call_a",
+            "type": "function",
+            "function": {"name": "shell", "arguments": 5}
+        }]}}]
+    }));
+    assert_failure_response(
+        sse_response(&[wrong_arguments_type], true),
+        "arguments must be a string",
+    );
+
+    let unsupported_type = event(json!({
+        "choices": [{"delta": {"tool_calls": [{
+            "index": 0,
+            "id": "call_a",
+            "type": "custom",
+            "function": {"name": "shell", "arguments": "{\"command\":\"x\"}"}
+        }]}}]
+    }));
+    assert_failure_response(
+        sse_response(&[unsupported_type], true),
+        "unsupported tool call type",
+    );
+
+    let valid_call = choice_event(
+        call_delta(
+            0,
+            Some("call_a"),
+            Some("function"),
+            Some("shell"),
+            Some(r#"{"command":"x"}"#),
+        ),
+        None,
+    );
+    assert_failure_response(
+        sse_response(&[valid_call.clone(), "not-json".to_string()], true),
+        "malformed SSE data",
+    );
+
+    let legacy_delta = choice_event(
+        json!({"function_call": {"name": "shell", "arguments": "{}"}}),
+        None,
+    );
+    assert_failure_response(sse_response(&[legacy_delta], true), "legacy function_call");
+
+    let missing_identity = [
+        choice_event(
+            call_delta(0, None, Some("function"), Some("shell"), Some("{}")),
+            None,
+        ),
+        choice_event(json!({}), Some("tool_calls")),
+    ];
+    assert_failure_response(
+        sse_response(&missing_identity, true),
+        "missing provider call id",
+    );
+
+    let missing_type = [
+        choice_event(
+            call_delta(0, Some("call_a"), None, Some("shell"), Some("{}")),
+            None,
+        ),
+        choice_event(json!({}), Some("tool_calls")),
+    ];
+    assert_failure_response(sse_response(&missing_type, true), "missing function type");
+}
+
+#[test]
+fn partial_batch_admits_zero_calls() {
+    let complete_call_without_done = [
+        choice_event(
+            call_delta(
+                0,
+                Some("call_a"),
+                Some("function"),
+                Some("shell"),
+                Some(r#"{"command":"echo alpha"}"#),
+            ),
+            None,
+        ),
+        choice_event(json!({}), Some("tool_calls")),
+    ];
+    assert_failure_response(sse_response(&complete_call_without_done, false), "[DONE]");
+
+    let partial_call_clean_eof = [choice_event(
+        call_delta(
+            0,
+            Some("call_a"),
+            Some("function"),
+            Some("shell"),
+            Some(r#"{"command":"echo"#),
+        ),
+        None,
+    )];
+    assert_failure_response(
+        sse_response(&partial_call_clean_eof, false),
+        "finish_reason",
+    );
+
+    let valid_call = choice_event(
+        call_delta(
+            0,
+            Some("call_a"),
+            Some("function"),
+            Some("shell"),
+            Some(r#"{"command":"ok"}"#),
+        ),
+        None,
+    );
+    let malformed_second = choice_event(
+        call_delta(1, Some("call_b"), Some("function"), None, Some("{}")),
+        None,
+    );
+    let mixed = [
+        valid_call,
+        malformed_second,
+        choice_event(json!({}), Some("tool_calls")),
+    ];
+    assert_failure_response(sse_response(&mixed, true), "missing function name");
+}
+
+#[test]
+fn clean_eof_text_answer_completes_and_broken_eof_blocks_completion() {
+    let clean_payloads = [
+        choice_event(json!({"content": "final answer"}), None),
+        choice_event(json!({}), Some("stop")),
+    ];
+    let (events, stub) = run_response(sse_response(&clean_payloads, false));
+    let response = completed(&events);
+    assert_eq!(response.text, "final answer");
+    assert!(response.calls.is_empty());
+    assert_eq!(response.finish_reason.as_deref(), Some("stop"));
+    stub.finish();
+
+    let mut broken_body = b"data: {\"choices\":[{\"delta\":{\"content\":\"par".to_vec();
+    let declared = broken_body.len();
+    broken_body.extend_from_slice(b"");
+    let response = http_response(200, "OK", "text/event-stream", declared, &broken_body);
+    assert_failure_response(response, "truncated SSE frame");
+
+    let mut body = sse_payloads(&clean_payloads, false);
+    body.extend_from_slice(b"data: {\"choices\":[{\"delta\":{\"content\":\"tail");
+    let response = http_response(200, "OK", "text/event-stream", body.len() + 50, &body);
+    let (events, stub) = run_response(response);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AiEvent::Completed(_))),
+        "broken EOF must not admit completion: {events:?}"
+    );
+    let message = error_text(&events);
+    assert!(
+        message.contains("stream broke") || message.contains("truncated SSE frame"),
+        "broken EOF should surface as a stream/frame error: {message}"
+    );
+    stub.finish();
+}
+
+#[test]
+fn truncation_and_terminal_failures_block_partial_tool_batches() {
+    let tool_call = choice_event(
+        call_delta(
+            0,
+            Some("call_a"),
+            Some("function"),
+            Some("shell"),
+            Some(r#"{"command":"echo alpha"}"#),
+        ),
+        None,
+    );
+    let truncated = [tool_call.clone(), choice_event(json!({}), Some("length"))];
+    assert_failure_response(
+        sse_response(&truncated, true),
+        "tool call batch requires finish_reason 'tool_calls'",
+    );
+
+    let filtered = [
+        choice_event(json!({"content": "partial"}), None),
+        choice_event(json!({}), Some("content_filter")),
+    ];
+    assert_failure_response(
+        sse_response(&filtered, true),
+        "response ended with finish_reason 'content_filter'",
+    );
+
+    let stop_with_call = [tool_call.clone(), choice_event(json!({}), Some("stop"))];
+    assert_failure_response(
+        sse_response(&stop_with_call, true),
+        "tool call batch requires finish_reason 'tool_calls'",
+    );
+
+    let legacy = [choice_event(json!({}), Some("function_call"))];
+    assert_failure_response(sse_response(&legacy, true), "legacy function_call");
+}
+
+#[test]
+fn cancellation_returns_without_completed_event_and_closes_the_socket() {
+    let payloads = [
+        choice_event(json!({"content": "partial"}), None),
+        choice_event(
+            call_delta(
+                0,
+                Some("call_a"),
+                Some("function"),
+                Some("shell"),
+                Some(r#"{"command":"echo"#),
+            ),
+            None,
+        ),
+    ];
+    let body = sse_payloads(&payloads, false);
+    let head = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len() + 100
+    )
+    .into_bytes();
+    let stub = start_stub(StubScript::hold(vec![head, body]));
+    let cfg = cfg(&stub.base_url);
+    let body = native_request_body_bytes(
+        &cfg,
+        &[Message::user("run it")],
+        Some(("bash", "/pinned/work")),
+    );
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let handle = spawn_native_request(cfg, None, body, tx, cancel.clone());
+    let first = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("provisional event arrives");
+    assert!(
+        matches!(first, AiEvent::Token(ref text) if text == "partial"),
+        "got {first:?}"
+    );
+    let cancelled_at = Instant::now();
+    cancel.store(true, Ordering::Relaxed);
+    while !handle.is_finished() {
+        assert!(
+            cancelled_at.elapsed() < Duration::from_secs(2),
+            "native request worker must cancel within the bound"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    handle.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !stub.socket_closed() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        stub.socket_closed(),
+        "the provider observes the socket close at cancellation"
+    );
+    let mut trailing = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        trailing.push(event);
+    }
+    assert!(
+        trailing.is_empty(),
+        "cancellation sends no terminal event or admitted batch: {trailing:?}"
+    );
+    stub.finish();
+}
+
+#[test]
+fn bounded_allocations_reject_oversized_wire_data_without_admitting_calls() {
+    // Oversized SSE frame (just over the line bound, terminated at EOF).
+    let prefix = "data: {\"choices\":[{\"delta\":{\"content\":\"";
+    let suffix = "\"}}]}\n";
+    let fill = MAX_NATIVE_SSE_LINE_BYTES + 100 - prefix.len() - suffix.len();
+    let frame_body = format!("{prefix}{}{suffix}", "x".repeat(fill)).into_bytes();
+    assert!(frame_body.len() > MAX_NATIVE_SSE_LINE_BYTES);
+    let response = http_response(
+        200,
+        "OK",
+        "text/event-stream",
+        frame_body.len(),
+        &frame_body,
+    );
+    assert_failure_response(response, "SSE frame exceeds");
+
+    // Oversized tool arguments in one frame below the SSE line bound.
+    let arguments = json!({
+        "command": "x".repeat(MAX_NATIVE_ARGUMENTS_BYTES + 100)
+    })
+    .to_string();
+    let arguments_event = event(json!({
+        "choices": [{"delta": {"tool_calls": [{
+            "index": 0,
+            "id": "call_a",
+            "type": "function",
+            "function": {"name": "shell", "arguments": arguments}
+        }]}}]
+    }));
+    let arguments_body = format!("data: {arguments_event}\n").into_bytes();
+    assert!(arguments_body.len() < MAX_NATIVE_SSE_LINE_BYTES);
+    let response = http_response(
+        200,
+        "OK",
+        "text/event-stream",
+        arguments_body.len(),
+        &arguments_body,
+    );
+    assert_failure_response(response, "tool arguments exceed");
+
+    // Too many calls in one batch.
+    let calls: Vec<Value> = (0..=MAX_NATIVE_CALLS)
+        .map(|index| {
+            call_delta(
+                index as u64,
+                Some(&format!("call_{index}")),
+                Some("function"),
+                Some("shell"),
+                Some("{}"),
+            )["tool_calls"][0]
+                .clone()
+        })
+        .collect();
+    let calls_event = event(json!({
+        "choices": [{"delta": {"tool_calls": calls}}]
+    }));
+    let calls_body = format!("data: {calls_event}\n").into_bytes();
+    let response = http_response(
+        200,
+        "OK",
+        "text/event-stream",
+        calls_body.len(),
+        &calls_body,
+    );
+    assert_failure_response(response, "call bound");
+
+    // Oversized reasoning accumulation.
+    let reasoning_event = event(json!({
+        "choices": [{"delta": {
+            "reasoning_content": "r".repeat(MAX_NATIVE_REASONING_BYTES + 100)
+        }}]
+    }));
+    let reasoning_body = format!("data: {reasoning_event}\n").into_bytes();
+    assert!(reasoning_body.len() < MAX_NATIVE_SSE_LINE_BYTES);
+    let response = http_response(
+        200,
+        "OK",
+        "text/event-stream",
+        reasoning_body.len(),
+        &reasoning_body,
+    );
+    assert_failure_response(response, "reasoning exceeds");
+
+    // Oversized response text accumulation.
+    let text_event = event(json!({
+        "choices": [{"delta": {
+            "content": "t".repeat(MAX_NATIVE_TEXT_BYTES + 100)
+        }}]
+    }));
+    let text_body = format!("data: {text_event}\n").into_bytes();
+    assert!(text_body.len() < MAX_NATIVE_SSE_LINE_BYTES);
+    let response = http_response(200, "OK", "text/event-stream", text_body.len(), &text_body);
+    assert_failure_response(response, "response text exceeds");
+
+    // Oversized declared provider error body is rejected before reading.
+    let head = format!(
+        "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        MAX_NATIVE_ERROR_BODY_BYTES + 1
+    )
+    .into_bytes();
+    let (events, stub) = run_response(head);
+    let message = error_text(&events);
+    assert!(message.contains("HTTP 500"), "{message}");
+    assert!(message.contains("exceeds the response bound"), "{message}");
+    assert!(!events.iter().any(|e| matches!(e, AiEvent::Completed(_))));
+    stub.finish();
+}

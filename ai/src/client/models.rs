@@ -424,6 +424,9 @@ fn test_chat_step(provider: &Provider, key: Option<&str>) -> ChatStep {
         };
         match rx.recv_timeout(remaining) {
             Ok(AiEvent::Done { .. }) => return ChatStep::Ok,
+            Ok(AiEvent::Completed(_)) => {
+                return ChatStep::Failed("unexpected native completion event".to_string())
+            }
             Ok(AiEvent::Error(message)) => return ChatStep::Failed(message),
             Ok(AiEvent::Token(_)) | Ok(AiEvent::Reasoning(_)) => continue,
             Err(_) => {

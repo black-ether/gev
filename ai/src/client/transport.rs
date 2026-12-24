@@ -1,10 +1,19 @@
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Duration;
 
 use super::config::{AiConfig, AuthMethod};
-use super::protocol::{need_line, request_body_bytes, AiEvent, ChatMessage, Usage};
+use super::protocol::{
+    decode_shell_arguments, need_line, request_body_bytes, AiEvent, ChatMessage,
+    CompletedResponse, NativeCall, ReasoningReplay, Usage, MAX_NATIVE_ARGUMENTS_BYTES,
+    MAX_NATIVE_CALLS, MAX_NATIVE_REASONING_BYTES, MAX_NATIVE_TEXT_BYTES, SHELL_TOOL_NAME,
+};
+
+/// Native SSE line/frame and non-2xx error-body allocation bounds.
+pub const MAX_NATIVE_SSE_LINE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_NATIVE_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// Spawn the streaming request on a worker thread.
 /// Events arrive on `tx`; setting `cancel` makes the
@@ -66,6 +75,46 @@ pub fn spawn_request_traced_with_facts(
     })
 }
 
+/// Spawn a structured native request on a worker thread. This is the
+/// fixture-access seam before production activation: existing
+/// tool-free callers keep using `spawn_request*` and receive `Done`.
+pub fn spawn_native_request(
+    cfg: AiConfig,
+    key: Option<String>,
+    body: Vec<u8>,
+    tx: Sender<AiEvent>,
+    cancel: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let outcome = run_stream(
+            &cfg,
+            key.as_deref(),
+            &body,
+            &tx,
+            &cancel,
+            None,
+            StreamMode::Native,
+        );
+        if outcome.cancelled {
+            return;
+        }
+        if let Some(error) = outcome.error {
+            let _ = tx.send(AiEvent::Error(error));
+            return;
+        }
+        match outcome.completed {
+            Some(response) => {
+                let _ = tx.send(AiEvent::Completed(*response));
+            }
+            None => {
+                let _ = tx.send(AiEvent::Error(
+                    "request failed: the native response did not complete".to_string(),
+                ));
+            }
+        }
+    })
+}
+
 /// How one request ended, as the worker observed it:
 /// the facts the terminal `AiEvent` is built from and
 /// the research logger records.
@@ -91,6 +140,9 @@ struct ReqOutcome {
     /// The stream ended early: `content`/`reasoning`
     /// are what arrived before the end.
     partial: bool,
+    /// The validated native response, when a native
+    /// request completed cleanly.
+    completed: Option<Box<CompletedResponse>>,
 }
 
 impl ReqOutcome {
@@ -110,6 +162,7 @@ impl ReqOutcome {
             error: Some(error),
             cancelled: false,
             partial: false,
+            completed: None,
         }
     }
 
@@ -124,6 +177,7 @@ impl ReqOutcome {
             error: None,
             cancelled: true,
             partial: true,
+            completed: None,
         }
     }
 }
@@ -136,6 +190,13 @@ struct ReqPartial {
     usage: Option<Usage>,
     content: String,
     reasoning: String,
+    native: Option<NativeAssembly>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamMode {
+    Legacy,
+    Native,
 }
 
 fn run_request(
@@ -147,7 +208,7 @@ fn run_request(
     trace: Option<crate::ailog::RequestTrace>,
     facts: Option<&RequestFacts>,
 ) {
-    let outcome = run_stream(cfg, key, body, tx, cancel, facts);
+    let outcome = run_stream(cfg, key, body, tx, cancel, facts, StreamMode::Legacy);
     if let Some(facts) = facts {
         facts.record_timing(outcome.duration_ms, outcome.ttft_ms);
     }
@@ -408,6 +469,281 @@ async fn send_model_request(
     unreachable!("the redirect loop returns within 11 hops")
 }
 
+#[derive(Default)]
+struct PartialNativeCall {
+    provider_call_id: Option<String>,
+    kind: Option<String>,
+    name: Option<String>,
+    arguments_json: String,
+}
+
+#[derive(Default)]
+struct NativeAssembly {
+    calls: BTreeMap<usize, PartialNativeCall>,
+    finish_reason: Option<String>,
+    done_seen: bool,
+    reasoning_content: String,
+    reasoning_details: Vec<serde_json::Value>,
+    reasoning_bytes: usize,
+    arguments_bytes: usize,
+}
+
+impl NativeAssembly {
+    fn set_finish_reason(&mut self, reason: String) -> Result<(), String> {
+        if let Some(existing) = &self.finish_reason {
+            if existing != &reason {
+                return Err(format!(
+                    "conflicting finish_reason values: '{existing}' and '{reason}'"
+                ));
+            }
+        } else {
+            self.finish_reason = Some(reason);
+        }
+        Ok(())
+    }
+
+    fn ingest_tool_call(&mut self, item: &serde_json::Value) -> Result<(), String> {
+        let Some(object) = item.as_object() else {
+            return Err("malformed tool call delta: expected an object".to_string());
+        };
+        let index_value = object
+            .get("index")
+            .ok_or_else(|| "malformed tool call delta: missing index".to_string())?;
+        let index_u64 = index_value.as_u64().ok_or_else(|| {
+            "malformed tool call delta: index must be a non-negative integer".to_string()
+        })?;
+        let index = usize::try_from(index_u64)
+            .map_err(|_| "malformed tool call delta: index out of range".to_string())?;
+        if !self.calls.contains_key(&index) && self.calls.len() >= MAX_NATIVE_CALLS {
+            return Err(format!(
+                "tool call count exceeds the {} call bound",
+                MAX_NATIVE_CALLS
+            ));
+        }
+        let call = self.calls.entry(index).or_default();
+        if let Some(kind) = object.get("type").filter(|v| !v.is_null()) {
+            let kind = kind
+                .as_str()
+                .ok_or_else(|| "malformed tool call delta: type must be a string".to_string())?;
+            if kind != "function" {
+                return Err(format!(
+                    "unsupported tool call type '{kind}': only function calls are supported"
+                ));
+            }
+            if let Some(existing) = &call.kind {
+                if existing != kind {
+                    return Err("ambiguous tool call type on one index".to_string());
+                }
+            } else {
+                call.kind = Some(kind.to_string());
+            }
+        }
+        if let Some(id) = object.get("id").filter(|v| !v.is_null()) {
+            let id = id
+                .as_str()
+                .ok_or_else(|| "malformed tool call delta: id must be a string".to_string())?;
+            if id.is_empty() {
+                return Err("malformed tool call delta: id must not be empty".to_string());
+            }
+            if let Some(existing) = &call.provider_call_id {
+                if existing != id {
+                    return Err(format!(
+                        "ambiguous provider call id on index {index}: '{existing}' and '{id}'"
+                    ));
+                }
+            } else {
+                call.provider_call_id = Some(id.to_string());
+            }
+        }
+        if let Some(function) = object.get("function").filter(|v| !v.is_null()) {
+            let function = function.as_object().ok_or_else(|| {
+                "malformed tool call delta: function must be an object".to_string()
+            })?;
+            if let Some(name) = function.get("name").filter(|v| !v.is_null()) {
+                let name = name.as_str().ok_or_else(|| {
+                    "malformed tool call delta: function name must be a string".to_string()
+                })?;
+                if name.is_empty() {
+                    return Err(
+                        "malformed tool call delta: function name must not be empty".to_string()
+                    );
+                }
+                if let Some(existing) = &call.name {
+                    if existing != name {
+                        return Err(format!(
+                            "ambiguous function name on index {index}: '{existing}' and '{name}'"
+                        ));
+                    }
+                } else {
+                    call.name = Some(name.to_string());
+                }
+            }
+            if let Some(arguments) = function.get("arguments").filter(|v| !v.is_null()) {
+                let arguments = arguments.as_str().ok_or_else(|| {
+                    "malformed tool call delta: arguments must be a string".to_string()
+                })?;
+                let next = self
+                    .arguments_bytes
+                    .checked_add(arguments.len())
+                    .ok_or_else(|| "tool arguments exceed the allocation bound".to_string())?;
+                if next > MAX_NATIVE_ARGUMENTS_BYTES {
+                    return Err(format!(
+                        "tool arguments exceed the {} byte bound",
+                        MAX_NATIVE_ARGUMENTS_BYTES
+                    ));
+                }
+                self.arguments_bytes = next;
+                call.arguments_json.push_str(arguments);
+            }
+        }
+        Ok(())
+    }
+
+    fn push_reasoning_content(&mut self, text: &str) -> Result<(), String> {
+        let next = self
+            .reasoning_bytes
+            .checked_add(text.len())
+            .ok_or_else(|| "reasoning exceeds the allocation bound".to_string())?;
+        if next > MAX_NATIVE_REASONING_BYTES {
+            return Err(format!(
+                "reasoning exceeds the {} byte bound",
+                MAX_NATIVE_REASONING_BYTES
+            ));
+        }
+        self.reasoning_bytes = next;
+        self.reasoning_content.push_str(text);
+        Ok(())
+    }
+
+    fn push_reasoning_details(&mut self, details: &serde_json::Value) -> Result<(), String> {
+        let Some(items) = details.as_array() else {
+            return Err("malformed reasoning_details: expected an array".to_string());
+        };
+        for item in items {
+            let encoded_len = serde_json::to_vec(item)
+                .map_err(|e| format!("malformed reasoning_details: {e}"))?
+                .len();
+            let next = self
+                .reasoning_bytes
+                .checked_add(encoded_len)
+                .ok_or_else(|| "reasoning exceeds the allocation bound".to_string())?;
+            if next > MAX_NATIVE_REASONING_BYTES {
+                return Err(format!(
+                    "reasoning exceeds the {} byte bound",
+                    MAX_NATIVE_REASONING_BYTES
+                ));
+            }
+            self.reasoning_bytes = next;
+            self.reasoning_details.push(item.clone());
+        }
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        text: String,
+        reasoning: String,
+        usage: Option<Usage>,
+    ) -> Result<CompletedResponse, String> {
+        let has_calls = !self.calls.is_empty();
+        if self.finish_reason.as_deref() == Some("function_call") {
+            return Err("legacy function_call responses are unsupported".to_string());
+        }
+        if has_calls {
+            if self.finish_reason.as_deref() != Some("tool_calls") {
+                return Err(format!(
+                    "tool call batch requires finish_reason 'tool_calls', got {}",
+                    self.finish_reason
+                        .as_deref()
+                        .map(|r| format!("'{r}'"))
+                        .unwrap_or_else(|| "none".to_string())
+                ));
+            }
+            if !self.done_seen {
+                return Err("tool call batch requires the [DONE] terminator".to_string());
+            }
+        } else {
+            match self.finish_reason.as_deref() {
+                Some("stop") | None => {}
+                Some("tool_calls") => {
+                    return Err("finish_reason 'tool_calls' had no calls".to_string());
+                }
+                Some(other) => {
+                    return Err(format!("response ended with finish_reason '{other}'"));
+                }
+            }
+        }
+        let mut calls = Vec::new();
+        if has_calls {
+            let mut seen_ids: HashSet<&str> = HashSet::new();
+            for (index, call) in &self.calls {
+                let Some(provider_call_id) = call.provider_call_id.as_deref() else {
+                    return Err(format!(
+                        "malformed tool call at index {index}: missing provider call id"
+                    ));
+                };
+                if provider_call_id.is_empty() {
+                    return Err(format!(
+                        "malformed tool call at index {index}: empty provider call id"
+                    ));
+                }
+                if !seen_ids.insert(provider_call_id) {
+                    return Err(format!(
+                        "duplicate provider call id '{provider_call_id}'"
+                    ));
+                }
+                if call.kind.as_deref() != Some("function") {
+                    return Err(format!(
+                        "malformed tool call at index {index}: missing function type"
+                    ));
+                }
+                let Some(name) = call.name.as_deref() else {
+                    return Err(format!(
+                        "malformed tool call at index {index}: missing function name"
+                    ));
+                };
+                if name.is_empty() {
+                    return Err(format!(
+                        "malformed tool call at index {index}: empty function name"
+                    ));
+                }
+                let decoded_arguments = if name == SHELL_TOOL_NAME {
+                    decode_shell_arguments(&call.arguments_json)
+                } else {
+                    Err(format!("unknown tool '{name}'"))
+                };
+                calls.push(NativeCall {
+                    provider_call_id: provider_call_id.to_string(),
+                    name: name.to_string(),
+                    arguments_json: call.arguments_json.clone(),
+                    ordinal: calls.len(),
+                    decoded_arguments,
+                });
+            }
+        }
+        let reasoning_replay = if !self.reasoning_content.is_empty()
+            || !self.reasoning_details.is_empty()
+        {
+            Some(ReasoningReplay {
+                reasoning_content: (!self.reasoning_content.is_empty())
+                    .then_some(self.reasoning_content),
+                reasoning_details: (!self.reasoning_details.is_empty())
+                    .then_some(self.reasoning_details),
+            })
+        } else {
+            None
+        };
+        Ok(CompletedResponse {
+            text,
+            reasoning,
+            reasoning_replay,
+            calls,
+            finish_reason: self.finish_reason,
+            usage,
+        })
+    }
+}
+
 enum LineFlow {
     Continue,
     Done,
@@ -426,39 +762,55 @@ fn process_sse_line(
     tx: &Sender<AiEvent>,
     started: std::time::Instant,
     facts: Option<&RequestFacts>,
+    mode: StreamMode,
 ) -> LineFlow {
     let Some(data) = line.strip_prefix("data:") else {
         return LineFlow::Continue; // SSE comments / keepalives
     };
     let data = data.trim();
     if data == "[DONE]" {
+        if mode == StreamMode::Native {
+            if let Some(native) = partial.native.as_mut() {
+                native.done_seen = true;
+            }
+        }
         return LineFlow::Done;
     }
     if data.is_empty() {
         return LineFlow::Continue;
     }
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
-        return LineFlow::Continue; // a malformed chunk must not kill the stream
+    let v = match serde_json::from_str::<serde_json::Value>(data) {
+        Ok(v) => v,
+        Err(e) => {
+            if mode == StreamMode::Native {
+                return LineFlow::Failed(failed_from_partial(
+                    started,
+                    partial,
+                    format!("malformed SSE data: {e}"),
+                ));
+            }
+            return LineFlow::Continue; // a malformed chunk must not kill the stream
+        }
     };
+    if mode == StreamMode::Native && !v.is_object() {
+        return LineFlow::Failed(failed_from_partial(
+            started,
+            partial,
+            "malformed SSE data: expected a JSON object".to_string(),
+        ));
+    }
     if let Some(err) = v.get("error").filter(|err| !err.is_null()) {
         let msg = sse_error_message(partial.status, err);
-        let mut out = ReqOutcome::failed(
-            started,
-            partial.status,
-            msg,
-            std::mem::take(&mut partial.content),
-        );
-        out.reasoning = std::mem::take(&mut partial.reasoning);
-        out.ttft_ms = partial.ttft_ms;
-        out.usage = partial.usage.take();
-        out.partial = true;
-        return LineFlow::Failed(out);
+        return LineFlow::Failed(failed_from_partial(started, partial, msg));
     }
     if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
         if let Some(facts) = facts {
             facts.record_usage(u.clone());
         }
         partial.usage = Some(Usage::from_provider(u));
+    }
+    if mode == StreamMode::Native {
+        return process_native_chunk(&v, partial, tx, started);
     }
     let Some(delta) = v
         .pointer("/choices/0/delta")
@@ -497,6 +849,179 @@ fn process_sse_line(
     LineFlow::Continue
 }
 
+fn process_native_chunk(
+    v: &serde_json::Value,
+    partial: &mut ReqPartial,
+    tx: &Sender<AiEvent>,
+    started: std::time::Instant,
+) -> LineFlow {
+    if v.get("function_call").filter(|v| !v.is_null()).is_some() {
+        return LineFlow::Failed(failed_from_partial(
+            started,
+            partial,
+            "legacy function_call responses are unsupported".to_string(),
+        ));
+    }
+    let choices = match v.get("choices") {
+        None => return LineFlow::Continue,
+        Some(serde_json::Value::Null) => return LineFlow::Continue,
+        Some(serde_json::Value::Array(choices)) => choices,
+        Some(_) => {
+            return LineFlow::Failed(failed_from_partial(
+                started,
+                partial,
+                "malformed SSE data: choices must be an array".to_string(),
+            ))
+        }
+    };
+    let Some(choice) = choices.first() else {
+        return LineFlow::Continue;
+    };
+    let Some(choice) = choice.as_object() else {
+        return LineFlow::Failed(failed_from_partial(
+            started,
+            partial,
+            "malformed SSE data: choice 0 must be an object".to_string(),
+        ));
+    };
+    let finish_reason = match choice.get("finish_reason").filter(|v| !v.is_null()) {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some(reason) => Some(reason.to_string()),
+            None => {
+                return LineFlow::Failed(failed_from_partial(
+                    started,
+                    partial,
+                    "malformed SSE data: finish_reason must be a string".to_string(),
+                ))
+            }
+        },
+    };
+    if let Some(finish_reason) = finish_reason {
+        let result = {
+            let native = partial.native.as_mut().expect("native assembly state");
+            native.set_finish_reason(finish_reason)
+        };
+        if let Err(error) = result {
+            return LineFlow::Failed(failed_from_partial(started, partial, error));
+        }
+    }
+    let delta = match choice.get("delta").filter(|v| !v.is_null()) {
+        None => return LineFlow::Continue,
+        Some(delta) => match delta.as_object() {
+            Some(delta) => delta,
+            None => {
+                return LineFlow::Failed(failed_from_partial(
+                    started,
+                    partial,
+                    "malformed SSE data: delta must be an object".to_string(),
+                ))
+            }
+        },
+    };
+    let result = {
+        let ReqPartial {
+            content,
+            reasoning,
+            ttft_ms,
+            native,
+            ..
+        } = partial;
+        let native = native.as_mut().expect("native assembly state");
+        process_native_delta(delta, native, content, reasoning, ttft_ms, started)
+    };
+    match result {
+        Err(error) => LineFlow::Failed(failed_from_partial(started, partial, error)),
+        Ok(events) => {
+            for event in events {
+                if tx.send(event).is_err() {
+                    return LineFlow::Cancelled;
+                }
+            }
+            LineFlow::Continue
+        }
+    }
+}
+
+fn process_native_delta(
+    delta: &serde_json::Map<String, serde_json::Value>,
+    native: &mut NativeAssembly,
+    content: &mut String,
+    reasoning: &mut String,
+    ttft_ms: &mut Option<u64>,
+    started: std::time::Instant,
+) -> Result<Vec<AiEvent>, String> {
+    if delta.get("function_call").filter(|v| !v.is_null()).is_some() {
+        return Err("legacy function_call responses are unsupported".to_string());
+    }
+    let mut events = Vec::new();
+    let reasoning_content = match delta.get("reasoning_content") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(text)) => Some(text.as_str()),
+        Some(_) => return Err("malformed SSE data: reasoning_content must be a string".to_string()),
+    };
+    let reasoning_alias = match delta.get("reasoning") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(text)) => Some(text.as_str()),
+        Some(_) => return Err("malformed SSE data: reasoning must be a string".to_string()),
+    };
+    let chosen_reasoning = reasoning_content
+        .filter(|text| !text.is_empty())
+        .or_else(|| reasoning_alias.filter(|text| !text.is_empty()));
+    if let Some(text) = chosen_reasoning {
+        native.push_reasoning_content(text)?;
+        let next = reasoning
+            .len()
+            .checked_add(text.len())
+            .ok_or_else(|| "reasoning exceeds the allocation bound".to_string())?;
+        if next > MAX_NATIVE_REASONING_BYTES {
+            return Err(format!(
+                "reasoning exceeds the {} byte bound",
+                MAX_NATIVE_REASONING_BYTES
+            ));
+        }
+        if ttft_ms.is_none() {
+            *ttft_ms = Some(started.elapsed().as_millis() as u64);
+        }
+        reasoning.push_str(text);
+        events.push(AiEvent::Reasoning(text.to_string()));
+    }
+    if let Some(details) = delta.get("reasoning_details").filter(|v| !v.is_null()) {
+        native.push_reasoning_details(details)?;
+    }
+    if let Some(content_value) = delta.get("content").filter(|v| !v.is_null()) {
+        let text = content_value
+            .as_str()
+            .ok_or_else(|| "malformed SSE data: content must be a string".to_string())?;
+        if !text.is_empty() {
+            let next = content
+                .len()
+                .checked_add(text.len())
+                .ok_or_else(|| "response text exceeds the allocation bound".to_string())?;
+            if next > MAX_NATIVE_TEXT_BYTES {
+                return Err(format!(
+                    "response text exceeds the {} byte bound",
+                    MAX_NATIVE_TEXT_BYTES
+                ));
+            }
+            if ttft_ms.is_none() {
+                *ttft_ms = Some(started.elapsed().as_millis() as u64);
+            }
+            content.push_str(text);
+            events.push(AiEvent::Token(text.to_string()));
+        }
+    }
+    if let Some(tool_calls) = delta.get("tool_calls").filter(|v| !v.is_null()) {
+        let tool_calls = tool_calls
+            .as_array()
+            .ok_or_else(|| "malformed tool_calls: expected an array".to_string())?;
+        for tool_call in tool_calls {
+            native.ingest_tool_call(tool_call)?;
+        }
+    }
+    Ok(events)
+}
+
 fn run_stream(
     cfg: &AiConfig,
     key: Option<&str>,
@@ -504,6 +1029,7 @@ fn run_stream(
     tx: &Sender<AiEvent>,
     cancel: &AtomicBool,
     facts: Option<&RequestFacts>,
+    mode: StreamMode,
 ) -> ReqOutcome {
     let started = std::time::Instant::now();
     // Preset cancellation dispatches nothing (E1:
@@ -537,9 +1063,12 @@ fn run_stream(
             )
         }
     };
-    runtime.block_on(run_stream_async(cfg, key, body, tx, cancel, facts, started))
+    runtime.block_on(run_stream_async(
+        cfg, key, body, tx, cancel, facts, mode, started,
+    ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_stream_async(
     cfg: &AiConfig,
     key: Option<&str>,
@@ -547,6 +1076,7 @@ async fn run_stream_async(
     tx: &Sender<AiEvent>,
     cancel: &AtomicBool,
     facts: Option<&RequestFacts>,
+    mode: StreamMode,
     started: std::time::Instant,
 ) -> ReqOutcome {
     // Client per request, pooling disabled: no idle
@@ -600,16 +1130,32 @@ async fn run_stream_async(
         usage: None,
         content: String::new(),
         reasoning: String::new(),
+        native: (mode == StreamMode::Native).then(NativeAssembly::default),
     };
     if !(200..300).contains(&status) {
-        // The error body is read whole, as before
-        // (unbounded accumulation accepted as the
-        // pre-existing shape, E2 B2.6), raced against
-        // cancellation like every other await.
-        let text = match race_cancel(cancel, resp.text()).await {
-            None => return ReqOutcome::cancelled(started, partial),
-            Some(Ok(text)) => text,
-            Some(Err(_)) => String::new(),
+        let text = if mode == StreamMode::Native {
+            let too_large = resp
+                .content_length()
+                .map(|len| len > MAX_NATIVE_ERROR_BODY_BYTES as u64)
+                .unwrap_or(false);
+            if too_large {
+                "the provider error body exceeds the response bound".to_string()
+            } else {
+                match read_native_error_body(cancel, &mut resp).await {
+                    None => return ReqOutcome::cancelled(started, partial),
+                    Some(text) => text,
+                }
+            }
+        } else {
+            // The error body is read whole, as before
+            // (unbounded accumulation accepted as the
+            // pre-existing shape, E2 B2.6), raced against
+            // cancellation like every other await.
+            match race_cancel(cancel, resp.text()).await {
+                None => return ReqOutcome::cancelled(started, partial),
+                Some(Ok(text)) => text,
+                Some(Err(_)) => String::new(),
+            }
         };
         drop(client);
         return ReqOutcome::failed(
@@ -621,8 +1167,9 @@ async fn run_stream_async(
     }
     // Incremental chunk consumption restores the TCP
     // backpressure the unbounded pump channel removed.
-    // A single newline-free line remains an unbounded
-    // accumulation, as before (E2 B2.6).
+    // The legacy path preserves its single newline-free
+    // accumulation behavior (E2 B2.6); the native path
+    // bounds each frame before accepting the response.
     let mut buffer: Vec<u8> = Vec::new();
     let outcome = 'stream: loop {
         if cancel.load(Ordering::Relaxed) {
@@ -634,15 +1181,30 @@ async fn run_stream_async(
             Some(Ok(None)) => {
                 // End of stream: a final unterminated
                 // line is processed as the exhausted
-                // line iterator processed it before.
+                // line iterator processed it before, except
+                // on the native path where it is truncation.
                 if !buffer.is_empty() {
+                    if mode == StreamMode::Native {
+                        break failed_from_partial(
+                            started,
+                            &mut partial,
+                            "stream broke: truncated SSE frame".to_string(),
+                        );
+                    }
                     let line = match String::from_utf8(std::mem::take(&mut buffer)) {
                         Ok(line) => line,
                         Err(e) => {
                             break stream_broke(started, &mut partial, &e.to_string())
                         }
                     };
-                    match process_sse_line(line.trim_end_matches('\r'), &mut partial, tx, started, facts) {
+                    match process_sse_line(
+                        line.trim_end_matches('\r'),
+                        &mut partial,
+                        tx,
+                        started,
+                        facts,
+                        mode,
+                    ) {
                         LineFlow::Continue | LineFlow::Done => {}
                         LineFlow::Cancelled => {
                             break ReqOutcome::cancelled(started, partial)
@@ -651,17 +1213,35 @@ async fn run_stream_async(
                     }
                 }
                 if cancel.load(Ordering::Relaxed) {
-                            break ReqOutcome::cancelled(started, partial);
-                        }
-                        break completed_outcome(started, partial);
+                    break ReqOutcome::cancelled(started, partial);
+                }
+                break finalize_stream(started, partial, mode);
             }
             Some(Err(e)) => {
                 break stream_broke(started, &mut partial, &reqwest_error_cause(&e))
             }
         };
-        buffer.extend_from_slice(&chunk);
-        while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
-            let raw: Vec<u8> = buffer.drain(..=pos).collect();
+        let mut rest: &[u8] = &chunk;
+        while let Some(pos) = rest.iter().position(|b| *b == b'\n') {
+            let part = &rest[..=pos];
+            rest = &rest[pos + 1..];
+            let next_len = buffer.len().saturating_add(part.len());
+            if mode == StreamMode::Native && next_len > MAX_NATIVE_SSE_LINE_BYTES {
+                break 'stream failed_from_partial(
+                    started,
+                    &mut partial,
+                    format!(
+                        "SSE frame exceeds the {} byte bound",
+                        MAX_NATIVE_SSE_LINE_BYTES
+                    ),
+                );
+            }
+            let raw = if buffer.is_empty() {
+                part.to_vec()
+            } else {
+                buffer.extend_from_slice(part);
+                std::mem::take(&mut buffer)
+            };
             if cancel.load(Ordering::Relaxed) {
                 break 'stream ReqOutcome::cancelled(started, partial);
             }
@@ -675,6 +1255,7 @@ async fn run_stream_async(
                 tx,
                 started,
                 facts,
+                mode,
             ) {
                 LineFlow::Continue => {}
                 // [DONE]: the response and client drop
@@ -684,7 +1265,7 @@ async fn run_stream_async(
                     if cancel.load(Ordering::Relaxed) {
                         break 'stream ReqOutcome::cancelled(started, partial);
                     }
-                    break 'stream completed_outcome(started, partial)
+                    break 'stream finalize_stream(started, partial, mode)
                 }
                 LineFlow::Cancelled => {
                     break 'stream ReqOutcome::cancelled(started, partial)
@@ -692,10 +1273,61 @@ async fn run_stream_async(
                 LineFlow::Failed(out) => break 'stream out,
             }
         }
+        if !rest.is_empty() {
+            let next_len = buffer.len().saturating_add(rest.len());
+            if mode == StreamMode::Native && next_len > MAX_NATIVE_SSE_LINE_BYTES {
+                break failed_from_partial(
+                    started,
+                    &mut partial,
+                    format!(
+                        "SSE frame exceeds the {} byte bound",
+                        MAX_NATIVE_SSE_LINE_BYTES
+                    ),
+                );
+            }
+            buffer.extend_from_slice(rest);
+        }
     };
     drop(resp);
     drop(client);
     outcome
+}
+
+async fn read_native_error_body(
+    cancel: &AtomicBool,
+    resp: &mut reqwest::Response,
+) -> Option<String> {
+    let mut bytes = Vec::new();
+    loop {
+        match race_cancel(cancel, resp.chunk()).await {
+            None => return None,
+            Some(Ok(Some(chunk))) => {
+                let remaining = MAX_NATIVE_ERROR_BODY_BYTES.saturating_sub(bytes.len());
+                if chunk.len() > remaining {
+                    bytes.extend_from_slice(&chunk[..remaining]);
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+                if bytes.len() >= MAX_NATIVE_ERROR_BODY_BYTES {
+                    break;
+                }
+            }
+            Some(Ok(None)) => break,
+            Some(Err(_)) => break,
+        }
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn finalize_stream(
+    started: std::time::Instant,
+    partial: ReqPartial,
+    mode: StreamMode,
+) -> ReqOutcome {
+    match mode {
+        StreamMode::Legacy => completed_outcome(started, partial),
+        StreamMode::Native => native_completed_outcome(started, partial),
+    }
 }
 
 fn completed_outcome(started: std::time::Instant, partial: ReqPartial) -> ReqOutcome {
@@ -709,18 +1341,45 @@ fn completed_outcome(started: std::time::Instant, partial: ReqPartial) -> ReqOut
         error: None,
         cancelled: false,
         partial: false,
+        completed: None,
     }
 }
 
-fn stream_broke(
+fn native_completed_outcome(
+    started: std::time::Instant,
+    mut partial: ReqPartial,
+) -> ReqOutcome {
+    let assembly = partial.native.take().unwrap_or_default();
+    match assembly.finish(
+        partial.content.clone(),
+        partial.reasoning.clone(),
+        partial.usage.clone(),
+    ) {
+        Ok(response) => ReqOutcome {
+            status: partial.status,
+            duration_ms: started.elapsed().as_millis() as u64,
+            ttft_ms: partial.ttft_ms,
+            usage: partial.usage,
+            content: partial.content,
+            reasoning: partial.reasoning,
+            error: None,
+            cancelled: false,
+            partial: false,
+            completed: Some(Box::new(response)),
+        },
+        Err(message) => failed_from_partial(started, &mut partial, message),
+    }
+}
+
+fn failed_from_partial(
     started: std::time::Instant,
     partial: &mut ReqPartial,
-    cause: &str,
+    message: String,
 ) -> ReqOutcome {
     let mut out = ReqOutcome::failed(
         started,
         partial.status,
-        format!("stream broke: {cause}"),
+        message,
         std::mem::take(&mut partial.content),
     );
     out.reasoning = std::mem::take(&mut partial.reasoning);
@@ -728,6 +1387,14 @@ fn stream_broke(
     out.usage = partial.usage.take();
     out.partial = true;
     out
+}
+
+fn stream_broke(
+    started: std::time::Instant,
+    partial: &mut ReqPartial,
+    cause: &str,
+) -> ReqOutcome {
+    failed_from_partial(started, partial, format!("stream broke: {cause}"))
 }
 
 /// The specific cause inside a reqwest error, via
