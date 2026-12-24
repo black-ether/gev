@@ -234,7 +234,7 @@ pub use keyring::{
     KeyringPersistence, WINDOWS_CREDENTIAL_BLOB_LIMIT,
 };
 pub use policy::{
-    installed_store, load_policy_from, parse_policy, persist_backend, setup_store_credential,
+    installed_store, installed_store_with_backend, load_policy_from, parse_policy, persist_backend, setup_store_credential,
     setup_stored_provider, CredentialHalf, DefinitionFailure, DefinitionHalf, GevcardPolicy,
     KeyringCandidate, PlaintextConsent, PointerOutcome, PolicyError, PolicyWriteFailure,
     PolicyWriteRefusal, ProviderSetupOutcome, SetupOutcome, SetupRefusal, SetupReport,

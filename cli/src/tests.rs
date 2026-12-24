@@ -2198,7 +2198,7 @@ fn a8d_assert_refused(home: &FlowHome, cfg: &AiConfig, class: FreshnessChange) {
         "the fresh resolution differs on the expected field"
     );
     assert!(
-        verify_fresh_before_dispatch(&home.ai(), Some(&home.state()), cfg, &Selection::NONE).is_err(),
+        verify_fresh_before_dispatch(&home.ai(), Some(&home.state()), cfg, &Selection::NONE, None).is_err(),
         "the pre-dispatch check refuses"
     );
 }
@@ -2332,6 +2332,450 @@ fn se1_f_profile_home(tag: &str, stub: &FlowStub, profile_text: &str) -> (FlowHo
     (home, profile_path)
 }
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn c1_scope(home: &FlowHome, prepared: &PreparedAsk, selection: &Selection) -> gev_ai::exec::ExecScope {
+    match shell_scope::prepare(prepared, &home.ai(), Some(&home.state()), selection).unwrap() {
+        shell_scope::ShellPreparation::Ready(scope) => scope,
+        shell_scope::ShellPreparation::Disabled => panic!("fixture did not enable SHELL"),
+        shell_scope::ShellPreparation::Ineligible(reason) => panic!("{reason}"),
+    }
+}
+
+#[cfg(windows)]
+fn c1_windows_scope_child() -> bool {
+    use gev_ai::launch::{launch, Console, Environment, LaunchSpec, Stdio};
+
+    const FIXTURE: &str = "GEV_C1_SCOPE_FIXTURE";
+    if std::env::var_os(FIXTURE).is_some() {
+        assert!(std::env::vars_os().any(|(key, _)| key == "=C:"));
+        return true;
+    }
+    let mut env: Vec<_> = std::env::vars_os()
+        .filter(|(key, _)| !key.as_encoded_bytes().starts_with(b"="))
+        .collect();
+    env.push((FIXTURE.into(), "1".into()));
+    env.push(("=C:".into(), "C:\\".into()));
+    let thread = std::thread::current();
+    let output = launch(LaunchSpec {
+        program: std::env::current_exe().unwrap(),
+        args: vec!["--exact".into(), thread.name().unwrap().into()],
+        env: Environment::Replace(env),
+        cwd: None,
+        stdin: Stdio::Null,
+        stdout: Stdio::Pipe,
+        stderr: Stdio::Pipe,
+        console: Console::Hidden,
+    }).unwrap().wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    false
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn se3_c1_checked_exclusions_include_skipped_and_shadowed_definitions() {
+    #[cfg(windows)]
+    if !c1_windows_scope_child() {
+        return;
+    }
+    let stub = start_flow_stub(true);
+    let (home, _) = se1_f_profile_home(
+        "c1-exclusions", &stub, "provider = \"Flow Alpha\"\n[capabilities]\nshell = true\n",
+    );
+    let providers = format!(
+        "api_key_env = \"  FLAT_KEY  \"\n{}\n\
+         [[providers]]\nname = \"Flow Alpha\"\nbase_url = \"https://other.test\"\napi_key_env = \"SHADOW_KEY\"\n\
+         [[providers]]\nname = \"Skipped\"\napi_key_env = \"SKIPPED_KEY\"\n\
+         [[providers]]\nname = \"Rejected\"\nbase_url = \"https://other.test\"\nauth = \"bad\"\napi_key_env = \"REJECTED_KEY\"\n",
+        a8d_alpha_entry(&stub, "auth = \"none\"\n"),
+    );
+    std::fs::write(home.ai(), &providers).unwrap();
+    let state = "profile_cli = \"work\"\n\
+        [[ai_providers]]\nname = \"Flow Alpha\"\nbase_url = \"https://other.test\"\napi_key_env = \"STATE_KEY\"\n\
+        [[ai_providers]]\nauth = \"bad\"\napi_key_env = \"STATE_SKIPPED_KEY\"\n\
+        [[ai_providers]]\napi_key_env = \"shadow_key\"\n";
+    std::fs::write(home.state(), state).unwrap();
+    let selection = Selection {
+        provider: Some("Flow Alpha".into()),
+        model: Some("override".into()),
+        profile: Some("work".into()),
+    };
+    let prepared = prepare_for_backend(&mut ScriptedPrompt::new(), &home.ai(), Some(&home.state()), &selection).unwrap();
+    assert_eq!(prepared.config.model, "override");
+    let scope = c1_scope(&home, &prepared, &selection);
+    assert_eq!(scope.base_cwd, std::env::current_dir().unwrap());
+    for name in [
+        "OPENROUTER_API_KEY", "FLAT_KEY", "SHADOW_KEY", "SKIPPED_KEY", "REJECTED_KEY",
+        "STATE_KEY", "STATE_SKIPPED_KEY",
+    ] {
+        assert!(scope.credential_vars.contains(&OsString::from(name)), "{name}");
+    }
+    assert_eq!(scope.credential_vars.len(), if cfg!(windows) { 7 } else { 8 });
+    let verify = |scope| verify_fresh_before_dispatch(
+        &home.ai(), Some(&home.state()), &prepared.config, &selection, scope,
+    );
+    assert!(verify(Some(&scope)).is_ok());
+
+    std::fs::write(home.state(), state.replace("\"STATE_SKIPPED_KEY\"", "42")).unwrap();
+    assert!(verify(None).is_ok());
+    assert!(verify(Some(&scope)).is_err());
+    assert!(matches!(
+        shell_scope::prepare(&prepared, &home.ai(), Some(&home.state()), &selection),
+        Ok(shell_scope::ShellPreparation::Ineligible("state provider definitions could not be checked"))
+    ));
+    // Make the selected definition resolve identically from state even when
+    // the checked provider parse fails. The ordinary gate can still pass.
+    let fallback_state = format!(
+        "profile_cli = \"work\"\n{}",
+        a8d_alpha_entry(&stub, "auth = \"none\"\n").replace("[[providers]]", "[[ai_providers]]"),
+    );
+    std::fs::write(home.state(), fallback_state).unwrap();
+    std::fs::write(home.ai(), "api_key_env = [\"ambiguous\"]\n").unwrap();
+    assert!(verify(None).is_ok());
+    assert!(verify(Some(&scope)).is_err());
+    assert!(matches!(
+        shell_scope::prepare(&prepared, &home.ai(), Some(&home.state()), &selection),
+        Ok(shell_scope::ShellPreparation::Ineligible("provider definitions could not be checked"))
+    ));
+    assert!(stub.heads().is_empty());
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn se3_c1_committed_dispatch_uses_pinned_scope_after_profile_edit() {
+    use crate::recording::Setting;
+    use crate::session_driver::{Driver, Event, Output};
+    use gev_ai::exec::{mock::MockExecutor, ExecOutcome};
+
+    #[cfg(windows)]
+    if !c1_windows_scope_child() {
+        return;
+    }
+    const PROPOSAL: &str = "<:SHELL_Start:>\n{\"command\":\"echo fixture\"}\n<:SHELL_End:>";
+    let stub = start_flow_replies(true, vec![PROPOSAL, FLOW_REPLY]);
+    let (home, profile) = se1_f_profile_home(
+        "c1-committed", &stub, "provider = \"Flow Alpha\"\n[capabilities]\nshell = true\n",
+    );
+    let prepared = prepare_for_backend(
+        &mut ScriptedPrompt::new(), &home.ai(), Some(&home.state()), &Selection::NONE,
+    ).unwrap();
+    let scope = c1_scope(&home, &prepared, &Selection::NONE);
+    let mock = Arc::new(MockExecutor::new());
+    mock.script_outcome(ExecOutcome::Exited(0));
+    let mut driver = Driver::new_embedded(
+        prepared.config.clone(), prepared.store, "", gev_ai::context::HostPromptKind::Cli, Setting::Off,
+    );
+    driver.attach_shell_executor(mock.clone()).unwrap();
+    driver.attach_exec_scope(scope.clone()).unwrap();
+    let turn = Turn::bare("question");
+    let mut output = Output::default();
+    let mut checks = 0;
+    driver.drive_embedded(
+        &turn.question, turn.question.clone(), &turn.target, &EmptyDoc, None,
+        || {
+            checks += 1;
+            verify_fresh_before_dispatch(
+                &home.ai(), Some(&home.state()), &prepared.config, &Selection::NONE, Some(&scope),
+            ).is_ok()
+        },
+        || false,
+        |event| {
+            if matches!(event, Event::Dispatched) {
+                std::fs::write(&profile, "provider = \"Flow Alpha\"\n[capabilities]\nshell = false\n").unwrap();
+            }
+            output.apply(event);
+            true
+        },
+        |_| {},
+        |_, _| {},
+    );
+    assert_eq!(checks, 1);
+    assert_eq!(output.finish().unwrap(), FLOW_REPLY);
+    assert_eq!(stub.chat_heads().len(), 2);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].shell, scope.shell);
+    assert_eq!(requests[0].cwd, scope.base_cwd);
+    assert!(requests[0].env == scope.child_environment(Some(&prepared.config.api_key_env)));
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn se3_c1_final_exclusions_checked_after_bootstrap_and_on_cap_retry() {
+    use crate::recording::Setting;
+    use crate::session_driver::{Driver, Event};
+    use gev_ai::client::{CredentialEnvelope, CredentialError, CredentialStore, StoreError};
+
+    #[cfg(windows)]
+    if !c1_windows_scope_child() {
+        return;
+    }
+    struct EditDuringBootstrap {
+        ai: PathBuf,
+        edited: String,
+        origin: String,
+    }
+    impl CredentialStore for EditDuringBootstrap {
+        fn resolve_credential(&self, _: &str) -> Result<String, StoreError> {
+            panic!("stored lookup must use the envelope")
+        }
+
+        fn get_credential(&self, _: &str) -> Result<CredentialEnvelope, CredentialError> {
+            std::fs::write(&self.ai, &self.edited).unwrap();
+            Ok(CredentialEnvelope::new(&self.origin, FLOW_SECRET).unwrap())
+        }
+    }
+    for after_bootstrap in [true, false] {
+        let stub = start_flow_stub(true);
+        let (home, _) = se1_f_profile_home(
+            "c1-final-check", &stub, "provider = \"Flow Alpha\"\n[capabilities]\nshell = true\n",
+        );
+        let providers = format!(
+            "{}\n[[providers]]\napi_key_env = \"C1_PREPARED_ONLY\"\n",
+            a8d_alpha_entry(&stub, "auth = \"stored\"\ncredential = \"alpha-main\"\n"),
+        );
+        let providers = format!("[gevcard]\nstorage = \"file\"\n\n{providers}");
+        std::fs::write(home.ai(), &providers).unwrap();
+        let origin = gev_ai::client::endpoint_origin(&stub.base_url).unwrap().canonical();
+        let file = gev_ai::gevcard::FileCredentialStore::new(home.gevcard());
+        file.put_credential(
+            "alpha-main", &CredentialEnvelope::new(&origin, FLOW_SECRET).unwrap(),
+        ).unwrap();
+        let prepared = prepare_for_backend(
+            &mut ScriptedPrompt::new(), &home.ai(), Some(&home.state()), &Selection::NONE,
+        ).unwrap();
+        let scope = c1_scope(&home, &prepared, &Selection::NONE);
+        let edited = providers.replace("C1_PREPARED_ONLY", "C1_NEW_CREDENTIAL");
+        let (setting, store, message) = if after_bootstrap {
+            (
+                Setting::Directory { path: home.root.join("logs"), explicit: true },
+                Some(Arc::new(EditDuringBootstrap { ai: home.ai(), edited: edited.clone(), origin }) as Store),
+                "question".to_owned(),
+            )
+        } else {
+            (Setting::Off, prepared.store, "x".repeat(100_000))
+        };
+        let mut driver = Driver::new_embedded(
+            prepared.config.clone(), store, "", gev_ai::context::HostPromptKind::Cli, setting,
+        );
+        let mock = Arc::new(gev_ai::exec::mock::MockExecutor::new());
+        driver.attach_shell_executor(mock.clone()).unwrap();
+        driver.attach_exec_scope(scope.clone()).unwrap();
+        let turn = Turn::bare("question");
+        let mut checks = 0;
+        let mut warnings = 0;
+        driver.drive_embedded(
+            &turn.question, message, &turn.target, &EmptyDoc, None,
+            || {
+                checks += 1;
+                verify_fresh_before_dispatch(
+                    &home.ai(), Some(&home.state()), &prepared.config, &Selection::NONE, Some(&scope),
+                ).is_ok()
+            },
+            || false,
+            |event| {
+                assert!(!after_bootstrap);
+                assert!(matches!(event, Event::Diagnostic(note) if note.contains("over the soft cap")));
+                warnings += 1;
+                std::fs::write(home.ai(), &edited).unwrap();
+                true
+            },
+            |_| panic!("stale scope dispatched"),
+            |_, _| panic!("stale scope reached poll"),
+        );
+        assert_eq!(checks, if after_bootstrap { 1 } else { 2 });
+        assert_eq!(warnings, usize::from(!after_bootstrap));
+        assert_eq!(std::fs::read_to_string(home.ai()).unwrap(), edited);
+        assert!(verify_fresh_before_dispatch(
+            &home.ai(), Some(&home.state()), &prepared.config, &Selection::NONE, None,
+        ).is_ok(), "the selected configuration still compares equal");
+        assert_eq!(driver.committed_turns(), 0);
+        assert!(stub.heads().is_empty());
+        assert!(mock.requests().is_empty());
+        driver.finish_recording(None, None, crate::diagnostics::FlushWindow(std::time::Instant::now()));
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn se3_c1_pins_invocation_directory_and_filters_discovery_environment() {
+    use gev_ai::exec::env_names_equal;
+    use std::ffi::OsStr;
+
+    let dir = gev_ai::temp::TestDir::new("c1-invocation-cwd");
+    let cwd = dir.path().to_path_buf();
+    #[cfg(windows)]
+    let (bin, executable) = {
+        let root = cwd.join("Git");
+        for name in ["bin/bash.exe", "usr/bin/bash.exe", "cmd/git.exe"] {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"MZ\x90\x00fixture").unwrap();
+        }
+        (root.join("bin"), root.join("bin/bash.exe"))
+    };
+    #[cfg(not(windows))]
+    let (bin, executable) = {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = cwd.join("bash");
+        std::fs::write(&executable, "").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (cwd.clone(), executable)
+    };
+    let mut source = vec![(OsString::from("PATH"), bin.into_os_string())];
+    source.extend(
+        ["VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONHOME", "TOOL_VAR", "GIT_PAGER", "BASH_ENV", "C1_OTHER_KEY"]
+            .map(|name| (OsString::from(name), OsString::from("host"))),
+    );
+    #[cfg(windows)]
+    source.extend([
+        (OsString::from("=C:"), OsString::from("C:\\before")),
+        (OsString::from("=z:"), OsString::from("Z:\\before")),
+        (OsString::from("c1_é_key"), OsString::from("host")),
+    ]);
+    let mut names = vec![OsString::from("GIT_PAGER"), OsString::from("C1_OTHER_KEY")];
+    if cfg!(windows) {
+        names.push(OsString::from("C1_É_KEY"));
+    }
+    let scope = shell_scope::pin(cwd.clone(), source.clone(), names.clone(), "GIT_PAGER").unwrap();
+    assert_eq!(scope.base_cwd, cwd);
+    assert_eq!(scope.shell.executable, executable);
+    assert!(scope.env.iter().all(|(key, _)| key != "=C:" && key != "=z:"));
+    let child = scope.child_environment(Some("GIT_PAGER"));
+    let get = |name| child.iter().find(|(k, _)| env_names_equal(k, OsStr::new(name))).map(|(_, v)| v);
+    for name in ["VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONHOME", "TOOL_VAR"] {
+        assert_eq!(get(name), Some(&OsString::from("host")));
+    }
+    for name in ["GIT_PAGER", "BASH_ENV", "C1_OTHER_KEY", "c1_é_key"] {
+        assert!(get(name).is_none(), "{name}");
+    }
+    names.push(OsString::from("PATH"));
+    #[cfg(windows)]
+    assert!(matches!(
+        shell_scope::pin(cwd.clone(), source.clone(), names.clone(), "GIT_PAGER"),
+        Err("no supported shell could be resolved")
+    ));
+    // The allowed fixed installation locations remain available independently of PATH.
+    #[cfg(windows)]
+    source.push((OsString::from("ProgramFiles"), cwd.clone().into_os_string()));
+    let without_path = shell_scope::pin(cwd, source.clone(), names, "GIT_PAGER").unwrap();
+    #[cfg(not(windows))]
+    assert_ne!(without_path.shell.executable, executable);
+    assert!(without_path.child_environment(None).iter().all(|(key, _)| {
+        !env_names_equal(key, OsStr::new("PATH")) && !env_names_equal(key, OsStr::new("GIT_PAGER"))
+    }));
+    source.clear();
+    assert_eq!(scope.child_environment(Some("GIT_PAGER")), child);
+}
+
+#[cfg(windows)]
+#[test]
+fn se3_c1_windows_rejects_malformed_ordinary_environment_entries() {
+    use std::os::windows::ffi::OsStringExt;
+
+    let cwd = std::env::current_dir().unwrap();
+    for source in [
+        vec![("=::".into(), "kept".into())],
+        vec![("=1:".into(), "kept".into())],
+        vec![("=C:extra".into(), "kept".into())],
+        vec![("bad=name".into(), "kept".into())],
+        vec![("with_nul".into(), "bad\0value".into())],
+        vec![("bad_utf16".into(), OsString::from_wide(&[0xd800]))],
+        vec![("Case".into(), "one".into()), ("cASE".into(), "two".into())],
+    ] {
+        assert!(matches!(
+            shell_scope::pin(cwd.clone(), source, Vec::new(), ""),
+            Err("the inherited shell environment is invalid")
+        ));
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn se3_c1_launch_audit_gates_setup_and_linux_keyring() {
+    for secret in [SecretSetup::ReaderRetained, SecretSetup::RestorationUncertain] {
+        assert!(shell_scope::launch_eligibility(secret, false).is_err());
+    }
+    assert!(shell_scope::launch_eligibility(SecretSetup::Unused, false).is_ok());
+    assert_eq!(
+        shell_scope::launch_eligibility(SecretSetup::Unused, true).is_ok(),
+        !cfg!(target_os = "linux")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn se3_c1_secret_service_launch_does_not_grant_scope() {
+    const FIXTURE: &str = "GEV_C1_SECRET_SERVICE_MARKER";
+    if let Some(marker) = std::env::var_os(FIXTURE) {
+        let stub = start_flow_stub(true);
+        let (home, _) = se1_f_profile_home(
+            "c1-secret-service", &stub, "provider = \"Flow Alpha\"\n[capabilities]\nshell = true\n",
+        );
+        let ai = std::fs::read_to_string(home.ai()).unwrap();
+        std::fs::write(home.ai(), format!("[gevcard]\nbackend = \"keyring\"\n\n{ai}")).unwrap();
+        let prepared = prepare_for_backend(
+            &mut ScriptedPrompt::new(), &home.ai(), Some(&home.state()), &Selection::NONE,
+        ).unwrap();
+        assert_eq!(std::fs::read(marker).unwrap(), b"launched");
+        assert!(prepared.store.is_some());
+        assert!(matches!(
+            shell_scope::prepare(&prepared, &home.ai(), Some(&home.state()), &Selection::NONE),
+            Ok(shell_scope::ShellPreparation::Ineligible("the Linux Secret Service launch and descriptor path is not isolated"))
+        ));
+        let answer = dispatch_after_prepare(
+            &Turn::bare("question"), &prepared.config, prepared.store, Some(""), false,
+            &home.ai(), Some(&home.state()), &Selection::NONE,
+        ).unwrap();
+        assert_eq!(answer, FLOW_REPLY);
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let dir = gev_ai::temp::TestDir::new("c1-secret-service-helper");
+    let program = dir.join("transport");
+    let marker = dir.join("marker");
+    std::fs::write(&program, "#!/bin/sh\nprintf launched > \"$GEV_C1_SECRET_SERVICE_MARKER\"\n").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let thread = std::thread::current();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", thread.name().unwrap()])
+        .env(FIXTURE, marker)
+        .env("DBUS_SESSION_BUS_ADDRESS", format!("unixexec:path={}", program.display()))
+        .output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires a native pseudo-terminal driver"]
+fn se3_c1_terminal_restoration_fixture() {
+    #[cfg(unix)]
+    fn mode() -> impl PartialEq + std::fmt::Debug {
+        let mut mode = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: mode is writable and is assumed initialized only on success.
+        assert_eq!(unsafe { libc::tcgetattr(libc::STDIN_FILENO, mode.as_mut_ptr()) }, 0);
+        let mode = unsafe { mode.assume_init() };
+        (mode.c_iflag, mode.c_oflag, mode.c_cflag, mode.c_lflag, mode.c_cc)
+    }
+    #[cfg(windows)]
+    fn mode() -> u32 {
+        use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE};
+        let mut mode = 0;
+        // SAFETY: the console handle is borrowed and mode is writable.
+        assert_ne!(unsafe { GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mut mode) }, 0);
+        mode
+    }
+
+    let before = mode();
+    let mut prompt = TerminalPrompt::new();
+    assert!(prompt.interactive());
+    let secret = prompt.secret("c1 input: ");
+    let expected = std::env::var_os("GEV_C1_TERMINAL_ACCEPT").map(|_| "fixture");
+    assert!(secret.as_deref() == expected, "unexpected secret entry outcome");
+    assert_eq!(mode(), before);
+    assert_eq!(prompt.secret_setup(), SecretSetup::ReaderRetained);
+    assert!(shell_scope::launch_eligibility(prompt.secret_setup(), false).is_err());
+}
+
 #[test]
 fn se1_f_predispatch_refuses_capability_change_after_prepare_with_zero_requests() {
     let cases = [
@@ -2346,6 +2790,12 @@ fn se1_f_predispatch_refuses_capability_change_after_prepare_with_zero_requests(
             "provider = \"Flow Alpha\"\n[capabilities]\nneed = true\nshell = false\n",
             "provider = \"Flow Alpha\"\n[capabilities]\nneed = true\nshell = true\n",
             "need true, shell false to need true, shell true",
+        ),
+        (
+            "se3-c1-shell-off",
+            "provider = \"Flow Alpha\"\n[capabilities]\nneed = true\nshell = true\n",
+            "provider = \"Flow Alpha\"\n[capabilities]\nneed = true\nshell = false\n",
+            "need true, shell true to need true, shell false",
         ),
     ];
     for (tag, before, after, wording) in cases {
@@ -2469,7 +2919,7 @@ fn a8d_predispatch_fails_closed_on_an_unreadable_state_file() {
     let cfg = a8d_prepare(&home);
     std::fs::write(home.state(), "not [valid toml").unwrap();
     assert!(
-        verify_fresh_before_dispatch(&home.ai(), Some(&home.state()), &cfg, &Selection::NONE).is_err(),
+        verify_fresh_before_dispatch(&home.ai(), Some(&home.state()), &cfg, &Selection::NONE, None).is_err(),
         "an unreliable fresh read refuses, never sends on stale state"
     );
     assert!(stub.heads().is_empty(), "zero requests reached the stub");

@@ -44,7 +44,7 @@ mod executor;
 pub use super::super::custody::{ResourceState, ResourceStatus};
 pub use resolution::{resolve_windows_shell, ShellSelection};
 pub use encoding::{
-    prepare_shell_and_env, PreparedShellEnv, WINDOWS_COMMAND_LINE_MAX_UTF16,
+    prepare_shell_and_env, validate_prepared_env, PreparedShellEnv, WINDOWS_COMMAND_LINE_MAX_UTF16,
     WINDOWS_ENV_BLOCK_MAX_UTF16,
 };
 pub use executor::{WindowsShellExecutor, SNAPSHOT_MIN_INTERVAL, SNAPSHOT_MIN_NEW_BYTES};
@@ -66,7 +66,7 @@ pub mod test_support {
 }
 #[allow(unused_imports)]
 pub(crate) use encoding::{
-    build_windows_environment_block, spec_from_prepared, validate_prepared_env,
+    build_windows_environment_block, spec_from_prepared,
     GIT_BASH_COMMAND_ENV, GIT_BASH_RUNNER,
 };
 #[cfg(test)]

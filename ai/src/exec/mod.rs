@@ -947,7 +947,7 @@ impl std::fmt::Debug for ExecScope {
             .field("base_cwd", &self.base_cwd)
             .field("shell", &self.shell)
             .field("env", &format_args!("<{} entries redacted>", self.env.len()))
-            .field("credential_vars", &self.credential_vars)
+            .field("credential_vars", &format_args!("<{} names redacted>", self.credential_vars.len()))
             .finish()
     }
 }
@@ -965,6 +965,16 @@ impl ExecScope {
     pub fn with_credential_var(mut self, name: impl Into<OsString>) -> ExecScope {
         self.credential_vars.push(name.into());
         self
+    }
+
+    /// The environment Session will pass to the worker. Retain the selected
+    /// credential exclusion even when a host supplies an incomplete list.
+    pub fn child_environment(&self, selected_credential_var: Option<&str>) -> Vec<(OsString, OsString)> {
+        let mut names = self.credential_vars.clone();
+        if let Some(name) = selected_credential_var.map(str::trim).filter(|name| !name.is_empty()) {
+            names.push(OsString::from(name));
+        }
+        build_child_environment(&self.env, &names, DETERMINISTIC_ENV_ADDITIONS)
     }
 }
 
@@ -1051,12 +1061,24 @@ pub const SUPERVISOR_INTERNAL_ENV_VARS: &[&str] = &["GEV_AI_LOG_DIR", "GEV_INTER
 /// Deterministic additions permitted by J-1.
 pub const DETERMINISTIC_ENV_ADDITIONS: &[(&str, &str)] = &[("GIT_PAGER", "cat")];
 
-pub(crate) fn env_names_equal(a: &OsStr, b: &OsStr) -> bool {
-    if cfg!(windows) {
-        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
-    } else {
-        a == b
+/// The platform comparison used for shell environment policy and exclusions.
+#[cfg(windows)]
+pub fn env_names_equal(a: &OsStr, b: &OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+
+    let (a_bytes, b_bytes) = (a.as_encoded_bytes(), b.as_encoded_bytes());
+    if a_bytes.is_empty() || b_bytes.is_empty() || a_bytes.is_ascii() && b_bytes.is_ascii() {
+        return a_bytes.eq_ignore_ascii_case(b_bytes);
     }
+    let a: Vec<_> = a.encode_wide().collect();
+    let b: Vec<_> = b.encode_wide().collect();
+    crate::launch::windows::compare_keys(&a, &b).is_eq()
+}
+
+/// The platform comparison used for shell environment policy and exclusions.
+#[cfg(not(windows))]
+pub fn env_names_equal(a: &OsStr, b: &OsStr) -> bool {
+    a == b
 }
 
 fn remove_env_name(env: &mut Vec<(OsString, OsString)>, name: &OsStr) {

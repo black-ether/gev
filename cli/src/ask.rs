@@ -91,20 +91,20 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
             spec.detach,
         )
     } else {
-        let (cfg, store, log_dir_cfg) = match prepare_for_backend(
+        let prepared = match prepare_for_backend(
             prompt,
             &ai_path,
             state_path.as_deref(),
             &spec.selection,
         ) {
-            Ok(triple) => triple,
+            Ok(prepared) => prepared,
             Err(code) => return code,
         };
         dispatch_after_prepare(
             &turn,
-            &cfg,
-            store,
-            log_dir_cfg.as_deref(),
+            &prepared.config,
+            prepared.store,
+            prepared.log_dir.as_deref(),
             spec.log,
             &ai_path,
             state_path.as_deref(),

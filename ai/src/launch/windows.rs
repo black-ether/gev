@@ -224,7 +224,7 @@ pub(crate) fn encode_command_line(program: &Path, args: &[OsString]) -> Result<V
 
 /// Compare native keys the same way as Command on Windows, including keys
 /// containing unpaired UTF-16 units.
-fn compare_keys(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
+pub(crate) fn compare_keys(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
     use windows_sys::Win32::Globalization::{
         CompareStringOrdinal, CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN,
     };

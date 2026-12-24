@@ -52,6 +52,9 @@ pub(super) trait Prompt {
     /// `None` on cancel/end. The value is never
     /// echoed, logged or placed in argv.
     fn secret(&mut self, label: &str) -> Option<String>;
+    fn secret_setup(&self) -> SecretSetup {
+        SecretSetup::Unused
+    }
     /// An explicit yes/no: only an entered `y`
     /// (any case) is yes — the consent discipline
     /// (an accidental or empty answer is no).
@@ -60,6 +63,16 @@ pub(super) trait Prompt {
 
 pub(super) struct TerminalPrompt {
     interactive: bool,
+    secret_setup: SecretSetup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SecretSetup {
+    Unused,
+    // Crossterm's synchronous read returned, but its static reader and
+    // platform event source have no scoped teardown API.
+    ReaderRetained,
+    RestorationUncertain,
 }
 
 impl TerminalPrompt {
@@ -67,6 +80,7 @@ pub(super)     fn new() -> TerminalPrompt {
         use std::io::IsTerminal;
         TerminalPrompt {
             interactive: std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+            secret_setup: SecretSetup::Unused,
         }
     }
 
@@ -112,9 +126,11 @@ impl Prompt for TerminalPrompt {
         }
         eprint!("{label}");
         let _ = std::io::stderr().flush();
-        if crossterm::terminal::enable_raw_mode().is_err() {
+        let prior = self.secret_setup;
+        self.secret_setup = SecretSetup::RestorationUncertain;
+        let Some(mut raw) = SecretRawMode::enter() else {
             return None;
-        }
+        };
         // Bracketed paste lets the terminal deliver
         // a paste as ONE event (handled in the entry
         // loop); the cursor is explicitly shown —
@@ -126,13 +142,20 @@ impl Prompt for TerminalPrompt {
             crossterm::cursor::Show
         );
         let result = read_secret_key(label.chars().count());
-        let _ = crossterm::execute!(
+        let paste_restored = crossterm::execute!(
             std::io::stderr(),
             crossterm::event::DisableBracketedPaste
-        );
-        let _ = crossterm::terminal::disable_raw_mode();
+        ).is_ok();
+        let raw_restored = raw.restore();
+        if raw_restored && paste_restored && prior != SecretSetup::RestorationUncertain {
+            self.secret_setup = SecretSetup::ReaderRetained;
+        }
         eprintln!();
         result
+    }
+
+    fn secret_setup(&self) -> SecretSetup {
+        self.secret_setup
     }
 
     fn confirm(&mut self, label: &str) -> bool {
@@ -143,6 +166,62 @@ impl Prompt for TerminalPrompt {
             Some(text) => text.trim().eq_ignore_ascii_case("y"),
             None => false,
         }
+    }
+}
+
+struct SecretRawMode {
+    active: bool,
+    #[cfg(windows)]
+    input: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(windows)]
+    mode: u32,
+}
+
+impl SecretRawMode {
+    fn enter() -> Option<Self> {
+        #[cfg(windows)]
+        let (input, mode) = {
+            use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE};
+            let mut mode = 0;
+            // SAFETY: the standard handle is borrowed and mode is writable.
+            let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+            if unsafe { GetConsoleMode(input, &mut mode) } == 0 {
+                return None;
+            }
+            (input, mode)
+        };
+        crossterm::terminal::enable_raw_mode().ok()?;
+        Some(Self {
+            active: true,
+            #[cfg(windows)]
+            input,
+            #[cfg(windows)]
+            mode,
+        })
+    }
+
+    fn restore(&mut self) -> bool {
+        if !self.active {
+            return true;
+        }
+        #[cfg(windows)]
+        let restored = {
+            use windows_sys::Win32::System::Console::SetConsoleMode;
+            // SAFETY: input is the same borrowed console handle used at entry.
+            // Crossterm's Windows disable only sets three bits, so restore the
+            // complete saved mode instead.
+            unsafe { SetConsoleMode(self.input, self.mode) != 0 }
+        };
+        #[cfg(not(windows))]
+        let restored = crossterm::terminal::disable_raw_mode().is_ok();
+        self.active = !restored;
+        restored
+    }
+}
+
+impl Drop for SecretRawMode {
+    fn drop(&mut self) {
+        self.restore();
     }
 }
 

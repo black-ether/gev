@@ -73,7 +73,7 @@ pub fn prepare_shell_and_env(
 /// or NUL, values without NUL, well-formed representable UTF-16, and no
 /// case-insensitive duplicate names. Errors are content-free, naming only
 /// the entry index and defect class.
-pub(crate) fn validate_prepared_env(env: &[(OsString, OsString)]) -> Result<(), String> {
+pub fn validate_prepared_env(env: &[(OsString, OsString)]) -> Result<(), String> {
     for (index, (name, value)) in env.iter().enumerate() {
         let name_units = wide(name);
         let value_units = wide(value);

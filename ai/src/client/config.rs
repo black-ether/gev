@@ -602,6 +602,40 @@ fn interpret_provider_entry(entry: &ProviderFile) -> Option<Result<Provider, Aut
     }))
 }
 
+/// Complete shell exclusions from the checked provider parse and the same
+/// checked state document used to resolve the invocation. Collect names even
+/// when the source's tolerant provider parser skipped the definition.
+pub fn shell_credential_names(
+    file_names: &[String],
+    state: Option<&toml::Value>,
+    slice: &crate::aistate::AiSlice,
+    selected: &AiConfig,
+) -> Option<Vec<std::ffi::OsString>> {
+    let mut names = Vec::<std::ffi::OsString>::new();
+    let mut add = |name: &str| {
+        let name = std::ffi::OsStr::new(name.trim());
+        if !name.is_empty() && !names.iter().any(|n| crate::exec::env_names_equal(n, name)) {
+            names.push(name.to_owned());
+        }
+    };
+    add(DEFAULT_KEY_ENV);
+    add(&selected.api_key_env);
+    for name in file_names {
+        add(name);
+    }
+    for provider in &slice.providers {
+        add(&provider.api_key_env);
+    }
+    if let Some(entries) = state.and_then(|doc| doc.get("ai_providers")) {
+        for entry in entries.as_array()? {
+            if let Some(name) = entry.as_table()?.get("api_key_env") {
+                add(name.as_str()?);
+            }
+        }
+    }
+    Some(names)
+}
+
 impl AiProviders {
     /// Parse config text. The v1 flat fields, when any
     /// is present, synthesise the FIRST provider (named
@@ -620,6 +654,25 @@ impl AiProviders {
         let Ok(file) = toml::from_str::<AiFile>(text) else {
             return AiProviders::default();
         };
+        Self::from_file(file)
+    }
+
+    /// Resolve from the same typed parse that accounts for explicit env-key
+    /// names, including shadowed, rejected and incomplete definitions.
+    /// A tolerant default on parse failure cannot establish coverage.
+    pub fn from_toml_str_with_credential_names(text: &str) -> Option<(Self, Vec<String>)> {
+        let file = toml::from_str::<AiFile>(text).ok()?;
+        let names = file
+            .api_key_env
+            .iter()
+            .chain(file.providers.iter().flatten().filter_map(|p| p.api_key_env.as_ref()))
+            .cloned()
+            .collect();
+        // Move the same file through ordinary provider resolution.
+        Some((Self::from_file(file), names))
+    }
+
+    fn from_file(file: AiFile) -> AiProviders {
         let mut out = AiProviders {
             list: Vec::new(),
             preferred: file

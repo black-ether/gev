@@ -503,6 +503,15 @@ pub fn load_policy_from(path: &Path) -> Result<GevcardPolicy, PolicyError> {
 pub fn installed_store(
     ai_path: &Path,
 ) -> Result<Option<std::sync::Arc<dyn CredentialStore>>, PolicyError> {
+    Ok(installed_store_with_backend(ai_path)?.map(|(_, store)| store))
+}
+
+/// Return the concrete policy decision with the store it constructed.
+/// Hosts that audit process-wide launch effects must use this decision
+/// rather than rereading a policy that may have changed in the meantime.
+pub fn installed_store_with_backend(
+    ai_path: &Path,
+) -> Result<Option<(StorageBackend, std::sync::Arc<dyn CredentialStore>)>, PolicyError> {
     let policy = load_policy_from(ai_path)?;
     let Some(backend) = policy.effective_backend()? else {
         return Ok(None);
@@ -518,7 +527,7 @@ pub fn installed_store(
             ))
         }
     };
-    Ok(Some(store))
+    Ok(Some((backend, store)))
 }
 
 // ---------- the pointer write ----------

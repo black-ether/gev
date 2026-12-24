@@ -239,18 +239,22 @@ pub fn load_from_path(path: &Path) -> AiSlice {
 /// [`load_from_path`] remains for hosts whose
 /// contract is absence-as-truth.
 pub fn load_from_path_checked(path: &Path) -> Result<AiSlice, String> {
+    Ok(read_document_checked(path)?
+        .as_ref()
+        .map(parse_ai_value)
+        .unwrap_or_default())
+}
+
+/// The source of a checked AI slice when a host also needs to account for
+/// fields skipped by the tolerant state parser. Absent or blank is empty.
+pub fn read_document_checked(path: &Path) -> Result<Option<toml::Value>, String> {
     use std::io::ErrorKind;
     match std::fs::read_to_string(path) {
-        Ok(text) => {
-            if text.trim().is_empty() {
-                return Ok(AiSlice::default());
-            }
-            if toml::from_str::<toml::Value>(&text).is_err() {
-                return Err("the file is not valid TOML".to_string());
-            }
-            Ok(parse_ai(&text))
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(AiSlice::default()),
+        Ok(text) if text.trim().is_empty() => Ok(None),
+        Ok(text) => toml::from_str(&text)
+            .map(Some)
+            .map_err(|_| "the file is not valid TOML".to_string()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{e}")),
     }
 }

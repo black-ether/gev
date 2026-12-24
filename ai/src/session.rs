@@ -36,7 +36,6 @@
 
 mod observation;
 pub use observation::*;
-use std::ffi::OsString;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -2016,18 +2015,7 @@ impl Session {
         // Complete child environment under J-1: shell-init and
         // supervisor internals removed, deterministic additions, then
         // credential exclusions LAST.
-        let mut credential_vars = scope.credential_vars.clone();
-        if let Some(cfg) = &self.config {
-            let name = cfg.api_key_env.trim();
-            if !name.is_empty() {
-                credential_vars.push(OsString::from(name));
-            }
-        }
-        let env = exec::build_child_environment(
-            &scope.env,
-            &credential_vars,
-            exec::DETERMINISTIC_ENV_ADDITIONS,
-        );
+        let env = scope.child_environment(self.config.as_ref().map(|cfg| cfg.api_key_env.as_str()));
         let (secret_snapshot, secret_revision) = self.secrets.snapshot_with_revision();
         let request = PreparedExecRequest {
             execution_id,

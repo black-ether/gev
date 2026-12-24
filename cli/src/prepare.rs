@@ -1,13 +1,20 @@
+use std::ffi::OsString;
 use std::path::Path;
 
 use gev_ai::client::{AiConfig, AiProviders};
+use gev_ai::gevcard::{installed_store_with_backend, StorageBackend};
 use gev_ai::session::Refusal;
 
 use crate::ask::{run_turn, Turn, CLI_SYSTEM_PROMPT};
-use crate::prompt::Prompt;
+use crate::prompt::{Prompt, SecretSetup};
 use crate::setup::{
-    ensure_model, first_run, install_store, key_resolution_text, prompt_for_key, store_ref, Store,
+    ensure_model, first_run, key_resolution_text, prompt_for_key, Store,
 };
+
+// C1 checkpoint: compile the pre-bind seam in the normal CLI; exercise it
+// through tests until the owned dispatch is connected in C2.
+#[allow(dead_code)]
+pub(super) mod shell_scope;
 
 pub(super) fn env_get(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name)
@@ -191,7 +198,16 @@ pub(super) fn prepare(
     state_path: Option<&Path>,
     sel: &Selection,
 ) -> Result<(AiConfig, Option<Store>, Option<String>), i32> {
-    prepare_for_backend(prompt, ai_path, state_path, sel)
+    let prepared = prepare_for_backend(prompt, ai_path, state_path, sel)?;
+    Ok((prepared.config, prepared.store, prepared.log_dir))
+}
+
+pub(super) struct PreparedAsk {
+    pub(super) config: AiConfig,
+    pub(super) store: Option<Store>,
+    pub(super) log_dir: Option<String>,
+    secret_setup: SecretSetup,
+    keyring_touched: bool,
 }
 
 /// Embedded preparation: the invoking process resolves the
@@ -204,7 +220,7 @@ pub(super) fn prepare_for_backend(
     ai_path: &Path,
     state_path: Option<&Path>,
     sel: &Selection,
-) -> Result<(AiConfig, Option<Store>, Option<String>), i32> {
+) -> Result<PreparedAsk, i32> {
     if !ai_path.exists() {
         if !prompt.interactive() {
             eprintln!(
@@ -263,20 +279,25 @@ pub(super) fn prepare_for_backend(
     // persisted gevcard policy selects one. A
     // policy that cannot be loaded is a named
     // failure, never a silent keyless send.
-    let mut store = match install_store(ai_path) {
-        Ok(store) => store,
+    let mut installed = match installed_store_with_backend(ai_path) {
+        Ok(installed) => installed,
         Err(e) => {
             eprintln!("gev: the credential store policy could not be loaded: {e}");
             return Err(1);
         }
     };
+    let uses_keyring = |installed: &Option<(StorageBackend, Store)>| {
+        installed.as_ref().is_some_and(|(backend, _)| *backend == StorageBackend::Keyring)
+    };
+    let mut keyring_touched = uses_keyring(&installed);
 
     // The provider-driven key gate: only a genuinely
     // ABSENT stored credential prompts (the A6g
     // rule). Every other resolution class reports
     // as itself and never re-prompts.
-    let resolution =
-        gev_ai::client::resolve_key_live(&cfg, store_ref(store.as_ref()));
+    let resolution = gev_ai::client::resolve_key_live(
+        &cfg, installed.as_ref().map(|(_, store)| &**store),
+    );
     use gev_ai::client::KeyResolution;
     // Absence, in the editor's exact sense (A6g
     // follow-up 2): the store holds no such
@@ -293,7 +314,7 @@ pub(super) fn prepare_for_backend(
     let absent = resolution == KeyResolution::CredentialAbsent
         || (resolution == KeyResolution::StoreUnavailable
             && cfg.auth == gev_ai::client::AuthMethod::Stored
-            && store.is_none());
+            && installed.is_none());
     match resolution {
         KeyResolution::Key(_) | KeyResolution::NoKey => {}
         _ if absent => {
@@ -311,8 +332,8 @@ pub(super) fn prepare_for_backend(
             // store: the setup may have persisted the
             // backend pointer the first install read
             // before it existed.
-            store = match install_store(ai_path) {
-                Ok(store) => store,
+            installed = match installed_store_with_backend(ai_path) {
+                Ok(installed) => installed,
                 Err(e) => {
                     eprintln!(
                         "gev: the credential store policy could not be loaded: {e}"
@@ -320,8 +341,10 @@ pub(super) fn prepare_for_backend(
                     return Err(1);
                 }
             };
-            let again =
-                gev_ai::client::resolve_key_live(&cfg, store_ref(store.as_ref()));
+            keyring_touched |= uses_keyring(&installed);
+            let again = gev_ai::client::resolve_key_live(
+                &cfg, installed.as_ref().map(|(_, store)| &**store),
+            );
             match again {
                 KeyResolution::Key(_) | KeyResolution::NoKey => {}
                 other => {
@@ -347,6 +370,7 @@ pub(super) fn prepare_for_backend(
         }
     }
 
+    let store = installed.map(|(_, store)| store);
     if cfg.model.trim().is_empty() {
         if sel.active() {
             // An invocation override cannot save a model pick.
@@ -356,7 +380,13 @@ pub(super) fn prepare_for_backend(
         ensure_model(prompt, state_path, &mut cfg, store.as_ref())?;
     }
 
-    Ok((cfg, store, log_dir_cfg))
+    Ok(PreparedAsk {
+        config: cfg,
+        store,
+        log_dir: log_dir_cfg,
+        secret_setup: prompt.secret_setup(),
+        keyring_touched,
+    })
 }
 
 /// The plain-words name of a freshness change
@@ -432,10 +462,37 @@ pub(super) fn verify_fresh_before_dispatch(
     state_path: Option<&Path>,
     installed: &AiConfig,
     sel: &Selection,
+    scope: Option<&gev_ai::exec::ExecScope>,
 ) -> Result<(), i32> {
-    let slice = match state_path {
-        Some(path) => match gev_ai::aistate::load_from_path_checked(path) {
-            Ok(slice) => slice,
+    let names = fresh_dispatch_snapshot(ai_path, state_path, installed, sel, scope.is_some())?;
+    if let Some(scope) = scope {
+        use gev_ai::exec::env_names_equal;
+        if !names.is_ok_and(|names| {
+            names.len() == scope.credential_vars.len()
+                && names.iter().all(|name| scope.credential_vars.iter().any(|n| env_names_equal(name, n)))
+        }) {
+            eprintln!(
+                "gev: shell credential exclusions changed or could not be verified; +                 nothing was sent. Run gev again under the current configuration."
+            );
+            return Err(1);
+        }
+    }
+    Ok(())
+}
+
+/// The ordinary comparison and the optional exclusion coverage read the same
+/// provider text and state document. Ordinary dispatch still tolerates the
+/// provider reader's default and checks state and selection as before.
+fn fresh_dispatch_snapshot(
+    ai_path: &Path,
+    state_path: Option<&Path>,
+    installed: &AiConfig,
+    sel: &Selection,
+    check_names: bool,
+) -> Result<Result<Vec<OsString>, &'static str>, i32> {
+    let state = match state_path {
+        Some(path) => match gev_ai::aistate::read_document_checked(path) {
+            Ok(state) => state,
             Err(reason) => {
                 eprintln!(
                     "gev: the AI state file at {} could not be read reliably \
@@ -447,7 +504,18 @@ pub(super) fn verify_fresh_before_dispatch(
                 return Err(1);
             }
         },
-        None => gev_ai::aistate::AiSlice::default(),
+        None => None,
+    };
+    let slice = state.as_ref().map(gev_ai::aistate::parse_ai_value).unwrap_or_default();
+    let (providers, file_names) = if check_names {
+        std::fs::read_to_string(ai_path).ok()
+            .and_then(|text| AiProviders::from_toml_str_with_credential_names(&text))
+            .map_or_else(
+                || (AiProviders::default(), None),
+                |(providers, names)| (providers, Some(names)),
+            )
+    } else {
+        (AiProviders::load_from(ai_path), None)
     };
     // The fresh resolution re-applies the
     // invocation's own selection (A8f): the gate
@@ -460,7 +528,7 @@ pub(super) fn verify_fresh_before_dispatch(
         .parent()
         .map(|d| d.join("profiles"))
         .unwrap_or_default();
-    let fresh = match resolve_selection(&AiProviders::load_from(ai_path), &slice, sel, &profiles_dir) {
+    let fresh = match resolve_selection(&providers, &slice, sel, &profiles_dir) {
         Ok(cfg) => cfg,
         Err(e) => {
             // E1 (§11.4): name the ACTUAL failure. The
@@ -487,7 +555,16 @@ pub(super) fn verify_fresh_before_dispatch(
         );
         return Err(1);
     }
-    Ok(())
+    if !check_names {
+        return Ok(Ok(Vec::new()));
+    }
+    let names = file_names
+        .ok_or("provider definitions could not be checked")
+        .and_then(|names| {
+            gev_ai::client::shell_credential_names(&names, state.as_ref(), &slice, &fresh)
+                .ok_or("state provider definitions could not be checked")
+        });
+    Ok(names)
 }
 
 /// The dispatch boundary after `prepare`: the
@@ -504,7 +581,7 @@ pub(super) fn dispatch_after_prepare(
     state_path: Option<&Path>,
     sel: &Selection,
 ) -> Result<String, i32> {
-    verify_fresh_before_dispatch(ai_path, state_path, cfg, sel)?;
+    verify_fresh_before_dispatch(ai_path, state_path, cfg, sel, None)?;
     let announce = format!("gev: asking {} ({})…", cfg.provider_name, cfg.model);
     run_turn(
         turn,
@@ -515,6 +592,6 @@ pub(super) fn dispatch_after_prepare(
         &announce,
         CLI_SYSTEM_PROMPT,
         gev_ai::context::HostPromptKind::Cli,
-        || verify_fresh_before_dispatch(ai_path, state_path, cfg, sel),
+        || verify_fresh_before_dispatch(ai_path, state_path, cfg, sel, None),
     )
 }

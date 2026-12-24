@@ -455,7 +455,7 @@ pub(super) fn dispatch_command_after_prepare(
     dialect: ShellDialect,
     basis: ShellBasis,
 ) -> Result<String, i32> {
-    verify_fresh_before_dispatch(ai_path, state_path, cfg, sel)?;
+    verify_fresh_before_dispatch(ai_path, state_path, cfg, sel, None)?;
     let announce = match basis {
         ShellBasis::Fallback => {
             format!("gev: generating command ({}, fallback)…", dialect.prompt_name())
@@ -475,6 +475,6 @@ pub(super) fn dispatch_command_after_prepare(
         &announce,
         &command_system_prompt(dialect, basis),
         gev_ai::context::HostPromptKind::CliCommand,
-        || verify_fresh_before_dispatch(ai_path, state_path, cfg, sel),
+        || verify_fresh_before_dispatch(ai_path, state_path, cfg, sel, None),
     )
 }
