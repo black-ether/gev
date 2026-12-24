@@ -4485,6 +4485,9 @@ fn pinned_cwd_is_rechecked_and_refusal_details_never_echo_the_path() {
     }
 }
 
+#[path = "support/d2_replay.rs"]
+mod d2_replay;
+
 #[test]
 fn d2_mixed_turn_links_only_the_inserted_message() {
     use gev_ai::ailog::{bootstrap_embedded_logger, RecordingStatus};
@@ -4503,6 +4506,7 @@ fn d2_mixed_turn_links_only_the_inserted_message() {
         mock.script_result_with(ExecOutcome::Exited(7), OutputExcerpt::empty(), CleanupStatus::Complete, 0);
     }
     let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(mock));
+    #[cfg(windows)]
     let base = tmp.0.join("logs");
     #[cfg(unix)]
     let base = tmp.0.canonicalize().unwrap().join("logs");
@@ -4514,9 +4518,14 @@ fn d2_mixed_turn_links_only_the_inserted_message() {
         session.reserve_turn_id();
         session.abandon_turn_reservation();
     }
+    let release=gate_worker(&mut session);
     assert_eq!(send(&mut session, &cfg, "q"), SendOutcome::Dispatched);
+    drive_until(&mut session,&fixture_doc(),|batch|batch.iter().filter(|o|matches!(o,Outcome::AnswerCompleted{disposition:AnswerDisposition::DiscardedShell,..})).count()==2);
+    d2_replay::check_live(&logger);
+    release.send(()).unwrap();
     wait_turn_end(&mut session, &fixture_doc());
     assert_eq!(close.close(Instant::now()+Duration::from_secs(1)), RecordingStatus::Complete);
+    d2_replay::check(&logger);
     let rows = events(&logger);
     assert_eq!(events_of(&rows,"turn_start")[0]["effective"]["capabilities"]["shell"],true);
     let requests = events_of(&rows, "request_start");

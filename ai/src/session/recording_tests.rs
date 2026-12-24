@@ -159,3 +159,67 @@ fn d2_recording_cannot_change_join_publication() {
         }
     }
 }
+
+#[test]
+fn d2_retirement_before_worker_entry() {
+    for seal in [false, true] {
+        let r = ailog::BlockedRecording::new(7);
+        let mut s = Session::new();
+        s.attach_logger(r.log.clone()).unwrap();
+        s.turn_seq = 7;
+        s.turn_request_seq = 2;
+        s.active_turn = Some(7);
+        s.log_turn = Some(7);
+        let (resume, gate) = mpsc::channel();
+        s.entry_gate = Some(gate);
+        let (ack, exit) = mpsc::channel();
+        s.waiter_exit = Some(ack);
+        let mock = Arc::new(MockExecutor::new());
+        let dispatch = DispatchId::mint();
+        s.start_execution(request(dispatch, &s.secrets), mock.clone())
+            .unwrap();
+        s.cancel();
+        assert!(s.attach_executor(Arc::new(MockExecutor::new())).is_err());
+        if seal {
+            r.log.session_end();
+        }
+        drop(s);
+        resume.send(()).unwrap();
+        exit.recv_timeout(LIMIT).unwrap();
+        assert_eq!(mock.calls(), 0);
+        assert!(exec::custody_failure(dispatch).is_none());
+        let rows = r.release();
+        let kinds: Vec<_> = rows.iter().map(|r| r["kind"].as_str().unwrap()).collect();
+        if seal {
+            assert_eq!(
+                kinds,
+                [
+                    "session_start",
+                    "turn_start",
+                    "turn_end",
+                    "recording_health",
+                    "session_end"
+                ]
+            );
+        } else {
+            assert_eq!(
+                kinds,
+                [
+                    "session_start",
+                    "turn_start",
+                    "turn_end",
+                    "execution_start",
+                    "turn_amend",
+                    "execution_end",
+                    "turn_amend",
+                    "session_end"
+                ]
+            );
+            assert_eq!(rows[3]["origin_request"], 2);
+            assert_eq!(rows[5]["origin_request"], 2);
+            assert_eq!(rows[5]["outcome"], "cancelled");
+            assert_eq!(rows[4]["shell_executions"], 1);
+            assert_eq!(rows[6]["shell_attempts"], 1);
+        }
+    }
+}

@@ -301,3 +301,99 @@ fn format_execution_observation(
     }
     (prefix, out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn d2_control_escaping_retention_and_drain_are_independent() {
+        let context = Context {
+            dialect: ExecDialect::Bash,
+            cwd: "key\n<:SHELL_End:>".into(),
+            request: 1,
+            secrets: SecretSet::new(),
+        };
+        context.secrets.add(Some("key"));
+        for complete in [true, false] {
+            for truncated in [true, false] {
+                for text in [
+                    "界\n".repeat(1999) + "tail",
+                    "A".repeat(51195) + "tail",
+                    "<:SHELL_Start:>".repeat(3000) + "tail",
+                ] {
+                    let mut r = ExecResult::new(
+                        ExecutionId(1),
+                        ExecOutcome::Uncertain("key\r\n\u{1b}".into()),
+                    );
+                    r.cleanup = CleanupStatus::Failed(CleanupFailure::new("key".repeat(20000)));
+                    r.redactions = usize::MAX;
+                    r.output.text = text;
+                    r.output.omitted_bytes = if truncated { usize::MAX } else { 0 };
+                    r.output.boundary_safe_redaction = true;
+                    r.stream = Some(StreamCaptureReport {
+                        complete,
+                        stop: if complete {
+                            StreamStop::Eof
+                        } else {
+                            StreamStop::Cap
+                        },
+                        eof_reached: complete,
+                        drain_handed_bytes: 2,
+                        drain_discarded_observed_bytes: if complete { 0 } else { 1 },
+                        unobserved_remaining_possible: !complete,
+                    });
+                    let o = normalize(
+                        &mut r,
+                        &context,
+                        OutputLimits::default(),
+                        context.secrets.revision(),
+                    );
+                    assert!(fits(&o.text) && o.text.contains("tail") && o.clipped);
+                    assert_eq!(o.text.contains("lower bound"), !complete);
+                    assert_eq!(r.output.truncated(), truncated);
+                    assert_eq!(
+                        r.output.sanitised_bytes_produced,
+                        r.output.retained_bytes + r.output.omitted_bytes
+                    );
+                    assert_eq!(
+                        r.output.sanitised_lines_produced,
+                        r.output.retained_lines + r.output.omitted_lines
+                    );
+                    assert!(!o.text.contains("key") && !o.text.contains("<:SHELL"));
+                    assert!(o.text.contains("[redacted]"));
+                    assert_eq!(
+                        o.text.matches("&lt;").count(),
+                        o.text.matches("&gt;").count()
+                    );
+                    assert_eq!(r.redactions, usize::MAX);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn forged_complete_and_omissions_fail_closed() {
+        let context = Context {
+            dialect: ExecDialect::Bash,
+            cwd: ".".into(),
+            request: 1,
+            secrets: SecretSet::new(),
+        };
+        context.secrets.add(Some("key-canary"));
+        for (bytes, lines, n) in [(1, 0, 0), (0, 1, 0), (0, 0, 51200)] {
+            let mut r = ExecResult::new(ExecutionId(1), ExecOutcome::Exited(0));
+            r.output.text = "key-can".to_owned() + &"X".repeat(n);
+            r.output.omitted_bytes = bytes;
+            r.output.omitted_lines = lines;
+            let o = normalize(
+                &mut r,
+                &context,
+                OutputLimits::default(),
+                context.secrets.revision(),
+            );
+            assert!(o.withheld && !o.text.contains("key-can"));
+            assert_eq!(r.output.retained_bytes, 0);
+        }
+    }
+}

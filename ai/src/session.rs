@@ -788,6 +788,8 @@ pub struct Session {
     /// The live execution owned by Session (A9).
     #[cfg(test)]
     waiter_exit: Option<mpsc::Sender<()>>,
+    #[cfg(test)]
+    entry_gate: Option<Receiver<()>>,
     exec_handle: Option<LiveWorker>,
     hold_key: Option<(RequestOrigin, ExecutionId, DispatchId)>,
     terminal: Option<exec::RetirementSummary>,
@@ -897,6 +899,8 @@ impl Session {
             return_gate: None,
             #[cfg(test)]
             waiter_exit: None,
+            #[cfg(test)]
+            entry_gate: None,
             exec_handle: None,
             hold_key: None,
             terminal: None,
@@ -2128,7 +2132,13 @@ impl Session {
             registration(true);
             return Err(SPAWN_FAILURE);
         }
+        #[cfg(test)]
+        let entry_gate = self.entry_gate.take();
         let run = move || {
+            #[cfg(test)]
+            if let Some(gate) = entry_gate {
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
             // Committed execution dispatch: written at worker start,
             // before the executor is called; process_started is false.
             exec::write_execution_start(
