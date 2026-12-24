@@ -3007,6 +3007,13 @@ impl Session {
     // history) that the production paths reach only
     // through a live dispatch.
 
+    #[cfg(test)]
+    pub(crate) fn stage_logged_request(&mut self, turn: u64, request: u64) {
+        self.log_turn = Some(turn);
+        self.log_req_seq = request;
+        self.cur_answer = "partial".into();
+    }
+
     /// Install an in-flight request's channel pair
     /// without dispatching (test seam: the suite
     /// simulates a streaming or vanished worker with a

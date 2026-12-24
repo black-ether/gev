@@ -1321,19 +1321,11 @@ impl AiLogger {
         base_url: &str,
     ) {
         if let Storage::Embedded(p) = &self.storage {
-            // Legacy byte-only calls lack the borrowed wire tree. Only accept
-            // small canonical bodies (also rejects duplicate keys).
-            let parsed = (body.len() <= 1024)
-                .then(|| serde_json::from_slice::<serde_json::Value>(body).ok())
-                .flatten()
-                .filter(|v| {
-                    v.is_object() && serde_json::to_vec(v).is_ok_and(|bytes| bytes == body)
-                });
             return p.request(
                 turn_id,
                 request_id,
                 body,
-                parsed.as_ref(),
+                None,
                 provider,
                 model,
                 base_url,

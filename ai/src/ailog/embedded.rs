@@ -30,6 +30,25 @@ fn launch<T: Send + 'static, S>(
     open: impl FnOnce() -> Option<(PathBuf, S)> + Send + 'static,
     drain: impl FnOnce(S, Receiver<T>) -> bool + Send + 'static,
 ) -> Option<Pipe<T>> {
+    launch_with(
+        busy,
+        budget,
+        open,
+        drain,
+        |builder, run| builder.spawn(run).map(drop),
+        Instant::elapsed,
+    )
+}
+
+// Separate the two fallible edges for deterministic bootstrap tests.
+fn launch_with<T: Send + 'static, S>(
+    busy: &'static AtomicBool,
+    budget: Duration,
+    open: impl FnOnce() -> Option<(PathBuf, S)> + Send + 'static,
+    drain: impl FnOnce(S, Receiver<T>) -> bool + Send + 'static,
+    spawn: impl FnOnce(std::thread::Builder, Box<dyn FnOnce() + Send>) -> io::Result<()>,
+    elapsed: impl FnOnce(&Instant) -> Duration,
+) -> Option<Pipe<T>> {
     busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .ok()?;
     let permit = Permit(busy);
@@ -42,10 +61,12 @@ fn launch<T: Send + 'static, S>(
     let decision = Arc::new(AtomicU8::new(PENDING));
     let late = decision.clone();
     let before = Instant::now();
-    let worker = std::thread::Builder::new()
+    let builder = std::thread::Builder::new()
         .name("ailog".into())
-        .stack_size(1024 * 1024)
-        .spawn(move || {
+        .stack_size(1024 * 1024);
+    spawn(
+        builder,
+        Box::new(move || {
             let Some((dir, storage)) = open() else { return };
             if late.load(Ordering::Acquire) == ABANDONED || ready.send(dir).is_err() {
                 return;
@@ -53,11 +74,11 @@ fn launch<T: Send + 'static, S>(
             let ok = drain(storage, rx);
             drop(permit);
             let _ = finish.send(ok);
-        })
-        .ok()?;
-    drop(worker);
+        }),
+    )
+    .ok()?;
     let dir = start.recv_timeout(budget.saturating_sub(before.elapsed()));
-    let result = if dir.is_ok() && before.elapsed() < budget {
+    let result = if dir.is_ok() && elapsed(&before) < budget {
         ACCEPTED
     } else {
         ABANDONED
@@ -241,7 +262,18 @@ impl Write for Counter {
 }
 
 trait Destination {
-    fn payload(&mut self, name: &str, data: &[u8]) -> io::Result<()>;
+    type Sidecar: Write;
+    fn create_sidecar(&mut self, name: &str) -> io::Result<Self::Sidecar>;
+    fn close_sidecar(&mut self, file: Self::Sidecar) -> io::Result<()>;
+    fn payload(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
+        let mut file = self.create_sidecar(name)?;
+        file.write_all(data)?;
+        file.flush()?;
+        self.close_sidecar(file)
+    }
+    fn finish(self) -> io::Result<()>
+    where
+        Self: Sized;
     fn events(&mut self) -> &mut dyn Write;
 }
 
@@ -271,6 +303,10 @@ fn drain(mut storage: impl Destination, rx: Receiver<Unit>, errors: &AtomicU64) 
             errors.fetch_add(1, Ordering::Relaxed);
             return false;
         }
+    }
+    if storage.finish().is_err() {
+        errors.fetch_add(1, Ordering::Relaxed);
+        return false;
     }
     true
 }
@@ -377,11 +413,15 @@ impl Files {
 }
 
 impl Destination for Files {
-    fn payload(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
-        let mut file = self.native.create(&self.payloads, name, false)?;
-        file.write_all(data)?;
-        file.flush()?;
+    type Sidecar = File;
+    fn create_sidecar(&mut self, name: &str) -> io::Result<File> {
+        self.native.create(&self.payloads, name, false)
+    }
+    fn close_sidecar(&mut self, file: File) -> io::Result<()> {
         native::close(file)
+    }
+    fn finish(self) -> io::Result<()> {
+        native::close(self.events)
     }
     fn events(&mut self) -> &mut dyn Write {
         &mut self.events
@@ -523,7 +563,7 @@ impl Producer {
         url: &str,
     ) {
         let name = format!("t{t}-r{r}-request.json");
-        let payload = body.map_or(Payload::Missing, |v| Payload::Request(v, wire));
+        let payload = body.map_or(Payload::Wire(wire), |v| Payload::Request(v, wire));
         self.submit(
             "request_start",
             Ordinary,

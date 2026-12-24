@@ -282,7 +282,7 @@ pub(super) enum Payload<'a> {
     Request(&'a Value, &'a [u8]),
     Text(&'a str),
     Response(&'a str, &'a str, Option<&'a str>, bool),
-    Missing,
+    Wire(&'a [u8]),
 }
 
 impl Payload<'_> {
@@ -303,7 +303,25 @@ impl Payload<'_> {
                 e.field("partial", partial)?;
                 e.raw(b"}")
             }
-            Self::Missing => Err(BAD.into()),
+            // Byte-only compatibility API. Limit both bytes and container
+            // fanout before parsing, inside the two-encoder admission limit.
+            // Noncanonical input (including duplicate keys) is omitted.
+            Self::Wire(wire) => {
+                if wire.len() > 1024
+                    || wire
+                        .iter()
+                        .filter(|b| matches!(b, b'{' | b'[' | b','))
+                        .count()
+                        > 32
+                {
+                    return Err(BAD.into());
+                }
+                let value: Value = serde_json::from_slice(wire)?;
+                if !value.is_object() || serde_json::to_vec(&value)? != *wire {
+                    return Err(BAD.into());
+                }
+                e.json(&value, 0)
+            }
         }
     }
 }
@@ -345,7 +363,7 @@ impl Event<'_> {
             if body.project(&mut e).is_ok() {
                 let hits = e.hits;
                 let len = match body {
-                    Payload::Request(_, wire) if hits == 0 => wire.len(),
+                    Payload::Request(_, wire) | Payload::Wire(wire) if hits == 0 => wire.len(),
                     _ => n.0,
                 };
                 payload = Some((*name, body, len, hits));
@@ -373,7 +391,9 @@ impl Event<'_> {
                     u.write_all(name.as_bytes()).ok()?;
                     u.name = name.len();
                     match body {
-                        Payload::Request(_, wire) if changes == 0 => u.write_all(wire).ok()?,
+                        Payload::Request(_, wire) | Payload::Wire(wire) if changes == 0 => {
+                            u.write_all(wire).ok()?
+                        }
                         _ => body.project(&mut Encoder::new(&mut u, snapshot)).ok()?,
                     }
                     u.payload = u.data.len();
@@ -383,7 +403,7 @@ impl Event<'_> {
                     if changes > 0 {
                         u.write_all(b",\"redacted\":true").ok()?
                     }
-                    if let Payload::Request(_, wire) = body {
+                    if let Payload::Request(_, wire) | Payload::Wire(wire) = body {
                         let digest = sha256_hex(&u.data[u.name..u.payload]);
                         write!(u, ",\"sha256\":\"{digest}\"").ok()?;
                         if changes > 0 {

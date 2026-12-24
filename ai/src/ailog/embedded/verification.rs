@@ -128,3 +128,236 @@ fn stored_bytes_and_late_totals_in_both_capability_modes() {
         assert!(!BUSY.load(Ordering::Acquire));
     }
 }
+
+#[path = "fault_tests.rs"]
+mod fault_tests;
+
+fn producer(log: &AiLogger) -> &Producer {
+    let Storage::Embedded(p) = &log.storage else {
+        panic!()
+    };
+    p
+}
+fn empty(l: &Credits) {
+    let l = l.lock().unwrap();
+    for u in [l.regular, l.ordinary, l.footer] {
+        assert_eq!((u.bytes, u.slots), (0, 0))
+    }
+}
+
+#[test]
+fn readiness_edges_release_the_single_permit() {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    let open = || Some(("logical".into(), ()));
+    let drain = |(), rx: Receiver<()>| rx.recv().is_err();
+    assert!(launch_with(
+        &BUSY,
+        WAIT,
+        open,
+        drain,
+        |_, _| Err(DENIED.into()),
+        Instant::elapsed
+    )
+    .is_none());
+    assert!(!BUSY.load(Ordering::Acquire));
+    let (entered, started) = mpsc::sync_channel(1);
+    let (release, resume) = mpsc::sync_channel(1);
+    let (done, exit) = mpsc::sync_channel(1);
+    assert!(launch_with(
+        &BUSY,
+        Duration::ZERO,
+        move || {
+            entered.send(()).unwrap();
+            resume.recv_timeout(WAIT).unwrap();
+            open()
+        },
+        drain,
+        |b, f| b
+            .spawn(move || {
+                f();
+                done.send(()).unwrap()
+            })
+            .map(drop),
+        Instant::elapsed
+    )
+    .is_none());
+    started.recv_timeout(WAIT).unwrap();
+    assert!(BUSY.load(Ordering::Acquire));
+    release.send(()).unwrap();
+    exit.recv_timeout(WAIT).unwrap();
+    assert!(!BUSY.load(Ordering::Acquire));
+    // Ready has arrived, but acceptance just crossed the cutoff.
+    let (done, exit) = mpsc::sync_channel(1);
+    assert!(launch_with(
+        &BUSY,
+        WAIT,
+        open,
+        drain,
+        |b, f| b
+            .spawn(move || {
+                f();
+                done.send(()).unwrap()
+            })
+            .map(drop),
+        |_| WAIT
+    )
+    .is_none());
+    exit.recv_timeout(WAIT).unwrap();
+    assert!(!BUSY.load(Ordering::Acquire));
+    let tmp = crate::temp::TestDir::new("failed-open");
+    let base = root(&tmp).join("file");
+    std::fs::write(&base, []).unwrap();
+    let called = AtomicBool::new(false);
+    for id in ["../bad", "0123456789abcdef"] {
+        assert!(state::bootstrap(&base, id, &BUSY, WAIT, || {
+            called.store(true, Ordering::Release);
+            None
+        })
+        .is_none());
+    }
+    assert!(!called.load(Ordering::Acquire));
+}
+
+fn queued() -> (Arc<AiLogger>, RecordingClose, Receiver<Unit>) {
+    let (sender, rx) = mpsc::sync_channel(SLOTS);
+    let (_, done) = mpsc::sync_channel(1);
+    let pipe = Pipe {
+        sender,
+        dir: PathBuf::new(),
+        done,
+    };
+    let (log, close) = state::attach(&new_session_id(), pipe, Arc::default(), || {
+        Some((vec![Some("key-canary-123".into())], json!({})))
+    })
+    .unwrap();
+    (log, close, rx)
+}
+#[test]
+fn concurrent_encoders_stale_revision_and_seal() {
+    for seal in [false, true] {
+        let (log, close, rx) = queued();
+        let ledger = producer(&log).ledger.clone();
+        let (ready, wait) = mpsc::sync_channel(2);
+        let mut threads = vec![];
+        let mut releases = vec![];
+        for _ in 0..2 {
+            let log = log.clone();
+            let (release, resume) = mpsc::sync_channel(1);
+            releases.push(release);
+            let ready = ready.clone();
+            threads.push(std::thread::spawn(move || {
+                let escaped = "\u{0001}".repeat(128 * 1024);
+                let second = AtomicBool::new(false);
+                producer(&log).submit("metadata_update", Ordinary, Action::Plain, None, |e, _| {
+                    e.text("title", "late-secret")?;
+                    e.text("detail", &escaped)?;
+                    if second.swap(true, Ordering::Relaxed) {
+                        ready.send(()).unwrap();
+                        resume.recv_timeout(WAIT).unwrap();
+                    }
+                    Ok(())
+                })
+            }));
+        }
+        for _ in 0..2 {
+            wait.recv_timeout(WAIT).unwrap()
+        }
+        let peak = ledger.lock().unwrap().ordinary;
+        assert_eq!(peak.slots, 2);
+        assert!((1536 * 1024..1538 * 1024).contains(&peak.bytes));
+        log.metadata_update(Some("third encoder"));
+        if seal {
+            log.session_end()
+        } else {
+            log.add_secret(Some("late-secret"))
+        }
+        for r in releases {
+            r.send(()).unwrap()
+        }
+        for t in threads {
+            assert!(t.join().unwrap())
+        }
+        drop(close);
+        let rows: Vec<_> = rx
+            .into_iter()
+            .map(|u| events(&u.data).pop().unwrap())
+            .collect();
+        assert_eq!(rows.len(), if seal { 3 } else { 2 });
+        if seal {
+            assert_eq!(rows[1]["unfinished"], true)
+        }
+        assert_eq!(rows.last().unwrap()["kind"], "session_end");
+        assert!(log.log_errors() >= if seal { 2 } else { 3 });
+        empty(&ledger);
+    }
+}
+#[test]
+fn bounded_projection_omission_and_failed_start_claims() {
+    let (log, close, rx) = queued();
+    let l = producer(&log).ledger.clone();
+    log.turn_start(1, "question", &target(), Value::Null);
+    log.add_secret(Some("~"));
+    let large = "~".repeat(400_000);
+    log.retrieval(1, 1, 1, "find", "a", None, &large, 1, 2);
+    let cfg = AiConfig::default();
+    let body = build_request_body(&cfg, &[ChatMessage::user("a".repeat(3 * MIB))]);
+    log.typed_request(1, 1, &serde_json::to_vec(&body).unwrap(), &body, &cfg);
+    let mut answer = end(1);
+    answer.usage = Some(json!({"prompt_tokens":5,"detail":"a".repeat(4*MIB+1)}));
+    assert!(log.request_end(answer));
+    log.request_start(1, 2, b"{invalid", "p", "m", "url");
+    assert!(log.request_end(end(2)));
+    // Denied start still has one logical terminal claim and no orphan.
+    let busy = 3 * MIB - l.lock().unwrap().ordinary.bytes;
+    let held = Unit::new(&l, Ordinary, busy).unwrap();
+    log.request_start(1, 3, b"{}", "p", "m", "url");
+    drop(held);
+    assert!(log.request_end(end(3)));
+    assert!(!log.request_end(end(3)));
+    log.turn_end(1, "completed");
+    drop(close);
+    let rows: Vec<_> = rx
+        .into_iter()
+        .map(|u| {
+            assert_eq!(u.data.capacity(), u._charge.bytes);
+            assert!(!std::str::from_utf8(&u.data)
+                .unwrap()
+                .contains("key-canary-123"));
+            events(&u.data[u.payload..u.failure]).pop().unwrap()
+        })
+        .collect();
+    for i in [2, 3, 5] {
+        assert_eq!(rows[i].get("payload"), Some(&Value::Null));
+        assert!(rows[i].get("sha256").is_none());
+        assert_eq!(rows[i]["payload_omitted"], "unavailable");
+    }
+    assert_eq!(rows[4]["details_omitted"], true);
+    assert_eq!(rows[7]["requests"], 3);
+    assert_eq!(rows[8]["usage"]["input_tokens"], 19);
+    assert_eq!(rows.len(), 9);
+    assert!(log.log_errors() >= 6);
+    empty(&l)
+}
+#[test]
+fn disconnected_receiver_and_abandoned_construction_return_credit() {
+    let (log, close, rx) = queued();
+    let l = producer(&log).ledger.clone();
+    drop(rx);
+    log.metadata_update(Some("not appended"));
+    assert_eq!(log.log_errors(), 1);
+    drop(close);
+    empty(&l);
+    let (log, close, rx) = queued();
+    let l = producer(&log).ledger.clone();
+    let writing = AtomicBool::new(false);
+    assert!(
+        !producer(&log).submit("metadata_update", Ordinary, Action::Plain, None, |e, _| {
+            assert!(!writing.swap(true, Ordering::Relaxed), "encoder failure");
+            e.text("title", "x")
+        })
+    );
+    assert_eq!(l.lock().unwrap().ordinary.slots, 0);
+    drop(close);
+    drop(rx);
+    empty(&l)
+}

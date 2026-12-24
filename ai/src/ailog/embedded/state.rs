@@ -169,7 +169,7 @@ struct State {
 pub(in crate::ailog) struct Producer {
     state: Mutex<State>,
     pub(in crate::ailog) errors: Arc<AtomicU64>,
-    ledger: Credits,
+    pub(super) ledger: Credits,
     secrets: SecretSet,
     id: String,
 }

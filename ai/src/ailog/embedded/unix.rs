@@ -34,7 +34,9 @@ fn verify(file: &File, fresh: bool, dir: bool) -> io::Result<()> {
             return Err(DENIED.into());
         }
         #[cfg(target_os = "macos")]
-        if fs.f_flags & libc::MNT_LOCAL == 0 || fs.f_flags & libc::MNT_IGNORE_OWNERSHIP != 0 {
+        if fs.f_flags as libc::c_int & libc::MNT_LOCAL == 0
+            || fs.f_flags as libc::c_int & libc::MNT_IGNORE_OWNERSHIP != 0
+        {
             return Err(DENIED.into());
         }
     }

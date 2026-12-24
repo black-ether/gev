@@ -51,3 +51,5 @@ usage out, let's pause for a moment.
 ```
 you can continue and finish the task now
 ```
+
+Windows gev-ai lib embedded passed 14, including the gated operation matrix, stalled writer child, real ACL, junction, hard link and concurrent reader tests. The byte-only compatibility parser now runs inside encoder admission and rejects excess containers. Windows and Linux broad verification follows from this checkpoint.
