@@ -56,3 +56,75 @@ Windows affected filters passed lib 85, ai_session 1 and se1_shell 42. Windows a
 Borrowed embedded command and paths. Checked JSON-escaped secrets and fixed tags. Windows filters passed lib 86, ai_session 1, se1_shell 42. The 8 MiB plus 32 KiB stream measured 105,975 bytes of retained buffer capacity including 9 bytes of redactor carry, versus 104,439 estimated. Linux at 2a9bf82 passed the replay filters.
 
 Windows se3_embedded health test passed for poll and transfer with both custody outcomes, across off, healthy, full, disconnected and all four fault stages. Windows targeted lib 86, ai_session 1 and se1_shell 43 passed with a missing first round. CLI changes are test fixtures only.
+
+## Follow-up
+```
+Only 5% of my usage allowance remains.
+
+Prioritize completing the current D2 verification and preserving the implementation.
+
+- Finish the affected tests and required native regression suites already underway.
+- Fix confirmed D2 regressions only.
+- Avoid redundant test runs, exploratory investigations and unrelated improvements.
+- Preserve all existing acceptance criteria. Do not weaken assertions or claim unrun tests passed.
+- Prioritize committing and pushing the current implementation before usage exhaustion.
+- If verification cannot finish, record the exact completed tests, pending tests, known failures and continuation commands in the existing Flowork task record.
+
+Do not begin D3 or dispatch full CI. Leave a recoverable checkpoint rather than risk losing completed work.
+```
+
+## Verification
+
+Pushed implementation `712e9169b66b670b7ff1914542bbb6639fe44c77` to origin/feat/se3-d-recording. The intermediate formatting checkpoint adc67f7 duplicated a module declaration and failed Windows compilation. Its Linux invocation stopped before Cargo on log redirection. Both were corrected before restarting on 712e916.
+
+On 712e916, Windows MSVC and Debian WSL ext4 passed the affected tests first. Windows used a controlled toolchain environment with Git Bash and pwsh and a clean task target. WSL used a detached worktree and the native target, leaving unrelated edits in the primary checkout alone.
+
+```
+cargo test --manifest-path ai/Cargo.toml --locked --lib --test se1_shell --test ai_session --no-fail-fast -- ailog:: exec::collector:: exec::worker_custody:: exec::terminal:: session:: d2_ se1_ a8g_ logical_rounds
+cargo test --locked --manifest-path cli/Cargo.toml --test se3_embedded d2_
+```
+
+Pass / filtered by target (Windows, Linux) were ai lib 86/598 and 86/415, ai_session 1/15 on both, se1_shell 43/11 and 43/9, CLI se3_embedded 1/12 on both. These filters apply only to targeted testing.
+
+Windows locked CLI release build without test-support grew from 9,639,424 to 9,691,648 bytes (+52,224, +0.54%). Launcher detector passed with 25 reviewed and 37 path-based test-only sites and rejected an isolated positive control.
+
+### Native regression checkpoint
+Both AI suites and Windows CLI passed. Linux CLI, both TUI suites and production checks are pending. Continue any unfinished suite on 712e916 with the following commands, replacing PACKAGE with ai, cli or tui. The Linux worktree is ~/src/gev-se3d2-1224 with CARGO_TARGET_DIR=~/src/gev/target. The Windows harness and per-package logs are under ../scratch/gev/se3-d2-evidence while runs are active.
+
+```
+cargo test --locked --manifest-path PACKAGE/Cargo.toml --all-targets --no-fail-fast
+cargo check --locked --manifest-path cli/Cargo.toml --bins
+```
+
+| Package | Target | Windows | Linux ext4 |
+|---|---|---:|---:|
+| ai | lib | 684 | 501 |
+| ai | ai_client | 11 | 12 |
+| ai | ai_host_proof | 5 | 5 |
+| ai | ai_real_provider | 2 | 2 |
+| ai | ai_session | 16 | 16 |
+| ai | ai_stored | 3 | 3 |
+| ai | c1_downgrade_gate | 1 | 1 |
+| ai | se1_collector_memory | 1 | 1 |
+| ai | se1_collector_perf | 0 + 1 ignored | 0 + 1 ignored |
+| ai | se1_shell | 54 | 52 |
+| ai | se2a1_unix | 0 | 17 |
+| ai | se2a1_unix_probes | 0 | 5 |
+| ai | se2a1_unix_reclamation | 0 | 5 |
+| ai | se2a2_unix | 0 | 18 |
+| ai | se2a3_unix | 0 | 51 |
+| ai | se2b3_windows | 4 | 0 |
+| ai | se2h2_unix | 0 | 7 |
+| ai | se2h3a_macos_probes | 0 | 0 |
+| ai | se2h3b_linux | 0 | 11 |
+| ai | se2h3b_macos | 0 | 0 |
+| ai | se3_a_admission | 4 | 3 |
+| cli | main | 177 + 2 ignored | pending |
+| cli | cli_ask | 14 | pending |
+| cli | cli_command | 11 | pending |
+| cli | cli_delegate | 26 | pending |
+| cli | cli_model | 4 | pending |
+| cli | cli_pipes | 49 | pending |
+| cli | cli_recovery | 1 | pending |
+| cli | cli_setup | 3 | pending |
+| cli | se3_embedded | 13 | pending |
