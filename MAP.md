@@ -127,8 +127,8 @@ src/detect.rs    language detection (+ rules.rs, lines.rs)
 - **Shell execution is a replaceable executor owned by `gev-ai`.**
   `gev-ai` owns `ShellExecutor` and the shared custody model;
   Session may hold at most one `ShellExecutor`, and platform
-  backends sit behind that boundary. Hosts attach an executor
-  explicitly; no production host attaches one yet.
+  backends sit behind that boundary. The embedded CLI attaches an
+  executor for eligible asks with explicit effective SHELL enabled.
   See [shell-execution invariants](docs/ENGINEERING.md#shell-execution-invariants)
   for detail.
 - **gev ↔ gev-editor is a registry dispatch, not a sibling

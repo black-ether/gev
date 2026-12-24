@@ -112,7 +112,7 @@ impl Diagnostics {
                         self.shell_result(&result);
                     }
                 }
-                Outcome::Notice(_) => self.submit("gev: the provider request or turn failed\n"),
+                Outcome::Notice(_) => self.submit("gev: the provider request or turn reported a problem\n"),
                 Outcome::Disconnected => self.submit("gev: the provider request ended unexpectedly\n"),
                 _ => {}
             }
@@ -140,6 +140,13 @@ impl Diagnostics {
         }
         drop(self.normal);
         Some(DiagnosticReceipt(self.ack))
+    }
+
+    pub(crate) fn finish_note(sink: Option<Self>, note: String) {
+        let window = FlushWindow(Instant::now());
+        if let Some(receipt) = sink.and_then(|sink| sink.begin_close(Some(note))) {
+            receipt.wait(window.remaining());
+        }
     }
 }
 

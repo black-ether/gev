@@ -7,7 +7,7 @@ use gev_ai::ailog::TargetInfo;
 use gev_ai::client::{AiConfig, ChatMessage};
 use gev_ai::retrieval::HostDocument;
 use gev_ai::session::{
-    AnswerSink, DispatchDescription, ExecutionTiming, Outcome, RequestSnapshot, SendOutcome, Session,
+    AnswerSink, DispatchDescription, ExecutionTransition, Outcome, RequestSnapshot, SendOutcome, Session,
 };
 use serde::{Deserialize, Serialize};
 
@@ -24,24 +24,22 @@ pub(crate) const TURN_TIMEOUT: Duration = Duration::from_secs(300);
 struct NonExecutionBudget {
     remaining: Duration,
     charging_since: Option<Instant>,
-    installation: Option<Instant>,
 }
 
 impl NonExecutionBudget {
     fn new(start: Instant, remaining: Duration) -> Self {
-        Self { remaining, charging_since: Some(start), installation: None }
+        Self { remaining, charging_since: Some(start) }
     }
 
-    fn reconcile(&mut self, timing: Option<ExecutionTiming>) {
-        let Some(timing) = timing else { return };
-        if self.installation != Some(timing.installed) {
-            self.installation = Some(timing.installed);
-            if let Some(start) = self.charging_since.take() {
-                self.remaining = self.remaining.saturating_sub(timing.installed.saturating_duration_since(start));
+    fn reconcile(&mut self, transition: Option<ExecutionTransition>) {
+        match transition {
+            Some(ExecutionTransition::Installed(installed)) => {
+                if let Some(start) = self.charging_since.take() {
+                    self.remaining = self.remaining.saturating_sub(installed.saturating_duration_since(start));
+                }
             }
-        }
-        if self.charging_since.is_none() {
-            self.charging_since = timing.consumed;
+            Some(ExecutionTransition::Consumed(consumed)) => self.charging_since = Some(consumed),
+            None => {}
         }
     }
 
@@ -106,6 +104,8 @@ pub(crate) struct Driver {
     pub(crate) timeout: Option<Duration>,
     #[cfg(test)]
     pub(crate) disconnect: bool,
+    #[cfg(test)]
+    pub(crate) clock: Option<Box<dyn Fn() -> Instant + Send>>,
 }
 
 impl Driver {
@@ -152,6 +152,8 @@ impl Driver {
             timeout: None,
             #[cfg(test)]
             disconnect: false,
+            #[cfg(test)]
+            clock: None,
         }
     }
 
@@ -176,6 +178,7 @@ impl Driver {
         self.recording.finish(&self.session, sink, warning, window)
     }
 
+    #[cfg(test)]
     pub(crate) fn seal_recording(&self) {
         self.recording.seal();
     }
@@ -342,11 +345,7 @@ impl Driver {
         let timeout = TURN_TIMEOUT;
         #[cfg(test)]
         let timeout = self.timeout.unwrap_or(timeout);
-        let mut budget = shell.then(|| {
-            let mut budget = NonExecutionBudget::new(Instant::now(), timeout);
-            budget.installation = self.session.execution_timing().map(|timing| timing.installed);
-            budget
-        });
+        let mut budget = shell.then(|| NonExecutionBudget::new(self.now(), timeout));
         if cancelled() {
             // A cancellation observed before the drive
             // begins (a preset cancel) is an explicit
@@ -394,6 +393,9 @@ impl Driver {
                 emit(Event::Cancelled);
                 return;
             }
+            if self.check_shell_stop(budget.as_ref(), &mut cancelled, &mut emit, &mut observe) {
+                return;
+            }
             let current = fresh(&self.session);
             if self.check_shell_stop(budget.as_ref(), &mut cancelled, &mut emit, &mut observe) || !current {
                 return;
@@ -434,7 +436,7 @@ impl Driver {
                 emit(Event::Cancelled);
                 return;
             }
-            if budget.as_ref().is_some_and(|time| time.expired(Instant::now())) {
+            if budget.as_ref().is_some_and(|time| time.expired(self.now())) {
                 self.cancel_observed(&mut observe);
                 emit(if cancelled() { Event::Cancelled } else { Event::TimedOut });
                 return;
@@ -443,11 +445,8 @@ impl Driver {
             let before = self.session.request_ordinal();
             let streaming = self.session.streaming();
             let batch = self.session.poll(doc);
-            // A completed poll may already have committed the answer. Capture
-            // that fact before any fallible observation or partial delivery.
-            capture(&batch, &self.session);
             if let Some(budget) = &mut budget {
-                budget.reconcile(self.session.execution_timing());
+                budget.reconcile(self.session.execution_transition());
             }
             let after = self.session.request_ordinal();
             debug_assert!(after == before || after == before + 1);
@@ -458,6 +457,9 @@ impl Driver {
                 started: started.then(|| self.session.current_request()).flatten(),
                 dispatch: self.session.live_dispatch(),
             });
+            // Preserve the full poll batch, including a committed answer and
+            // the end/start pair, before cancellation or fallible emission.
+            capture(&batch, &self.session);
             let interrupted = if shell { cancelled() } else { self.active_turn() && cancelled() };
             if let Some(boundary) = boundary { observe(boundary); }
             // The sole mutable poll may have installed a worker or committed
@@ -498,13 +500,21 @@ impl Driver {
         observe: &mut impl FnMut(Boundary),
     ) -> bool {
         let Some(budget) = budget else { return false };
-        let expired = budget.expired(Instant::now());
+        let expired = budget.expired(self.now());
         if cancelled() || expired {
             self.cancel_observed(observe);
             emit(if cancelled() { Event::Cancelled } else { Event::TimedOut });
             return true;
         }
         false
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            return clock();
+        }
+        Instant::now()
     }
 
     fn cancel_observed(&mut self, observe: &mut impl FnMut(Boundary)) {
@@ -550,6 +560,7 @@ impl Driver {
     pub(crate) fn reset(&mut self) { self.session.reset(); }
     pub(crate) fn hold(&mut self) -> Option<gev_ai::session::ExecutionHold> { self.session.execution_hold() }
     pub(crate) fn retirement_pending(&self) -> bool { self.session.executor_retirement_pending() }
+    #[cfg(test)]
     pub(crate) fn cancel_execution(&mut self, id: gev_ai::exec::ExecutionId) -> bool { self.session.cancel_execution(id) }
     #[allow(dead_code)] // private lifecycle projection; no production attachment
     pub(crate) fn terminal(&self) -> Option<gev_ai::exec::RetirementSummary> { self.session.retirement_summary() }

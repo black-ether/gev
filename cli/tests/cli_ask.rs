@@ -39,14 +39,10 @@ struct Stub {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
-fn json_escape(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
 fn sse_reply(text: &str) -> String {
     let body = format!(
-        "data: {{\"choices\": [{{\"delta\": {{\"content\": \"{}\"}}}}]}}\n\ndata: {{\"choices\": [], \"usage\": {{\"prompt_tokens\": 42, \"completion_tokens\": 6}}}}\n\ndata: [DONE]\n\n",
-        json_escape(text)
+        "data: {}\n\ndata: {{\"choices\": [], \"usage\": {{\"prompt_tokens\": 42, \"completion_tokens\": 6}}}}\n\ndata: [DONE]\n\n",
+        serde_json::json!({"choices": [{"delta": {"content": text}}]})
     );
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -109,7 +105,15 @@ fn start_stub(reply_text: &str) -> Stub {
     start_gated_stub(reply_text, || {})
 }
 
-fn start_gated_stub(reply_text: &str, mut before_response: impl FnMut() + Send + 'static) -> Stub {
+fn start_gated_stub(reply_text: &str, before_response: impl FnMut() + Send + 'static) -> Stub {
+    let response = sse_reply(reply_text);
+    start_stub_with_response(move || response.clone(), before_response)
+}
+
+fn start_stub_with_response(
+    mut response: impl FnMut() -> String + Send + 'static,
+    mut before_response: impl FnMut() + Send + 'static,
+) -> Stub {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let heads = Arc::new(Mutex::new(Vec::new()));
@@ -120,7 +124,6 @@ fn start_gated_stub(reply_text: &str, mut before_response: impl FnMut() + Send +
     let seen_bodies = bodies.clone();
     let dropped_count = dropped.clone();
     let stop_flag = stop.clone();
-    let chat_response = sse_reply(reply_text);
     let handle = std::thread::spawn(move || {
         while !stop_flag.load(Ordering::SeqCst) {
             let (mut stream, _) = match listener.accept() {
@@ -133,7 +136,7 @@ fn start_gated_stub(reply_text: &str, mut before_response: impl FnMut() + Send +
             stream
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
-            if !serve_connection(&mut stream, &chat_response, &seen_heads, &seen_bodies, &mut before_response) {
+            if !serve_connection(&mut stream, &response(), &seen_heads, &seen_bodies, &mut before_response) {
                 dropped_count.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -146,6 +149,148 @@ fn start_gated_stub(reply_text: &str, mut before_response: impl FnMut() + Send +
         dropped,
         stop,
         handle: Some(handle),
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn shell_stub(replies: Vec<String>) -> Stub {
+    let mut replies = replies.into_iter();
+    start_stub_with_response(
+        move || sse_reply(&replies.next().unwrap_or_else(|| "unexpected extra request".into())),
+        || {},
+    )
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn shell_home(stub: &Stub) -> TempHome {
+    let home = TempHome::new("production-shell");
+    std::fs::write(home.ai(), format!(
+        "log_dir = \"\"\n[[providers]]\nname = \"C2 Fixture\"\nbase_url = {:?}\nmodel = \"fixture-model\"\nauth = \"none\"\n",
+        stub.base_url,
+    )).unwrap();
+    let profiles = home.ai().parent().unwrap().join("profiles");
+    std::fs::create_dir(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("shell.toml"),
+        "provider = \"C2 Fixture\"\n[capabilities]\nneed = true\nshell = true\n",
+    ).unwrap();
+    home
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn shell_command(home: &TempHome, args: &[&str], extra_env: &[(&str, &std::path::Path)]) -> Command {
+    let cmd = home.command(args, extra_env);
+    #[cfg(windows)]
+    let cmd = {
+        // The test runner can inherit additional Win32 pseudo-entries.
+        // Supply ordinary inputs to the positive native fixture.
+        let mut cmd = cmd;
+        let overrides: Vec<_> = cmd.get_envs().map(|(k, v)| (k.to_owned(), v.map(ToOwned::to_owned))).collect();
+        cmd.env_clear().envs(std::env::vars_os().filter(|(k, _)| !k.to_string_lossy().starts_with('=')));
+        for (key, value) in overrides {
+            if let Some(value) = value {
+                cmd.env(key, value);
+            } else {
+                cmd.env_remove(key);
+            }
+        }
+        cmd
+    };
+    cmd
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn shell_proposal() -> String {
+    format!(
+        "<:SHELL_Start:>\n{}\n<:SHELL_End:>",
+        serde_json::json!({"command": "echo ran >> execution-marker; echo c2-shell-output; exit 7"})
+    )
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn production_embedded_shell_runs_repeat_commands_and_feeds_results_back() {
+    use std::process::Stdio;
+
+    let mixed = format!("NEED: lines 1-1\n{}", shell_proposal());
+    let stub = shell_stub(vec![shell_proposal(), shell_proposal(), mixed, REPLY.into()]);
+    let home = shell_home(&stub);
+    let logs = home.root.join("capture");
+    let mut child = shell_command(
+        &home, &["--profile", "shell", "question"], &[("GEV_AI_LOG_DIR", &logs)],
+    ).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"piped-document-canary\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert!(stderr(&output).contains("exit 7"), "{}", stderr(&output));
+    assert!(!stderr(&output).contains("c2-shell-output"));
+    assert_eq!(
+        std::fs::read_to_string(home.root.join("work/execution-marker")).unwrap().lines().collect::<Vec<_>>(),
+        ["ran", "ran"],
+    );
+    let requests = stub.bodies();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[0].contains("piped-document-canary"));
+    assert!(requests[1].contains("c2-shell-output") && requests[1].contains("exit 7"));
+    assert!(requests[2].matches("exit 7").count() >= 2);
+    assert!(requests[3].contains("invalid SHELL request"), "{}", requests[3]);
+    assert_eq!(stub.dropped(), 0);
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(session_dirs(&logs)[0].join("events.jsonl"))
+        .unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let ends: Vec<_> = rows.iter().filter(|row| row["kind"] == "execution_end").collect();
+    assert_eq!(ends.len(), 2);
+    assert_ne!(ends[0]["dispatch_id"], ends[1]["dispatch_id"]);
+    assert_eq!(ends[0]["exit_code"], 7);
+    assert_eq!(ends[1]["exit_code"], 7);
+    assert_eq!(rows.last().unwrap()["kind"], "session_end");
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn production_command_mode_with_a_shell_profile_remains_generation_only() {
+    let generated = "echo generated >> execution-marker";
+    let stub = shell_stub(vec![format!("```sh\n{generated}\n```")]);
+    let home = shell_home(&stub);
+    let output = shell_command(&home, &["--profile", "shell", "-c", "instruction"], &[])
+        .stdin(std::process::Stdio::null()).output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{generated}\n"));
+    assert_eq!(stub.bodies().len(), 1);
+    assert_eq!(stub.dropped(), 0);
+    assert!(!home.root.join("work/execution-marker").exists());
+    assert!(!home.home.join(".gev/sessions").exists());
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn production_shell_off_and_ineligible_routes_stay_executor_free() {
+    for (enabled, proposal) in [(false, false), (false, true), (true, false), (true, true)] {
+        let replies = if proposal { vec![shell_proposal(), REPLY.into()] } else { vec![REPLY.into()] };
+        let stub = shell_stub(replies);
+        let home = shell_home(&stub);
+        if enabled {
+            std::fs::write(home.state(), "[[ai_providers]]\nname = \"skipped\"\napi_key_env = 42\n").unwrap();
+        }
+        let selection = if enabled { ["--profile", "shell"] } else { ["--provider", "C2 Fixture"] };
+        let output = shell_command(&home, &[selection[0], selection[1], "question"], &[])
+            .stdin(std::process::Stdio::null()).output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let answer = if !enabled && proposal { shell_proposal() } else { REPLY.into() };
+        assert_eq!(stdout(&output), format!("{answer}\n"));
+        let err = stderr(&output);
+        assert_eq!(err.contains("SHELL is enabled but execution is unavailable"), enabled, "{err}");
+        assert_eq!(err.contains("shell execution 1 refused: no shell executor attached"), enabled && proposal, "{err}");
+        assert!(err.len() <= 4096);
+        assert!(!err.contains("skipped"));
+        assert!(!home.root.join("work/execution-marker").exists());
+        assert!(!home.home.join(".gev/sessions").exists());
+        let requests = stub.bodies();
+        assert_eq!(requests.len(), if enabled && proposal { 2 } else { 1 });
+        if enabled && proposal {
+            assert!(requests[1].contains("no shell executor attached"), "{}", requests[1]);
+        }
+        assert_eq!(stub.dropped(), 0);
     }
 }
 

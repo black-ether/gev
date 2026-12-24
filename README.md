@@ -26,9 +26,16 @@ gev "how do I list the five largest files here?"
 `gev` sends the question to your configured AI provider and
 prints the model's final answer — nothing else — to stdout.
 Progress and notes go to stderr, so the answer pipes cleanly.
-Exit codes are 0 (success), 1 (failure), 2 (usage error) and
-130 (interrupted). Each invocation is stateless: no conversation
-carries over between runs.
+Exit codes are 0 (success), 1 (failure), 2 (usage error),
+3 (unconfirmed shell shutdown) and 130 (interrupted). Status 3
+takes precedence. Gev attempts to deliver any committed final answer
+after shutdown. Each invocation starts a new conversation by default.
+
+**Shell execution.** Set `shell = true` under `[capabilities]` in
+the selected profile to let ordinary embedded asks execute commands
+autonomously in the invocation directory. SHELL defaults to off.
+When an enabled invocation cannot attach the executor, gev reports why
+and continues the ask without execution. Ctrl+C cancels an active turn.
 
 **Document context.** Pipe text in, or point at a file, and the
 question is asked about that document. When an `rrg` binary is

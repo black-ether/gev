@@ -236,4 +236,37 @@ mod tests {
             assert_eq!(ok, b"answer\n");
         }
     }
+
+    #[test]
+    fn interruption_during_delivery_wins_over_a_broken_pipe() {
+        struct InterruptOnWrite<'a>(&'a AtomicBool);
+        impl Write for InterruptOnWrite<'_> {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                self.0.store(true, Ordering::SeqCst);
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                unreachable!()
+            }
+        }
+        let latch = AtomicBool::new(false);
+        let completion = Completion {
+            original: 0,
+            answer: Some("answer".into()),
+            commands: vec![],
+            health: Health {
+                shutdown: Some(gev_ai::exec::ShutdownOutcome::Drained),
+                pending: Some(Ok(0)),
+                ..Default::default()
+            },
+            interrupted: false,
+            registry: Duration::ZERO,
+            retirement: Duration::ZERO,
+            flush: Duration::ZERO,
+            acknowledged: false,
+            recording: None,
+            recording_wait: Duration::ZERO,
+        };
+        assert_eq!(completion.deliver(InterruptOnWrite(&latch), &latch), 130);
+    }
 }

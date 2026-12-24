@@ -603,8 +603,9 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
 ## Shell execution invariants
 
 Shell execution is implemented as a replaceable executor under the shared
-custody registry, but **no production host attaches an executor yet**.
-The profile `shell` capability defaults off. SE2-H host safety has
+custody registry. Eligible ordinary embedded CLI asks attach the executor
+when the effective profile explicitly enables the `shell` capability.
+The capability defaults off. SE2-H host safety has
 independent H-E3 acceptance (evaluated at `8142087`), with the later
 PowerShell 7 UTF-8 transport correction on the current baseline; neither
 acceptance nor that correction enables a host. The detailed SE3-A
@@ -627,8 +628,8 @@ archived acceptance records remain the evidence.
   transfer is indexed weakly until publication; irrecoverable handoff or
   otherwise unowned, unconfirmed evidence is held for process lifetime. The
   private embedded owner fences reuse on both Session retirement and the
-  independent authority/resource views. None of this attaches a production
-  executor or performs per-Session executor shutdown.
+  independent authority/resource views. The CLI closes the process owner
+  once at the end of the ask.
 - **Shared custody model.** Platform backends supervise under the one
   custody model in `ai/src/exec/custody.rs`. Capacity is reserved
   before native acquisition, and one ownership charge follows each
@@ -727,10 +728,7 @@ archived acceptance records remain the evidence.
   Terminal as default terminal remain deferred; generated Ctrl+Break
   API evidence does not establish either.
 
-### SE3 host-enablement obligations (planned, not implemented)
-
-Everything in this section is planned SE3 work. It is not current
-implemented behaviour and does not enable a host.
+### SE3 host-enablement obligations
 
 - **Single-execution admission.** Before any host attaches an executor,
   SE3 must enforce one live execution across the embedded host,
@@ -758,7 +756,7 @@ implemented behaviour and does not enable a host.
   log-open refusal investigation, editor Git's own host gate, and
   general Unix extension forward hardening.
 
-### SE3 capability policy, freshness, logging and verification (planned)
+### SE3 capability policy, freshness, logging and verification
 
 - **Authorization policy.** SE3 policy is that explicit effective
   `SHELL` capability authorizes autonomous execution, with no
@@ -767,7 +765,7 @@ implemented behaviour and does not enable a host.
   Interactive-terminal consent is not required. Independently
   necessary host safety requirements remain. Daemon and editor shell
   execution remain refused during SE3.
-- **Freshness and cancellation.** SE3 will preserve SE1-F acceptance
+- **Freshness and cancellation.** The embedded CLI preserves SE1-F acceptance
   and capability freshness (pinned prepared request, cwd and
   executable recheck, effective capability comparison at the dispatch
   boundary and committed-turn capability snapshot), Ctrl+C bridging

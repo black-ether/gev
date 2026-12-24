@@ -1831,7 +1831,7 @@ fn flow_ask(
     question: &str,
 ) -> (i32, Option<String>) {
     match prepare(prompt, &home.ai(), Some(&home.state()), &Selection::NONE) {
-        Ok((cfg, store, log_dir_cfg)) => match dispatch_after_prepare(
+        Ok((cfg, store, log_dir_cfg)) => match dispatch_plain_after_prepare(
             &Turn::bare(question),
             &cfg,
             store,
@@ -2563,9 +2563,9 @@ fn se3_c1_final_exclusions_checked_after_bootstrap_and_on_cap_retry() {
         let turn = Turn::bare("question");
         let mut checks = 0;
         let mut warnings = 0;
-        driver.drive_embedded(
+        driver.drive_shell(
             &turn.question, message, &turn.target, &EmptyDoc, None,
-            || {
+            |_| {
                 checks += 1;
                 verify_fresh_before_dispatch(
                     &home.ai(), Some(&home.state()), &prepared.config, &Selection::NONE, Some(&scope),
@@ -2729,7 +2729,7 @@ fn se3_c1_secret_service_launch_does_not_grant_scope() {
             shell_scope::prepare(&prepared, &home.ai(), Some(&home.state()), &Selection::NONE),
             Ok(shell_scope::ShellPreparation::Ineligible("the Linux Secret Service launch and descriptor path is not isolated"))
         ));
-        let answer = dispatch_after_prepare(
+        let answer = dispatch_plain_after_prepare(
             &Turn::bare("question"), &prepared.config, prepared.store, Some(""), false,
             &home.ai(), Some(&home.state()), &Selection::NONE,
         ).unwrap();
@@ -2809,9 +2809,10 @@ fn se1_f_predispatch_refuses_capability_change_after_prepare_with_zero_requests(
         let stub = start_flow_stub(true);
         let (home, profile_path) = se1_f_profile_home(tag, &stub, before);
         let mut prompt = ScriptedPrompt::new();
-        let (cfg, store, log_dir_cfg) =
-            prepare(&mut prompt, &home.ai(), Some(&home.state()), &Selection::NONE)
+        let prepared =
+            prepare_for_backend(&mut prompt, &home.ai(), Some(&home.state()), &Selection::NONE)
                 .expect("the staged profile prepares");
+        let cfg = &prepared.config;
         assert_eq!(cfg.profile_name, "work");
         std::fs::write(&profile_path, after).unwrap();
         let slice = gev_ai::aistate::load_from_path_checked(&home.state()).unwrap();
@@ -2819,26 +2820,24 @@ fn se1_f_predispatch_refuses_capability_change_after_prepare_with_zero_requests(
         let profiles_dir = home.ai().parent().unwrap().join("profiles");
         let fresh = resolve_selection(&providers, &slice, &Selection::NONE, &profiles_dir).unwrap();
         assert_eq!(
-            gev_ai::client::freshness_change(&cfg, &fresh),
+            gev_ai::client::freshness_change(cfg, &fresh),
             Some(FreshnessChange::CapabilitiesChanged),
             "{tag}: capability-only change classified"
         );
-        let text = freshness_change_text(FreshnessChange::CapabilitiesChanged, &cfg, &fresh);
+        let text = freshness_change_text(FreshnessChange::CapabilitiesChanged, cfg, &fresh);
         assert!(
             text.contains("capabilities") && text.contains(wording),
             "{tag}: diagnostic: {text}"
         );
-        let result = dispatch_after_prepare(
+        let status = dispatch_after_prepare(
             &Turn::bare("hello?"),
-            &cfg,
-            store,
-            log_dir_cfg.as_deref(),
+            prepared,
             false,
             &home.ai(),
             Some(&home.state()),
             &Selection::NONE,
         );
-        assert!(result.is_err(), "{tag}: the pre-dispatch check refuses");
+        assert_eq!(status, 1, "{tag}: the pre-dispatch check refuses");
         assert!(stub.heads().is_empty(), "{tag}: zero provider requests reached the stub");
         assert_eq!(stub.dropped(), 0);
     }
@@ -2863,7 +2862,7 @@ fn se1_f_predispatch_accepts_equivalent_default_capabilities() {
         "provider = \"Flow Alpha\"\n[capabilities]\nneed = true\nshell = false\n",
     )
     .unwrap();
-    let answer = dispatch_after_prepare(
+    let answer = dispatch_plain_after_prepare(
         &Turn::bare("hello?"),
         &cfg,
         store,
@@ -2903,7 +2902,7 @@ fn a8d_predispatch_ignores_an_unrelated_providers_change() {
         None,
         "an unrelated provider's change is not a freshness change"
     );
-    let answer = dispatch_after_prepare(
+    let answer = dispatch_plain_after_prepare(
         &Turn::bare("hello?"),
         &cfg,
         store,
@@ -3001,7 +3000,7 @@ fn a8d_predispatch_refuses_a_change_made_during_interactive_setup() {
         gev_ai::client::freshness_change(&cfg, &a8d_fresh(&home)),
         Some(FreshnessChange::EndpointChanged)
     );
-    let result = dispatch_after_prepare(
+    let result = dispatch_plain_after_prepare(
         &Turn::bare("hello?"),
         &cfg,
         store,
@@ -4583,4 +4582,88 @@ fn driver_observes_shell_and_redispatch_before_forwarding_the_batch() {
     assert_eq!(mock.calls(), 1);
     assert_eq!(output.finish().unwrap(), FLOW_REPLY);
     assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn shell_driver_captures_and_retires_a_redispatch_when_time_or_interrupt_wins() {
+    use crate::session_driver::{Driver, Event, TURN_TIMEOUT};
+    use gev_ai::exec::{mock::MockExecutor, ExecDialect, ExecOutcome, ExecScope, ResolvedShell};
+    use gev_ai::session::{Outcome, RequestEndKind};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    for interrupted in [false, true] {
+        let stub = start_flow_replies(
+            true,
+            vec![
+                "<:SHELL_Start:>\n{\"command\":\"exit 9\"}\n<:SHELL_End:>",
+                FLOW_REPLY,
+            ],
+        );
+        let (home, _) = se1_f_profile_home(
+            "driver-redispatch-stop", &stub, "provider = \"Flow Alpha\"\n[capabilities]\nshell = true\n",
+        );
+        let (cfg, store, _) = prepare(
+            &mut ScriptedPrompt::new(), &home.ai(), Some(&home.state()), &Selection::NONE,
+        ).unwrap();
+        let mut driver = Driver::new(cfg, store, "", gev_ai::context::HostPromptKind::Cli);
+        let mock = Arc::new(MockExecutor::new());
+        mock.script_outcome(ExecOutcome::Exited(9));
+        driver.attach_shell_executor(mock.clone()).unwrap();
+        driver.attach_exec_scope(ExecScope::new(
+            std::env::current_dir().unwrap(),
+            ResolvedShell { dialect: ExecDialect::Bash, executable: std::env::current_exe().unwrap() },
+            vec![],
+        )).unwrap();
+        let expired = Arc::new(AtomicBool::new(false));
+        let advance = expired.clone();
+        driver.clock = Some(Box::new(move || {
+            Instant::now() + if expired.load(Ordering::SeqCst) { TURN_TIMEOUT } else { Duration::ZERO }
+        }));
+        let latched = Cell::new(false);
+        let observed_stop = Cell::new(false);
+        let captured = Cell::new(false);
+        let mut started = Vec::new();
+        let mut ended = Vec::new();
+        driver.drive_shell(
+            "question", "question".into(), &Turn::bare("question").target, &EmptyDoc,
+            None, |_| true, || latched.get(),
+            |event| {
+                match event {
+                    Event::TimedOut => { assert!(!interrupted); observed_stop.set(true); }
+                    Event::Cancelled => { assert!(interrupted); observed_stop.set(true); }
+                    Event::Engine(Outcome::ExecutionCompleted { .. }) => panic!("stopped batch reached emission"),
+                    _ => {}
+                }
+                true
+            },
+            |boundary| {
+                if let Some(end) = boundary.ended {
+                    ended.push((end.origin.request, end.end.unwrap()));
+                }
+                if let Some(start) = boundary.started {
+                    started.push(start.origin.request);
+                    if start.origin.request == 2 {
+                        assert!(captured.get());
+                        latched.set(interrupted);
+                    }
+                }
+            },
+            |batch, session| {
+                if let Some(Outcome::ExecutionCompleted { result, .. }) = batch.first() {
+                    assert_eq!(result.exit_code, Some(9));
+                    assert!(matches!(session.execution_transition(), Some(gev_ai::session::ExecutionTransition::Consumed(_))));
+                    captured.set(true);
+                    advance.store(true, Ordering::SeqCst);
+                }
+            },
+        );
+        assert!(observed_stop.get());
+        assert!(!driver.active_turn());
+        assert_eq!(started, [1, 2]);
+        assert_eq!(ended, [(1, RequestEndKind::Done), (2, RequestEndKind::Cancelled)]);
+        assert_eq!(mock.calls(), 1);
+        assert_eq!(stub.dropped(), 0);
+    }
 }

@@ -790,7 +790,7 @@ pub struct Session {
     #[cfg(test)]
     entry_gate: Option<Receiver<()>>,
     exec_handle: Option<LiveWorker>,
-    execution_timing: Option<ExecutionTiming>,
+    execution_transition: Option<ExecutionTransition>,
     hold_key: Option<(RequestOrigin, ExecutionId, DispatchId)>,
     terminal: Option<exec::RetirementSummary>,
     /// Completion barrier for an execution transferred to custody
@@ -902,7 +902,7 @@ impl Session {
             #[cfg(test)]
             entry_gate: None,
             exec_handle: None,
-            execution_timing: None,
+            execution_transition: None,
             hold_key: None,
             terminal: None,
             custody: None,
@@ -2227,10 +2227,7 @@ impl Session {
             .with_executor(pinned_executor)
             .with_dispatch_id(dispatch_id);
         self.exec_handle = Some(LiveWorker { handle, ticket, rx });
-        self.execution_timing = Some(ExecutionTiming {
-            installed: Instant::now(),
-            consumed: None,
-        });
+        self.execution_transition = Some(ExecutionTransition::Installed(Instant::now()));
         self.hold_key = Some((description.origin.clone(), id, dispatch_id));
         self.terminal = None;
         self.live_description = Some((collection_revision, description));
@@ -2442,9 +2439,7 @@ impl Session {
         let mut obligation = exec::PollObligation { id: exec_id, dispatch: dispatch_id, executor: result_executor.clone(), summary: None };
         drop(ticket); // disconnected empty slot: poll alone owns the join
         let mut result = exec::join_result(worker, exec_id, Some(rx));
-        if let Some(timing) = &mut self.execution_timing {
-            timing.consumed = Some(Instant::now());
-        }
+        self.execution_transition = Some(ExecutionTransition::Consumed(Instant::now()));
         self.terminal = Some(exec::RetirementSummary::new(exec_id, dispatch_id, &result));
         obligation.summary = self.terminal.clone();
         self.live_description = None;
@@ -2557,6 +2552,7 @@ impl Session {
     /// from its event loop); the session has no loop,
     /// timer or thread of its own.
     pub fn poll(&mut self, doc: &dyn HostDocument) -> Vec<Outcome> {
+        self.execution_transition = None;
         let mut outcomes = Vec::new();
         // SE2a.3-C1 progress forwarding: pull the latest snapshot
         // from the session mailbox (populated by MailboxSink for

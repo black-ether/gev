@@ -524,6 +524,46 @@ pub(crate) fn shell_ask(case: &str) -> i32 {
     status
 }
 
+pub(crate) fn interrupt_restoration() {
+    static PRIOR: AtomicBool = AtomicBool::new(false);
+
+    #[cfg(unix)]
+    let send = {
+        extern "C" fn previous(_: libc::c_int) {
+            PRIOR.store(true, Ordering::SeqCst);
+        }
+        let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        action.sa_sigaction = previous as *const () as usize;
+        assert_eq!(unsafe { libc::sigemptyset(&mut action.sa_mask) }, 0);
+        assert_eq!(unsafe { libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut()) }, 0);
+        || assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0)
+    };
+
+    #[cfg(windows)]
+    let send = {
+        use windows_sys::Win32::System::Console::{
+            GenerateConsoleCtrlEvent, SetConsoleCtrlHandler, CTRL_C_EVENT,
+        };
+        unsafe extern "system" fn previous(event: u32) -> i32 {
+            if event == CTRL_C_EVENT {
+                PRIOR.store(true, Ordering::SeqCst);
+                return 1;
+            }
+            0
+        }
+        assert_ne!(unsafe { SetConsoleCtrlHandler(Some(previous), 1) }, 0);
+        || assert_ne!(unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) }, 0)
+    };
+
+    let guard = interrupt::Interrupt::install().unwrap();
+    send();
+    watchdog(|| guard.latch().load(Ordering::SeqCst));
+    assert!(!PRIOR.load(Ordering::SeqCst));
+    drop(guard);
+    send();
+    watchdog(|| PRIOR.load(Ordering::SeqCst));
+}
+
 pub(crate) fn arithmetic(case: &str) {
     struct Fake {
         elapsed: Cell<Duration>,

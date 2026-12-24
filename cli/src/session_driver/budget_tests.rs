@@ -6,16 +6,15 @@ fn worker_wait_does_not_charge_but_same_poll_redispatch_does() {
     let at = |seconds| start + Duration::from_secs(seconds);
     let mut budget = NonExecutionBudget::new(at(0), TURN_TIMEOUT);
 
-    budget.reconcile(Some(ExecutionTiming { installed: at(110), consumed: None }));
+    budget.reconcile(Some(ExecutionTransition::Installed(at(110))));
     assert!(!budget.expired(at(500)));
-    let first = ExecutionTiming { installed: at(110), consumed: Some(at(500)) };
-    budget.reconcile(Some(first));
+    budget.reconcile(Some(ExecutionTransition::Consumed(at(500))));
     assert!(!budget.expired(at(600)));
-    budget.reconcile(Some(first));
+    budget.reconcile(None);
     assert!(budget.expired(at(690)));
 
-    let second = ExecutionTiming { installed: at(620), consumed: Some(at(1000)) };
-    budget.reconcile(Some(second));
+    budget.reconcile(Some(ExecutionTransition::Installed(at(620))));
+    budget.reconcile(Some(ExecutionTransition::Consumed(at(1000))));
     assert!(!budget.expired(at(1069)));
     assert!(budget.expired(at(1070)));
 }
@@ -25,6 +24,6 @@ fn installing_a_worker_after_expiry_does_not_restore_time() {
     let start = Instant::now();
     let now = start + TURN_TIMEOUT;
     let mut budget = NonExecutionBudget::new(start, TURN_TIMEOUT);
-    budget.reconcile(Some(ExecutionTiming { installed: now, consumed: None }));
+    budget.reconcile(Some(ExecutionTransition::Installed(now)));
     assert!(budget.expired(now));
 }

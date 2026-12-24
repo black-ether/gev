@@ -66,13 +66,13 @@ pub(crate) fn run_one_shot(
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let reason = match scope {
         Ok(scope) => {
+            if let Some(sink) = &sink {
+                sink.submit("gev: asking the configured provider…\n");
+            }
             match EmbeddedOwner::run_one(ask, scope, interrupt, sink, fresh) {
                 Ok(completion) => return completion.deliver(output, interrupt),
                 Err((sink, reason)) => {
-                    let window = diagnostics::FlushWindow(Instant::now());
-                    if let Some(receipt) = sink.and_then(|sink| sink.begin_close(Some(reason))) {
-                        receipt.wait(window.remaining());
-                    }
+                    diagnostics::Diagnostics::finish_note(sink, reason);
                     return if interrupt.load(Ordering::SeqCst) { 130 } else { 1 };
                 }
             }
@@ -253,7 +253,8 @@ impl EmbeddedOwner {
     ) -> Result<Completion, (Option<diagnostics::Diagnostics>, String)> {
         let mut owner = match Self::bind(ask.config, ask.store, ask.prompt, ask.logging) {
             Ok(owner) => owner,
-            Err(_) => return Err((sink, "gev: could not bind the embedded shell owner\n".into())),
+            // The platform factories return fixed registry failure labels.
+            Err(reason) => return Err((sink, format!("gev: could not bind the embedded shell owner: {reason}\n"))),
         };
         owner.report = true;
         Ok(owner.run_bound(interrupt, sink, |owner| {

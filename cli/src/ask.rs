@@ -60,7 +60,7 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
         Ok(turn) => turn,
         Err(code) => return code,
     };
-    let result = if spec.backend == daemon::Backend::Daemon {
+    if spec.backend == daemon::Backend::Daemon {
         // Daemon mode: the client resolves nothing. The daemon is
         // the executing runtime and the sole configuration
         // authority — it resolves at dispatch under the selection
@@ -80,7 +80,7 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
                 daemon::SessionSel::resume(value.clone())
             }
         });
-        daemon::ask(
+        deliver_plain(daemon::ask(
             &turn,
             &spec.selection,
             CLI_SYSTEM_PROMPT,
@@ -89,7 +89,7 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
             log_dir_cfg.as_deref(),
             session,
             spec.detach,
-        )
+        ))
     } else {
         let prepared = match prepare_for_backend(
             prompt,
@@ -102,15 +102,16 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
         };
         dispatch_after_prepare(
             &turn,
-            &prepared.config,
-            prepared.store,
-            prepared.log_dir.as_deref(),
+            prepared,
             spec.log,
             &ai_path,
             state_path.as_deref(),
             &spec.selection,
         )
-    };
+    }
+}
+
+pub(super) fn deliver_plain(result: Result<String, i32>) -> i32 {
     match result {
         Ok(answer) => {
             let stdout = std::io::stdout();
@@ -159,6 +160,13 @@ pub(super) struct Turn {
 }
 
 impl Turn {
+    pub(super) fn document(&self) -> &dyn HostDocument {
+        match &self.doc {
+            Some(doc) => doc,
+            None => &EmptyDoc,
+        }
+    }
+
 pub(super)     fn bare(question: &str) -> Turn {
         Turn {
             question: question.to_string(),
@@ -225,10 +233,7 @@ pub(super) fn run_turn(
     eprintln!("{announce}");
     let setting = Setting::resolve(cfg, kind, log, log_dir_cfg, &env_get);
     let sink = (setting != Setting::Off).then(Diagnostics::stderr).flatten();
-    let doc: &dyn HostDocument = match &turn.doc {
-        Some(doc) => doc,
-        None => &EmptyDoc,
-    };
+    let doc = turn.document();
     let mut driver = session_driver::Driver::new_embedded(cfg.clone(), store, system_prompt, kind, setting);
     let mut output = session_driver::Output::default();
     let mut stale = None;

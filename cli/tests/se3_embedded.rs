@@ -72,6 +72,10 @@ fn child() {
     let Ok(case) = std::env::var("GEV_B3_CASE") else {
         return;
     };
+    if case == "handler-restoration" {
+        embedded::cases::interrupt_restoration();
+        return;
+    }
     if matches!(case.as_str(), "composed" | "freshness" | "retry-freshness") {
         std::process::exit(embedded::cases::shell_ask(&case));
     }
@@ -93,6 +97,21 @@ fn child() {
     }
     let code = embedded::cases::child(&case, std::env::var_os("GEV_B3_FAILED").is_some());
     std::process::exit(code);
+}
+
+#[test]
+fn interrupt_guard_restores_the_previous_handler() {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "child", "--nocapture"])
+        .env("GEV_B3_CASE", "handler-restoration").stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
+        command.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
 #[test]

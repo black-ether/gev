@@ -121,7 +121,7 @@
 //! deltas, no NEED protocol text); progress,
 //! notices and errors go to stderr. Exit codes:
 //! 0 success, 1 runtime failure (refusals, network),
-//! 2 usage error, 130 interrupted.
+//! 2 usage error, 3 unconfirmed shell shutdown, 130 interrupted.
 
 mod ask;
 mod clipboard;
@@ -194,7 +194,11 @@ RESEARCH LOGS
     GEV_AI_LOG_DIR overrides ai.toml log_dir. The default destination is ~/.gev/sessions.
     Set log_dir = \"\" to disable recording when GEV_AI_LOG_DIR is unset or blank.
 
-EXIT CODES: 0 success · 1 failure · 2 usage error · 130 interrupted
+SHELL EXECUTION
+    Embedded asks can execute commands when the selected profile explicitly enables SHELL.
+    SHELL defaults to off. An ineligible invocation reports why execution is unavailable.
+
+EXIT CODES: 0 success · 1 failure · 2 usage error · 3 unconfirmed shell shutdown · 130 interrupted
 ";
 
 fn main() {

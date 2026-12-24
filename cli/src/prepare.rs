@@ -5,8 +5,11 @@ use gev_ai::client::{AiConfig, AiProviders};
 use gev_ai::gevcard::{installed_store_with_backend, StorageBackend};
 use gev_ai::session::Refusal;
 
-use crate::ask::{run_turn, Turn, CLI_SYSTEM_PROMPT};
+use crate::ask::{deliver_plain, run_turn, Turn, CLI_SYSTEM_PROMPT};
+use crate::diagnostics::Diagnostics;
+use crate::embedded::{run_one_shot, ShellAsk};
 use crate::prompt::{Prompt, SecretSetup};
+use crate::recording::Setting;
 use crate::setup::{
     ensure_model, first_run, key_resolution_text, prompt_for_key, Store,
 };
@@ -510,11 +513,11 @@ fn fresh_dispatch_snapshot(
             Err(reason) => {
                 return Err(FreshnessError {
                     detail: format!(
-                    "the AI state file at {} could not be read reliably \
-                     ({reason}); refusing to ask over stale security state. \
-                     Fix or remove the file, or open gev-editor. Nothing \
-                     was sent.",
-                    path.display()
+                        "the AI state file at {} could not be read reliably \
+                         ({reason}); refusing to ask over stale security state. \
+                         Fix or remove the file, or open gev-editor. Nothing \
+                         was sent.",
+                        path.display()
                     ),
                     safe: "the AI state file could not be read reliably. Nothing was sent. Fix or remove it, then run gev again.",
                 });
@@ -556,9 +559,9 @@ fn fresh_dispatch_snapshot(
             // longer configured".
             return Err(FreshnessError {
                 detail: format!(
-                "the configuration selected for this invocation no \
-                 longer resolves: {e} — nothing was sent. Run gev \
-                 again to ask under the current configuration."
+                    "the configuration selected for this invocation no \
+                     longer resolves: {e} — nothing was sent. Run gev \
+                     again to ask under the current configuration."
                 ),
                 safe: "the configuration selected for this invocation no longer resolves. Nothing was sent. Run gev again.",
             });
@@ -578,10 +581,10 @@ fn fresh_dispatch_snapshot(
         };
         return Err(FreshnessError {
             detail: format!(
-            "{} since this invocation resolved its configuration — \
-             nothing was sent. Run gev again to ask under the current \
-             configuration.",
-            freshness_change_text(change, installed, &fresh)
+                "{} since this invocation resolved its configuration — \
+                 nothing was sent. Run gev again to ask under the current \
+                 configuration.",
+                freshness_change_text(change, installed, &fresh)
             ),
             safe,
         });
@@ -598,11 +601,58 @@ fn fresh_dispatch_snapshot(
     Ok(names)
 }
 
-/// The dispatch boundary after `prepare`: the
-/// A8d pre-dispatch freshness check, then the
-/// turn itself. Split out so the test flow drives
-/// exactly the ask route's post-prepare path.
+/// The ordinary embedded ask reaches this boundary after provider setup and
+/// document construction. Only effective SHELL can request a process owner.
 pub(super) fn dispatch_after_prepare(
+    turn: &Turn,
+    prepared: PreparedAsk,
+    log: bool,
+    ai_path: &Path,
+    state_path: Option<&Path>,
+    sel: &Selection,
+) -> i32 {
+    use shell_scope::ShellPreparation;
+
+    let scope = match shell_scope::prepare(&prepared, ai_path, state_path, sel) {
+        Ok(ShellPreparation::Disabled) => {
+            return deliver_plain(dispatch_plain_after_prepare(
+                turn, &prepared.config, prepared.store, prepared.log_dir.as_deref(),
+                log, ai_path, state_path, sel,
+            ));
+        }
+        Ok(ShellPreparation::Ineligible(reason)) => Err(reason),
+        Ok(ShellPreparation::Ready(scope)) => Ok(scope),
+        Err(error) => {
+            Diagnostics::finish_note(Diagnostics::stderr(), format!("gev: {}\n", error.safe));
+            return 1;
+        }
+    };
+    let logging = Setting::resolve(
+        &prepared.config, gev_ai::context::HostPromptKind::Cli, log,
+        prepared.log_dir.as_deref(), &env_get,
+    );
+    let message = turn.first_message(prepared.config.context_policy);
+    let config = prepared.config.clone();
+    run_one_shot(
+        ShellAsk {
+            config: prepared.config,
+            store: prepared.store,
+            logging,
+            prompt: CLI_SYSTEM_PROMPT,
+            question: &turn.question,
+            message,
+            target: &turn.target,
+            doc: turn.document(),
+        },
+        scope,
+        Diagnostics::stderr(),
+        |scope| check_fresh_before_dispatch(ai_path, state_path, &config, sel, scope)
+            .map_err(|error| error.safe),
+        std::io::stdout(),
+    )
+}
+
+pub(super) fn dispatch_plain_after_prepare(
     turn: &Turn,
     cfg: &AiConfig,
     store: Option<Store>,

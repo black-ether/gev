@@ -94,9 +94,9 @@ pub struct DispatchDescription {
 /// Monotonic timestamps from the host's poll thread. Consumption precedes
 /// result processing and any synchronous provider redispatch in that poll.
 #[derive(Clone, Copy, Debug)]
-pub struct ExecutionTiming {
-    pub installed: Instant,
-    pub consumed: Option<Instant>,
+pub enum ExecutionTransition {
+    Installed(Instant),
+    Consumed(Instant),
 }
 
 impl DispatchDescription {
@@ -132,8 +132,9 @@ pub struct ExecutionHold {
 }
 
 impl Session {
-    pub fn execution_timing(&self) -> Option<ExecutionTiming> {
-        self.execution_timing
+    /// The execution timing boundary crossed by the most recent poll.
+    pub fn execution_transition(&self) -> Option<ExecutionTransition> {
+        self.execution_transition
     }
 
     /// Project host diagnostics against the currently registered secrets
