@@ -2649,17 +2649,24 @@ fn se3_c1_pins_invocation_directory_and_filters_discovery_environment() {
         assert!(get(name).is_none(), "{name}");
     }
     names.push(OsString::from("PATH"));
-    #[cfg(windows)]
     assert!(matches!(
         shell_scope::pin(cwd.clone(), source.clone(), names.clone(), "GIT_PAGER"),
         Err("no supported shell could be resolved")
     ));
-    // The allowed fixed installation locations remain available independently of PATH.
     #[cfg(windows)]
-    source.push((OsString::from("ProgramFiles"), cwd.clone().into_os_string()));
-    let without_path = shell_scope::pin(cwd, source.clone(), names, "GIT_PAGER").unwrap();
+    let without_path = {
+        // The fixed Windows installation locations remain available independently of PATH.
+        source.push((OsString::from("ProgramFiles"), cwd.clone().into_os_string()));
+        shell_scope::pin(cwd, source.clone(), names, "GIT_PAGER").unwrap()
+    };
     #[cfg(not(windows))]
-    assert_ne!(without_path.shell.executable, executable);
+    let without_path = {
+        // Unix Auto searches only PATH. Check what Session would build from
+        // the same source, even though this exclusion prevents discovery.
+        let mut prepared = scope.clone();
+        prepared.credential_vars = names;
+        prepared
+    };
     assert!(without_path.child_environment(None).iter().all(|(key, _)| {
         !env_names_equal(key, OsStr::new("PATH")) && !env_names_equal(key, OsStr::new("GIT_PAGER"))
     }));
