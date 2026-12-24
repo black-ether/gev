@@ -175,6 +175,9 @@ impl<'a> Encoder<'a> {
             _ => Ok(serde_json::to_writer(&mut self.out, v)?),
         }
     }
+    pub fn count(&mut self, n: usize) {
+        self.hits = self.hits.saturating_add(n)
+    }
     pub fn prompt_hash(&mut self, s: &str) -> Result {
         let mut hash = Hash(Sha256::new());
         let mut projection = Encoder::new(&mut hash, self.secrets);
@@ -354,9 +357,13 @@ impl Event<'_> {
                 continue;
             };
             // Covers both tails, digest, generated path, flags, counts and LF.
-            let base = count
-                .0
-                .checked_add(if self.side.is_some() { 512 } else { 64 })?;
+            let base = count.0.checked_add(if self.kind == "turn_end" {
+                1024
+            } else if self.side.is_some() {
+                512
+            } else {
+                64
+            })?;
             if let Some((name, body, len, changes)) = payload {
                 if let Some(mut u) = Unit::new(
                     ledger,
@@ -386,7 +393,7 @@ impl Event<'_> {
                             write!(u, ",\"stored_bytes\":{len}").ok()?
                         }
                     }
-                    finish(&mut u, hits + changes).ok()?;
+                    finish(&mut u, hits.saturating_add(changes)).ok()?;
                     u.failure = u.data.len();
                     write!(u, ",\"{key}\":null,\"payload_omitted\":\"storage\"").ok()?;
                     finish(&mut u, hits).ok()?;
@@ -449,5 +456,25 @@ mod tests {
             .is_none());
         drop(u);
         assert_eq!(ledger.lock().unwrap().regular.bytes, 0);
+    }
+}
+impl Encoder<'_> {
+    pub fn nullable(&mut self, s: Option<&str>) -> Result {
+        if let Some(s) = s {
+            self.string(s, true)
+        } else {
+            self.raw(b"null")
+        }
+    }
+    pub fn ranges(&mut self, r: &[(usize, usize)]) -> Result {
+        Ok(serde_json::to_writer(&mut self.out, r)?)
+    }
+    pub fn tag(&mut self, k: &str, v: &str) -> Result {
+        match v {
+            "completed" | "error" | "cancelled" | "refused" | "malformed" | "denied" | "lines"
+            | "section" | "find" | "timeout" | "success" | "failed" | "bash" | "pwsh"
+            | "complete" | "omitted" | "none" | "ok" | "exited" => self.field(k, v),
+            _ => self.text(k, v),
+        }
     }
 }

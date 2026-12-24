@@ -43,8 +43,8 @@
 //! `log_errors`) and swallowed; logging can never
 //! fail a request, the panel, or the process.
 
-#[allow(dead_code)] // Until the private destination and producer are wired.
 mod embedded;
+pub use embedded::{bootstrap_embedded_logger, RecordingClose, RecordingStatus};
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
@@ -532,7 +532,7 @@ impl UsageSums {
     fn add(&mut self, u: &serde_json::Value) {
         fn acc(slot: &mut Option<u64>, v: Option<u64>) {
             if let Some(v) = v {
-                *slot = Some(slot.unwrap_or(0) + v);
+                *slot = Some(slot.unwrap_or(0).saturating_add(v));
             }
         }
         acc(&mut self.input, u64_at(u, &["/prompt_tokens", "/input_tokens"]));
@@ -577,7 +577,7 @@ impl UsageSums {
     fn absorb(&mut self, other: &UsageSums) {
         fn acc(slot: &mut Option<u64>, v: Option<u64>) {
             if let Some(v) = v {
-                *slot = Some(slot.unwrap_or(0) + v);
+                *slot = Some(slot.unwrap_or(0).saturating_add(v));
             }
         }
         acc(&mut self.input, other.input);
@@ -832,12 +832,91 @@ pub struct AiLogger {
 
 enum Storage {
     Sync(Mutex<Inner>),
+    Embedded(Box<embedded::Producer>),
+}
+
+pub(crate) struct BorrowedEnd<'a> {
+    pub turn_id: u64,
+    pub request_id: u64,
+    pub outcome: &'static str,
+    pub status: Option<u16>,
+    pub duration_ms: u64,
+    pub time_to_first_token_ms: Option<u64>,
+    pub usage: Option<&'a serde_json::Value>,
+    pub error: Option<&'a str>,
+    pub response: Option<(&'a str, &'a str, Option<&'a str>, bool)>,
 }
 
 impl AiLogger {
+    pub(crate) fn is_embedded(&self) -> bool {
+        matches!(self.storage, Storage::Embedded(_))
+    }
+
+    pub(crate) fn record_end(&self, end: BorrowedEnd<'_>) -> bool {
+        if let Storage::Embedded(p) = &self.storage {
+            return p.answer(&end);
+        }
+        self.request_end(RequestEnd {
+            turn_id: end.turn_id,
+            request_id: end.request_id,
+            outcome: end.outcome,
+            status: end.status,
+            duration_ms: end.duration_ms,
+            time_to_first_token_ms: end.time_to_first_token_ms,
+            usage: end.usage.cloned(),
+            error: end.error.map(str::to_owned),
+            response: end
+                .response
+                .map(|(content, reasoning, need_line, partial)| ResponseData {
+                    content: content.into(),
+                    reasoning: reasoning.into(),
+                    need_line: need_line.map(str::to_owned),
+                    partial,
+                }),
+        })
+    }
+
+    pub(crate) fn configured_turn(
+        &self,
+        id: u64,
+        q: &str,
+        target: &TargetInfo,
+        cfg: &crate::client::AiConfig,
+        host: crate::context::HostPromptKind,
+        applied: bool,
+    ) {
+        if let Storage::Embedded(p) = &self.storage {
+            return p.turn(id, q, target, None, Some((cfg, host, applied)));
+        }
+        self.turn_start(id, q, target, turn_effective_record(cfg, host, applied))
+    }
+
+    pub(crate) fn typed_request(
+        &self,
+        t: u64,
+        r: u64,
+        wire: &[u8],
+        body: &serde_json::Value,
+        cfg: &crate::client::AiConfig,
+    ) {
+        if let Storage::Embedded(p) = &self.storage {
+            return p.request(
+                t,
+                r,
+                wire,
+                Some(body),
+                &cfg.provider_name,
+                &cfg.model,
+                &cfg.base_url,
+            );
+        }
+        self.request_start(t, r, wire, &cfg.provider_name, &cfg.model, &cfg.base_url)
+    }
+
     fn synchronous(&self) -> &Mutex<Inner> {
         match &self.storage {
             Storage::Sync(inner) => inner,
+            Storage::Embedded(_) => unreachable!(),
         }
     }
 
@@ -919,6 +998,9 @@ impl AiLogger {
 
     /// How many record writes have failed so far.
     pub fn log_errors(&self) -> u64 {
+        if let Storage::Embedded(p) = &self.storage {
+            return p.errors.load(Ordering::Acquire);
+        }
         self.synchronous().lock().unwrap().errors
     }
 
@@ -1096,6 +1178,9 @@ impl AiLogger {
     /// and seeds the log's recorded-title state so a
     /// later attach does not duplicate it.
     pub fn session_start(&self, fields: serde_json::Value) {
+        if self.is_embedded() {
+            return; // Already admitted by bootstrap.
+        }
         let mut inner = self.synchronous().lock().unwrap();
         if let Some(title) = fields.get("title") {
             inner.recorded_title = Some(match title {
@@ -1123,6 +1208,9 @@ impl AiLogger {
     /// instance because `session_start` carried it), no event
     /// is written.
     pub fn repository_update(&self, repository: Option<serde_json::Value>) {
+        if let Storage::Embedded(p) = &self.storage {
+            return p.repository(repository.as_ref());
+        }
         let mut inner = self.synchronous().lock().unwrap();
         let target = match repository {
             Some(serde_json::Value::Null) | None => None,
@@ -1154,6 +1242,9 @@ impl AiLogger {
     /// (for instance because `session_start` carried it),
     /// no event is written.
     pub fn metadata_update(&self, title: Option<&str>) {
+        if let Storage::Embedded(p) = &self.storage {
+            return p.title(title);
+        }
         let mut inner = self.synchronous().lock().unwrap();
         let target = title.filter(|t| !t.is_empty()).map(str::to_string);
         if inner.recorded_title.as_ref() == Some(&target) {
@@ -1180,6 +1271,9 @@ impl AiLogger {
         target: &TargetInfo,
         effective: serde_json::Value,
     ) {
+        if let Storage::Embedded(p) = &self.storage {
+            return p.turn(turn_id, question, target, Some(&effective), None);
+        }
         let mut inner = self.synchronous().lock().unwrap();
         inner.turns.insert(
             turn_id,
@@ -1226,6 +1320,25 @@ impl AiLogger {
         model: &str,
         base_url: &str,
     ) {
+        if let Storage::Embedded(p) = &self.storage {
+            // Legacy byte-only calls lack the borrowed wire tree. Only accept
+            // small canonical bodies (also rejects duplicate keys).
+            let parsed = (body.len() <= 1024)
+                .then(|| serde_json::from_slice::<serde_json::Value>(body).ok())
+                .flatten()
+                .filter(|v| {
+                    v.is_object() && serde_json::to_vec(v).is_ok_and(|bytes| bytes == body)
+                });
+            return p.request(
+                turn_id,
+                request_id,
+                body,
+                parsed.as_ref(),
+                provider,
+                model,
+                base_url,
+            );
+        }
         let name = format!("t{turn_id}-r{request_id}-request.json");
         let sha = sha256_hex(body);
         let mut inner = self.synchronous().lock().unwrap();
@@ -1252,6 +1365,26 @@ impl AiLogger {
     /// false — the client worker and the panel's
     /// cancellation path race to claim it.
     pub fn request_end(&self, end: RequestEnd) -> bool {
+        if let Storage::Embedded(p) = &self.storage {
+            return p.answer(&BorrowedEnd {
+                turn_id: end.turn_id,
+                request_id: end.request_id,
+                outcome: end.outcome,
+                status: end.status,
+                duration_ms: end.duration_ms,
+                time_to_first_token_ms: end.time_to_first_token_ms,
+                usage: end.usage.as_ref(),
+                error: end.error.as_deref(),
+                response: end.response.as_ref().map(|v| {
+                    (
+                        v.content.as_str(),
+                        v.reasoning.as_str(),
+                        v.need_line.as_deref(),
+                        v.partial,
+                    )
+                }),
+            });
+        }
         let mut inner = self.synchronous().lock().unwrap();
         if !inner.ended_requests.insert((end.turn_id, end.request_id)) {
             return false;
@@ -1343,6 +1476,19 @@ impl AiLogger {
         lines: usize,
         duration_ms: u64,
     ) {
+        if let Storage::Embedded(p) = &self.storage {
+            return p.retrieval(
+                turn_id,
+                retrieval_id,
+                request_id,
+                kind,
+                argument,
+                raw_line,
+                result_text,
+                lines,
+                duration_ms,
+            );
+        }
         let name = format!("t{turn_id}-ret{retrieval_id}-result.txt");
         let mut inner = self.synchronous().lock().unwrap();
         let written = Self::write_payload(
@@ -1397,6 +1543,9 @@ impl AiLogger {
     /// executor is called; `process_started` is false because
     /// this marks dispatch, not confirmed OS process start.
     pub fn execution_start(&self, rec: ExecutionStartRecord) {
+        if let Storage::Embedded(p) = &self.storage {
+            return p.execute(&rec);
+        }
         let mut inner = self.synchronous().lock().unwrap();
         let mut amend = None;
         if let Some(agg) = inner.turns.get_mut(&rec.turn_id) {
@@ -1431,6 +1580,9 @@ impl AiLogger {
     /// disposition (`refused` / `malformed`, historically also `denied`) and reason.
     /// Never accompanied by start/end records.
     pub fn execution_attempt(&self, rec: ExecutionAttemptRecord) -> bool {
+        if let Storage::Embedded(p) = &self.storage {
+            return p.attempt(&rec);
+        }
         let mut inner = self.synchronous().lock().unwrap();
         if !inner.attempted_executions.insert(rec.execution_id) {
             return false;
@@ -1460,6 +1612,9 @@ impl AiLogger {
     /// (`execution_end`): exactly once per execution id; a second
     /// call is a no-op returning false.
     pub fn execution_end(&self, rec: ExecutionEndRecord) -> bool {
+        if let Storage::Embedded(p) = &self.storage {
+            return p.end(&rec);
+        }
         let mut inner = self.synchronous().lock().unwrap();
         if !inner.ended_executions.insert(rec.execution_id) {
             return false;
@@ -1500,6 +1655,9 @@ impl AiLogger {
     /// turn's aggregates, summed from the request and
     /// retrieval records this logger has seen.
     pub fn turn_end(&self, turn_id: u64, outcome: &str) {
+        if let Storage::Embedded(p) = &self.storage {
+            return p.finish(turn_id, outcome);
+        }
         let mut inner = self.synchronous().lock().unwrap();
         let agg = inner.turns.remove(&turn_id).unwrap_or_default();
         let duration_ms = agg
@@ -1548,6 +1706,9 @@ impl AiLogger {
     /// totals). Best-effort and once-only: also called
     /// from `Drop`, so an explicit call is optional.
     pub fn session_end(&self) {
+        if let Storage::Embedded(p) = &self.storage {
+            return p.seal();
+        }
         let mut inner = self.synchronous().lock().unwrap();
         if inner.session_end_written {
             return;

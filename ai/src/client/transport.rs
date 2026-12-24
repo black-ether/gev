@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::config::{AiConfig, AuthMethod};
-use super::protocol::{parse_need, request_body_bytes, AiEvent, ChatMessage, Usage};
+use super::protocol::{need_line, request_body_bytes, AiEvent, ChatMessage, Usage};
 
 /// Spawn the streaming request on a worker thread.
 /// Events arrive on `tx`; setting `cancel` makes the
@@ -160,17 +160,13 @@ fn run_request(
         // `need` is recorded for it.
         let need_line = if outcome.error.is_none()
             && t.need_enabled
-            && parse_need(&outcome.content).is_some()
+            && (!t.logger.is_embedded() || outcome.content.len() <= 4 * 1024 * 1024)
         {
-            outcome
-                .content
-                .lines()
-                .find(|l| l.trim_start().starts_with("NEED:"))
-                .map(|l| l.trim().to_string())
+            need_line(&outcome.content)
         } else {
             None
         };
-        t.logger.request_end(crate::ailog::RequestEnd {
+        t.logger.record_end(crate::ailog::BorrowedEnd {
             turn_id: t.turn_id,
             request_id: t.request_id,
             outcome: if outcome.cancelled {
@@ -183,14 +179,14 @@ fn run_request(
             status: outcome.status,
             duration_ms: outcome.duration_ms,
             time_to_first_token_ms: outcome.ttft_ms,
-            usage: outcome.usage.as_ref().and_then(|u| u.raw.clone()),
-            error: outcome.error.clone(),
-            response: Some(crate::ailog::ResponseData {
-                content: outcome.content.clone(),
-                reasoning: outcome.reasoning.clone(),
+            usage: outcome.usage.as_ref().and_then(|u| u.raw.as_ref()),
+            error: outcome.error.as_deref(),
+            response: Some((
+                &outcome.content,
+                &outcome.reasoning,
                 need_line,
-                partial: outcome.partial,
-            }),
+                outcome.partial,
+            )),
         });
     }
     if outcome.cancelled {

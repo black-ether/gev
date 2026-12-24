@@ -1,7 +1,7 @@
 //! Embedded-only transport. Only the writer constructs or destroys storage.
 use super::*;
 use std::sync::{
-    atomic::AtomicBool,
+    atomic::{AtomicBool, AtomicU8},
     mpsc::{self, Receiver, SyncSender},
 };
 
@@ -36,15 +36,18 @@ fn launch<T: Send + 'static, S>(
     let (sender, rx) = mpsc::sync_channel(SLOTS);
     let (ready, start) = mpsc::sync_channel(1);
     let (finish, done) = mpsc::sync_channel(1);
-    let abandoned = Arc::new(AtomicBool::new(false));
-    let late = abandoned.clone();
+    const PENDING: u8 = 0;
+    const ACCEPTED: u8 = 1;
+    const ABANDONED: u8 = 2;
+    let decision = Arc::new(AtomicU8::new(PENDING));
+    let late = decision.clone();
     let before = Instant::now();
     let worker = std::thread::Builder::new()
         .name("ailog".into())
         .stack_size(1024 * 1024)
         .spawn(move || {
             let Some((dir, storage)) = open() else { return };
-            if late.load(Ordering::Acquire) || ready.send(dir).is_err() {
+            if late.load(Ordering::Acquire) == ABANDONED || ready.send(dir).is_err() {
                 return;
             }
             let ok = drain(storage, rx);
@@ -54,8 +57,15 @@ fn launch<T: Send + 'static, S>(
         .ok()?;
     drop(worker);
     let dir = start.recv_timeout(budget.saturating_sub(before.elapsed()));
-    if dir.is_err() || before.elapsed() >= budget {
-        abandoned.store(true, Ordering::Release);
+    let result = if dir.is_ok() && before.elapsed() < budget {
+        ACCEPTED
+    } else {
+        ABANDONED
+    };
+    decision
+        .compare_exchange(PENDING, result, Ordering::AcqRel, Ordering::Acquire)
+        .ok()?;
+    if result == ABANDONED {
         return None;
     }
     Some(Pipe {
@@ -398,3 +408,278 @@ fn exclusive_private_files() {
 }
 mod encode;
 use encode::*;
+
+mod state;
+use serde_json::Value;
+use state::Action;
+pub(super) use state::Producer;
+pub use state::{bootstrap_embedded_logger, RecordingClose, RecordingStatus};
+use Class::{Lifecycle, Ordinary};
+
+impl Producer {
+    fn start(&self, v: &Value) -> bool {
+        self.submit("session_start", Lifecycle, Action::Plain, None, |e, _| {
+            e.members(v, 0)
+        })
+    }
+    pub(super) fn title(&self, title: Option<&str>) {
+        self.submit("metadata_update", Ordinary, Action::Plain, None, |e, _| {
+            e.optional("title", title.filter(|s| !s.is_empty()))
+        });
+    }
+    pub(super) fn repository(&self, v: Option<&Value>) {
+        self.submit(
+            "repository_update",
+            Ordinary,
+            Action::Plain,
+            None,
+            |e, _| e.value("repository", v.unwrap_or(&Value::Null)),
+        );
+    }
+    pub(super) fn turn(
+        &self,
+        id: u64,
+        question: &str,
+        target: &TargetInfo,
+        effective: Option<&Value>,
+        config: Option<(
+            &crate::client::AiConfig,
+            crate::context::HostPromptKind,
+            bool,
+        )>,
+    ) {
+        self.submit(
+            "turn_start",
+            Lifecycle,
+            Action::Turn(id),
+            None,
+            |e, reduced| {
+                e.field("turn_id", id)?;
+                if reduced {
+                    return e.field("details_omitted", true);
+                }
+                e.text("question", question)?;
+                if target.ranges.len() > 65536 {
+                    return Err(DENIED.into());
+                }
+                e.raw(b",\"target\":{\"ranges\":")?;
+                e.ranges(&target.ranges)?;
+                e.text("kind", target.kind)?;
+                e.text("breadcrumb", &target.breadcrumb)?;
+                e.raw(b"}")?;
+                if let Some((cfg, host, applied)) = &config {
+                    e.raw(b",\"effective\":{\"capabilities\":{\"need\":")?;
+                    e.raw(if cfg.capabilities.need {
+                        b"true}"
+                    } else {
+                        b"false}"
+                    })?;
+                    e.text("profile", &cfg.profile_name)?;
+                    e.field(
+                        "profile_source",
+                        if cfg.profile_name == crate::profile::DEFAULT_PROFILE {
+                            "builtin"
+                        } else {
+                            "file"
+                        },
+                    )?;
+                    e.text("provider", &cfg.provider_name)?;
+                    e.text("model", &cfg.model)?;
+                    e.field("context_policy", cfg.context_policy.as_str())?;
+                    e.prompt_hash(&cfg.system_prompt_extra)?;
+                    e.field(
+                        "system_prompt_extra_chars",
+                        cfg.system_prompt_extra.chars().count(),
+                    )?;
+                    e.field("user_prompt_applied", applied)?;
+                    e.field("host_prompt_kind", host.as_str())?;
+                    e.raw(b"}")?;
+                } else if let Some(v) = effective.filter(|v| !v.is_null()) {
+                    // Opaque precomputed fingerprints have no trustworthy basis.
+                    if v.get("system_prompt_extra_sha256").is_some() {
+                        return Err(DENIED.into());
+                    }
+                    e.value("effective", v)?;
+                }
+                Ok(())
+            },
+        );
+    }
+    pub(super) fn finish(&self, id: u64, outcome: &str) {
+        self.submit("turn_end", Lifecycle, Action::Finish(id), None, |e, _| {
+            e.field("turn_id", id)?;
+            e.tag("outcome", outcome)
+        });
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn request(
+        &self,
+        t: u64,
+        r: u64,
+        wire: &[u8],
+        body: Option<&Value>,
+        provider: &str,
+        model: &str,
+        url: &str,
+    ) {
+        let name = format!("t{t}-r{r}-request.json");
+        let payload = body.map_or(Payload::Missing, |v| Payload::Request(v, wire));
+        self.submit(
+            "request_start",
+            Ordinary,
+            Action::Request(t, r),
+            Some((&name, payload)),
+            |e, reduced| {
+                e.field("turn_id", t)?;
+                e.field("request_id", r)?;
+                e.field("bytes", wire.len())?;
+                if reduced {
+                    return e.field("details_omitted", true);
+                }
+                e.text("provider", provider)?;
+                e.text("model", model)?;
+                e.text("base_url", url)
+            },
+        );
+    }
+    pub(super) fn answer(&self, end: &BorrowedEnd) -> bool {
+        let t = end.turn_id;
+        let r = end.request_id;
+        let name = format!("t{t}-r{r}-response.json");
+        let mut sums = UsageSums::default();
+        if let Some(u) = end.usage {
+            sums.add(u)
+        }
+        let side = end.response.map(|(content, reasoning, need, partial)| {
+            (
+                name.as_str(),
+                Payload::Response(content, reasoning, need, partial),
+            )
+        });
+        self.submit(
+            "request_end",
+            Ordinary,
+            Action::Answer(t, r, sums),
+            side,
+            |e, reduced| {
+                e.field("turn_id", t)?;
+                e.field("request_id", r)?;
+                e.tag("outcome", end.outcome)?;
+                e.field("status", end.status)?;
+                e.field("duration_ms", end.duration_ms)?;
+                e.field("time_to_first_token_ms", end.time_to_first_token_ms)?;
+                if end.response.is_none() {
+                    e.field("response", ())?
+                }
+                if reduced {
+                    e.field("details_omitted", true)?;
+                    e.field("usage", ())?;
+                    return e.field("error", ());
+                }
+                e.value("usage", end.usage.unwrap_or(&Value::Null))?;
+                e.optional("error", end.error)
+            },
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn retrieval(
+        &self,
+        t: u64,
+        r: u64,
+        q: u64,
+        kind: &str,
+        arg: &str,
+        raw: Option<&str>,
+        text: &str,
+        lines: usize,
+        ms: u64,
+    ) {
+        let name = format!("t{t}-ret{r}-result.txt");
+        self.submit(
+            "retrieval",
+            Ordinary,
+            Action::Fetch(t, lines as u64, text.len() as u64),
+            Some((&name, Payload::Text(text))),
+            |e, reduced| {
+                e.field("turn_id", t)?;
+                e.field("retrieval_id", r)?;
+                e.field("request_id", q)?;
+                e.field("lines", lines)?;
+                e.field("bytes", text.len())?;
+                e.field("duration_ms", ms)?;
+                if reduced {
+                    return e.field("details_omitted", true);
+                }
+                e.raw(b",\"need\":{\"raw\":")?;
+                e.nullable(raw)?;
+                e.tag("kind", kind)?;
+                e.text("argument", arg)?;
+                e.raw(b"}")
+            },
+        );
+    }
+    pub(super) fn execute(&self, r: &ExecutionStartRecord) {
+        self.submit(
+            "execution_start",
+            Lifecycle,
+            Action::Execute(r.turn_id, r.execution_id),
+            None,
+            |e, _| {
+                e.field("turn_id", r.turn_id)?;
+                e.field("execution_id", r.execution_id)?;
+                e.field("origin_turn", r.origin_turn)?;
+                e.field("origin_request", r.origin_request)?;
+                e.text("command", &r.command)?;
+                e.tag("dialect", &r.dialect)?;
+                e.text("executable", &r.executable)?;
+                e.text("cwd", &r.cwd)?;
+                e.field("timeout_s", r.timeout_s)?;
+                e.field("timeout_clamped", r.timeout_clamped)?;
+                e.field("process_started", r.process_started)
+            },
+        );
+    }
+    pub(super) fn attempt(&self, r: &ExecutionAttemptRecord) -> bool {
+        self.submit(
+            "execution_attempt",
+            Lifecycle,
+            Action::Attempt(r.turn_id, r.execution_id),
+            None,
+            |e, _| {
+                e.field("turn_id", r.turn_id)?;
+                e.field("execution_id", r.execution_id)?;
+                e.field("executed", false)?;
+                e.tag("disposition", &r.disposition)?;
+                e.text("reason", &r.reason)
+            },
+        )
+    }
+    pub(super) fn end(&self, r: &ExecutionEndRecord) -> bool {
+        self.submit(
+            "execution_end",
+            Lifecycle,
+            Action::End(r.turn_id, r.execution_id, r.duration_ms),
+            None,
+            |e, _| {
+                e.field("turn_id", r.turn_id)?;
+                e.field("execution_id", r.execution_id)?;
+                e.tag("outcome", &r.outcome)?;
+                e.field("exit_code", r.exit_code)?;
+                e.field("duration_ms", r.duration_ms)?;
+                e.field("raw_bytes_observed", r.raw_bytes_observed)?;
+                e.field("sanitised_bytes_produced", r.sanitised_bytes_produced)?;
+                e.field("retained_bytes", r.retained_bytes)?;
+                e.field("omitted_bytes", r.omitted_bytes)?;
+                e.field("sanitised_lines_produced", r.sanitised_lines_produced)?;
+                e.field("retained_lines", r.retained_lines)?;
+                e.field("omitted_lines", r.omitted_lines)?;
+                e.count(r.redactions);
+                e.tag("cleanup", &r.cleanup)?;
+                e.tag("capture_status", &r.capture_status)?;
+                e.tag("artifact_status", &r.artifact_status)
+            },
+        )
+    }
+}
+#[cfg(test)]
+mod verification;

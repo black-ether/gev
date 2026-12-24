@@ -43,13 +43,11 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::ailog::{
-    self, redact_with, AiLogger, RequestEnd, RequestTrace, ResponseData, SecretSet, TargetInfo,
-};
+use super::ailog::{self, redact_with, AiLogger, RequestTrace, SecretSet, TargetInfo};
 use super::client::{
-    parse_need, request_body_bytes, resolve_key_live, spawn_request_traced_with_facts, AiConfig,
-    AiEvent, Capabilities, RequestFacts,
-    AuthMethod, ChatMessage, CredentialStore, KeyResolution, Need, Usage,
+    build_request_body, parse_need, resolve_key_live, spawn_request_traced_with_facts, AiConfig,
+    AiEvent, AuthMethod, Capabilities, ChatMessage, CredentialStore, KeyResolution, Need,
+    RequestFacts, Usage,
 };
 use super::context::{append_shell_layer, est_messages_tokens, system_content_configured};
 use super::exec::collector::normalize_excerpt;
@@ -1366,12 +1364,14 @@ impl Session {
             // so a profile edit between turns is
             // visible as a changed record, never as a
             // silent mid-session drift.
-            let effective = ailog::turn_effective_record(
+            log.configured_turn(
+                tid,
+                question,
+                target,
                 &cfg,
                 self.host_prompt_kind(),
                 self.layer1_applied(&cfg),
             );
-            log.turn_start(tid, question, target, effective);
         }
         if let Some(last) = messages.into_iter().last() {
             self.history.push(last);
@@ -1604,13 +1604,14 @@ impl Session {
         // logger records these exact bytes and the
         // worker sends them verbatim, so the record
         // and the wire cannot drift apart.
-        let body = request_body_bytes(&cfg, &messages);
+        let typed = build_request_body(&cfg, &messages);
+        let body = serde_json::to_vec(&typed).unwrap_or_default();
         let trace = match (self.log.clone(), self.log_turn) {
             (Some(log), Some(tid)) => {
                 self.log_req_seq += 1;
                 let rid = self.log_req_seq;
                 self.secrets.add(key.as_deref());
-                log.request_start(tid, rid, &body, &cfg.provider_name, &cfg.model, &cfg.base_url);
+                log.typed_request(tid, rid, &body, &typed, &cfg);
                 Some(RequestTrace {
                     logger: log,
                     turn_id: tid,
@@ -1759,7 +1760,7 @@ impl Session {
                 .log_req_started
                 .zip(self.log_first_event)
                 .map(|(a, b)| b.duration_since(a).as_millis() as u64);
-            log.request_end(RequestEnd {
+            log.record_end(ailog::BorrowedEnd {
                 turn_id: tid,
                 request_id: self.log_req_seq,
                 outcome: "cancelled",
@@ -1769,14 +1770,9 @@ impl Session {
                 usage: self
                     .last_request
                     .as_ref()
-                    .and_then(|r| r.usage.as_ref()?.raw.clone()),
+                    .and_then(|r| r.usage.as_ref()?.raw.as_ref()),
                 error: None,
-                response: Some(ResponseData {
-                    content: self.cur_answer.clone(),
-                    reasoning: self.cur_reasoning.clone(),
-                    need_line: None,
-                    partial: true,
-                }),
+                response: Some((&self.cur_answer, &self.cur_reasoning, None, true)),
             });
         }
         self.close_turn_cancelled();
@@ -2908,7 +2904,7 @@ impl Session {
                     let raw = text
                         .lines()
                         .find(|l| l.trim_start().starts_with("NEED:"))
-                        .map(|l| l.trim().to_string());
+                        .map(str::trim);
                     outcomes.push(Outcome::AnswerCompleted {
                         usage,
                         disposition: AnswerDisposition::DiscardedNeed,
@@ -2950,7 +2946,7 @@ impl Session {
     fn do_fetch(
         &mut self,
         need: Need,
-        raw_line: Option<String>,
+        raw_line: Option<&str>,
         doc: &dyn HostDocument,
         outcomes: &mut Vec<Outcome>,
     ) -> PollEnd {
@@ -2965,18 +2961,22 @@ impl Session {
         // before.
         if let (Some(log), Some(tid)) = (self.log.clone(), self.log_turn) {
             self.log_ret_seq += 1;
+            let range;
             let (kind, argument) = match &need {
-                Need::Lines(a, b) => ("lines", format!("{a}-{b}")),
-                Need::Section(p) => ("section", p.clone()),
-                Need::Find(t) => ("find", t.clone()),
+                Need::Lines(a, b) => {
+                    range = format!("{a}-{b}");
+                    ("lines", range.as_str())
+                }
+                Need::Section(p) => ("section", p.as_str()),
+                Need::Find(t) => ("find", t.as_str()),
             };
             log.retrieval(
                 tid,
                 self.log_ret_seq,
                 self.log_req_seq,
                 kind,
-                &argument,
-                raw_line.as_deref(),
+                argument,
+                raw_line,
                 &fetched.content,
                 fetched.line_count,
                 fetch_started.elapsed().as_millis() as u64,

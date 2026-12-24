@@ -31,7 +31,7 @@ Verify, archive, commit after complete each major step and push at the end. Stop
 - [x] Bounded reservations, producer encoding and writer ownership
 - [x] Private destination and sidecar creation
 - [x] Redaction before queue admission
-- [ ] Ordered publication, explicit degradation and bounded closure
+- [x] Ordered publication, explicit degradation and bounded closure
 - [ ] Deterministic failure-isolation tests and required native verification
 
 Windows gev-ai lib ailog passed 24. Storage split and isolated thread transport are private pending wiring. Entry clock read after initial branch and workflow check. Baseline 13e790e, Windows locked release gev.exe 9,455,616 bytes.
@@ -41,3 +41,13 @@ Windows gev-ai lib ailog passed 25 including exact ledger limits and queued disc
 Windows gev-ai lib embedded passed 3 including exclusive creation and simultaneous reading. Wdk_Foundation and Wdk_Storage_FileSystem enable handle-relative NtCreateFile and NtQuerySecurityObject. No new package.
 
 Windows gev-ai lib embedded passed 4. Inspected pre-admission bytes for raw and escaped overlapping keys, digest basis and unsafe dynamic keys. Linux ext4 gev-ai lib embedded passed 3 at c645adf.
+
+Windows gev-ai lib ailog passed 28, including both shell capability settings, independent sidecar hashes, late totals, sealing with live references and legacy compatibility. Repeated after resuming.
+
+## Follow-ups
+```
+usage out, let's pause for a moment.
+```
+```
+you can continue and finish the task now
+```

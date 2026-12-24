@@ -42,6 +42,24 @@ pub enum Need {
 /// NEED line is a request, not a final answer. Malformed
 /// lines yield `None` (the reply is then shown as-is).
 pub fn parse_need(reply: &str) -> Option<Need> {
+    Some(match borrowed_need(reply)?.1 {
+        NeedRef::Lines(a, b) => Need::Lines(a, b),
+        NeedRef::Section(s) => Need::Section(s.to_owned()),
+        NeedRef::Find(s) => Need::Find(s.to_owned()),
+    })
+}
+
+enum NeedRef<'a> {
+    Lines(usize, usize),
+    Section(&'a str),
+    Find(&'a str),
+}
+
+pub(super) fn need_line(reply: &str) -> Option<&str> {
+    Some(borrowed_need(reply)?.0)
+}
+
+fn borrowed_need(reply: &str) -> Option<(&str, NeedRef<'_>)> {
     for line in reply.lines() {
         let Some(rest) = line.trim_start().strip_prefix("NEED:") else {
             continue;
@@ -59,19 +77,19 @@ pub fn parse_need(reply: &str) -> Option<Need> {
             if a == 0 || b == 0 {
                 return None;
             }
-            return Some(Need::Lines(a, b));
+            return Some((line.trim(), NeedRef::Lines(a, b)));
         }
         if let Some(arg) = rest.strip_prefix("section") {
             let name = unquote(arg);
             if !name.is_empty() {
-                return Some(Need::Section(name));
+                return Some((line.trim(), NeedRef::Section(name)));
             }
             return None;
         }
         if let Some(arg) = rest.strip_prefix("find") {
             let term = unquote(arg);
             if !term.is_empty() {
-                return Some(Need::Find(term));
+                return Some((line.trim(), NeedRef::Find(term)));
             }
             return None;
         }
@@ -82,12 +100,12 @@ pub fn parse_need(reply: &str) -> Option<Need> {
 
 /// Strip one layer of surrounding double quotes (the
 /// protocol's spelling), else take the text as-is.
-fn unquote(arg: &str) -> String {
+fn unquote(arg: &str) -> &str {
     let arg = arg.trim();
     if arg.len() >= 2 && arg.starts_with('"') && arg.ends_with('"') {
-        arg[1..arg.len() - 1].to_string()
+        &arg[1..arg.len() - 1]
     } else {
-        arg.to_string()
+        arg
     }
 }
 
