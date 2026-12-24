@@ -750,15 +750,21 @@ fn command_logging_is_opt_in_only() {
     // lands as the ask's does.
     let stub = start_stub(COMMAND);
     let home = stored_home("logging", &stub);
+    let profiles = home.ai().parent().unwrap().join("profiles");
+    std::fs::create_dir(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("research.toml"),
+        "provider = \"Cli Alpha\"\n[capabilities]\nneed = true\nshell = true\n",
+    ).unwrap();
     let logs = home.root.join("logs");
     let output = home.run_with_env(
-        &["-c", "list files", "--shell", "bash"],
+        &["--profile", "research", "-c", "list files", "--shell", "bash"],
         &[("GEV_AI_LOG_DIR", logs.as_path())],
     );
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert!(!logs.exists(), "a default -c run creates no log directory");
     let output = home.run_with_env(
-        &["--log", "-c", "list files", "--shell", "bash"],
+        &["--log", "--profile", "research", "-c", "list files", "--shell", "bash"],
         &[("GEV_AI_LOG_DIR", logs.as_path())],
     );
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));

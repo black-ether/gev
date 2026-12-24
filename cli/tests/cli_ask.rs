@@ -64,6 +64,7 @@ fn serve_connection(
     chat_response: &str,
     seen_heads: &Mutex<Vec<String>>,
     seen_bodies: &Mutex<Vec<String>>,
+    before_response: &mut impl FnMut(),
 ) -> bool {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -100,10 +101,15 @@ fn serve_connection(
     lock_unpoisoned(seen_heads).push(head);
     lock_unpoisoned(seen_bodies)
         .push(String::from_utf8_lossy(&buf[body_at..body_at + len]).into_owned());
+    before_response();
     stream.write_all(chat_response.as_bytes()).is_ok() && stream.flush().is_ok()
 }
 
 fn start_stub(reply_text: &str) -> Stub {
+    start_gated_stub(reply_text, || {})
+}
+
+fn start_gated_stub(reply_text: &str, mut before_response: impl FnMut() + Send + 'static) -> Stub {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let heads = Arc::new(Mutex::new(Vec::new()));
@@ -127,7 +133,7 @@ fn start_stub(reply_text: &str) -> Stub {
             stream
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
-            if !serve_connection(&mut stream, &chat_response, &seen_heads, &seen_bodies) {
+            if !serve_connection(&mut stream, &chat_response, &seen_heads, &seen_bodies, &mut before_response) {
                 dropped_count.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -222,6 +228,10 @@ impl TempHome {
     /// (the log tests point `GEV_AI_LOG_DIR` into
     /// the fixture home this way).
     fn run_with_env(&self, args: &[&str], extra_env: &[(&str, &std::path::Path)]) -> Output {
+        self.command(args, extra_env).output().expect("the gev binary runs")
+    }
+
+    fn command(&self, args: &[&str], extra_env: &[(&str, &std::path::Path)]) -> Command {
         let workdir = self.root.join("work");
         std::fs::create_dir_all(&workdir).unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_gev"));
@@ -246,7 +256,7 @@ impl TempHome {
         ] {
             cmd.env_remove(var);
         }
-        cmd.output().expect("the gev binary runs")
+        cmd
     }
 }
 
@@ -478,11 +488,7 @@ fn is_log_artifact(relative: &std::path::Path) -> bool {
 
 #[test]
 fn a_default_ask_writes_no_log_files() {
-    // Even with a log directory fully configured
-    // (GEV_AI_LOG_DIR pointing into the home), a
-    // default invocation attaches no logger: the
-    // ask answers, and the log base is never even
-    // created. Logging is the --log flag's alone.
+    // The built-in NEED-only profile stays off even with a destination.
     let stub = start_stub(REPLY);
     let home = stored_home("nolog", &stub);
     let logs = home.root.join("logs");
@@ -502,6 +508,53 @@ fn a_default_ask_writes_no_log_files() {
         .filter(|p| is_log_artifact(p))
         .collect();
     assert!(artifacts.is_empty(), "no log artifacts in the home: {artifacts:?}");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn shell_profile_records_before_the_first_response_without_a_tool_call() {
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    let (seen, request) = mpsc::sync_channel(1);
+    let (release, gate) = mpsc::channel();
+    let stub = start_gated_stub(REPLY, move || {
+        seen.send(()).unwrap();
+        let _ = gate.recv_timeout(Duration::from_secs(15));
+    });
+    let home = stored_home("shell-default", &stub);
+    let profiles = home.ai().parent().unwrap().join("profiles");
+    std::fs::create_dir(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("research.toml"),
+        "provider = \"Cli Alpha\"\n[capabilities]\nneed = false\nshell = true\n",
+    ).unwrap();
+    let logs = home.home.join(".gev").join("sessions");
+    let child = home.command(&["--profile", "research", "What does alpha do?"], &[])
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    request.recv_timeout(Duration::from_secs(10)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let events = loop {
+        if let Some(dir) = session_dirs(&logs).first() {
+            if let Ok(rows) = std::fs::read_to_string(dir.join("events.jsonl")) {
+                if rows.lines().any(|line| line.contains("\"kind\":\"request_start\"") && line.ends_with('}')) {
+                    break dir.join("events.jsonl");
+                }
+            }
+        }
+        assert!(Instant::now() < deadline, "request record while provider is held");
+        std::thread::yield_now();
+    };
+    release.send(()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(events).unwrap().lines()
+        .map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(rows[0]["kind"], "session_start");
+    assert_eq!(rows.last().unwrap()["kind"], "session_end");
+    assert!(!rows.iter().any(|row| row["kind"] == "execution_start"));
     assert_eq!(stub.dropped(), 0);
 }
 

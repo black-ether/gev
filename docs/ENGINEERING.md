@@ -203,15 +203,16 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
 - **Invariant:** A resolved key is handed to the AI research logger
   for one purpose only: scrubbing. Every event line and payload is
   scrubbed (`[redacted]`, with redaction accounting) before writing.
-  Hosts register the key with the logger at attach time; logging
-  itself is off by default in the CLI (dedicated leading `--log`
-  flag) and never changes what is sent.
+  Hosts register the key with the logger at attach time. Embedded
+  asks record by default with effective SHELL. Leading `--log`
+  requests CLI recording regardless of capability. Recording never
+  changes what is sent.
 - **Why:** The log captures questions, documents and payloads — a
   key pasted into a question, or echoed in a payload, must not land
   on disk in clear text.
 - **Enforced by:** `AiLogger::add_secret` and the scrub path in
   `ai/src/ailog.rs`; both hosts call `add_secret` when attaching a
-  logger (editor panel; `attach_cli_logger` in `cli/src/main.rs`).
+  logger (editor panel and `cli/src/recording.rs`).
   Canary-verified end to end (A8g): tests
   `a8g_log_redaction_verified_across_ask_document_and_model_flows`
   (`cli/tests/cli_ask.rs`) and
@@ -772,14 +773,12 @@ implemented behaviour and does not enable a host.
   boundary and committed-turn capability snapshot), Ctrl+C bridging
   and cancellation, and generation-only `gev -c` (never executes a
   generated command).
-- **Logging defaults and overrides.** Current logging remains opt-in
-  for the CLI via `--log` and editor-configured via `log_dir`; explicit
-  overrides (`GEV_AI_LOG_DIR`, `ai.toml` `log_dir`, with explicit empty
-  disabling) remain supported. SE3 will change the default only:
-  agentic invocations with effective NEED or SHELL capabilities log by
-  default; ordinary question-and-answer and `gev -c` do not log by
-  default; explicit logging overrides remain supported in both
-  directions.
+- **Logging defaults and overrides.** The embedded CLI resolves the
+  default from effective SHELL before Session creation. NEED-only
+  asks and command generation default to off. Daemon asks use the
+  leading `--log` opt-in, and the editor uses an explicit destination.
+  Nonblank `GEV_AI_LOG_DIR` overrides `ai.toml` `log_dir`. An explicit
+  empty `log_dir` disables recording when there is no winning override.
 - **Recording, redaction, spill and degradation.** SE3 will complete
   SE0 A7–A11 execution-start, execution-end and attempt recording,
   redaction, the 8 MiB spill bound or compliant omission, aggregate

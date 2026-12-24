@@ -1,6 +1,6 @@
 //! Shared by the CLI test build and the self-spawning integration harness.
 use super::*;
-use crate::session_driver::LogSetting;
+use crate::recording::Setting;
 use gev_ai::client::{AiConfig, AuthMethod};
 use gev_ai::exec::shutdown_probe::{Probe, Stage};
 use gev_ai::exec::{CustodyId, ExecScope, ShutdownOutcome};
@@ -153,7 +153,13 @@ fn assert_closed(executor: &PlatformExecutor) {
 pub(crate) fn child(case: &str, outstanding: bool) -> i32 {
     let stop = AtomicBool::new(false);
     let sink = diagnostics::Diagnostics::stderr().unwrap();
-    let owner = EmbeddedOwner::bind(config(case), None, "").unwrap();
+    let cfg = config(case);
+    let logging = if case == "logger" {
+        Setting::resolve(&cfg, gev_ai::context::HostPromptKind::Cli, true, Some(""), &|_| None)
+    } else {
+        Setting::Off
+    };
+    let owner = EmbeddedOwner::bind(cfg, None, "", logging).unwrap();
     let executor = owner.executor.clone();
     let core = probe(&owner);
     if case == "partial" {
@@ -237,18 +243,12 @@ pub(crate) fn child(case: &str, outstanding: bool) -> i32 {
             breadcrumb: String::new(),
         };
         let mut armed = false;
-        let logging = if case == "logger" {
-            LogSetting::MissingDirectory
-        } else {
-            LogSetting::Off
-        };
         owner.drive(
             0,
             "question",
             message,
             &target,
             &Empty,
-            &logging,
             &stop,
             |event| {
                 match event {
@@ -260,7 +260,6 @@ pub(crate) fn child(case: &str, outstanding: bool) -> i32 {
                         std::env::remove_var("GEV_FIXTURE_TOKEN");
                         armed = true;
                     }
-                    Event::Diagnostic(_) if case == "logger" => observed = true,
                     Event::Failed(_) if case == "send" || (case == "retry" && armed) => {
                         observed = true
                     }
@@ -291,9 +290,7 @@ pub(crate) fn child(case: &str, outstanding: bool) -> i32 {
                         if case == "late-stop" {
                             stop.store(true, Ordering::SeqCst);
                         }
-                        if case != "logger" {
-                            observed = true;
-                        }
+                        observed = true;
                         if case == "emitter" {
                             return false;
                         }
@@ -356,7 +353,7 @@ pub(crate) fn child(case: &str, outstanding: bool) -> i32 {
         assert_closed(&executor);
         #[cfg(windows)]
         assert_closed(&PlatformExecutor::new());
-        assert!(EmbeddedOwner::bind(AiConfig::default(), None, "").is_err());
+        assert!(EmbeddedOwner::bind(AiConfig::default(), None, "", Setting::Off).is_err());
     }
     if matches!(
         case,
@@ -402,7 +399,7 @@ pub(crate) fn arithmetic(case: &str) {
             }
         }
     }
-    let mut owner = EmbeddedOwner::bind(AiConfig::default(), None, "").unwrap();
+    let mut owner = EmbeddedOwner::bind(AiConfig::default(), None, "", Setting::Off).unwrap();
     let core = probe(&owner);
     let mut pending = None;
     let mut release = None;
@@ -417,7 +414,6 @@ pub(crate) fn arithmetic(case: &str) {
     let ms = if case == "zero" { 4000 } else { 2998 };
     let done = owner.finish(
         &AtomicBool::new(false),
-        None,
         Fake {
             elapsed: Cell::new(Duration::from_millis(ms)),
             release: RefCell::new(release),

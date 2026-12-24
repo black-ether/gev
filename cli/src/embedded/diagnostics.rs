@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
-pub(super) const MAX_BYTES: usize = 4096;
+pub(crate) const MAX_BYTES: usize = 4096;
 const FLUSH: Duration = Duration::from_millis(100);
 
 fn duplicate() -> io::Result<File> {
@@ -19,16 +19,18 @@ fn duplicate() -> io::Result<File> {
         use std::os::windows::io::AsHandle;
         Ok(io::stderr().as_handle().try_clone_to_owned()?.into())
     }
+    #[cfg(not(any(unix, windows)))]
+    Err(io::ErrorKind::Unsupported.into())
 }
 
-pub(super) struct Diagnostics {
+pub(crate) struct Diagnostics {
     normal: SyncSender<String>,
     urgent: SyncSender<String>,
     ack: Receiver<bool>,
 }
 
 impl Diagnostics {
-    pub(super) fn stderr() -> Option<Self> {
+    pub(crate) fn stderr() -> Option<Self> {
         Self::start(duplicate().ok()?).ok()
     }
 
@@ -67,27 +69,35 @@ impl Diagnostics {
         })
     }
 
-    pub(super) fn submit(&self, note: &str) {
+    pub(crate) fn submit(&self, note: &str) {
         if note.len() <= MAX_BYTES {
             let _ = self.normal.try_send(note.to_owned());
         }
     }
 
-    pub(super) fn finish(self, summary: Option<String>, window: &FlushWindow) -> bool {
+    pub(crate) fn begin_close(self, summary: Option<String>) -> Option<DiagnosticReceipt> {
         if let Some(text) = summary {
             if text.len() > MAX_BYTES || self.urgent.try_send(text).is_err() {
-                return false;
+                return None;
             }
         }
         drop(self.normal);
-        self.ack.recv_timeout(window.remaining()).unwrap_or(false)
+        Some(DiagnosticReceipt(self.ack))
     }
 }
 
-/// All final acknowledgements, including future recording, share this start.
-pub(super) struct FlushWindow(pub Instant);
+pub(crate) struct DiagnosticReceipt(Receiver<bool>);
+
+impl DiagnosticReceipt {
+    pub(crate) fn wait(self, remaining: Duration) -> bool {
+        self.0.recv_timeout(remaining).unwrap_or(false)
+    }
+}
+
+/// Both final acknowledgements share this start.
+pub(crate) struct FlushWindow(pub Instant);
 impl FlushWindow {
-    pub(super) fn remaining(&self) -> Duration {
+    pub(crate) fn remaining(&self) -> Duration {
         FLUSH.saturating_sub(self.0.elapsed())
     }
 }
@@ -142,7 +152,10 @@ mod tests {
         sink.submit("queued");
         sink.submit("lost");
         let window = FlushWindow(Instant::now());
-        assert!(!sink.finish(Some("urgent".into()), &window));
+        assert!(!sink
+            .begin_close(Some("urgent".into()))
+            .unwrap()
+            .wait(window.remaining()));
         assert_eq!(window.remaining(), Duration::ZERO);
         drop(release);
         assert_eq!(

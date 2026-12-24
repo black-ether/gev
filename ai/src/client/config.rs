@@ -1414,17 +1414,13 @@ model = "google/gemma-4-31b-it:free"
 # protocol instructions, which always apply.
 # system_prompt_extra = ""
 
-# Optional research logging destination (off by
-# default unless a host requests recording): when a
-# log directory is configured here — or via the
-# GEV_AI_LOG_DIR environment variable, which wins —
-# each requested recording writes its AI sessions
-# (questions, request bodies, responses, usage,
-# fetches) as JSONL plus payload files under
-# <dir>/<session>/. A requested recording with no
-# custom destination uses ~/.gev/sessions; set
-# log_dir = "" to disable recording explicitly. API
-# keys are never recorded. See docs/tui/AI.md,
-# "Research logging".
+# Research logs retain prompts, document context, requests, responses,
+# usage and fetches as JSONL and payload files. Embedded asks record by
+# default with effective SHELL only. NEED-only asks and gev -c default
+# to off. A leading --log requests recording for one CLI invocation.
+# A nonblank GEV_AI_LOG_DIR overrides log_dir. With neither set, a
+# requested recording uses ~/.gev/sessions. Set log_dir = "" to disable
+# recording if there is no environment override. The editor requires
+# a configured destination. API keys are scrubbed.
 # log_dir = ""
 "##;

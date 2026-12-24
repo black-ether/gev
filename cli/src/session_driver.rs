@@ -12,6 +12,8 @@ use gev_ai::session::{
 use serde::{Deserialize, Serialize};
 
 use crate::Store;
+use crate::diagnostics::Diagnostics;
+use crate::recording::{Recording, Setting};
 
 pub(crate) const TURN_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -66,6 +68,7 @@ pub(crate) struct Boundary<'a> {
 /// Session ownership is independent of the event consumer and the transport.
 pub(crate) struct Driver {
     session: Session,
+    recording: Recording,
     #[cfg(test)]
     pub(crate) timeout: Option<Duration>,
     #[cfg(test)]
@@ -111,11 +114,36 @@ impl Driver {
         }
         Self {
             session,
+            recording: Recording::new(Setting::Off),
             #[cfg(test)]
             timeout: None,
             #[cfg(test)]
             disconnect: false,
         }
+    }
+
+    pub(crate) fn new_embedded(
+        cfg: AiConfig,
+        store: Option<Store>,
+        system_prompt: &str,
+        kind: gev_ai::context::HostPromptKind,
+        setting: Setting,
+    ) -> Self {
+        let mut driver = Self::new(cfg, store, system_prompt, kind);
+        driver.recording = Recording::new(setting);
+        driver
+    }
+
+    pub(crate) fn close_recording(
+        &mut self,
+        sink: Option<&Diagnostics>,
+    ) -> Option<gev_ai::ailog::RecordingClose> {
+        self.recording.sample(&self.session, sink);
+        self.recording.take_close()
+    }
+
+    pub(crate) fn recording_logger(&self) -> Option<&gev_ai::ailog::AiLogger> {
+        self.session.logger().map(|logger| logger.as_ref())
     }
 
     /// A driver over a session the host retained from an
@@ -217,6 +245,39 @@ impl Driver {
         target: &TargetInfo,
         doc: &dyn HostDocument,
         logging: &LogSetting,
+        cancelled: impl FnMut() -> bool,
+        emit: impl FnMut(Event) -> bool,
+        observe: impl FnMut(Boundary),
+        capture: impl FnMut(&[Outcome], &Session),
+    ) {
+        self.drive_inner(question, first_message, target, doc, Some(logging), None, || true, cancelled, emit, observe, capture);
+    }
+
+    pub(crate) fn drive_embedded(
+        &mut self,
+        question: &str,
+        first_message: String,
+        target: &TargetInfo,
+        doc: &dyn HostDocument,
+        sink: Option<&Diagnostics>,
+        fresh: impl FnMut() -> bool,
+        cancelled: impl FnMut() -> bool,
+        emit: impl FnMut(Event) -> bool,
+        observe: impl FnMut(Boundary),
+        capture: impl FnMut(&[Outcome], &Session),
+    ) {
+        self.drive_inner(question, first_message, target, doc, None, sink, fresh, cancelled, emit, observe, capture);
+    }
+
+    fn drive_inner(
+        &mut self,
+        question: &str,
+        first_message: String,
+        target: &TargetInfo,
+        doc: &dyn HostDocument,
+        legacy: Option<&LogSetting>,
+        sink: Option<&Diagnostics>,
+        mut fresh: impl FnMut() -> bool,
         mut cancelled: impl FnMut() -> bool,
         mut emit: impl FnMut(Event) -> bool,
         mut observe: impl FnMut(Boundary),
@@ -236,14 +297,21 @@ impl Driver {
         // only when the session has none. A fresh session
         // never has one here, so one-shot behavior is
         // unchanged.
-        if self.session.logger().is_none() {
-            if let Some(note) = crate::attach_cli_logger(&mut self.session, logging) {
-                if !emit(Event::Diagnostic(note)) {
-                    return;
+        if let Some(logging) = legacy {
+            if self.session.logger().is_none() {
+                if let Some(note) = crate::attach_cli_logger(&mut self.session, logging) {
+                    if !emit(Event::Diagnostic(note)) {
+                        return;
+                    }
                 }
             }
+        } else {
+            self.recording.attach(&mut self.session, sink);
         }
         let messages = vec![ChatMessage::user(first_message)];
+        if !fresh() {
+            return;
+        }
         let mut outcome = self.session.send(question, messages.clone(), target);
         if let SendOutcome::CapWarning { est_tokens } = outcome {
             if !emit(Event::Diagnostic(format!(
@@ -253,6 +321,9 @@ impl Driver {
             }
             if cancelled() {
                 emit(Event::Cancelled);
+                return;
+            }
+            if !fresh() {
                 return;
             }
             outcome = self.session.send(question, messages, target);
@@ -299,6 +370,7 @@ impl Driver {
             // A completed poll may already have committed the answer. Capture
             // that fact before any fallible observation or partial delivery.
             capture(&batch, &self.session);
+            self.recording.sample(&self.session, sink);
             let after = self.session.request_ordinal();
             debug_assert!(after == before || after == before + 1);
             let started = after != before;

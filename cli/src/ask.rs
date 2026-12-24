@@ -1,17 +1,19 @@
 use std::io::Write;
 use std::path::PathBuf;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::time::Instant;
 
 use gev_ai::client::{AiConfig, AiProviders};
 use gev_ai::retrieval::HostDocument;
-use gev_ai::session::Session;
 
 use crate::daemon;
 use crate::document::{build_file_document, EmptyDoc, SnapshotDoc};
 use crate::prepare::{dispatch_after_prepare, env_get, prepare_for_backend, Selection};
 use crate::prompt::{Prompt, TerminalPrompt};
-use crate::session_driver::{self, LogSetting};
+use crate::diagnostics::{Diagnostics, FlushWindow};
+use crate::recording::{self, Setting};
+use crate::session_driver;
 use crate::setup::Store;
-use crate::VERSION;
 
 /// One ask, fully specified (A8f): the question,
 /// its optional document sources (a `--file`
@@ -209,49 +211,6 @@ pub(super)     fn first_message(&self, policy: gev_ai::client::ContextPolicy) ->
 /// editor's core — is what reaches the wire.
 pub(super) const CLI_SYSTEM_PROMPT: &str = "";
 
-/// Attach the existing research logger in the process executing the turn.
-pub(super) fn attach_cli_logger(session: &mut Session, logging: &LogSetting) -> Option<String> {
-    let (dir, label) = match logging {
-        LogSetting::Off => return None,
-        LogSetting::MissingDirectory => return Some(
-            "gev: --log: no log directory could be resolved (set log_dir in ai.toml, GEV_AI_LOG_DIR, or a home directory for ~/.gev/sessions) — asking without logging".into()
-        ),
-        LogSetting::Directory { path, label } => (path, label),
-    };
-    // The bootstrap itself — create, scrub-secret
-    // registration, the session_start record — is the
-    // shared gev-ai helper (PG1); this host keeps only
-    // its LogSetting resolution and its failure wording.
-    // The key resolution lives inside the closure: it
-    // runs only after the logger has been created, so
-    // an uncreatable log directory causes no credential
-    // access at all (E1).
-    let Some(logger) = gev_ai::ailog::bootstrap_logger(dir, session.id(), || {
-        let cfg = session.config().expect("the driver installs a config");
-        let key = gev_ai::client::resolve_key_live(
-            cfg,
-            session.credential_store().map(|store| &**store),
-        )
-        .into_key();
-        let record = gev_ai::ailog::session_start_record(
-            cfg,
-            VERSION,
-            key.is_some(),
-            label,
-            serde_json::json!({"host": "gev-cli", "title": session.title()}),
-        );
-        (vec![key], record)
-    }) else {
-        return Some(format!("gev: --log: the log directory {label} could not be created — asking without logging"));
-    };
-    if let Err(refusal) = session.attach_logger(logger) {
-        return Some(format!(
-            "gev: --log: the research logger could not be attached ({refusal}) — asking without logging"
-        ));
-    }
-    None
-}
-
 pub(super) fn run_turn(
     turn: &Turn,
     cfg: &AiConfig,
@@ -261,29 +220,50 @@ pub(super) fn run_turn(
     announce: &str,
     system_prompt: &str,
     kind: gev_ai::context::HostPromptKind,
+    mut verify_fresh: impl FnMut() -> Result<(), i32>,
 ) -> Result<String, i32> {
     eprintln!("{announce}");
-    let logging = LogSetting::resolve(log, log_dir_cfg).unwrap_or_else(|error| {
-        eprintln!("gev: --log: {error} — asking without logging");
-        LogSetting::Off
-    });
+    let setting = Setting::resolve(cfg, kind, log, log_dir_cfg, &env_get);
+    let sink = (setting != Setting::Off).then(Diagnostics::stderr).flatten();
     let doc: &dyn HostDocument = match &turn.doc {
         Some(doc) => doc,
         None => &EmptyDoc,
     };
-    let mut driver = session_driver::Driver::new(cfg.clone(), store, system_prompt, kind);
+    let mut driver = session_driver::Driver::new_embedded(cfg.clone(), store, system_prompt, kind, setting);
     let mut output = session_driver::Output::default();
-    driver.drive(
-        &turn.question,
-        turn.first_message(cfg.context_policy),
-        &turn.target,
-        doc,
-        &logging,
-        || false,
-        |event| {
-            output.apply(event);
-            true
-        },
-    );
-    output.finish()
+    let mut stale = None;
+    let driven = catch_unwind(AssertUnwindSafe(|| {
+        driver.drive_embedded(
+            &turn.question,
+            turn.first_message(cfg.context_policy),
+            &turn.target,
+            doc,
+            sink.as_ref(),
+            || match verify_fresh() {
+                Ok(()) => true,
+                Err(code) => {
+                    stale = Some(code);
+                    false
+                }
+            },
+            || false,
+            |event| {
+                output.apply(event);
+                true
+            },
+            |_| {},
+            |_, _| {},
+        );
+    }));
+    let retired = catch_unwind(AssertUnwindSafe(|| driver.cancel()));
+    let window = FlushWindow(Instant::now());
+    let close = driver.close_recording(sink.as_ref());
+    recording::finish(close, sink, None, window);
+    if let Err(panic) = driven.and(retired) {
+        resume_unwind(panic);
+    }
+    match stale {
+        Some(code) => Err(code),
+        None => output.finish(),
+    }
 }

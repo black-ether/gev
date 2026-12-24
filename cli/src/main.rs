@@ -19,13 +19,8 @@
 //! entirely), plus `--help`, `--version`.
 //! Document-free questions only.
 //!
-//! A8b follow-up (Jojo's directives): the ask is
-//! unlogged by default — research logging is a
-//! dedicated flag, `--log`, which attaches the
-//! engine logger exactly as the editor does (same
-//! directory resolution, same record machinery);
-//! without it no logger exists and no log file is
-//! ever created. And the CLI speaks with its OWN
+//! A leading `--log` requests research recording. An embedded ask
+//! defaults to recording with effective SHELL. The CLI speaks with its OWN
 //! system prompt — empty for now — never the
 //! editor's document-protocol core: the session is
 //! handed the CLI's prompt through gev-ai's
@@ -132,6 +127,8 @@ mod ask;
 mod clipboard;
 mod command;
 mod daemon;
+#[path = "embedded/diagnostics.rs"]
+mod diagnostics;
 mod document;
 mod embedded;
 mod extensions;
@@ -140,6 +137,7 @@ mod model_picker;
 mod prepare;
 mod profile_cmd;
 mod prompt;
+mod recording;
 mod session_driver;
 mod setup;
 mod shell;
@@ -148,7 +146,8 @@ mod update;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use ask::{attach_cli_logger, Turn};
+pub(crate) use ask::Turn;
+pub(crate) use recording::attach_cli_logger;
 pub(crate) use document::{find_snapshot_lines, render_outline_text};
 #[cfg(test)]
 pub(crate) use document::SnapshotDoc;
@@ -188,6 +187,12 @@ USAGE:
     gev ext                    extensions (see gev ext --help)
     gev --help | gev --version  show help or version
     gev --update | --rollback  install a verified release or restore the previous version
+
+RESEARCH LOGS
+    Embedded asks record by default only with effective SHELL. NEED-only asks and -c default to off.
+    A leading --log records prompts, document context, requests, responses and usage.
+    GEV_AI_LOG_DIR overrides ai.toml log_dir. The default destination is ~/.gev/sessions.
+    Set log_dir = \"\" to disable recording when GEV_AI_LOG_DIR is unset or blank.
 
 EXIT CODES: 0 success · 1 failure · 2 usage error · 130 interrupted
 ";

@@ -236,10 +236,8 @@ pub(super) fn prepare_for_backend(
     };
 
     let providers = AiProviders::load_from(ai_path);
-    // The configured research-log directory rides
-    // along for the --log path: the merge inside
-    // resolve_for_use clones the file's set, so the
-    // value here is the resolved set's own.
+    // Resolve recording from the effective config after setup. The destination
+    // is a top-level provider setting and preserves an explicit blank.
     let log_dir_cfg = providers.log_dir.clone();
     let profiles_dir = ai_path
         .parent()
@@ -517,5 +515,6 @@ pub(super) fn dispatch_after_prepare(
         &announce,
         CLI_SYSTEM_PROMPT,
         gev_ai::context::HostPromptKind::Cli,
+        || verify_fresh_before_dispatch(ai_path, state_path, cfg, sel),
     )
 }

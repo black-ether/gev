@@ -1,5 +1,8 @@
 //! Keep full structured evidence. Only the rendering is lossy.
-use super::diagnostics::MAX_BYTES;
+use crate::diagnostics::MAX_BYTES;
+use gev_ai::ailog::{
+    AiLogger, ExecutionShutdown, ShutdownDecision, ShutdownPending, ShutdownRow, ShutdownSummary,
+};
 use gev_ai::exec::{
     CustodyId, CustodyPhase, CustodyReport, DispatchId, ExecutionId, ExecutorFailure,
     ResourceState, ResourceStatus, ShutdownOutcome,
@@ -44,6 +47,8 @@ pub(super) struct Health {
 pub(super) struct Row {
     pub returned: bool,
     pub session: bool,
+    pub returned_execution: Option<ExecutionId>,
+    pub session_execution: Option<ExecutionId>,
     pub report: Option<CustodyReport>,
     pub resource: Option<ResourceStatus>,
     pub hold: Option<ExecutionHold>,
@@ -76,7 +81,9 @@ impl Health {
     pub fn record(&mut self, outcome: ShutdownOutcome) {
         if let ShutdownOutcome::Outstanding(reports) = &outcome {
             for r in reports {
-                self.merge(r.clone()).returned = true;
+                let row = self.merge(r.clone());
+                row.returned = true;
+                row.returned_execution = Some(r.execution_id);
             }
         }
         self.shutdown = Some(outcome);
@@ -85,7 +92,10 @@ impl Health {
     pub fn reconcile(&mut self, snapshot: Snapshot) {
         self.pending = Some(snapshot.pending);
         for r in snapshot.reports {
-            self.merge(r).session = true;
+            let execution = r.execution_id;
+            let row = self.merge(r);
+            row.session = true;
+            row.session_execution = Some(execution);
         }
         for r in snapshot.resources {
             let key = (Some(r.report.custody_id), r.report.dispatch_id);
@@ -120,6 +130,35 @@ impl Health {
                 .unwrap_or((None, id));
             self.rows.entry(key).or_default().failure = Some(root);
         }
+    }
+
+    pub fn record_shutdown(&self, log: &AiLogger, original_status: i32) {
+        if self.clean() {
+            return;
+        }
+        log.begin_execution_shutdown();
+        let mut rows_admitted = 0;
+        for (index, (&(token, dispatch), row)) in self.rows.iter().enumerate() {
+            rows_admitted += usize::from(log.execution_shutdown(ExecutionShutdown::Row(
+                row.project(log, index + 1, token, dispatch),
+            )));
+        }
+        log.execution_shutdown(ExecutionShutdown::Summary(ShutdownSummary {
+            original_status,
+            decision: match self.shutdown {
+                Some(ShutdownOutcome::Drained) => ShutdownDecision::Drained,
+                Some(ShutdownOutcome::Outstanding(_)) => ShutdownDecision::Outstanding,
+                None => ShutdownDecision::Unknown,
+            },
+            pending: match self.pending {
+                Some(Ok(n)) => ShutdownPending::Count(n),
+                Some(Err(_)) => ShutdownPending::AccountingFault,
+                None => ShutdownPending::Unknown,
+            },
+            uncertain: self.uncertain,
+            rows_total: self.rows.len(),
+            rows_admitted,
+        }));
     }
 
     pub fn warning(&self) -> Option<String> {
@@ -193,6 +232,131 @@ fn field(value: &str, limit: usize) -> String {
 }
 
 impl Row {
+    fn project(
+        &self,
+        log: &AiLogger,
+        ordinal: usize,
+        token: Option<CustodyId>,
+        dispatch: DispatchId,
+    ) -> ShutdownRow<'_> {
+        let report = self.report.as_ref();
+        let resource = self.resource.as_ref();
+        let hold = self.hold.as_ref();
+        let worker = self.failure.as_ref();
+        let terminal = worker.and_then(|f| f.terminal.as_ref());
+        let ids = [
+            report.map(|r| r.execution_id),
+            hold.map(|h| h.execution_id),
+            worker.map(|w| w.failure.execution_id),
+            self.returned_execution,
+            self.session_execution,
+            resource.map(|r| r.report.execution_id),
+            terminal.map(|t| t.execution_id),
+        ];
+        // Only join a single consistent execution on the process-wide
+        // dispatch identity. The hold and the log have independent Session
+        // envelopes, including after replacement.
+        let execution_id = ids.into_iter().flatten().next();
+        let origin = execution_id
+            .filter(|id| ids.into_iter().flatten().all(|other| other == *id))
+            .filter(|_| terminal.is_none_or(|t| t.dispatch_id == dispatch))
+            .and_then(|id| {
+                if let Some(hold) = hold.filter(|h| {
+                    h.dispatch_id == dispatch && h.origin.session_id == log.session_id()
+                }) {
+                    Some((hold.origin.turn, hold.origin.request))
+                } else {
+                    log.execution_origin(id.0, dispatch.0)
+                }
+            });
+        let (owner, operation, panicked) = match resource.map(|r| &r.owner) {
+            Some(ResourceState::Retained {
+                operation,
+                panicked,
+                ..
+            }) => {
+                let op = match *operation {
+                    "release_reclaimed"
+                    | "release_ownership_lost"
+                    | "dispose_abandoned"
+                    | "late_deposit_unclaimed"
+                    | "duplicate_deposit" => *operation,
+                    _ => "[detail withheld]",
+                };
+                (Some("retained"), Some(op), Some(*panicked))
+            }
+            state => (
+                state.map(|state| match state {
+                    ResourceState::Active => "active",
+                    ResourceState::Reclaimer => "reclaimer",
+                    ResourceState::Quarantined => "quarantined",
+                    ResourceState::Disposing => "disposing",
+                    ResourceState::AwaitingDeposit => "awaiting_deposit",
+                    ResourceState::Depositing => "depositing",
+                    ResourceState::Disposed => "disposed",
+                    ResourceState::UnknownAcquisition => "unknown_acquisition",
+                    ResourceState::Retained { .. } => unreachable!(),
+                }),
+                None,
+                None,
+            ),
+        };
+        ShutdownRow {
+            ordinal,
+            dispatch_id: dispatch.0,
+            execution_id: execution_id.map(|id| id.0),
+            custody_id: token.map(|id| id.0),
+            origin,
+            returned: self.returned,
+            session: self.session,
+            returned_execution_id: self.returned_execution.map(|id| id.0),
+            session_execution_id: self.session_execution.map(|id| id.0),
+            resource_execution_id: resource.map(|r| r.report.execution_id.0),
+            hold_execution_id: hold.map(|h| h.execution_id.0),
+            worker_execution_id: worker.map(|w| w.failure.execution_id.0),
+            hold_stage: hold.map(|h| match h.stage {
+                HoldStage::Live => "live",
+                HoldStage::ResultPending => "result_pending",
+                HoldStage::Transferring => "transferring",
+                HoldStage::Held => "held",
+                HoldStage::Unconfirmed => "unconfirmed",
+            }),
+            worker_stage: worker.map(|w| match w.failure.stage {
+                "unobserved terminal"
+                | "in flight"
+                | "before offer"
+                | "before claim"
+                | "joining"
+                | "waiter launch"
+                | "result processing"
+                | "missing registry token"
+                | "unconfirmed session drop" => w.failure.stage,
+                _ => "[detail withheld]",
+            }),
+            worker_reason: worker.map(|w| match w.failure.reason {
+                "cleanup has no confirmed owner"
+                | "worker retirement unconfirmed"
+                | "last observer retired" => w.failure.reason,
+                _ => "[detail withheld]",
+            }),
+            in_flight: worker.map(|w| w.in_flight),
+            terminal,
+            phase: report.map(|r| r.phase.as_str()),
+            attempts: report.map(|r| r.attempts),
+            age_ms: report.map(|r| u64::try_from(r.age.as_millis()).unwrap_or(u64::MAX)),
+            leader_exit_known: report.map(|r| r.leader_exit_known),
+            live_members: report.and_then(|r| r.live_members),
+            unreclaimed: report.map(|r| r.resources_not_reclaimed),
+            owner,
+            operation,
+            panicked,
+            charged: resource.map(|r| r.charged),
+            evicted: resource.map(|r| r.report_evicted),
+            acquisition_unknown: resource.map(|r| r.acquisition_unknown),
+            last_error: report.and_then(|r| r.last_error.as_deref().map(safe_error)),
+        }
+    }
+
     fn render(&self, id: Option<CustodyId>, dispatch: DispatchId) -> String {
         let token = match id {
             None => "unknown".into(),

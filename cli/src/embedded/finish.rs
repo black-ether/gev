@@ -1,6 +1,6 @@
-use super::diagnostics::{Diagnostics, FlushWindow};
 use super::health::{Health, Snapshot};
 use super::*;
+use crate::diagnostics::FlushWindow;
 
 const BUDGET: Duration = Duration::from_secs(3);
 
@@ -39,6 +39,7 @@ pub(super) struct Completion {
     pub retirement: Duration,
     pub flush: Duration,
     pub acknowledged: bool,
+    pub recording: Option<gev_ai::ailog::RecordingStatus>,
 }
 
 impl Completion {
@@ -90,12 +91,7 @@ impl EmbeddedOwner {
         }
     }
 
-    pub(super) fn finish(
-        mut self,
-        interrupt: &AtomicBool,
-        sink: Option<Diagnostics>,
-        clock: impl Clock,
-    ) -> Completion {
+    pub(super) fn finish(mut self, interrupt: &AtomicBool, clock: impl Clock) -> Completion {
         let original = if self.turn.interrupted {
             130
         } else if self.turn.failed || self.turn.answer.committed().is_none() {
@@ -156,8 +152,11 @@ impl EmbeddedOwner {
         let retirement = clock.elapsed().saturating_sub(registry);
         let summary = health.warning();
         let window = FlushWindow(Instant::now());
-        let acknowledged = sink.is_some_and(|s| s.finish(summary, &window));
-        let flush = window.0.elapsed();
+        if let Some(log) = self.driver.recording_logger() {
+            health.record_shutdown(log, original);
+        }
+        let close = self.driver.close_recording(self.diagnostics.as_ref());
+        let final_io = crate::recording::finish(close, self.diagnostics.take(), summary, window);
         Completion {
             answer: self.turn.answer.committed().map(str::to_owned),
             commands: self.turn.commands,
@@ -166,8 +165,9 @@ impl EmbeddedOwner {
             health,
             registry,
             retirement,
-            flush,
-            acknowledged,
+            flush: final_io.elapsed,
+            acknowledged: final_io.diagnostics,
+            recording: final_io.recording,
         }
     }
 }
@@ -221,6 +221,7 @@ mod tests {
                 retirement: Duration::ZERO,
                 flush: Duration::ZERO,
                 acknowledged: false,
+                recording: None,
             };
             let mut partial = Broken::default();
             assert_eq!(make().deliver(&mut partial), expected);

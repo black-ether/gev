@@ -8,6 +8,8 @@
 //! accessor, downcast or per-turn executor factory.
 
 use crate::session_driver::{Driver, Event};
+use crate::diagnostics;
+use crate::recording::Setting;
 use gev_ai::exec::{ResourceStatus, RetirementSummary, ShellExecutor};
 use gev_ai::session::{AnswerSink, Outcome};
 use std::io::Write;
@@ -18,9 +20,6 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-#[path = "embedded/diagnostics.rs"]
-mod diagnostics;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[path = "embedded/finish.rs"]
 mod finish;
@@ -43,6 +42,7 @@ pub(crate) struct EmbeddedOwner {
     turn: Turn,
     generation: u64,
     retiring: bool,
+    diagnostics: Option<diagnostics::Diagnostics>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -53,8 +53,9 @@ impl EmbeddedOwner {
         config: gev_ai::client::AiConfig,
         store: Option<crate::Store>,
         prompt: &str,
+        logging: Setting,
     ) -> Result<Self, String> {
-        let driver = Driver::new(config, store, prompt, gev_ai::context::HostPromptKind::Cli);
+        let driver = Driver::new_embedded(config, store, prompt, gev_ai::context::HostPromptKind::Cli, logging);
         // Unix registries are instance-local. A second factory invocation
         // would silently reopen admission after process shutdown.
         #[cfg(unix)]
@@ -72,6 +73,7 @@ impl EmbeddedOwner {
             turn: Turn::default(),
             generation: 0,
             retiring: false,
+            diagnostics: None,
         })
     }
 
@@ -83,7 +85,7 @@ impl EmbeddedOwner {
         sink: Option<diagnostics::Diagnostics>,
         operation: impl FnOnce(&mut Self) -> Result<(), &'static str>,
     ) -> Result<Completion, String> {
-        let owner = Self::bind(config, store, prompt)?;
+        let owner = Self::bind(config, store, prompt, Setting::Off)?;
         Ok(owner.run_bound(interrupt, sink, operation))
     }
 
@@ -93,6 +95,7 @@ impl EmbeddedOwner {
         sink: Option<diagnostics::Diagnostics>,
         operation: impl FnOnce(&mut Self) -> Result<(), &'static str>,
     ) -> Completion {
+        self.diagnostics = sink;
         let result = catch_unwind(AssertUnwindSafe(|| {
             let attached: Arc<dyn ShellExecutor> = self.executor.clone();
             self.driver
@@ -107,7 +110,7 @@ impl EmbeddedOwner {
             operation(&mut self)
         }));
         self.turn.failed |= !matches!(result, Ok(Ok(())));
-        self.finish(interrupt, sink, Instant::now())
+        self.finish(interrupt, Instant::now())
     }
 
     /// Invalidate host callbacks before signalling either kind of worker.
@@ -172,7 +175,6 @@ impl EmbeddedOwner {
         message: String,
         target: &gev_ai::ailog::TargetInfo,
         doc: &dyn gev_ai::retrieval::HostDocument,
-        logging: &crate::session_driver::LogSetting,
         interrupt: &AtomicBool,
         mut emit: impl FnMut(crate::session_driver::Event) -> bool,
         mut observe: impl FnMut(crate::session_driver::Boundary),
@@ -196,12 +198,13 @@ impl EmbeddedOwner {
             }
         };
         let turn = &mut self.turn;
-        self.driver.drive_capturing(
+        self.driver.drive_embedded(
             question,
             message,
             target,
             doc,
-            logging,
+            self.diagnostics.as_ref(),
+            || true,
             || {
                 let stop = interrupt.load(Ordering::SeqCst);
                 if stop {
@@ -297,7 +300,7 @@ pub(crate) mod tests {
         target: &gev_ai::ailog::TargetInfo,
         doc: &dyn gev_ai::retrieval::HostDocument,
     ) {
-        use crate::session_driver::{Event, LogSetting};
+        use crate::session_driver::Event;
         use gev_ai::session::{AnswerDisposition, HoldStage, Outcome};
         use std::time::{Duration, Instant};
         let stop = AtomicBool::new(false);
@@ -324,7 +327,6 @@ pub(crate) mod tests {
                         "question".into(),
                         target,
                         doc,
-                        &LogSetting::Off,
                         &stop,
                         |event| {
                             !matches!(
@@ -355,7 +357,6 @@ pub(crate) mod tests {
                         "stale".into(),
                         target,
                         doc,
-                        &LogSetting::Off,
                         &stop,
                         |_| panic!("retired generation delivered"),
                         |_| panic!("retired observation")

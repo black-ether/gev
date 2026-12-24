@@ -131,7 +131,36 @@ fn logger_creation_success_resolves_once_and_redacts() {
     assert!(events.contains("\"session_start\""), "got: {events}");
     assert!(!events.contains("sk-cli-test-secret"), "secret leaked: {events}");
     assert!(events.contains("[redacted]"), "redaction marked: {events}");
-    let _ = std::fs::remove_dir_all(&base);
+
+    let mut embedded = stored_session(std::sync::Arc::new(CountingStore { reads: reads.clone() }));
+    let mut recording = crate::recording::Recording::new(crate::recording::Setting::Directory {
+        path: base.path().to_path_buf(),
+        explicit: true,
+    });
+    recording.attach(&mut embedded, None);
+    recording.attach(&mut embedded, None);
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let close = recording.take_close().expect("embedded receipt held by host");
+    assert_eq!(
+        close.close(std::time::Instant::now() + Duration::from_millis(100)),
+        gev_ai::ailog::RecordingStatus::Complete,
+    );
+    let events = std::fs::read_to_string(embedded.logger().unwrap().session_dir().join("events.jsonl")).unwrap();
+    assert!(events.contains("\"session_start\"") && events.contains("\"session_end\""));
+    assert!(events.contains("[redacted]"));
+    assert!(!events.contains("sk-cli-test-secret"));
+
+    let blocker = base.join("blocker");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    let mut refused = stored_session(std::sync::Arc::new(CountingStore { reads: reads.clone() }));
+    let mut recording = crate::recording::Recording::new(crate::recording::Setting::Directory {
+        path: blocker.join("logs"),
+        explicit: true,
+    });
+    recording.attach(&mut refused, None);
+    assert!(refused.logger().is_none());
+    assert!(recording.take_close().is_none());
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 
@@ -1440,9 +1469,11 @@ fn help_is_terse_and_does_not_advertise_the_delimiter() {
     assert!(!HELP.contains("gev -- "), "the delimiter line is not advertised: {HELP}");
     assert!(!HELP.contains("bypass"), "no per-form descriptions: {HELP}");
     assert!(
-        HELP.lines().count() <= 20,
-        "the help stays a conventional usage block: {HELP}"
+        HELP.split("RESEARCH LOGS").next().unwrap().lines().count() <= 20,
+        "the usage block stays terse: {HELP}"
     );
+    assert!(HELP.contains("only with effective SHELL"));
+    assert!(HELP.contains("NEED-only asks and -c default to off"));
 }
 // ---- A8b setup-flow tests ---------------------
 //
@@ -2068,6 +2099,7 @@ fn a8b_cli_setup_is_usable_by_the_editor_surface() {
         "gev: asking (test)",
         CLI_SYSTEM_PROMPT,
         gev_ai::context::HostPromptKind::Cli,
+        || Ok(()),
     ) {
         Ok(answer) => (0, Some(answer)),
         Err(code) => (code, None),

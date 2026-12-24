@@ -67,7 +67,7 @@ ai/src/manage.rs    provider definition management over ai.toml
 ai/src/gevcard.rs   credential store (file / keyring backends)
 ai/src/persist.rs   locked atomic persistence (+ statefile.rs, aistate.rs)
 ai/src/paths.rs     the one config-root resolution chain
-ai/src/ailog.rs     research logging (off unless enabled)
+ai/src/ailog.rs     research logging (policy selected by each host)
 ```
 
 ### gev-editor — `tui/`

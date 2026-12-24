@@ -445,8 +445,9 @@ unbounded output, secret exposure, log-dependent live facts or any change to A/B
 ### 1. Resolve the embedded invocation before creating Session
 
 `ai/src/client/config.rs` preserves absent versus trimmed-empty `AiProviders.log_dir`.
-`Capabilities::default()` is **NEED true, SHELL false**. A built-in or omitted-capabilities
-ask therefore logs by default, including bare, file and piped asks with no fetch. Use
+`Capabilities::default()` is **NEED true, SHELL false**. Default logging requires effective
+SHELL, so built-in and NEED-only asks default to off, including bare, file and piped asks.
+An embedded ask with effective SHELL records even when no command executes. Use
 `prepare_for_backend`'s resolved selection and `AiConfig.capabilities` after setup. At
 `dispatch_after_prepare` / `dispatch_command_after_prepare` pass route and intent into
 `ask.rs::run_turn` before `Driver::new`. Supply the same resolved inputs to private owner
@@ -461,8 +462,8 @@ independent of `GEV_CONFIG_DIR`. Apply the following matrix after destination pr
 
 | Invocation | Absent destination | Nonempty destination | Explicit TOML blank with no winning override |
 |---|---|---|---|
-| Embedded ask with effective NEED or SHELL or both | On at `~/.gev/sessions` | On there | Off |
-| Embedded ask with both false | Off | Off | Off |
+| Embedded ask with effective SHELL, any NEED setting | On at `~/.gev/sessions` | On there | Off |
+| Embedded ask with SHELL false, any NEED setting | Off | Off | Off |
 | Generation-only `gev -c`, any profile | Off | Off | Off |
 | Leading `--log` on any of these | On at default | On there | Off with existing unresolved-directory warning |
 
@@ -506,7 +507,7 @@ config. Preserve `CliCommand` generation and prompt behavior.
    secret or OS/panic text. A dropped warning cannot cancel a drive. Keep the urgent slot
    for custody. C retains the full embedded diagnostic and panic-hook migration.
 5. Audit help, sample config and the research-log invariant at implementation time. Explain
-   default-on NEED, data retained (including prompts, document context and responses),
+   the effective-SHELL default, data retained (including prompts, document context and responses),
    destination, disable and generation behavior. Do not advertise shell enablement.
 
 ### 3. Project the actual B3 decision
@@ -663,7 +664,8 @@ current shell playback support.
 1. **Policy and compatibility.** Extend `cli/src/tests.rs` credential-count tests to both
    bootstraps. In `cli/tests/cli_ask.rs::a_default_ask_writes_no_log_files` and
    `cli_pipes.rs::a_document_ask_writes_no_log_files_without_the_log_flag`, move the
-   negative assertions to explicit both-false profiles and add built-in default-on cases.
+   negative assertions for the built-in NEED-only profile, and cover both-false and
+   effective-SHELL profiles.
    Preserve explicit blank plus `--log` warning. Cover `cli_command`, setup, delegation,
    files, stdin, profile changes and cap retry. Inspect the log before releasing a gated
    first response, even with no tools. Keep `daemon_reuses_gev_with_identical_snapshot_requests_and_logs`

@@ -44,10 +44,12 @@
 //! fail a request, the panel, or the process.
 
 mod embedded;
+mod shutdown;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use embedded::BlockedRecording;
 pub use embedded::{bootstrap_embedded_logger, RecordingClose, RecordingStatus};
+pub use shutdown::{ExecutionShutdown, ShutdownDecision, ShutdownPending, ShutdownRow, ShutdownSummary};
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
@@ -2004,13 +2006,13 @@ pub fn bootstrap_logger(
 /// default is considered: an explicit empty `log_dir` is the
 /// recording-disable setting, while an unset `log_dir` is
 /// simply an unspecified destination.
-enum ConfiguredLogDir {
+pub enum ConfiguredLogDir {
     Override(PathBuf),
     Disabled,
     Unspecified,
 }
 
-fn configured_log_dir_with(
+pub fn configured_log_dir_with(
     config_log_dir: Option<&str>,
     get: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> ConfiguredLogDir {

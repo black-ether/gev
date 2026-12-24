@@ -26,13 +26,11 @@ spill in V1.
    single-execution admission, resource/timeout/cancellation/cleanup/custody, recording/refusal
    evidence, generation-only `gev -c`, and daemon/editor enablement restrictions. Accepted SE2
    native mechanisms remain intact.
-2. **Mode-dependent logging defaults.** For this slice, agent mode includes effective `NEED` or
-   `SHELL` capabilities that permit harness-managed agent loops. Enable session logging by default
-   for agentic invocations and keep it disabled by default for ordinary question-and-answer
-   invocations and generation-only routes (`gev -c`). Resolve the default from effective
-   capabilities before session initialization and the first provider request; never infer agent
-   mode retrospectively from API request count, actual tool usage, response length or command
-   count. Preserve explicit logging overrides in both directions and distinguish explicit settings
+2. **Mode-dependent logging defaults.** Enable session logging by default only for embedded asks
+   with effective `SHELL`. NEED-only asks and generation-only routes (`gev -c`) default to off.
+   Resolve the default from effective SHELL before Session initialization and the first provider
+   request. API request count, actual tool usage, response length and command
+   count play no role. Preserve explicit logging overrides in both directions and distinguish explicit settings
    from unspecified defaults. Reuse the existing logger and recording format, preserve credential
    redaction, private file creation, bounded asynchronous recording and graceful degradation,
    ensure logging failure never prevents an otherwise eligible execution or compromises cleanup,
@@ -368,23 +366,20 @@ logging is resolved off.
 boolean opt-in assumption with an explicit tri-state/effective resolution distinguishing:
 
 - **Unspecified configuration** (for example absent `log_dir`): apply the mode default.
-- **Explicit enable** (`--log`, retaining existing CLI semantics): enable regardless of non-agent
-  mode or generation-only `gev -c`.
+- **Explicit enable** (`--log`, retaining existing CLI semantics): enable regardless of effective
+  capabilities or generation-only `gev -c`.
 - **Explicit disable** (blank/empty `log_dir` with no non-empty destination override): disable even
-  in agent mode; preserve existing warning/diagnostic behavior for an explicit request that cannot
+  for an ask with effective SHELL. Preserve existing warning/diagnostic behavior for an explicit request that cannot
   resolve a destination.
 - **Explicit destination** (non-empty `log_dir` or non-empty `GEV_AI_LOG_DIR`): preserve existing
   destination precedence (`GEV_AI_LOG_DIR` beats `ai.toml` `log_dir`). A destination alone does not
-  change the non-agent default-off behavior; in agent mode it supplies the destination.
+  opt in a default-off invocation. It supplies the destination when recording is requested.
 
-Mode is determined from the effective resolved capabilities **before** Session construction and the
-first provider request: **agent mode** means effective `NEED` or `SHELL` capability that permits a
-harness-managed agent loop in an executing invocation (ordinary ask with effective NEED or SHELL);
-**generation-only routes (`gev -c`)** remain non-agent even if capabilities appear in config. Do not
-infer agent mode retrospectively from API request count, actual tool usage, response length or
-command count. Resolve the effective setting in `prepare`/`ask` before session initialization, then
-bootstrap/create the private logger and attach it before the first provider `send`; do not wait for
-a first SHELL/NEED request or a committed turn. Record agent sessions even when no command or fetch
+Resolve the invocation's effective SHELL capability **before** Session construction and the
+first provider request. Effective SHELL enables recording by default for an embedded ask.
+Generation-only routes (`gev -c`) remain off by default under every profile. Resolve the effective
+setting before Session initialization and attach the private logger before the first provider
+`send`. Record default-on sessions even when no command or fetch
 executes (session/turn/provider records still exist). Logging failure degrades recording only: it
 must not prevent an otherwise eligible execution, alter refusal/capability decisions, change the
 command/answer result, or compromise cleanup/custody. Keep recording bounded and asynchronous per
@@ -466,7 +461,7 @@ there too. The provider worker records `request_end` before sending Done
 (`client/transport.rs::run_request`). A blocked file can therefore stall dispatch/start, transfer,
 `Session::cancel`, secret access or logger drop even if only the new end record is queued.
 
-* For all embedded CLI logging (agent-mode sessions with or without executions, explicit `--log`,
+* For all embedded CLI logging (default-on sessions with or without executions, explicit `--log`,
   and embedded shell logging), isolate **all** file operations behind one ordered, bounded ailog
   writer. Bootstrap the private destination before session initialization/attach or before the
   first provider request, with a bounded readiness wait or disable logging with a diagnostic.
@@ -495,7 +490,7 @@ there too. The provider worker records `request_end` before sending Done
   a blocked file.
 * `create_with_id` currently creates directories recursively and appends events. `write_payload`
   uses create/truncate. Unix creation modes alone cannot prove exclusive, symlink-safe output. For
-  all embedded CLI logs (agent-mode default, explicit `--log`, and shell-enabled logs) create a
+  all embedded CLI logs (effective-SHELL default and explicit `--log`) create a
   fresh private session directory and payload directory under a validated root, reject collisions
   and link/reparse traversal, hold directory identity through child creation, exclusively create
   files and keep the event handle. Use directory-relative no-follow creation and 0700/0600 on Unix,
@@ -509,13 +504,11 @@ there too. The provider worker records `request_end` before sending Done
   integration tests. Parse JSONL and every referenced payload. Pin every row above, exact ordering
   under a held worker, late cancellation/amendment, preserved outcomes, unchanged shell-off golden
   records when logging is resolved off, and zero files with logging off.
-* Pin mode-dependent logging defaults and resolution before Session initialization/first provider
-  request: ordinary ask with effective NEED only, SHELL only, or both logs by default even with no
-  command/fetch execution; ordinary non-agent ask and `gev -c` remain off by default; `--log`
-  enables both; explicit blank/empty `log_dir` disables agent default; unspecified config follows
-  mode default while explicit config is distinguished; destination precedence preserved; agent
-  mode is never inferred from retrospective request/tool/response/command counts. Verify logging-on
-  agent session records `session_start`/first request ordering before any tool return.
+* Pin logging resolution before Session initialization and the first provider request.
+  Asks with effective SHELL default to on even without a command. NEED-only asks and `gev -c`
+  default to off. A leading `--log` requests recording. Blank `log_dir` disables recording
+  unless a nonblank environment override wins. Verify `session_start` precedes the first
+  request and is visible before any tool result.
 * Verify logging failure (creation/bootstrap/attach/queue/write/stall) never prevents an eligible
   execution or alters answer/command/custody/cleanup, and cleanup remains independent of a blocked
   or failed logger.
@@ -593,8 +586,8 @@ unattached.
    an executor. Keep `CliCommand`'s `turn_shell_enabled` veto, generation dialect precedence,
    cleaner and clipboard. Keep daemon v8 unattached and its explicit no-executor refusal, including
    retained/detached turns. No new IPC variants. Resolve the mode-dependent logging policy from
-   the effective capabilities (NEED or SHELL) before Session initialization and the first provider
-   request per D; generation-only `gev -c` remains non-agent and default logging off.
+   effective SHELL before Session initialization and the first provider request per D.
+   Generation-only `gev -c` defaults to off.
 2. Preserve `verify_fresh_before_dispatch` with the invocation's selection, checked state, fresh
    profile resolution and `client/config.rs::freshness_change`. Keep all existing security fields
    and precedence, including effective NEED and SHELL. Prepare any slow host prerequisites before
@@ -700,7 +693,7 @@ assistant text in the host.
   executor, malformed/mixed NEED, autonomous dispatch with no prompt/input, refusal paths,
   repeated IDs across Sessions, same text on later responses, cancel/supersession, stale paths,
   environment mutation, case variants, `=C:`, excluded PATH or GIT_PAGER, venv and transport
-  overflows. Include agent-mode logging default (effective NEED or SHELL) resolved before Session
+  overflows. Include the effective-SHELL logging default resolved before Session
   initialization/first provider request, and default-off ordinary Q&A/`gev -c`.
 * Check silent provider, dispatch worker and redispatch interruption, double Ctrl+C, expiry races,
   a >300 s effective command using a fake clock, queue/display failure and restoration, logging
@@ -729,8 +722,8 @@ must never enable a shipping binary.
 | Local deterministic | Run A–D fault matrices first. Use `cargo test --locked --manifest-path ai/Cargo.toml --all-targets` and the corresponding `cli/Cargo.toml` command. Include `se1_shell`, collector memory, Session/custody tests, direct-dispatch/refusal tests, removed-approval-interface checks, mode-dependent logging default/override/privacy/failure tests, CLI ask, pipes, setup, command, delegate and daemon regression suites. Check the production build without test-support and run the launcher detector. Use isolated roots and child processes for global signal, anchor and fault state. |
 | Native Linux and macOS ARM64/Intel | Bash and sh discovery, real autonomous marker under explicit effective SHELL with disabled-shell/refusal paths producing zero marker, Ctrl+C before and during execution, timeout, descriptor inventory and EOF, group cleanup and held-owner refusal. Include piped/noninteractive eligible execution with no consent prompt. Include `se2a3_unix`, `se2h3b_linux` or `se2h3b_macos` as applicable. Preserve Darwin's allocated-slot proof, 65,536-slot refusal, transient descriptor and interrupted bound-read limitations. |
 | Native Windows | Verified Git Bash and pwsh, launcher/console regressions, parent input and real Ctrl+C, restricted handles during retained ownership, job settlement, reader reclamation, H4 refusal and sticky shutdown. Include Windows unit groups and `se2b3_windows`. Do not infer physical Ctrl+Break or Windows Console Host versus Windows Terminal compatibility from generated events. Both remain deferred under Plan A1. |
-| Process and evidence | Repeat success, early refusal, cancellation, panic and unresolved exit across logging states: agent-mode default on (effective NEED or SHELL, including sessions with no command execution), ordinary non-agent/`gev -c` default off, explicit enable `--log`, explicit disable `log_dir=""`. Correlate provider bodies, marker counts, custody IDs, stdout/stderr, status, event sequence, counts, disk bytes and worker/descriptor/handle baselines. Record monotonic shutdown duration versus budget and separately process latency with normal, stalled and closed sinks. Use existing deterministic seams instead of sleeps. |
-| Real-provider smoke | Follow the opt-in isolation and secret hygiene of `ai/tests/ai_real_provider.rs`. Use an authorized provider, disposable cwd, shell-enabled test profile; no interactive terminal or approval input is required. Request a harmless fixed marker, verify autonomous dispatch (interactive and piped/redirected invocation), and verify the marker reaches a subsequent provider request and final answer. Repeat with effective SHELL disabled/refused (zero execution), malformed/refusal path, cancellation, and a NEED-only agent ask with no command execution verifying agent-mode default logging starts before the first provider request. Verify explicit overrides both ways, scrubbed recording and no spill. Report platform, shell, model, revision, observed attempts and timings without keys or private payloads. A provider that never proposes a valid command leaves that command path unverified while still allowing agent-session recording verification. |
+| Process and evidence | Repeat success, early refusal, cancellation, panic and unresolved exit across logging states: effective-SHELL asks default on (including sessions with no command execution), NEED-only asks and `gev -c` default off, explicit enable `--log`, explicit disable `log_dir=""`. Correlate provider bodies, marker counts, custody IDs, stdout/stderr, status, event sequence, counts, disk bytes and worker/descriptor/handle baselines. Record monotonic shutdown duration versus budget and separately process latency with normal, stalled and closed sinks. Use existing deterministic seams instead of sleeps. |
+| Real-provider smoke | Follow the opt-in isolation and secret hygiene of `ai/tests/ai_real_provider.rs`. Use an authorized provider, disposable cwd, shell-enabled test profile; no interactive terminal or approval input is required. Request a harmless fixed marker, verify autonomous dispatch (interactive and piped/redirected invocation), and verify the marker reaches a subsequent provider request and final answer. Repeat with effective SHELL disabled/refused (zero execution), malformed/refusal path, cancellation, and a SHELL-enabled ask with no command execution verifying default logging starts before the first provider response, and a NEED-only ask verifying the default stays off. Verify explicit overrides both ways, scrubbed recording and no spill. Report platform, shell, model, revision, observed attempts and timings without keys or private payloads. A provider that never proposes a valid command leaves that command path unverified while still allowing session recording verification. |
 
 ### Platform limits to document at enablement
 

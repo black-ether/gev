@@ -65,8 +65,16 @@ store or — only with your explicit consent — a
 restricted-permissions plaintext file, per the policy in
 `~/.config/gev/ai.toml`; a provider whose credential is rejected
 blocks the send rather than silently falling back to another
-provider. Logging is off by default; `gev --log "…"` opts a single
-run into research logging.
+provider.
+
+**Research logging.** Embedded asks record by default only when effective
+SHELL is enabled. Built-in and NEED-only asks and command generation
+(`gev -c`) leave recording off by default. Use a leading `--log` to
+record an invocation. Logs retain prompts, document context, requests,
+responses and usage under `~/.gev/sessions` by default. A nonblank
+`GEV_AI_LOG_DIR` takes precedence over `log_dir` in `ai.toml`.
+Set `log_dir = ""` to disable recording when there is no environment
+override.
 
 **Editor.** `gev open <path>` and `gev new <path>` run the registered
 `gev-editor` extension and propagate its exit code. You can also

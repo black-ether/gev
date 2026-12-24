@@ -19,18 +19,20 @@ pub struct RecordingClose {
 }
 
 impl RecordingClose {
-    fn seal(&self) {
+    pub fn begin_close(&self) {
         if let Some(logger) = self.logger.upgrade() {
             logger.session_end()
         }
     }
     pub fn close(self, deadline: Instant) -> RecordingStatus {
         let deadline = deadline.min(Instant::now() + Duration::from_millis(100));
-        self.seal();
-        match self
-            .done
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
+        self.begin_close();
+        self.wait(deadline.saturating_duration_since(Instant::now()))
+    }
+
+    /// The host begins close before sharing its remaining wait with this receipt.
+    pub fn wait(self, remaining: Duration) -> RecordingStatus {
+        match self.done.recv_timeout(remaining.min(Duration::from_millis(100))) {
             Ok(true) if self.errors.load(Ordering::Acquire) == 0 => RecordingStatus::Complete,
             Ok(true) => RecordingStatus::Degraded,
             Err(mpsc::RecvTimeoutError::Timeout) => RecordingStatus::Timeout,
@@ -40,7 +42,7 @@ impl RecordingClose {
 }
 impl Drop for RecordingClose {
     fn drop(&mut self) {
-        self.seal()
+        self.begin_close()
     }
 }
 
@@ -172,6 +174,9 @@ struct State {
     disabled: bool,
     metadata: Metadata,
     progress: Progress,
+    finalizing: bool,
+    cutoff_incomplete: bool,
+    shutdown_summary: Option<Unit>,
 }
 
 pub(in crate::ailog) struct Producer {
@@ -205,6 +210,7 @@ pub(super) enum Action<'a> {
     Execute(u64, u64, Option<(u64, u64)>),
     Attempt(u64, u64),
     End(u64, u64, u64, Option<(u64, u64)>),
+    Shutdown,
 }
 
 impl Producer {
@@ -251,6 +257,9 @@ impl Producer {
         let result = catch_unwind(AssertUnwindSafe(|| {
             let encode = {
                 let mut s = self.state.lock().ok()?;
+                if s.finalizing != matches!(action, Action::Shutdown) {
+                    return Some(false);
+                }
                 let ok = s.channel.is_some() && !s.disabled && s.encoding < 2;
                 if ok {
                     s.encoding += 1
@@ -299,7 +308,7 @@ impl Producer {
             if encode {
                 s.encoding -= 1
             }
-            if s.disabled {
+            if s.disabled || s.finalizing != matches!(action, Action::Shutdown) {
                 return Some(false);
             }
             let active = s.channel.is_some();
@@ -330,7 +339,7 @@ impl Producer {
             match action {
                 #[cfg(test)]
                 Plain => {}
-                Title(_) | Repository(_) => {}
+                Title(_) | Repository(_) | Shutdown => {}
                 Seed(v) => {
                     progress.shell =
                         v.pointer("/capabilities/shell").and_then(Value::as_bool) == Some(true)
@@ -562,6 +571,7 @@ impl Producer {
             if !sent {
                 progress
                     .drop_event(!allowed && matches!(action, End(..) | Answer(..) | Finish(..)));
+                progress.shutdown_losses += u64::from(matches!(action, Shutdown));
                 self.loss()
             }
             if let Some((id, a)) = amendment {
@@ -571,7 +581,7 @@ impl Producer {
                     self.loss()
                 }
             }
-            Some(if kind == "session_start" {
+            Some(if kind == "session_start" || matches!(action, Shutdown) {
                 sent
             } else {
                 !panicked
@@ -588,6 +598,113 @@ impl Producer {
                 false
             }
         }
+    }
+
+    pub(in crate::ailog) fn begin_shutdown(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !s.finalizing && s.channel.is_some() {
+            s.finalizing = true;
+            s.cutoff_incomplete = s.encoding > 0;
+            s.shutdown_summary = Unit::new(&self.ledger, Class::Lifecycle, 1024);
+        }
+    }
+
+    pub(in crate::ailog) fn execution_origin(&self, execution: u64, dispatch: u64) -> Option<(u64, u64)> {
+        let s = self.state.lock().ok()?;
+        for turn in &s.turns {
+            if let Some((id, d, request)) = turn.pending {
+                if id == execution && d == dispatch {
+                    return Some((turn.id, request));
+                }
+            }
+            for claim in &turn.executions {
+                if let Some((d, request)) = claim.dispatch {
+                    if claim.id == execution && d == dispatch {
+                        return Some((turn.id, request));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(in crate::ailog) fn shutdown_row(&self, row: ShutdownRow<'_>) -> bool {
+        self.submit("execution_shutdown", Class::Lifecycle, Action::Shutdown, None, |e, _| {
+            e.field("scope", "row")?;
+            e.field("token_kind", match row.custody_id {
+                None => "reportless",
+                Some(0) => "synthetic",
+                Some(_) => "real",
+            })?;
+            e.field("origin_turn", row.origin.map(|(turn, _)| turn))?;
+            e.field("origin_request", row.origin.map(|(_, request)| request))?;
+            macro_rules! fields {
+                ($($name:ident),+ $(,)?) => { $(e.field(stringify!($name), row.$name)?;)+ };
+            }
+            fields!(ordinal, dispatch_id, execution_id, custody_id, returned, session,
+                returned_execution_id, session_execution_id, resource_execution_id,
+                hold_execution_id, worker_execution_id, in_flight, attempts, age_ms,
+                leader_exit_known, live_members, unreclaimed, panicked, charged, evicted,
+                acquisition_unknown);
+            for (name, text) in [
+                ("hold_stage", row.hold_stage),
+                ("worker_stage", row.worker_stage),
+                ("worker_reason", row.worker_reason),
+                ("phase", row.phase),
+                ("owner", row.owner),
+                ("operation", row.operation),
+                ("last_error", row.last_error),
+            ] {
+                e.optional(name, text.filter(|t| t.len() <= 128))?;
+            }
+            if let Some(t) = row.terminal {
+                e.field("terminal_execution_id", t.execution_id.0)?;
+                e.field("terminal_dispatch_id", t.dispatch_id.0)?;
+                e.optional("terminal_outcome", Some(t.outcome).filter(|s| s.len() <= 128))?;
+                e.field("terminal_exit_code", t.exit_code)?;
+                e.field("terminal_signal", t.signal)?;
+                e.field("terminal_duration_ms", u64::try_from(t.duration.as_millis()).unwrap_or(u64::MAX))?;
+                e.optional("terminal_cleanup", Some(t.cleanup).filter(|s| s.len() <= 128))?;
+                e.optional("terminal_capture", Some(t.capture).filter(|s| s.len() <= 128))
+            } else {
+                e.field("terminal", ())
+            }
+        })
+    }
+
+    pub(in crate::ailog) fn shutdown_summary(&self, summary: ShutdownSummary) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !s.finalizing || s.channel.is_none() {
+            return false;
+        }
+        let reserved = s.shutdown_summary.take();
+        s.progress.advance();
+        let publish = || -> Option<()> {
+            let mut u = reserved.or_else(|| Unit::new(&self.ledger, Class::Lifecycle, 1024))?;
+            let (pending_state, pending_count) = match summary.pending {
+                ShutdownPending::Count(n) => ("count", Some(n)),
+                ShutdownPending::AccountingFault => ("accounting_fault", None),
+                ShutdownPending::Unknown => ("unknown", None),
+            };
+            u.progress = s.progress;
+            header(&mut u, &self.id, "execution_shutdown").ok()?;
+            write!(u, ",\"scope\":\"summary\",\"original_status\":{},\"exit_status\":3,\"decision\":", summary.original_status).ok()?;
+            serde_json::to_writer(&mut u, &summary.decision).ok()?;
+            write!(u, ",\"pending_state\":\"{pending_state}\",\"pending_count\":").ok()?;
+            serde_json::to_writer(&mut u, &pending_count).ok()?;
+            writeln!(u, ",\"uncertain\":{},\"rows_total\":{},\"rows_admitted\":{},\"rows_omitted\":{}}}",
+                summary.uncertain, summary.rows_total, summary.rows_admitted,
+                summary.rows_total.saturating_sub(summary.rows_admitted)).ok()?;
+            u.failure = u.data.len();
+            s.channel.as_ref()?.0.try_send(u).ok()
+        };
+        if publish().is_some() {
+            return true;
+        }
+        s.progress.drop_event(false);
+        s.progress.shutdown_losses += 1;
+        self.loss();
+        false
     }
 
     fn amend(
@@ -618,7 +735,7 @@ impl Producer {
                 (
                     tx,
                     footer,
-                    s.disabled || s.encoding > 0 || s.turns.iter().any(Turn::unfinished),
+                    s.disabled || s.cutoff_incomplete || s.encoding > 0 || s.turns.iter().any(Turn::unfinished),
                     s.completed,
                     s.totals.clone(),
                     {

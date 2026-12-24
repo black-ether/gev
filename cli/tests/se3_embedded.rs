@@ -3,6 +3,10 @@
 #![allow(dead_code)]
 #[path = "../src/embedded.rs"]
 mod embedded;
+#[path = "../src/embedded/diagnostics.rs"]
+mod diagnostics;
+#[path = "../src/recording.rs"]
+mod recording;
 #[path = "../src/session_driver.rs"]
 mod session_driver;
 
@@ -13,16 +17,7 @@ type Store = std::sync::Arc<dyn gev_ai::client::CredentialStore>;
 fn refusal_text(_: gev_ai::session::Refusal) -> String {
     "refused".into()
 }
-fn attach_cli_logger(
-    _: &mut gev_ai::session::Session,
-    setting: &session_driver::LogSetting,
-) -> Option<String> {
-    match setting {
-        session_driver::LogSetting::Off => None,
-        session_driver::LogSetting::MissingDirectory => Some("logging unavailable".into()),
-        _ => unreachable!(),
-    }
-}
+use recording::attach_cli_logger;
 
 #[cfg(unix)]
 fn fill_stderr() {
@@ -133,6 +128,12 @@ fn check(case: &str, failed: bool, code: i32, answer: bool) -> String {
     }
     let out = child.wait_with_output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
+    let err = if case == "logger" && !failed {
+        err.strip_prefix("gev: --log: no log directory could be resolved (set log_dir in ai.toml, GEV_AI_LOG_DIR, or a home directory for ~/.gev/sessions) — asking without logging\n")
+            .expect("safe warning on the diagnostic channel")
+    } else {
+        &err
+    };
     assert_eq!(
         out.status.code(),
         Some(code),
@@ -161,7 +162,7 @@ fn check(case: &str, failed: bool, code: i32, answer: bool) -> String {
             assert!(err.is_empty(), "{case}: {err}");
         }
     }
-    err.into_owned()
+    err.to_owned()
 }
 
 #[test]
