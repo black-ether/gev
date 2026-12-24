@@ -44,6 +44,8 @@
 //! fail a request, the panel, or the process.
 
 mod embedded;
+#[cfg(test)]
+pub(crate) use embedded::BlockedRecording;
 pub use embedded::{bootstrap_embedded_logger, RecordingClose, RecordingStatus};
 
 use std::collections::{HashMap, HashSet};
@@ -877,6 +879,20 @@ pub(crate) struct BorrowedEnd<'a> {
 }
 
 impl AiLogger {
+    pub(crate) fn terminal_loss(&self) {
+        if let Storage::Embedded(p) = &self.storage {
+            p.errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn terminal(&self, rec:ExecutionEndRecord, evidence:crate::exec::terminal::Evidence<'_>) {
+        if let Storage::Embedded(p) = &self.storage {
+            p.end(&rec,Some(evidence));
+        } else {
+            self.execution_end(rec);
+        }
+    }
+
     pub(crate) fn scheduled(&self, turn:u64, registration:(u64,u64,u64), rollback:bool) {
         if let Storage::Embedded(p) = &self.storage {
             p.scheduled(turn,registration,rollback);
@@ -1661,7 +1677,7 @@ impl AiLogger {
     /// call is a no-op returning false.
     pub fn execution_end(&self, rec: ExecutionEndRecord) -> bool {
         if let Storage::Embedded(p) = &self.storage {
-            return p.end(&rec);
+            return p.end(&rec,None);
         }
         let mut inner = self.synchronous().lock().unwrap();
         if !inner.ended_executions.insert(rec.execution_id) {

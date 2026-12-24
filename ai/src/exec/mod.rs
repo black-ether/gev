@@ -19,6 +19,7 @@ use super::ailog::{
 };
 
 pub mod collector;
+pub(crate) mod terminal;
 pub(crate) mod custody;
 pub use custody::{ResourceState, ResourceStatus};
 #[cfg(feature = "test-support")]
@@ -1394,7 +1395,11 @@ pub fn write_execution_attempt(
 
 pub fn write_execution_end(logger: Option<&AiLogger>, turn_id: u64, result: &ExecResult) {
     let Some(logger) = logger else { return };
-    logger.execution_end(ExecutionEndRecord {
+    logger.execution_end(end_record(turn_id,result));
+}
+
+fn end_record(turn_id:u64,result:&ExecResult) -> ExecutionEndRecord {
+    ExecutionEndRecord {
         turn_id,
         execution_id: result.execution_id.0,
         outcome: result.outcome.as_str().to_string(),
@@ -1411,7 +1416,7 @@ pub fn write_execution_end(logger: Option<&AiLogger>, turn_id: u64, result: &Exe
         cleanup: result.cleanup.as_str().to_string(),
         capture_status: result.output.capture.as_str().to_string(),
         artifact_status: "none".to_string(),
-    });
+    }
 }
 
 // -----------------------------------------------------
@@ -1424,6 +1429,7 @@ pub fn write_execution_end(logger: Option<&AiLogger>, turn_id: u64, result: &Exe
 /// clamp, output limits) lives here rather than being trusted
 /// from an executor's returned result.
 pub struct ExecHandle {
+    pub(crate) context: Option<terminal::Context>,
     pub(crate) worker: std::thread::JoinHandle<ExecResult>,
     pub(crate) control: ExecControl,
     pub(crate) execution_id: ExecutionId,
@@ -1455,6 +1461,7 @@ impl ExecHandle {
         turn_id: u64,
     ) -> ExecHandle {
         ExecHandle {
+            context: None,
             worker,
             control,
             execution_id,
@@ -1466,6 +1473,11 @@ impl ExecHandle {
             executor: None,
             dispatch_id: DispatchId(0),
         }
+    }
+
+    pub(crate) fn with_context(mut self, context: terminal::Context) -> Self {
+        self.context = Some(context);
+        self
     }
 
     pub(crate) fn with_redaction_revision(mut self, revision: u64) -> ExecHandle {

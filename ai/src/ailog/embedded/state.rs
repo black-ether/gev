@@ -104,6 +104,8 @@ pub(super) fn attach(
         Unit::new(&ledger, Class::Footer, FOOTER)?,
     ];
     let producer = Producer {
+        #[cfg(test)]
+        fault: Mutex::new(("",false)),
         state: Mutex::new(State {
             channel: Some((pipe.sender, footer)),
             turns: VecDeque::with_capacity(9),
@@ -173,6 +175,8 @@ struct State {
 }
 
 pub(in crate::ailog) struct Producer {
+    #[cfg(test)]
+    pub(super) fault: Mutex<(&'static str,bool)>,
     state: Mutex<State>,
     pub(in crate::ailog) errors: Arc<AtomicU64>,
     pub(super) ledger: Credits,
@@ -223,6 +227,16 @@ impl Producer {
         }
     }
 
+    #[cfg(test)]
+    fn inject(&self, kind: &str, at: &str) -> Option<()> {
+        let (stage,unwind) = *self.fault.lock().unwrap();
+        if kind == "execution_end" && stage == at {
+            assert!(!unwind, "terminal fault at {at}");
+            return None;
+        }
+        Some(())
+    }
+
     fn loss(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
@@ -248,13 +262,19 @@ impl Producer {
                 if !encode {
                     return None;
                 }
+                #[cfg(test)]
+                self.inject(kind,"projection")?;
                 let event = Event {
                     session: &self.id,
                     kind,
                     class,
                     side,
                 };
+                #[cfg(test)]
+                self.inject(kind,"snapshot")?;
                 Snapshot::get(&self.secrets).and_then(|snap| {
+                    #[cfg(test)]
+                    self.inject(kind,"encoding")?;
                     let (unit, reduced) = event.prepare(&self.ledger, &snap, &fields)?;
                     let mut update = Metadata::default();
                     match action {
@@ -519,7 +539,14 @@ impl Producer {
                             _ => {}
                         }
                         u.progress = next;
-                        sent = channel.as_ref()?.0.try_send(u).is_ok();
+                        let tx = &channel.as_ref()?.0;
+                        // A failed offer consumes the claim even on unwind. Catch
+                        // inside the revision guard so neither lock is poisoned.
+                        sent = catch_unwind(AssertUnwindSafe(|| {
+                            #[cfg(test)]
+                            self.inject(kind,"submission")?;
+                            tx.try_send(u).ok()
+                        })).is_ok_and(|v| v.is_some());
                         if sent {
                             *progress = next;
                             metadata.title = update.title.or(metadata.title);

@@ -462,12 +462,18 @@ fn run_waiter(state: Arc<State>, wait: mpsc::Receiver<()>) {
     #[cfg(test)]
     state.hooks.joins.fetch_add(1, Ordering::SeqCst);
     let Offered { handle, result: rx } = claim.work.take().unwrap();
-    let result = join_result(handle.worker, state.id, rx);
+    let mut result = join_result(handle.worker, state.id, rx);
     lock(&state.slot).terminal = Some(RetirementSummary::new(state.id, state.dispatch, &result));
     #[cfg(test)]
     state.hooks.at("joined");
     let proof = state.observe(result.custody_id, result.cleanup == CleanupStatus::Complete);
-    write_execution_end(handle.logger.as_deref(), handle.turn_id, &result);
+    // No slot or registry lock across optional evidence. Publication below
+    // is unconditional and uses only the original summary and proof.
+    terminal::finish(
+        &mut result, handle.context.as_ref(), state.id, state.dispatch,
+        handle.timeout_clamped, handle.output_limits, handle.redaction_revision,
+        handle.logger.as_deref(), handle.turn_id,
+    );
     #[cfg(test)]
     state.hooks.at("publication");
     let mut s = lock(&state.slot);
@@ -627,5 +633,20 @@ impl Drop for ExitAck {
         if let Some(tx) = self.0.take() {
             let _ = tx.send(());
         }
+    }
+}
+
+#[cfg(test)]
+impl WaiterTicket {
+    pub(crate) fn proof_probe(&self) -> impl Fn() -> (usize, usize) {
+        let state = self.state.clone();
+        move || (state.hooks.joins.load(Ordering::SeqCst), state.hooks.publications.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn pause(&self, at:&'static str) -> (mpsc::Receiver<()>,mpsc::Sender<bool>) {
+        let (entered,wait)=mpsc::channel();
+        let (resume,gate)=mpsc::channel();
+        *lock(&self.state.hooks.gate)=Some((at,entered,gate));
+        (wait,resume)
     }
 }

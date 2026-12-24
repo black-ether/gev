@@ -41,10 +41,12 @@ Scoped Unix CI passed. Continue SE3-D2 from the current checkpoint.
 - [x] Verified D1 ea4231d39a0afb2eaf6cde6b6f0dc15d146016f5 on branch and run 51489713963 (Ubuntu, Apple Silicon and Intel macOS passed)
 - [x] Session-native lifecycle evidence, execution correlation and next-request links
 - [x] Once-only claims, late amendments and loss accounting
-- [ ] Shared bounded terminal normalization and unconditional custody publication
+- [x] Shared bounded terminal normalization and unconditional custody publication
 - [ ] Deterministic lifecycle, privacy, ordering and replay verification
 - [ ] Native regressions and closeout
 
 Windows affected filters passed (lib 55, ai_session 1, se1_shell 40). New mixed-turn fixture passed separately, including a burned-ID gap, NEED, malformed feedback and repeated nonzero exits. Windows locked release baseline 9,639,424 bytes.
 
 Windows lib ailog passed 43 including shell-off loss, overflow and pre-entry seal. Dispatch-matched terminal evidence follows in the shared join implementation.
+
+Windows affected rerun passed lib 82, ai_session 1, se1_shell 41. The first run clipped a positive replacement at the new presentation cut. Retained the marker in the truncation notice and passed the original assertion unchanged. Verified poll and waiter publication against blocked storage, returned errors and unwinds at projection, snapshot, encoding and submission, full and disconnected queues, with settled and unresolved mock reports.

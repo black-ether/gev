@@ -30,7 +30,7 @@ const DECODE_WINDOW: usize = 4096;
 const TAIL_BYTE_SLACK: usize = 4096;
 const TAIL_LINE_SLACK: usize = 64;
 
-fn count_lines(text: &str) -> usize {
+pub(crate) fn count_lines(text: &str) -> usize {
     if text.is_empty() {
         return 0;
     }
@@ -140,8 +140,10 @@ pub fn normalize_excerpt(excerpt: &mut OutputExcerpt, limits: OutputLimits) {
     let text = std::mem::take(&mut excerpt.text);
     let text_bytes = text.len();
     let text_lines = count_lines(&text);
-    let produced_bytes = excerpt.sanitised_bytes_produced.max(text_bytes);
-    let produced_lines = excerpt.sanitised_lines_produced.max(text_lines);
+    // An inconsistent replacement must not turn reported omissions into
+    // complete output simply by understating the produced count.
+    let produced_bytes = excerpt.sanitised_bytes_produced.max(text_bytes.saturating_add(excerpt.omitted_bytes));
+    let produced_lines = excerpt.sanitised_lines_produced.max(text_lines.saturating_add(excerpt.omitted_lines));
     let over_limits = text_bytes > limits.max_bytes || text_lines > limits.max_lines;
     let (kept, retained_bytes, retained_lines) = if over_limits {
         let kept = retain_sanitised_text(&text, limits);
@@ -151,7 +153,7 @@ pub fn normalize_excerpt(excerpt: &mut OutputExcerpt, limits: OutputLimits) {
     } else {
         (text, text_bytes, text_lines)
     };
-    if over_limits {
+    if over_limits || produced_bytes > text_bytes || produced_lines > text_lines {
         excerpt.capture = CaptureStatus::Truncated;
     }
     excerpt.text = kept;
@@ -161,6 +163,23 @@ pub fn normalize_excerpt(excerpt: &mut OutputExcerpt, limits: OutputLimits) {
     excerpt.sanitised_lines_produced = produced_lines;
     excerpt.retained_lines = retained_lines;
     excerpt.omitted_lines = produced_lines.saturating_sub(retained_lines);
+}
+
+// Presentation has its own smaller budget after reserving framing.
+// Keep escape and replacement tokens atomic at both cuts.
+pub(super) fn presentation(text: &str, limits: OutputLimits) -> String {
+    let mut head = char_boundary_floor(text, limits.head_bytes()).min(line_prefix_end(text, limits.head_lines()));
+    let mut tail = char_boundary_ceil(text, text.len().saturating_sub(limits.tail_bytes()));
+    let excess = count_lines(text).saturating_sub(limits.tail_lines());
+    tail = tail.max(line_prefix_end(text, excess)).max(head);
+    for token in ["&lt;:SHELL_Start:&gt;", "&lt;:SHELL_End:&gt;", "[redacted]"] {
+        for (start, _) in text.match_indices(token) {
+            let end = start + token.len();
+            if start < head && head < end {head = start;}
+            if start < tail && tail < end {tail = end;}
+        }
+    }
+    format!("{}\n[...]\n{}", &text[..head], &text[tail..])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

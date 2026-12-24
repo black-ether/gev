@@ -218,7 +218,7 @@ fn readiness_edges_release_the_single_permit() {
     assert!(!called.load(Ordering::Acquire));
 }
 
-fn queued() -> (Arc<AiLogger>, RecordingClose, Receiver<Unit>) {
+pub(super) fn queued() -> (Arc<AiLogger>, RecordingClose, Receiver<Unit>) {
     let (sender, rx) = mpsc::sync_channel(SLOTS);
     let (_, done) = mpsc::sync_channel(1);
     let pipe = Pipe {

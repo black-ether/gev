@@ -197,6 +197,10 @@ impl<'a> Encoder<'a> {
             _ => Ok(serde_json::to_writer(&mut self.out, v)?),
         }
     }
+    pub fn check_revision(&self, revision: u64) -> Result {
+        if revision != self.secrets.revision {return Err(BAD.into());}
+        Ok(())
+    }
     pub fn count(&mut self, n: usize) {
         self.hits = self.hits.saturating_add(n)
     }

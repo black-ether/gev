@@ -805,11 +805,11 @@ impl Producer {
             },
         )
     }
-    pub(super) fn end(&self, r: &ExecutionEndRecord) -> bool {
+    pub(super) fn end(&self, r: &ExecutionEndRecord, extra: Option<crate::exec::terminal::Evidence<'_>>) -> bool {
         self.submit(
             "execution_end",
             Lifecycle,
-            Action::End(r.turn_id, r.execution_id, r.duration_ms, None),
+            Action::End(r.turn_id, r.execution_id, r.duration_ms, extra.as_ref().map(|x| (x.dispatch,x.request))),
             None,
             |e, _| {
                 e.field("turn_id", r.turn_id)?;
@@ -827,10 +827,76 @@ impl Producer {
                 e.count(r.redactions);
                 e.tag("cleanup", &r.cleanup)?;
                 e.tag("capture_status", &r.capture_status)?;
-                e.tag("artifact_status", &r.artifact_status)
+                let Some(x) = &extra else { return e.tag("artifact_status", &r.artifact_status); };
+                let o = x.observation;
+                e.check_revision(o.revision)?;
+                e.field("dispatch_id", x.dispatch)?;
+                e.field("origin_turn", r.turn_id)?;
+                e.field("origin_request", x.request)?;
+                e.field("timeout_clamped", x.result.timeout_clamped)?;
+                e.field("signal", x.result.outcome.signal())?;
+                e.optional("detail", x.result.outcome.detail())?;
+                e.optional("cleanup_reason", x.result.cleanup.detail())?;
+                e.text("observation", &o.text)?;
+                e.field("withheld", o.withheld)?;
+                e.field("truncated", x.result.output.truncated())?;
+                e.field("presentation_truncated", o.clipped)?;
+                e.field("rendered_bytes", o.text.len())?;
+                e.field("rendered_lines", crate::exec::collector::count_lines(&o.text))?;
+                if let Some(s) = x.result.stream {
+                    e.raw(b",\"stream\":{")?;
+                    e.raw(if s.complete {b"\"complete\":true"} else {b"\"complete\":false"})?;
+                    e.field("stop",s.stop.as_str())?;
+                    e.field("eof_reached",s.eof_reached)?;
+                    e.field("drain_handed_bytes",s.drain_handed_bytes)?;
+                    e.field("drain_discarded_observed_bytes",s.drain_discarded_observed_bytes)?;
+                    e.field("unobserved_remaining_possible",s.unobserved_remaining_possible)?;
+                    e.raw(b"}")?;
+                } else {
+                    e.field("stream",())?;
+                }
+                e.field("artifact_status","omitted_redaction_unavailable")
             },
         )
     }
 }
 #[cfg(test)]
 mod verification;
+
+// A paused consumer owns the first in-flight unit until the test observes
+// the authoritative join. No filesystem or scheduler timing in this gate.
+#[cfg(test)]
+pub(crate) struct BlockedRecording {
+    pub log: Arc<AiLogger>,
+    close: RecordingClose,
+    rx: Option<Receiver<Unit>>,
+    held: Unit,
+    pressure: Vec<Unit>,
+}
+
+#[cfg(test)]
+impl BlockedRecording {
+    pub fn new(turn:u64) -> Self {
+        let (log,close,rx)=verification::queued();
+        let held=rx.recv().unwrap();
+        log.turn_start(turn,"q",&TargetInfo{kind:"document",ranges:vec![],breadcrumb:String::new()},serde_json::json!({"capabilities":{"shell":true}}));
+        Self{log,close,rx:Some(rx),held,pressure:vec![]}
+    }
+    pub fn fault(&mut self, stage:&'static str, unwind:bool) {
+        let Storage::Embedded(p)=&self.log.storage else {unreachable!()};
+        *p.fault.lock().unwrap()=(stage,unwind);
+        if stage=="disconnect" {self.rx.take();}
+        if stage=="full" {
+            while let Some(u)=Unit::new(&p.ledger,Lifecycle,1) {self.pressure.push(u);}
+        }
+    }
+    pub fn release(self)->Vec<Value>{
+        drop(self.pressure);
+        drop(self.close);
+        let Some(rx)=self.rx else {return vec![]};
+        std::iter::once(self.held).chain(rx).map(|u|{
+            assert!(!std::str::from_utf8(&u.data).unwrap().contains("key-canary-123"));
+            serde_json::from_slice(&u.data[u.payload..u.failure]).unwrap()
+        }).collect()
+    }
+}

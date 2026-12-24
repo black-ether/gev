@@ -4549,5 +4549,18 @@ fn d2_mixed_turn_links_only_the_inserted_message() {
     assert_ne!(starts[0]["dispatch_id"], starts[1]["dispatch_id"]);
     assert_eq!(starts[0]["origin_request"],3);
     assert_eq!(starts[1]["origin_request"],4);
+    let ends = events_of(&rows,"execution_end");
+    assert_eq!(ends.len(),2);
+    for (i,row) in rows.iter().enumerate() {
+        assert_eq!(row["record_seq"],i+1);
+    }
+    for (i,row) in ends.iter().enumerate() {
+        assert_eq!(row["dispatch_id"], starts[i]["dispatch_id"]);
+        assert_eq!(row["origin_request"],starts[i]["origin_request"]);
+        assert_eq!(row["exit_code"],7);
+        assert_eq!(row["artifact_status"],"omitted_redaction_unavailable");
+        let body:serde_json::Value = serde_json::from_slice(&bodies[i+3]).unwrap();
+        assert_eq!(row["observation"], body["messages"].as_array().unwrap().last().unwrap()["content"]);
+    }
 }
 

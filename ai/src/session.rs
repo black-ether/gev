@@ -37,7 +37,9 @@
 mod observation;
 pub use observation::*;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -50,7 +52,6 @@ use super::client::{
     RequestFacts, Usage,
 };
 use super::context::{append_shell_layer, est_messages_tokens, system_content_configured};
-use super::exec::collector::normalize_excerpt;
 use super::exec::{
     self, CleanupFailure, CleanupStatus, CustodyId, CustodyPhase, CustodyReport, CustodyWatch,
     DispatchId, ExecControl, ExecDialect, ExecHandle, ExecOutcome, ExecResult, ExecScope,
@@ -819,9 +820,6 @@ pub struct Session {
     /// or recoverable per-dispatch report (SE2a.3-C1). Keeps the
     /// barrier fail-closed instead of silently releasing it.
     exec_unconfirmed: Option<UnconfirmedCustody>,
-    /// Observation context (dialect + effective cwd) for the
-    /// live execution; taken when its result is processed.
-    exec_observation: Option<(ExecDialect, PathBuf)>,
     /// Per-session execution identity sequence (never reset).
     shell_exec_seq: u64,
     /// Per-turn provider request sequence, independent of logging.
@@ -907,7 +905,6 @@ impl Session {
             token_backed: false,
             exec_unconfirmed: None,
             exec_progress: None,
-            exec_observation: None,
             shell_exec_seq: 0,
             turn_request_seq: 0,
             shell_attempts: 0,
@@ -1829,108 +1826,6 @@ impl Session {
             .replace(exec::SHELL_END_MARKER, "&lt;:SHELL_End:&gt;")
     }
 
-    fn format_duration(duration: Duration) -> String {
-        let ms = duration.as_millis().min(u64::MAX as u128) as u64;
-        format!("{ms}ms")
-    }
-
-    fn format_execution_observation(
-        dialect: ExecDialect,
-        cwd: &Path,
-        result: &ExecResult,
-        output_omitted_for_redaction: bool,
-    ) -> String {
-        let mut summary = match &result.outcome {
-            ExecOutcome::Exited(code) => format!("exited {code}"),
-            ExecOutcome::Signalled(sig) => format!("signalled {sig}"),
-            ExecOutcome::TimedOut => "timed out".to_string(),
-            ExecOutcome::Cancelled => "cancelled".to_string(),
-            ExecOutcome::SpawnFailed(reason) => format!("spawn failed: {reason}"),
-            ExecOutcome::Uncertain(reason) => format!("uncertain: {reason}"),
-        };
-        match &result.cleanup {
-            CleanupStatus::Complete => summary.push_str(", cleanup complete"),
-            CleanupStatus::SurvivorsPossible => {
-                summary.push_str(", cleanup survivors possible")
-            }
-            CleanupStatus::Failed(failure) => {
-                summary.push_str(&format!(", cleanup failed: {}", failure.reason));
-            }
-        }
-        let mut out = format!(
-            "[gev executed: {}, cwd {}, {}, {}]",
-            dialect.as_str(),
-            cwd.display(),
-            summary,
-            Self::format_duration(result.duration)
-        );
-        // SE2a.3 stream accounting: an incomplete stream capture
-        // is stated next to the result, never folded into the
-        // retention-truncation line below (the two are different
-        // facts). Byte counts are drain-observed lower bounds
-        // when unobserved output may remain.
-        if let Some(stream) = &result.stream {
-            if !stream.complete {
-                out.push_str(&format!(
-                    "\n[output capture incomplete: final drain stopped at {} ({} bytes handed to the collector during the drain, {} observed bytes discarded after the drain cap, EOF {}); counts are lower bounds]",
-                    stream.stop.as_str(),
-                    stream.drain_handed_bytes,
-                    stream.drain_discarded_observed_bytes,
-                    if stream.eof_reached { "reached" } else { "not reached" },
-                ));
-            }
-        }
-        if output_omitted_for_redaction {
-            out.push_str(
-                "\n[output omitted: replacement executor did not provide boundary-safe redaction for registered secrets]",
-            );
-        } else {
-            let escaped = Self::escape_observation_text(&result.output.text);
-            if !escaped.is_empty() {
-                out.push('\n');
-                out.push_str(&escaped);
-            }
-        }
-        if result.output.truncated() {
-            if !out.ends_with('\n') {
-                out.push('\n');
-            }
-            let stream_incomplete = result
-                .stream
-                .as_ref()
-                .is_some_and(|s| !s.complete || s.unobserved_remaining_possible);
-            if stream_incomplete {
-                out.push_str(&format!(
-                    "[output truncated: at least {} raw bytes observed (lower bound; stream capture incomplete); sanitised UTF-8 at least {} bytes produced ({} retained, {} omitted observed); at least {} lines produced ({} retained, {} omitted observed); stream stop {}]",
-                    result.output.raw_bytes_observed,
-                    result.output.sanitised_bytes_produced,
-                    result.output.retained_bytes,
-                    result.output.omitted_bytes,
-                    result.output.sanitised_lines_produced,
-                    result.output.retained_lines,
-                    result.output.omitted_lines,
-                    result
-                        .stream
-                        .as_ref()
-                        .map(|s| s.stop.as_str())
-                        .unwrap_or("unknown")
-                ));
-            } else {
-                out.push_str(&format!(
-                    "[output truncated: {} raw bytes observed; sanitised UTF-8 {} bytes produced ({} retained, {} omitted); {} lines produced ({} retained, {} omitted)]",
-                    result.output.raw_bytes_observed,
-                    result.output.sanitised_bytes_produced,
-                    result.output.retained_bytes,
-                    result.output.omitted_bytes,
-                    result.output.sanitised_lines_produced,
-                    result.output.retained_lines,
-                    result.output.omitted_lines
-                ));
-            }
-        }
-        out
-    }
-
     /// Enforce the cumulative observation budget BEFORE inserting an
     /// observation into history (A4/B5). Returns false when the
     /// observation would exceed the turn's budget. Registered
@@ -1942,6 +1837,7 @@ impl Session {
         } else {
             self.secrets.redact(&observation).0
         };
+        let observation = exec::terminal::bounded_feedback(observation);
         if self
             .shell_observation_bytes
             .saturating_add(observation.len())
@@ -1994,7 +1890,6 @@ impl Session {
             handle.control.cancel();
             self.custody = Some(ticket.offer(handle, Some(rx)));
             self.exec_progress = None;
-            self.exec_observation = None;
         }
     }
 
@@ -2206,7 +2101,12 @@ impl Session {
             mailbox,
             sink,
         };
-        let observation = (request.shell.dialect, request.cwd.clone());
+        let context = exec::terminal::Context {
+            request: description.origin.request,
+            dialect: request.shell.dialect,
+            cwd: request.cwd.clone(),
+            secrets: self.secrets.clone(),
+        };
         let worker_request = request;
         #[cfg(feature = "test-support")]
         let gate = self.worker_gate.take();
@@ -2317,6 +2217,7 @@ impl Session {
                 logger,
                 origin.0,
             )
+            .with_context(context)
             .with_redaction_revision(collection_revision)
             .with_executor(pinned_executor)
             .with_dispatch_id(dispatch_id);
@@ -2325,7 +2226,6 @@ impl Session {
         self.terminal = None;
         self.live_description = Some((collection_revision, description));
         self.exec_progress = Some(progress);
-        self.exec_observation = Some(observation);
         Ok(())
     }
 
@@ -2521,88 +2421,6 @@ impl Session {
         report
     }
 
-    fn count_text_lines(text: &str) -> usize {
-        if text.is_empty() {
-            return 0;
-        }
-        let newlines = text.bytes().filter(|b| *b == b'\n').count();
-        if text.ends_with('\n') {
-            newlines
-        } else {
-            newlines + 1
-        }
-    }
-
-    /// Scrub registered secrets from executor diagnostics and the
-    /// bounded excerpt. For a truncated excerpt whose producer did
-    /// not attest boundary-safe redaction, or whose boundary safety
-    /// was attested against a secret set that has since changed, fail
-    /// closed: drop the excerpt text and report omitted output
-    /// instead of transmitting it. Returns true when output was
-    /// failed closed.
-    fn apply_result_redaction(
-        result: &mut ExecResult,
-        secrets: &[String],
-        collection_revision: u64,
-        current_revision: u64,
-    ) -> bool {
-        if secrets.is_empty() {
-            return false;
-        }
-        let mut extra = 0usize;
-        result.outcome = match &result.outcome {
-            ExecOutcome::SpawnFailed(reason) => {
-                let (clean, n) = redact_with(secrets, reason);
-                extra += n;
-                ExecOutcome::SpawnFailed(clean)
-            }
-            ExecOutcome::Uncertain(reason) => {
-                let (clean, n) = redact_with(secrets, reason);
-                extra += n;
-                ExecOutcome::Uncertain(clean)
-            }
-            other => other.clone(),
-        };
-        result.cleanup = match &result.cleanup {
-            CleanupStatus::Failed(failure) => {
-                let (clean, n) = redact_with(secrets, &failure.reason);
-                extra += n;
-                CleanupStatus::Failed(CleanupFailure {
-                    reason: clean,
-                    ..failure.clone()
-                })
-            }
-            other => other.clone(),
-        };
-        if result.output.truncated()
-            && (!result.output.boundary_safe_redaction
-                || current_revision != collection_revision)
-        {
-            result.output.text.clear();
-            result.output.retained_bytes = 0;
-            result.output.retained_lines = 0;
-            result.output.omitted_bytes = result.output.sanitised_bytes_produced;
-            result.output.omitted_lines = result.output.sanitised_lines_produced;
-            result.redactions += extra;
-            return true;
-        }
-        if !result.output.text.is_empty() {
-            let (clean, n) = redact_with(secrets, &result.output.text);
-            if n > 0 {
-                let new_bytes = clean.len();
-                let new_lines = Self::count_text_lines(&clean);
-                result.output.text = clean;
-                result.output.retained_bytes = new_bytes;
-                result.output.sanitised_bytes_produced = result.output.omitted_bytes + new_bytes;
-                result.output.retained_lines = new_lines;
-                result.output.sanitised_lines_produced = result.output.omitted_lines + new_lines;
-                result.redactions += n;
-            }
-        }
-        result.redactions += extra;
-        false
-    }
-
     /// Process the live execution's terminal result once, non-blocking.
     fn poll_execution_result(&mut self, outcomes: &mut Vec<Outcome>) {
         if !self.exec_handle.as_ref().is_some_and(|w| w.handle.worker.is_finished()) {
@@ -2611,7 +2429,7 @@ impl Session {
         let LiveWorker { handle, ticket, rx } = self.exec_handle.take().unwrap();
         let ExecHandle { worker, execution_id: exec_id, logger, turn_id, timeout_clamped,
             output_limits: limits, redaction_revision: collection_revision, executor: result_executor,
-            dispatch_id, .. } = handle;
+            dispatch_id, context, .. } = handle;
         let mut obligation = exec::PollObligation { id: exec_id, dispatch: dispatch_id, executor: result_executor.clone(), summary: None };
         drop(ticket); // disconnected empty slot: poll alone owns the join
         let mut result = exec::join_result(worker, exec_id, Some(rx));
@@ -2664,37 +2482,10 @@ impl Session {
                 }
             }
         }
-        // Session-owned identity and clamp metadata; enforce output
-        // limits and accounting at the replacement boundary.
-        result.execution_id = exec_id;
-        result.timeout_clamped = timeout_clamped;
-        normalize_excerpt(&mut result.output, limits);
-        let (secrets, current_revision) = self.secrets.snapshot_with_revision();
-        let output_omitted_for_redaction = Self::apply_result_redaction(
-            &mut result,
-            &secrets,
-            collection_revision,
-            current_revision,
+        let observation = exec::terminal::finish(
+            &mut result, context.as_ref(), exec_id, dispatch_id, timeout_clamped, limits,
+            collection_revision, logger.as_deref(), turn_id,
         );
-        normalize_excerpt(&mut result.output, limits);
-        let (dialect, cwd) = self
-            .exec_observation
-            .take()
-            .unwrap_or((ExecDialect::Bash, PathBuf::new()));
-        let mut observation = Self::format_execution_observation(
-            dialect,
-            &cwd,
-            &result,
-            output_omitted_for_redaction,
-        );
-        if !secrets.is_empty() {
-            let (clean, n) = redact_with(&secrets, &observation);
-            if n > 0 {
-                observation = clean;
-                result.redactions += n;
-            }
-        }
-        exec::write_execution_end(logger.as_deref(), turn_id, &result);
         outcomes.push(Outcome::ExecutionCompleted {
             execution_id: exec_id,
             result: ExecResultSummary::from_result(&result),
@@ -3349,3 +3140,6 @@ mod b1_guard_tests {
         let _ = handle.handle.worker.join();
     }
 }
+
+#[cfg(all(test, feature = "test-support"))]
+mod recording_tests;
