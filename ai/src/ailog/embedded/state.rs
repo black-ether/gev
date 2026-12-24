@@ -133,6 +133,7 @@ pub(super) fn attach(
 
 #[derive(Default)]
 struct Claim {
+    dispatch: Option<(u64, u64)>,
     id: u64,
     published: bool,
     ended: bool,
@@ -144,10 +145,13 @@ struct Turn {
     published: bool,
     requests: Vec<Claim>,
     executions: Vec<Claim>,
+    pending: Option<(u64, u64, u64)>,
+    retrievals: Vec<u64>,
 }
 impl Turn {
     fn unfinished(&self) -> bool {
-        !self.closed
+        self.pending.is_some()
+            || !self.closed
             || self
                 .requests
                 .iter()
@@ -165,6 +169,7 @@ struct State {
     completed: u64,
     disabled: bool,
     metadata: Metadata,
+    progress: Progress,
 }
 
 pub(in crate::ailog) struct Producer {
@@ -188,17 +193,36 @@ pub(super) enum Action<'a> {
     Seed(&'a Value),
     Title(Option<&'a str>),
     Repository(Option<&'a Value>),
-    Turn(u64),
+    Turn(u64, bool),
     Finish(u64),
     Request(u64, u64),
     Answer(u64, u64, UsageSums),
-    Fetch(u64, u64, u64),
-    Execute(u64, u64),
+    Fetch(u64, u64, u64, u64),
+    Execute(u64, u64, Option<(u64, u64)>),
     Attempt(u64, u64),
-    End(u64, u64, u64),
+    End(u64, u64, u64, Option<(u64, u64)>),
 }
 
 impl Producer {
+    // Only Session can schedule a worker. Registration is evidence only.
+    pub(in crate::ailog) fn scheduled(
+        &self,
+        turn: u64,
+        registration: (u64, u64, u64),
+        rollback: bool,
+    ) {
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(t) = s.turns.iter_mut().find(|t| t.id == turn) {
+            if rollback {
+                if t.pending == Some(registration) {
+                    t.pending = None;
+                }
+            } else {
+                t.pending = Some(registration);
+            }
+        }
+    }
+
     fn loss(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
@@ -219,15 +243,18 @@ impl Producer {
                 }
                 ok
             };
-            let mut prepared = None;
-            if encode {
+            // A projection unwind still commits its logical claim below.
+            let prepared = catch_unwind(AssertUnwindSafe(|| {
+                if !encode {
+                    return None;
+                }
                 let event = Event {
                     session: &self.id,
                     kind,
                     class,
                     side,
                 };
-                prepared = Snapshot::get(&self.secrets).and_then(|snap| {
+                Snapshot::get(&self.secrets).and_then(|snap| {
                     let (unit, reduced) = event.prepare(&self.ledger, &snap, &fields)?;
                     let mut update = Metadata::default();
                     match action {
@@ -244,8 +271,10 @@ impl Producer {
                         _ => {}
                     }
                     Some((snap.revision, unit, reduced, update))
-                });
-            }
+                })
+            }));
+            let panicked = prepared.is_err();
+            let prepared = prepared.ok().flatten();
             let mut s = self.state.lock().ok()?;
             if encode {
                 s.encoding -= 1
@@ -263,6 +292,7 @@ impl Producer {
                 return Some(false);
             }
             let mut allowed = active;
+            let mut overflow = false;
             let mut start = None;
             let mut amendment = None;
             let mut aggregate = None;
@@ -273,14 +303,20 @@ impl Producer {
                 completed,
                 totals,
                 metadata,
+                progress,
                 ..
             } = &mut *s;
             use Action::*;
             match action {
                 #[cfg(test)]
                 Plain => {}
-                Title(_) | Repository(_) | Seed(_) => {}
-                Turn(id) => {
+                Title(_) | Repository(_) => {}
+                Seed(v) => {
+                    progress.shell =
+                        v.pointer("/capabilities/shell").and_then(Value::as_bool) == Some(true)
+                }
+                Turn(id, shell) => {
+                    progress.shell |= shell;
                     if watermark.is_some_and(|n| id <= n) {
                         return Some(false);
                     }
@@ -288,6 +324,8 @@ impl Producer {
                     if turns.len() == 9 {
                         if turns.front()?.unfinished() {
                             // Reject the new turn, retaining late terminal rights.
+                            progress.advance();
+                            progress.drop_event(false);
                             self.loss();
                             return Some(false);
                         }
@@ -303,11 +341,15 @@ impl Producer {
                         },
                         requests: Vec::with_capacity(24),
                         executions: Vec::with_capacity(17),
+                        pending: None,
+                        retrievals: Vec::with_capacity(4),
                     });
                     start = Some(&mut turns.back_mut()?.published);
                 }
                 Finish(id) => {
                     let Some(t) = turns.iter_mut().find(|t| t.id == id) else {
+                        progress.advance();
+                        progress.drop_event(false);
                         self.loss();
                         return Some(false);
                     };
@@ -323,17 +365,29 @@ impl Producer {
                 Request(id, _)
                 | Answer(id, ..)
                 | Fetch(id, ..)
-                | Execute(id, _)
+                | Execute(id, ..)
                 | Attempt(id, _)
                 | End(id, ..) => {
                     let Some(t) = turns.iter_mut().find(|t| t.id == id) else {
+                        progress.advance();
+                        progress.drop_event(false);
                         self.loss();
                         return Some(false);
                     };
                     allowed &= t.published;
                     let a = &mut t.agg;
                     match action {
-                        Request(_, rid) | Execute(_, rid) | Attempt(_, rid) => {
+                        Request(_, rid) | Execute(_, rid, _) | Attempt(_, rid) => {
+                            let dispatch = if let Execute(_, _, dispatch) = action {
+                                if let Some((d, q)) = dispatch {
+                                    if t.pending == Some((rid, d, q)) {
+                                        t.pending = None;
+                                    }
+                                }
+                                dispatch
+                            } else {
+                                None
+                            };
                             let (claims, max) = if matches!(action, Request(..)) {
                                 (&mut t.requests, 24)
                             } else {
@@ -343,6 +397,8 @@ impl Producer {
                                 return Some(false);
                             }
                             if claims.len() == max {
+                                progress.advance();
+                                progress.drop_event(false);
                                 self.loss();
                                 return Some(false);
                             }
@@ -353,6 +409,7 @@ impl Producer {
                             }
                             claims.push(Claim {
                                 id: rid,
+                                dispatch,
                                 published: false,
                                 ended: attempt,
                             });
@@ -360,6 +417,8 @@ impl Producer {
                         }
                         Answer(_, rid, ref usage) => {
                             let Some(claim) = t.requests.iter_mut().find(|c| c.id == rid) else {
+                                progress.advance();
+                                progress.drop_event(false);
                                 self.loss();
                                 return Some(false);
                             };
@@ -370,17 +429,31 @@ impl Producer {
                             allowed &= claim.published;
                             a.requests += 1;
                             totals.requests += 1;
+                            let old = totals.usage.incomplete;
                             a.usage.absorb(usage);
                             totals.usage.absorb(usage);
+                            overflow = !old && totals.usage.incomplete;
                         }
-                        Fetch(_, lines, bytes) => {
+                        Fetch(_, retrieval, lines, bytes) => {
+                            if t.retrievals.contains(&retrieval) {
+                                return Some(false);
+                            }
+                            if t.retrievals.len() == 4 {
+                                progress.advance();
+                                progress.drop_event(false);
+                                self.loss();
+                                return Some(false);
+                            }
+                            t.retrievals.push(retrieval);
                             a.need_rounds += 1;
                             totals.need_rounds += 1;
                             a.fetched_lines = a.fetched_lines.saturating_add(lines);
                             a.fetched_bytes = a.fetched_bytes.saturating_add(bytes);
                         }
-                        End(_, eid, duration) => {
+                        End(_, eid, duration, dispatch) => {
                             let Some(claim) = t.executions.iter_mut().find(|c| c.id == eid) else {
+                                progress.advance();
+                                progress.drop_event(false);
                                 self.loss();
                                 return Some(false);
                             };
@@ -388,12 +461,12 @@ impl Producer {
                                 return Some(false);
                             }
                             claim.ended = true;
-                            allowed &= claim.published;
+                            allowed &= claim.published && claim.dispatch == dispatch;
                             a.shell_duration_ms = a.shell_duration_ms.saturating_add(duration);
                         }
                         _ => unreachable!(),
                     }
-                    if t.closed && !matches!(action, Request(..)) {
+                    if t.closed && t.published && !matches!(action, Request(..)) {
                         amendment = Some((id, a.clone()))
                     }
                 }
@@ -402,26 +475,53 @@ impl Producer {
                 return Some(true);
             }
             // Only fixed-size fields remain. Lock order is state -> revision.
+            if let Some((_, _, _, update)) = &prepared {
+                if matches!(action, Title(_)) && update.title == metadata.title
+                    || matches!(action, Repository(_)) && update.repository == metadata.repository
+                {
+                    return Some(true);
+                }
+            }
+            progress.advance();
+            if overflow {
+                progress.lost();
+                progress.details += 1;
+                self.loss();
+            }
             let mut sent = false;
-            if allowed {
-                if let Some((revision, mut u, reduced, update)) = prepared {
-                    if reduced {
-                        self.loss()
-                    }
-                    if let Some(a) = aggregate {
-                        u.data.truncate(u.data.len() - 2);
-                        append_totals(&mut u, &a, true).ok()?;
-                    }
+            if let Some((revision, mut u, reduced, update)) = prepared.filter(|_| allowed) {
+                let ready = if let Some(a) = aggregate {
+                    u.data.truncate(u.data.len() - 2);
+                    append_totals(&mut u, &a, true).is_ok()
+                } else {
+                    true
+                };
+                if ready {
                     let guard = self.secrets.inner.lock().ok()?;
                     if guard.revision == revision {
-                        if matches!(action, Title(_)) && update.title == metadata.title
-                            || matches!(action, Repository(_))
-                                && update.repository == metadata.repository
-                        {
-                            return Some(true);
+                        if reduced {
+                            progress.lost();
+                            if u.omitted {
+                                progress.omitted += 1;
+                            } else {
+                                progress.details += 1;
+                            }
+                            self.loss();
                         }
+                        let mut next = *progress;
+                        match action {
+                            Request(..) => next.open_requests += 1,
+                            Answer(..) => next.open_requests -= 1,
+                            Execute(..) => next.open_executions += 1,
+                            End(..) => next.open_executions -= 1,
+                            Turn(..) => next.unfinished_turns += 1,
+                            Finish(..) => next.unfinished_turns -= 1,
+                            _ => {}
+                        }
+                        u.progress = next;
                         sent = channel.as_ref()?.0.try_send(u).is_ok();
                         if sent {
+                            *progress = next;
                             metadata.title = update.title.or(metadata.title);
                             metadata.repository = update.repository.or(metadata.repository);
                         }
@@ -432,14 +532,22 @@ impl Producer {
                 *flag = sent
             }
             if !sent {
+                progress
+                    .drop_event(!allowed && matches!(action, End(..) | Answer(..) | Finish(..)));
                 self.loss()
             }
-            if let Some((id, a)) = amendment.filter(|_| allowed) {
-                if !self.amend(&channel.as_ref()?.0, id, kind, &a) {
+            if let Some((id, a)) = amendment {
+                progress.advance();
+                if !self.amend(&channel.as_ref()?.0, id, kind, &a, *progress) {
+                    progress.drop_event(false);
                     self.loss()
                 }
             }
-            Some(if kind == "session_start" { sent } else { true })
+            Some(if kind == "session_start" {
+                sent
+            } else {
+                !panicked
+            })
         }));
         match result {
             Ok(Some(answer)) => answer,
@@ -454,10 +562,18 @@ impl Producer {
         }
     }
 
-    fn amend(&self, tx: &SyncSender<Unit>, id: u64, kind: &str, a: &TurnAgg) -> bool {
+    fn amend(
+        &self,
+        tx: &SyncSender<Unit>,
+        id: u64,
+        kind: &str,
+        a: &TurnAgg,
+        progress: Progress,
+    ) -> bool {
         let Some(mut u) = Unit::new(&self.ledger, Class::Lifecycle, 1024) else {
             return false;
         };
+        u.progress = progress;
         header(&mut u, &self.id, "turn_amend").is_ok()
             && write!(u, ",\"turn_id\":{id},\"reason\":\"late_{kind}\"").is_ok()
             && append_totals(&mut u, a, false).is_ok()
@@ -466,7 +582,7 @@ impl Producer {
 
     pub(in crate::ailog) fn seal(&self) {
         let result = catch_unwind(AssertUnwindSafe(|| -> io::Result<()> {
-            let (tx, [mut health, mut end], incomplete, completed, a) = {
+            let (tx, [mut health, mut end], incomplete, completed, a, mut progress) = {
                 let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 let Some((tx, footer)) = s.channel.take() else {
                     return Ok(());
@@ -477,17 +593,41 @@ impl Producer {
                     s.disabled || s.encoding > 0 || s.turns.iter().any(Turn::unfinished),
                     s.completed,
                     s.totals.clone(),
+                    {
+                        let mut p = s.progress;
+                        for t in &s.turns {
+                            p.open_requests += t
+                                .requests
+                                .iter()
+                                .filter(|c| !c.ended && !c.published)
+                                .count();
+                            p.open_executions += t
+                                .executions
+                                .iter()
+                                .filter(|c| !c.ended && !c.published)
+                                .count()
+                                + usize::from(t.pending.is_some());
+                        }
+                        p
+                    },
                 )
             };
             if incomplete {
+                progress.advance();
+                progress.lost();
+                health.progress = progress;
                 self.loss();
                 header(&mut health, &self.id, "recording_health")?;
                 health.write_all(b",\"unfinished\":true}\n")?;
                 health.failure = health.data.len();
                 if tx.try_send(health).is_err() {
+                    progress.drop_event(false);
+                    progress.shutdown_losses += 1;
                     self.loss()
                 }
             }
+            progress.advance();
+            end.progress = progress;
             header(&mut end, &self.id, "session_end")?;
             write!(end, ",\"turns\":{completed},\"requests\":{},\"need_rounds\":{},\"usage\":{},\"log_errors\":",
                 a.requests,a.need_rounds,a.usage.to_json())?;

@@ -214,6 +214,8 @@ struct Unit {
     success: usize,
     failure: usize,
     error_count: Option<usize>,
+    progress: Progress,
+    omitted: bool,
     _charge: Charge,
 }
 
@@ -229,6 +231,8 @@ impl Unit {
             success: 0,
             failure: 0,
             error_count: None,
+            progress: Progress::default(),
+            omitted: false,
             _charge: charge,
         })
     }
@@ -279,7 +283,61 @@ trait Destination {
     fn events(&mut self) -> &mut dyn Write;
 }
 
-fn publish(storage: &mut impl Destination, u: &Unit, errors: &AtomicU64) -> io::Result<()> {
+// Numeric producer snapshot travels in the fixed channel slot. Stream its
+// suffix directly, so even already queued rows reflect earlier disk faults.
+#[derive(Clone, Copy, Default)]
+struct Progress {
+    seq: u64,
+    shell: bool,
+    first: Option<u64>,
+    dropped: u64,
+    suppressed: u64,
+    omitted: u64,
+    details: u64,
+    open_requests: usize,
+    open_executions: usize,
+    unfinished_turns: usize,
+    shutdown_losses: u64,
+}
+
+impl Progress {
+    fn advance(&mut self) {
+        self.seq = self.seq.saturating_add(1);
+    }
+    fn lost(&mut self) {
+        self.first.get_or_insert(self.seq);
+    }
+    fn drop_event(&mut self, suppressed: bool) {
+        self.lost();
+        self.dropped += 1;
+        self.suppressed += u64::from(suppressed);
+    }
+    fn suffix(self, out: &mut dyn Write, disk: &DiskLoss) -> io::Result<()> {
+        let first = self.first.into_iter().chain(disk.first).min();
+        if self.shell || first.is_some() {
+            write!(out, ",\"record_seq\":{}", self.seq)?;
+        }
+        if let Some(first) = first {
+            write!(out, ",\"recording_incomplete\":true,\"first_loss_seq\":{first},\"dropped_events\":{},\"suppressed_ends\":{},\"omitted_payloads\":{},\"payload_write_failures\":{},\"incomplete_details\":{},\"open_requests\":{},\"open_executions\":{},\"unfinished_turns\":{},\"shutdown_losses\":{}",
+                self.dropped, self.suppressed, self.omitted + disk.failed, disk.failed,
+                self.details, self.open_requests, self.open_executions, self.unfinished_turns, self.shutdown_losses)?;
+        }
+        out.write_all(b"}\n")
+    }
+}
+
+#[derive(Default)]
+struct DiskLoss {
+    first: Option<u64>,
+    failed: u64,
+}
+
+fn publish(
+    storage: &mut impl Destination,
+    u: &Unit,
+    errors: &AtomicU64,
+    disk: &mut DiskLoss,
+) -> io::Result<()> {
     let bytes = &u.data;
     let failed = u.name != 0
         && storage
@@ -292,14 +350,18 @@ fn publish(storage: &mut impl Destination, u: &Unit, errors: &AtomicU64) -> io::
     if failed {
         errors.fetch_add(1, Ordering::Relaxed);
         out.write_all(&bytes[u.payload..u.success])?;
-        out.write_all(&bytes[u.failure..])?;
+        disk.first.get_or_insert(u.progress.seq);
+        disk.failed += 1;
+        out.write_all(&bytes[u.failure..bytes.len() - 2])?;
     } else {
-        out.write_all(&bytes[u.payload..u.failure])?;
+        out.write_all(&bytes[u.payload..u.failure - 2])?;
     }
+    u.progress.suffix(out, disk)?;
     out.flush()
 }
 
 fn drain(mut storage: impl Destination, rx: Receiver<Unit>, errors: &AtomicU64) -> bool {
+    let mut disk = DiskLoss::default();
     for mut unit in rx {
         // Sidecars can fail after seal. Fill the producer's fixed-width
         // JSON number only after all earlier units have been processed.
@@ -310,7 +372,7 @@ fn drain(mut storage: impl Destination, rx: Receiver<Unit>, errors: &AtomicU64) 
                 return false;
             }
         }
-        if publish(&mut storage, &unit, errors).is_err() {
+        if publish(&mut storage, &unit, errors, &mut disk).is_err() {
             errors.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -506,7 +568,15 @@ impl Producer {
         self.submit(
             "turn_start",
             Lifecycle,
-            Action::Turn(id),
+            Action::Turn(
+                id,
+                config.is_some_and(|(cfg, host, _)| {
+                    cfg.capabilities.shell && host != crate::context::HostPromptKind::CliCommand
+                }) || effective
+                    .and_then(|e| e.pointer("/capabilities/shell"))
+                    .and_then(Value::as_bool)
+                    == Some(true),
+            ),
             None,
             |e, reduced| {
                 e.field("turn_id", id)?;
@@ -529,7 +599,8 @@ impl Producer {
                     } else {
                         b"false"
                     })?;
-                    if cfg.capabilities.shell && *host != crate::context::HostPromptKind::CliCommand {
+                    if cfg.capabilities.shell && *host != crate::context::HostPromptKind::CliCommand
+                    {
                         e.field("shell", true)?;
                     }
                     e.raw(b"}")?;
@@ -639,6 +710,9 @@ impl Producer {
                 }
                 if reduced {
                     e.field("details_omitted", true)?;
+                    if end.usage.is_some() {
+                        e.field("usage_status", "omitted")?;
+                    }
                     e.field("usage", ())?;
                     return e.field("error", ());
                 }
@@ -664,7 +738,7 @@ impl Producer {
         self.submit(
             "retrieval",
             Ordinary,
-            Action::Fetch(t, lines as u64, text.len() as u64),
+            Action::Fetch(t, r, lines as u64, text.len() as u64),
             Some((&name, Payload::Text(text))),
             |e, reduced| {
                 e.field("turn_id", t)?;
@@ -688,7 +762,11 @@ impl Producer {
         self.submit(
             "execution_start",
             Lifecycle,
-            Action::Execute(r.turn_id, r.execution_id),
+            Action::Execute(
+                r.turn_id,
+                r.execution_id,
+                dispatch.map(|d| (d, r.origin_request)),
+            ),
             None,
             |e, _| {
                 e.field("turn_id", r.turn_id)?;
@@ -731,7 +809,7 @@ impl Producer {
         self.submit(
             "execution_end",
             Lifecycle,
-            Action::End(r.turn_id, r.execution_id, r.duration_ms),
+            Action::End(r.turn_id, r.execution_id, r.duration_ms, None),
             None,
             |e, _| {
                 e.field("turn_id", r.turn_id)?;

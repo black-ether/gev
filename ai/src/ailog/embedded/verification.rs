@@ -530,3 +530,65 @@ fn saturation_keeps_two_footer_slots_and_suppresses_orphan_execution_end() {
     assert!(!rows.iter().any(|r| r["kind"] == "execution_end"));
     empty(&ledger)
 }
+
+#[test]
+fn logical_gaps_and_overflow_are_sticky_even_without_shell() {
+    for shell in [false, true] {
+        let (log, close, rx) = queued();
+        log.turn_start(7, "q", &target(), json!({"capabilities":{"shell":shell}}));
+        let p = producer(&log);
+        p.submit("metadata_update", Ordinary, Action::Plain, None, |_, _| {
+            Err(DENIED.into())
+        });
+        for id in 1..=2 {
+            log.request_start(7, id, b"{}", "p", "m", "url");
+            let mut e = end(id);
+            e.turn_id = 7;
+            e.usage = Some(json!({"prompt_tokens":u64::MAX, "input_tokens":0, "cost":1.0e308}));
+            assert!(log.request_end(e));
+            let mut e = end(id);
+            e.turn_id = 7;
+            assert!(!log.request_end(e));
+        }
+        log.turn_end(7, "answered");
+        drop(close);
+        let units: Vec<_> = rx.into_iter().collect();
+        assert_eq!(
+            units.iter().map(|u| u.progress.seq).collect::<Vec<_>>(),
+            [1, 2, 4, 5, 6, 7, 8, 9]
+        );
+        let mut before = vec![];
+        units[1]
+            .progress
+            .suffix(&mut before, &DiskLoss::default())
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(before).unwrap().contains("record_seq"),
+            shell
+        );
+        for u in &units[2..] {
+            assert_eq!(u.progress.first, Some(3));
+            assert_eq!(u.progress.dropped, 1);
+        }
+        let footer = units.last().unwrap();
+        assert_eq!(footer.progress.details, 1);
+        assert!(events(&footer.data)[0]["usage"].is_null());
+    }
+}
+
+#[test]
+fn seal_accounts_for_worker_before_entry_and_spawn_rollback() {
+    for rollback in [true, false] {
+        let (log, close, rx) = queued();
+        log.turn_start(7, "q", &target(), Value::Null);
+        log.scheduled(7, (4, 19, 2), false);
+        if rollback {
+            log.scheduled(7, (4, 19, 2), true);
+        }
+        log.turn_end(7, "cancelled");
+        drop(close);
+        let footer = rx.into_iter().last().unwrap();
+        assert_eq!(footer.progress.open_executions, usize::from(!rollback));
+        assert_eq!(footer.progress.first.is_none(), rollback);
+    }
+}

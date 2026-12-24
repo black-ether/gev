@@ -516,6 +516,7 @@ pub fn new_session_id() -> String {
 
 #[derive(Debug, Default, Clone)]
 struct UsageSums {
+    incomplete: bool,
     input: Option<u64>,
     output: Option<u64>,
     cache_read: Option<u64>,
@@ -575,24 +576,31 @@ impl UsageSums {
     }
 
     fn absorb(&mut self, other: &UsageSums) {
-        fn acc(slot: &mut Option<u64>, v: Option<u64>) {
+        if self.incomplete { return; }
+        let mut failed = other.incomplete;
+        let mut acc = |slot: &mut Option<u64>, v: Option<u64>| {
             if let Some(v) = v {
-                *slot = Some(slot.unwrap_or(0).saturating_add(v));
+                *slot = slot.unwrap_or(0).checked_add(v);
+                failed |= slot.is_none();
             }
-        }
+        };
         acc(&mut self.input, other.input);
         acc(&mut self.output, other.output);
         acc(&mut self.cache_read, other.cache_read);
         acc(&mut self.cache_write, other.cache_write);
         acc(&mut self.reasoning, other.reasoning);
         if let Some(c) = other.cost {
-            self.cost = Some(self.cost.unwrap_or(0.0) + c);
+            let sum = self.cost.unwrap_or(0.0) + c;
+            failed |= !sum.is_finite();
+            self.cost = Some(sum);
         }
+        self.incomplete = failed;
     }
 
     /// The sums as a JSON object; a component appears
     /// only when at least one usage object reported it.
     fn to_json(&self) -> serde_json::Value {
+        if self.incomplete { return serde_json::Value::Null; }
         let mut o = serde_json::Map::new();
         if let Some(v) = self.input {
             o.insert("input_tokens".into(), v.into());
@@ -869,6 +877,12 @@ pub(crate) struct BorrowedEnd<'a> {
 }
 
 impl AiLogger {
+    pub(crate) fn scheduled(&self, turn:u64, registration:(u64,u64,u64), rollback:bool) {
+        if let Storage::Embedded(p) = &self.storage {
+            p.scheduled(turn,registration,rollback);
+        }
+    }
+
     pub(crate) fn dispatch_start(&self, rec: ExecutionStartRecord, dispatch: u64) {
         if let Storage::Embedded(p) = &self.storage {
             p.execute(&rec, Some(dispatch))
@@ -1131,7 +1145,8 @@ impl AiLogger {
             }
         }
         if redactions > 0 {
-            obj.insert("redactions".into(), redactions.into());
+            let previous = obj.get("redactions").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            obj.insert("redactions".into(), previous.saturating_add(redactions as u64).into());
         }
         let line = serde_json::Value::Object(obj).to_string();
         let Some(file) = inner.file.as_mut() else {

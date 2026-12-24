@@ -2217,8 +2217,15 @@ impl Session {
         let return_gate = self.return_gate.take();
         let ticket = exec::WaiterTicket::arm(id, dispatch_id, pinned_executor.clone(), #[cfg(test)] self.waiter_exit.take())
             .map_err(|_| "could not start shell custody waiter")?;
+        let registration = |rollback| {
+            if let Some(log) = &logger {
+                log.scheduled(origin.0, (id.0, dispatch_id.0, origin.1), rollback);
+            }
+        };
+        registration(false);
         #[cfg(feature = "test-support")]
         if std::mem::take(&mut self.fail_spawn) {
+            registration(true);
             return Err(SPAWN_FAILURE);
         }
         let run = move || {
@@ -2297,7 +2304,10 @@ impl Session {
         };
         let worker = std::thread::Builder::new()
             .spawn(run)
-            .map_err(|_| SPAWN_FAILURE)?;
+            .map_err(|_| {
+                registration(true);
+                SPAWN_FAILURE
+            })?;
         let handle = ExecHandle::new(
                 worker,
                 control,

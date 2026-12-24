@@ -102,7 +102,7 @@ impl<'a> Encoder<'a> {
             }
             fragment(self.out, &rest[..pos], json)?;
             self.out.write_all(b"[redacted]")?;
-            self.hits += 1;
+            self.hits = self.hits.saturating_add(1);
             rest = &rest[pos + n..];
             pos = 0;
         }
@@ -439,7 +439,7 @@ impl Event<'_> {
                     }
                     finish(&mut u, hits.saturating_add(changes)).ok()?;
                     u.failure = u.data.len();
-                    write!(u, ",\"{key}\":null,\"payload_omitted\":\"storage\"").ok()?;
+                    write!(u, ",\"{key}\":null,\"payload_omitted\":\"storage\",\"payload_status\":\"write_failure\"").ok()?;
                     finish(&mut u, hits).ok()?;
                     return Some((u, reduced));
                 }
@@ -447,7 +447,13 @@ impl Event<'_> {
             if let Some(mut u) = Unit::new(ledger, self.class, base) {
                 prefix(&mut u, reduced).ok()?;
                 if self.side.is_some() {
-                    write!(u, ",\"{key}\":null,\"payload_omitted\":\"unavailable\"").ok()?
+                    u.omitted = true;
+                    let cause = match payload {
+                        None => "unsafe_or_oversized",
+                        Some((_, _, len, _)) if len + base > 3 * MIB => "omitted_size",
+                        _ => "queue_pressure",
+                    };
+                    write!(u, ",\"{key}\":null,\"payload_omitted\":\"unavailable\",\"payload_status\":\"{cause}\"").ok()?
                 }
                 finish(&mut u, hits).ok()?;
                 u.failure = u.data.len();
