@@ -49,6 +49,9 @@ mod shutdown;
 #[doc(hidden)]
 pub use embedded::BlockedRecording;
 pub use embedded::{bootstrap_embedded_logger, RecordingClose, RecordingStatus};
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use embedded::{bootstrap_recording_fixture, RecordingFault};
 pub use shutdown::{ExecutionShutdown, ShutdownDecision, ShutdownPending, ShutdownRow, ShutdownSummary};
 
 use std::collections::{HashMap, HashSet};

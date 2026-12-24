@@ -176,6 +176,7 @@ struct State {
     progress: Progress,
     finalizing: bool,
     cutoff_incomplete: bool,
+    shutdown_summarized: bool,
     shutdown_summary: Option<Unit>,
 }
 
@@ -257,7 +258,7 @@ impl Producer {
         let result = catch_unwind(AssertUnwindSafe(|| {
             let encode = {
                 let mut s = self.state.lock().ok()?;
-                if s.finalizing != matches!(action, Action::Shutdown) {
+                if s.finalizing != matches!(action, Action::Shutdown) || s.shutdown_summarized {
                     return Some(false);
                 }
                 let ok = s.channel.is_some() && !s.disabled && s.encoding < 2;
@@ -308,7 +309,7 @@ impl Producer {
             if encode {
                 s.encoding -= 1
             }
-            if s.disabled || s.finalizing != matches!(action, Action::Shutdown) {
+            if s.disabled || s.finalizing != matches!(action, Action::Shutdown) || s.shutdown_summarized {
                 return Some(false);
             }
             let active = s.channel.is_some();
@@ -674,9 +675,10 @@ impl Producer {
 
     pub(in crate::ailog) fn shutdown_summary(&self, summary: ShutdownSummary) -> bool {
         let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if !s.finalizing || s.channel.is_none() {
+        if !s.finalizing || s.channel.is_none() || s.shutdown_summarized {
             return false;
         }
+        s.shutdown_summarized = true;
         let reserved = s.shutdown_summary.take();
         s.progress.advance();
         let publish = || -> Option<()> {
@@ -732,6 +734,7 @@ impl Producer {
                 let Some((tx, footer)) = s.channel.take() else {
                     return Ok(());
                 };
+                drop(s.shutdown_summary.take());
                 (
                     tx,
                     footer,

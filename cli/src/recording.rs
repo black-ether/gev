@@ -49,6 +49,8 @@ pub(crate) struct Recording {
     close: Option<RecordingClose>,
     explicit: bool,
     warned: bool,
+    #[cfg(test)]
+    pub(crate) fault: Option<ailog::RecordingFault>,
 }
 
 impl Recording {
@@ -64,6 +66,8 @@ impl Recording {
             close: None,
             explicit,
             warned: false,
+            #[cfg(test)]
+            fault: None,
         }
     }
 
@@ -72,15 +76,23 @@ impl Recording {
             Setting::Off => {}
             Setting::MissingDirectory { .. } => self.warn(sink, DIRECTORY_GUIDANCE),
             Setting::Directory { path, .. } => {
-                let Some((log, close)) =
-                    ailog::bootstrap_embedded_logger(&path, session.id(), || {
-                        let key = logging_key(session);
-                        if !matches!(key, KeyResolution::Key(_) | KeyResolution::NoKey) {
-                            return None;
-                        }
-                        Some(start_record(session, &path.to_string_lossy(), key))
-                    })
-                else {
+                let produce = || {
+                    let key = logging_key(session);
+                    if !matches!(key, KeyResolution::Key(_) | KeyResolution::NoKey) {
+                        return None;
+                    }
+                    Some(start_record(session, &path.to_string_lossy(), key))
+                };
+                #[cfg(test)]
+                let created = match self.fault.take() {
+                    Some(fault) => {
+                        ailog::bootstrap_recording_fixture(&path, session.id(), fault, produce)
+                    }
+                    None => ailog::bootstrap_embedded_logger(&path, session.id(), produce),
+                };
+                #[cfg(not(test))]
+                let created = ailog::bootstrap_embedded_logger(&path, session.id(), produce);
+                let Some((log, close)) = created else {
                     self.warn(sink, "the private research log could not be created");
                     return;
                 };
@@ -99,8 +111,15 @@ impl Recording {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn take_close(&mut self) -> Option<RecordingClose> {
         self.close.take()
+    }
+
+    pub(crate) fn seal(&self) {
+        if let Some(close) = &self.close {
+            close.begin_close();
+        }
     }
 
     fn warn(&mut self, sink: Option<&Diagnostics>, cause: &'static str) {
@@ -123,26 +142,33 @@ pub(crate) struct FinalIo {
     pub(crate) elapsed: Duration,
     pub(crate) diagnostics: bool,
     pub(crate) recording: Option<RecordingStatus>,
+    #[cfg(test)]
+    pub(crate) recording_wait: Duration,
 }
 
 /// Both queues are closed before the first wait. Zero remaining still allows
 /// a ready acknowledgement to be observed by either receiver.
-pub(crate) fn finish(
-    close: Option<RecordingClose>,
-    sink: Option<Diagnostics>,
-    warning: Option<String>,
-    window: FlushWindow,
-) -> FinalIo {
-    if let Some(close) = &close {
-        close.begin_close();
-    }
-    let receipt = sink.and_then(|sink| sink.begin_close(warning));
-    let diagnostics = receipt.is_some_and(|receipt| receipt.wait(window.remaining()));
-    let recording = close.map(|close| close.wait(window.remaining()));
-    FinalIo {
-        elapsed: window.0.elapsed(),
-        diagnostics,
-        recording,
+impl Recording {
+    pub(crate) fn finish(
+        &mut self,
+        session: &Session,
+        sink: Option<Diagnostics>,
+        warning: Option<String>,
+        window: FlushWindow,
+    ) -> FinalIo {
+        self.seal();
+        self.sample(session, sink.as_ref());
+        let receipt = sink.and_then(|sink| sink.begin_close(warning));
+        let diagnostics = receipt.is_some_and(|receipt| receipt.wait(window.remaining()));
+        let remaining = window.remaining();
+        let recording = self.close.take().map(|close| close.wait(remaining));
+        FinalIo {
+            elapsed: window.0.elapsed(),
+            diagnostics,
+            recording,
+            #[cfg(test)]
+            recording_wait: remaining,
+        }
     }
 }
 

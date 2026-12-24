@@ -593,6 +593,38 @@ fn the_log_flag_writes_the_research_log() {
 }
 
 #[test]
+fn concurrent_embedded_processes_publish_distinct_sessions_in_one_root() {
+    use std::process::Stdio;
+    let stub = start_stub(REPLY);
+    let home = stored_home("concurrent-recording", &stub);
+    let logs = home.root.join("shared");
+    let children: Vec<_> = (0..4).map(|_| {
+        home.command(&["--log", "What does alpha do?"], &[("GEV_AI_LOG_DIR", &logs)])
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    }).collect();
+    for child in children {
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    }
+    let dirs = session_dirs(&logs);
+    assert_eq!(dirs.len(), 4);
+    let mut identities = std::collections::BTreeSet::new();
+    for dir in dirs {
+        let text = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let mut rows = text.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+        let start = rows.next().unwrap();
+        let end = rows.last().unwrap();
+        assert_eq!(start["kind"], "session_start");
+        assert_eq!(end["kind"], "session_end");
+        assert_eq!(start["session_id"], end["session_id"]);
+        assert!(identities.insert(start["session_id"].as_str().unwrap().to_owned()));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    }
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
 fn the_log_flag_without_override_uses_the_persistent_session_root() {
     // A requested recording with no GEV_AI_LOG_DIR / log_dir uses the
     // canonical ~/.gev/sessions root under this fixture's HOME (never

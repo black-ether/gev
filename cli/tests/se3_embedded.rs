@@ -11,6 +11,7 @@ mod recording;
 mod session_driver;
 
 use std::process::{Command, Stdio};
+use std::path::Path;
 use std::time::{Duration, Instant};
 type Store = std::sync::Arc<dyn gev_ai::client::CredentialStore>;
 
@@ -92,11 +93,17 @@ fn child() {
 }
 
 fn check(case: &str, failed: bool, code: i32, answer: bool) -> String {
+    check_inner(case, failed, code, answer, None)
+}
+
+fn check_inner(case: &str, failed: bool, code: i32, answer: bool, recording: Option<(&Path, &str)>) -> String {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", "child", "--nocapture"])
         .env("GEV_B3_CASE", case)
         .env("GEV_FIXTURE_TOKEN", "fixture-key")
         .env_remove("GEV_B3_FAILED")
+        .env_remove("GEV_D3_FIXTURE")
+        .env_remove("GEV_D3_LOG_MODE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -112,6 +119,11 @@ fn check(case: &str, failed: bool, code: i32, answer: bool) -> String {
     }
     if failed {
         cmd.env("GEV_B3_FAILED", "1");
+    }
+    if let Some((root, mode)) = recording {
+        cmd.current_dir(root.parent().unwrap())
+            .env("GEV_D3_FIXTURE", root)
+            .env("GEV_D3_LOG_MODE", mode);
     }
     let start = Instant::now();
     let mut child = cmd.spawn().unwrap();
@@ -147,6 +159,17 @@ fn check(case: &str, failed: bool, code: i32, answer: bool) -> String {
         .strip_prefix(b"\nrunning 1 test\n")
         .expect("libtest header");
     assert_eq!(bytes, if answer { &b"answer\n"[..] } else { &[] }, "{case}");
+    let mut bounded_err = String::new();
+    for line in err.split_inclusive('\n') {
+        if recording.is_none() || !line.starts_with("gev: recording: ") {
+            bounded_err.push_str(line);
+        } else {
+            assert!(matches!(line.trim_end(),
+                "gev: recording: the private research log could not be created — asking without logging" |
+                "gev: recording: the research log is incomplete"
+            ));
+        }
+    }
     if !matches!(case, "closed" | "full") {
         if code == 3 {
             assert_eq!(
@@ -159,10 +182,122 @@ fn check(case: &str, failed: bool, code: i32, answer: bool) -> String {
                 assert!(err.contains("phase=failed") && err.contains("total=1"));
             }
         } else {
-            assert!(err.is_empty(), "{case}: {err}");
+            assert!(bounded_err.is_empty(), "{case}: {err}");
         }
     }
     err.to_owned()
+}
+
+#[test]
+fn real_recording_and_writer_faults_preserve_native_execution() {
+    let tmp = gev_ai::temp::TestDir::new("d3-native-recording");
+    #[cfg(unix)]
+    let root = tmp.canonicalize().unwrap();
+    #[cfg(windows)]
+    let root = tmp.path().to_path_buf();
+    let marker = root.join("execution-marker");
+    let mut baseline = None;
+    for mode in [
+        "off", "healthy", "uncreatable", "sidecar", "torn", "flush",
+        "stall-readiness", "stall-request_start", "stall-execution_start",
+        "stall-execution_end", "stall-session_end",
+    ] {
+        let fixture = root.join(mode);
+        std::fs::create_dir(&fixture).unwrap();
+        let err = check_inner("native", false, 0, true, Some((&fixture, mode)));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().collect::<Vec<_>>(), ["ran"], "{mode}");
+        std::fs::remove_file(&marker).unwrap();
+        let bodies = [0, 1].map(|i| {
+            let bytes = std::fs::read(fixture.join(format!("request-{i}.json"))).unwrap();
+            let mut request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if i == 1 {
+                let text = request["messages"][3]["content"].as_str().unwrap();
+                let (status, timing) = text.rsplit_once(", ").unwrap();
+                assert!(timing.strip_suffix("ms]").unwrap().parse::<u64>().is_ok());
+                request["messages"][3]["content"] = format!("{status}, <elapsed>ms]").into();
+            }
+            gev_ai::ailog::sha256_hex(&serde_json::to_vec(&request).unwrap())
+        });
+        if let Some(expected) = &baseline {
+            assert_eq!(&bodies, expected, "{mode}");
+        } else {
+            baseline = Some(bodies);
+        }
+        if matches!(mode, "uncreatable" | "stall-readiness") {
+            assert!(err.contains("could not be created"), "{mode}: {err}");
+        }
+        if mode == "off" {
+            assert!(!fixture.join("logs").exists());
+        }
+        if mode == "healthy" {
+            let (dir, rows) = real_rows(&fixture);
+            let end = rows.iter().find(|row| row["kind"] == "execution_end").unwrap();
+            let start = rows.iter().find(|row| row["kind"] == "execution_start").unwrap();
+            assert_eq!(start["dispatch_id"], end["dispatch_id"]);
+            assert_eq!(start["execution_id"], end["execution_id"]);
+            assert_eq!(end["exit_code"], 7);
+            assert_eq!(rows.last().unwrap()["kind"], "session_end");
+            for row in &rows {
+                let payload = row["payload"].as_str().or_else(|| row["response"].as_str());
+                if let Some(payload) = payload {
+                    let bytes = std::fs::read(dir.join(payload)).unwrap();
+                    if row["kind"] == "request_start" {
+                        assert_eq!(row["sha256"], gev_ai::ailog::sha256_hex(&bytes));
+                    }
+                    assert!(serde_json::from_slice::<serde_json::Value>(&bytes).is_ok());
+                }
+            }
+        }
+    }
+}
+
+fn real_rows(root: &Path) -> (std::path::PathBuf, Vec<serde_json::Value>) {
+    let mut dirs = std::fs::read_dir(root.join("logs")).unwrap();
+    let dir = dirs.next().unwrap().unwrap().path();
+    assert!(dirs.next().is_none());
+    let bytes = std::fs::read(dir.join("events.jsonl")).unwrap();
+    assert!(bytes.ends_with(b"\n"));
+    let rows = bytes.split_inclusive(|byte| *byte == b'\n')
+        .map(|line| serde_json::from_slice(line).unwrap()).collect();
+    (dir, rows)
+}
+
+#[test]
+fn recorded_custody_and_diagnostics_share_the_final_window() {
+    let tmp = gev_ai::temp::TestDir::new("d3-custody-recording");
+    #[cfg(unix)]
+    let root = tmp.canonicalize().unwrap();
+    #[cfg(windows)]
+    let root = tmp.path().to_path_buf();
+    for (case, mode) in [
+        ("native", "healthy"),
+        ("before", "healthy"),
+        ("interrupt", "stall-turn_end"),
+        ("before", "stall-execution_start"),
+        ("closed", "healthy"),
+        ("full", "healthy"),
+        ("full", "stall-session_end"),
+    ] {
+        let fixture = root.join(format!("{case}-{mode}"));
+        std::fs::create_dir(&fixture).unwrap();
+        let answer = matches!(case, "native" | "closed" | "full");
+        check_inner(case, case != "before", 3, answer, Some((&fixture, mode)));
+        let (_, rows) = real_rows(&fixture);
+        let last = rows.iter().rfind(|row| row["kind"] == "execution_shutdown").unwrap();
+        assert_eq!(last["scope"], "summary");
+        assert_eq!(last["exit_status"], 3);
+        assert_eq!(last["original_status"], if answer { 0 } else if case == "interrupt" { 130 } else { 1 });
+        assert_eq!(rows.last().unwrap()["kind"], "session_end");
+        if case == "before" {
+            let hold = rows.iter().find(|row| row["hold_stage"] == "transferring").unwrap();
+            assert_eq!(hold["origin_turn"], 1);
+            assert_eq!(hold["origin_request"], 1);
+            assert!(hold["custody_id"].is_null());
+        }
+        if case == "native" {
+            std::fs::remove_file(root.join("execution-marker")).unwrap();
+        }
+    }
 }
 
 #[test]

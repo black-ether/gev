@@ -166,6 +166,39 @@ fn logger_creation_success_resolves_once_and_redacts() {
 
 
 #[test]
+fn embedded_soft_cap_retry_rechecks_freshness_before_commit() {
+    use crate::session_driver::{Driver, Event};
+    use std::cell::Cell;
+    let mut cfg = AiConfig::default();
+    cfg.auth = gev_ai::client::AuthMethod::None;
+    let mut driver = Driver::new_embedded(
+        cfg, None, CLI_SYSTEM_PROMPT, gev_ai::context::HostPromptKind::Cli,
+        crate::recording::Setting::Off,
+    );
+    let turn = Turn::bare("soft cap");
+    let checks = Cell::new(0);
+    let mut warnings = 0;
+    driver.drive_embedded(
+        &turn.question, "x".repeat(100_000), &turn.target, &crate::document::EmptyDoc,
+        None,
+        || {
+            checks.set(checks.get() + 1);
+            checks.get() == 1
+        },
+        || false,
+        |event| {
+            assert!(matches!(event, Event::Diagnostic(note) if note.contains("over the soft cap")));
+            assert_eq!(checks.get(), 1);
+            warnings += 1;
+            true
+        },
+        |_| panic!("stale retry crossed an observation boundary"),
+        |_, _| panic!("stale retry reached poll"),
+    );
+    assert_eq!((checks.get(), warnings, driver.committed_turns()), (2, 1, 0));
+}
+
+#[test]
 fn a_bare_word_is_a_question() {
     assert_eq!(path_like_input(&tokens(&["hello"])), None);
 }

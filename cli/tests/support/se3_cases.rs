@@ -7,6 +7,7 @@ use gev_ai::exec::{CustodyId, ExecScope, ShutdownOutcome};
 use gev_ai::session::{AnswerDisposition, Session};
 use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 struct Empty;
@@ -43,6 +44,7 @@ fn config(case: &str) -> AiConfig {
     let error = case == "provider";
     let stalled = matches!(case, "timeout" | "disconnect" | "stop");
     let rounds = if case == "d2_transfer" { 1 } else { 2 };
+    let fixture = std::env::var_os("GEV_D3_FIXTURE").map(PathBuf::from);
     std::thread::spawn(move || {
         for n in 0..rounds {
             let (mut stream, _) = listener.accept().unwrap();
@@ -60,17 +62,29 @@ fn config(case: &str) -> AiConfig {
                     length = value.trim().parse().unwrap();
                 }
             }
-            if input.read_exact(&mut vec![0; length]).is_err() {
+            let mut request = vec![0; length];
+            if input.read_exact(&mut request).is_err() {
                 return;
+            }
+            if let Some(dir) = &fixture {
+                std::fs::write(dir.join(format!("request-{n}.json")), request).unwrap();
             }
             if stalled {
                 let _ = input.read(&mut [0]);
                 return;
             }
             let content = if native && n == 0 {
-                "<:SHELL_Start:>\n{\"command\":\"exit 7\"}\n<:SHELL_End:>"
+                let command = if fixture.is_some() {
+                    #[cfg(unix)]
+                    { "printf 'ran\\n' >> execution-marker; exit 7" }
+                    #[cfg(windows)]
+                    { "Add-Content -LiteralPath execution-marker -Value ran; exit 7" }
+                } else {
+                    "exit 7"
+                };
+                format!("<:SHELL_Start:>\n{}\n<:SHELL_End:>", serde_json::json!({"command": command}))
             } else {
-                "answer"
+                "answer".to_owned()
             };
             let event = serde_json::json!({"choices":[{"delta":{"content":content}}]});
             let body = format!("data: {event}\n\ndata: [DONE]\n\n");
@@ -122,6 +136,17 @@ fn watchdog(mut ready: impl FnMut() -> bool) {
     }
 }
 
+fn recording_rows(root: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_dir(root).into_iter().flatten().flatten()
+        .filter_map(|entry| std::fs::read(entry.path().join("events.jsonl")).ok())
+        .flat_map(|bytes| {
+            bytes.split_inclusive(|byte| *byte == b'\n')
+                .take_while(|line| line.ends_with(b"\n"))
+                .map(|line| serde_json::from_slice(line).unwrap())
+                .collect::<Vec<_>>()
+        }).collect()
+}
+
 fn assert_closed(executor: &PlatformExecutor) {
     use gev_ai::exec::{
         DispatchId, ExecControl, ExecOutcome, ExecutionId, NullSink, PreparedExecRequest,
@@ -151,15 +176,42 @@ fn assert_closed(executor: &PlatformExecutor) {
 }
 
 pub(crate) fn child(case: &str, outstanding: bool) -> i32 {
+    use gev_ai::ailog::{RecordingFault, RecordingStatus::*};
     let stop = AtomicBool::new(false);
     let sink = diagnostics::Diagnostics::stderr().unwrap();
     let cfg = config(case);
-    let logging = if case == "logger" {
-        Setting::resolve(&cfg, gev_ai::context::HostPromptKind::Cli, true, Some(""), &|_| None)
-    } else {
-        Setting::Off
+    let fixture = std::env::var_os("GEV_D3_FIXTURE").map(PathBuf::from);
+    let mode = std::env::var("GEV_D3_LOG_MODE").unwrap_or_default();
+    let root = fixture.as_ref().map(|p| p.join("logs"));
+    if mode == "uncreatable" {
+        std::fs::write(root.as_ref().unwrap(), b"blocked").unwrap();
+    }
+    let log_env = |name: &str| {
+        (name == "GEV_AI_LOG_DIR")
+            .then(|| root.as_ref().unwrap().as_os_str().to_owned())
     };
-    let owner = EmbeddedOwner::bind(cfg, None, "", logging).unwrap();
+    let logging = match (case, mode.as_str()) {
+        ("logger", _) => Setting::resolve(&cfg, gev_ai::context::HostPromptKind::Cli, true, Some(""), &|_| None),
+        (_, "" | "off") => Setting::Off,
+        _ => Setting::resolve(&cfg, gev_ai::context::HostPromptKind::Cli, false, None, &log_env),
+    };
+    let mut owner = EmbeddedOwner::bind(cfg, None, "", logging).unwrap();
+    let mut writer_gate = None;
+    if let Some(point) = mode.strip_prefix("stall-") {
+        let (fault, entered, release) = RecordingFault::paused(point);
+        owner.driver.set_recording_fault(fault);
+        writer_gate = Some((entered, release));
+    } else {
+        let fault = match mode.as_str() {
+            "sidecar" => Some(RecordingFault::failed("sidecar")),
+            "torn" => Some(RecordingFault::torn("request_start")),
+            "flush" => Some(RecordingFault::failed("flush")),
+            _ => None,
+        };
+        if let Some(fault) = fault {
+            owner.driver.set_recording_fault(fault);
+        }
+    }
     let executor = owner.executor.clone();
     let core = probe(&owner);
     if case == "partial" {
@@ -175,6 +227,7 @@ pub(crate) fn child(case: &str, outstanding: bool) -> i32 {
     let mut observed = false;
     let mut release = None;
     let mut held = None;
+    let mut native_start = None;
     let completion = owner.run_bound(&stop, Some(sink), |owner| {
         entered = true;
         if case == "partial" {
@@ -225,6 +278,11 @@ pub(crate) fn child(case: &str, outstanding: bool) -> i32 {
                     tx.send(()).unwrap();
                 });
             }
+        }
+        if case == "native" && mode == "healthy" {
+            let (tx, gate) = mpsc::channel();
+            owner.driver.gate_next_worker(gate);
+            native_start = Some(tx);
         }
         if case == "timeout" || case == "stop" {
             owner.driver.timeout = Some(Duration::ZERO);
@@ -281,6 +339,15 @@ pub(crate) fn child(case: &str, outstanding: bool) -> i32 {
                         return false;
                     }
                     Event::Engine(Outcome::AnswerCompleted {
+                        disposition: AnswerDisposition::DiscardedShell,
+                        ..
+                    }) if native_start.is_some() => {
+                        let root = root.as_ref().unwrap();
+                        watchdog(|| recording_rows(root).iter().any(|row| row["kind"] == "execution_start"));
+                        assert!(!std::path::Path::new("execution-marker").exists());
+                        native_start.take().unwrap().send(()).unwrap();
+                    }
+                    Event::Engine(Outcome::AnswerCompleted {
                         disposition: AnswerDisposition::Final,
                         ..
                     }) => {
@@ -321,6 +388,33 @@ pub(crate) fn child(case: &str, outstanding: bool) -> i32 {
     assert!(budgets[0] <= Duration::from_secs(3));
     assert!(completion.registry + completion.retirement <= Duration::from_secs(5));
     assert!(completion.flush <= Duration::from_secs(1));
+    if case == "full" && mode == "stall-session_end" {
+        assert!(!completion.acknowledged);
+        assert_eq!(completion.recording_wait, Duration::ZERO);
+    }
+    if let Some((entered, release)) = writer_gate {
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        if mode == "stall-readiness" {
+            assert_eq!(completion.recording, None);
+        } else {
+            assert_eq!(completion.recording, Some(Timeout));
+            assert!(completion.flush >= Duration::from_millis(90));
+            assert!(completion.flush < Duration::from_millis(500));
+        }
+        release.send(()).unwrap();
+        if mode != "stall-readiness" {
+            watchdog(|| recording_rows(root.as_ref().unwrap()).last().is_some_and(|row| row["kind"] == "session_end"));
+        }
+    } else if !mode.is_empty() {
+        assert_eq!(completion.recording, match mode.as_str() {
+            "off" | "uncreatable" => None,
+            "sidecar" => Some(Degraded),
+            "flush" | "torn" => Some(Failed),
+            "healthy" if case == "before" => Some(Degraded),
+            "healthy" => Some(Complete),
+            _ => unreachable!(),
+        });
+    }
     if case == "running" {
         assert!(completion.registry >= Duration::from_millis(2900));
     }

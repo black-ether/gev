@@ -12,8 +12,8 @@ use gev_ai::session::{
 use serde::{Deserialize, Serialize};
 
 use crate::Store;
-use crate::diagnostics::Diagnostics;
-use crate::recording::{Recording, Setting};
+use crate::diagnostics::{Diagnostics, FlushWindow};
+use crate::recording::{FinalIo, Recording, Setting};
 
 pub(crate) const TURN_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -134,12 +134,17 @@ impl Driver {
         driver
     }
 
-    pub(crate) fn close_recording(
+    pub(crate) fn finish_recording(
         &mut self,
-        sink: Option<&Diagnostics>,
-    ) -> Option<gev_ai::ailog::RecordingClose> {
-        self.recording.sample(&self.session, sink);
-        self.recording.take_close()
+        sink: Option<Diagnostics>,
+        warning: Option<String>,
+        window: FlushWindow,
+    ) -> FinalIo {
+        self.recording.finish(&self.session, sink, warning, window)
+    }
+
+    pub(crate) fn seal_recording(&self) {
+        self.recording.seal();
     }
 
     pub(crate) fn recording_logger(&self) -> Option<&gev_ai::ailog::AiLogger> {
@@ -429,6 +434,11 @@ impl Driver {
     #[cfg(test)]
     pub(crate) fn gate_next_worker(&mut self, gate: std::sync::mpsc::Receiver<()>) {
         self.session.gate_next_worker(gate);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_recording_fault(&mut self, fault: gev_ai::ailog::RecordingFault) {
+        self.recording.fault = Some(fault);
     }
 
     pub(crate) fn wait_for_worker(&mut self) {

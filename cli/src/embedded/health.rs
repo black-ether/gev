@@ -501,4 +501,140 @@ mod tests {
         assert_eq!(field("\x1b\u{202e}界", 18), r"\u{1b}\u{202e}…");
         assert_eq!(field("界界界界", 10), "界界…");
     }
+
+    #[test]
+    fn structured_shutdown_matches_health_order_and_counts_omissions() {
+        use gev_ai::ailog::BlockedRecording;
+        for count in [12, 96] {
+            let recording = BlockedRecording::new();
+            let mut health = Health::default();
+            health.record(ShutdownOutcome::Outstanding(
+                (0..count).map(report).collect(),
+            ));
+            let mut recovered = report(1);
+            recovered.phase = CustodyPhase::Reclaimed;
+            recovered.last_error = None;
+            recovered.live_members = Some(0);
+            recovered.leader_exit_known = true;
+            health.reconcile(Snapshot {
+                hold: Some(ExecutionHold {
+                    origin: gev_ai::session::RequestOrigin {
+                        session_id: recording.log.session_id().into(),
+                        turn: 7,
+                        request: 2,
+                    },
+                    execution_id: ExecutionId(1),
+                    dispatch_id: DispatchId(2),
+                    stage: HoldStage::Unconfirmed,
+                    token: None,
+                }),
+                reports: vec![report(1)],
+                failures: vec![],
+                pending: Ok(0),
+                resources: vec![ResourceStatus {
+                    report: recovered,
+                    owner: ResourceState::Disposed,
+                    charged: false,
+                    acquisition_unknown: false,
+                    report_evicted: false,
+                }],
+            });
+            let foreign = health.rows[&(Some(CustodyId(0)), DispatchId(2))]
+                .hold
+                .as_ref()
+                .unwrap()
+                .clone();
+            health.rows.insert(
+                (None, DispatchId(2)),
+                Row {
+                    hold: Some(ExecutionHold {
+                        origin: gev_ai::session::RequestOrigin {
+                            session_id: "foreign".into(),
+                            ..foreign.origin
+                        },
+                        ..foreign
+                    }),
+                    ..Row::default()
+                },
+            );
+            let expected: Vec<_> = health.rows.keys().copied().collect();
+            let id = recording.log.session_id().to_owned();
+            health.record_shutdown(&recording.log, 0);
+            recording.log.metadata_update(Some("after cutoff"));
+            let rows = recording.release();
+            assert_eq!(rows.last().unwrap()["kind"], "session_end");
+            let summary = &rows[rows.len() - 2];
+            assert_eq!(summary["scope"], "summary");
+            let recorded = &rows[1..rows.len() - 2];
+            assert!(recorded.len() > 8);
+            assert_eq!(summary["rows_total"], expected.len());
+            assert_eq!(summary["rows_admitted"], recorded.len());
+            assert_eq!(summary["rows_omitted"], expected.len() - recorded.len());
+            assert_eq!(summary["decision"], "outstanding");
+            assert_eq!(summary["original_status"], 0);
+            assert_eq!(summary["exit_status"], 3);
+            for (index, (row, (token, dispatch))) in recorded.iter().zip(expected).enumerate() {
+                assert_eq!(row["ordinal"], index + 1);
+                assert_eq!(row["scope"], "row");
+                assert_eq!(row["session_id"], id);
+                assert_eq!(row["dispatch_id"], dispatch.0);
+                assert_eq!(row["custody_id"], serde_json::json!(token.map(|id| id.0)));
+                assert!(!row.to_string().contains("/private"));
+            }
+            assert_eq!(recorded[0]["token_kind"], "reportless");
+            assert!(recorded[0]["origin_turn"].is_null());
+            assert_eq!(recorded[1]["token_kind"], "synthetic");
+            assert_eq!(recorded[1]["origin_turn"], 7);
+            assert_eq!(recorded[1]["origin_request"], 2);
+            assert_eq!(recorded[2]["token_kind"], "real");
+            assert_eq!(recorded[2]["phase"], "reclaimed");
+            assert_eq!(recorded[2]["charged"], false);
+            assert_eq!(recorded[2]["returned"], true);
+            assert_eq!(recorded[2]["last_error"], "cleanup panic");
+            if count == 96 {
+                assert!(summary["rows_omitted"].as_u64().unwrap() > 0);
+                assert_eq!(summary["recording_incomplete"], true);
+                assert_eq!(summary["shutdown_losses"], summary["rows_omitted"]);
+            } else {
+                assert_eq!(summary["rows_omitted"], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn pending_fault_and_uncertain_decisions_need_no_invented_row() {
+        for (pending, decision, state, count) in [
+            (
+                Some(Ok(1)),
+                Some(ShutdownOutcome::Drained),
+                "count",
+                Some(1),
+            ),
+            (
+                Some(Err("private detail".into())),
+                Some(ShutdownOutcome::Drained),
+                "accounting_fault",
+                None,
+            ),
+            (None, None, "unknown", None),
+        ] {
+            let recording = gev_ai::ailog::BlockedRecording::new();
+            let health = Health {
+                pending,
+                shutdown: decision,
+                uncertain: true,
+                ..Health::default()
+            };
+            health.record_shutdown(&recording.log, 130);
+            let rows = recording.release();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[1]["scope"], "summary");
+            assert_eq!(rows[1]["rows_total"], 0);
+            assert_eq!(rows[1]["pending_state"], state);
+            assert_eq!(rows[1]["pending_count"], serde_json::json!(count));
+            assert_eq!(rows[1]["uncertain"], true);
+            assert!(rows[1].get("dispatch_id").is_none());
+            assert!(!rows[1].to_string().contains("private detail"));
+        }
+    }
 }

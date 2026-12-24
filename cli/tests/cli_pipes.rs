@@ -855,10 +855,7 @@ fn piped_text_with_an_argument_is_document_context() {
 
 #[test]
 fn a_document_ask_writes_no_log_files_without_the_log_flag() {
-    // The stateless contract for document modes
-    // (Jojo's bar 4): even with a log directory
-    // configured, a document ask without --log
-    // creates no log artifacts.
+    // The built-in NEED-only profile stays off even with a destination.
     let stub = start_scripted_stub(&[REPLY]);
     let home = stored_home("pipenolog", &stub);
     let logs = home.root.join("logs");
@@ -870,6 +867,31 @@ fn a_document_ask_writes_no_log_files_without_the_log_flag() {
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert_eq!(stdout(&output), format!("{REPLY}\n"));
     assert!(!logs.exists(), "no log directory was created");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn effective_shell_records_file_and_piped_asks() {
+    let stub = start_scripted_stub(&[REPLY, REPLY]);
+    let home = stored_home("document-recording", &stub);
+    write_profile(&home, "quiet", "provider = \"Cli Alpha\"\n[capabilities]\nneed = false\nshell = true\n");
+    let logs = home.root.join("logs");
+    let file = home.root.join("chart.txt");
+    std::fs::write(&file, "document from file").unwrap();
+    for (args, input) in [
+        (vec!["--profile", "quiet", "summarise this"], &b"piped document\n"[..]),
+        (vec!["--profile", "quiet", "--file", file.to_str().unwrap(), "summarise this"], &b""[..]),
+    ] {
+        let output = home.run_stdin(&args, input, &[("GEV_AI_LOG_DIR", &logs)]);
+        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+        assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    }
+    let dirs: Vec<_> = std::fs::read_dir(&logs).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(dirs.len(), 2);
+    for dir in dirs {
+        let text = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(text.lines().last().unwrap().contains("\"kind\":\"session_end\""));
+    }
     assert_eq!(stub.dropped(), 0);
 }
 

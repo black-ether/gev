@@ -98,13 +98,32 @@ impl DiagnosticReceipt {
 pub(crate) struct FlushWindow(pub Instant);
 impl FlushWindow {
     pub(crate) fn remaining(&self) -> Duration {
-        FLUSH.saturating_sub(self.0.elapsed())
+        self.remaining_at(Instant::now())
+    }
+
+    fn remaining_at(&self, now: Instant) -> Duration {
+        FLUSH.saturating_sub(now.saturating_duration_since(self.0))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_window_still_checks_ready_receipts() {
+        let start = Instant::now();
+        let window = FlushWindow(start);
+        assert_eq!(window.remaining_at(start), Duration::from_millis(100));
+        assert_eq!(window.remaining_at(start + Duration::from_millis(67)), Duration::from_millis(33));
+        let expired = window.remaining_at(start + Duration::from_millis(100));
+        assert_eq!(expired, Duration::ZERO);
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(true).unwrap();
+        assert!(DiagnosticReceipt(rx).wait(expired));
+        let (_tx, rx) = mpsc::sync_channel(1);
+        assert!(!DiagnosticReceipt(rx).wait(expired));
+    }
 
     #[test]
     fn duplicate_is_private() {

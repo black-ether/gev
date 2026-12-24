@@ -523,6 +523,10 @@ mod encode;
 use encode::*;
 
 mod state;
+#[cfg(feature = "test-support")]
+mod fixture;
+#[cfg(feature = "test-support")]
+pub use fixture::{bootstrap_recording_fixture, RecordingFault};
 use serde_json::Value;
 use state::Action;
 pub(super) use state::Producer;

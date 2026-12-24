@@ -128,6 +128,8 @@ fn d2_split_unknowns_torn_suffix_and_lost_counterparts() {
         json!({"kind":"future","session_id":"a","title":"界","payload":null}),
         json!({"kind":"request_start","session_id":"a","turn_id":9,"request_id":1,"payload":"payloads/a.json","sha256":"bad"}),
         json!({"kind":"request_end","session_id":"a","turn_id":9,"request_id":1,"response":"payloads/missing","usage":{"prompt_tokens":0}}),
+        json!({"kind":"execution_shutdown","scope":"row","session_id":"a","origin_turn":7,"origin_request":2,"execution_id":4,"dispatch_id":19,"custody_id":31}),
+        json!({"kind":"execution_shutdown","scope":"summary","session_id":"a","exit_status":3,"rows_admitted":1}),
         json!({"kind":"session_end","session_id":"a"}),
     ];
     let mut bytes = Vec::new();
@@ -148,6 +150,13 @@ fn d2_split_unknowns_torn_suffix_and_lost_counterparts() {
         replay.feed(&bytes[split..], "a", &tmp.0);
         assert_eq!(replay, whole);
     }
+    let footer_start = bytes[..bytes.len()-1].iter().rposition(|byte| *byte == b'\n').unwrap() + 1;
+    let mut torn = Prefix::default();
+    torn.feed(&bytes[..footer_start + 10], "a", &tmp.0);
+    assert!(!torn.closed);
+    assert_eq!(torn.starts, whole.starts);
+    assert_eq!(torn.usage, whole.usage);
+    assert_eq!(torn.buffer.len(), 10);
     let large = format!(
         "{}\n",
         json!({"kind":"metadata_update","session_id":"a","title":"界".repeat(50000)})

@@ -11,7 +11,7 @@ use crate::document::{build_file_document, EmptyDoc, SnapshotDoc};
 use crate::prepare::{dispatch_after_prepare, env_get, prepare_for_backend, Selection};
 use crate::prompt::{Prompt, TerminalPrompt};
 use crate::diagnostics::{Diagnostics, FlushWindow};
-use crate::recording::{self, Setting};
+use crate::recording::Setting;
 use crate::session_driver;
 use crate::setup::Store;
 
@@ -257,8 +257,7 @@ pub(super) fn run_turn(
     }));
     let retired = catch_unwind(AssertUnwindSafe(|| driver.cancel()));
     let window = FlushWindow(Instant::now());
-    let close = driver.close_recording(sink.as_ref());
-    recording::finish(close, sink, None, window);
+    driver.finish_recording(sink, None, window);
     if let Err(panic) = driven.and(retired) {
         resume_unwind(panic);
     }

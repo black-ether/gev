@@ -150,15 +150,17 @@ impl EmbeddedOwner {
         store: Option<crate::Store>,
         prompt: &str,
         scope: gev_ai::exec::ExecScope,
+        logging: Setting,
     ) -> Result<(), String> {
         if !self.retiring || !self.reusable() {
             return Err("embedded session has not retired".into());
         }
-        let mut fresh = Driver::new(config, store, prompt, gev_ai::context::HostPromptKind::Cli);
+        let mut fresh = Driver::new_embedded(config, store, prompt, gev_ai::context::HostPromptKind::Cli, logging);
         fresh.attach_exec_scope(scope).map_err(|e| e.to_string())?;
         fresh
             .attach_shell_executor(self.executor.clone())
             .map_err(|e| e.to_string())?;
+        self.driver.seal_recording();
         self.driver = fresh;
         self.retiring = false;
         Ok(())
@@ -348,7 +350,7 @@ pub(crate) mod tests {
                 assert!(owner.resources().is_empty());
                 assert!(!owner.resume());
                 assert!(owner
-                    .replace(cfg.clone(), store.clone(), "", scope.clone())
+                    .replace(cfg.clone(), store.clone(), "", scope.clone(), Setting::Off)
                     .is_err());
                 assert!(owner
                     .drive(
@@ -377,7 +379,7 @@ pub(crate) mod tests {
                 assert_eq!(owner.driver.terminal().unwrap().outcome, "cancelled");
                 if round == 0 {
                     owner
-                        .replace(cfg.clone(), store.clone(), "", scope.clone())
+                        .replace(cfg.clone(), store.clone(), "", scope.clone(), Setting::Off)
                         .unwrap();
                 }
                 assert!(Arc::ptr_eq(&owner.executor, &pinned.upgrade().unwrap()));
@@ -417,7 +419,7 @@ pub(crate) mod tests {
                     },
                     vec![],
                 );
-                owner.replace(AiConfig::default(), None, "", scope).unwrap();
+                owner.replace(AiConfig::default(), None, "", scope, Setting::Off).unwrap();
                 assert_ne!(owner.driver.turn_id(), old);
                 assert!(Arc::ptr_eq(&owner.executor, &executor.upgrade().unwrap()));
                 assert!(!owner.cancel_execution(epoch, gev_ai::exec::ExecutionId(1)));

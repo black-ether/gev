@@ -61,3 +61,9 @@ Continue the current D3 implementation with this amendment. No separate task or 
 - Applied the owner amendment to both plans. Embedded CLI now resolves effective SHELL before Session construction, bootstraps asynchronously after preset cancellation, rechecks freshness before send and cap retry, and seals after retirement. Daemon v8 and editor retain their existing paths.
 - B3 projects the final Health rows through bounded lifecycle admission and shares the diagnostic and recording acknowledgement window.
 - Windows affected run passed cli_ask (15), cli_command (11), cli_pipes (49) and se3_embedded (14). The binary target caught a stale help length assertion and concurrent real-writer bootstrap in the credential tests. Both passed focused reruns after corrections.
+
+## Verification checkpoint
+
+- Windows composition passed all 19 se3_embedded tests, including held execution start, native command marker and bounded final I/O when both sinks stall. Compatibility comparisons retain wire content after normalizing only the rendered command duration. The ask and command targets passed (16 and 11). A file/pipe fixture initially used the daemon fixture's provider name. After correction, the policy test, cap freshness test and both D2 replay filters passed.
+- Linux ext4 policy checkpoint c1d8d05 passed the CLI binary (179 with two repository ignores), cli_ask (15), cli_command (13), cli_pipes (68) and se3_embedded (14). All three Linux component-update cases ran, including installed-set coverage.
+- The plan's pinned gevh commit 69f12c31f74ab54e2369391adb82c8cfb1651252 is absent from the sibling and the remote rejected it with "not our ref." Local replay tests use the format contract in the plan. Inspected the sibling's current reader at 11b4e0d51fa3ebe92d2b4504c3916792ca8d383a read-only as supplemental evidence. Launcher detector passed (25 reviewed, 37 path-based test sites) and flagged an isolated positive control.

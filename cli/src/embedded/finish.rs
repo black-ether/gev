@@ -40,6 +40,8 @@ pub(super) struct Completion {
     pub flush: Duration,
     pub acknowledged: bool,
     pub recording: Option<gev_ai::ailog::RecordingStatus>,
+    #[cfg(test)]
+    pub recording_wait: Duration,
 }
 
 impl Completion {
@@ -155,8 +157,9 @@ impl EmbeddedOwner {
         if let Some(log) = self.driver.recording_logger() {
             health.record_shutdown(log, original);
         }
-        let close = self.driver.close_recording(self.diagnostics.as_ref());
-        let final_io = crate::recording::finish(close, self.diagnostics.take(), summary, window);
+        let final_io = self
+            .driver
+            .finish_recording(self.diagnostics.take(), summary, window);
         Completion {
             answer: self.turn.answer.committed().map(str::to_owned),
             commands: self.turn.commands,
@@ -168,6 +171,8 @@ impl EmbeddedOwner {
             flush: final_io.elapsed,
             acknowledged: final_io.diagnostics,
             recording: final_io.recording,
+            #[cfg(test)]
+            recording_wait: final_io.recording_wait,
         }
     }
 }
@@ -222,6 +227,7 @@ mod tests {
                 flush: Duration::ZERO,
                 acknowledged: false,
                 recording: None,
+                recording_wait: Duration::ZERO,
             };
             let mut partial = Broken::default();
             assert_eq!(make().deliver(&mut partial), expected);
