@@ -1,5 +1,13 @@
 # SE3-C1
 
+**Outcome** Complete at the C1 implementation checkpoint.
+
+**What changed** Added checked credential exclusions, native Windows shell-source filtering, pinned scope preparation and final freshness checks at the existing first-send and soft-cap retry seams. Archived the launch audit for all four locked targets.
+
+**Verification** AI, CLI and editor suites passed on Windows and Debian WSL, along with native supervisor, terminal restoration, command transport and launcher detector checks. The archive records initial fixture failures and the successful reruns.
+
+**Left over** Scope attachment remains ineligible for Linux Secret Service, invocations that used masked terminal setup, and configurations with unverifiable exclusions, invalid environments or unresolved shells. C2 owns production attachment. Native macOS verification remains in E.
+
 Agent: Codex
 Started: 2026-12-24T19:48:50.1313106+08:00
 
@@ -19,16 +27,16 @@ Do not dispatch full CI, modify gevh, add progress rendering or introduce unrela
 
 ## Requirements
 
-- [ ] Audit reachable launches, locked dependencies and credential policies on the four targets.
-- [ ] Implement checked scope preparation and final freshness validation at the ordinary embedded ask boundary.
-- [ ] Verify affected tests, native hosts and launcher detector positive control.
-- [ ] Archive, commit and push the C1 checkpoint.
+- [x] Audit reachable launches, locked dependencies and credential policies on the four targets.
+- [x] Implement checked scope preparation and final freshness validation at the ordinary embedded ask boundary.
+- [x] Verify affected tests, native hosts and launcher detector positive control.
+- [x] Archive, commit and push the C1 checkpoint.
 
 ## Source-grounded launch audit
 
 Baseline source is the consolidated shell-execution revision `3d3e55704b60a299f8f07dfd166e680b9583cc31`. The branch began at the owner's accepted-plan tip `a65055b` with a clean tree and one local plan commit ahead of origin. The entry clock was recorded after the initial plan and branch read. The Linux persistent checkout had unrelated changes in two supervisor files, so native verification uses a detached ext4 worktree with an independent Cargo target.
 
-Inspected both locked gev-ai and gev-cli normal dependency trees with Cargo's normal and feature edges on `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin` and `x86_64-apple-darwin`. Reviewed process creation and wait sites in the resolved dependency sources along with platform and feature gates, native APIs and worker entry points. Neither lockfile changed. Linux resolves zbus Secret Service and async-process. Both Darwin targets resolve the Apple Keychain backend. Windows resolves the Windows native keyring backend. The CLI also resolves crossterm 0.29.0 with the synchronous events path; no event-stream feature is active. Unix uses the Mio event source. Build and proc macro code runs in Cargo/rustc. In the runtime macro expansion, crossterm's execute calls used by setup do terminal I/O. The resize branch below separately calls terminal size. Tokio's linked process source is gated outside the resolved runtime features. The provider worker uses reqwest's Rustls HTTP path on a current-thread Tokio runtime, with network I/O, resolver threads and platform proxy lookup. Recording uses protected local file operations and a Rust writer thread, with the key lookup during bootstrap. Neither worker path adds a subprocess. Diagnostics and custody retirement use in-process threads and queues.
+Inspected both locked gev-ai and gev-cli normal dependency trees with Cargo's normal and feature edges on `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin` and `x86_64-apple-darwin`. Reviewed process creation and wait sites in the resolved dependency sources along with platform and feature gates, native APIs and worker entry points. Neither lockfile changed. Linux resolves zbus Secret Service and async-process. Both Darwin targets resolve the Apple Keychain backend. Windows resolves the Windows native keyring backend. The CLI also resolves crossterm 0.29.0 with synchronous events and the event-stream feature disabled. Unix uses the Mio event source. Build and proc macro code runs in Cargo/rustc. In the runtime macro expansion, crossterm's execute calls used by setup do terminal I/O. The resize branch below separately calls terminal size. Tokio's linked process source is gated outside the resolved runtime features. The provider worker uses reqwest's Rustls HTTP path on a current-thread Tokio runtime, with network I/O, resolver threads and platform proxy lookup. Recording uses protected local file operations and a Rust writer thread, with the key lookup during bootstrap. Neither worker path adds a subprocess. Diagnostics and custody retirement use in-process threads and queues.
 
 ### Reachability and inheritance windows
 
@@ -60,3 +68,27 @@ Production implementation `c71390ec96243755cfffffb37c7da06f2728a15c`. Native tar
 - The Windows disposable Credential Manager opt-in test `gevcard::keyring::tests::keyring_native_smoke_opt_in` passed the absent/read/write/restart/delete round trip via `GEV_GEVCARD_KEYRING_SMOKE=1`. ConPTY ran `tests::se3_c1_terminal_restoration_fixture --ignored --nocapture` with console input/output handles reopened in the child launcher. Accepting the fixture text and cancelling both restored the exact prior input mode and refused a scope due to reader retention. Repeated with echo already disabled on entry to distinguish exact restoration from setting the default mode bits.
 - `python scripts/check-windows-launchers.py` passed on the candidate. It reported 25 reviewed forms and 64 findings including 39 in path-based test sources. In a disposable copy of the scanned trees, adding one unreviewed first-party launch made the same detector exit 1 and name the added site. The source audit above covered dependency and macro reachability outside this detector.
 - The first Linux C1 run caught a test expectation that assumed Unix had a fixed search path. Unix Auto searches the supplied PATH only. The fixture now requires discovery to refuse excluded PATH on both platforms and checks the Windows fixed-root and Unix built-map cases separately.
+
+The PATH fixture correction is `26fae67dfdd1c1de8e1c5101f51d8a7664ce6a81`. The Linux CLI and editor full suites ran on this revision. Windows reran the corrected scope tests on this revision after the full Windows suites on the same production implementation.
+
+| Suite | Windows passed | Linux passed |
+| --- | ---: | ---: |
+| gev-ai all targets | 785 | 710 |
+| gev-cli all targets | 318 | 341 |
+| gev-editor all targets | 769 | 769 |
+| se1_shell | 54 | 52 |
+| se3_a_admission with explicit test-support | 4 | 3 |
+| se3_embedded | 19 | 19 |
+
+Counts exclude nested subprocess summaries. Non-native targets ran zero tests under their platform gates. The collector performance probe and two CLI release-bundle tests were left at their repository-ignored settings. The third CLI ignore was the terminal harness, exercised separately on both platforms. Builds and opt-in probes use the commands above. The available supervisor suites included Windows `se2b3_windows` and native Windows unit tests, and the Linux `se2a1_unix`, `se2a1_unix_probes`, `se2a1_unix_reclamation`, `se2a2_unix`, `se2a3_unix`, `se2h2_unix` and `se2h3b_linux` targets. Both delegation suites passed, including the source check for no direct shell launch. Both CLI suites exercised rrg pipe/EOF and degradation. The editor Session, provider and repository regression tests ran without changes to editor code.
+
+- The initial Linux CLI run overlapped a task-owned rebuild in the same target. Its update fixture failed to read its own executable with ENOENT and Cargo could not start `cli_model` with EACCES. A disposable ext4 probe reproduced ENOENT from the unchanged update fixture operation `fs::read(current_exe())` when its running image is replaced. The ordered rerun passed the full CLI suite, including the update test, cli_model and the corrected PATH case. Neither historical D Linux delegation failure recurred.
+- The initial Linux editor suite hit nine Git-related failures because the installed WSL Git wrapper points into `$HOME/.local/git` and editor tests temporarily redirect HOME. The same failure reproduced by calling that wrapper with an empty HOME outside the test binary. A task-local wrapper pinned the same Git 2.47.3 binary, exec and template directories through absolute paths. The full editor suite passed on the same ext4 worktree and target.
+- The Linux PTY ran `tests::se3_c1_terminal_restoration_fixture --ignored --nocapture` with accepted text, Escape and SIGWINCH. The resize fixture had no controlling tty and a piped stdout, causing the size ioctl to fall through to a task-local tput that marked invocation and returned an error. Every path restored the exact prior termios and refused a scope due to reader retention.
+- The isolated Linux Secret Service fixture used a benign unixexec helper which wrote a marker and closed its stream. It established that the keyring backend could launch during ordinary provider setup, and verified scope refusal with the store still installed and a plain provider answer still available. This was a launch reachability proof. The candidate excludes this path before attachment, so there was no overlapping-execution or retained-custody experiment using that unproven transport.
+
+Native macOS ARM64 and Intel execution, the production owned ask and physical interrupt verification belong to the later checkpoints in the accepted plan. Verification used local fixtures and no real provider. The independent SE3-C evaluation remains at the C acceptance gate.
+
+The detached Linux test checkout, isolated Windows test target and disposable probes were removed. The persistent WSL checkout still has its two pre-existing supervisor edits.
+
+Completed: 2026-12-24T20:35:21.5235960+08:00
