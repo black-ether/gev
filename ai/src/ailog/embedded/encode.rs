@@ -276,14 +276,12 @@ fn schema_key(s: &str) -> bool {
             | "context_policy"
             | "request_params"
             | "soft_cap_tokens"
-            | "max_fetch_rounds"
             | "log_dir"
             | "host"
             | "file"
             | "title"
             | "repository"
             | "capabilities"
-            | "need"
             | "shell"
             | "user_prompt_applied"
             | "host_prompt_kind"
@@ -327,8 +325,7 @@ fn fragment(mut out: &mut dyn Write, s: &str, json: bool) -> Result {
 
 pub(super) enum Payload<'a> {
     Request(&'a Value, &'a [u8]),
-    Text(&'a str),
-    Response(&'a str, &'a str, Option<&'a str>, bool),
+    Response(&'a str, &'a str, bool),
     Wire(&'a [u8]),
 }
 
@@ -342,12 +339,10 @@ impl Payload<'_> {
                 }
                 e.json(v, 0)
             }
-            Self::Text(s) => e.string(s, false),
-            Self::Response(content, reasoning, need, partial) => {
+            Self::Response(content, reasoning, partial) => {
                 e.raw(b"{\"content\":")?;
                 e.string(content, true)?;
                 e.text("reasoning", reasoning)?;
-                e.optional("need", *need)?;
                 e.field("partial", partial)?;
                 e.raw(b"}")
             }

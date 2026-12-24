@@ -46,8 +46,6 @@ pub enum CommandId {
     SettingsModel,
     /// Settings: the bound profile's context policy.
     SettingsContext,
-    /// Settings: the bound profile's NEED capability.
-    SettingsNeed,
     /// Settings: the bound profile's system prompt
     /// extra.
     SettingsPrompt,
@@ -66,7 +64,7 @@ pub enum CommandId {
 
 /// One registered command: its canonical path
 /// (with leading slash; nested paths allowed, e.g.
-/// `/settings/ai/need`), any explicit aliases
+/// `/settings/ai/context`), any explicit aliases
 /// (also full tokens with leading slash), and a
 /// one-line description. The description is
 /// internal: discovery searches it, but suggestion
@@ -149,13 +147,6 @@ pub static REGISTRY: &[CommandSpec] = &[
         path: "/settings/ai/context",
         aliases: &[],
         description: "settings: the profile's context policy (view / folded / full)",
-        destructive: false,
-    },
-    CommandSpec {
-        id: CommandId::SettingsNeed,
-        path: "/settings/ai/need",
-        aliases: &[],
-        description: "settings: the profile's NEED retrieval capability",
         destructive: false,
     },
     CommandSpec {
@@ -255,9 +246,9 @@ fn names(spec: &CommandSpec) -> Vec<String> {
 /// 2. canonical or alias prefix match;
 /// 3. nested path-segment match — a proper suffix
 ///    of the canonical path starting at a segment
-///    boundary starts with the query (`need` and
-///    `ai/need` both discover
-///    `settings/ai/need`);
+///    boundary starts with the query (`context` and
+///    `ai/context` both discover
+///    `settings/ai/context`);
 /// 4. any other substring match over the canonical
 ///    path, an alias, or the description.
 fn rank(spec: &CommandSpec, query: &str) -> Option<u8> {
@@ -415,9 +406,9 @@ mod tests {
         },
         CommandSpec {
             id: CommandId::Clear,
-            path: "/settings/ai/need",
+            path: "/settings/ai/context",
             aliases: &[],
-            description: "toggle NEED retrieval",
+            description: "toggle context policy",
             destructive: false,
         },
     ];
@@ -431,7 +422,7 @@ mod tests {
         assert_eq!(resolve_in(TEST_REGISTRY, "/help"), Some(CommandId::Settings));
         assert_eq!(resolve_in(TEST_REGISTRY, "/h"), Some(CommandId::Settings));
         assert_eq!(
-            resolve_in(TEST_REGISTRY, "/settings/ai/need"),
+            resolve_in(TEST_REGISTRY, "/settings/ai/context"),
             Some(CommandId::Clear)
         );
         assert_eq!(
@@ -441,7 +432,7 @@ mod tests {
         // Case-insensitive, but the whole token only.
         assert_eq!(resolve_in(TEST_REGISTRY, "/HELP"), Some(CommandId::Settings));
         assert_eq!(resolve_in(TEST_REGISTRY, "/hel"), None);
-        assert_eq!(resolve_in(TEST_REGISTRY, "/need"), None);
+        assert_eq!(resolve_in(TEST_REGISTRY, "/context"), None);
         assert_eq!(resolve_in(TEST_REGISTRY, "/settings"), None);
         assert_eq!(resolve_in(TEST_REGISTRY, "/nope"), None);
         assert_eq!(resolve_in(TEST_REGISTRY, ""), None);
@@ -458,7 +449,7 @@ mod tests {
         assert_eq!(resolve_in(TEST_REGISTRY, "//help"), None);
         assert_eq!(resolve_in(TEST_REGISTRY, "///help"), None);
         assert_eq!(resolve_in(TEST_REGISTRY, "//h"), None);
-        assert_eq!(resolve_in(TEST_REGISTRY, "////settings/ai/need"), None);
+        assert_eq!(resolve_in(TEST_REGISTRY, "////settings/ai/context"), None);
         assert_eq!(resolve_in(TEST_REGISTRY, "/"), None);
         assert_eq!(resolve("/clear"), Some(CommandId::Clear));
         assert_eq!(resolve("//clear"), None);
@@ -498,7 +489,8 @@ mod tests {
             resolve("/settings/ai/context"),
             Some(CommandId::SettingsContext)
         );
-        assert_eq!(resolve("/settings/ai/need"), Some(CommandId::SettingsNeed));
+        // The retired NEED command is no longer registered.
+        assert_eq!(resolve("/settings/ai/need"), None);
         assert_eq!(
             resolve("/settings/ai/prompt"),
             Some(CommandId::SettingsPrompt)
@@ -524,7 +516,7 @@ mod tests {
         // commands: strict execution only.
         assert_eq!(resolve("/settings/ai"), None);
         assert_eq!(resolve("/settings/ui"), None);
-        assert_eq!(resolve("/settings/ai/need/extra"), None);
+        assert_eq!(resolve("/settings/ai/context/extra"), None);
     }
 
     #[test]
@@ -532,22 +524,22 @@ mod tests {
         // Empty segments, trailing slashes and dot
         // segments refuse execution (C3.2).
         for token in [
-            "/settings//ai/need",
-            "/settings/ai//need",
-            "/settings/ai/need/",
+            "/settings//ai/context",
+            "/settings/ai//context",
+            "/settings/ai/context/",
             "/settings/",
-            "/settings/./ai/need",
-            "/settings/ai/../ai/need",
-            "//settings/ai/need",
+            "/settings/./ai/context",
+            "/settings/ai/../ai/context",
+            "//settings/ai/context",
         ] {
             assert_eq!(resolve(token), None, "{token}");
         }
         // And they discover nothing: search sees the
         // text after the one leading slash, so a
         // doubled slash is a malformed query.
-        assert!(search("/settings/ai/need").is_empty());
+        assert!(search("/settings/ai/context").is_empty());
         assert!(search("settings//ai").is_empty());
-        assert!(search("//need").is_empty());
+        assert!(search("//context").is_empty());
     }
 
     #[test]
@@ -568,7 +560,7 @@ mod tests {
             "ui/",
             "SETTINGS/",
             "Settings/Ai/",
-            "settings/ai/need/",
+            "settings/ai/other/",
             "settings/./",
             "ai/../",
         ] {
@@ -587,8 +579,8 @@ mod tests {
             paths(search("settings/ui")),
             vec!["/settings/ui/theme", "/settings/ui/compact", "/settings/ui/chrome", "/settings/ui/git"]
         );
-        assert_eq!(paths(search("need")), vec!["/settings/ai/need"]);
-        assert_eq!(paths(search("settings/ai/need")), vec!["/settings/ai/need"]);
+        assert_eq!(paths(search("context")), vec!["/settings/ai/context"]);
+        assert_eq!(paths(search("settings/ai/context")), vec!["/settings/ai/context"]);
     }
 
     #[test]
@@ -654,21 +646,21 @@ mod tests {
 
     #[test]
     fn nested_path_segment_discovery() {
-        // The brief's example: /need discovers the
-        // deeply nested command directly.
+        // A segment query discovers the deeply
+        // nested command directly.
         assert_eq!(
-            paths(search_in(TEST_REGISTRY, "need")),
-            vec!["/settings/ai/need"]
+            paths(search_in(TEST_REGISTRY, "context")),
+            vec!["/settings/ai/context"]
         );
         // A trailing multi-segment form also lands
         // at the segment rank.
         assert_eq!(
-            paths(search_in(TEST_REGISTRY, "ai/need")),
-            vec!["/settings/ai/need"]
+            paths(search_in(TEST_REGISTRY, "ai/context")),
+            vec!["/settings/ai/context"]
         );
         assert_eq!(
             paths(search_in(TEST_REGISTRY, "ai")),
-            vec!["/settings/ai/model", "/settings/ai/provider", "/settings/ai/need"]
+            vec!["/settings/ai/model", "/settings/ai/provider", "/settings/ai/context"]
         );
     }
 
@@ -683,7 +675,7 @@ mod tests {
         // Description-only match.
         assert_eq!(
             paths(search_in(TEST_REGISTRY, "toggle")),
-            vec!["/settings/ai/need"]
+            vec!["/settings/ai/context"]
         );
         assert_eq!(
             paths(search_in(TEST_REGISTRY, "list the")),
@@ -710,7 +702,7 @@ mod tests {
         // preserved within the shared rank.
         assert_eq!(
             paths(search_in(TEST_REGISTRY, "e")),
-            vec!["/help", "/settings/ai/model", "/settings/ai/provider", "/settings/ai/need"]
+            vec!["/help", "/settings/ai/model", "/settings/ai/provider", "/settings/ai/context"]
         );
         // A prefix match outranks a segment match,
         // which outranks a substring match: with the
@@ -739,7 +731,7 @@ mod tests {
 
     #[test]
     fn search_is_case_insensitive() {
-        assert_eq!(paths(search_in(TEST_REGISTRY, "NEED")), vec!["/settings/ai/need"]);
+        assert_eq!(paths(search_in(TEST_REGISTRY, "CONTEXT")), vec!["/settings/ai/context"]);
         assert_eq!(paths(search_in(TEST_REGISTRY, "HeLp")), vec!["/help"]);
         assert_eq!(
             paths(search("MODEL")),
@@ -757,8 +749,8 @@ mod tests {
     fn settings_discovery_by_segment_and_prefix() {
         // Nested segment discovery lands on the
         // settings commands directly (C3.2).
-        assert_eq!(paths(search("need")), vec!["/settings/ai/need"]);
-        assert_eq!(paths(search("ai/need")), vec!["/settings/ai/need"]);
+        assert_eq!(paths(search("context")), vec!["/settings/ai/context"]);
+        assert_eq!(paths(search("ai/context")), vec!["/settings/ai/context"]);
         assert_eq!(paths(search("theme")), vec!["/settings/ui/theme"]);
         assert_eq!(paths(search("keyboard")), vec!["/settings/keyboard"]);
         // A partial canonical-path prefix surfaces
@@ -775,6 +767,6 @@ mod tests {
         // rank, then its children in registry order.
         let hits = paths(search("settings"));
         assert_eq!(hits.first(), Some(&"/settings"));
-        assert_eq!(hits.len(), 12, "{hits:?}");
+        assert_eq!(hits.len(), 11, "{hits:?}");
     }
 }

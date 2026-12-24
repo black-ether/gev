@@ -613,16 +613,14 @@ impl Producer {
                 e.text("breadcrumb", &target.breadcrumb)?;
                 e.raw(b"}")?;
                 if let Some((cfg, host, applied)) = &config {
-                    e.raw(b",\"effective\":{\"capabilities\":{\"need\":")?;
-                    e.raw(if cfg.capabilities.need {
+                    e.raw(b",\"effective\":{\"capabilities\":{\"shell\":")?;
+                    e.raw(if cfg.capabilities.shell
+                        && *host != crate::context::HostPromptKind::CliCommand
+                    {
                         b"true"
                     } else {
                         b"false"
                     })?;
-                    if cfg.capabilities.shell && *host != crate::context::HostPromptKind::CliCommand
-                    {
-                        e.field("shell", true)?;
-                    }
                     e.raw(b"}")?;
                     e.text("profile", &cfg.profile_name)?;
                     e.field(
@@ -704,10 +702,10 @@ impl Producer {
         if let Some(u) = end.usage {
             sums.add(u)
         }
-        let side = end.response.map(|(content, reasoning, need, partial)| {
+        let side = end.response.map(|(content, reasoning, partial)| {
             (
                 name.as_str(),
-                Payload::Response(content, reasoning, need, partial),
+                Payload::Response(content, reasoning, partial),
             )
         });
         self.submit(
@@ -740,43 +738,6 @@ impl Producer {
                 e.optional("error", end.error)
             },
         )
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn retrieval(
-        &self,
-        t: u64,
-        r: u64,
-        q: u64,
-        kind: &str,
-        arg: &str,
-        raw: Option<&str>,
-        text: &str,
-        lines: usize,
-        ms: u64,
-    ) {
-        let name = format!("t{t}-ret{r}-result.txt");
-        self.submit(
-            "retrieval",
-            Ordinary,
-            Action::Fetch(t, r, lines as u64, text.len() as u64),
-            Some((&name, Payload::Text(text))),
-            |e, reduced| {
-                e.field("turn_id", t)?;
-                e.field("retrieval_id", r)?;
-                e.field("request_id", q)?;
-                e.field("lines", lines)?;
-                e.field("bytes", text.len())?;
-                e.field("duration_ms", ms)?;
-                if reduced {
-                    return e.field("details_omitted", true);
-                }
-                e.raw(b",\"need\":{\"raw\":")?;
-                e.nullable(raw)?;
-                e.tag("kind", kind)?;
-                e.text("argument", arg)?;
-                e.raw(b"}")
-            },
-        );
     }
     pub(super) fn execute(&self, r: Start<'_>) {
         self.submit(

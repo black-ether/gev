@@ -6,7 +6,6 @@
 use super::*;
 
 use super::config::ai_setup_notice;
-use super::context::PanelDocument;
 
 impl Model {
     /// Create the research logger when an explicit
@@ -339,32 +338,15 @@ impl Model {
     /// Drain the in-flight request's events (called on
     /// every event-loop iteration and poll timeout).
     /// The drain itself — event consumption, stream
-    /// accumulation, the finish logic, NEED fetches,
-    /// the cap redispatch, history and logging — is
-    /// the session's; the panel hands it the current
-    /// document and applies the returned outcomes to
-    /// the transcript, in order.
+    /// accumulation, the finish logic, the shell cap
+    /// redispatch, history and logging — is the
+    /// session's; the panel applies the returned
+    /// outcomes to the transcript, in order.
     pub fn poll_ai_events(&mut self) {
         self.poll_ai_models();
         self.poll_pending_select();
         self.poll_ai_test();
-        // The host document for a possible NEED fetch,
-        // built from the live fields by path — not via
-        // `active_sections()`, whose whole-`self`
-        // borrow would collide with the session's
-        // mutable borrow for the call's duration. The
-        // match mirrors `active_sections()` exactly.
-        let doc = PanelDocument {
-            lines: &self.lines,
-            sections: match self.view {
-                crate::app::ViewKind::Structure => &self.outline.sections,
-                crate::app::ViewKind::Comments => match &self.comments {
-                    Some(data) => &data.sections,
-                    None => &self.outline.sections,
-                },
-            },
-        };
-        let outcomes = self.ai.session.poll(&doc);
+        let outcomes = self.ai.session.poll();
         for outcome in outcomes {
             self.ai_apply_outcome(outcome);
         }
@@ -373,8 +355,8 @@ impl Model {
     /// Apply one session outcome to the transcript.
     /// Pure entry effects, transcribed from the old
     /// per-event arms: the session has already made
-    /// every decision (NEED, cap, history, logging) —
-    /// nothing here parses a reply or chooses a fetch.
+    /// every decision (shell arbitration, caps, history,
+    /// logging) — nothing here parses a reply.
     pub(super) fn ai_apply_outcome(&mut self, outcome: ai::Outcome) {
         // The shared disposition sink sees every
         // outcome first (PG1): the Final arm below
@@ -422,13 +404,6 @@ impl Model {
                 self.ai.thinking_entry = None;
                 let aidx = self.ai.answer_entry.take();
                 match disposition {
-                    // The reply was a fetch request, not
-                    // an answer: drop its entry.
-                    ai::AnswerDisposition::DiscardedNeed => {
-                        if let Some(i) = aidx {
-                            self.ai.entries.remove(i);
-                        }
-                    }
                     // A committed final answer: the one
                     // disposition an A8i proposal can be
                     // extracted from.
@@ -452,15 +427,6 @@ impl Model {
                         }
                     }
                 }
-            }
-            ai::Outcome::Fetched { label, line_count } => {
-                let notice = if line_count > 0 {
-                    format!("fetching {} · +{} lines", label, line_count)
-                } else {
-                    format!("fetching {} · nothing found", label)
-                };
-                self.ai.entries.push(AiEntry::Notice(notice));
-                self.ai.follow = true;
             }
             ai::Outcome::Notice(text) => {
                 self.ai_collapse_thinking();

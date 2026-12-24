@@ -37,14 +37,13 @@ USAGE:
 
 A profile sets provider/model selection, the user system prompt, the
 context policy and the [capabilities] section for the frontends
-assigned to it: need = true/false controls the NEED retrieval protocol
-(omitted means enabled), and shell = true/false enables autonomous
-SHELL execution (omitted/default false). For a one-invocation shell
-override without editing a profile, use `gev -a \"task\"` (or --agent)
-on an ordinary embedded ask; it inherits the effective provider, model,
-credentials, NEED setting and other configuration. Provider definitions
-and credentials are shared and stay under `gev model`. The built-in
-'default' profile is gev's historical behavior and has no file.
+assigned to it: shell = true/false enables autonomous SHELL execution
+(omitted/default false). For a one-invocation shell override without
+editing a profile, use `gev -a \"task\"` (or --agent) on an ordinary
+embedded ask; it inherits the effective provider, model, credentials
+and other configuration. Provider definitions and credentials are
+shared and stay under `gev model`. The built-in 'default' profile is
+gev's historical behavior and has no file.
 ";
 
 /// The route entry: resolve the configuration paths,
@@ -203,10 +202,6 @@ fn show_profile(
             loaded.context_policy.map(|p| p.as_str()).unwrap_or("view (profile default)")
         );
         println!(
-            "  capabilities.need: {}",
-            if loaded.capabilities.need { "enabled" } else { "disabled" }
-        );
-        println!(
             "  capabilities.shell: {}",
             if loaded.capabilities.shell { "enabled" } else { "disabled" }
         );
@@ -228,11 +223,10 @@ fn show_profile(
                     );
                 } else {
                     println!(
-                        "  effective: {} / {} (context policy {}, NEED {}, SHELL {})",
+                        "  effective: {} / {} (context policy {}, SHELL {})",
                         cfg.provider_name,
                         if cfg.model.is_empty() { "(no model)" } else { &cfg.model },
                         cfg.context_policy.as_str(),
-                        if cfg.capabilities.need { "enabled" } else { "disabled" },
                         if cfg.capabilities.shell { "enabled" } else { "disabled" }
                     );
                 }
@@ -520,6 +514,8 @@ fn copy_profile_cmd(
             return 1;
         }
     };
+    // New profile writes omit the retired `need` key.
+    let text = profile::edit_profile_text(&text, &Default::default());
     match profile::create_profile_file(profiles_dir, to, &text) {
         Ok(path) => {
             println!("gev: copied profile '{from}' to '{to}' at {}", path.display());
@@ -751,33 +747,32 @@ mod tests {
     }
 
     #[test]
-    fn c2_capture_and_copy_preserve_capabilities() {
+    fn retired_need_key_loads_and_new_writes_omit_it() {
         let home = Home::new("c2-capture");
-        // A source profile with NEED disabled.
+        // A legacy source profile with the retired NEED key loads
+        // (ignoring need) and new captures/copies omit that key.
         std::fs::write(
             home.paths().2.join("quiet.toml"),
             "provider = \"Alpha\"\n\n[capabilities]\nneed = false\n",
         )
         .unwrap();
-        // Capture (--from) freezes the resolved
-        // capability explicitly.
+        let loaded = profile::load_profile(&home.paths().2, "quiet").unwrap();
+        assert!(!loaded.capabilities.shell);
         assert_eq!(home.run(&["create", "snap", "--from", "quiet"]).0, 0);
         let text = std::fs::read_to_string(home.paths().2.join("snap.toml")).unwrap();
-        assert!(text.contains("[capabilities]\nneed = false\n"), "{text}");
-        let loaded = profile::load_profile(&home.paths().2, "snap").unwrap();
-        assert!(!loaded.capabilities.need);
-        // A raw copy preserves the file, capability
-        // included.
+        assert!(!text.contains("need"), "new capture omits retired key: {text}");
+        // A raw copy also retires the key on write.
         assert_eq!(home.run(&["copy", "quiet", "quiet2"]).0, 0);
-        let loaded = profile::load_profile(&home.paths().2, "quiet2").unwrap();
-        assert!(!loaded.capabilities.need);
-        // Capturing the effective (default-regime)
-        // configuration writes NEED enabled explicitly.
+        let text = std::fs::read_to_string(home.paths().2.join("quiet2.toml")).unwrap();
+        assert!(!text.contains("need"), "new copy omits retired key: {text}");
+        // Capturing the effective default configuration writes shell
+        // explicitly at its resolved value.
         assert_eq!(home.run(&["create", "eff", "--from-effective"]).0, 0);
         let loaded = profile::load_profile(&home.paths().2, "eff").unwrap();
-        assert!(loaded.capabilities.need);
+        assert!(!loaded.capabilities.shell);
         let text = std::fs::read_to_string(home.paths().2.join("eff.toml")).unwrap();
-        assert!(text.contains("[capabilities]\nneed = true\n"), "{text}");
+        assert!(text.contains("[capabilities]\nshell = false\n"), "{text}");
+        assert!(!text.contains("need"), "{text}");
         std::fs::remove_dir_all(&home.root).ok();
     }
 

@@ -1,67 +1,15 @@
 use super::*;
-use crate::ai;
 use crate::ailog;
 use crate::outline::finish;
 use rrg::model::{Section, Stats, Tier};
 
 #[test]
-fn ai_ask_runs_the_need_fetch_loop() {
-    let url = ai_stub(vec![
-        ai_sse(&["NEED: lines 1-2"]),
-        ai_sse(&["Fetched answer."]),
-    ]);
-    let mut m = two_root_model();
-    open_ai(&mut m, &url);
-    m.ai.input = "What does a do?".to_string();
-    m.ai.input_cursor = m.ai.input.chars().count();
-    press(&mut m, KeyCode::Enter);
-    assert!(m.ai.streaming(), "the send dispatched a request");
-    ai_wait_idle(&mut m);
-    // The fetch shows as a notice; the NEED reply
-    // itself is not rendered as an answer.
-    assert_eq!(
-        ai_notices(&m),
-        vec!["fetching lines 1–2 · +2 lines".to_string()]
-    );
-    assert_eq!(ai_answers(&m), vec!["Fetched answer.".to_string()]);
-    // History: context question, the NEED reply,
-    // the fetched chunk, the final answer.
-    assert_eq!(m.ai.session.history().len(), 4);
-    assert!(
-        m.ai.session.history()[2]
-            .content
-            .starts_with("[gev fetched: lines 1–2]"),
-        "fetched chunk in history: {}",
-        m.ai.session.history()[2].content
-    );
-    assert_eq!(m.ai.session.history()[3].content, "Fetched answer.");
-}
-
-#[test]
-fn c2_editor_disabled_need_reply_is_an_ordinary_answer() {
-    // C2: the editor enforces the same capability
-    // contract through the shared Session — with
-    // NEED disabled, a NEED reply is rendered as the
-    // answer, no fetch notice appears, and history
-    // holds exactly the question and the reply.
+fn need_shaped_reply_is_an_ordinary_final_answer() {
+    // Retired NEED syntax is ordinary response text: no retrieval
+    // runs and history holds exactly the question and the reply.
     let url = ai_stub(vec![ai_sse(&["NEED: lines 1-2"])]);
     let mut m = two_root_model();
-    let mut cfg = ai_test_config(&url);
-    cfg.capabilities.need = false;
-    m.ai.session.set_config(cfg);
-    m.ai.providers = vec![ai::Provider {
-        name: "stub".to_string(),
-        base_url: url.clone(),
-        model: "stub/model".to_string(),
-        api_key_env: String::new(),
-        auth: ai::AuthMethod::None,
-        credential: String::new(),
-    }];
-    m.ai.active_provider = 0;
-    let (target, path) = m.ai_target();
-    m.ai.target = Some(target);
-    m.ai.target_path = path;
-    m.ai.open = true;
+    open_ai(&mut m, &url);
     m.ai.input = "What does a do?".to_string();
     m.ai.input_cursor = m.ai.input.chars().count();
     press(&mut m, KeyCode::Enter);
@@ -70,7 +18,7 @@ fn c2_editor_disabled_need_reply_is_an_ordinary_answer() {
     assert_eq!(ai_answers(&m), vec!["NEED: lines 1-2".to_string()]);
     assert!(
         ai_notices(&m).iter().all(|n| !n.contains("fetching")),
-        "no fetch ran: {:?}",
+        "no retrieval ran: {:?}",
         ai_notices(&m)
     );
     assert_eq!(m.ai.session.history().len(), 2);
@@ -175,37 +123,23 @@ fn ai_logging_carries_the_session_identity_and_ends_once() {
 }
 
 #[test]
-fn ai_logging_records_a_need_round_verbatim() {
+fn ai_logging_records_a_response_without_live_need_data() {
     let usage1 = serde_json::json!({
         "prompt_tokens": 100, "completion_tokens": 5, "cost": 0.001,
         "prompt_tokens_details": {"cached_tokens": 40},
         "completion_tokens_details": {"reasoning_tokens": 3}
     });
-    let usage2 = serde_json::json!({
-        "prompt_tokens": 150, "completion_tokens": 10, "cost": 0.002,
-        "prompt_tokens_details": {"cached_tokens": 50}
-    });
-    let (url, bodies) = ai_stub_recording(vec![
-        ai_sse_events(&[
-            r#"{"choices":[{"delta":{"reasoning":"checking"}}]}"#,
-            r#"{"choices":[{"delta":{"content":"NEED: lines 1-2"}}]}"#,
-            &format!(r#"{{"choices":[],"usage":{usage1}}}"#),
-        ]),
-        ai_sse_events(&[
-            r#"{"choices":[{"delta":{"content":"Fetched answer."}}]}"#,
-            &format!(r#"{{"choices":[],"usage":{usage2}}}"#),
-        ]),
-    ]);
+    let (url, bodies) = ai_stub_recording(vec![ai_sse_events(&[
+        r#"{"choices":[{"delta":{"reasoning":"checking"}}]}"#,
+        r#"{"choices":[{"delta":{"content":"NEED: lines 1-2"}}]}"#,
+        &format!(r#"{{"choices":[],"usage":{usage1}}}"#),
+    ])]);
     let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let (home, log_dir) = ai_log_home(&url);
     let home_env = EnvRestore::set("HOME", home.as_os_str());
     let log_env = EnvRestore::set("GEV_AI_LOG_DIR", log_dir.as_os_str());
     let mut m = two_root_model();
     press(&mut m, KeyCode::Char('a'));
-    // The logger exists now; the env has done its
-    // job — restore it early by dropping the guards
-    // (dropped guards also restore on panic, so a
-    // failing test cannot leak the env into others).
     drop(home_env);
     drop(log_env);
     assert!(m.ai.session.logger().is_some(), "logging configured → logger created");
@@ -220,7 +154,7 @@ fn ai_logging_records_a_need_round_verbatim() {
     m.ai.input_cursor = m.ai.input.chars().count();
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    assert_eq!(ai_answers(&m), vec!["Fetched answer.".to_string()]);
+    assert_eq!(ai_answers(&m), vec!["NEED: lines 1-2".to_string()]);
 
     let session = only_session_dir(&log_dir);
     let events = read_log_events(&session);
@@ -233,14 +167,10 @@ fn ai_logging_records_a_need_round_verbatim() {
             "turn_start",
             "request_start",
             "request_end",
-            "retrieval",
-            "request_start",
-            "request_end",
             "turn_end"
         ],
-        "the NEED round is fully recorded, in order"
+        "no live NEED retrieval event is recorded"
     );
-    // session_start: effective config, no key.
     let start = &events[0];
     assert_eq!(start["provider"], "default");
     assert_eq!(start["model"], "stub/model");
@@ -248,71 +178,47 @@ fn ai_logging_records_a_need_round_verbatim() {
     assert_eq!(start["file"]["language"], "rust");
     assert_eq!(start["context_policy"], "full");
     assert!(start["title"].is_null(), "no title at log start: {start}");
-    // The first accepted question establishes the title, logged
-    // before the turn it belongs to.
     assert_eq!(events[1]["kind"], "metadata_update");
     assert_eq!(events[1]["title"], "What does a do?");
-    // turn_start: the original question, the target.
     assert_eq!(events[2]["question"], "What does a do?");
     assert_eq!(events[2]["target"]["kind"], "section");
-    // The logged request bodies are byte-identical
-    // to what the stub received.
     let bodies = lock_unpoisoned(&bodies);
-    assert_eq!(bodies.len(), 2, "two API requests");
-    for (i, rid) in [(0, 1), (1, 2)] {
-        let sidecar =
-            std::fs::read(session.join(format!("payloads/t1-r{rid}-request.json"))).unwrap();
-        assert_eq!(sidecar, bodies[i], "request {rid} sidecar == wire bytes");
-        let ev = &events[3 + i * 3];
-        assert_eq!(ev["bytes"], bodies[i].len());
-        assert_eq!(ev["sha256"], ailog::sha256_hex(&bodies[i]));
-    }
-    // request_end: status, timings, verbatim usage.
-    let end1 = &events[4];
-    assert_eq!(end1["outcome"], "completed");
-    assert_eq!(end1["status"], 200);
-    assert!(end1["duration_ms"].is_number());
-    assert!(end1["time_to_first_token_ms"].is_number());
-    assert_eq!(end1["usage"], usage1, "usage recorded verbatim");
-    // The NEED response sidecar: full reply +
-    // reasoning + the raw NEED line.
-    let resp1: serde_json::Value = serde_json::from_str(
+    let sidecar =
+        std::fs::read(session.join("payloads/t1-r1-request.json")).unwrap();
+    assert_eq!(sidecar, bodies[0], "request sidecar == wire bytes");
+    let ev = &events[3];
+    assert_eq!(ev["bytes"], bodies[0].len());
+    assert_eq!(ev["sha256"], ailog::sha256_hex(&bodies[0]));
+    let end = &events[4];
+    assert_eq!(end["outcome"], "completed");
+    assert_eq!(end["status"], 200);
+    assert_eq!(end["usage"], usage1, "usage recorded verbatim");
+    // New response sidecars omit the retired live `need` field.
+    let resp: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(session.join("payloads/t1-r1-response.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(resp1["content"], "NEED: lines 1-2");
-    assert_eq!(resp1["reasoning"], "checking");
-    assert_eq!(resp1["need"], "NEED: lines 1-2");
-    // The retrieval: the sidecar is exactly the
-    // text appended to the conversation.
-    let ret = &events[5];
-    assert_eq!(ret["need"]["kind"], "lines");
-    assert_eq!(ret["need"]["argument"], "1-2");
-    assert_eq!(ret["need"]["raw"], "NEED: lines 1-2");
-    assert_eq!(ret["request_id"], 1);
-    assert_eq!(ret["lines"], 2);
-    let fetched = std::fs::read_to_string(session.join("payloads/t1-ret1-result.txt")).unwrap();
-    assert_eq!(fetched, m.ai.session.history()[2].content, "retrieval sidecar == appended text");
-    // turn_end aggregates equal the sums of the
-    // two requests' usage.
-    let turn = &events[8];
+    assert_eq!(resp["content"], "NEED: lines 1-2");
+    assert_eq!(resp["reasoning"], "checking");
+    assert!(resp.get("need").is_none(), "no live need field: {resp}");
+    // Historical aggregate fields remain in serialized output at zero.
+    let turn = &events[5];
     assert_eq!(turn["outcome"], "answered");
-    assert_eq!(turn["requests"], 2);
-    assert_eq!(turn["need_rounds"], 1);
-    assert_eq!(turn["usage"]["input_tokens"], 250);
-    assert_eq!(turn["usage"]["output_tokens"], 15);
-    assert_eq!(turn["usage"]["cache_read_tokens"], 90);
+    assert_eq!(turn["requests"], 1);
+    assert_eq!(turn["need_rounds"], 0);
+    assert_eq!(turn["usage"]["input_tokens"], 100);
+    assert_eq!(turn["usage"]["output_tokens"], 5);
+    assert_eq!(turn["usage"]["cache_read_tokens"], 40);
     assert_eq!(turn["usage"]["reasoning_tokens"], 3);
-    assert!((turn["usage"]["cost"].as_f64().unwrap() - 0.003).abs() < 1e-9);
-    assert_eq!(turn["fetched_lines"], 2);
-    // session_end lands when the model (and its
-    // logger) is dropped.
+    assert!((turn["usage"]["cost"].as_f64().unwrap() - 0.001).abs() < 1e-9);
+    assert_eq!(turn["fetched_lines"], 0);
     drop(m);
     let events = read_log_events(&session);
     let last = events.last().unwrap();
     assert_eq!(last["kind"], "session_end");
     assert_eq!(last["turns"], 1);
-    assert_eq!(last["requests"], 2);
+    assert_eq!(last["requests"], 1);
+    assert_eq!(last["need_rounds"], 0);
     assert_eq!(last["log_errors"], 0);
     std::fs::remove_dir_all(&home).ok();
 }

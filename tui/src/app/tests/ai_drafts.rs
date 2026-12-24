@@ -452,31 +452,6 @@ fn a8i_think_block_before_the_fence_still_extracts() {
 }
 
 #[test]
-fn a8i_need_fetch_then_code_block_still_auto_lands_the_draft() {
-    let (mut m, path, _bodies) = a8i_setup(
-        "a8i-need",
-        vec![
-            ai_sse(&["NEED: lines 5-7"]),
-            ai_sse(&["```rust\n    y();\n}\n```"]),
-        ],
-    );
-    ai_ask(&mut m, "Rewrite these lines.");
-    ai_wait_idle(&mut m);
-    assert!(
-        ai_notices(&m)
-            .iter()
-            .any(|n| n.starts_with("fetching lines 5–7")),
-        "{:?}",
-        ai_notices(&m)
-    );
-    assert!(
-        m.edit.is_some(),
-        "the draft auto-landed after the fetch round"
-    );
-    std::fs::remove_file(&path).expect("temp file is cleaned up");
-}
-
-#[test]
 fn a8i_identical_proposal_short_circuits_without_a_draft() {
     // The reply's block IS the selected lines,
     // verbatim: the landing compares and refuses to

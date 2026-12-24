@@ -398,12 +398,10 @@ provider and model (the model list is fetched live from
 the key is read from the named variable at send time. The
 first message carries the folded outline with the cursor's
 section marked, a `Target:` breadcrumb line, and that
-section's source; a plain-text NEED protocol
-(`NEED: lines <a>-<b>` / `section "<path>"` / `find "<term>"`,
-at most four rounds per question) lets the model fetch more
-of the current file locally, each fetch shown as a
-transcript notice. Requests estimate at chars/4 against a
-~8,000-token soft cap (first Enter warns, second sends).
+target section's source; follow-up turns carry the conversation
+history, and no local retrieval loop runs. Requests estimate at
+chars/4 against a ~8,000-token soft cap (first Enter warns,
+second sends).
 Conversations are per-file and in-memory only. Full
 reference: [AI ask panel](tui/AI.md).
 

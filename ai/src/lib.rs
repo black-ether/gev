@@ -16,25 +16,18 @@
 //! builders over plain data — the host hands in the
 //! outline or view text and the target, and the
 //! builders never see the host's document model.
-//! A4 adds retrieval execution (`retrieval`): the
-//! NEED fetch resolves against the host's current
-//! document through a narrow plain-data interface
-//! (`HostDocument`) — the host supplies its live
-//! lines, a flat section snapshot and find; the
-//! traversal and document knowledge stay with the
-//! host, the resolution lives here.
 //! A5b adds the conversation session (`session`):
 //! the engine-owned lifecycle state — the resolved
 //! config snapshot, the history, the in-flight
-//! request, the NEED loop counters, the soft-cap
-//! gate and the logging state group — plus the
-//! send/dispatch path. The host hands in its
-//! resolved config and its host-created logger, and
-//! assembles each send's messages. A5c moves the
-//! event drain in with it: `Session::poll` owns the
-//! stream accumulation, the finish logic and the
-//! NEED fetch/cap machinery, and returns ordered
-//! presentation outcomes the host applies verbatim.
+//! request, the soft-cap gate and the logging state
+//! group — plus the send/dispatch path. The host
+//! hands in its resolved config and its host-created
+//! logger, and assembles each send's messages. A5c
+//! moves the event drain in with it: `Session::poll`
+//! owns the stream accumulation, the finish logic and
+//! the shell attempt/cap machinery, and returns
+//! ordered presentation outcomes the host applies
+//! verbatim.
 //! A5d completes the lifecycle: `Session::cancel`
 //! (the log claim built from the stream
 //! accumulators, the turn close, the request stop,
@@ -157,7 +150,6 @@ pub mod gevcard;
 pub mod paths;
 pub mod persist;
 pub mod profile;
-pub mod retrieval;
 pub mod session;
 pub mod spanwrite;
 pub mod temp;

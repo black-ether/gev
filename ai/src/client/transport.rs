@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::config::{AiConfig, AuthMethod};
 use super::protocol::{
-    decode_shell_arguments, need_line, request_body_bytes, AiEvent, ChatMessage,
+    decode_shell_arguments, request_body_bytes, AiEvent, ChatMessage,
     CompletedResponse, NativeCall, ReasoningReplay, Usage, MAX_NATIVE_ARGUMENTS_BYTES,
     MAX_NATIVE_CALLS, MAX_NATIVE_REASONING_BYTES, MAX_NATIVE_TEXT_BYTES, SHELL_TOOL_NAME,
 };
@@ -213,20 +213,6 @@ fn run_request(
         facts.record_timing(outcome.duration_ms, outcome.ttft_ms);
     }
     if let Some(t) = trace {
-        // C2 classification: a NEED line is recorded
-        // as an executed retrieval request only when
-        // the turn's NEED capability was enabled.
-        // Disabled, the same text is syntactic NEED
-        // text — an ordinary final answer — and no
-        // `need` is recorded for it.
-        let need_line = if outcome.error.is_none()
-            && t.need_enabled
-            && (!t.logger.is_embedded() || outcome.content.len() <= 4 * 1024 * 1024)
-        {
-            need_line(&outcome.content)
-        } else {
-            None
-        };
         t.logger.record_end(crate::ailog::BorrowedEnd {
             host_timing: false,
             turn_id: t.turn_id,
@@ -246,7 +232,6 @@ fn run_request(
             response: Some((
                 &outcome.content,
                 &outcome.reasoning,
-                need_line,
                 outcome.partial,
             )),
         });

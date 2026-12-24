@@ -28,7 +28,6 @@ fn end(request_id: u64) -> RequestEnd {
         response: Some(ResponseData {
             content: "key-canary-123".into(),
             reasoning: "key-canary-123".into(),
-            need_line: None,
             partial: false,
         }),
     }
@@ -283,8 +282,6 @@ fn bounded_projection_omission_and_failed_start_claims() {
     let l = producer(&log).ledger.clone();
     log.turn_start(1, "question", &target(), Value::Null);
     log.add_secret(Some("~"));
-    let large = "~".repeat(400_000);
-    log.retrieval(1, 1, 1, "find", "a", None, &large, 1, 2);
     let cfg = AiConfig::default();
     let body = build_request_body(&cfg, &[ChatMessage::user("a".repeat(3 * MIB))]);
     log.typed_request(1, 1, &serde_json::to_vec(&body).unwrap(), &body, &cfg, None);
@@ -312,16 +309,16 @@ fn bounded_projection_omission_and_failed_start_claims() {
             events(&u.data[u.payload..u.failure]).pop().unwrap()
         })
         .collect();
-    for i in [2, 3, 5] {
+    for i in [2, 4] {
         assert_eq!(rows[i].get("payload"), Some(&Value::Null));
         assert!(rows[i].get("sha256").is_none());
         assert_eq!(rows[i]["payload_omitted"], "unavailable");
     }
-    assert_eq!(rows[4]["details_omitted"], true);
-    assert_eq!(rows[7]["requests"], 3);
-    assert_eq!(rows[8]["usage"]["input_tokens"], 19);
-    assert_eq!(rows.len(), 9);
-    assert!(log.log_errors() >= 6);
+    assert_eq!(rows[3]["details_omitted"], true);
+    assert_eq!(rows[6]["requests"], 3);
+    assert_eq!(rows[6]["usage"]["input_tokens"], 19);
+    assert_eq!(rows.len(), 8);
+    assert!(log.log_errors() >= 5);
     empty(&l)
 }
 #[test]

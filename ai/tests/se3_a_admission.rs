@@ -14,7 +14,6 @@ use gev_ai::exec::{
     DispatchId, ExecControl, ExecOutcome, ExecScope, ExecutionId, NullSink, PreparedExecRequest,
     ShellExecutor, ShutdownOutcome,
 };
-use gev_ai::retrieval::{HostDocument, SectionEntry};
 use gev_ai::session::{Outcome, SendOutcome, Session};
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -335,24 +334,8 @@ fn load_config(dir: &Path, name: &str, base_url: &str) -> AiConfig {
     )
     .expect("write stub config");
     let mut cfg = AiProviders::load_from(&path).resolve(None, None);
-    cfg.capabilities = Capabilities {
-        need: false,
-        shell: true,
-    };
+    cfg.capabilities = Capabilities { shell: true };
     cfg
-}
-
-struct EmptyDoc;
-impl HostDocument for EmptyDoc {
-    fn source_lines(&self) -> &[String] {
-        &[]
-    }
-    fn section_entries(&self) -> Vec<SectionEntry> {
-        Vec::new()
-    }
-    fn find_match_lines(&self, _term: &str) -> Vec<usize> {
-        Vec::new()
-    }
 }
 
 fn document_target() -> TargetInfo {
@@ -380,13 +363,12 @@ fn shell_session(cfg: &AiConfig, scope: ExecScope, executor: Arc<dyn ShellExecut
 
 fn drive_until(
     session: &mut Session,
-    doc: &dyn HostDocument,
     mut stop: impl FnMut(&[Outcome]) -> bool,
 ) -> Vec<Outcome> {
     let deadline = Instant::now() + Duration::from_secs(25);
     let mut out = Vec::new();
     loop {
-        out.extend(session.poll(doc));
+        out.extend(session.poll());
         if stop(&out) {
             return out;
         }
@@ -400,9 +382,8 @@ fn drive_until(
 
 fn wait_dispatch(
     session: &mut Session,
-    doc: &dyn HostDocument,
 ) -> gev_ai::session::DispatchDescription {
-    let batch = drive_until(session, doc, |outcomes| {
+    let batch = drive_until(session, |outcomes| {
         outcomes
             .iter()
             .any(|o| matches!(o, Outcome::AnswerCompleted { .. }))
@@ -413,8 +394,8 @@ fn wait_dispatch(
     session.live_dispatch().expect("worker installed")
 }
 
-fn wait_turn_end(session: &mut Session, doc: &dyn HostDocument) -> Vec<Outcome> {
-    drive_until(session, doc, |outcomes| {
+fn wait_turn_end(session: &mut Session) -> Vec<Outcome> {
+    drive_until(session, |outcomes| {
         outcomes.iter().any(|o| matches!(o, Outcome::TurnEnded))
     })
 }
@@ -576,13 +557,12 @@ fn helper_two_sessions() {
     let attached: Arc<dyn ShellExecutor> = executor.clone();
     let mut session1 = shell_session(&cfg1, native::scope(&cwd), attached.clone());
     let mut session2 = shell_session(&cfg2, native::scope(&cwd), attached);
-    let doc = EmptyDoc;
 
     assert!(matches!(
         send(&mut session1, &cfg1, "first"),
         SendOutcome::Dispatched
     ));
-    let first = wait_dispatch(&mut session1, &doc);
+    let first = wait_dispatch(&mut session1);
     let first_id = first.execution_id;
     assert_eq!(first_id, ExecutionId(1), "first Session mints ExecutionId(1)");
     wait_ready(&ready, Duration::from_secs(15));
@@ -592,7 +572,7 @@ fn helper_two_sessions() {
         send(&mut session2, &cfg2, "second"),
         SendOutcome::Dispatched
     ));
-    let second = wait_dispatch(&mut session2, &doc);
+    let second = wait_dispatch(&mut session2);
     assert_ne!(first.dispatch_id, second.dispatch_id);
     let second_id = second.execution_id;
     assert_eq!(
@@ -600,7 +580,7 @@ fn helper_two_sessions() {
         ExecutionId(1),
         "second Session locally mints the same ExecutionId(1)"
     );
-    let second_outcomes = wait_turn_end(&mut session2, &doc);
+    let second_outcomes = wait_turn_end(&mut session2);
     assert!(
         second_outcomes.iter().any(|o| matches!(
             o,
@@ -628,7 +608,7 @@ fn helper_two_sessions() {
     assert_eq!(charged.len(), 1, "{charged:?}");
 
     std::fs::write(&release, b"go").expect("release first session execution");
-    let first_outcomes = wait_turn_end(&mut session1, &doc);
+    let first_outcomes = wait_turn_end(&mut session1);
     assert!(
         first_outcomes.iter().any(|o| matches!(
             o,

@@ -113,7 +113,6 @@ impl Model {
                 self.ai_toggle_model_dropdown();
             }
             CommandId::SettingsContext => self.open_settings(Some(SettingId::Context)),
-            CommandId::SettingsNeed => self.open_settings(Some(SettingId::Need)),
             CommandId::SettingsPrompt => self.open_settings(Some(SettingId::Prompt)),
             CommandId::SettingsTheme => self.open_settings(Some(SettingId::Theme)),
             CommandId::SettingsCompact => self.open_settings(Some(SettingId::Compact)),

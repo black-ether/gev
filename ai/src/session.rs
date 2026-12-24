@@ -3,8 +3,8 @@
 //! resolved provider configuration snapshot, the
 //! conversation history (the wire record), the
 //! in-flight request and its stream accumulation,
-//! the NEED loop (detection, fetch rounds, the
-//! fetch-cap redispatch), the soft-cap gate, and the
+//! the shell attempt/observation loop and its
+//! must-answer redispatch, the soft-cap gate, and the
 //! research-logging state group. The host (today: the
 //! viewer's ask panel) owns everything rendered, typed
 //! or clicked, and everything host-shaped: it resolves
@@ -17,9 +17,9 @@
 //! [`Outcome`]s to its transcript.
 //!
 //! This is relocation, not redesign: `send`,
-//! `dispatch`, `poll` and their finish/fetch halves
+//! `dispatch`, `poll` and their finish/redispatch halves
 //! are the panel's `ai_send` / `ai_dispatch` /
-//! `poll_ai_events` / `ai_finish_done` / `ai_do_fetch`
+//! `poll_ai_events` / `ai_finish_done`
 //! bodies with the state references re-homed and the
 //! presentation effects returned as outcomes instead
 //! of performed. A5d completes the move: `cancel`
@@ -46,9 +46,8 @@ use std::time::{Duration, Instant};
 
 use super::ailog::{self, redact_with, AiLogger, RequestTrace, SecretSet, TargetInfo};
 use super::client::{
-    build_request_body, parse_need, resolve_key_live, spawn_request_traced_with_facts, AiConfig,
-    AiEvent, AuthMethod, Capabilities, ChatMessage, CredentialStore, KeyResolution, Need,
-    RequestFacts, Usage,
+    build_request_body, resolve_key_live, spawn_request_traced_with_facts, AiConfig, AiEvent,
+    AuthMethod, Capabilities, ChatMessage, CredentialStore, KeyResolution, RequestFacts, Usage,
 };
 use super::context::{append_shell_layer, est_messages_tokens, system_content_configured};
 use super::exec::{
@@ -57,15 +56,10 @@ use super::exec::{
     ExecutionId, ExecutionSink, NullSink, OutputLimits, OutputSnapshot, PreparedExecRequest,
     RedactionConfig, ShellExecutor, ShutdownOutcome, StreamCaptureReport,
 };
-use super::retrieval::{fetch, HostDocument};
 
 /// The whole-request soft cap, in estimated tokens: a
 /// first Enter over the cap only warns; a second sends.
 pub const SOFT_CAP_TOKENS: usize = 8_000;
-
-/// Fetch rounds allowed per user question before the
-/// model is told to answer with what it has.
-pub const MAX_FETCH_ROUNDS: usize = 4;
 
 /// Shell attempts allowed per turn (SE1 localised policy):
 /// counts every SHELL attempt — executed, malformed,
@@ -77,9 +71,10 @@ pub const MAX_SHELL_ATTEMPTS: usize = 16;
 /// uses the existing must-answer path.
 pub const MAX_SHELL_OBSERVATION_BYTES: usize = 256 * 1024;
 
-/// The existing must-answer instruction, shared by NEED and
-/// shell exhaustion paths (byte-identical to the pre-SE1 text).
-const MUST_ANSWER_TEXT: &str = "You have used all your fetches for this question. \
+/// The must-answer instruction used by the textual
+/// SHELL cap/observation exhaustion paths (retained until
+/// Step 3 removes the must-answer path with textual SHELL).
+const MUST_ANSWER_TEXT: &str = "You have reached the SHELL limit for this question. \
      Answer with what you have, and say what you could not verify.";
 
 /// Why a send refused, as `SendOutcome::Refused`
@@ -185,7 +180,7 @@ fn refusal_for(outcome: &KeyResolution) -> Refusal {
 }
 
 /// The mid-turn wording for a redispatch refusal
-/// (A6e-E4): a fetch-round or cap redispatch whose
+/// (A6e-E4): a SHELL redispatch whose
 /// resolution refused ends the turn as an error
 /// carrying this text. (Send-time refusals are
 /// worded by the host from the `Refusal` class; a
@@ -232,13 +227,10 @@ pub enum SendOutcome {
 }
 
 /// What became of one completed reply, as
-/// [`Outcome::AnswerCompleted`] reports it. The
-/// distinction is the NEED protocol's hygiene: only
-/// `Final` is a committed answer a host may present
-/// as one; a NEED reply is protocol output, never
-/// answer material — even the cap-triggering one,
-/// which is committed to the history as the
-/// assistant's request but is not the turn's answer.
+/// [`Outcome::AnswerCompleted`] reports it. Only
+/// `Final` is a committed answer a host may present as
+/// one; a SHELL reply is protocol output, never answer
+/// material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AnswerDisposition {
     /// A committed final answer: it closes the turn
@@ -248,19 +240,6 @@ pub enum AnswerDisposition {
     /// the host shows its empty-answer notice (the
     /// `Notice` outcome that follows).
     Empty,
-    /// A NEED reply that triggered a fetch: its
-    /// transcript entry is discarded (the reply was a
-    /// request, not an answer) and a
-    /// [`Outcome::Fetched`] follows. The reply itself
-    /// stays in the history — it is the request the
-    /// fetched chunk answers.
-    DiscardedNeed,
-    /// The cap-triggering NEED reply: the fetch rounds
-    /// are spent, so the reply is retained — committed
-    /// to the history and kept in the transcript — and
-    /// the must-answer redispatch follows inside the
-    /// same `poll`. The turn is not over.
-    RetainedNeed,
     /// A SHELL reply (request, malformed attempt or
     /// refused attempt): protocol output, never the
     /// turn's answer, so its transcript entry is
@@ -334,9 +313,9 @@ impl ExecResultSummary {
 /// One presentation effect of a `Session::poll`
 /// drain, in stream order: the host applies them
 /// verbatim to its transcript and makes no lifecycle
-/// decision of its own — NEED detection, the fetch
-/// decision, the cap and every history and logging
-/// mutation have already happened inside the session.
+/// decision of its own — shell arbitration, the caps
+/// and every history and logging mutation have already
+/// happened inside the session.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Outcome {
     /// Provisional output: a chunk of the in-flight
@@ -352,28 +331,13 @@ pub enum Outcome {
     /// the usage travels with the outcome (there is no
     /// side channel), and `disposition` says what the
     /// reply was (see [`AnswerDisposition`]). The host
-    /// collapses the thinking entry; for
-    /// `DiscardedNeed` it removes the answer entry,
-    /// for every other disposition it attaches `usage`
-    /// to it.
+    /// collapses the thinking entry and attaches `usage`
+    /// to the answer entry.
     AnswerCompleted {
         /// The request's provider usage, when reported.
         usage: Option<Usage>,
         /// What became of the reply.
         disposition: AnswerDisposition,
-    },
-    /// A NEED fetch ran against the host's document:
-    /// the host pushes its "fetching …" notice (the
-    /// label and line count are all it needs) and
-    /// sticks its transcript to the bottom. The
-    /// follow-up request is already dispatched.
-    Fetched {
-        /// The fetched chunk's label, e.g.
-        /// `lines 500–560`.
-        label: String,
-        /// How many source lines the chunk carries
-        /// (0 = nothing found).
-        line_count: usize,
     },
     /// A panel-level fact, rendered as a notice: a
     /// request error (`error — …`) or the empty-answer
@@ -413,8 +377,8 @@ pub enum Outcome {
 /// `Final` completion commits it as the turn's answer,
 /// every other completion drops it, and `Notice`
 /// outcomes collect in order. Everything else
-/// (reasoning, fetches, disconnect, turn end) changes
-/// nothing here.
+/// (reasoning, disconnect, turn end) changes nothing
+/// here.
 ///
 /// Hosts keep their own presentation — the editor's
 /// transcript entries, the CLI's printing — and take
@@ -480,8 +444,8 @@ enum PollEnd {
     /// or disconnect): the log turn closes.
     Finished,
     /// A follow-up request was dispatched inside the
-    /// drain (a fetch round or the cap redispatch):
-    /// the turn continues on the new receiver.
+    /// drain (the shell cap redispatch): the turn
+    /// continues on the new receiver.
     Redispatched,
     /// Provider finished, turn remains open on the execution worker.
     Running,
@@ -688,28 +652,26 @@ pub struct Session {
     /// The in-flight request's accumulated reasoning
     /// and answer text (A5c): while a request runs,
     /// its stream text lives here — the finish logic
-    /// and the NEED check read the accumulators, never
+    /// and the finish check read the accumulators, never
     /// the host's rendered transcript. Both reset at
     /// every dispatch, so no reasoning, answer text or
     /// (with the per-request usage arriving separately
     /// on `Done`) usage fact from one request can leak
-    /// into the next, across fetch rounds and the cap
-    /// redispatch alike.
+    /// into the next, across redispatch alike.
     cur_reasoning: String,
     cur_answer: String,
     /// The active turn's capability snapshot (C2):
     /// taken from the resolved config at `send`'s
-    /// commit and consulted by every NEED decision
+    /// commit and consulted by every shell decision
     /// and redispatch of that turn. A profile edit —
     /// or even a `set_config` — landing mid-turn
     /// cannot alter it; the next turn re-snapshots.
     /// `None` between turns.
     turn_capabilities: Option<Capabilities>,
-    /// NEED fetch rounds spent on the current question.
-    fetch_rounds: usize,
-    /// The model has used its fetches and been told to
-    /// answer with what it has: the next completed reply
-    /// is final even if it contains a NEED line.
+    /// The model has exhausted a shell cap and been
+    /// told to answer with what it has: the next
+    /// completed reply is final even if it contains
+    /// SHELL markers.
     must_answer: bool,
     /// The current input already drew the over-cap
     /// warning; a second send goes through. Any input
@@ -735,7 +697,7 @@ pub struct Session {
     /// The host's layer-2 system prompt and its kind
     /// (C1 composition contract, `context::
     /// compose_layers`): a host that does not speak
-    /// the viewer's NEED protocol — the lightweight
+    /// the viewer's document protocol — the lightweight
     /// CLI — sets this; `None` — the default, and the
     /// editor's permanent state — composes layer 1
     /// with the engine's protocol core, exactly as
@@ -755,7 +717,7 @@ pub struct Session {
     log_req_started: Option<Instant>,
     log_first_event: Option<Instant>,
     /// The active turn saw a request error / hit the
-    /// fetch cap: `turn_end` outcome inputs.
+    /// must-answer cap: `turn_end` outcome inputs.
     log_turn_error: bool,
     log_turn_cap: bool,
     /// The replaceable shell executor (SE1): absent by
@@ -872,7 +834,6 @@ impl Session {
             cur_reasoning: String::new(),
             cur_answer: String::new(),
             turn_capabilities: None,
-            fetch_rounds: 0,
             must_answer: false,
             cap_warned: false,
             store: None,
@@ -1204,10 +1165,9 @@ impl Session {
     /// store-less A6d outcome otherwise. Called
     /// exactly once per request — by `send` for
     /// the first request of a turn, by `dispatch`
-    /// for each NEED/cap redispatch — and the
-    /// value it returns is the value dispatched
-    /// and the value registered with the logger's
-    /// redaction set.
+    /// for each shell redispatch — and the value it
+    /// returns is the value dispatched and the value
+    /// registered with the logger's redaction set.
     fn resolve_request_key(&self, cfg: &AiConfig) -> KeyResolution {
         resolve_key_live(cfg, self.store.as_deref())
     }
@@ -1378,20 +1338,12 @@ impl Session {
             capabilities.shell = false;
         }
         self.turn_capabilities = Some(capabilities);
-        self.fetch_rounds = 0;
         self.must_answer = false;
         self.turn_request_seq = 0;
         self.shell_attempts = 0;
         self.shell_observation_bytes = 0;
         self.dispatch_with(dispatch_key, None);
         SendOutcome::Dispatched
-    }
-
-    /// The active turn's NEED capability, from its
-    /// snapshot (C2): enabled when no turn snapshot
-    /// stands (the legacy default).
-    fn turn_need_enabled(&self) -> bool {
-        self.turn_capabilities.map(|c| c.need).unwrap_or(true)
     }
 
     /// Render one actionable error notice through the shared
@@ -1517,8 +1469,8 @@ impl Session {
                 .unwrap_or(false)
     }
 
-    /// Redispatch within a turn (a NEED fetch round
-    /// or the cap's must-answer retry): resolves the
+    /// Redispatch within a turn (the shell must-answer
+    /// retry or a shell follow-up): resolves the
     /// request's key once, exactly as `send` does for
     /// the first request, registers it with the
     /// logger, and dispatches with that value. A
@@ -1528,8 +1480,8 @@ impl Session {
     /// for `env`/`none` the pre-E4 behavior is
     /// unchanged (a resolution miss dispatches
     /// without a key). Session-internal since A5c:
-    /// `send` and `poll`'s fetch/cap redispatches
-    /// are the only callers of the dispatch pair.
+    /// shell redispatches are the only callers of the
+    /// dispatch pair.
     fn dispatch(&mut self, source: ailog::Feedback) -> Result<(), Refusal> {
         let Some(cfg) = self.config.clone() else {
             return Ok(());
@@ -1600,12 +1552,7 @@ impl Session {
                     base
                 }
             }
-            None => system_content_configured(
-                &cfg,
-                self.turn_need_enabled(),
-                shell_enabled,
-                shell_dialect,
-            ),
+            None => system_content_configured(&cfg, shell_enabled, shell_dialect),
         };
         let mut messages = vec![ChatMessage::system(system)];
         messages.extend(self.history.iter().cloned());
@@ -1625,7 +1572,6 @@ impl Session {
                     logger: log,
                     turn_id: tid,
                     request_id: rid,
-                    need_enabled: self.turn_need_enabled(),
                 })
             }
             _ => None,
@@ -1677,7 +1623,6 @@ impl Session {
         self.cur_reasoning.clear();
         self.cur_answer.clear();
         self.turn_capabilities = None;
-        self.fetch_rounds = 0;
         self.must_answer = false;
         self.cap_warned = false;
         self.turn_request_seq = 0;
@@ -1782,7 +1727,7 @@ impl Session {
                     .as_ref()
                     .and_then(|r| r.usage.as_ref()?.raw.as_ref()),
                 error: None,
-                response: Some((&self.cur_answer, &self.cur_reasoning, None, true)),
+                response: Some((&self.cur_answer, &self.cur_reasoning, true)),
             });
         }
         self.close_turn_cancelled();
@@ -1873,8 +1818,7 @@ impl Session {
             .push(ChatMessage::user(MUST_ANSWER_TEXT.to_string()));
     }
 
-    /// Dispatch the follow-up provider request after a shell attempt;
-    /// mirrors the NEED/cap redispatch error path.
+    /// Dispatch the follow-up provider request after a shell attempt.
     fn redispatch_after_shell(&mut self, id: ExecutionId, outcomes: &mut Vec<Outcome>) -> PollEnd {
         let source = if self.must_answer {
             ailog::Feedback::MustAnswer {
@@ -2532,9 +2476,9 @@ impl Session {
     }
 
     // ---- The drain (A5c) ------------------------------
-    // `poll` and its finish/fetch halves are the
+    // `poll` and its finish halves are the
     // panel's old `poll_ai_events` / `ai_on_event` /
-    // `ai_finish_done` / `ai_do_fetch` with the state
+    // `ai_finish_done` with the state
     // references re-homed: every decision is made
     // here, and only presentation effects cross back
     // to the host, as `Outcome`s.
@@ -2542,10 +2486,9 @@ impl Session {
     /// Drain the in-flight request once (non-blocking):
     /// consume every event the worker has delivered so
     /// far, run the finish logic on a completion —
-    /// including a NEED fetch against `doc` and the
-    /// cap-exhaustion redispatch, both performed inside
-    /// this call — and return the presentation outcomes
-    /// in the order they occurred. One call resolves at
+    /// including the shell cap-exhaustion redispatch,
+    /// performed inside this call — and return the
+    /// presentation outcomes in the order they occurred. One call resolves at
     /// most one request: a redispatched follow-up's
     /// events are drained by the next call, exactly as
     /// the host's old drain returned after dispatching.
@@ -2553,7 +2496,7 @@ impl Session {
     /// The host drives the cadence (it calls `poll`
     /// from its event loop); the session has no loop,
     /// timer or thread of its own.
-    pub fn poll(&mut self, doc: &dyn HostDocument) -> Vec<Outcome> {
+    pub fn poll(&mut self) -> Vec<Outcome> {
         self.execution_transition = None;
         let mut outcomes = Vec::new();
         // SE2a.3-C1 progress forwarding: pull the latest snapshot
@@ -2611,7 +2554,7 @@ impl Session {
                 }
                 Ok(AiEvent::Done { usage }) => {
                     self.end_request(RequestEndKind::Done, usage.clone());
-                    end = self.finish_done(usage, doc, &mut outcomes);
+                    end = self.finish_done(usage, &mut outcomes);
                     break;
                 }
                 Ok(AiEvent::Completed(_)) => {
@@ -2665,7 +2608,7 @@ impl Session {
     /// Close out the active log turn (a request flow
     /// reached its end): the outcome is the turn's
     /// error when one was seen, else `cap_stopped`
-    /// when the fetch cap forced the final answer,
+    /// when the SHELL cap forced the final answer,
     /// else `answered`.
     fn finish_turn_log(&mut self) {
         self.active_turn = None;
@@ -2685,16 +2628,14 @@ impl Session {
     }
 
     /// A completed reply: record it in history and run
-    /// the NEED check — a reply containing a NEED line
-    /// is a fetch request, not a final answer (unless
-    /// the model has been told to answer with what it
-    /// has). The reply's text is the answer accumulator
-    /// (taken, so the next request starts clean); the
-    /// usage travels with the completion outcome.
+    /// the textual SHELL arbitration (unless the model
+    /// has been told to answer with what it has). The
+    /// reply's text is the answer accumulator (taken,
+    /// so the next request starts clean); the usage
+    /// travels with the completion outcome.
     fn finish_done(
         &mut self,
         usage: Option<Usage>,
-        doc: &dyn HostDocument,
         outcomes: &mut Vec<Outcome>,
     ) -> PollEnd {
         let text = std::mem::take(&mut self.cur_answer);
@@ -2713,54 +2654,10 @@ impl Session {
         self.history.push(ChatMessage::assistant(text.clone()));
         // SE1 arbitration (A4, fail-closed): when shell is enabled
         // and any SHELL delimiter is present, the reply is a SHELL
-        // attempt — parse strictly or count malformed — and never
-        // falls through to NEED parsing. With shell disabled the
-        // path is untouched, so NEED behaviour stays byte-for-byte
-        // existing and SHELL-shaped text is ordinary final text.
+        // attempt — parse strictly or count malformed. With shell
+        // disabled SHELL-shaped text is ordinary final text.
         if self.turn_shell_enabled() && !self.must_answer && exec::contains_shell_markers(&text) {
             return self.finish_shell_request(usage, &text, outcomes);
-        }
-        // C2 enforcement: the NEED interpretation runs
-        // only under the turn's enabled capability.
-        // Disabled, the reply — NEED-shaped or not —
-        // is ordinary response text: no retrieval, no
-        // redispatch, no fetch-budget consumption, no
-        // discarded/retained disposition; it falls
-        // through to the Final completion below with
-        // its exact text standing in history.
-        if self.turn_need_enabled() && !self.must_answer {
-            if let Some(need) = parse_need(&text) {
-                if self.fetch_rounds < MAX_FETCH_ROUNDS {
-                    // The reply was a request, not an
-                    // answer: its entry is discarded and
-                    // the fetch runs (see `do_fetch`).
-                    let raw = text
-                        .lines()
-                        .find(|l| l.trim_start().starts_with("NEED:"))
-                        .map(str::trim);
-                    outcomes.push(Outcome::AnswerCompleted {
-                        usage,
-                        disposition: AnswerDisposition::DiscardedNeed,
-                    });
-                    return self.do_fetch(need, raw, doc, outcomes);
-                }
-                self.must_answer = true;
-                self.log_turn_cap = true;
-                self.history
-                    .push(ChatMessage::user(MUST_ANSWER_TEXT.to_string()));
-                outcomes.push(Outcome::AnswerCompleted {
-                    usage,
-                    disposition: AnswerDisposition::RetainedNeed,
-                });
-                return match self.dispatch(ailog::Feedback::MustAnswer { execution_id: None }) {
-                    Ok(()) => PollEnd::Redispatched,
-                    Err(r) => {
-                        self.log_turn_error = true;
-                        outcomes.push(Outcome::Notice(self.error_notice(&mid_turn_refusal_text(r))));
-                        PollEnd::Finished
-                    }
-                };
-            }
         }
         self.must_answer = false;
         outcomes.push(Outcome::AnswerCompleted {
@@ -2768,64 +2665,6 @@ impl Session {
             disposition: AnswerDisposition::Final,
         });
         PollEnd::Finished
-    }
-
-    /// Run one NEED fetch against the host's document
-    /// and dispatch the follow-up request with the
-    /// chunk in history.
-    fn do_fetch(
-        &mut self,
-        need: Need,
-        raw_line: Option<&str>,
-        doc: &dyn HostDocument,
-        outcomes: &mut Vec<Outcome>,
-    ) -> PollEnd {
-        self.fetch_rounds += 1;
-        let fetch_started = Instant::now();
-        let fetched = fetch(doc, &need);
-        // The retrieval is a research-log event: the
-        // request that triggered it is the request
-        // just finished (the current per-turn count).
-        // Counted only when a logger and an open turn
-        // exist — otherwise nothing is recorded, as
-        // before.
-        if let (Some(log), Some(tid)) = (self.log.clone(), self.log_turn) {
-            let range;
-            let (kind, argument) = match &need {
-                Need::Lines(a, b) => {
-                    range = format!("{a}-{b}");
-                    ("lines", range.as_str())
-                }
-                Need::Section(p) => ("section", p.as_str()),
-                Need::Find(t) => ("find", t.as_str()),
-            };
-            log.retrieval(
-                tid,
-                self.fetch_rounds as u64,
-                self.turn_request_seq,
-                kind,
-                argument,
-                raw_line,
-                &fetched.content,
-                fetched.line_count,
-                fetch_started.elapsed().as_millis() as u64,
-            );
-        }
-        outcomes.push(Outcome::Fetched {
-            label: fetched.label,
-            line_count: fetched.line_count,
-        });
-        self.history.push(ChatMessage::user(fetched.content));
-        match self.dispatch(ailog::Feedback::Fetched {
-            retrieval_id: self.fetch_rounds as u64,
-        }) {
-            Ok(()) => PollEnd::Redispatched,
-            Err(r) => {
-                self.log_turn_error = true;
-                outcomes.push(Outcome::Notice(self.error_notice(&mid_turn_refusal_text(r))));
-                PollEnd::Finished
-            }
-        }
     }
 
     // ---- Test seam ----------------------------------
@@ -2911,15 +2750,14 @@ mod sink_tests {
     fn non_final_completions_drop_the_pending_text() {
         for disposition in [
             AnswerDisposition::Empty,
-            AnswerDisposition::DiscardedNeed,
-            AnswerDisposition::RetainedNeed,
+            AnswerDisposition::DiscardedShell,
         ] {
             let mut sink = AnswerSink::new();
-            sink.apply(&Outcome::AnswerDelta("need: lines 1-2".to_string()));
+            sink.apply(&Outcome::AnswerDelta("shell request".to_string()));
             sink.apply(&completed(disposition));
             assert_eq!(sink.committed(), None, "{disposition:?} commits nothing");
             assert_eq!(sink.pending(), "", "{disposition:?} clears the buffer");
-            // The turn continues (a fetch or the cap
+            // The turn continues (a shell or cap
             // redispatch): fresh deltas accumulate and a
             // later Final commits only those.
             sink.apply(&Outcome::AnswerDelta("answer".to_string()));
@@ -2932,10 +2770,6 @@ mod sink_tests {
     fn notices_collect_in_order_and_other_outcomes_change_nothing() {
         let mut sink = AnswerSink::new();
         sink.apply(&Outcome::Notice("first".to_string()));
-        sink.apply(&Outcome::Fetched {
-            label: "lines 1–2".to_string(),
-            line_count: 2,
-        });
         sink.apply(&Outcome::Disconnected);
         sink.apply(&Outcome::Notice("second".to_string()));
         sink.apply(&Outcome::TurnEnded);
@@ -2951,19 +2785,6 @@ mod notice_tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
 
-    struct Empty;
-    impl HostDocument for Empty {
-        fn source_lines(&self) -> &[String] {
-            &[]
-        }
-        fn section_entries(&self) -> Vec<crate::retrieval::SectionEntry> {
-            vec![]
-        }
-        fn find_match_lines(&self, _: &str) -> Vec<usize> {
-            vec![]
-        }
-    }
-
     #[test]
     fn provider_error_notices_are_redacted_bounded_and_actionable() {
         let mut session = Session::new();
@@ -2976,7 +2797,7 @@ mod notice_tests {
         .unwrap();
         drop(tx);
         session.install_request(rx, Arc::new(AtomicBool::new(false)));
-        let outcomes = session.poll(&Empty);
+        let outcomes = session.poll();
         let notice = outcomes
             .iter()
             .find_map(|outcome| match outcome {
@@ -3000,7 +2821,7 @@ mod notice_tests {
         tx.send(AiEvent::Done { usage: None }).unwrap();
         drop(tx);
         session.install_request(rx, Arc::new(AtomicBool::new(false)));
-        let outcomes = session.poll(&Empty);
+        let outcomes = session.poll();
         assert!(outcomes.iter().any(|outcome| matches!(
             outcome,
             Outcome::AnswerCompleted {

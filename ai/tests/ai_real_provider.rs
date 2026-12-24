@@ -132,7 +132,6 @@
 //! exercised on every run.
 
 use gev_ai::client::{AiProviders, ChatMessage, CredentialEnvelope};
-use gev_ai::retrieval::{HostDocument, SectionEntry};
 use gev_ai::session::{Outcome, SendOutcome, Session};
 use gev_ai::gevcard::{
     installed_store, setup_store_credential, FileCredentialStore, PlaintextConsent,
@@ -214,22 +213,6 @@ impl Drop for TempDir {
     }
 }
 
-struct EmptyDoc;
-
-impl HostDocument for EmptyDoc {
-    fn source_lines(&self) -> &[String] {
-        &[]
-    }
-
-    fn section_entries(&self) -> Vec<SectionEntry> {
-        Vec::new()
-    }
-
-    fn find_match_lines(&self, _term: &str) -> Vec<usize> {
-        Vec::new()
-    }
-}
-
 fn pending(session: &Session, cfg: &gev_ai::client::AiConfig, question: &str) -> Vec<ChatMessage> {
     let mut messages = vec![ChatMessage::system(gev_ai::context::system_content(cfg))];
     messages.extend(session.history().iter().cloned());
@@ -238,11 +221,10 @@ fn pending(session: &Session, cfg: &gev_ai::client::AiConfig, question: &str) ->
 }
 
 fn drive(session: &mut Session) -> Vec<Outcome> {
-    let doc = EmptyDoc;
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut out = Vec::new();
     loop {
-        out.extend(session.poll(&doc));
+        out.extend(session.poll());
         if out.iter().any(|o| matches!(o, Outcome::TurnEnded)) {
             return out;
         }

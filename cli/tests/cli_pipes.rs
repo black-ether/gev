@@ -1,8 +1,8 @@
 //! A8f — binary-level tests for pipes and document
 //! context in the lightweight `gev`: stdin as the
 //! question, stdin as document context, `--file`
-//! document context with structural retrieval via
-//! the rrg companion (the A8F contract), and the
+//! document context with the rrg outline companion
+//! (the A8F contract), and the
 //! invocation-local `--provider`/`--model`
 //! overrides. The real binary (or a layout copy of
 //! it, where a companion must be planted beside
@@ -114,8 +114,7 @@ fn serve_connection(
 }
 
 /// A stub that answers each request with the next
-/// scripted reply (the last one repeats): a NEED
-/// round is scripted by putting the NEED line
+/// scripted reply (the last one repeats).
 /// first and the final answer second.
 fn start_scripted_stub(replies: &[&str]) -> Stub {
     start_scripted_stub_with(replies, |_, stream, response| {
@@ -421,7 +420,7 @@ const REPLY: &str = "Alpha answers from the CLI.";
 /// Fixtures that deliberately speak a STALE version
 /// (3, 5) keep their literals — they pin the refusal
 /// of old protocols, not the current one.
-const PROTOCOL_VERSION: u64 = 8;
+const PROTOCOL_VERSION: u64 = 9;
 
 /// A home whose one Stored provider points at the
 /// stub, credential stored under the file backend.
@@ -855,7 +854,7 @@ fn piped_text_with_an_argument_is_document_context() {
 
 #[test]
 fn a_document_ask_writes_no_log_files_without_the_log_flag() {
-    // The built-in NEED-only profile stays off even with a destination.
+    // The built-in default profile stays off even with a destination.
     let stub = start_scripted_stub(&[REPLY]);
     let home = stored_home("pipenolog", &stub);
     let logs = home.root.join("logs");
@@ -874,7 +873,7 @@ fn a_document_ask_writes_no_log_files_without_the_log_flag() {
 fn effective_shell_records_file_and_piped_asks() {
     let stub = start_scripted_stub(&[REPLY, REPLY]);
     let home = stored_home("document-recording", &stub);
-    write_profile(&home, "quiet", "provider = \"Cli Alpha\"\n[capabilities]\nneed = false\nshell = true\n");
+    write_profile(&home, "quiet", "provider = \"Cli Alpha\"\n[capabilities]\nshell = true\n");
     let logs = home.root.join("logs");
     let file = home.root.join("chart.txt");
     std::fs::write(&file, "document from file").unwrap();
@@ -898,16 +897,15 @@ fn effective_shell_records_file_and_piped_asks() {
 // ---- --file and the rrg contract -----------------
 
 #[test]
-fn file_context_serves_outline_and_need_from_the_snapshot() {
+fn file_context_serves_outline_from_the_snapshot() {
     // The same-bytes pin (contract C4, Jojo's bar
     // 2): the fake rrg rewrites the LIVE file with
     // different content BEFORE reading whatever it
     // was handed. If gev handed rrg the live path,
     // the outline would describe the mutated bytes;
     // gev hands it the snapshot temp file, so the
-    // outline — and the NEED fetch after it — serve
-    // the captured bytes.
-    let stub = start_scripted_stub(&["NEED: section fn alpha() {", "Alpha serves from the snapshot."]);
+    // outline serves the captured bytes.
+    let stub = start_scripted_stub(&[REPLY]);
     let home = stored_home("snap", &stub);
     let layout = Layout::new("snap");
     layout.plant_rrg_sibling();
@@ -927,7 +925,7 @@ fn file_context_serves_outline_and_need_from_the_snapshot() {
         b"",
     );
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-    assert_eq!(stdout(&output), "Alpha serves from the snapshot.\n");
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
     // The fake really did mutate the live file.
     assert_eq!(std::fs::read_to_string(&doc).unwrap(), OMEGA_DOC);
     // rrg was invoked per the contract: argv
@@ -947,7 +945,7 @@ fn file_context_serves_outline_and_need_from_the_snapshot() {
         "the snapshot temp file is cleaned up after the invocation"
     );
     let bodies = stub.bodies();
-    assert_eq!(bodies.len(), 2, "the NEED round made a second request");
+    assert_eq!(bodies.len(), 1);
     // First request, default View policy: the
     // top-level header of the ORIGINAL outline, no
     // mutated title, and NO section body (bar 1:
@@ -959,16 +957,6 @@ fn file_context_serves_outline_and_need_from_the_snapshot() {
         "the View policy attaches no source: {}",
         bodies[0]
     );
-    // Second request: the NEED fetch, served from
-    // the snapshot — original body, framed as a
-    // fetch, no mutated text.
-    assert!(
-        bodies[1].contains("[gev fetched: section"),
-        "the fetch framing: {}",
-        bodies[1]
-    );
-    assert!(bodies[1].contains("alpha_body_marker"), "the snapshot body was served: {}", bodies[1]);
-    assert!(!bodies[1].contains("omega"), "the mutated file never leaked into the turn");
     assert_eq!(home.config_bytes(), before, "asking changed no persisted state");
     assert_eq!(stub.dropped(), 0);
 }
@@ -1397,8 +1385,7 @@ fn logged_events(root: &Path) -> Vec<Vec<serde_json::Value>> {
 
 #[test]
 fn daemon_reuses_gev_with_identical_snapshot_requests_and_logs() {
-    let need = "NEED: section fn alpha() {";
-    let stub = start_scripted_stub(&[need, REPLY, need, REPLY, REPLY]);
+    let stub = start_scripted_stub(&[REPLY, REPLY, REPLY]);
     let home = daemon_fixture("daemon-equivalence", &stub, "auth = \"none\"");
     let layout = Layout::new("daemon-equivalence");
     layout.plant_rrg_sibling();
@@ -1424,9 +1411,11 @@ fn daemon_reuses_gev_with_identical_snapshot_requests_and_logs() {
     assert_eq!(bare.status.code(), Some(0), "{}", stderr(&bare));
     assert!(daemon.0.try_wait().unwrap().is_none());
     let bodies = stub.bodies();
-    assert_eq!(&bodies[0..2], &bodies[2..4]);
-    assert!(bodies[3].contains("alpha_body_marker") && !bodies[3].contains("omega"));
-    assert!(!bodies[4].contains("alpha_body_marker") && !bodies[4].contains("explain alpha"));
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies[0], bodies[1]);
+    assert!(bodies[0].contains("1-6  fn alpha() {"));
+    assert!(!bodies[0].contains("alpha_body_marker") && !bodies[0].contains("omega"));
+    assert!(!bodies[2].contains("alpha_body_marker") && !bodies[2].contains("explain alpha"));
     assert_eq!(stub.dropped(), 0);
     assert_eq!(home.config_bytes(), before);
 
@@ -1765,7 +1754,7 @@ fn daemon_events_and_log_share_one_session_identity() {
         "question": "what does this do?",
         "ranges": [],
         "breadcrumb": "",
-        "document": {"lines": ["fn alpha() {", "}"], "sections": []},
+        "document": {"lines": ["fn alpha() {", "}"]},
         "assembly": null,
         "logging": {"Directory": {"path": log_dir, "label": "identity-logs"}},
         "session": null,
@@ -1995,21 +1984,18 @@ fn c1_daemon_session_binds_its_profile() {
     assert_eq!(stub.dropped(), 0);
 }
 
-/// C2: the NEED capability contract is the same in
-/// embedded CLI, daemon CLI and a daemon-retained
-/// session. Under a `need = false` profile, a NEED
-/// reply is the final answer (printed verbatim) with
-/// exactly one provider request in each mode; a
-/// malformed capability refuses before any dispatch;
-/// and a retained session adopts a between-turn
-/// capability edit under its bound profile (the
-/// reply then fetches and redispatches to the final
-/// answer).
+/// Retired need profile-key handling and malformed capability refusal
+/// are the same in embedded CLI, daemon CLI and a daemon-retained
+/// session. A legacy `need = false` key loads and is ignored, so the
+/// NEED-shaped reply is the final answer verbatim with exactly one
+/// provider request in every mode; a malformed capability refuses
+/// before any dispatch; and editing the retired key between turns
+/// changes nothing for a retained session.
 #[test]
-fn c2_need_capability_across_embedded_daemon_and_retained_session() {
+fn retired_need_profile_key_is_ignored_across_embedded_daemon_and_retained_session() {
     let need = "NEED: lines 1-2";
-    let stub = start_scripted_stub(&[need, need, need, need, REPLY]);
-    let home = daemon_fixture("c2-need-capability", &stub, "auth = \"none\"");
+    let stub = start_scripted_stub(&[need, need, need, need]);
+    let home = daemon_fixture("retired-need-profile", &stub, "auth = \"none\"");
     write_profile(
         &home,
         "quiet",
@@ -2021,7 +2007,7 @@ fn c2_need_capability_across_embedded_daemon_and_retained_session() {
         "provider = \"Fixture\"\n\n[capabilities]\nbogus = true\n",
     );
 
-    // Embedded: the NEED reply is the answer.
+    // Embedded: the retired key is ignored and the reply is the answer.
     let embedded = home.run(&["--profile", "quiet", "a question"]);
     assert_eq!(embedded.status.code(), Some(0), "{}", stderr(&embedded));
     assert_eq!(stdout(&embedded), format!("{need}\n"));
@@ -2046,8 +2032,7 @@ fn c2_need_capability_across_embedded_daemon_and_retained_session() {
     assert_eq!(stdout(&remote), format!("{need}\n"));
     assert_eq!(stub.bodies().len(), 2, "daemon: exactly one request");
 
-    // Retained session created under the disabled
-    // profile: NEED text is its first turn's answer.
+    // Retained session created under the legacy profile.
     let created = home.run(&["--session", "new", "--profile", "quiet", "first question"]);
     assert_eq!(created.status.code(), Some(0), "{}", stderr(&created));
     assert_eq!(stdout(&created), format!("{need}\n"));
@@ -2059,31 +2044,24 @@ fn c2_need_capability_across_embedded_daemon_and_retained_session() {
         .to_string();
     assert_eq!(stub.bodies().len(), 3);
 
-    // The profile is edited between turns: the
-    // retained session adopts NEED enabled at the
-    // next turn boundary — the NEED reply now
-    // fetches and redispatches to the final answer.
+    // Editing the retired key between turns changes nothing: no
+    // freshness refusal and no redispatch.
     write_profile(&home, "quiet", "provider = \"Fixture\"\n\n[capabilities]\nneed = true\n");
     let resumed = home.run(&["--session", &id, "second question"]);
     assert_eq!(resumed.status.code(), Some(0), "{}", stderr(&resumed));
-    assert_eq!(stdout(&resumed), format!("{REPLY}\n"));
-    assert_eq!(stub.bodies().len(), 5, "the resumed turn fetched and redispatched");
+    assert_eq!(stdout(&resumed), format!("{need}\n"));
+    assert_eq!(stub.bodies().len(), 4, "one request per turn, no redispatch");
     assert_eq!(stub.dropped(), 0);
 }
 
-/// C2 §5: a DETACHED turn (the PG5 detached path,
-/// not a retained session) under a `need = false`
-/// profile. The turn is dispatched detached, its
-/// client is killed mid-turn, and the provider's
-/// NEED-shaped reply becomes the turn's final
-/// answer: a later attach collects it verbatim, and
-/// the provider saw exactly one request — a NEED
-/// execution would have fetched and redispatched
-/// (a second request), so one request also proves
-/// zero retrievals.
+/// A DETACHED turn (the PG5 detached path, not a retained session):
+/// the turn is dispatched detached, its client is killed mid-turn, and
+/// the provider's NEED-shaped reply becomes the turn's final answer: a
+/// later attach collects it verbatim, and the provider saw exactly one
+/// request (no fetch redispatch).
 #[cfg(unix)]
 #[test]
-fn c2_detached_turn_with_need_disabled_collects_the_final_answer() {
+fn detached_turn_collects_the_need_shaped_final_answer() {
     let need = "NEED: lines 1-2";
     let release = Arc::new(AtomicBool::new(false));
     let stall = release.clone();
@@ -2097,16 +2075,11 @@ fn c2_detached_turn_with_need_disabled_collects_the_final_answer() {
         }
         stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
     });
-    let home = daemon_fixture("c2-detached-need-disabled", &stub, "auth = \"none\"");
-    write_profile(
-        &home,
-        "quiet",
-        "provider = \"Fixture\"\n\n[capabilities]\nneed = false\n",
-    );
+    let home = daemon_fixture("detached-need-final", &stub, "auth = \"none\"");
     let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
     let mut client = home
         .base_command(Path::new(env!("CARGO_BIN_EXE_gev")))
-        .args(["--detach", "--profile", "quiet", "detached question"])
+        .args(["--detach", "detached question"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2155,17 +2128,14 @@ fn c2_detached_turn_with_need_disabled_collects_the_final_answer() {
         assert!(std::time::Instant::now() < deadline, "the slot frees at completion");
         std::thread::sleep(Duration::from_millis(50));
     }
-    // Attach collects the final answer: the NEED
-    // text itself, verbatim — under NEED enabled it
-    // would have been discarded for a fetched
-    // redispatch's answer instead.
+    // Attach collects the final answer verbatim.
     let attached = home.run(&["--attach", &turn_id]);
     assert_eq!(attached.status.code(), Some(0), "{}", stderr(&attached));
     assert_eq!(stdout(&attached), format!("{need}\n"));
     assert_eq!(
         stub.bodies().len(),
         1,
-        "exactly one provider request: no NEED fetch, no redispatch"
+        "exactly one provider request: no fetch redispatch"
     );
     assert_eq!(stub.dropped(), 0);
 }
@@ -2747,7 +2717,7 @@ fn daemon_attach_replays_events_after_the_named_sequence() {
             "question": "replay question",
             "ranges": [],
             "breadcrumb": "",
-            "document": {"lines": [], "sections": []},
+            "document": {"lines": []},
             "assembly": null,
             "logging": "Off",
             "session": null,
@@ -2882,7 +2852,7 @@ fn daemon_attach_refuses_while_a_consumer_is_attached() {
             "question": "refusal question",
             "ranges": [],
             "breadcrumb": "",
-            "document": {"lines": [], "sections": []},
+            "document": {"lines": []},
             "assembly": null,
             "logging": "Off",
             "session": null,
@@ -3183,7 +3153,7 @@ fn daemon_precommit_refusal_burns_its_turn_identity() {
             "question": "second question",
             "ranges": [],
             "breadcrumb": "",
-            "document": {"lines": [], "sections": []},
+            "document": {"lines": []},
             "assembly": null,
             "logging": "Off",
             "session": {"create": false, "id": session_id},
@@ -3668,7 +3638,7 @@ fn daemon_refuses_a_version_3_request_frame_cleanly() {
             "question": "explain alpha",
             "ranges": [],
             "breadcrumb": "",
-            "document": {"lines": [], "sections": []},
+            "document": {"lines": []},
             "assembly": null,
             "logging": "Off",
         }),
@@ -3754,7 +3724,7 @@ fn daemon_executes_the_request_system_prompt() {
             "question": "ordinary question",
             "ranges": [],
             "breadcrumb": "",
-            "document": {"lines": [], "sections": []},
+            "document": {"lines": []},
             "assembly": null,
             "logging": "Off",
             "session": null,
@@ -3773,34 +3743,6 @@ fn daemon_executes_the_request_system_prompt() {
         "the host prompt reached the provider request: {}",
         bodies[0]
     );
-    assert_eq!(stub.dropped(), 0);
-}
-
-#[test]
-fn daemon_preserves_find_matching_and_the_need_cap() {
-    let find = "NEED: find needle";
-    let line = "NEED: lines 1-1";
-    let scripted = [find, line, line, line, line, REPLY];
-    let replies = scripted.into_iter().chain(scripted).collect::<Vec<_>>();
-    let stub = start_scripted_stub(&replies);
-    let home = daemon_fixture("daemon-need-cap", &stub, "auth = \"none\"");
-    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
-    let input = b"needle needle\nNEEDLE\nlast row\n";
-    for args in [
-        ["question"].as_slice(),
-        ["--backend", "daemon", "question"].as_slice(),
-    ] {
-        let output = home.run_stdin(args, input, &[]);
-        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-        assert_eq!(stdout(&output), format!("{REPLY}\n"));
-    }
-    let bodies = stub.bodies();
-    assert_eq!(bodies.len(), 12);
-    assert_eq!(&bodies[..6], &bodies[6..]);
-    let second: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
-    let fetched = second["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
-    assert_eq!(fetched.lines().skip(1).collect::<Vec<_>>(), ["1: needle needle"]);
-    assert!(bodies[5].contains("You have used all your fetches"));
     assert_eq!(stub.dropped(), 0);
 }
 
@@ -4112,7 +4054,7 @@ fn daemon_in_band_cancel_orders_finished_released_eof() {
             "question": "what is this?",
             "ranges": [],
             "breadcrumb": "",
-            "document": {"lines": [], "sections": []},
+            "document": {"lines": []},
             "assembly": null,
             "logging": {"Directory": {"path": log_dir, "label": "cancel-order-logs"}},
             "session": null,

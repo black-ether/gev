@@ -765,9 +765,9 @@ impl Model {
     /// Two residual windows are accepted and named
     /// (docs/archive/checkpoints/A8D-RECOVERY.md): a change landing between this
     /// check and the request reaching the wire, and
-    /// a change landing mid-turn (NEED rounds reuse
-    /// the turn-start-verified config; the next turn
-    /// catches it).
+    /// a change landing mid-turn (shell redispatches
+    /// reuse the turn-start-verified config; the next
+    /// turn catches it).
     ///
     /// Returns true when the send may proceed.
     pub(super) fn ai_freshness_gate(&mut self) -> bool {
@@ -1030,11 +1030,9 @@ impl Model {
                         installed.provider_name
                     ),
                     ai::FreshnessChange::CapabilitiesChanged => format!(
-                        "the capabilities for profile \"{}\" changed from need {}, shell {} to need {}, shell {}",
+                        "the capabilities for profile \"{}\" changed from shell {} to shell {}",
                         installed.profile_name,
-                        installed.capabilities.need,
                         installed.capabilities.shell,
-                        fresh_cfg.capabilities.need,
                         fresh_cfg.capabilities.shell
                     ),
                     _ => unreachable!("only security changes reach this diagnostic"),
@@ -1163,11 +1161,9 @@ impl Model {
                 installed.provider_name, installed.model, fresh_cfg.model
             ),
             ai::FreshnessChange::CapabilitiesChanged => format!(
-                "the capabilities for profile \"{}\" changed from need {}, shell {} to need {}, shell {}",
+                "the capabilities for profile \"{}\" changed from shell {} to shell {}",
                 installed.profile_name,
-                installed.capabilities.need,
                 installed.capabilities.shell,
-                fresh_cfg.capabilities.need,
                 fresh_cfg.capabilities.shell
             ),
         };

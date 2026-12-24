@@ -280,12 +280,12 @@ mod tests {
                 RequestEndKind::Error => {
                     facts.record_timing(43, Some(11));
                     tx.send(AiEvent::Error("failure".into())).unwrap();
-                    session.poll(&Empty);
+                    session.poll();
                 }
                 RequestEndKind::Disconnected => {
                     drop(tx);
                     assert!(matches!(
-                        session.poll(&Empty).as_slice(),
+                        session.poll().as_slice(),
                         [Outcome::Disconnected, Outcome::TurnEnded]
                     ));
                 }
@@ -316,16 +316,4 @@ mod tests {
         }
     }
 
-    struct Empty;
-    impl HostDocument for Empty {
-        fn source_lines(&self) -> &[String] {
-            &[]
-        }
-        fn section_entries(&self) -> Vec<crate::retrieval::SectionEntry> {
-            vec![]
-        }
-        fn find_match_lines(&self, _: &str) -> Vec<usize> {
-            vec![]
-        }
-    }
 }

@@ -12,7 +12,6 @@ use gev_ai::exec::{
     OutputExcerpt, OutputLimits, OutputSnapshot, PreparedExecRequest, RedactionConfig,
     ResolvedShell, ShellExecutor, MAX_SHELL_COMMAND_BYTES,
 };
-use gev_ai::retrieval::{HostDocument, SectionEntry};
 use gev_ai::session::{
     AnswerDisposition, ExecResultSummary, LoggerAttachRefusal, Outcome, Refusal, SendOutcome,
     Session,
@@ -201,9 +200,9 @@ fn load_stub_config(dir: &TempDir, base_url: &str) -> AiConfig {
     cfg
 }
 
-fn config(dir: &TempDir, base_url: &str, need: bool, shell: bool) -> AiConfig {
+fn config(dir: &TempDir, base_url: &str, shell: bool) -> AiConfig {
     let mut cfg = load_stub_config(dir, base_url);
-    cfg.capabilities = Capabilities { need, shell };
+    cfg.capabilities = Capabilities { shell };
     cfg
 }
 
@@ -308,13 +307,12 @@ fn shell_json(command: &str, cwd: Option<&str>, timeout_s: Option<u64>) -> Strin
 
 fn drive_until(
     session: &mut Session,
-    doc: &dyn HostDocument,
     mut stop: impl FnMut(&[Outcome]) -> bool,
 ) -> Vec<Outcome> {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut out = Vec::new();
     loop {
-        out.extend(session.poll(doc));
+        out.extend(session.poll());
         if stop(&out) {
             return out;
         }
@@ -326,21 +324,20 @@ fn drive_until(
     }
 }
 
-fn wait_turn_end(session: &mut Session, doc: &dyn HostDocument) -> Vec<Outcome> {
-    drive_until(session, doc, |o| {
+fn wait_turn_end(session: &mut Session) -> Vec<Outcome> {
+    drive_until(session, |o| {
         o.iter().any(|o| matches!(o, Outcome::TurnEnded))
     })
 }
 
 fn wait_dispatch(
     session: &mut Session,
-    doc: &dyn HostDocument,
 ) -> (
     Vec<Outcome>,
     ExecutionId,
     gev_ai::session::DispatchDescription,
 ) {
-    let outcomes = drive_until(session, doc, |batch| {
+    let outcomes = drive_until(session, |batch| {
         batch.iter().any(|o| {
             matches!(
                 o,
@@ -411,65 +408,6 @@ fn wait_until(what: &str, timeout: Duration, mut cond: impl FnMut() -> bool) {
     }
 }
 
-// ---- Documents for NEED-arbitration tests ----
-
-struct FixtureDoc {
-    lines: Vec<String>,
-    sections: Vec<SectionEntry>,
-}
-
-fn fixture_doc() -> FixtureDoc {
-    FixtureDoc {
-        lines: ["fn alpha() {", "}", "fn beta() {", "}"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
-        sections: vec![
-            SectionEntry {
-                path: "alpha".to_string(),
-                start_line: 1,
-                end_line: 2,
-            },
-            SectionEntry {
-                path: "beta".to_string(),
-                start_line: 3,
-                end_line: 4,
-            },
-        ],
-    }
-}
-
-impl HostDocument for FixtureDoc {
-    fn source_lines(&self) -> &[String] {
-        &self.lines
-    }
-    fn section_entries(&self) -> Vec<SectionEntry> {
-        self.sections.clone()
-    }
-    fn find_match_lines(&self, term: &str) -> Vec<usize> {
-        let mut out = Vec::new();
-        for (i, line) in self.lines.iter().enumerate() {
-            for _ in 0..line.matches(term).count() {
-                out.push(i);
-            }
-        }
-        out
-    }
-}
-
-struct EmptyDoc;
-impl HostDocument for EmptyDoc {
-    fn source_lines(&self) -> &[String] {
-        &[]
-    }
-    fn section_entries(&self) -> Vec<SectionEntry> {
-        Vec::new()
-    }
-    fn find_match_lines(&self, _term: &str) -> Vec<usize> {
-        Vec::new()
-    }
-}
-
 fn observations(session: &Session) -> Vec<&str> {
     session
         .history()
@@ -486,7 +424,7 @@ fn se1_disabled_shell_reply_is_final_text_and_prompt_unchanged() {
     let tmp = TempDir::new("disabled");
     let request_text = shell_json("echo should-not-run", None, None);
     let stub = start_stub(vec![reply_one(&request_text)]);
-    let cfg = config(&tmp, &stub.base_url, true, false);
+    let cfg = config(&tmp, &stub.base_url, false);
     let logger = make_logger(&tmp);
     let mock = Arc::new(MockExecutor::new());
     mock.script_outcome(ExecOutcome::Exited(0));
@@ -496,9 +434,8 @@ fn se1_disabled_shell_reply_is_final_text_and_prompt_unchanged() {
         Some(logger.clone()),
         Some(mock.clone()),
     );
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "run it"), SendOutcome::Dispatched);
-    let outcomes = wait_turn_end(&mut session, &doc);
+    let outcomes = wait_turn_end(&mut session);
     assert!(
         outcomes
             .iter()
@@ -540,8 +477,8 @@ fn se1_f_capability_snapshot_survives_profile_edit_and_next_turn_uses_fresh_conf
         reply_one("done"),
         reply_one(&request_text),
     ]);
-    let enabled = config(&tmp, &stub.base_url, false, true);
-    let disabled = config(&tmp, &stub.base_url, false, false);
+    let enabled = config(&tmp, &stub.base_url, true);
+    let disabled = config(&tmp, &stub.base_url, false);
     let mock = Arc::new(MockExecutor::new());
     mock.script_outcome(ExecOutcome::Exited(0));
     let mut session = shell_session(
@@ -550,11 +487,10 @@ fn se1_f_capability_snapshot_survives_profile_edit_and_next_turn_uses_fresh_conf
         None,
         Some(mock.clone()),
     );
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &enabled, "first"), SendOutcome::Dispatched);
     session.set_config(disabled.clone());
-    wait_dispatch(&mut session, &doc);
-    let outcomes = wait_turn_end(&mut session, &doc);
+    wait_dispatch(&mut session);
+    let outcomes = wait_turn_end(&mut session);
     assert_eq!(mock.calls(), 1, "admitted shell snapshot survives");
     assert!(outcomes.iter().any(|o| matches!(
         o,
@@ -568,7 +504,7 @@ fn se1_f_capability_snapshot_survives_profile_edit_and_next_turn_uses_fresh_conf
     // the SHELL-shaped reply is ordinary final text, with no execution.
     assert_eq!(send(&mut session, &disabled, "second"), SendOutcome::Dispatched);
     session.set_config(enabled.clone());
-    let outcomes = wait_turn_end(&mut session, &doc);
+    let outcomes = wait_turn_end(&mut session);
     assert_eq!(mock.calls(), 1, "subsequent turn does not execute under disabled shell");
     assert!(!outcomes
         .iter()
@@ -599,7 +535,7 @@ fn se1_logger_absence_changes_nothing_about_result_delivery() {
         reply_one(&shell_json("echo hi", None, None)),
         reply_one("done"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let mock = Arc::new(MockExecutor::new());
     mock.script_result_with(
         ExecOutcome::Exited(0),
@@ -624,10 +560,9 @@ fn se1_logger_absence_changes_nothing_about_result_delivery() {
         None,
         Some(mock.clone()),
     );
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    wait_dispatch(&mut session, &doc);
-    let outcomes = wait_turn_end(&mut session, &doc);
+    wait_dispatch(&mut session);
+    let outcomes = wait_turn_end(&mut session);
     assert!(outcomes.iter().any(|o| matches!(
         o,
         Outcome::ExecutionCompleted { result, .. }
@@ -653,7 +588,7 @@ fn se1_enabled_without_executor_refuses_and_records_attempt() {
         reply_one(&shell_json("echo hi", None, None)),
         reply_one("done"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let logger = make_logger(&tmp);
     let mut session = shell_session(
         &cfg,
@@ -661,9 +596,8 @@ fn se1_enabled_without_executor_refuses_and_records_attempt() {
         Some(logger.clone()),
         None,
     );
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    let outcomes = wait_turn_end(&mut session, &doc);
+    let outcomes = wait_turn_end(&mut session);
     assert!(outcomes.iter().any(|o| matches!(
         o,
         Outcome::ExecutionRefused { reason, .. } if reason.contains("no shell executor attached")
@@ -714,7 +648,7 @@ fn se1_strict_grammar_malformed_attempts_run_nothing_and_record() {
     let mut script: Vec<String> = malformed.iter().map(|m| reply_one(m)).collect();
     script.push(reply_one("done"));
     let stub = start_stub(script);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let logger = make_logger(&tmp);
     let mock = Arc::new(MockExecutor::new());
     let mut session = shell_session(
@@ -723,9 +657,8 @@ fn se1_strict_grammar_malformed_attempts_run_nothing_and_record() {
         Some(logger.clone()),
         Some(mock.clone()),
     );
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    let outcomes = wait_turn_end(&mut session, &doc);
+    let outcomes = wait_turn_end(&mut session);
     assert_eq!(mock.calls(), 0, "nothing runs for malformed requests");
     assert!(!outcomes
         .iter()
@@ -758,17 +691,17 @@ fn se1_strict_grammar_malformed_attempts_run_nothing_and_record() {
     assert_eq!(lock_unpoisoned(&stub.bodies).len(), malformed.len() + 1);
 }
 
-// ---- 4. Arbitration with NEED ----
+// ---- 4. SHELL arbitration and inert retired NEED text ----
 
 #[test]
-fn se1_arbitration_shell_markers_beat_need_and_need_only_stays() {
-    // (a) SHELL markers + valid NEED line: SHELL path only; the
-    // reply is malformed SHELL and NEED is never parsed.
+fn se1_arbitration_shell_markers_win_and_need_text_is_inert() {
+    // (a) SHELL markers + retired NEED line: SHELL path only; the
+    // reply is malformed SHELL and NEED text is ordinary content.
     {
         let tmp = TempDir::new("arb-a");
         let both = format!("{}\nNEED: lines 1-1", shell_json("echo hi", None, None));
         let stub = start_stub(vec![reply_one(&both), reply_one("done")]);
-        let cfg = config(&tmp, &stub.base_url, true, true);
+        let cfg = config(&tmp, &stub.base_url, true);
         let logger = make_logger(&tmp);
         let mock = Arc::new(MockExecutor::new());
         let mut session = shell_session(
@@ -777,13 +710,8 @@ fn se1_arbitration_shell_markers_beat_need_and_need_only_stays() {
             Some(logger.clone()),
             Some(mock.clone()),
         );
-        let doc = fixture_doc();
         assert_eq!(send(&mut session, &cfg, "q"), SendOutcome::Dispatched);
-        let outcomes = wait_turn_end(&mut session, &doc);
-        assert!(
-            !outcomes.iter().any(|o| matches!(o, Outcome::Fetched { .. })),
-            "NEED must never be parsed when SHELL markers are present: {outcomes:?}"
-        );
+        let outcomes = wait_turn_end(&mut session);
         assert!(outcomes.iter().any(|o| matches!(o, Outcome::AnswerCompleted { disposition: AnswerDisposition::DiscardedShell, .. })));
         let evs = events(&logger);
         assert_eq!(events_of(&evs, "retrieval").len(), 0);
@@ -792,13 +720,13 @@ fn se1_arbitration_shell_markers_beat_need_and_need_only_stays() {
         assert_eq!(attempts[0]["disposition"], "malformed");
         assert_eq!(mock.calls(), 0);
     }
-    // (b) Valid SHELL request containing a NEED-like string: SHELL
-    // request is not NEED-parsed.
+    // (b) Valid SHELL request containing NEED-like text: SHELL
+    // request runs verbatim; retired NEED syntax is inert.
     {
         let tmp = TempDir::new("arb-b");
         let req = shell_json("echo 'NEED: lines 1-1'", None, None);
         let stub = start_stub(vec![reply_one(&req), reply_one("done")]);
-        let cfg = config(&tmp, &stub.base_url, true, true);
+        let cfg = config(&tmp, &stub.base_url, true);
         let logger = make_logger(&tmp);
         let mock = Arc::new(MockExecutor::new());
         let mut session = shell_session(
@@ -807,21 +735,20 @@ fn se1_arbitration_shell_markers_beat_need_and_need_only_stays() {
             Some(logger.clone()),
             Some(mock.clone()),
         );
-        let doc = fixture_doc();
         assert_eq!(send(&mut session, &cfg, "q"), SendOutcome::Dispatched);
-        let (outs, _, view) = wait_dispatch(&mut session, &doc);
+        let (outs, _, view) = wait_dispatch(&mut session);
         assert!(outs.iter().any(|o| matches!(o, Outcome::AnswerCompleted { disposition: AnswerDisposition::DiscardedShell, .. })));
         assert_eq!(view.command.text, "echo 'NEED: lines 1-1'");
-        assert!(!outs.iter().any(|o| matches!(o, Outcome::Fetched { .. })));
-        let _ = wait_turn_end(&mut session, &doc);
+        let _ = wait_turn_end(&mut session);
         assert_eq!(mock.calls(), 1);
         assert_eq!(events_of(&events(&logger), "retrieval").len(), 0);
     }
-    // (c) NEED-only reply with both enabled: unchanged NEED behaviour.
+    // (c) Retired NEED-only reply with shell enabled: ordinary final
+    // answer, no fetch/redispatch and no execution.
     {
         let tmp = TempDir::new("arb-c");
-        let stub = start_stub(vec![reply_one("NEED: lines 1-1"), reply_one("done")]);
-        let cfg = config(&tmp, &stub.base_url, true, true);
+        let stub = start_stub(vec![reply_one("NEED: lines 1-1")]);
+        let cfg = config(&tmp, &stub.base_url, true);
         let logger = make_logger(&tmp);
         let mock = Arc::new(MockExecutor::new());
         let mut session = shell_session(
@@ -830,13 +757,22 @@ fn se1_arbitration_shell_markers_beat_need_and_need_only_stays() {
             Some(logger.clone()),
             Some(mock.clone()),
         );
-        let doc = fixture_doc();
         assert_eq!(send(&mut session, &cfg, "q"), SendOutcome::Dispatched);
-        let outcomes = wait_turn_end(&mut session, &doc);
-        assert!(outcomes.iter().any(|o| matches!(o, Outcome::Fetched { .. })));
-        assert!(outcomes.iter().any(|o| matches!(o, Outcome::AnswerCompleted { disposition: AnswerDisposition::DiscardedNeed, .. })));
-        assert!(!events_of(&events(&logger), "retrieval").is_empty());
+        let outcomes = wait_turn_end(&mut session);
+        assert!(outcomes.iter().any(|o| matches!(
+            o,
+            Outcome::AnswerCompleted { disposition: AnswerDisposition::Final, .. }
+        )));
+        assert!(events_of(&events(&logger), "retrieval").is_empty());
+        assert_eq!(lock_unpoisoned(&stub.bodies).len(), 1, "no redispatch");
         assert_eq!(mock.calls(), 0);
+        let last_assistant = session
+            .history()
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .unwrap();
+        assert_eq!(last_assistant.content, "NEED: lines 1-1");
     }
 }
 
@@ -858,7 +794,7 @@ fn se1_dispatch_prepares_exact_request_and_hides_environment() {
     std::fs::create_dir_all(tmp.0.join("sub2")).unwrap();
     let req_text = shell_json("echo hi", Some("sub/../sub2"), Some(999));
     let stub = start_stub(vec![reply_one(&req_text), reply_one("done")]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let logger = make_logger(&tmp);
     let mock = Arc::new(MockExecutor::new());
     mock.script_outcome(ExecOutcome::Exited(0));
@@ -868,9 +804,8 @@ fn se1_dispatch_prepares_exact_request_and_hides_environment() {
         Some(logger.clone()),
         Some(mock.clone()),
     );
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    let (_outs, id, view) = wait_dispatch(&mut session, &doc);
+    let (_outs, id, view) = wait_dispatch(&mut session);
     let expected_cwd = resolve_lexical_path(&tmp.0, Path::new("sub2"));
     assert_eq!(view.execution_id, id);
     assert_eq!(view.command.text, "echo hi");
@@ -883,7 +818,7 @@ fn se1_dispatch_prepares_exact_request_and_hides_environment() {
     assert!(!json.contains("SECRET_TOKEN"), "{json}");
     assert!(!json.contains("BASH_ENV"), "{json}");
 
-    let outcomes = wait_turn_end(&mut session, &doc);
+    let outcomes = wait_turn_end(&mut session);
     assert_eq!(mock.calls(), 1, "exactly one call");
     let requests = mock.requests();
     assert_eq!(requests.len(), 1);
@@ -954,7 +889,7 @@ fn stale_id_cannot_cancel_repeated_dispatch() {
     let tmp = TempDir::new("stale");
     let same = shell_json("echo same", None, None);
     let stub = start_stub(vec![reply_one(&same), reply_one(&same), reply_one("done")]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let mock = Arc::new(MockExecutor::new());
     let mut session = shell_session(
         &cfg,
@@ -963,9 +898,9 @@ fn stale_id_cannot_cancel_repeated_dispatch() {
         Some(mock.clone()),
     );
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    let (_, first, a) = wait_dispatch(&mut session, &EmptyDoc);
+    let (_, first, a) = wait_dispatch(&mut session);
     let release = gate_worker(&mut session);
-    let (batch, second, b) = wait_dispatch(&mut session, &EmptyDoc);
+    let (batch, second, b) = wait_dispatch(&mut session);
     assert!(batch.iter().any(
         |o| matches!(o, Outcome::ExecutionCompleted {execution_id,..} if *execution_id == first)
     ));
@@ -975,7 +910,7 @@ fn stale_id_cannot_cancel_repeated_dispatch() {
     assert!(!session.cancel_execution(first));
     assert!(session.cancel_execution(second));
     release.send(()).unwrap();
-    let end = wait_turn_end(&mut session, &EmptyDoc);
+    let end = wait_turn_end(&mut session);
     assert!(end.iter().any(
         |o| matches!(o, Outcome::ExecutionCompleted { execution_id, result }
         if *execution_id == second && result.outcome == "cancelled")
@@ -994,7 +929,7 @@ fn se1_invalid_cwd_is_refused_and_missing_executable_spawn_fails() {
             reply_one(&shell_json("echo hi", Some("missing-dir"), None)),
             reply_one("done"),
         ]);
-        let cfg = config(&tmp, &stub.base_url, false, true);
+        let cfg = config(&tmp, &stub.base_url, true);
         let logger = make_logger(&tmp);
         let mock = Arc::new(MockExecutor::new());
         let mut session = shell_session(
@@ -1003,9 +938,8 @@ fn se1_invalid_cwd_is_refused_and_missing_executable_spawn_fails() {
             Some(logger.clone()),
             Some(mock.clone()),
         );
-        let doc = EmptyDoc;
         assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-        let outcomes = wait_turn_end(&mut session, &doc);
+        let outcomes = wait_turn_end(&mut session);
         assert!(outcomes.iter().any(|o| matches!(
             o,
             Outcome::ExecutionRefused { reason, .. } if reason.contains("working directory")
@@ -1029,7 +963,7 @@ fn se1_invalid_cwd_is_refused_and_missing_executable_spawn_fails() {
             reply_one(&shell_json("echo hi", None, None)),
             reply_one("done"),
         ]);
-        let cfg = config(&tmp, &stub.base_url, false, true);
+        let cfg = config(&tmp, &stub.base_url, true);
         let logger = make_logger(&tmp);
         let mock = Arc::new(MockExecutor::new());
         let missing = shell_file(&tmp);
@@ -1039,13 +973,12 @@ fn se1_invalid_cwd_is_refused_and_missing_executable_spawn_fails() {
             Some(logger.clone()),
             Some(mock.clone()),
         );
-        let doc = EmptyDoc;
         assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
         let release = gate_worker(&mut session);
-        wait_dispatch(&mut session, &doc);
+        wait_dispatch(&mut session);
         std::fs::remove_file(missing).unwrap();
         release.send(()).unwrap();
-        let outcomes = wait_turn_end(&mut session, &doc);
+        let outcomes = wait_turn_end(&mut session);
         assert!(outcomes.iter().any(|o| matches!(
             o,
             Outcome::ExecutionCompleted { result, .. }
@@ -1075,7 +1008,7 @@ fn se1_same_command_two_responses_two_executions_two_origins() {
         reply_one(&same),
         reply_one("two"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let logger = make_logger(&tmp);
     let mock = Arc::new(MockExecutor::new());
     let mut session = shell_session(
@@ -1084,12 +1017,11 @@ fn se1_same_command_two_responses_two_executions_two_origins() {
         Some(logger.clone()),
         Some(mock.clone()),
     );
-    let doc = EmptyDoc;
     for _answer in ["one", "two"] {
         assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-        let (_outs, _, view) = wait_dispatch(&mut session, &doc);
+        let (_outs, _, view) = wait_dispatch(&mut session);
         assert_eq!(view.command.text, "echo same");
-        let outs = wait_turn_end(&mut session, &doc);
+        let outs = wait_turn_end(&mut session);
         assert!(outs.iter().any(|o| matches!(o, Outcome::AnswerCompleted { disposition: AnswerDisposition::Final, .. })));
     }
     assert_eq!(mock.calls(), 2, "legitimate repetition is never suppressed");
@@ -1125,7 +1057,7 @@ fn se1_cancellation_during_blocking_execute_and_precancelled_control() {
             reply_one(&shell_json("echo block", None, None)),
             reply_one("done"),
         ]);
-        let cfg = config(&tmp, &stub.base_url, false, true);
+        let cfg = config(&tmp, &stub.base_url, true);
         let logger = make_logger(&tmp);
         let mock = Arc::new(MockExecutor::new().blocking_until_cancelled());
         let mut session = shell_session(
@@ -1134,14 +1066,13 @@ fn se1_cancellation_during_blocking_execute_and_precancelled_control() {
             Some(logger.clone()),
             Some(mock.clone()),
         );
-        let doc = EmptyDoc;
         assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-        let (_outs, id, _view) = wait_dispatch(&mut session, &doc);
+        let (_outs, id, _view) = wait_dispatch(&mut session);
         wait_until("mock entered execute", Duration::from_secs(5), || {
             mock.calls() == 1
         });
         assert!(session.cancel_execution(id));
-        let outcomes = wait_turn_end(&mut session, &doc);
+        let outcomes = wait_turn_end(&mut session);
         let completed: Vec<&Outcome> = outcomes
             .iter()
             .filter(|o| matches!(o, Outcome::ExecutionCompleted { .. }))
@@ -1252,7 +1183,7 @@ fn se1_drop_custody_transfers_and_joiner_records_end_with_and_without_logger() {
     {
         let tmp = TempDir::new("custody-log");
         let stub = start_stub(vec![reply_one(&shell_json("echo custody", None, None))]);
-        let cfg = config(&tmp, &stub.base_url, false, true);
+        let cfg = config(&tmp, &stub.base_url, true);
         let logger = make_logger(&tmp);
         let mock = Arc::new(MockExecutor::new().blocking_until_cancelled());
         let mut session = shell_session(
@@ -1261,9 +1192,8 @@ fn se1_drop_custody_transfers_and_joiner_records_end_with_and_without_logger() {
             Some(logger.clone()),
             Some(mock.clone()),
         );
-        let doc = EmptyDoc;
         assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-        let (_outs, id, _view) = wait_dispatch(&mut session, &doc);
+        let (_outs, id, _view) = wait_dispatch(&mut session);
         wait_until("mock entered execute", Duration::from_secs(5), || {
             mock.calls() == 1
         });
@@ -1292,7 +1222,7 @@ fn se1_drop_custody_transfers_and_joiner_records_end_with_and_without_logger() {
     {
         let tmp = TempDir::new("custody-nolog");
         let stub = start_stub(vec![reply_one(&shell_json("echo custody", None, None))]);
-        let cfg = config(&tmp, &stub.base_url, false, true);
+        let cfg = config(&tmp, &stub.base_url, true);
         let entered = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let control = Arc::new(Mutex::new(None));
@@ -1307,9 +1237,8 @@ fn se1_drop_custody_transfers_and_joiner_records_end_with_and_without_logger() {
             None,
             Some(executor.clone()),
         );
-        let doc = EmptyDoc;
         assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-        wait_dispatch(&mut session, &doc);
+        wait_dispatch(&mut session);
         wait_until("executor entered", Duration::from_secs(5), || {
             entered.load(Ordering::SeqCst)
         });
@@ -1331,7 +1260,7 @@ fn se1_attempt_cap_binds_and_triggers_must_answer() {
     let mut script: Vec<String> = (0..17).map(|_| reply_one(&req)).collect();
     script.push(reply_one("done after must answer"));
     let stub = start_stub(script);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let logger = make_logger(&tmp);
     let mock = Arc::new(MockExecutor::new());
     // No executor attached: every attempt is refused before dispatch.
@@ -1341,9 +1270,8 @@ fn se1_attempt_cap_binds_and_triggers_must_answer() {
         Some(logger.clone()),
         None,
     );
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    let outcomes = wait_turn_end(&mut session, &doc);
+    let outcomes = wait_turn_end(&mut session);
     assert_eq!(mock.calls(), 0);
     let refused = outcomes
         .iter()
@@ -1366,7 +1294,7 @@ fn se1_attempt_cap_binds_and_triggers_must_answer() {
         .filter(|m| {
             m.role == "user"
                 && m.content
-                    == "You have used all your fetches for this question. Answer with what you have, and say what you could not verify."
+                    == "You have reached the SHELL limit for this question. Answer with what you have, and say what you could not verify."
         })
         .count();
     assert_eq!(must, 1);
@@ -1402,7 +1330,7 @@ fn se1_observation_budget_binds_before_attempt_cap() {
     let mut script: Vec<String> = (0..6).map(|_| reply_one(&req)).collect();
     script.push(reply_one("must answer now"));
     let stub = start_stub(script);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let logger = make_logger(&tmp);
     let mock = Arc::new(MockExecutor::new());
     for _ in 0..6 {
@@ -1419,14 +1347,13 @@ fn se1_observation_budget_binds_before_attempt_cap() {
         Some(logger.clone()),
         Some(mock.clone()),
     );
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
     let mut all_outcomes = Vec::new();
     for _ in 0..6 {
-        let (outs, _, _view) = wait_dispatch(&mut session, &doc);
+        let (outs, _, _view) = wait_dispatch(&mut session);
         all_outcomes.extend(outs);
     }
-    all_outcomes.extend(wait_turn_end(&mut session, &doc));
+    all_outcomes.extend(wait_turn_end(&mut session));
     assert_eq!(mock.calls(), 6, "six executions before the accumulator binds");
     assert!(
         all_outcomes
@@ -1443,7 +1370,7 @@ fn se1_observation_budget_binds_before_attempt_cap() {
         .filter(|m| {
             m.role == "user"
                 && m.content
-                    == "You have used all your fetches for this question. Answer with what you have, and say what you could not verify."
+                    == "You have reached the SHELL limit for this question. Answer with what you have, and say what you could not verify."
         })
         .count();
     assert_eq!(must, 1, "must-answer path reached");
@@ -1462,7 +1389,7 @@ fn b2_retire_before_consuming_provider_done_never_dispatches() {
         let tmp = TempDir::new("b2-unpolled-done");
         let (go, gate) = std::sync::mpsc::channel();
         let stub = start_stub_gated(vec![reply_one(&shell_json("echo x", None, None))], Some(gate));
-        let cfg = config(&tmp, &stub.base_url, false, true);
+        let cfg = config(&tmp, &stub.base_url, true);
         let mock = Arc::new(MockExecutor::new());
         let log = logging.then(|| make_logger(&tmp));
         let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), log.clone(), Some(mock.clone()));
@@ -1473,7 +1400,7 @@ fn b2_retire_before_consuming_provider_done_never_dispatches() {
         session.cancel();
         session.cancel();
         assert_eq!(session.last_request().unwrap().end, Some(gev_ai::session::RequestEndKind::Cancelled));
-        assert!(session.poll(&EmptyDoc).is_empty());
+        assert!(session.poll().is_empty());
         assert!(session.history().is_empty() && session.execution_hold().is_none());
         assert_eq!(mock.calls(), 0);
         if let Some(log) = log { assert!(events_of(&events(&log), "execution_start").is_empty()); }
@@ -1484,13 +1411,13 @@ fn b2_retire_before_consuming_provider_done_never_dispatches() {
 fn b2_waiter_launch_refuses_before_execution_and_has_no_hold() {
     let tmp = TempDir::new("b2-waiter-refusal");
     let stub = start_stub(vec![reply_one(&shell_json("echo x", None, None)), reply_one("answer")]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let mock = Arc::new(MockExecutor::new());
     let logger = make_logger(&tmp);
     let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), Some(logger.clone()), Some(mock.clone()));
     session.fail_next_waiter_spawn();
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    let batch = wait_turn_end(&mut session, &EmptyDoc);
+    let batch = wait_turn_end(&mut session);
     assert_eq!(batch.iter().filter(|o| matches!(o, Outcome::ExecutionRefused { .. })).count(), 1);
     assert_eq!(mock.calls(), 0);
     assert!(session.execution_hold().is_none() && session.live_dispatch().is_none());
@@ -1505,7 +1432,7 @@ fn b2_id_cancel_before_or_after_exit_and_expiry_preserves_the_winner() {
         for timeout in [true, false] {
             let tmp = TempDir::new("b2-id-race");
             let stub = start_stub(vec![reply_one(&shell_json("echo x", None, None)), reply_one("final")]);
-            let cfg = config(&tmp, &stub.base_url, false, true);
+            let cfg = config(&tmp, &stub.base_url, true);
             let mock = Arc::new(MockExecutor::new());
             mock.script_outcome(if timeout { ExecOutcome::TimedOut } else { ExecOutcome::Exited(3) });
             let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(mock.clone()));
@@ -1514,13 +1441,13 @@ fn b2_id_cancel_before_or_after_exit_and_expiry_preserves_the_winner() {
             let (release, gate) = std::sync::mpsc::channel();
             session.gate_worker_return(sent, gate);
             assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-            let (_, id, view) = wait_dispatch(&mut session, &EmptyDoc);
+            let (_, id, view) = wait_dispatch(&mut session);
             if before { assert!(session.cancel_execution(id)); }
             entry.send(()).unwrap();
             queued.recv_timeout(Duration::from_secs(5)).unwrap();
             if !before { assert!(session.cancel_execution(id)); }
             release.send(()).unwrap();
-            let batch = wait_turn_end(&mut session, &EmptyDoc);
+            let batch = wait_turn_end(&mut session);
             let expected = if before { "cancelled" } else if timeout { "timed_out" } else { "exited" };
             assert_eq!(batch.iter().filter(|o| matches!(o, Outcome::ExecutionCompleted { execution_id, result } if *execution_id == id && result.outcome == expected)).count(), 1);
             assert_eq!(mock.calls(), usize::from(!before));
@@ -1540,7 +1467,7 @@ fn b2_queued_result_does_not_join_in_poll_and_has_one_retirement_owner() {
             let mut replies = vec![reply_one(&shell_json("echo x", None, None))];
             if winner == "poll" { replies.push(reply_one("final")); }
             let stub = start_stub(replies);
-            let cfg = config(&tmp, &stub.base_url, false, true);
+            let cfg = config(&tmp, &stub.base_url, true);
             let mock = Arc::new(MockExecutor::new());
             mock.script_outcome(ExecOutcome::Exited(7));
             let logger = logging.then(|| make_logger(&tmp));
@@ -1549,16 +1476,16 @@ fn b2_queued_result_does_not_join_in_poll_and_has_one_retirement_owner() {
             let (release, gate) = std::sync::mpsc::channel();
             session.gate_worker_return(sent, gate);
             assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-            let (_, id, view) = wait_dispatch(&mut session, &EmptyDoc);
+            let (_, id, view) = wait_dispatch(&mut session);
             wait.recv_timeout(Duration::from_secs(5)).unwrap();
             let hold = session.execution_hold().unwrap();
             assert_eq!((hold.execution_id, hold.dispatch_id), (id, view.dispatch_id));
             assert_eq!(hold.origin, view.origin);
-            assert!(session.poll(&EmptyDoc).iter().all(|o| !matches!(o, Outcome::ExecutionCompleted { .. })));
+            assert!(session.poll().iter().all(|o| !matches!(o, Outcome::ExecutionCompleted { .. })));
             if winner == "poll" {
                 release.send(()).unwrap();
                 wait_until("result pending", Duration::from_secs(5), || session.execution_hold().unwrap().stage == HoldStage::ResultPending);
-                let batch = wait_turn_end(&mut session, &EmptyDoc);
+                let batch = wait_turn_end(&mut session);
                 assert_eq!(batch.iter().filter(|o| matches!(o, Outcome::ExecutionCompleted { result, .. } if result.exit_code == Some(7))).count(), 1);
                 assert_eq!(session.request_ordinal(), 2);
             } else if winner == "drop" {
@@ -1577,7 +1504,7 @@ fn b2_queued_result_does_not_join_in_poll_and_has_one_retirement_owner() {
                 wait_until("retired result", Duration::from_secs(5), || session.execution_hold().is_none());
                 let summary = session.retirement_summary().unwrap();
                 assert_eq!((summary.execution_id, summary.dispatch_id, summary.exit_code), (id, view.dispatch_id, Some(7)));
-                assert!(session.poll(&EmptyDoc).is_empty());
+                assert!(session.poll().is_empty());
                 assert!(session.live_dispatch().is_none());
             }
             if let Some(log) = logger {
@@ -1598,7 +1525,7 @@ fn se1_malformed_and_refused_attempts_count_together() {
         reply_one(&shell_json("echo hi", None, None)),
         reply_one("done"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let logger = make_logger(&tmp);
     let mock = Arc::new(MockExecutor::new());
     let mut session = shell_session(
@@ -1607,10 +1534,9 @@ fn se1_malformed_and_refused_attempts_count_together() {
         Some(logger.clone()),
         Some(mock.clone()),
     );
-    let doc = EmptyDoc;
     session.fail_next_worker_spawn();
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    let outcomes = wait_turn_end(&mut session, &doc);
+    let outcomes = wait_turn_end(&mut session);
     assert!(session.live_dispatch().is_none());
     assert_eq!(
         outcomes
@@ -1633,57 +1559,6 @@ fn se1_malformed_and_refused_attempts_count_together() {
     assert_eq!(mock.calls(), 0);
 }
 
-#[test]
-fn se1_need_exhaustion_with_shell_enabled_makes_later_shell_reply_final() {
-    let tmp = TempDir::new("needcap");
-    let shell_reply = shell_json("echo should-not-run", None, None);
-    let mut script: Vec<String> = (0..5).map(|_| reply_one("NEED: lines 1-1")).collect();
-    script.push(reply_one(&shell_reply));
-    let stub = start_stub(script);
-    let cfg = config(&tmp, &stub.base_url, true, true);
-    let logger = make_logger(&tmp);
-    let mock = Arc::new(MockExecutor::new());
-    let mut session = shell_session(
-        &cfg,
-        scope(&tmp, shell_file(&tmp)),
-        Some(logger.clone()),
-        Some(mock.clone()),
-    );
-    let doc = fixture_doc();
-    assert_eq!(send(&mut session, &cfg, "q"), SendOutcome::Dispatched);
-    let outcomes = wait_turn_end(&mut session, &doc);
-    let fetched = outcomes
-        .iter()
-        .filter(|o| matches!(o, Outcome::Fetched { .. }))
-        .count();
-    assert_eq!(fetched, 4, "the existing NEED fetch budget is unchanged");
-    assert!(outcomes.iter().any(|o| matches!(
-        o,
-        Outcome::AnswerCompleted { disposition: AnswerDisposition::RetainedNeed, .. }
-    )));
-    assert!(outcomes.iter().any(|o| matches!(
-        o,
-        Outcome::AnswerCompleted { disposition: AnswerDisposition::Final, .. }
-    )));
-    assert!(
-        !outcomes
-            .iter()
-            .any(|o| matches!(o, Outcome::ExecutionCompleted { .. })),
-        "must-answer stops SHELL arbitration: {outcomes:?}"
-    );
-    assert_eq!(mock.calls(), 0);
-    let last_assistant = session
-        .history()
-        .iter()
-        .rev()
-        .find(|m| m.role == "assistant")
-        .unwrap();
-    assert_eq!(last_assistant.content, shell_reply);
-    let evs = events(&logger);
-    assert!(events_of(&evs, "execution_attempt").is_empty());
-    assert_eq!(lock_unpoisoned(&stub.bodies).len(), 6);
-}
-
 // ---- 10. Result / history observation ----
 
 #[test]
@@ -1695,7 +1570,7 @@ fn se1_result_observations_cover_variants_cleanup_counts_and_escaping() {
     }
     script.push(reply_one("done"));
     let stub = start_stub(script);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let logger = make_logger(&tmp);
     let mock = Arc::new(MockExecutor::new());
 
@@ -1782,13 +1657,12 @@ fn se1_result_observations_cover_variants_cleanup_counts_and_escaping() {
         Some(logger.clone()),
         Some(mock.clone()),
     );
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
     let mut all_outcomes = Vec::new();
     for _ in 0..7 {
-        let (outs, _, _) = wait_dispatch(&mut session, &doc);
+        let (outs, _, _) = wait_dispatch(&mut session);
         all_outcomes.extend(outs);
-        all_outcomes.extend(drive_until(&mut session, &doc, |batch| {
+        all_outcomes.extend(drive_until(&mut session, |batch| {
             batch
                 .iter()
                 .any(|o| matches!(o, Outcome::ExecutionCompleted { .. }))
@@ -1799,7 +1673,7 @@ fn se1_result_observations_cover_variants_cleanup_counts_and_escaping() {
             assert!(report.phase.releases_barrier(), "{report:?}");
         }
     }
-    all_outcomes.extend(wait_turn_end(&mut session, &doc));
+    all_outcomes.extend(wait_turn_end(&mut session));
     assert_eq!(mock.calls(), 7);
     let completed: Vec<&ExecResultSummary> = all_outcomes
         .iter()
@@ -1914,7 +1788,7 @@ fn run_substitution_flow(executor: Arc<dyn ShellExecutor>, output_marker: &str) 
         reply_one(&shell_json("echo sub", None, None)),
         reply_one("done"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let logger = make_logger(&tmp);
     let mut session = shell_session(
         &cfg,
@@ -1922,11 +1796,10 @@ fn run_substitution_flow(executor: Arc<dyn ShellExecutor>, output_marker: &str) 
         Some(logger.clone()),
         Some(executor),
     );
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    let (_outs, _, view) = wait_dispatch(&mut session, &doc);
+    let (_outs, _, view) = wait_dispatch(&mut session);
     assert_eq!(view.command.text, "echo sub");
-    let outcomes = wait_turn_end(&mut session, &doc);
+    let outcomes = wait_turn_end(&mut session);
     assert!(outcomes.iter().any(|o| matches!(
         o,
         Outcome::ExecutionCompleted { result, .. } if result.outcome == "exited" && result.exit_code == Some(0)
@@ -2030,7 +1903,7 @@ fn se1_recording_start_before_execute_end_after_and_secret_scrubbed() {
         reply_one(&shell_json("echo ordered", None, None)),
         reply_one("done"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let logger = make_logger(&tmp);
     let events_path = logger.session_dir().join("events.jsonl");
     let snapshots = Arc::new(Mutex::new(Vec::new()));
@@ -2044,10 +1917,9 @@ fn se1_recording_start_before_execute_end_after_and_secret_scrubbed() {
         Some(logger.clone()),
         Some(executor),
     );
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    wait_dispatch(&mut session, &doc);
-    let _ = wait_turn_end(&mut session, &doc);
+    wait_dispatch(&mut session);
+    let _ = wait_turn_end(&mut session);
     // Start exists inside execute; end does not yet.
     let seen = lock_unpoisoned(&snapshots);
     assert_eq!(seen.len(), 1);
@@ -2075,7 +1947,7 @@ fn se1_recording_start_before_execute_end_after_and_secret_scrubbed() {
         reply_one(&shell_json(&format!("echo {secret}"), None, None)),
         reply_one("done"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let logger = make_logger(&tmp);
     logger.add_secret(Some(secret));
     let mock = Arc::new(MockExecutor::new());
@@ -2086,12 +1958,11 @@ fn se1_recording_start_before_execute_end_after_and_secret_scrubbed() {
         Some(logger.clone()),
         Some(mock),
     );
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    let (_outs, _, view) = wait_dispatch(&mut session, &doc);
+    let (_outs, _, view) = wait_dispatch(&mut session);
     assert!(!view.command.text.contains(secret));
     assert!(view.command.text.contains("[redacted]"));
-    let _ = wait_turn_end(&mut session, &doc);
+    let _ = wait_turn_end(&mut session);
     let evs = events(&logger);
     let start = &events_of(&evs, "execution_start")[0];
     assert_eq!(start["command"], "echo [redacted]");
@@ -2115,7 +1986,7 @@ fn se1_recording_start_before_execute_end_after_and_secret_scrubbed() {
 fn se1_shell_off_logs_keep_the_pre_se1_shape() {
     let tmp = TempDir::new("offlog");
     let stub = start_stub(vec![reply_one("plain answer")]);
-    let cfg = config(&tmp, &stub.base_url, true, false);
+    let cfg = config(&tmp, &stub.base_url, false);
     let logger = make_logger(&tmp);
     let mut session = shell_session(
         &cfg,
@@ -2123,9 +1994,8 @@ fn se1_shell_off_logs_keep_the_pre_se1_shape() {
         Some(logger.clone()),
         None,
     );
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "q"), SendOutcome::Dispatched);
-    let _ = wait_turn_end(&mut session, &doc);
+    let _ = wait_turn_end(&mut session);
     let evs = events(&logger);
     let kinds: Vec<&str> = evs.iter().map(|e| e["kind"].as_str().unwrap()).collect();
     assert_eq!(
@@ -2178,7 +2048,7 @@ fn se1_b1_send_while_execution_live_is_refused_without_mutating_active_turn() {
         reply_one(&shell_json("echo live", None, None)),
         reply_one("done after live"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let logger = make_logger(&tmp);
     let entered = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(AtomicBool::new(false));
@@ -2194,9 +2064,8 @@ fn se1_b1_send_while_execution_live_is_refused_without_mutating_active_turn() {
         Some(logger.clone()),
         Some(executor),
     );
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "q1"), SendOutcome::Dispatched);
-    let (_outs, id1, _view) = wait_dispatch(&mut session, &doc);
+    let (_outs, id1, _view) = wait_dispatch(&mut session);
     wait_until("executor entered", Duration::from_secs(5), || {
         entered.load(Ordering::SeqCst)
     });
@@ -2226,7 +2095,7 @@ fn se1_b1_send_while_execution_live_is_refused_without_mutating_active_turn() {
     // The live execution remains owned and completes once; no second
     // execution can arise.
     assert!(session.cancel_execution(id1));
-    let outcomes = wait_turn_end(&mut session, &doc);
+    let outcomes = wait_turn_end(&mut session);
     let completed: Vec<&Outcome> = outcomes
         .iter()
         .filter(|o| matches!(o, Outcome::ExecutionCompleted { .. }))
@@ -2256,7 +2125,7 @@ fn se1_b2_secret_scrubbed_from_observations_requests_diagnostics_and_progress() 
             reply_one(&shell_json("echo again", None, None)),
             reply_one("done"),
         ]);
-        let cfg = config(&tmp, &stub.base_url, false, true);
+        let cfg = config(&tmp, &stub.base_url, true);
         let canary = "SE1_PRIV_CANARY_SECRET";
         let logger = if with_logger {
             let logger = make_logger(&tmp);
@@ -2325,10 +2194,9 @@ fn se1_b2_secret_scrubbed_from_observations_requests_diagnostics_and_progress() 
                 snapshots: received_snapshots.clone(),
             }))
             .unwrap();
-        let doc = EmptyDoc;
         assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-        let (mut outcomes, _, _) = wait_dispatch(&mut session, &doc);
-        outcomes.extend(drive_until(&mut session, &doc, |batch| {
+        let (mut outcomes, _, _) = wait_dispatch(&mut session);
+        outcomes.extend(drive_until(&mut session, |batch| {
             batch
                 .iter()
                 .any(|o| matches!(o, Outcome::ExecutionCompleted { .. }))
@@ -2339,9 +2207,9 @@ fn se1_b2_secret_scrubbed_from_observations_requests_diagnostics_and_progress() 
         if let Some(report) = session.abandon_custody() {
             assert!(report.phase.releases_barrier(), "{report:?}");
         }
-        let (outs2, _, _) = wait_dispatch(&mut session, &doc);
+        let (outs2, _, _) = wait_dispatch(&mut session);
         outcomes.extend(outs2);
-        outcomes.extend(wait_turn_end(&mut session, &doc));
+        outcomes.extend(wait_turn_end(&mut session));
         assert_eq!(mock.calls(), 2);
         // History and observations carry no canary.
         for message in session.history() {
@@ -2435,7 +2303,7 @@ fn se1_b2_truncated_excerpt_without_boundary_safe_redaction_fails_closed() {
         reply_one(&shell_json("echo hi", None, None)),
         reply_one("done"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let canary = "TRUNCATED_SECRET_CANARY_42";
     let partial = &canary[..14];
     let text = format!("visible prefix {partial} suffix");
@@ -2465,10 +2333,9 @@ fn se1_b2_truncated_excerpt_without_boundary_safe_redaction_fails_closed() {
         Some(mock),
     );
     session.add_secret(Some(canary));
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    wait_dispatch(&mut session, &doc);
-    let outcomes = wait_turn_end(&mut session, &doc);
+    wait_dispatch(&mut session);
+    let outcomes = wait_turn_end(&mut session);
     let obs = observations(&session);
     assert_eq!(obs.len(), 1);
     assert!(
@@ -2517,7 +2384,7 @@ fn se1_b2_collector_boundary_safe_truncated_excerpt_is_delivered_redacted() {
         reply_one(&shell_json("echo hi", None, None)),
         reply_one("done"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let mock = Arc::new(MockExecutor::new());
     mock.script_result_with(ExecOutcome::Exited(0), excerpt, CleanupStatus::Complete, redactions);
     let mut session = shell_session(
@@ -2527,10 +2394,9 @@ fn se1_b2_collector_boundary_safe_truncated_excerpt_is_delivered_redacted() {
         Some(mock),
     );
     session.add_secret(Some(secret));
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    wait_dispatch(&mut session, &doc);
-    let _ = wait_turn_end(&mut session, &doc);
+    wait_dispatch(&mut session);
+    let _ = wait_turn_end(&mut session);
     let obs = observations(&session);
     assert_eq!(obs.len(), 1);
     assert!(!obs[0].contains(secret), "{}", obs[0]);
@@ -2553,7 +2419,7 @@ fn se1_live_attachment_replacement_is_refused() {
             reply_one(&shell_json("echo hi", None, None)),
             reply_one("done"),
         ]);
-        let cfg = config(&tmp, &stub.base_url, false, true);
+        let cfg = config(&tmp, &stub.base_url, true);
         let entered = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let control = Arc::new(Mutex::new(None));
@@ -2568,9 +2434,8 @@ fn se1_live_attachment_replacement_is_refused() {
             None,
             Some(executor),
         );
-        let doc = EmptyDoc;
         assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-        let (_, id, _) = wait_dispatch(&mut session, &doc);
+        let (_, id, _) = wait_dispatch(&mut session);
         wait_until("executor entered", Duration::from_secs(5), || {
             entered.load(Ordering::SeqCst)
         });
@@ -2580,7 +2445,7 @@ fn se1_live_attachment_replacement_is_refused() {
             Err(LoggerAttachRefusal::ExecutionActive)
         );
         assert!(session.cancel_execution(id));
-        let _ = wait_turn_end(&mut session, &doc);
+        let _ = wait_turn_end(&mut session);
         assert!(finished.load(Ordering::SeqCst));
         assert_eq!(other.calls(), 0);
     }
@@ -2639,7 +2504,7 @@ fn se1_session_owns_identity_clamp_and_enforces_output_limits() {
         reply_one(&shell_json("echo big", None, None)),
         reply_one("done"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let logger = make_logger(&tmp);
     let mut session = shell_session(
         &cfg,
@@ -2647,10 +2512,9 @@ fn se1_session_owns_identity_clamp_and_enforces_output_limits() {
         Some(logger.clone()),
         Some(Arc::new(BadMetadataExecutor)),
     );
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    let (_, id, _) = wait_dispatch(&mut session, &doc);
-    let outcomes = wait_turn_end(&mut session, &doc);
+    let (_, id, _) = wait_dispatch(&mut session);
+    let outcomes = wait_turn_end(&mut session);
     let summary = outcomes
         .iter()
         .find_map(|o| match o {
@@ -2704,7 +2568,7 @@ fn se1_cli_command_host_prompt_stays_generation_only() {
     let tmp = TempDir::new("cli-command");
     let shell_reply = shell_json("echo should-not-run", None, None);
     let stub = start_stub(vec![reply_one(&shell_reply)]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let mock = Arc::new(MockExecutor::new());
     let mut session = shell_session(
         &cfg,
@@ -2713,10 +2577,9 @@ fn se1_cli_command_host_prompt_stays_generation_only() {
         Some(mock.clone()),
     );
     session.set_host_prompt("generate a command only".to_string(), HostPromptKind::CliCommand);
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
     session.set_host_prompt(String::new(), HostPromptKind::Cli);
-    let outcomes = wait_turn_end(&mut session, &doc);
+    let outcomes = wait_turn_end(&mut session);
     assert_eq!(mock.calls(), 0, "gev -c never executes");
     assert!(outcomes.iter().any(|o| matches!(
         o,
@@ -2874,7 +2737,7 @@ fn se1_b1c_reset_custody_blocks_new_turn_until_joined() {
         reply_one(&shell_json("echo two", None, None)),
         reply_one("done-two"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let logger = make_logger(&tmp);
     let exec = CustodyExecutor::new(CustodyMode::IgnoreCancelGate, "MARKER-A");
     let mut session = shell_session(
@@ -2883,9 +2746,8 @@ fn se1_b1c_reset_custody_blocks_new_turn_until_joined() {
         Some(logger.clone()),
         Some(exec.clone()),
     );
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "q1"), SendOutcome::Dispatched);
-    let (_, id1, before) = wait_dispatch(&mut session, &doc);
+    let (_, id1, before) = wait_dispatch(&mut session);
     wait_until("executor entered", Duration::from_secs(5), || {
         exec.entered.load(Ordering::SeqCst)
     });
@@ -2904,7 +2766,7 @@ fn se1_b1c_reset_custody_blocks_new_turn_until_joined() {
     {
         let other_tmp = TempDir::new("b1c-other");
         let other_stub = start_stub(vec![reply_one(&shell_json("echo x", None, None)), reply_one("ok")]);
-        let other_cfg = config(&other_tmp, &other_stub.base_url, false, true);
+        let other_cfg = config(&other_tmp, &other_stub.base_url, true);
         let other_mock = Arc::new(MockExecutor::new());
         let mut other = shell_session(
             &other_cfg,
@@ -2913,8 +2775,8 @@ fn se1_b1c_reset_custody_blocks_new_turn_until_joined() {
             Some(other_mock.clone()),
         );
         assert_eq!(send(&mut other, &other_cfg, "other"), SendOutcome::Dispatched);
-        wait_dispatch(&mut other, &EmptyDoc);
-        let _ = wait_turn_end(&mut other, &EmptyDoc);
+        wait_dispatch(&mut other);
+        let _ = wait_turn_end(&mut other);
     }
     // Release the gated worker; the joiner finishes and clears the barrier.
     exec.release.store(true, Ordering::SeqCst);
@@ -2923,9 +2785,9 @@ fn se1_b1c_reset_custody_blocks_new_turn_until_joined() {
     });
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(send(&mut session, &cfg, "q2"), SendOutcome::Dispatched);
-    let (_, id2, _) = wait_dispatch(&mut session, &doc);
+    let (_, id2, _) = wait_dispatch(&mut session);
     assert_ne!(id1, id2, "distinct execution identities");
-    let outcomes = wait_turn_end(&mut session, &doc);
+    let outcomes = wait_turn_end(&mut session);
     assert!(outcomes.iter().any(|o| matches!(
         o,
         Outcome::ExecutionCompleted { execution_id, .. } if *execution_id == id2
@@ -2956,7 +2818,7 @@ fn se1_b1c_cancel_turn_slow_cleanup_blocks_until_joined() {
         reply_one(&shell_json("echo two", None, None)),
         reply_one("done-two"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let logger = make_logger(&tmp);
     let exec = CustodyExecutor::new(CustodyMode::SlowCleanup, "MARKER-B");
     let mut session = shell_session(
@@ -2965,9 +2827,8 @@ fn se1_b1c_cancel_turn_slow_cleanup_blocks_until_joined() {
         Some(logger.clone()),
         Some(exec.clone()),
     );
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "q1"), SendOutcome::Dispatched);
-    let (_, id1, _) = wait_dispatch(&mut session, &doc);
+    let (_, id1, _) = wait_dispatch(&mut session);
     wait_until("executor entered", Duration::from_secs(5), || {
         exec.entered.load(Ordering::SeqCst)
     });
@@ -2979,9 +2840,9 @@ fn se1_b1c_cancel_turn_slow_cleanup_blocks_until_joined() {
     });
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(send(&mut session, &cfg, "q2"), SendOutcome::Dispatched);
-    let (_, id2, _) = wait_dispatch(&mut session, &doc);
+    let (_, id2, _) = wait_dispatch(&mut session);
     assert_ne!(id1, id2);
-    let _ = wait_turn_end(&mut session, &doc);
+    let _ = wait_turn_end(&mut session);
     assert_eq!(exec.max_active.load(Ordering::SeqCst), 1, "no overlap");
     assert!(!session
         .history()
@@ -3017,7 +2878,7 @@ fn se1_b1c_cleanup_violation_keeps_barrier_and_reports_failure() {
     }
     let tmp = TempDir::new("b1c-badcleanup");
     let stub = start_stub(vec![reply_one(&shell_json("echo one", None, None))]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let logger = make_logger(&tmp);
     let exec = CustodyExecutor::new(CustodyMode::BadCleanup, "MARKER-C");
     let mut session = shell_session(
@@ -3026,9 +2887,8 @@ fn se1_b1c_cleanup_violation_keeps_barrier_and_reports_failure() {
         Some(logger.clone()),
         Some(exec.clone()),
     );
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "q1"), SendOutcome::Dispatched);
-    let (_, id1, _) = wait_dispatch(&mut session, &doc);
+    let (_, id1, _) = wait_dispatch(&mut session);
     wait_until("executor entered", Duration::from_secs(5), || {
         exec.entered.load(Ordering::SeqCst)
     });
@@ -3085,7 +2945,7 @@ fn se1_b2p_progress_snapshots_are_whole_independently_sanitised_snapshots() {
         reply_one(&shell_json("echo hi", None, None)),
         reply_one("done"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let mock = Arc::new(MockExecutor::new());
     mock.script_progress(attested_snap("start ROLLING_SEC", false, true));
     mock.script_progress(attested_snap(
@@ -3132,10 +2992,9 @@ fn se1_b2p_progress_snapshots_are_whole_independently_sanitised_snapshots() {
             snapshots: received.clone(),
         }))
         .unwrap();
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    wait_dispatch(&mut session, &doc);
-    let _ = wait_turn_end(&mut session, &doc);
+    wait_dispatch(&mut session);
+    let _ = wait_turn_end(&mut session);
     let snaps = lock_unpoisoned(&received).clone();
     assert_eq!(
         snaps,
@@ -3208,7 +3067,7 @@ fn se1_b2p_late_registered_secret_protects_forwarded_progress() {
         reply_one(&shell_json("echo hi", None, None)),
         reply_one("done"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let entered = Arc::new(Mutex::new(false));
     let release = Arc::new(Mutex::new(false));
     let exec = Arc::new(GateProgressExecutor {
@@ -3223,9 +3082,8 @@ fn se1_b2p_late_registered_secret_protects_forwarded_progress() {
             snapshots: received.clone(),
         }))
         .unwrap();
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    wait_dispatch(&mut session, &doc);
+    wait_dispatch(&mut session);
     wait_until("executor entered", Duration::from_secs(5), || {
         *lock_unpoisoned(&entered)
     });
@@ -3233,7 +3091,7 @@ fn se1_b2p_late_registered_secret_protects_forwarded_progress() {
     // every forwarded snapshot (whole-snapshot redaction).
     session.add_secret(Some(canary));
     *lock_unpoisoned(&release) = true;
-    let _ = wait_turn_end(&mut session, &doc);
+    let _ = wait_turn_end(&mut session);
     let snaps = lock_unpoisoned(&received).clone();
     assert_eq!(snaps.len(), 1);
     assert!(!snaps[0].contains(canary), "late-registered secret leaked: {:?}", snaps[0]);
@@ -3251,7 +3109,7 @@ fn se1_b3s_short_secrets_protected_across_session_surfaces() {
             reply_one(&shell_json("echo hi", None, None)),
             reply_one("done"),
         ]);
-        let cfg = config(&tmp, &stub.base_url, false, true);
+        let cfg = config(&tmp, &stub.base_url, true);
         let logger = make_logger(&tmp);
         let mock = Arc::new(MockExecutor::new());
         let mut result = text_result(
@@ -3279,10 +3137,9 @@ fn se1_b3s_short_secrets_protected_across_session_surfaces() {
                 snapshots: received.clone(),
             }))
             .unwrap();
-        let doc = EmptyDoc;
         assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-        wait_dispatch(&mut session, &doc);
-        let outcomes = wait_turn_end(&mut session, &doc);
+        wait_dispatch(&mut session);
+        let outcomes = wait_turn_end(&mut session);
         let raw = format!("canary-{secret}-end");
         let redacted = "canary-[redacted]-end".to_string();
         let obs = observations(&session);
@@ -3493,7 +3350,7 @@ fn se1_b2pr_changed_secret_set_omits_truncated_progress_and_excerpt() {
             reply_one(&shell_json("echo hi", None, None)),
             reply_one("done"),
         ]);
-        let cfg = config(&tmp, &stub.base_url, false, true);
+        let cfg = config(&tmp, &stub.base_url, true);
         let logger = if with_logger {
             Some(make_logger(&tmp))
         } else {
@@ -3518,9 +3375,8 @@ fn se1_b2pr_changed_secret_set_omits_truncated_progress_and_excerpt() {
                 snapshots: received.clone(),
             }))
             .unwrap();
-        let doc = EmptyDoc;
         assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-        wait_dispatch(&mut session, &doc);
+        wait_dispatch(&mut session);
         wait_until("executor entered", Duration::from_secs(5), || {
             *lock_unpoisoned(&entered)
         });
@@ -3528,7 +3384,7 @@ fn se1_b2pr_changed_secret_set_omits_truncated_progress_and_excerpt() {
         // include it, so truncated output can no longer be trusted.
         session.add_secret(Some(canary));
         *lock_unpoisoned(&release) = true;
-        let _ = wait_turn_end(&mut session, &doc);
+        let _ = wait_turn_end(&mut session);
         let snaps = lock_unpoisoned(&received).clone();
         assert_eq!(
             snaps,
@@ -3571,7 +3427,7 @@ fn se1_b2pr_secret_registered_after_preparation_before_delivery_omits_truncated(
         reply_one(&shell_json("echo hi", None, None)),
         reply_one("done"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let mock = Arc::new(MockExecutor::new());
     // Executor prepared its snapshots/excerpt against the prepare-time
     // secret set (empty), then the host registers a secret before the
@@ -3603,15 +3459,14 @@ fn se1_b2pr_secret_registered_after_preparation_before_delivery_omits_truncated(
             snapshots: received.clone(),
         }))
         .unwrap();
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
     let release = gate_worker(&mut session);
-    wait_dispatch(&mut session, &doc);
+    wait_dispatch(&mut session);
     session.add_secret(Some(canary));
     let view = session.live_dispatch().unwrap();
     assert!(view.command.withheld && view.cwd.withheld);
     release.send(()).unwrap();
-    let _ = wait_turn_end(&mut session, &doc);
+    let _ = wait_turn_end(&mut session);
     let snaps = lock_unpoisoned(&received).clone();
     assert_eq!(snaps, vec!["complete [redacted] tail".to_string()]);
     let obs = observations(&session);
@@ -3665,7 +3520,7 @@ fn se1_b2pr_unchanged_secret_set_retains_safe_complete_and_truncated_output() {
         reply_one(&shell_json("echo hi", None, None)),
         reply_one("done"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     // Honest collector-produced truncated excerpt: the secret is present
     // at both the head and tail retention seams and removed before
     // retention.
@@ -3705,10 +3560,9 @@ fn se1_b2pr_unchanged_secret_set_retains_safe_complete_and_truncated_output() {
             snapshots: received.clone(),
         }))
         .unwrap();
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    wait_dispatch(&mut session, &doc);
-    let _ = wait_turn_end(&mut session, &doc);
+    wait_dispatch(&mut session);
+    let _ = wait_turn_end(&mut session);
     let snaps = lock_unpoisoned(&received).clone();
     assert_eq!(
         snaps,
@@ -3799,7 +3653,7 @@ fn se1_c4_attach_logger_during_live_execution_refused_without_mutation() {
             reply_one(&shell_json("echo hi", None, None)),
             reply_one("done"),
         ]);
-        let cfg = config(&tmp, &stub.base_url, false, true);
+        let cfg = config(&tmp, &stub.base_url, true);
         let initial = if existing_logger {
             Some(make_logger(&tmp))
         } else {
@@ -3827,9 +3681,8 @@ fn se1_c4_attach_logger_during_live_execution_refused_without_mutation() {
             }))
             .unwrap();
         let before_logger_set = session.logger().map(|l| l.secret_set().snapshot());
-        let doc = EmptyDoc;
         assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-        let (_, id, _) = wait_dispatch(&mut session, &doc);
+        let (_, id, _) = wait_dispatch(&mut session);
         wait_until("executor entered", Duration::from_secs(5), || {
             *lock_unpoisoned(&entered)
         });
@@ -3871,7 +3724,7 @@ fn se1_c4_attach_logger_during_live_execution_refused_without_mutation() {
             );
         }
         *lock_unpoisoned(&release) = true;
-        let outcomes = wait_turn_end(&mut session, &doc);
+        let outcomes = wait_turn_end(&mut session);
         assert!(outcomes.iter().any(|o| matches!(
             o,
             Outcome::ExecutionCompleted { execution_id, .. } if *execution_id == id
@@ -3912,7 +3765,7 @@ fn se1_c4_attach_logger_during_worker_start_refused() {
         reply_one(&shell_json("echo hi", None, None)),
         reply_one("done"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let secret_a = "SE1_C4_WORKER_A_11";
     let secret_b = "SE1_C4_WORKER_B_22";
     let initial = make_logger(&tmp);
@@ -3925,10 +3778,9 @@ fn se1_c4_attach_logger_during_worker_start_refused() {
     );
     session.add_secret(Some(secret_a));
     let before = initial.secret_set().snapshot();
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
     let release = gate_worker(&mut session);
-    let (_, id, _) = wait_dispatch(&mut session, &doc);
+    let (_, id, _) = wait_dispatch(&mut session);
     let offered_tmp = TempDir::new("c4-worker-offered");
     let offered = make_logger(&offered_tmp);
     offered.add_secret(Some(secret_b));
@@ -3942,7 +3794,7 @@ fn se1_c4_attach_logger_during_worker_start_refused() {
     assert!(!logger_has_secret(&offered, secret_a));
     assert_eq!(mock.calls(), 0);
     release.send(()).unwrap();
-    let outcomes = wait_turn_end(&mut session, &doc);
+    let outcomes = wait_turn_end(&mut session);
     assert_eq!(mock.calls(), 1);
     assert!(outcomes.iter().any(|o| matches!(
         o,
@@ -3956,7 +3808,7 @@ fn se1_c4_attach_logger_during_active_inference_refused() {
     let tmp = TempDir::new("c4-inference");
     let (gate_tx, gate_rx) = std::sync::mpsc::channel();
     let stub = start_stub_gated(vec![reply_one("late answer")], Some(gate_rx));
-    let cfg = config(&tmp, &stub.base_url, false, false);
+    let cfg = config(&tmp, &stub.base_url, false);
     let secret_a = "SE1_C4_INFERENCE_A_33";
     let secret_b = "SE1_C4_INFERENCE_B_44";
     let mut session = Session::new();
@@ -3965,7 +3817,6 @@ fn se1_c4_attach_logger_during_active_inference_refused() {
     let offered_tmp = TempDir::new("c4-inference-offered");
     let offered = make_logger(&offered_tmp);
     offered.add_secret(Some(secret_b));
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
     // The stub holds the response until the gate opens: provider inference
     // is in flight and the turn is active.
@@ -3976,7 +3827,7 @@ fn se1_c4_attach_logger_during_active_inference_refused() {
     assert!(session.logger().is_none());
     assert!(!logger_has_secret(&offered, secret_a));
     gate_tx.send(()).unwrap();
-    let outcomes = wait_turn_end(&mut session, &doc);
+    let outcomes = wait_turn_end(&mut session);
     assert!(outcomes.iter().any(|o| matches!(
         o,
         Outcome::AnswerCompleted {
@@ -3994,7 +3845,7 @@ fn se1_c4_attach_logger_during_active_inference_refused() {
 fn se1_c4_attach_logger_during_transferred_custody_refused() {
     let tmp = TempDir::new("c4-custody");
     let stub = start_stub(vec![reply_one(&shell_json("echo one", None, None))]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let secret_a = "SE1_C4_CUSTODY_A_55";
     let secret_b = "SE1_C4_CUSTODY_B_66";
     let initial = make_logger(&tmp);
@@ -4006,9 +3857,8 @@ fn se1_c4_attach_logger_during_transferred_custody_refused() {
         Some(exec.clone()),
     );
     session.add_secret(Some(secret_a));
-    let doc = EmptyDoc;
     assert_eq!(send(&mut session, &cfg, "q1"), SendOutcome::Dispatched);
-    wait_dispatch(&mut session, &doc);
+    wait_dispatch(&mut session);
     wait_until("executor entered", Duration::from_secs(5), || {
         exec.entered.load(Ordering::SeqCst)
     });
@@ -4135,7 +3985,7 @@ mod se2b3 {
         );
         responses.push(reply_one("done"));
         let stub = start_stub(responses);
-        let cfg = config(&dir, &stub.base_url, false, true);
+        let cfg = config(&dir, &stub.base_url, true);
         let logger = make_logger(&dir);
         let executor = Arc::new(WindowsShellExecutor::new());
         let mut session = shell_session(
@@ -4148,7 +3998,7 @@ mod se2b3 {
         assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
         let mut completed = vec![];
         for cmd in commands {
-            let (outcomes, id, view) = wait_dispatch(&mut session, &EmptyDoc);
+            let (outcomes, id, view) = wait_dispatch(&mut session);
             completed.extend(outcomes);
             assert_eq!(view.command.text, cmd);
             assert_eq!(view.dialect, ExecDialect::PowerShell7);
@@ -4156,8 +4006,8 @@ mod se2b3 {
             assert!(!format!("{view:?}").contains("native-secret"));
             assert_eq!(id, view.execution_id);
         }
-        completed.extend(wait_turn_end(&mut session, &EmptyDoc));
-        completed.extend(session.poll(&EmptyDoc));
+        completed.extend(wait_turn_end(&mut session));
+        completed.extend(session.poll());
         let codes: Vec<_> = completed
             .iter()
             .filter_map(|o| match o {
@@ -4202,7 +4052,7 @@ mod se2b3 {
                 responses.push(reply_one("done"));
             }
             let stub = start_stub(responses);
-            let cfg = config(&dir, &stub.base_url, false, true);
+            let cfg = config(&dir, &stub.base_url, true);
             let log = make_logger(&dir);
             let mut session = shell_session(
                 &cfg,
@@ -4218,9 +4068,9 @@ mod se2b3 {
                 .unwrap();
             session.add_secret(Some("native-secret"));
             assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-            let (_, id, _) = wait_dispatch(&mut session, &EmptyDoc);
+            let (_, id, _) = wait_dispatch(&mut session);
             wait_until("live redacted progress", Duration::from_secs(10), || {
-                session.poll(&EmptyDoc);
+                session.poll();
                 !lock_unpoisoned(&snapshots).is_empty()
             });
             assert!(lock_unpoisoned(&snapshots)
@@ -4239,7 +4089,7 @@ mod se2b3 {
                 if action == "cancel" {
                     assert!(session.cancel_execution(id));
                 }
-                let outcomes = wait_turn_end(&mut session, &EmptyDoc);
+                let outcomes = wait_turn_end(&mut session);
                 let results: Vec<_> = outcomes
                     .iter()
                     .filter_map(|o| match o {
@@ -4283,11 +4133,10 @@ fn logical_rounds_freeze_usage_and_transport_timing_before_redispatch() {
         let tmp = TempDir::new("logical-rounds");
         let stub = start_stub(vec![
             "HTTP/1.1 307 Temporary Redirect\r\nLocation: /retry\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
-            reply(&["NEED: lines 1-1"], (11, 1)),
             reply(&[&shell_json("cargo test --lib", None, None)], (22, 2)),
             sse_response(&[content_delta("final answer")]),
         ]);
-        let cfg = config(&tmp, &stub.base_url, true, true);
+        let cfg = config(&tmp, &stub.base_url, true);
         let mock = Arc::new(MockExecutor::new());
         let mut result = ExecResult::new(ExecutionId(999), ExecOutcome::Exited(7));
         result.duration = Duration::from_millis(37);
@@ -4308,7 +4157,6 @@ fn logical_rounds_freeze_usage_and_transport_timing_before_redispatch() {
         }
         session.reserve_turn_id();
         session.abandon_turn_reservation();
-        let doc = fixture_doc();
         assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
         let mut sink = AnswerSink::new();
         let first = session.current_request().unwrap();
@@ -4324,70 +4172,69 @@ fn logical_rounds_freeze_usage_and_transport_timing_before_redispatch() {
             .provider_duration_ms
             .unwrap();
         std::thread::sleep(Duration::from_millis(30));
-        let batch = session.poll(&doc);
+        let batch = session.poll();
         for event in &batch {
             sink.apply(event);
         }
-        assert!(matches!(
-            &batch[batch.len() - 2..],
-            [
-                Outcome::AnswerCompleted {
-                    disposition: AnswerDisposition::DiscardedNeed,
+        assert!(
+            matches!(
+                batch.last(),
+                Some(Outcome::AnswerCompleted {
+                    disposition: AnswerDisposition::DiscardedShell,
                     ..
-                },
-                Outcome::Fetched { .. }
-            ]
-        ));
-        let need = session.last_request().unwrap();
-        assert_eq!(need.origin, first.origin);
-        assert_eq!(need.end, Some(RequestEndKind::Done));
-        assert_eq!(need.provider_duration_ms, Some(timing));
-        assert!(need.host_elapsed.as_millis() >= u128::from(timing) + 20);
-        assert!(need.ttft_ms.is_some());
-        assert_eq!(need.usage.as_ref().unwrap().prompt_tokens, Some(11));
-        assert_eq!(session.current_request().unwrap().origin.request, 2);
+                })
+            ),
+            "{batch:?}"
+        );
+        let first_done = session.last_request().unwrap();
+        assert_eq!(first_done.origin, first.origin);
+        assert_eq!(first_done.end, Some(RequestEndKind::Done));
+        assert_eq!(first_done.provider_duration_ms, Some(timing));
+        assert!(first_done.host_elapsed.as_millis() >= u128::from(timing) + 20);
+        assert!(first_done.ttft_ms.is_some());
+        assert_eq!(first_done.usage.as_ref().unwrap().prompt_tokens, Some(22));
+        let view = session.live_dispatch().expect("shell worker installed");
+        let id = view.execution_id;
+        assert_eq!(view.command.text, "cargo test --lib");
+        assert_eq!(view.origin.request, 1);
 
-        let (batch, id, view) = wait_dispatch(&mut session, &doc);
+        let batch = drive_until(&mut session, |b| {
+            b.iter().any(|o| matches!(o, Outcome::ExecutionCompleted { .. }))
+        });
         for event in &batch {
             sink.apply(event);
         }
-        assert_eq!(view.command.text, "cargo test --lib");
-        assert_eq!(view.origin.request, 2);
-        let shell = session.last_request().unwrap();
-        assert!(shell.provider_duration_ms.is_some());
-        assert_eq!(shell.usage.as_ref().unwrap().prompt_tokens, Some(22));
         assert!(
-            matches!(batch.last(), Some(Outcome::AnswerCompleted { usage: Some(u), .. })
-            if u.completion_tokens == Some(2) && u.raw.is_some())
-        );
-        let batch = drive_until(&mut session, &doc, |b| !b.is_empty());
-        assert!(
-            matches!(batch.as_slice(), [Outcome::ExecutionCompleted { execution_id, result }]
-            if *execution_id == id && result.exit_code == Some(7) && result.duration_ms == 37)
+            batch.iter().any(|o| matches!(
+                o,
+                Outcome::ExecutionCompleted { execution_id, result }
+                    if *execution_id == id && result.exit_code == Some(7) && result.duration_ms == 37
+            )),
+            "{batch:?}"
         );
         assert_eq!(mock.requests()[0].timeout, Duration::from_secs(120));
         assert!(session.live_dispatch().is_none());
-        assert_eq!(session.current_request().unwrap().origin.request, 3);
-        for event in wait_turn_end(&mut session, &doc) {
+        assert_eq!(session.current_request().unwrap().origin.request, 2);
+        for event in wait_turn_end(&mut session) {
             sink.apply(&event);
         }
         assert_eq!(sink.committed(), Some("final answer"));
-        assert_eq!(session.request_ordinal(), 3);
+        assert_eq!(session.request_ordinal(), 2);
         assert!(session.last_request().unwrap().usage.is_none());
-        assert_eq!(lock_unpoisoned(&stub.bodies).len(), 4);
+        assert_eq!(lock_unpoisoned(&stub.bodies).len(), 3);
         if let Some(r) = recording {
             let rows = r.release();
             let starts = events_of(&rows, "request_start");
-            assert_eq!(starts.len(), if mode == "degraded" { 2 } else { 3 });
+            assert_eq!(starts.len(), if mode == "degraded" { 1 } else { 2 });
             let last = starts.last().unwrap();
             assert_eq!(last["turn_id"], 2);
-            assert_eq!(last["request_id"], 3);
-            assert_eq!(last["consumes"]["origin_request"], 2);
+            assert_eq!(last["request_id"], 2);
+            assert_eq!(last["consumes"]["origin_request"], 1);
             assert_eq!(last["consumes"]["execution_id"], id.0);
             let exec = events_of(&rows, "execution_start")[0];
             assert_eq!(exec["origin_turn"], view.origin.turn);
             assert_eq!(exec["origin_request"], view.origin.request);
-            assert_eq!(events_of(&rows, "retrieval")[0]["request_id"], 1);
+            assert!(events_of(&rows, "retrieval").is_empty());
             if mode == "degraded" {
                 assert_eq!(last["recording_incomplete"], true);
                 assert_eq!(last["suppressed_ends"], 1);
@@ -4402,7 +4249,7 @@ fn unresolved_cleanup_refuses_same_turn_without_replacing_custody() {
     let tmp = TempDir::new("local-busy");
     let command = reply_one(&shell_json("echo test", None, None));
     let stub = start_stub(vec![command.clone(), command, reply_one("done")]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let mock = Arc::new(MockExecutor::new());
     mock.mint_custody_in_phase(CustodyPhase::Unresolved);
     let logger = make_logger(&tmp);
@@ -4413,8 +4260,8 @@ fn unresolved_cleanup_refuses_same_turn_without_replacing_custody() {
         Some(mock.clone()),
     );
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    let (_, _, view) = wait_dispatch(&mut session, &EmptyDoc);
-    let outcomes = wait_turn_end(&mut session, &EmptyDoc);
+    let (_, _, view) = wait_dispatch(&mut session);
+    let outcomes = wait_turn_end(&mut session);
     assert!(outcomes
         .iter()
         .any(|o| matches!(o, Outcome::ExecutionRefused { reason, .. }
@@ -4433,7 +4280,7 @@ fn unresolved_cleanup_refuses_same_turn_without_replacing_custody() {
         assert_eq!(events_of(&rows, kind).len(), 1);
     }
     mock.set_custody_phase(mock.last_custody_id().unwrap(), CustodyPhase::Reclaimed);
-    session.poll(&EmptyDoc);
+    session.poll();
 }
 
 #[test]
@@ -4443,13 +4290,13 @@ fn missing_scope_refuses_without_worker() {
         reply_one(&shell_json("echo test", None, None)),
         reply_one("done"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, false, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let mock = Arc::new(MockExecutor::new());
     let mut session = Session::new();
     session.set_config(cfg.clone());
     session.attach_executor(mock.clone()).unwrap();
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    let batch = drive_until(&mut session, &EmptyDoc, |b| {
+    let batch = drive_until(&mut session, |b| {
         b.iter()
             .any(|o| matches!(o, Outcome::ExecutionRefused { .. }))
     });
@@ -4458,7 +4305,7 @@ fn missing_scope_refuses_without_worker() {
         Outcome::ExecutionRefused { reason, .. }
     ] if reason.contains("scope")));
     assert!(session.live_dispatch().is_none());
-    wait_turn_end(&mut session, &EmptyDoc);
+    wait_turn_end(&mut session);
     assert_eq!(mock.calls(), 0);
 }
 
@@ -4471,7 +4318,7 @@ fn pinned_cwd_is_rechecked_and_refusal_details_never_echo_the_path() {
         std::fs::create_dir(&cwd).unwrap();
         let command = reply_one(&shell_json("echo test", Some(secret), None));
         let stub = start_stub(vec![command.clone(), command, reply_one("done")]);
-        let cfg = config(&tmp, &stub.base_url, false, true);
+        let cfg = config(&tmp, &stub.base_url, true);
         let mock = Arc::new(MockExecutor::new());
         let logger = logging.then(|| make_logger(&tmp));
         let mut session = shell_session(
@@ -4483,12 +4330,12 @@ fn pinned_cwd_is_rechecked_and_refusal_details_never_echo_the_path() {
         session.add_secret(Some(secret));
         let release = gate_worker(&mut session);
         assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-        let (_, _, view) = wait_dispatch(&mut session, &EmptyDoc);
+        let (_, _, view) = wait_dispatch(&mut session);
         assert!(view.cwd.text.contains("[redacted]"));
         assert!(!view.cwd.text.contains(secret));
         std::fs::remove_dir(cwd).unwrap();
         release.send(()).unwrap();
-        let outcomes = wait_turn_end(&mut session, &EmptyDoc);
+        let outcomes = wait_turn_end(&mut session);
         let mut seen = vec![];
         for event in outcomes {
             match event {
@@ -4526,13 +4373,13 @@ fn d2_mixed_turn_links_only_the_inserted_message() {
     let tmp = TempDir::new("mixed");
     let proposal = shell_json("echo same", None, None);
     let stub = start_stub(vec![
-        reply_one("NEED: lines 1-1"),
         reply_one(&shell_text("bad")),
         reply_one(&proposal),
         reply_one(&proposal),
+        reply_one(&shell_text("bad again")),
         reply_one("done"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, true, true);
+    let cfg = config(&tmp, &stub.base_url, true);
     let mock = Arc::new(MockExecutor::new());
     for _ in 0..2 {
         mock.script_result_with(
@@ -4558,7 +4405,7 @@ fn d2_mixed_turn_links_only_the_inserted_message() {
     }
     let release = gate_worker(&mut session);
     assert_eq!(send(&mut session, &cfg, "q"), SendOutcome::Dispatched);
-    drive_until(&mut session, &fixture_doc(), |batch| {
+    drive_until(&mut session, |batch| {
         batch
             .iter()
             .filter(|o| {
@@ -4571,11 +4418,11 @@ fn d2_mixed_turn_links_only_the_inserted_message() {
                 )
             })
             .count()
-            == 2
+            >= 2
     });
     d2_replay::check_live(&logger);
     release.send(()).unwrap();
-    wait_turn_end(&mut session, &fixture_doc());
+    wait_turn_end(&mut session);
     assert_eq!(
         close.close(Instant::now() + Duration::from_secs(1)),
         RecordingStatus::Complete
@@ -4608,26 +4455,23 @@ fn d2_mixed_turn_links_only_the_inserted_message() {
         assert_eq!(link["origin_request"], i);
         assert_eq!(
             link["kind"],
-            ["fetched", "refusal", "output", "output"][i - 1]
+            ["refusal", "output", "output", "refusal"][i - 1]
         );
         assert_eq!(
             link["message_index"],
             wire["messages"].as_array().unwrap().len() - 1
         );
-        if i == 1 {
-            assert_eq!(link["retrieval_id"], 1);
-        } else {
-            assert_eq!(link["execution_id"], i - 1);
-        }
+        assert_eq!(link["execution_id"], i);
     }
     let attempts = events_of(&rows, "execution_attempt");
-    assert_eq!(attempts.len(), 1);
-    assert_eq!(attempts[0]["origin_request"], 2);
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["origin_request"], 1);
+    assert_eq!(attempts[1]["origin_request"], 4);
     let starts = events_of(&rows, "execution_start");
     assert_eq!(starts.len(), 2);
     assert_ne!(starts[0]["dispatch_id"], starts[1]["dispatch_id"]);
-    assert_eq!(starts[0]["origin_request"], 3);
-    assert_eq!(starts[1]["origin_request"], 4);
+    assert_eq!(starts[0]["origin_request"], 2);
+    assert_eq!(starts[1]["origin_request"], 3);
     let ends = events_of(&rows, "execution_end");
     assert_eq!(ends.len(), 2);
     for (i, row) in rows.iter().enumerate() {
@@ -4638,7 +4482,7 @@ fn d2_mixed_turn_links_only_the_inserted_message() {
         assert_eq!(row["origin_request"], starts[i]["origin_request"]);
         assert_eq!(row["exit_code"], 7);
         assert_eq!(row["artifact_status"], "omitted_redaction_unavailable");
-        let body: serde_json::Value = serde_json::from_slice(&bodies[i + 3]).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bodies[i + 2]).unwrap();
         assert_eq!(
             row["observation"],
             body["messages"].as_array().unwrap().last().unwrap()["content"]

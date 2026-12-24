@@ -104,8 +104,9 @@ pub struct Profile {
     pub system_prompt_extra: Option<String>,
     pub context_policy: Option<ContextPolicy>,
     /// The `[capabilities]` section, typed. The
-    /// default (an omitted section, or an omitted
-    /// `need` inside it) is NEED enabled.
+    /// default (an omitted section or omitted `shell`)
+    /// leaves shell disabled. The retired `need` key is
+    /// accepted on read and ignored.
     pub capabilities: Capabilities,
 }
 
@@ -351,7 +352,7 @@ pub fn resolve_profile_path(dir: &Path, name: &str) -> Result<PathBuf, ProfileEr
 /// `provider` (C1.1) are all malformed. So are an
 /// unknown key inside `[capabilities]`, a
 /// non-table `capabilities`, and a non-boolean
-/// `need` (C2).
+/// `shell` or retired `need`.
 pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     let malformed = |reason: String| ProfileError::Malformed {
         name: name.to_string(),
@@ -376,35 +377,37 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
             )));
         }
     }
-    // The capabilities section (C2/SE1): a table holding `need`
-    // and `shell`, booleans. Omitted section/key ⇒ the
-    // intrinsic default (need enabled, shell disabled).
+    // The capabilities section (SE1): a table holding `shell`, a
+    // boolean. The retired `need` key is accepted and ignored so
+    // old profile files keep loading; other unknown keys still
+    // reject. Omitted section/key ⇒ shell disabled.
     let capabilities = match table.get("capabilities") {
         None => Capabilities::default(),
         Some(v) => {
             let caps = v.as_table().ok_or_else(|| {
-                malformed("'capabilities' must be a table (write [capabilities] with need = true/false and/or shell = true/false)".to_string())
+                malformed("'capabilities' must be a table (write [capabilities] with shell = true/false)".to_string())
             })?;
             for key in caps.keys() {
                 if key != "need" && key != "shell" {
                     return Err(malformed(format!(
-                        "unknown capability '{key}' — the implemented capabilities are 'need' and 'shell'"
+                        "unknown capability '{key}' — the implemented capability is 'shell' (the retired 'need' key is accepted but ignored)"
                     )));
                 }
             }
-            let need = match caps.get("need") {
-                None => true,
-                Some(v) => v.as_bool().ok_or_else(|| {
-                    malformed("'capabilities.need' must be a boolean (true or false)".to_string())
-                })?,
-            };
+            if let Some(v) = caps.get("need") {
+                if v.as_bool().is_none() {
+                    return Err(malformed(
+                        "'capabilities.need' must be a boolean (true or false)".to_string(),
+                    ));
+                }
+            }
             let shell = match caps.get("shell") {
                 None => false,
                 Some(v) => v.as_bool().ok_or_else(|| {
                     malformed("'capabilities.shell' must be a boolean (true or false)".to_string())
                 })?,
             };
-            Capabilities { need, shell }
+            Capabilities { shell }
         }
     };
     let string_field = |key: &str| -> Result<Option<String>, ProfileError> {
@@ -620,21 +623,15 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
             )
         ));
     }
-    // The capabilities section (C2/SE1): a capture writes every
-    // capability explicitly at its resolved value; a plain render
-    // writes only keys that depart from the intrinsic defaults
-    // (need = true, shell = false), so an omitted section or key
-    // resolves to exactly the same values.
-    let need_explicit = explicit || !profile.capabilities.need;
+    // The capabilities section (SE1): a capture writes `shell`
+    // explicitly at its resolved value; a plain render writes it
+    // only when it departs from the intrinsic default (false), so
+    // an omitted section or key resolves to the same value. New
+    // writes never emit the retired `need` key.
     let shell_explicit = explicit || profile.capabilities.shell;
-    if need_explicit || shell_explicit {
+    if shell_explicit {
         text.push_str("\n[capabilities]\n");
-        if need_explicit {
-            text.push_str(&format!("need = {}\n", profile.capabilities.need));
-        }
-        if shell_explicit {
-            text.push_str(&format!("shell = {}\n", profile.capabilities.shell));
-        }
+        text.push_str(&format!("shell = {}\n", profile.capabilities.shell));
     }
     text
 }
@@ -658,7 +655,6 @@ pub fn profile_template(name: &str) -> String {
          # context_policy = \"view\"\n\
          \n\
          # [capabilities]\n\
-         # need = true\n\
          # shell = false\n"
     )
 }
@@ -750,10 +746,6 @@ pub struct ProfileChanges {
     pub model: Option<Option<String>>,
     pub system_prompt_extra: Option<Option<String>>,
     pub context_policy: Option<Option<ContextPolicy>>,
-    /// The `[capabilities] need` setting (C2):
-    /// `Some(Some(b))` sets it, `Some(None)` clears
-    /// it (back to the intrinsic default, enabled).
-    pub need: Option<Option<bool>>,
     /// The `[capabilities] shell` setting (SE1):
     /// `Some(Some(b))` sets it, `Some(None)` clears
     /// it (back to the intrinsic default, disabled).
@@ -843,17 +835,19 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
         .context_policy
         .map(|v| v.map(|p| p.as_str().to_string()));
     apply("context_policy", &policy_change, &mut out);
-    if let Some(need) = &changes.need {
-        set_capability_span(&mut out, "need", *need);
-    }
     if let Some(shell) = &changes.shell {
         set_capability_span(&mut out, "shell", *shell);
     }
+    // A profile write omits the retired `need` key: loading old
+    // files ignores it, and editing one retires it safely on the
+    // next write without touching any other field or comment.
+    set_capability_span(&mut out, "need", None);
     out
 }
 
-/// Set (or, with `None`, clear) one capability key (`need` or
-/// `shell`) inside the `[capabilities]` table of profile text.
+/// Set (or, with `None`, clear) one capability key (`shell`, or
+/// the retired `need` key when clearing it on a profile write)
+/// inside the `[capabilities]` table of profile text.
 /// The scalar span editor stops at the first table header by
 /// design, so the capability lives behind its own section-aware
 /// edit with the same preservation discipline: an existing value
@@ -926,7 +920,7 @@ fn set_capability_span(text: &mut String, key: &str, rendered: Option<bool>) {
             let Some(span) = find_assignment_in(text, sec.body.clone(), key) else {
                 return;
             };
-            // Remove the need line, preserving a
+            // Remove the capability line, preserving a
             // trailing comment as its own line (the
             // scalar clear's rule).
             let mut end = span.value_end;
@@ -998,7 +992,7 @@ fn set_capability_span(text: &mut String, key: &str, rendered: Option<bool>) {
 
 /// A `capabilities` value written WITHOUT a table
 /// header (§5 item 3): a dotted key
-/// (`capabilities.need = false`, `capabilities.shell = true`)
+/// (`capabilities.shell = true`, or a legacy `capabilities.need`)
 /// or an inline table (`capabilities = { need = false }`).
 /// Both are valid TOML that `parse_profile` accepts, so the
 /// editor must agree with the parser on them.
@@ -2265,120 +2259,88 @@ mod tests {
     }
 
     #[test]
-    fn c2_capabilities_parse_defaults_and_strictness() {
-        // Omitted section / omitted key ⇒ enabled.
-        assert!(parse_profile("x", "").unwrap().capabilities.need);
-        assert!(parse_profile("x", "[capabilities]\n").unwrap().capabilities.need);
-        // Explicit values.
-        assert!(parse_profile("x", "[capabilities]\nneed = true\n").unwrap().capabilities.need);
-        assert!(!parse_profile("x", "[capabilities]\nneed = false\n").unwrap().capabilities.need);
+    fn capabilities_parse_defaults_strictness_and_retired_need() {
+        // Omitted section / omitted key ⇒ shell disabled.
+        assert!(!parse_profile("x", "").unwrap().capabilities.shell);
+        assert!(!parse_profile("x", "[capabilities]\n").unwrap().capabilities.shell);
+        // Explicit shell values.
+        assert!(parse_profile("x", "[capabilities]\nshell = true\n").unwrap().capabilities.shell);
+        assert!(!parse_profile("x", "[capabilities]\nshell = false\n").unwrap().capabilities.shell);
+        // The retired need key is accepted and ignored.
+        assert!(!parse_profile("x", "[capabilities]\nneed = true\n").unwrap().capabilities.shell);
+        assert!(!parse_profile("x", "[capabilities]\nneed = false\n").unwrap().capabilities.shell);
+        assert!(parse_profile("x", "[capabilities]\nneed = false\nshell = true\n")
+            .unwrap()
+            .capabilities
+            .shell);
         // Unknown capability, wrong types, non-table
-        // section: all malformed through the strict
-        // contract.
+        // section: all malformed through the strict contract.
         assert!(parse_profile("x", "[capabilities]\nneed = false\nbogus = true\n").is_err());
         let err = parse_profile("x", "[capabilities]\nbogus = true\n").unwrap_err();
         assert!(
             err.to_string().contains("need") && err.to_string().contains("shell"),
-            "unknown-key message names both capabilities: {err}"
+            "unknown-key message names the retired key and shell: {err}"
         );
         assert!(parse_profile("x", "[capabilities]\nneed = \"false\"\n").is_err());
+        assert!(parse_profile("x", "[capabilities]\nneed = 0\n").is_err());
         assert!(parse_profile("x", "[capabilities]\nshell = \"true\"\n").is_err());
         assert!(parse_profile("x", "[capabilities]\nshell = 0\n").is_err());
-        assert!(parse_profile("x", "[capabilities]\nneed = 0\n").is_err());
         assert!(parse_profile("x", "capabilities = true\n").is_err());
         assert!(parse_profile("x", "capabilities = \"need\"\n").is_err());
-        // The built-in default is NEED enabled, shell disabled.
-        assert!(Profile::builtin_default().capabilities.need);
+        // The built-in default is shell disabled.
         assert!(!Profile::builtin_default().capabilities.shell);
-        assert!(Capabilities::default().need);
         assert!(!Capabilities::default().shell);
-        // Profile without [capabilities] ⇒ shell false; explicit
-        // shell = true parses.
-        assert!(!parse_profile("x", "").unwrap().capabilities.shell);
-        assert!(parse_profile("x", "[capabilities]\nshell = true\n").unwrap().capabilities.shell);
-        assert!(parse_profile("x", "[capabilities]\nshell = true\n").unwrap().capabilities.need);
-        assert!(!parse_profile("x", "[capabilities]\nshell = true\nneed = false\n")
-            .unwrap()
-            .capabilities
-            .need);
     }
 
     #[test]
-    fn c2_capabilities_resolution_and_overrides() {
+    fn capabilities_resolution_render_and_template() {
         let slice = AiSlice::default();
         let providers = providers();
         let profile = parse_profile(
             "r",
-            "provider = \"Alpha\"\n[capabilities]\nneed = false\n",
+            "provider = \"Alpha\"\n[capabilities]\nneed = false\nshell = true\n",
         )
         .unwrap();
         let cfg = resolve_profile_config(&providers, &slice, &profile).unwrap();
-        assert!(!cfg.capabilities.need, "the resolved config carries the profile's capability");
+        assert!(cfg.capabilities.shell, "the resolved config carries the profile's capability");
         // A provider override keeps the profile's
-        // capabilities (they are the profile's, not
-        // the provider's).
+        // capability (it is the profile's, not the provider's).
         let switched =
             apply_profile_overrides(&providers, &slice, &profile, &cfg, Some("Beta"), None)
                 .unwrap();
-        assert!(!switched.capabilities.need);
-        // The default regime stays enabled.
-        let cfg = resolve_profile_config(&providers, &slice, &Profile::builtin_default()).unwrap();
-        assert!(cfg.capabilities.need);
-    }
+        assert!(switched.capabilities.shell);
+        let default_cfg =
+            resolve_profile_config(&providers, &slice, &Profile::builtin_default()).unwrap();
+        assert!(!default_cfg.capabilities.shell);
 
-    #[test]
-    fn c2_render_capture_and_template_carry_capabilities() {
         let mut profile = Profile {
             name: "r".to_string(),
             provider: Some("Alpha".to_string()),
             ..Profile::default()
         };
-        // Plain render of an enabled profile omits the
-        // section (enabled is the intrinsic default);
-        // a capture writes it explicitly.
-        assert!(!render_profile(&profile, None).contains("[capabilities]"));
-        let capture = render_capture(&profile, None);
-        assert!(capture.contains("[capabilities]\nneed = true\n"), "{capture}");
-        assert_eq!(parse_profile("r", &capture).unwrap().capabilities, profile.capabilities);
-        // Disabled renders in both modes and parses back.
-        profile.capabilities = Capabilities {
-            need: false,
-            shell: false,
-        };
+        // Plain render of the default omits the section; a
+        // capture writes shell explicitly. Neither emits need.
         let rendered = render_profile(&profile, None);
-        assert!(rendered.contains("[capabilities]\nneed = false\n"), "{rendered}");
-        assert_eq!(parse_profile("r", &rendered).unwrap(), profile);
+        assert!(!rendered.contains("[capabilities]"), "{rendered}");
         let capture = render_capture(&profile, None);
+        assert!(capture.contains("[capabilities]\nshell = false\n"), "{capture}");
+        assert!(!capture.contains("need"), "{capture}");
         assert_eq!(parse_profile("r", &capture).unwrap().capabilities, profile.capabilities);
-        // The commented template parses (all comments)
-        // and documents the section, including the shell key.
+        profile.capabilities.shell = true;
+        let rendered = render_profile(&profile, None);
+        assert!(rendered.contains("[capabilities]\nshell = true\n"), "{rendered}");
+        assert!(!rendered.contains("need"), "{rendered}");
+        assert_eq!(parse_profile("r", &rendered).unwrap(), profile);
         let template = profile_template("r");
-        assert!(template.contains("# need = true"), "{template}");
         assert!(template.contains("# shell = false"), "{template}");
+        assert!(!template.contains("need"), "{template}");
         assert!(parse_profile("r", &template).is_ok());
     }
 
     #[test]
-    fn se1_shell_capability_renders_and_edits_in_every_representation() {
-        // Render and capture carry shell = true; capture always
-        // writes both keys explicitly and parses back.
-        let mut profile = Profile {
-            name: "r".to_string(),
-            provider: Some("Alpha".to_string()),
-            ..Profile::default()
-        };
-        profile.capabilities.shell = true;
-        let rendered = render_profile(&profile, None);
-        assert!(rendered.contains("shell = true"), "{rendered}");
-        assert!(!rendered.contains("need = true"), "default need stays omitted: {rendered}");
-        assert_eq!(parse_profile("r", &rendered).unwrap().capabilities, profile.capabilities);
-        let capture = render_capture(&profile, None);
-        assert!(capture.contains("need = true"), "{capture}");
-        assert!(capture.contains("shell = true"), "{capture}");
-        assert_eq!(parse_profile("r", &capture).unwrap().capabilities, profile.capabilities);
-
-        // Section form: toggle shell both ways, keeping need.
-        let text = "provider = \"Alpha\"\n\n[capabilities] # caps\nneed = false\n";
+    fn shell_capability_renders_and_edits_in_every_representation() {
+        // Section form: toggle shell both ways, preserving comments.
+        let text = "provider = \"Alpha\"\n\n[capabilities] # caps\nshell = false # note\n# section note\n";
         let out = edit_profile_text(
             text,
             &ProfileChanges {
@@ -2388,7 +2350,8 @@ mod tests {
         );
         let parsed = parse_profile("x", &out).unwrap();
         assert!(parsed.capabilities.shell, "{out}");
-        assert!(!parsed.capabilities.need, "{out}");
+        assert!(out.contains("shell = true # note"), "{out}");
+        assert!(out.contains("# section note"), "{out}");
         let out = edit_profile_text(
             &out,
             &ProfileChanges {
@@ -2398,23 +2361,20 @@ mod tests {
         );
         let parsed = parse_profile("x", &out).unwrap();
         assert!(!parsed.capabilities.shell, "{out}");
-        assert!(!parsed.capabilities.need, "need survives the shell clear: {out}");
-        assert!(out.contains("need = false"), "{out}");
-        // Clearing need while shell stays keeps the section.
-        let text = "[capabilities]\nneed = false\nshell = true\n";
+        assert!(!out.contains("[capabilities]"), "{out}");
+        assert!(out.contains("# note"), "{out}");
+        assert!(out.contains("# section note"), "{out}");
+
+        // Dotted form.
+        let text = "provider = \"Alpha\"\ncapabilities.shell = false\n";
         let out = edit_profile_text(
             text,
             &ProfileChanges {
-                need: Some(None),
+                shell: Some(Some(true)),
                 ..ProfileChanges::default()
             },
         );
-        let parsed = parse_profile("x", &out).unwrap();
-        assert!(parsed.capabilities.need, "{out}");
-        assert!(parsed.capabilities.shell, "{out}");
-        assert!(out.contains("[capabilities]"), "{out}");
-        assert!(out.contains("shell = true"), "{out}");
-        // Clearing the last key removes the section.
+        assert!(parse_profile("x", &out).unwrap().capabilities.shell, "{out}");
         let out = edit_profile_text(
             &out,
             &ProfileChanges {
@@ -2422,58 +2382,18 @@ mod tests {
                 ..ProfileChanges::default()
             },
         );
-        assert!(!out.contains("[capabilities]"), "{out}");
-        assert!(parse_profile("x", &out).unwrap().capabilities == Capabilities::default());
+        assert!(!out.contains("capabilities.shell"), "{out}");
+        assert!(!parse_profile("x", &out).unwrap().capabilities.shell, "{out}");
 
-        // Headerless dotted form: setting shell next to an
-        // existing dotted need writes a second dotted key.
-        let text = "provider = \"Alpha\"\ncapabilities.need = false\n";
+        // Inline-table form, including an empty table.
         let out = edit_profile_text(
-            text,
+            "capabilities = { shell = false }\n",
             &ProfileChanges {
                 shell: Some(Some(true)),
                 ..ProfileChanges::default()
             },
         );
-        let parsed = parse_profile("x", &out).unwrap();
-        assert!(parsed.capabilities.shell, "{out}");
-        assert!(!parsed.capabilities.need, "{out}");
-        // Clearing each dotted key edits only its own line.
-        let out = edit_profile_text(
-            &out,
-            &ProfileChanges {
-                need: Some(None),
-                ..ProfileChanges::default()
-            },
-        );
-        let parsed = parse_profile("x", &out).unwrap();
-        assert!(parsed.capabilities.need, "{out}");
-        assert!(parsed.capabilities.shell, "{out}");
-
-        // Inline-table form: toggle shell in place, then clear it
-        // without disturbing need; clearing the last entry removes
-        // the whole assignment line.
-        let text = "capabilities = { need = false }\n";
-        let out = edit_profile_text(
-            text,
-            &ProfileChanges {
-                shell: Some(Some(true)),
-                ..ProfileChanges::default()
-            },
-        );
-        let parsed = parse_profile("x", &out).unwrap();
-        assert!(parsed.capabilities.shell, "{out}");
-        assert!(!parsed.capabilities.need, "{out}");
-        let out = edit_profile_text(
-            &out,
-            &ProfileChanges {
-                need: Some(None),
-                ..ProfileChanges::default()
-            },
-        );
-        let parsed = parse_profile("x", &out).unwrap();
-        assert!(parsed.capabilities.need, "{out}");
-        assert!(parsed.capabilities.shell, "{out}");
+        assert!(parse_profile("x", &out).unwrap().capabilities.shell, "{out}");
         let out = edit_profile_text(
             &out,
             &ProfileChanges {
@@ -2482,9 +2402,6 @@ mod tests {
             },
         );
         assert!(!out.contains("capabilities"), "no empty inline husk: {out}");
-        assert!(parse_profile("x", &out).unwrap().capabilities == Capabilities::default());
-
-        // An empty inline table gets the key inserted.
         let out = edit_profile_text(
             "capabilities = {}\n",
             &ProfileChanges {
@@ -2493,15 +2410,37 @@ mod tests {
             },
         );
         assert!(parse_profile("x", &out).unwrap().capabilities.shell, "{out}");
+
+        // Retired need is omitted by a profile write, preserving
+        // unrelated comments and string contents.
+        let text = "provider = \"Alpha\"\n\n[capabilities] # caps\nneed = false # old note\n";
+        let out = edit_profile_text(text, &ProfileChanges::default());
+        let parsed = parse_profile("x", &out).unwrap();
+        assert!(!parsed.capabilities.shell, "{out}");
+        assert!(!out.contains("need ="), "{out}");
+        assert!(out.contains("# old note"), "{out}");
+        let text = "provider = \"Alpha\"\nsystem_prompt_extra = \"\"\"\n[capabilities]\nneed = false\n\"\"\"\n";
+        let out = edit_profile_text(
+            text,
+            &ProfileChanges {
+                shell: Some(Some(true)),
+                ..ProfileChanges::default()
+            },
+        );
+        let parsed = parse_profile("x", &out).unwrap();
+        assert!(parsed.capabilities.shell, "{out}");
+        assert_eq!(
+            parsed.system_prompt_extra.as_deref(),
+            Some("[capabilities]\nneed = false\n"),
+            "{out}"
+        );
+        assert_eq!(out.matches("[capabilities]").count(), 2, "one real section appended: {out}");
     }
 
     #[test]
-    fn se1_f_freshness_change_detects_capabilities_only_differences() {
-        // SE1-F deliberately changes the SE1 guard: a capability-only
-        // difference now refuses the stale preparation.
+    fn se1_f_freshness_change_detects_shell_capability_only_differences() {
         let installed = crate::client::AiConfig::default();
         let mut fresh = installed.clone();
-        fresh.capabilities.need = !installed.capabilities.need;
         fresh.capabilities.shell = !installed.capabilities.shell;
         assert_eq!(
             crate::client::freshness_change(&installed, &fresh),
@@ -2519,10 +2458,9 @@ mod tests {
         };
         let omitted = resolve("provider = \"Alpha\"\n");
         for (label, text) in [
-            ("need explicit default", "provider = \"Alpha\"\n[capabilities]\nneed = true\n"),
             ("shell explicit default", "provider = \"Alpha\"\n[capabilities]\nshell = false\n"),
             (
-                "both explicit defaults",
+                "retired need explicit",
                 "provider = \"Alpha\"\n[capabilities]\nneed = true\nshell = false\n",
             ),
         ] {
@@ -2534,7 +2472,7 @@ mod tests {
                 "{label}: equivalent effective capabilities are not a freshness change"
             );
         }
-        let changed = resolve("provider = \"Alpha\"\n[capabilities]\nneed = false\n");
+        let changed = resolve("provider = \"Alpha\"\n[capabilities]\nshell = true\n");
         assert_eq!(
             crate::client::freshness_change(&omitted, &changed),
             Some(crate::client::FreshnessChange::CapabilitiesChanged)
@@ -2542,73 +2480,7 @@ mod tests {
     }
 
     #[test]
-    fn c2_edit_need_span_preserves_comments_and_unrelated_fields() {
-        // Set where no section stands: appended.
-        let text = "# my note\nprovider = \"Alpha\" # keep me\ncontext_policy = \"view\"\n";
-        let changes = ProfileChanges {
-            need: Some(Some(false)),
-            ..ProfileChanges::default()
-        };
-        let out = edit_profile_text(text, &changes);
-        let parsed = parse_profile("x", &out).unwrap();
-        assert!(!parsed.capabilities.need, "{out}");
-        assert_eq!(parsed.provider.as_deref(), Some("Alpha"), "{out}");
-        assert!(out.contains("# my note"), "{out}");
-        assert!(out.contains("provider = \"Alpha\" # keep me"), "{out}");
-        // Replace inside the standing section: the
-        // value span only; the trailing comment and a
-        // comment inside the section survive.
-        let text = "provider = \"Alpha\"\n\n[capabilities] # caps\nneed = false # turn it on later\n# section note\n";
-        let changes = ProfileChanges {
-            need: Some(Some(true)),
-            ..ProfileChanges::default()
-        };
-        let out = edit_profile_text(text, &changes);
-        assert!(out.contains("need = true # turn it on later"), "{out}");
-        assert!(out.contains("# section note"), "{out}");
-        assert!(parse_profile("x", &out).unwrap().capabilities.need);
-        // A scalar edit does not disturb the section
-        // below the first header.
-        let changes = ProfileChanges {
-            provider: Some(Some("Beta".to_string())),
-            ..ProfileChanges::default()
-        };
-        let out = edit_profile_text(&out, &changes);
-        let parsed = parse_profile("x", &out).unwrap();
-        assert_eq!(parsed.provider.as_deref(), Some("Beta"), "{out}");
-        assert!(parsed.capabilities.need, "{out}");
-        // Clear: the need line goes; with only a
-        // comment left, the header goes too, the
-        // comment stays.
-        let changes = ProfileChanges {
-            need: Some(None),
-            ..ProfileChanges::default()
-        };
-        let out = edit_profile_text(&out, &changes);
-        let parsed = parse_profile("x", &out).unwrap();
-        assert!(parsed.capabilities.need, "cleared ⇒ intrinsic default enabled: {out}");
-        assert!(!out.contains("[capabilities]"), "{out}");
-        assert!(out.contains("# turn it on later"), "{out}");
-        // A [capabilities]-shaped line inside a
-        // multiline prompt is content, not a header.
-        let text = "provider = \"Alpha\"\nsystem_prompt_extra = \"\"\"\n[capabilities]\nneed = false\n\"\"\"\n";
-        let changes = ProfileChanges {
-            need: Some(Some(false)),
-            ..ProfileChanges::default()
-        };
-        let out = edit_profile_text(text, &changes);
-        let parsed = parse_profile("x", &out).unwrap();
-        assert!(!parsed.capabilities.need, "{out}");
-        assert_eq!(
-            parsed.system_prompt_extra.as_deref(),
-            Some("[capabilities]\nneed = false\n"),
-            "{out}"
-        );
-        assert_eq!(out.matches("[capabilities]").count(), 2, "one real section appended: {out}");
-    }
-
-    #[test]
-    fn c2_update_profile_writes_capabilities_through_the_transaction() {
+    fn update_profile_writes_shell_and_retires_need_through_the_transaction() {
         let dir = crate::temp::TestDir::new("gev-c2-update");
         let pdir = dir.join("profiles");
         std::fs::create_dir_all(&pdir).unwrap();
@@ -2621,73 +2493,88 @@ mod tests {
             &pdir,
             "r",
             &ProfileChanges {
-                need: Some(Some(false)),
+                shell: Some(Some(true)),
                 ..ProfileChanges::default()
             },
         )
         .unwrap();
-        assert!(!updated.capabilities.need);
+        assert!(updated.capabilities.shell);
         let text = std::fs::read_to_string(pdir.join("r.toml")).unwrap();
+        assert!(text.contains("shell = true"), "{text}");
         assert!(text.contains("# note"), "{text}");
         assert!(text.contains("provider = \"Alpha\" # keep"), "{text}");
         let updated = update_profile(
             &pdir,
             "r",
             &ProfileChanges {
-                need: Some(None),
+                shell: Some(None),
                 ..ProfileChanges::default()
             },
         )
         .unwrap();
-        assert!(updated.capabilities.need);
+        assert!(!updated.capabilities.shell);
+        // A legacy file retires need on its next write.
+        std::fs::write(
+            pdir.join("legacy.toml"),
+            "# keep\nprovider = \"Alpha\"\n[capabilities]\nneed = false\n",
+        )
+        .unwrap();
+        let updated = update_profile(
+            &pdir,
+            "legacy",
+            &ProfileChanges {
+                provider: Some(Some("Beta".to_string())),
+                ..ProfileChanges::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.provider.as_deref(), Some("Beta"));
+        let text = std::fs::read_to_string(pdir.join("legacy.toml")).unwrap();
+        assert!(!text.contains("need"), "{text}");
+        assert!(text.contains("# keep"), "{text}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    // §5 item 1: a missing top-level scalar appended
-    // while a `[capabilities]` section stands must
-    // land in the TOP-LEVEL space (before the first
-    // table header), never inside the section — for
-    // every scalar field the span editor writes.
     #[test]
-    fn c2x_scalar_append_lands_above_the_capabilities_section() {
-        let base = "provider = \"Alpha\"\n\n[capabilities]\nneed = false\n";
-        // provider: the section is the whole file.
+    fn scalar_append_lands_above_the_capabilities_section() {
+        let base = "provider = \"Alpha\"\n\n[capabilities]\nshell = true\n";
         let out = edit_profile_text(
-            "[capabilities]\nneed = false\n",
+            "[capabilities]\nshell = true\n",
             &ProfileChanges {
                 provider: Some(Some("Alpha".to_string())),
                 ..ProfileChanges::default()
             },
         );
-        let parsed = parse_profile("x", &out)
-            .unwrap_or_else(|e| panic!("provider append broke the profile: {e:?}\n{out}"));
+        let parsed = parse_profile("x", &out).unwrap();
         assert_eq!(parsed.provider.as_deref(), Some("Alpha"), "{out}");
-        assert!(!parsed.capabilities.need, "{out}");
-        // model.
-        let out = edit_profile_text(
-            base,
-            &ProfileChanges {
-                model: Some(Some("a-9".to_string())),
-                ..ProfileChanges::default()
-            },
-        );
-        let parsed = parse_profile("x", &out)
-            .unwrap_or_else(|e| panic!("model append broke the profile: {e:?}\n{out}"));
-        assert_eq!(parsed.model.as_deref(), Some("a-9"), "{out}");
-        assert!(!parsed.capabilities.need, "{out}");
-        // system_prompt_extra.
-        let out = edit_profile_text(
-            base,
-            &ProfileChanges {
-                system_prompt_extra: Some(Some("be terse".to_string())),
-                ..ProfileChanges::default()
-            },
-        );
-        let parsed = parse_profile("x", &out)
-            .unwrap_or_else(|e| panic!("prompt append broke the profile: {e:?}\n{out}"));
-        assert_eq!(parsed.system_prompt_extra.as_deref(), Some("be terse"), "{out}");
-        assert!(!parsed.capabilities.need, "{out}");
-        // context_policy.
+        assert!(parsed.capabilities.shell, "{out}");
+        for (label, changes, check) in [
+            (
+                "model",
+                ProfileChanges {
+                    model: Some(Some("a-9".to_string())),
+                    ..ProfileChanges::default()
+                },
+                "a-9",
+            ),
+            (
+                "prompt",
+                ProfileChanges {
+                    system_prompt_extra: Some(Some("be terse".to_string())),
+                    ..ProfileChanges::default()
+                },
+                "be terse",
+            ),
+        ] {
+            let out = edit_profile_text(base, &changes);
+            let parsed = parse_profile("x", &out).unwrap();
+            assert!(parsed.capabilities.shell, "{label}: {out}");
+            if label == "model" {
+                assert_eq!(parsed.model.as_deref(), Some(check), "{out}");
+            } else {
+                assert_eq!(parsed.system_prompt_extra.as_deref(), Some(check), "{out}");
+            }
+        }
         let out = edit_profile_text(
             base,
             &ProfileChanges {
@@ -2695,16 +2582,13 @@ mod tests {
                 ..ProfileChanges::default()
             },
         );
-        let parsed = parse_profile("x", &out)
-            .unwrap_or_else(|e| panic!("policy append broke the profile: {e:?}\n{out}"));
+        let parsed = parse_profile("x", &out).unwrap();
         assert_eq!(parsed.context_policy, Some(ContextPolicy::Full), "{out}");
-        assert!(!parsed.capabilities.need, "{out}");
-        // Through the transaction as well: the file
-        // on disk parses and carries both fields.
+        assert!(parsed.capabilities.shell, "{out}");
         let dir = crate::temp::TestDir::new("gev-c2x-scalar");
         let pdir = dir.join("profiles");
         std::fs::create_dir_all(&pdir).unwrap();
-        std::fs::write(pdir.join("r.toml"), "[capabilities]\nneed = false\n").unwrap();
+        std::fs::write(pdir.join("r.toml"), "[capabilities]\nshell = true\n").unwrap();
         let updated = update_profile(
             &pdir,
             "r",
@@ -2714,37 +2598,29 @@ mod tests {
                 ..ProfileChanges::default()
             },
         )
-        .unwrap_or_else(|e| panic!("transactional scalar append refused: {e:?}"));
+        .unwrap();
         assert_eq!(updated.provider.as_deref(), Some("Alpha"));
         assert_eq!(updated.model.as_deref(), Some("a-9"));
-        assert!(!updated.capabilities.need);
+        assert!(updated.capabilities.shell);
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    // §5 item 2: `record_model_pick` under a standing
-    // `[capabilities]` section keeps the C1
-    // association guarantees: omitted provider ⇒
-    // provider+model written together; omitted model
-    // ⇒ model written alone at the top level; a
-    // different named provider ⇒ nothing written.
     #[test]
-    fn c2x_record_model_pick_with_capabilities_section() {
+    fn record_model_pick_with_capabilities_section() {
         let dir = crate::temp::TestDir::new("gev-c2x-pick");
         let pdir = dir.join("profiles");
         std::fs::create_dir_all(&pdir).unwrap();
-        // Omits provider and model.
-        std::fs::write(pdir.join("a.toml"), "[capabilities]\nneed = false\n").unwrap();
+        std::fs::write(pdir.join("a.toml"), "[capabilities]\nshell = true\n").unwrap();
         let outcome = record_model_pick(&pdir, "a", "Alpha", "a-2")
             .unwrap_or_else(|e| panic!("pick under omitted provider refused: {e:?}"));
         assert_eq!(outcome, ModelPick::ProviderAndModel);
         let loaded = load_profile(&pdir, "a").unwrap();
         assert_eq!(loaded.provider.as_deref(), Some("Alpha"));
         assert_eq!(loaded.model.as_deref(), Some("a-2"));
-        assert!(!loaded.capabilities.need, "the capability survives the pick");
-        // Names the provider, omits the model.
+        assert!(loaded.capabilities.shell, "the capability survives the pick");
         std::fs::write(
             pdir.join("b.toml"),
-            "provider = \"Alpha\"\n\n[capabilities]\nneed = false\n",
+            "provider = \"Alpha\"\n\n[capabilities]\nshell = true\n",
         )
         .unwrap();
         let outcome = record_model_pick(&pdir, "b", "Alpha", "a-3")
@@ -2752,10 +2628,8 @@ mod tests {
         assert_eq!(outcome, ModelPick::ModelOnly);
         let loaded = load_profile(&pdir, "b").unwrap();
         assert_eq!(loaded.model.as_deref(), Some("a-3"));
-        assert!(!loaded.capabilities.need);
-        // Names a DIFFERENT provider: run-only, the
-        // file is byte-identical afterwards.
-        let before = "provider = \"Beta\"\n\n[capabilities]\nneed = false\n";
+        assert!(loaded.capabilities.shell);
+        let before = "provider = \"Beta\"\n\n[capabilities]\nshell = true\n";
         std::fs::write(pdir.join("c.toml"), before).unwrap();
         let outcome = record_model_pick(&pdir, "c", "Alpha", "a-2").unwrap();
         assert_eq!(
@@ -2768,107 +2642,75 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    // §5 item 3: the parser and the span editor agree
-    // on every valid TOML representation of the
-    // capability: quoted and escaped table headers,
-    // dotted keys and inline tables all parse, and a
-    // scoped set/clear through the editor re-parses
-    // to the intended value.
     #[test]
-    fn c2x_capability_representations_parse_and_edit_in_agreement() {
+    fn capability_representations_parse_and_edit_in_agreement() {
         let representations = [
-            "[\"capabilities\"]\nneed = false\n",
-            "['capabilities']\nneed = false\n",
-            "[\"capabilit\\u0069es\"]\nneed = false\n",
-            "capabilities.need = false\n",
-            "capabilities = { need = false }\n",
+            "[\"capabilities\"]\nshell = true\n",
+            "['capabilities']\nshell = true\n",
+            "[\"capabilit\\u0069es\"]\nshell = true\n",
+            "capabilities.shell = true\n",
+            "capabilities = { shell = true }\n",
         ];
         for text in representations {
             let parsed = parse_profile("x", text)
                 .unwrap_or_else(|e| panic!("representation must parse: {e:?}\n{text}"));
-            assert!(!parsed.capabilities.need, "{text}");
-            // Set (to the other value) through the
-            // editor: the result must re-parse to it.
+            assert!(parsed.capabilities.shell, "{text}");
             let out = edit_profile_text(
                 text,
                 &ProfileChanges {
-                    need: Some(Some(true)),
+                    shell: Some(Some(false)),
                     ..ProfileChanges::default()
                 },
             );
             let parsed = parse_profile("x", &out).unwrap_or_else(|e| {
                 panic!("set through the editor broke the representation: {e:?}\n{out}")
             });
-            assert!(parsed.capabilities.need, "set must take effect:\n{out}");
-            // Clear: back to the intrinsic default.
+            assert!(!parsed.capabilities.shell, "set must take effect:\n{out}");
             let out = edit_profile_text(
                 text,
                 &ProfileChanges {
-                    need: Some(None),
+                    shell: Some(None),
                     ..ProfileChanges::default()
                 },
             );
             let parsed = parse_profile("x", &out).unwrap_or_else(|e| {
                 panic!("clear through the editor broke the representation: {e:?}\n{out}")
             });
-            assert!(parsed.capabilities.need, "clear must take effect:\n{out}");
+            assert!(!parsed.capabilities.shell, "clear returns to default:\n{out}");
         }
-        // An inline table without `need` yet: setting
-        // inserts the key inside the braces.
-        let out = edit_profile_text(
-            "capabilities = {}\n",
-            &ProfileChanges {
-                need: Some(Some(false)),
-                ..ProfileChanges::default()
-            },
-        );
-        let parsed = parse_profile("x", &out)
-            .unwrap_or_else(|e| panic!("inline insert broke the profile: {e:?}\n{out}"));
-        assert!(!parsed.capabilities.need, "{out}");
-        // A representation the schema rejects (unknown
-        // capability) refuses in the parser regardless
-        // of spelling — the editor never gets to write
-        // it through `update_profile` (which parses
-        // before editing).
         assert!(parse_profile("x", "[\"capabilities\"]\nbogus = true\n").is_err());
         assert!(parse_profile("x", "capabilities.bogus = true\n").is_err());
         assert!(parse_profile("x", "capabilities = { bogus = true }\n").is_err());
     }
 
-    // §5 item 4: clearing the capability preserves
-    // unrelated comments — including a comment on the
-    // `[capabilities]` header line itself, which the
-    // header-removal path must not take with it.
     #[test]
-    fn c2x_clearing_capability_preserves_header_comment() {
-        let text = "provider = \"Alpha\"\n[capabilities] # why this profile is quiet\nneed = false\n";
+    fn clearing_capability_preserves_header_comment() {
+        let text = "provider = \"Alpha\"\n[capabilities] # why this profile is quiet\nshell = true\n";
         let out = edit_profile_text(
             text,
             &ProfileChanges {
-                need: Some(None),
+                shell: Some(None),
                 ..ProfileChanges::default()
             },
         );
         let parsed = parse_profile("x", &out).unwrap();
-        assert!(parsed.capabilities.need, "cleared ⇒ default enabled: {out}");
+        assert!(!parsed.capabilities.shell, "cleared ⇒ default disabled: {out}");
         assert!(
             out.contains("# why this profile is quiet"),
             "the header comment survives the clear:\n{out}"
         );
         assert!(!out.contains("[capabilities]"), "no dangling header: {out}");
-        // Both comments at once: the header's and the
-        // need line's trailing comment both survive.
-        let text = "[capabilities] # header note\nneed = false # line note\n";
+        let text = "[capabilities] # header note\nshell = true # line note\n";
         let out = edit_profile_text(
             text,
             &ProfileChanges {
-                need: Some(None),
+                shell: Some(None),
                 ..ProfileChanges::default()
             },
         );
         assert!(out.contains("# header note"), "{out}");
         assert!(out.contains("# line note"), "{out}");
-        assert!(parse_profile("x", &out).unwrap().capabilities.need);
+        assert!(!parse_profile("x", &out).unwrap().capabilities.shell);
     }
 
     #[test]

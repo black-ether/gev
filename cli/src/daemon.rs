@@ -116,7 +116,7 @@
 //!   the full history is transmitted to the newly
 //!   selected provider, including user messages that
 //!   carry previously attached document context (the
-//!   assembled first message, fetched NEED content).
+//!   assembled first message and retained history).
 //!   This is deliberate and preserved: switching
 //!   providers mid-conversation never truncates or
 //!   re-assembles history.
@@ -189,7 +189,7 @@
 //!   ending (EOF, write error, client death) merely
 //!   detaches that consumer; the turn runs to
 //!   completion. Cancellation happens only through the
-//!   explicit operation: a `{ "version": 8,
+//!   explicit operation: a `{ "version": 9,
 //!   "cancel_turn": "<turn_id>" }` frame on the
 //!   control endpoint (below), answered
 //!   `{ "cancel_requested": "<turn_id>" }`, which sets
@@ -204,7 +204,7 @@
 //!   observed mid-drive does.
 //! - **Reattachment and replay.** A detached
 //!   execution's events are sequenced per execution
-//!   and buffered in order. A `{ "version": 8,
+//!   and buffered in order. A `{ "version": 9,
 //!   "attach": { "turn_id": …, "after_sequence": n } }`
 //!   frame on the control endpoint attaches a new
 //!   consumer: buffered events after `n` replay in
@@ -231,7 +231,7 @@
 //!   a subsequent consumer.
 //! - **Collection and expiry.** A completed record is
 //!   collected only on an explicit collection
-//!   acknowledgement — a `{ "version": 8,
+//!   acknowledgement — a `{ "version": 9,
 //!   "collect": "<turn_id>" }` frame the consumer sends
 //!   on its own connection after receiving `Released`
 //!   and deciding the outcome from `Finished` — never
@@ -291,14 +291,14 @@
 //!   daemon already answering for the root is a
 //!   duplicate refusal, and a child that exits first
 //!   is a startup failure reported with the log tail.
-//! - **Status.** A `{ "version": 8, "daemon_status":
+//! - **Status.** A `{ "version": 9, "daemon_status":
 //!   true }` control frame, answered with pid,
 //!   instance, uptime (daemon-measured), protocol
 //!   version, config root and whether the execution
 //!   permit is occupied — served on the never-Busy
 //!   control endpoint, so status works during an
 //!   execution. No session/execution listings.
-//! - **Shutdown.** A `{ "version": 8,
+//! - **Shutdown.** A `{ "version": 9,
 //!   "daemon_shutdown": true }` control frame. While
 //!   an execution holds the permit it REFUSES —
 //!   an active execution is never terminated by a
@@ -351,7 +351,6 @@ use std::time::{Duration, Instant};
 
 use gev_ai::ailog::{new_session_id, sha256_hex, TargetInfo};
 use gev_ai::client::{AiConfig, AiProviders, AuthMethod};
-use gev_ai::retrieval::{HostDocument, SectionEntry};
 use gev_ai::session::Session;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -391,9 +390,11 @@ use crate::{Selection, Turn};
 /// is all that crosses the wire; a profile's layer-1
 /// prompt text never does — and a retained session
 /// binds the profile identity it was created under.
+/// 9 removes the NEED-only document `sections` field
+/// and the retired answer/outcome NEED variants.
 ///
-/// v7-to-v8 transition (C1.4): a v7 daemon and a v8
-/// client refuse each other at admission and at the
+/// v8-to-v9 transition: a v8 daemon and a v9 client
+/// refuse each other at admission and at the
 /// request-frame check, with zero provider requests;
 /// the refusal names the incompatibility. Upgrading
 /// is orderly shutdown, never a kill: `gev daemon
@@ -405,7 +406,7 @@ use crate::{Selection, Turn};
 /// what the stop output counts, and by design they
 /// do not survive a restart. Stop the old daemon,
 /// then the new binary starts its own.
-const VERSION: u16 = 8;
+const VERSION: u16 = 9;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSY: &str = "the AI daemon is busy with another session";
@@ -706,23 +707,9 @@ struct Assembly {
 }
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Document {
     lines: Vec<String>,
-    sections: Vec<SectionEntry>,
-}
-
-impl HostDocument for Document {
-    fn source_lines(&self) -> &[String] {
-        &self.lines
-    }
-
-    fn section_entries(&self) -> Vec<SectionEntry> {
-        self.sections.clone()
-    }
-
-    fn find_match_lines(&self, term: &str) -> Vec<usize> {
-        crate::find_snapshot_lines(&self.lines, term)
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1868,7 +1855,6 @@ fn request_from_turn(
             .as_ref()
             .map_or_else(Document::default, |doc| Document {
                 lines: doc.lines.clone(),
-                sections: doc.sections.clone(),
             }),
         assembly: turn.doc.as_ref().map(|doc| Assembly {
             name: doc.name.clone(),
@@ -2206,13 +2192,6 @@ fn resolve(root: &Path, request: &Request) -> Result<AiConfig, String> {
     if request.version != VERSION {
         return Err("incompatible AI daemon protocol version".into());
     }
-    if request.document.sections.iter().any(|section| {
-        section.start_line == 0
-            || section.start_line > section.end_line
-            || section.end_line > request.document.lines.len()
-    }) {
-        return Err("the AI daemon was given invalid document section ranges".into());
-    }
     let ai = root.join("ai.toml");
     if !ai.is_file() {
         return Err("the daemon needs an existing keyless provider configuration".into());
@@ -2311,7 +2290,7 @@ fn whole_target(assembly: &Assembly, lines: &[String]) -> gev_ai::context::Targe
 /// fields `freshness_change` compares: the selection block, the
 /// provider name, the endpoint, the auth method, the credential
 /// reference (credential id or key env var), the model, and the
-/// effective capabilities (need and shell). A change in one of
+/// effective capability (shell). A change in one of
 /// those landing between resolution and dispatch refuses here,
 /// before anything is sent. This restores no client
 /// agreement: both resolutions are the daemon's own, from its own
@@ -2893,7 +2872,6 @@ fn serve_detached(
                 &request.question,
                 initial_message,
                 &target,
-                &request.document,
                 &request.logging,
                 || exec.cancel.load(Ordering::Acquire),
                 |event| {
@@ -3276,7 +3254,6 @@ fn serve_client(
                 &request.question,
                 initial_message,
                 &target,
-                &request.document,
                 &request.logging,
                 || cancel.load(Ordering::Acquire),
                 |event| {
@@ -3503,10 +3480,18 @@ mod tests {
             "initial_message": "assembled elsewhere",
             "ranges": [],
             "breadcrumb": "",
-            "document": {"lines": [], "sections": []},
+            "document": {"lines": []},
             "logging": "Off",
         });
         assert!(serde_json::from_value::<Request>(v1).is_err());
+        // The retired NEED-era document `sections` field is not part of the
+        // current contract and is denied like any other unknown field.
+        let mut stale_document = serde_json::to_value(
+            request_from_turn(&Turn::bare("q"), &Selection::NONE, "", LogSetting::Off, None, false),
+        )
+        .unwrap();
+        stale_document["document"]["sections"] = serde_json::json!([]);
+        assert!(serde_json::from_value::<Request>(stale_document).is_err());
         // An unknown field on an otherwise current shape is denied too.
         let mut v2 = serde_json::to_value(
             request_from_turn(&Turn::bare("q"), &Selection::NONE, "", LogSetting::Off, None, false),
@@ -3599,20 +3584,22 @@ mod tests {
             gev_ai::client::Capabilities::default()
         );
         assert!(recheck_fresh(&root, &request, &resolved).is_ok());
-        // Omitted capabilities resolve to the same effective defaults.
+        // Omitted capabilities and the retired need key resolve to the
+        // same effective capabilities.
         write_profile("");
         assert!(
             recheck_fresh(&root, &request, &resolved).is_ok(),
             "omitted and explicit default capabilities are equivalent"
         );
-        // Capability-only edits in either direction refuse.
+        write_profile("[capabilities]\nneed = false\n");
+        assert!(
+            recheck_fresh(&root, &request, &resolved).is_ok(),
+            "the retired need key is ignored"
+        );
+        // Capability-only shell edits in either direction refuse.
         for (caps, wording) in [
-            ("[capabilities]\nneed = false\n", "need false"),
-            ("[capabilities]\nshell = true\n", "shell true"),
-            (
-                "[capabilities]\nneed = false\nshell = true\n",
-                "need false, shell true",
-            ),
+            ("[capabilities]\nshell = true\n", "shell false to shell true"),
+            ("[capabilities]\nneed = true\nshell = true\n", "shell false to shell true"),
         ] {
             write_profile(caps);
             let error = recheck_fresh(&root, &request, &resolved)

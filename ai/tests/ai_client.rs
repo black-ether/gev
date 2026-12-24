@@ -1,9 +1,7 @@
 //! The AI client against a local stub HTTP server
 //! (std `TcpListener`, scripted responses — never a
 //! live API): a full SSE answer with reasoning and
-//! usage, a NEED reply parsing at the protocol level,
 //! 401/429 surfacing as error events, and cancel.
-//! The app-level NEED round-trip (fetch + resend) is
 //! covered by the PTY smoke and the app unit tests;
 //! here the wire behaviour is pinned directly.
 
@@ -231,10 +229,9 @@ fn full_sse_answer_with_reasoning_and_usage() {
 }
 
 #[test]
-fn need_reply_is_a_request_not_an_answer() {
-    // The client delivers the reply verbatim; the app
-    // layer's parse_need decides it is a fetch request.
-    // Pin both halves of that contract here.
+fn retired_need_text_is_an_ordinary_answer_on_the_wire() {
+    // The client delivers the reply verbatim; the retired NEED
+    // syntax is ordinary answer content, not a protocol request.
     let stub = start_stub(vec![sse_response(&[
         r#"{"choices":[{"delta":{"content":"NEED: lines 40-60"}}]}"#,
     ])]);
@@ -246,11 +243,6 @@ fn need_reply_is_a_request_not_an_answer() {
         }
     }
     assert_eq!(answer, "NEED: lines 40-60");
-    assert_eq!(
-        ai::parse_need(&answer),
-        Some(ai::Need::Lines(40, 60)),
-        "the app layer must read this reply as a fetch"
-    );
 }
 
 #[test]

@@ -4,10 +4,9 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::time::Instant;
 
 use gev_ai::client::{AiConfig, AiProviders};
-use gev_ai::retrieval::HostDocument;
 
 use crate::daemon;
-use crate::document::{build_file_document, EmptyDoc, SnapshotDoc};
+use crate::document::{build_file_document, SnapshotDoc};
 use crate::prepare::{dispatch_after_prepare, env_get, prepare_for_backend, Selection};
 use crate::prompt::{Prompt, TerminalPrompt};
 use crate::diagnostics::{Diagnostics, FlushWindow};
@@ -146,13 +145,13 @@ fn build_turn(spec: &AskSpec) -> Result<Turn, i32> {
 
 /// One turn's payload: the question (the log's
 /// and the send's own record), the target
-/// descriptor the logger records, and the
-/// document NEED fetches serve from (`None` —
-/// the empty document — for a document-free ask).
-/// The first user message is computed at send
-/// time from the resolved configuration's
-/// context policy (contract C9): the bare
-/// question, or the document's policy assembly.
+/// descriptor the logger records, and the optional
+/// document snapshot the initial context is built
+/// from (`None` for a document-free ask). The
+/// first user message is computed at send time
+/// from the resolved configuration's context policy
+/// (contract C9): the bare question, or the
+/// document's policy assembly.
 pub(super) struct Turn {
     pub(super) question: String,
     pub(super) target: gev_ai::ailog::TargetInfo,
@@ -160,13 +159,6 @@ pub(super) struct Turn {
 }
 
 impl Turn {
-    pub(super) fn document(&self) -> &dyn HostDocument {
-        match &self.doc {
-            Some(doc) => doc,
-            None => &EmptyDoc,
-        }
-    }
-
 pub(super)     fn bare(question: &str) -> Turn {
         Turn {
             question: question.to_string(),
@@ -233,7 +225,6 @@ pub(super) fn run_turn(
     eprintln!("{announce}");
     let setting = Setting::resolve(cfg, kind, log, log_dir_cfg, &env_get);
     let sink = (setting != Setting::Off).then(Diagnostics::stderr).flatten();
-    let doc = turn.document();
     let mut driver = session_driver::Driver::new_embedded(cfg.clone(), store, system_prompt, kind, setting);
     let mut output = session_driver::Output::default();
     let mut stale = None;
@@ -242,7 +233,6 @@ pub(super) fn run_turn(
             &turn.question,
             turn.first_message(cfg.context_policy),
             &turn.target,
-            doc,
             sink.as_ref(),
             || match verify_fresh() {
                 Ok(()) => true,

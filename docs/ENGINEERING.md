@@ -304,8 +304,8 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
   the installed config is compared against a fresh re-resolution on
   eight categories: profile identity, provider blocked, provider
   identity, full endpoint (origin and path), authentication method,
-  credential reference, model, and effective capabilities (`need` and
-  `shell`). **Any** difference refuses the send before transmission
+  credential reference, model, and effective capabilities (`shell`).
+  **Any** difference refuses the send before transmission
   and names the change. A model-only or capability-only change also
   refuses. The fresh values are never silently adopted for the
   refused turn (the editor lands them for the *next* send through
@@ -317,7 +317,7 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
   forbids, one level down.
 - **Accepted non-guarantees (do not "fix"):** a change landing
   between the check and the request reaching the wire, and a change
-  landing mid-turn (NEED rounds reuse the turn-start-verified
+  landing mid-turn (shell redispatches reuse the turn-start-verified
   config; the next turn catches it). Closing these would require
   holding configuration frozen across processes — refused by design,
   not overlooked. The comparison is field-scoped; it does not compare
@@ -346,26 +346,23 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
 
 ## AI interaction contracts
 
-### NEED is a plain-text protocol
+### Local NEED retrieval is retired
 
-- **Invariant:** Follow-up retrieval is requested by the model
-  replying with a plain-text `NEED: …` line (a section, a line
-  range, or a find query). At most `MAX_FETCH_ROUNDS` (4) fetch
-  rounds per question; the token soft cap (`SOFT_CAP_TOKENS`,
-  8,000 estimated tokens) is cumulative across the turn. Fetches
-  are served from the **current file only** (in the CLI: from the
-  turn's snapshot document). A NEED reply is protocol output, never
-  answer material.
-- **Why:** The protocol must work on models without native tool
-  use — including the free models this project defaults to. Making
-  retrieval depend on tool calling would silently exclude them.
-  (Native tool calling is a separate, later question; NEED stays
-  the universal fallback.)
-- **Enforced by:** `ai/src/session.rs` (`MAX_FETCH_ROUNDS`,
-  `SOFT_CAP_TOKENS`, NEED detection and the fetch loop,
-  `AnswerDisposition` separating `Final` from NEED replies);
-  fetch execution in `ai/src/retrieval.rs` against the host's
-  document abstraction only.
+- **Invariant:** The model does not request follow-up chunks of the
+  file: the old plain-text `NEED:` protocol is not parsed or
+  dispatched, and a reply containing NEED-shaped text is ordinary
+  answer content. Context is assembled from the turn's initial
+  snapshot (or conversation history for follow-ups). Textual SHELL
+  remains the active tool protocol until native SHELL replaces it.
+- **Why:** NT1 removes the dedicated NEED machinery before native
+  tool calling lands; keeping no parser or fetch adapter prevents
+  retired syntax from claiming answer material or reopening local
+  reads.
+- **Enforced by:** `ai/src/session.rs` (no fetch rounds or NEED
+  dispositions), `ai/src/context.rs` (no NEED prompt instructions or
+  fetch promises), and the inert-NEED regression tests in
+  `ai/tests/ai_session.rs`, `ai/tests/se1_shell.rs`,
+  `cli/tests/cli_pipes.rs` and `tui/src/app/tests/ai_chat.rs`.
 
 ### The CLI ask system prompt is dedicated and blank; the editor's never leaks into it
 
@@ -377,7 +374,7 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
   into the CLI prompt.
 - **Why:** A document-free question needs no system instructions,
   and a blank prompt is the honest starting point; quietly reusing
-  the editor's document-protocol core would put NEED/viewer text on
+  the editor's document-protocol core would put viewer/editor text on
   the wire for a host that has no viewer.
 - **Enforced by:** `CLI_SYSTEM_PROMPT` (`cli/src/main.rs`), handed
   to the session through `Session::set_system_prompt`
@@ -385,7 +382,7 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
   the editor does not use. Wire pin:
   `the_wire_carries_the_cli_system_prompt_not_the_editors`
   (`cli/tests/cli_ask.rs`) asserts the empty system message and the
-  absence of editor prompt text and `NEED:` text in the body.
+  absence of editor prompt text in the body.
 
 ### Production transport honours proxy environment variables; stripping is tests-only
 
@@ -481,20 +478,21 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
 - **Invariant:** For a `--file` (or piped) document, gev reads the
   bytes **exactly once** into an invocation-owned snapshot. The
   snapshot bytes are written to a private temp file and **rrg runs
-  on that temp file**; NEED fetches serve the same snapshot bytes
-  in-process. The original path is never re-read during the turn, so
-  a file changing on disk mid-turn cannot leak into the turn. A hash
+  on that temp file**; context products are built from the same
+  snapshot bytes in-process. The original path is never re-read
+  during the turn, so a file changing on disk mid-turn cannot leak
+  into the turn. A hash
   alone was **not** accepted as identity — identity is same bytes by
   construction. rrg's reported `hash` and `total_lines` are
   contract-checked against the snapshot; a mismatch is the
   *malformed* class.
 - **Why:** Hash-only identity would let rrg outline one version of
-  the file while NEED serves another, and section line ranges from
-  two different texts are one coordinate system only if the bytes
-  are the same bytes.
+  the file while context assembly uses another, and section line
+  ranges from two different texts are one coordinate system only if
+  the bytes are the same bytes.
 - **Enforced by:** `build_file_document`, `write_snapshot_temp` /
-  `SnapshotTemp`, `run_rrg_outline`, `SnapshotDoc` (implements the
-  host-document seam) in `cli/src/main.rs`.
+  `SnapshotTemp`, `run_rrg_outline`, `SnapshotDoc` in
+  `cli/src/document.rs`.
 
 ### Three rrg failure classes, three wordings, one degradation
 
@@ -533,7 +531,7 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
   `exit_codes_propagate_exactly`,
   `the_cli_source_never_invokes_a_shell` (a source-level pin).
   
-  - **Subprocess I/O:** Replacing `Command::output()` with `spawn()` and `wait_with_output()` must preserve the implicit stdio configuration explicitly. rrg uses null stdin and separate piped stdout/stderr; extension delegation inherits stdio. `wait_with_output()` does not establish capture retroactively. SE2-H3b-M-R1 demonstrated that losing these settings leaks outline JSON into CLI stdout and silently breaks document structure retrieval.
+  - **Subprocess I/O:** Replacing `Command::output()` with `spawn()` and `wait_with_output()` must preserve the implicit stdio configuration explicitly. rrg uses null stdin and separate piped stdout/stderr; extension delegation inherits stdio. `wait_with_output()` does not establish capture retroactively. SE2-H3b-M-R1 demonstrated that losing these settings leaks outline JSON into CLI stdout and silently breaks document structural outlines.
 
 
 ### Darwin extension staging and launch
@@ -772,7 +770,7 @@ archived acceptance records remain the evidence.
   and cancellation, and generation-only `gev -c` (never executes a
   generated command).
 - **Logging defaults and overrides.** The embedded CLI resolves the
-  default from effective SHELL before Session creation. NEED-only
+  default from effective SHELL before Session creation. Non-shell
   asks and command generation default to off. Daemon asks use the
   leading `--log` opt-in, and the editor uses an explicit destination.
   Nonblank `GEV_AI_LOG_DIR` overrides `ai.toml` `log_dir`. An explicit

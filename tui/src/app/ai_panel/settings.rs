@@ -17,7 +17,6 @@ pub(in crate::app) enum SettingId {
     Provider,
     Model,
     Context,
-    Need,
     Prompt,
     Theme,
     Compact,
@@ -33,7 +32,6 @@ pub(in crate::app) const SETTING_ROWS: &[SettingId] = &[
     SettingId::Provider,
     SettingId::Model,
     SettingId::Context,
-    SettingId::Need,
     SettingId::Prompt,
     SettingId::Theme,
     SettingId::Compact,
@@ -235,25 +233,6 @@ impl Model {
                     )
                 }
             }
-            SettingId::Need => {
-                if named {
-                    (
-                        "NEED retrieval".to_string(),
-                        if self.ai.profile.capabilities.need {
-                            "on".to_string()
-                        } else {
-                            "off".to_string()
-                        },
-                        profile_scope,
-                    )
-                } else {
-                    (
-                        "NEED retrieval".to_string(),
-                        "on".to_string(),
-                        "built-in default profile · always on (C2)".to_string(),
-                    )
-                }
-            }
             SettingId::Prompt => {
                 let extra = if named {
                     self.ai
@@ -430,25 +409,6 @@ impl Model {
                     ),
                 );
             }
-            SettingId::Need => {
-                if !self.ai_named_profile() {
-                    self.settings_notice(
-                        "NEED is always on for the built-in default profile (C2)".to_string(),
-                    );
-                    return;
-                }
-                let next = !self.ai.profile.capabilities.need;
-                self.settings_update_profile(
-                    gev_ai::profile::ProfileChanges {
-                        need: Some(Some(next)),
-                        ..Default::default()
-                    },
-                    format!(
-                        "NEED retrieval: {} — applies from the next turn",
-                        if next { "on" } else { "off" }
-                    ),
-                );
-            }
             SettingId::Prompt => {
                 self.settings_notice(
                     "press Enter to edit the system prompt extra".to_string(),
@@ -512,7 +472,7 @@ impl Model {
         match id {
             SettingId::Provider => self.ai_toggle_dropdown(),
             SettingId::Model => self.ai_toggle_model_dropdown(),
-            SettingId::Profile | SettingId::Context | SettingId::Need => {
+            SettingId::Profile | SettingId::Context => {
                 self.settings_cycle(1)
             }
             SettingId::Theme
@@ -843,9 +803,9 @@ impl Model {
         let mut body: Vec<Line<'static>> = Vec::new();
         let mut block = (0usize, 0usize);
         let groups: [(&str, &[SettingId]); 3] = [
-            ("AI profile", &SETTING_ROWS[0..6]),
-            ("Appearance", &SETTING_ROWS[6..10]),
-            ("Keyboard", &SETTING_ROWS[10..11]),
+            ("AI profile", &SETTING_ROWS[0..5]),
+            ("Appearance", &SETTING_ROWS[5..9]),
+            ("Keyboard", &SETTING_ROWS[9..10]),
         ];
         for (title, group) in groups {
             wrapped(&mut body, title, muted, width);

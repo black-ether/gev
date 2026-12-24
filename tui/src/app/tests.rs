@@ -15,7 +15,6 @@ mod ai_selection;
 mod chrome;
 mod commands;
 mod editing;
-mod fetch_stream;
 mod find;
 mod mouse_clipboard;
 mod navigation;
@@ -526,7 +525,7 @@ fn open_ai_with(m: &mut Model, base_url: &str, policy: ai::ContextPolicy) {
 }
 
 /// Pump the event drain until the in-flight
-/// request (and any NEED follow-ups) settles.
+/// request settles.
 fn ai_wait_idle(m: &mut Model) {
     for _ in 0..500 {
         m.poll_ai_events();
@@ -1059,7 +1058,7 @@ fn click_at(m: &mut Model, column: u16, row: u16) {
 // ------------------------------------------------
 // A5a lifecycle characterization (rrg-a5-plan.md
 // §6). These tests pin the CURRENT conversation /
-// request lifecycle — cancel shapes, the NEED
+// request lifecycle — cancel shapes, the SHELL
 // state machine, the error arm, the disconnect
 // arm — against the unmodified implementation, so
 // the A5 extraction stages can prove parity.

@@ -290,18 +290,6 @@ fn handoff_fault_retains_exactly_one_root_in_subprocess() {
             return;
         }
         if stage == "poll" {
-            struct Doc;
-            impl crate::retrieval::HostDocument for Doc {
-                fn source_lines(&self) -> &[String] {
-                    &[]
-                }
-                fn section_entries(&self) -> Vec<crate::retrieval::SectionEntry> {
-                    vec![]
-                }
-                fn find_match_lines(&self, _: &str) -> Vec<usize> {
-                    vec![]
-                }
-            }
             let registry = Arc::new(Registry::default());
             registry.panic_on_lookup.store(true, Ordering::SeqCst);
             let dispatch = DispatchId::mint();
@@ -317,7 +305,7 @@ fn handoff_fault_retains_exactly_one_root_in_subprocess() {
             }
             let mut s = crate::session::Session::with_test_worker(worker, ticket);
             assert!(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.poll(&Doc))).is_err()
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.poll())).is_err()
             );
             exit.recv_timeout(LIMIT).unwrap();
             assert_eq!(s.execution_hold().unwrap().dispatch_id, dispatch);

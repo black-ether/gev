@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gev_ai::client::{AiConfig, AiProviders, ModelInfo};
-use gev_ai::retrieval::HostDocument;
 use gev_ai::session::Session;
 
 use crate::session_driver::LogSetting;
@@ -179,7 +178,7 @@ fn embedded_soft_cap_retry_rechecks_freshness_before_commit() {
     let checks = Cell::new(0);
     let mut warnings = 0;
     driver.drive_embedded(
-        &turn.question, "x".repeat(100_000), &turn.target, &crate::document::EmptyDoc,
+        &turn.question, "x".repeat(100_000), &turn.target,
         None,
         || {
             checks.set(checks.get() + 1);
@@ -1017,23 +1016,6 @@ fn the_rrg_json_shape_parses_into_outline_and_entries() {
         render_outline_text(&outline.sections),
         "    1-3  struct App {\n      2-2  count: u32,\n    5-13  impl App {\n      6-8  fn new() -> App {\n      10-12  fn bump(&mut self) {\n"
     );
-    // The NEED section entries: breadcrumb
-    // paths in tree order.
-    let entries = flatten_section_entries(&outline.sections);
-    let paths: Vec<(&str, usize, usize)> = entries
-        .iter()
-        .map(|e| (e.path.as_str(), e.start_line, e.end_line))
-        .collect();
-    assert_eq!(
-        paths,
-        [
-            ("struct App {", 1, 3),
-            ("struct App { > count: u32,", 2, 2),
-            ("impl App {", 5, 13),
-            ("impl App { > fn new() -> App {", 6, 8),
-            ("impl App { > fn bump(&mut self) {", 10, 12),
-        ]
-    );
     // A shape missing a needed field is a
     // contract miss, not a partial parse.
     assert!(parse_rrg_outline(b"{}").is_none());
@@ -1042,10 +1024,7 @@ fn the_rrg_json_shape_parses_into_outline_and_entries() {
 }
 
 #[test]
-fn a_snapshot_doc_serves_lines_sections_and_find() {
-    // The engine's own fetch over the snapshot:
-    // what a NEED round receives, byte for byte
-    // in shape, without the file being re-read.
+fn a_snapshot_doc_builds_context_from_its_lines() {
     let doc = SnapshotDoc {
         name: "sample.rs".to_string(),
         header: "sample.rs".to_string(),
@@ -1054,30 +1033,7 @@ fn a_snapshot_doc_serves_lines_sections_and_find() {
         lines: normalize_lines(
             "fn alpha() {\n    needle(); needle();\n}\n\nfn beta() {\n    needle();\n}\n",
         ),
-        sections: vec![
-            gev_ai::retrieval::SectionEntry {
-                path: "fn alpha() {".to_string(),
-                start_line: 1,
-                end_line: 3,
-            },
-            gev_ai::retrieval::SectionEntry {
-                path: "fn beta() {".to_string(),
-                start_line: 5,
-                end_line: 7,
-            },
-        ],
     };
-    use gev_ai::client::Need;
-    let fetched = gev_ai::retrieval::fetch(&doc, &Need::Section("fn beta() {".to_string()));
-    assert!(fetched.content.contains("[gev fetched: section \"fn beta() {\" (lines 5–7)]"));
-    assert!(fetched.content.contains("5: fn beta() {"));
-    let fetched = gev_ai::retrieval::fetch(&doc, &Need::Lines(2, 2));
-    assert!(fetched.content.contains("2:     needle(); needle();"));
-    // Find: one entry per occurrence — line 2
-    // matches twice, line 6 once.
-    assert_eq!(doc.find_match_lines("needle"), vec![1, 1, 5]);
-    let fetched = gev_ai::retrieval::fetch(&doc, &Need::Find("needle".to_string()));
-    assert!(fetched.line_count > 0, "the find fetch found the matches: {}", fetched.content);
     // The context message under Full: the
     // shared builder's shape, whole document
     // as the target.
@@ -1105,14 +1061,13 @@ fn the_folded_view_shows_top_level_headers_and_root_lines_only() {
     // Contract C9: the CLI's folded view is the
     // fresh-session view — header, root lines,
     // TOP-LEVEL headers; nested sections and
-    // section bodies stay behind NEED.
+    // section bodies are not expanded.
     let outline = parse_rrg_outline(RRG_NESTED_JSON.as_bytes())
         .expect("rrg's real output parses under the contract");
     let doc = SnapshotDoc {
         name: "nested.rs".to_string(),
         header: "nested.rs".to_string(),
         lang: "rust".to_string(),
-        sections: flatten_section_entries(&outline.sections),
         tree: outline.sections,
         lines: normalize_lines(
             "struct App {\n    count: u32,\n}\n\nimpl App {\n    fn new() -> App {\n        App { count: 0 }\n    }\n\n    fn bump(&mut self) {\n        self.count += 1;\n    }\n}\n",
@@ -1418,16 +1373,16 @@ fn agent_override_enables_shell_without_altering_other_configuration() {
     let dir = gev_ai::temp::TestDir::new("gev-agent-resolve");
     std::fs::write(
         dir.join("quiet.toml"),
-        "provider = \"Alpha\"\n[capabilities]\nneed = false\nshell = false\n",
+        "provider = \"Alpha\"\n[capabilities]\nshell = false\n",
     )
     .unwrap();
     std::fs::write(
         dir.join("shell.toml"),
-        "provider = \"Alpha\"\n[capabilities]\nneed = true\nshell = true\n",
+        "provider = \"Alpha\"\n[capabilities]\nshell = true\n",
     )
     .unwrap();
 
-    // Agent activation inherits provider/model/NEED and only enables SHELL.
+    // Agent activation inherits provider/model/capability and only enables SHELL.
     let sel = Selection {
         provider: Some("Beta".to_string()),
         model: Some("override-model".to_string()),
@@ -1438,7 +1393,6 @@ fn agent_override_enables_shell_without_altering_other_configuration() {
     assert_eq!(cfg.provider_name, "Beta");
     assert_eq!(cfg.model, "override-model");
     assert_eq!(cfg.profile_name, "quiet");
-    assert!(!cfg.capabilities.need);
     assert!(cfg.capabilities.shell);
 
     // Without the flag the profile's disabled SHELL stays disabled.
@@ -1448,7 +1402,6 @@ fn agent_override_enables_shell_without_altering_other_configuration() {
     };
     let cfg = resolve_selection(&providers, &slice, &sel_off, &dir).unwrap();
     assert!(!cfg.capabilities.shell);
-    assert!(!cfg.capabilities.need);
 
     // Profile-based activation is preserved without the flag.
     let sel_profile = Selection {
@@ -1457,7 +1410,6 @@ fn agent_override_enables_shell_without_altering_other_configuration() {
     };
     let cfg = resolve_selection(&providers, &slice, &sel_profile, &dir).unwrap();
     assert!(cfg.capabilities.shell);
-    assert!(cfg.capabilities.need);
 
     // Default profile SHELL remains off unless -a is given.
     let cfg = resolve_selection(&providers, &slice, &Selection::NONE, &dir).unwrap();
@@ -1468,7 +1420,6 @@ fn agent_override_enables_shell_without_altering_other_configuration() {
     };
     let cfg = resolve_selection(&providers, &slice, &sel_agent, &dir).unwrap();
     assert!(cfg.capabilities.shell);
-    assert!(cfg.capabilities.need);
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1478,7 +1429,7 @@ fn agent_override_integrates_with_capability_freshness_checks() {
     let (home, profile_path) = se1_f_profile_home(
         "agent-freshness",
         &stub,
-        "provider = \"Flow Alpha\"\n[capabilities]\nneed = false\nshell = false\n",
+        "provider = \"Flow Alpha\"\n[capabilities]\nshell = false\n",
     );
     let sel = Selection {
         profile: Some("work".to_string()),
@@ -1493,13 +1444,12 @@ fn agent_override_integrates_with_capability_freshness_checks() {
     )
     .expect("the agent-enabled profile prepares");
     assert!(prepared.config.capabilities.shell);
-    assert!(!prepared.config.capabilities.need);
 
     // Toggling the profile's shell value does not change the effective
     // capability under -a, so the freshness check accepts it.
     std::fs::write(
         &profile_path,
-        "provider = \"Flow Alpha\"\n[capabilities]\nneed = false\nshell = true\n",
+        "provider = \"Flow Alpha\"\n[capabilities]\nshell = true\n",
     )
     .unwrap();
     check_fresh_before_dispatch(
@@ -1511,22 +1461,20 @@ fn agent_override_integrates_with_capability_freshness_checks() {
     )
     .expect("effective capabilities remain equivalent");
 
-    // A NEED change is still a real capability freshness refusal.
+    // The retired `need` key is ignored: toggling it is not a freshness change.
     std::fs::write(
         &profile_path,
         "provider = \"Flow Alpha\"\n[capabilities]\nneed = true\nshell = true\n",
     )
     .unwrap();
-    let err = check_fresh_before_dispatch(
+    check_fresh_before_dispatch(
         &home.ai(),
         Some(&home.state()),
         &prepared.config,
         &sel,
         None,
     )
-    .expect_err("a real effective capability change still refuses");
-    let rendered = format!("{err:?}");
-    assert!(rendered.contains("capabilities"), "{rendered}");
+    .expect("retired need key does not change effective capabilities");
 }
 
 #[test]
@@ -1675,7 +1623,7 @@ fn help_is_terse_and_does_not_advertise_the_delimiter() {
         "the usage block stays terse: {HELP}"
     );
     assert!(HELP.contains("only with effective SHELL"));
-    assert!(HELP.contains("NEED-only asks and -c default to off"));
+    assert!(!HELP.contains("NEED"));
 }
 // ---- A8b setup-flow tests ---------------------
 //
@@ -2640,7 +2588,7 @@ fn se3_c1_committed_dispatch_uses_pinned_scope_after_profile_edit() {
     let mut output = Output::default();
     let mut checks = 0;
     driver.drive_embedded(
-        &turn.question, turn.question.clone(), &turn.target, &EmptyDoc, None,
+        &turn.question, turn.question.clone(), &turn.target, None,
         || {
             checks += 1;
             verify_fresh_before_dispatch(
@@ -2734,7 +2682,7 @@ fn se3_c1_final_exclusions_checked_after_bootstrap_and_on_cap_retry() {
         let mut checks = 0;
         let mut warnings = 0;
         driver.drive_shell(
-            &turn.question, message, &turn.target, &EmptyDoc, None,
+            &turn.question, message, &turn.target, None,
             |_| {
                 checks += 1;
                 verify_fresh_before_dispatch(
@@ -2957,22 +2905,16 @@ fn se3_c1_terminal_restoration_fixture() {
 fn se1_f_predispatch_refuses_capability_change_after_prepare_with_zero_requests() {
     let cases = [
         (
-            "se1f-need-off",
-            "provider = \"Flow Alpha\"\n[capabilities]\nneed = true\nshell = false\n",
-            "provider = \"Flow Alpha\"\n[capabilities]\nneed = false\nshell = false\n",
-            "need true, shell false to need false, shell false",
-        ),
-        (
             "se1f-shell-on",
-            "provider = \"Flow Alpha\"\n[capabilities]\nneed = true\nshell = false\n",
-            "provider = \"Flow Alpha\"\n[capabilities]\nneed = true\nshell = true\n",
-            "need true, shell false to need true, shell true",
+            "provider = \"Flow Alpha\"\n[capabilities]\nshell = false\n",
+            "provider = \"Flow Alpha\"\n[capabilities]\nshell = true\n",
+            "shell false to shell true",
         ),
         (
             "se3-c1-shell-off",
-            "provider = \"Flow Alpha\"\n[capabilities]\nneed = true\nshell = true\n",
-            "provider = \"Flow Alpha\"\n[capabilities]\nneed = true\nshell = false\n",
-            "need true, shell true to need true, shell false",
+            "provider = \"Flow Alpha\"\n[capabilities]\nshell = true\n",
+            "provider = \"Flow Alpha\"\n[capabilities]\nshell = false\n",
+            "shell true to shell false",
         ),
     ];
     for (tag, before, after, wording) in cases {
@@ -3029,7 +2971,7 @@ fn se1_f_predispatch_accepts_equivalent_default_capabilities() {
     // Rewrite omitted capabilities to their explicit default values.
     std::fs::write(
         &profile_path,
-        "provider = \"Flow Alpha\"\n[capabilities]\nneed = true\nshell = false\n",
+        "provider = \"Flow Alpha\"\n[capabilities]\nshell = false\n",
     )
     .unwrap();
     let answer = dispatch_plain_after_prepare(
@@ -4659,7 +4601,7 @@ fn replacement_waits_for_worker_before_reserve_and_reuses_only_same_executor() {
     let stub = start_flow_replies(true, vec![SHELL, SHELL]);
     let (home, _) = se1_f_profile_home("embedded-retirement", &stub, "provider = \"Flow Alpha\"\n[capabilities]\nshell = true\n");
     let (cfg, store, _) = prepare(&mut ScriptedPrompt::new(), &home.ai(), Some(&home.state()), &Selection::NONE).unwrap();
-    crate::embedded::tests::replacement(cfg, store, &Turn::bare("question").target, &crate::document::EmptyDoc);
+    crate::embedded::tests::replacement(cfg, store, &Turn::bare("question").target);
     assert_eq!(stub.dropped.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
@@ -4711,7 +4653,6 @@ fn driver_observes_shell_and_redispatch_before_forwarding_the_batch() {
         "question",
         "question".into(),
         &turn.target,
-        &crate::document::EmptyDoc,
         &LogSetting::Off,
         || false,
         |event| {
@@ -4798,7 +4739,7 @@ fn shell_driver_captures_and_retires_a_redispatch_when_time_or_interrupt_wins() 
         let mut started = Vec::new();
         let mut ended = Vec::new();
         driver.drive_shell(
-            "question", "question".into(), &Turn::bare("question").target, &EmptyDoc,
+            "question", "question".into(), &Turn::bare("question").target,
             None, |_| true, || latched.get(),
             |event| {
                 match event {

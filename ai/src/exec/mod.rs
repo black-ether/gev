@@ -1187,7 +1187,7 @@ pub struct ParsedShellRequest {
     pub timeout_s: Option<u64>,
 }
 
-/// Arbitrates SHELL vs NEED: any occurrence of either delimiter
+/// Detects and arbitrates textual SHELL markers: any occurrence
 /// makes the reply a SHELL attempt (malformed unless it is exactly
 /// one well-formed request).
 pub fn contains_shell_markers(text: &str) -> bool {

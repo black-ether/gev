@@ -6,17 +6,14 @@
 //! consumes the outline as plain text, so the tree
 //! walk stays on this side of the boundary. The
 //! provider configuration, the API transport,
-//! context preparation, retrieval execution and
-//! the conversation session's lifecycle — its
-//! state, the send/dispatch path and (A5c) the
-//! event drain with the NEED loop — live behind
-//! the engine boundary
-//! (`gev_ai::client`,
-//! `gev_ai::context`,
-//! `gev_ai::retrieval`,
-//! `gev_ai::session`) and are
-//! re-exported below, so every historical
-//! `crate::ai::…` path keeps resolving.
+//! context preparation and the conversation
+//! session's lifecycle — its state, the send/dispatch
+//! path and (A5c) the event drain with the textual
+//! SHELL loop — live behind the engine boundary
+//! (`gev_ai::client`, `gev_ai::context`,
+//! `gev_ai::session`) and are re-exported below, so
+//! every historical `crate::ai::…` path keeps
+//! resolving.
 //!
 //! Design rules (see `docs/tui/AI.md` and
 //! `~/workspace/rrg-ai-design.md`): AI is a guest in the
@@ -38,7 +35,7 @@ pub use gev_ai::client::{
     append_provider_to_config, blocked_config, build_request_body, config_for,
     endpoint_origin, freshness_change, interpret_auth, list_models, list_models_stored,
     parse_models,
-    parse_need, request_body_bytes, resolve_key, resolve_key_live,
+    request_body_bytes, resolve_key, resolve_key_live,
     resolve_key_outcome, resolve_key_with_store, resolve_provider_key,
     resolve_provider_key_live, resolve_provider_key_with_store, spawn_models,
     spawn_models_stored, spawn_request, spawn_request_traced, test_connection,
@@ -47,7 +44,7 @@ pub use gev_ai::client::{
     ChatStep, ConnectionReport, ContextPolicy, CredentialEnvelope, CredentialError,
     CredentialSecret, CredentialStore, EndpointOrigin, FreshnessChange, KeyResolution,
     ModelInfo,
-    ModelsStep, Need, Provider, SelectionBlock, StoreDeleteOutcome, StoreError,
+    ModelsStep, Provider, SelectionBlock, StoreDeleteOutcome, StoreError,
     StoreWriteOutcome, Usage, AI_TEMPLATE, DEFAULT_BASE_URL, DEFAULT_CREDENTIAL,
     DEFAULT_KEY_ENV, DEFAULT_MODEL, OLLAMA_BASE_URL,
 };
@@ -55,15 +52,13 @@ pub use gev_ai::client::{
 pub use gev_ai::context::{
     context_message, est_messages_tokens, est_tokens, fmt_tokens,
     folded_context_message, merge_ranges, preview_target, protocol_core,
-    subtract_visible, system_content, view_context_message, Fetched, Target,
+    subtract_visible, system_content, view_context_message, Target,
     TargetBlock, PROTOCOL_CONTEXT_FOLDED, PROTOCOL_CONTEXT_VIEW, PROTOCOL_CORE,
 };
 
-pub use gev_ai::retrieval::{fetch, HostDocument, SectionEntry};
-
 pub use gev_ai::session::{
     AnswerDisposition, AnswerSink, CancelReport, Outcome, Refusal, SendOutcome,
-    Session, MAX_FETCH_ROUNDS, SOFT_CAP_TOKENS,
+    Session, SOFT_CAP_TOKENS,
 };
 
 /// The `ai.toml` path: `<home>/.config/gev/ai.toml`,

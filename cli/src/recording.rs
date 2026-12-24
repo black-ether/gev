@@ -233,10 +233,9 @@ mod tests {
         let env = PathBuf::from("environment");
         for kind in [HostPromptKind::Cli, HostPromptKind::CliCommand] {
             for shell in [false, true] {
-                for need in [false, true] {
+                {
                     let mut cfg = AiConfig::default();
                     cfg.capabilities.shell = shell;
-                    cfg.capabilities.need = need;
                     for explicit in [false, true] {
                         for configured in [None, Some(" "), Some(" toml ")] {
                             for override_dir in [None, Some(" "), Some(" environment ")] {

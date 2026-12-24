@@ -187,7 +187,7 @@ fn shell_home(stub: &Stub) -> TempHome {
     std::fs::create_dir(&profiles).unwrap();
     std::fs::write(
         profiles.join("shell.toml"),
-        "provider = \"C2 Fixture\"\n[capabilities]\nneed = true\nshell = true\n",
+        "provider = \"C2 Fixture\"\n[capabilities]\nshell = true\n",
     ).unwrap();
     home
 }
@@ -973,7 +973,7 @@ fn is_log_artifact(relative: &std::path::Path) -> bool {
 
 #[test]
 fn a_default_ask_writes_no_log_files() {
-    // The built-in NEED-only profile stays off even with a destination.
+    // The built-in default profile stays off even with a destination.
     let stub = start_stub(REPLY);
     let home = stored_home("nolog", &stub);
     let logs = home.root.join("logs");
@@ -1013,7 +1013,7 @@ fn shell_profile_records_before_the_first_response_without_a_tool_call() {
     std::fs::create_dir(&profiles).unwrap();
     std::fs::write(
         profiles.join("research.toml"),
-        "provider = \"Cli Alpha\"\n[capabilities]\nneed = false\nshell = true\n",
+        "provider = \"Cli Alpha\"\n[capabilities]\nshell = true\n",
     ).unwrap();
     let logs = home.home.join(".gev").join("sessions");
     let child = home.command(&["--profile", "research", "What does alpha do?"], &[])
@@ -1248,8 +1248,8 @@ fn the_wire_carries_the_cli_system_prompt_not_the_editors() {
     // The CLI's own system prompt is empty and the
     // editor's document-protocol core never reaches
     // the wire on a CLI ask: the request body holds
-    // no viewer/NEED text, and its system message
-    // content is empty.
+    // no viewer/editor prompt text, and its system
+    // message content is empty.
     let stub = start_stub(REPLY);
     let home = stored_home("prompt", &stub);
     let output = home.run(&["What does alpha do?"]);
@@ -1260,10 +1260,6 @@ fn the_wire_carries_the_cli_system_prompt_not_the_editors() {
     assert!(
         !body.contains("code-outline viewer"),
         "no editor system prompt on the wire: {body}"
-    );
-    assert!(
-        !body.contains("NEED:"),
-        "no NEED protocol text on the wire: {body}"
     );
     assert!(
         body.contains("{\"content\":\"\",\"role\":\"system\"}"),

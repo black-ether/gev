@@ -4,9 +4,9 @@
 //! system message and the first user message of a
 //! conversation, under all three context policies
 //! (`full`, `folded`, `view`). Also here: the target
-//! and fetched-chunk types the builders operate on,
-//! the line-range helpers, and the token estimates
-//! the send preview and the caps are computed with.
+//! types the builders operate on, the line-range
+//! helpers, and the token estimates the send preview
+//! and the caps are computed with.
 //!
 //! Everything here works on owned strings and the
 //! plain-data types below: the host builds the
@@ -46,10 +46,8 @@ pub fn fmt_tokens(n: usize) -> String {
 }
 
 /// The fixed protocol core of the system prompt: the
-/// machine contract (context format, the NEED syntax,
-/// ask-don't-guess). Always present, always after any
-/// user layer — if it could be edited away, the fetch
-/// loop would break silently.
+/// machine contract (context format, ask-don't-guess).
+/// Always present, always after any user layer.
 pub const PROTOCOL_CORE: &str = "\
 You are an AI assistant inside gev, a terminal code-outline viewer. \
 The user is reading one source file. You are given: the file's folded \
@@ -59,28 +57,18 @@ line naming the section or block the user is asking about, and that \
 target's source code in a fenced block. The target may instead be \
 lines the user selected in the viewer: the \"Target:\" line then reads \
 \"selection, lines ...\" and the source arrives in one or more labeled \
-fenced blocks, one per contiguous range. Code gev fetched for you later \
-is labeled \"[gev fetched: ...]\".
+fenced blocks, one per contiguous range.
 
 Answer the user's question about the target. Use the outline to locate \
-anything else you need.
-
-If the provided context is not enough to answer correctly, do NOT guess. \
-Reply with exactly one request line and nothing else, in one of these forms:
-NEED: lines <start>-<end>
-NEED: section \"<breadcrumb path, e.g. impl App > handle_key>\"
-NEED: find \"<term>\"
-gev will fetch that part of the current file and send it to you; then \
-answer. You get at most a few fetches per question; when told to answer \
-with what you have, do so and say what you could not verify.";
+anything else you need.";
 
 /// The context-description paragraph of the protocol
 /// core under the `folded` policy: same slot as
 /// `PROTOCOL_CORE`'s first paragraph, describing the
 /// folded view instead of the outline-plus-source
 /// assembly. Everything after that paragraph — the
-/// answer instruction and the NEED protocol — is
-/// shared verbatim (see `protocol_core`).
+/// answer instruction — is shared verbatim (see
+/// `protocol_core`).
 pub const PROTOCOL_CONTEXT_FOLDED: &str = "\
 You are an AI assistant inside gev, a terminal code-outline viewer. \
 The user is reading one source file. You are given the user's current \
@@ -91,13 +79,11 @@ Collapsed sections appear as header lines only: their bodies are NOT \
 in your context, and neither is anything else the view does not show. \
 A \"Target:\" line names the section, block, or lines the user is \
 asking about. Unless source is attached under it in a fenced block, \
-the target is a reference only — its source is not attached, so fetch \
-it before answering about it. The target may instead be lines the \
-user selected in the viewer: the \"Target:\" line then reads \
-\"selection, lines ...\" and any selected lines that are not already \
-visible in the view arrive in one or more labeled fenced blocks, one \
-per contiguous range. Code gev fetched for you later is labeled \
-\"[gev fetched: ...]\".";
+the target is a reference only — its source is not attached. The target \
+may instead be lines the user selected in the viewer: the \"Target:\" \
+line then reads \"selection, lines ...\" and any selected lines that \
+are not already visible in the view arrive in one or more labeled \
+fenced blocks, one per contiguous range.";
 
 /// The context-description paragraph of the protocol
 /// core under the `view` policy: same slot as
@@ -115,121 +101,56 @@ the source lines of expanded sections, each prefixed with its line \
 number. Collapsed sections appear as header lines only: their bodies \
 are NOT in your context, and neither is anything else the view does \
 not show. No target is marked and no source is attached: the user's \
-question concerns the document as a whole, so fetch anything you \
-need before answering about it. The one exception is lines the user \
-selected in the viewer: a \"Target:\" line then reads \"selection, \
-lines ...\" and any selected lines that are not already visible in \
-the view arrive in one or more labeled fenced blocks, one per \
-contiguous range. Code gev fetched for you later is labeled \
-\"[gev fetched: ...]\".";
+question concerns the document as a whole. The one exception is lines \
+the user selected in the viewer: a \"Target:\" line then reads \
+\"selection, lines ...\" and any selected lines that are not already \
+visible in the view arrive in one or more labeled fenced blocks, one \
+per contiguous range.";
 
-/// `PROTOCOL_CORE` with its first (context-description)
-/// paragraph replaced by `paragraph`: the separator
-/// and everything after the original paragraph — the
-/// answer instruction and the NEED protocol — stay
-/// byte-identical.
-fn core_with_context_paragraph(paragraph: &str) -> String {
-    let marker = "labeled \"[gev fetched: ...]\".";
-    let Some(m_end) = PROTOCOL_CORE.find(marker).map(|i| i + marker.len()) else {
-        return PROTOCOL_CORE.to_string();
-    };
-    let Some(a_start) = PROTOCOL_CORE.find("Answer the user's question") else {
-        return PROTOCOL_CORE.to_string();
-    };
-    if a_start < m_end {
-        return PROTOCOL_CORE.to_string();
-    }
-    // `m_end..` carries the original paragraph
-    // separator and the whole shared tail.
-    format!("{}{}", paragraph, &PROTOCOL_CORE[m_end..])
-}
+const PROTOCOL_ANSWER: &str = "\
+Answer the user's question about the target. Use the outline to locate \
+anything else you need.";
 
 /// The protocol core for a context policy: `Full`
 /// yields `PROTOCOL_CORE` itself; `Folded` and `View`
 /// swap only its context-description paragraph,
-/// keeping the separator and everything after it
-/// byte-identical — the NEED instructions do not
-/// change with the policy.
+/// keeping the separator and answer instruction
+/// byte-identical.
 pub fn protocol_core(policy: ContextPolicy) -> String {
     match policy {
         ContextPolicy::Full => PROTOCOL_CORE.to_string(),
-        ContextPolicy::Folded => core_with_context_paragraph(PROTOCOL_CONTEXT_FOLDED),
-        ContextPolicy::View => core_with_context_paragraph(PROTOCOL_CONTEXT_VIEW),
+        ContextPolicy::Folded => {
+            format!("{PROTOCOL_CONTEXT_FOLDED}\n\n{PROTOCOL_ANSWER}")
+        }
+        ContextPolicy::View => {
+            format!("{PROTOCOL_CONTEXT_VIEW}\n\n{PROTOCOL_ANSWER}")
+        }
     }
-}
-
-/// The NEED-specific block of the protocol core: the
-/// ask-don't-guess retrieval request and its syntax,
-/// from the blank line before it to the end of the
-/// core (C2.3). Everything before it — the context
-/// description and the ordinary answer instruction —
-/// is capability-independent.
-const NEED_BLOCK_START: &str = "\n\nIf the provided context is not enough";
-
-/// The fetch-label sentence fragment every context
-/// paragraph ends with: it promises that gev will
-/// fetch more source later, so it is NEED-specific
-/// too (C2.3).
-const FETCHED_LABEL_FRAGMENT: &str =
-    " Code gev fetched for you later is labeled \"[gev fetched: ...]\".";
-
-/// The protocol core for a context policy AND a NEED
-/// capability state (C2.3). Enabled yields exactly
-/// [`protocol_core`] — byte-identical, as before C2.
-/// Disabled derives from the enabled text: the NEED
-/// block is dropped, the fetch-label fragment is
-/// dropped, and the two per-policy fetch promises
-/// ("fetch it before answering", "fetch anything you
-/// need") are removed with their clauses, leaving
-/// the document descriptions and the ordinary answer
-/// instruction intact. User-authored layers are
-/// never passed through here — this transforms only
-/// the built-in core.
-pub fn protocol_core_for(policy: ContextPolicy, need_enabled: bool) -> String {
-    let core = protocol_core(policy);
-    if need_enabled {
-        return core;
-    }
-    let core = match core.find(NEED_BLOCK_START) {
-        Some(at) => core[..at].to_string(),
-        None => core,
-    };
-    let core = core.replace(FETCHED_LABEL_FRAGMENT, "");
-    let core = core.replace(", so fetch it before answering about it", "");
-    let core = core.replace(", so fetch anything you need before answering about it", "");
-    core
 }
 
 /// The system message content: the user's extra layer
 /// (when any) followed by the protocol core for the
-/// config's context policy and NEED capability.
+/// config's context policy.
 pub fn system_content(cfg: &AiConfig) -> String {
-    system_content_with(cfg, cfg.capabilities.need)
-}
-
-/// `system_content` with the NEED capability stated
-/// explicitly: the Session's dispatch passes its
-/// turn snapshot here, so a mid-turn configuration
-/// change cannot rewrite an active turn's prompt
-/// (C2.4). Shell is not enabled on this path.
-pub fn system_content_with(cfg: &AiConfig, need_enabled: bool) -> String {
-    system_content_configured(cfg, need_enabled, false, None)
+    compose_layers(
+        &cfg.system_prompt_extra,
+        &protocol_core(cfg.context_policy),
+    )
 }
 
 /// The full capability-aware system message (SE1): the
-/// existing NEED composition, then — only when the turn
-/// snapshot enables shell — the appended SHELL instruction
-/// layer. With shell disabled the output is byte-identical
-/// to [`system_content_with`] (and pre-SE1).
+/// protocol core, then — only when the turn snapshot
+/// enables shell — the appended SHELL instruction layer.
+/// With shell disabled the output is byte-identical to
+/// [`system_content`].
 pub fn system_content_configured(
     cfg: &AiConfig,
-    need_enabled: bool,
     shell_enabled: bool,
     dialect: Option<ExecDialect>,
 ) -> String {
     let base = compose_layers(
         &cfg.system_prompt_extra,
-        &protocol_core_for(cfg.context_policy, need_enabled),
+        &protocol_core(cfg.context_policy),
     );
     if shell_enabled {
         append_shell_layer(&base, dialect)
@@ -583,20 +504,6 @@ pub fn preview_target(target: &Target) -> String {
     }
 }
 
-/// The label a fetched chunk carries into the
-/// conversation and the transcript notice is built
-/// from: `lines 500–560 · +38 lines` style facts.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Fetched {
-    /// Short label, e.g. `lines 500–560`.
-    pub label: String,
-    /// How many source lines the chunk carries.
-    pub line_count: usize,
-    /// The user-message content appended to history.
-    pub content: String,
-}
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,22 +560,25 @@ mod tests {
         assert!(folded.starts_with(PROTOCOL_CONTEXT_FOLDED), "{folded}");
         // The folded paragraph says what the policy
         // promises: a folded view, collapsed = header
-        // only, fetch before answering.
+        // only, and the target's source is not attached.
         assert!(folded.contains("current folded view of the file"), "{folded}");
         assert!(folded.contains("Collapsed sections appear as header lines only"), "{folded}");
         assert!(folded.contains("their bodies are NOT"), "{folded}");
-        assert!(folded.contains("fetch it before answering about it"), "{folded}");
+        assert!(folded.contains("its source is not attached."), "{folded}");
         // The full policy's context description is gone.
         assert!(!folded.contains("You are given: the file's folded outline"), "{folded}");
         // Everything after the first paragraph — the
-        // answer instruction and the NEED protocol — is
-        // byte-identical to the full core's.
+        // answer instruction — is byte-identical to the
+        // full core's, with no retired NEED syntax or
+        // fetch promises.
         let tail = PROTOCOL_CORE
             .split_once("Answer the user's question")
             .map(|(_, t)| t)
             .unwrap();
         assert!(folded.contains(&format!("Answer the user's question{tail}")), "{folded}");
-        assert!(folded.contains("NEED: lines <start>-<end>"), "{folded}");
+        assert!(!folded.contains("NEED"), "{folded}");
+        assert!(!folded.contains("fetch"), "{folded}");
+        assert!(!folded.contains("fetched"), "{folded}");
     }
 
     #[test]
@@ -687,63 +597,49 @@ mod tests {
         assert!(!view.contains("You are given: the file's folded outline"), "{view}");
         assert!(!view.contains("A \"Target:\" line names the section, block, or lines"), "{view}");
         // Everything after the first paragraph — the
-        // answer instruction and the NEED protocol — is
-        // byte-identical to the full core's.
+        // answer instruction — is byte-identical to the
+        // full core's, with no retired NEED syntax or
+        // fetch promises.
         let tail = PROTOCOL_CORE
             .split_once("Answer the user's question")
             .map(|(_, t)| t)
             .unwrap();
         assert!(view.contains(&format!("Answer the user's question{tail}")), "{view}");
-        assert!(view.contains("NEED: lines <start>-<end>"), "{view}");
+        assert!(!view.contains("NEED"), "{view}");
+        assert!(!view.contains("fetch"), "{view}");
+        assert!(!view.contains("fetched"), "{view}");
         // And the default config's system content is
         // the view core.
         assert_eq!(system_content(&AiConfig::default()), view);
     }
 
     #[test]
-    fn c2_disabled_core_omits_need_and_fetch_promises_for_every_policy() {
+    fn core_omits_need_and_fetch_promises_for_every_policy() {
         for policy in [ContextPolicy::Full, ContextPolicy::Folded, ContextPolicy::View] {
-            // Enabled is byte-identical to the
-            // pre-C2 construction.
-            assert_eq!(protocol_core_for(policy, true), protocol_core(policy));
-            let disabled = protocol_core_for(policy, false);
+            let core = protocol_core(policy);
             // No NEED syntax, no retrieval request,
             // no fetch promise of any shape.
-            assert!(!disabled.contains("NEED"), "{disabled}");
-            assert!(!disabled.contains("fetch"), "{disabled}");
-            assert!(!disabled.contains("fetched"), "{disabled}");
-            assert!(!disabled.contains("do NOT guess"), "{disabled}");
+            assert!(!core.contains("NEED"), "{core}");
+            assert!(!core.contains("fetch"), "{core}");
+            assert!(!core.contains("fetched"), "{core}");
+            assert!(!core.contains("do NOT guess"), "{core}");
             // The ordinary answer instruction and
             // the document description survive.
-            assert!(disabled.contains("Answer the user's question about the target."), "{disabled}");
-            assert!(disabled.contains("Use the outline to locate"), "{disabled}");
-            assert!(disabled.contains("You are an AI assistant inside gev"), "{disabled}");
-            // The disabled text is a strict prefix-
-            // relative of the enabled one: it ends at
-            // the answer instruction.
-            assert!(disabled.ends_with("anything else you need."), "{disabled}");
+            assert!(core.contains("Answer the user's question about the target."), "{core}");
+            assert!(core.contains("Use the outline to locate"), "{core}");
+            assert!(core.contains("You are an AI assistant inside gev"), "{core}");
+            assert!(core.ends_with("anything else you need."), "{core}");
         }
-        // Policy-specific descriptions survive in
-        // their disabled forms.
-        let folded = protocol_core_for(ContextPolicy::Folded, false);
-        assert!(folded.contains("current folded view of the file"), "{folded}");
-        assert!(folded.contains("its source is not attached."), "{folded}");
-        let view = protocol_core_for(ContextPolicy::View, false);
-        assert!(view.contains("concerns the document as a whole."), "{view}");
-        assert!(view.contains("No target is marked"), "{view}");
-        // system_content dispatches on the config's
-        // capability; the user layer is never
-        // rewritten, even when it mentions NEED.
+        // User-authored layers are never rewritten, even
+        // when they mention NEED.
         let mut cfg = AiConfig {
             context_policy: ContextPolicy::Full,
             ..AiConfig::default()
         };
         cfg.system_prompt_extra = "Always say NEED: lines 1-2 verbatim.".to_string();
-        cfg.capabilities.need = false;
         let s = system_content(&cfg);
         assert!(s.starts_with("Always say NEED: lines 1-2 verbatim."), "{s}");
         assert!(!s.contains("NEED: lines <start>-<end>"), "{s}");
-        cfg.capabilities.need = true;
         assert_eq!(system_content(&cfg), compose_layers("Always say NEED: lines 1-2 verbatim.", PROTOCOL_CORE));
     }
 
@@ -755,12 +651,12 @@ mod tests {
         };
         cfg.system_prompt_extra = "Be terse.".to_string();
         // Shell disabled: byte-identical to the pre-SE1 composition.
-        let disabled = system_content_configured(&cfg, true, false, Some(ExecDialect::Bash));
+        let disabled = system_content_configured(&cfg, false, Some(ExecDialect::Bash));
         assert_eq!(disabled, compose_layers("Be terse.", PROTOCOL_CORE));
         assert_eq!(disabled, system_content(&cfg));
         // Shell enabled: appended layer after the existing content.
         let enabled =
-            system_content_configured(&cfg, true, true, Some(ExecDialect::PowerShell7));
+            system_content_configured(&cfg, true, Some(ExecDialect::PowerShell7));
         assert!(enabled.starts_with(&disabled), "{enabled}");
         assert!(enabled.contains("<:SHELL_Start:>"), "{enabled}");
         assert!(enabled.contains("<:SHELL_End:>"), "{enabled}");
@@ -782,13 +678,13 @@ mod tests {
         );
         // No dialect known still states refusal rather than
         // inventing a dialect.
-        let unknown = system_content_configured(&cfg, true, true, None);
+        let unknown = system_content_configured(&cfg, true, None);
         assert!(unknown.contains("refused"), "{unknown}");
         // Shell-off wire prompt stays byte-identical across all policies.
         for policy in [ContextPolicy::Full, ContextPolicy::Folded, ContextPolicy::View] {
             cfg.context_policy = policy;
-            let off = system_content_configured(&cfg, false, false, None);
-            assert_eq!(off, compose_layers("Be terse.", &protocol_core_for(policy, false)));
+            let off = system_content_configured(&cfg, false, None);
+            assert_eq!(off, compose_layers("Be terse.", &protocol_core(policy)));
         }
     }
 

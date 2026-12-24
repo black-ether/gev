@@ -9,8 +9,7 @@
 //!    the E3 setup surface (file backend, explicit
 //!    plaintext consent), the store installed from
 //!    the persisted policy (`installed_store`), a
-//!    Session send whose requests — the first AND
-//!    the NEED follow-up — arrive at the stub
+//!    Session send whose request arrives at the stub
 //!    carrying the stored credential, and research
 //!    log artifacts (events + payload sidecars)
 //!    that contain no trace of the secret. The
@@ -41,7 +40,6 @@ use gev_ai::client::{
     AiProviders, ChatMessage, CredentialEnvelope, CredentialError, CredentialStore,
     StoreError,
 };
-use gev_ai::retrieval::{HostDocument, SectionEntry};
 use gev_ai::session::{Outcome, Refusal, SendOutcome, Session};
 use gev_ai::gevcard::{
     installed_store, setup_store_credential, FileCredentialStore, PlaintextConsent,
@@ -204,11 +202,11 @@ fn document_target() -> TargetInfo {
     }
 }
 
-fn drive(session: &mut Session, doc: &dyn HostDocument) -> Vec<Outcome> {
+fn drive(session: &mut Session) -> Vec<Outcome> {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut out = Vec::new();
     loop {
-        out.extend(session.poll(doc));
+        out.extend(session.poll());
         if out.iter().any(|o| matches!(o, Outcome::TurnEnded)) {
             return out;
         }
@@ -240,49 +238,6 @@ impl CleanHost {
                 _ => {}
             }
         }
-    }
-}
-
-struct FixtureDoc {
-    lines: Vec<String>,
-}
-
-fn fixture_doc() -> FixtureDoc {
-    FixtureDoc {
-        lines: ["fn alpha() {", "    let needle = 1;", "}"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
-    }
-}
-
-impl HostDocument for FixtureDoc {
-    fn source_lines(&self) -> &[String] {
-        &self.lines
-    }
-
-    fn section_entries(&self) -> Vec<SectionEntry> {
-        Vec::new()
-    }
-
-    fn find_match_lines(&self, _term: &str) -> Vec<usize> {
-        Vec::new()
-    }
-}
-
-struct EmptyDoc;
-
-impl HostDocument for EmptyDoc {
-    fn source_lines(&self) -> &[String] {
-        &[]
-    }
-
-    fn section_entries(&self) -> Vec<SectionEntry> {
-        Vec::new()
-    }
-
-    fn find_match_lines(&self, _term: &str) -> Vec<usize> {
-        Vec::new()
     }
 }
 
@@ -338,7 +293,6 @@ fn write_stored_ai_toml(dir: &TempDir, base_url: &str) -> PathBuf {
 fn stored_provider_runs_the_full_path_in_a_second_host() {
     let tmp = TempDir::new("full");
     let stub = start_stub(vec![
-        reply(&["NEED: lines 1-2"], (11, 3)),
         reply(&["Alpha builds the widget."], (50, 7)),
     ]);
     let ai_path = write_stored_ai_toml(&tmp, &stub.base_url);
@@ -398,11 +352,10 @@ fn stored_provider_runs_the_full_path_in_a_second_host() {
     // if registration preceded the turn's first
     // record, the turn_start event shows it
     // scrubbed.
-    let doc = fixture_doc();
     let question = format!("Is {SECRET} the right key for alpha?");
     let outcome = session.send(&question, pending(&session, &cfg, &question), &document_target());
     assert_eq!(outcome, SendOutcome::Dispatched);
-    let outcomes = drive(&mut session, &doc);
+    let outcomes = drive(&mut session);
     let mut host = CleanHost::default();
     host.apply(&outcomes);
     assert_eq!(host.stdout, "Alpha builds the widget.");
@@ -416,11 +369,9 @@ fn stored_provider_runs_the_full_path_in_a_second_host() {
     let final_usage = final_usage.expect("the final completion carries usage");
     assert_eq!(final_usage.prompt_tokens, Some(50));
 
-    // Both requests — the first and the NEED
-    // follow-up — arrived carrying the stored
-    // credential.
+    // The request arrived carrying the stored credential.
     let heads = lock_unpoisoned(&stub.heads);
-    assert_eq!(heads.len(), 2, "the initial request and the NEED follow-up");
+    assert_eq!(heads.len(), 1, "the one request");
     for head in heads.iter() {
         assert!(
             head.to_ascii_lowercase()
@@ -463,7 +414,7 @@ fn stored_provider_runs_the_full_path_in_a_second_host() {
         .iter()
         .filter(|(p, _)| p.to_string_lossy().contains("request"))
         .collect();
-    assert_eq!(request_sidecars.len(), 2, "one request sidecar per request");
+    assert_eq!(request_sidecars.len(), 1, "one request sidecar per request");
     for (_, text) in request_sidecars {
         assert!(text.contains("[redacted]"), "the request body is scrubbed");
     }
@@ -516,11 +467,10 @@ fn stored_resolution_reads_the_store_once_and_redacts_that_value() {
     let session_dir = logger.session_dir().to_path_buf();
     session.attach_logger(logger).expect("idle session accepts logger");
 
-    let doc = EmptyDoc;
     let question = "Which key is yours?";
     let outcome = session.send(question, pending(&session, &cfg, question), &document_target());
     assert_eq!(outcome, SendOutcome::Dispatched);
-    let outcomes = drive(&mut session, &doc);
+    let outcomes = drive(&mut session);
     let mut host = CleanHost::default();
     host.apply(&outcomes);
     assert_eq!(host.stdout, "first sk-rot-1 second sk-rot-2");
@@ -592,7 +542,6 @@ fn stored_cfg(dir: &TempDir, base_url: &str) -> gev_ai::client::AiConfig {
 
 #[test]
 fn stored_refusals_match_the_editor_outcomes() {
-    let doc = EmptyDoc;
     let question = "What does alpha do?";
 
     // (a) No store installed at all: the pre-E4
@@ -605,7 +554,7 @@ fn stored_refusals_match_the_editor_outcomes() {
         session.set_config(cfg.clone());
         let outcome = session.send(question, pending(&session, &cfg, question), &document_target());
         assert_eq!(outcome, SendOutcome::Refused(Refusal::StoreUnavailable));
-        assert!(session.poll(&doc).is_empty(), "nothing is in flight");
+        assert!(session.poll().is_empty(), "nothing is in flight");
         assert_eq!(lock_unpoisoned(&stub.bodies).len(), 0);
     }
 

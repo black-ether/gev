@@ -88,7 +88,6 @@ fn c32_nested_commands_focus_their_setting() {
     for (command, row) in [
         ("/settings/ai/profile", SettingId::Profile),
         ("/settings/ai/context", SettingId::Context),
-        ("/settings/ai/need", SettingId::Need),
         ("/settings/ai/prompt", SettingId::Prompt),
         ("/settings/ui/theme", SettingId::Theme),
         ("/settings/ui/compact", SettingId::Compact),
@@ -148,7 +147,7 @@ fn c32_malformed_nested_paths_never_execute() {
     let (url, bodies) = ai_stub_recording(vec![ai_sse(&["answer"])]);
     let mut m = two_root_model();
     open_ai_view(&mut m, &url);
-    for bad in ["/settings//ai/need", "/settings/ai/need/", "/settings/./ai/need"] {
+    for bad in ["/settings//ai/context", "/settings/ai/context/", "/settings/./ai/context"] {
         c31_run(&mut m, bad);
         assert!(m.ai.settings.is_none(), "{bad} opened nothing");
         assert!(
@@ -217,16 +216,16 @@ fn c32ux_bare_slash_top_level_and_queries_surface_nested() {
         query(&mut m, "/"),
         vec!["/model", "/provider", "/clear", "/settings"]
     );
-    assert_eq!(query(&mut m, "/need"), vec!["/settings/ai/need"]);
+    assert_eq!(query(&mut m, "/context"), vec!["/settings/ai/context"]);
     assert_eq!(query(&mut m, "/theme"), vec!["/settings/ui/theme"]);
     assert_eq!(
         query(&mut m, "/settings/ui"),
         vec!["/settings/ui/theme", "/settings/ui/compact", "/settings/ui/chrome", "/settings/ui/git"]
     );
     // Descriptions remain searchable internally:
-    // "retrieval" appears only in the NEED
+    // "context policy" appears only in the context
     // command's (undisplayed) description.
-    assert_eq!(query(&mut m, "/retrieval"), vec!["/settings/ai/need"]);
+    assert_eq!(query(&mut m, "/policy"), vec!["/settings/ai/context"]);
 }
 
 #[test]
@@ -262,62 +261,27 @@ fn c32ux_suggestion_rows_show_paths_only_without_a_header() {
         "the selected /settings row is drawn:\n{joined}"
     );
     // A nested query renders the nested path only.
-    m.ai.input = "/need".to_string();
-    m.ai.input_cursor = 5;
+    m.ai.input = "/context".to_string();
+    m.ai.input_cursor = 8;
     m.ai.cmd_dismissed = false;
     m.ai.cmd_selected = 0;
     let _ = draw_text(&mut m, 80, 24);
     let joined = draw_text(&mut m, 80, 24).join("\n");
     assert!(
-        joined.contains("/settings/ai/need"),
+        joined.contains("/settings/ai/context"),
         "the nested row is drawn:\n{joined}"
     );
     assert!(
-        !joined.contains("NEED retrieval capability"),
+        !joined.contains("context policy"),
         "its description is not drawn:\n{joined}"
     );
 }
 
 #[test]
-fn c32_named_profile_context_and_need_edits_persist() {
+fn c32_named_profile_context_edits_persist() {
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let (_home, mut m, _state_path, profile_path) = c32_named_panel("c32-named-edits");
-    assert!(m.ai.profile.capabilities.need, "NEED starts enabled");
-    assert_eq!(
-        m.ai.session.config().map(|c| c.capabilities.need),
-        Some(true),
-        "the open conversation captured NEED enabled"
-    );
-    c31_run(&mut m, "/settings/ai/need");
-    assert_eq!(SETTING_ROWS[c32_settings(&m).selected], SettingId::Need);
-    c32_e1_present(&mut m);
-    press(&mut m, KeyCode::Left);
-    let text = std::fs::read_to_string(&profile_path).unwrap();
-    assert!(
-        text.contains("need = false"),
-        "the shared update wrote the profile file:\n{text}"
-    );
-    assert!(
-        !m.ai.profile.capabilities.need,
-        "the bound profile was reloaded from the committed file"
-    );
-    assert!(
-        c32_settings(&m)
-            .notice
-            .as_deref()
-            .unwrap_or("")
-            .contains("NEED retrieval: off"),
-        "the change was confirmed in the view"
-    );
-    // The captured conversation config is untouched:
-    // behavioral edits adopt on the NEXT turn.
-    assert_eq!(
-        m.ai.session.config().map(|c| c.capabilities.need),
-        Some(true),
-        "the captured config retains NEED enabled until the next turn"
-    );
-    // Context: one row up, Right cycles view -> folded.
-    press(&mut m, KeyCode::Up);
+    c31_run(&mut m, "/settings/ai/context");
     assert_eq!(SETTING_ROWS[c32_settings(&m).selected], SettingId::Context);
     c32_e1_present(&mut m);
     press(&mut m, KeyCode::Right);
@@ -333,7 +297,6 @@ fn c32_named_profile_context_and_need_edits_persist() {
     press(&mut m, KeyCode::Esc);
     assert!(!m.ai.open);
     m.open_ai_panel();
-    assert!(!m.ai.profile.capabilities.need, "NEED stayed off across reopen");
     assert_eq!(m.ai.profile.context_policy, Some(ai::ContextPolicy::Folded));
 }
 
@@ -406,16 +369,7 @@ fn c32_default_profile_rows_are_display_only() {
     let (home, mut m, _state_path) = a7f2_panel("c32-default-rows", A6A_TWO_PROVIDERS, "");
     m.open_ai_panel();
     assert!(m.ai.profile.is_default(), "the built-in default profile is bound");
-    c31_run(&mut m, "/settings/ai/need");
-    c32_e1_present(&mut m);
-    press(&mut m, KeyCode::Right);
-    let notice = c32_settings(&m).notice.clone().unwrap_or_default();
-    assert!(
-        notice.contains("always on for the built-in default profile"),
-        "default NEED is explained, not edited: {notice}"
-    );
-    press(&mut m, KeyCode::Up);
-    assert_eq!(SETTING_ROWS[c32_settings(&m).selected], SettingId::Context);
+    c31_run(&mut m, "/settings/ai/context");
     c32_e1_present(&mut m);
     press(&mut m, KeyCode::Right);
     let notice = c32_settings(&m).notice.clone().unwrap_or_default();
@@ -428,11 +382,6 @@ fn c32_default_profile_rows_are_display_only() {
     assert!(
         !home.config_dir().join("profiles").join("default.toml").exists(),
         "no implicit default profile file"
-    );
-    assert_eq!(
-        m.ai.session.config().map(|c| c.capabilities.need),
-        Some(true),
-        "NEED remains enabled under the default profile"
     );
 }
 
@@ -562,15 +511,15 @@ fn c32_settings_render_in_the_real_inline_viewport() {
         "the assignment scope renders"
     );
     // The window follows the selection: navigating
-    // to the NEED row brings it into the real
+    // to the prompt row brings it into the real
     // viewport, and the last row is reachable too.
     for _ in 0..4 {
         press(&mut m, KeyCode::Down);
     }
-    assert_eq!(SETTING_ROWS[c32_settings(&m).selected], SettingId::Need);
+    assert_eq!(SETTING_ROWS[c32_settings(&m).selected], SettingId::Prompt);
     let drawn = c31_e3_draw(&mut m, 80, 24);
     let flat = c31_e2_squash(&drawn);
-    assert!(flat.contains("NEED retrieval"), "the selected NEED row is visible:\n{}", drawn.join("\n"));
+    assert!(flat.contains("system prompt extra"), "the selected prompt row is visible:\n{}", drawn.join("\n"));
     for _ in 0..6 {
         press(&mut m, KeyCode::Down);
     }
@@ -654,7 +603,7 @@ fn c32_e1_trailing_slash_paths_never_discover_or_execute() {
 fn c32_e1_settings_scope_visible_at_80x24() {
     // E1 Blocker 2 (80x24 leg): the selected row's
     // scope line was cut by the window, so the
-    // default profile's context/NEED limitations —
+    // default profile's context limitations —
     // essential scope information — were not shown
     // for the selected setting.
     let url = ai_stub(vec![ai_sse(&["unused"])]);
@@ -671,20 +620,6 @@ fn c32_e1_settings_scope_visible_at_80x24() {
     assert!(
         flat.contains("no editor operation"),
         "the default context limitation (its scope line) renders:\n{}",
-        drawn.join("\n")
-    );
-    press(&mut m, KeyCode::Esc);
-    c31_run(&mut m, "/settings/ai/need");
-    let drawn = c31_e3_draw(&mut m, 80, 24);
-    let flat = c31_e2_squash(&drawn);
-    assert!(
-        flat.contains("NEED retrieval: on"),
-        "the selected NEED row renders:\n{}",
-        drawn.join("\n")
-    );
-    assert!(
-        flat.contains("always on (C2)"),
-        "the default NEED limitation (its scope line) renders:\n{}",
         drawn.join("\n")
     );
 }
@@ -711,23 +646,23 @@ fn c32_e1_settings_selection_and_feedback_visible_when_constrained() {
     // Feedback present, at 60x16: the selected row
     // and the feedback must BOTH render.
     press(&mut m, KeyCode::Esc);
-    c31_run(&mut m, "/settings/ai/need");
+    c31_run(&mut m, "/settings/ai/context");
     let _ = c31_e3_draw(&mut m, 80, 24);
     press(&mut m, KeyCode::Right);
     let notice = c32_settings(&m).notice.clone().unwrap_or_default();
     assert!(
-        notice.contains("always on for the built-in default profile"),
+        notice.contains("ai.toml"),
         "the explaining notice was produced: {notice}"
     );
     let drawn = c31_e3_draw(&mut m, 60, 16);
     let flat = c31_e2_squash(&drawn);
     assert!(
-        flat.contains("NEED retrieval: on"),
+        flat.contains("context policy: view"),
         "at 60x16 the selected row renders beside the feedback:\n{}",
         drawn.join("\n")
     );
     assert!(
-        flat.contains("NEED is always on for the built-in default profile"),
+        flat.contains("context policy lives in ai.toml"),
         "at 60x16 the feedback renders too:\n{}",
         drawn.join("\n")
     );

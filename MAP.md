@@ -55,12 +55,12 @@ cli/src/update/            managed install / update / rollback (journaled)
 ### gev-ai — `ai/`
 
 The shared AI engine: provider configuration, credentials, the
-conversation session, the NEED retrieval loop and shell execution.
+conversation session, context assembly and shell execution.
 Library only; the CLI and editor reuse the same AI engine.
 
 ```text
 ai/src/client.rs    provider config, transport, discovery, freshness gate
-ai/src/session.rs   conversation session + NEED loop (+ context.rs, retrieval.rs)
+ai/src/session.rs   conversation session + shell execution (+ context.rs)
 ai/src/exec/        shell-execution contract, custody, platform executors
 ai/src/profile.rs   named configuration profiles and capabilities
 ai/src/manage.rs    provider definition management over ai.toml

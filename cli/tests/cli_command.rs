@@ -754,7 +754,7 @@ fn command_logging_is_opt_in_only() {
     std::fs::create_dir(&profiles).unwrap();
     std::fs::write(
         profiles.join("research.toml"),
-        "provider = \"Cli Alpha\"\n[capabilities]\nneed = true\nshell = true\n",
+        "provider = \"Cli Alpha\"\n[capabilities]\nshell = true\n",
     ).unwrap();
     let logs = home.root.join("logs");
     let output = home.run_with_env(

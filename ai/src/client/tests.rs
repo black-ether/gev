@@ -123,39 +123,6 @@ fn context_policy_parses_with_view_as_default() {
 }
 
 #[test]
-fn need_parsing_all_three_forms() {
-    assert_eq!(
-        parse_need("Let me check.\nNEED: lines 500-560\n"),
-        Some(Need::Lines(500, 560))
-    );
-    assert_eq!(parse_need("NEED: lines 42"), Some(Need::Lines(42, 42)));
-    assert_eq!(
-        parse_need("NEED: section \"impl App > handle_key\""),
-        Some(Need::Section("impl App > handle_key".into()))
-    );
-    assert_eq!(
-        parse_need("NEED: find \"retry\""),
-        Some(Need::Find("retry".into()))
-    );
-    // Unquoted arguments are accepted too.
-    assert_eq!(
-        parse_need("NEED: section impl App > handle_key"),
-        Some(Need::Section("impl App > handle_key".into()))
-    );
-}
-
-#[test]
-fn need_parsing_rejects_malformed() {
-    assert_eq!(parse_need("NEED: lines x-y"), None);
-    assert_eq!(parse_need("NEED: lines 0-5"), None);
-    assert_eq!(parse_need("NEED: section \"\""), None);
-    assert_eq!(parse_need("NEED: find \"\""), None);
-    assert_eq!(parse_need("NEED: something else"), None);
-    assert_eq!(parse_need("The answer is 42."), None);
-    assert_eq!(parse_need(""), None);
-}
-
-#[test]
 fn v1_flat_fields_synthesise_a_single_provider() {
     // The Phase-1 shape: only flat fields. An
     // OpenRouter endpoint names the provider
@@ -1754,50 +1721,29 @@ fn a8d_freshness_change_classifies_each_security_field() {
     );
 }
 
-/// SE1-F: effective capabilities participate in the shared
-/// freshness comparison. Each single-capability transition and
-/// simultaneous transitions classify as CapabilitiesChanged;
-/// unchanged capabilities never produce a difference.
+/// SE1-F: the effective capability participates in the shared
+/// freshness comparison. Each transition classifies as
+/// CapabilitiesChanged; unchanged capabilities never produce a
+/// difference.
 #[test]
 fn se1_f_freshness_change_classifies_capability_changes() {
     let base = AiConfig {
-        capabilities: Capabilities {
-            need: true,
-            shell: false,
-        },
+        capabilities: Capabilities { shell: false },
         ..AiConfig::default()
     };
     assert_eq!(freshness_change(&base, &base.clone()), None);
 
     let cases = [
-        ("need true -> false", (true, false), (false, false)),
-        ("need false -> true", (false, false), (true, false)),
-        ("shell true -> false", (true, true), (true, false)),
-        ("shell false -> true", (true, false), (true, true)),
-        (
-            "simultaneous true/false -> false/true",
-            (true, false),
-            (false, true),
-        ),
-        (
-            "simultaneous false/true -> true/false",
-            (false, true),
-            (true, false),
-        ),
+        ("shell false -> true", (false, true)),
+        ("shell true -> false", (true, false)),
     ];
-    for (label, (installed_need, installed_shell), (fresh_need, fresh_shell)) in cases {
+    for (label, (installed_shell, fresh_shell)) in cases {
         let installed = AiConfig {
-            capabilities: Capabilities {
-                need: installed_need,
-                shell: installed_shell,
-            },
+            capabilities: Capabilities { shell: installed_shell },
             ..base.clone()
         };
         let fresh = AiConfig {
-            capabilities: Capabilities {
-                need: fresh_need,
-                shell: fresh_shell,
-            },
+            capabilities: Capabilities { shell: fresh_shell },
             ..base.clone()
         };
         assert_eq!(
@@ -1811,7 +1757,7 @@ fn se1_f_freshness_change_classifies_capability_changes() {
     // classifies as ModelChanged even when capabilities changed too.
     let mut fresh = base.clone();
     fresh.model = "a/changed".to_string();
-    fresh.capabilities.need = false;
+    fresh.capabilities.shell = true;
     assert_eq!(
         freshness_change(&base, &fresh),
         Some(FreshnessChange::ModelChanged)

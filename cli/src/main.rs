@@ -78,7 +78,7 @@
 //! Session machinery over a SNAPSHOT of the
 //! document — the bytes gev read at invocation
 //! start, identified by their content hash —
-//! and NEED fetches serve from that snapshot,
+//! and context products are built from that snapshot,
 //! never from a re-read. Structure for a source
 //! file comes from the `rrg` companion
 //! SUBPROCESS (sibling-first discovery, one
@@ -118,7 +118,7 @@
 //!
 //! Output contract: stdout carries ONLY the
 //! committed Final answer (buffered — no streamed
-//! deltas, no NEED protocol text); progress,
+//! deltas); progress,
 //! notices and errors go to stderr. Exit codes:
 //! 0 success, 1 runtime failure (refusals, network),
 //! 2 usage error, 3 unconfirmed shell shutdown, 130 interrupted.
@@ -148,7 +148,7 @@ mod tests;
 
 pub(crate) use ask::Turn;
 pub(crate) use recording::attach_cli_logger;
-pub(crate) use document::{find_snapshot_lines, render_outline_text};
+pub(crate) use document::render_outline_text;
 #[cfg(test)]
 pub(crate) use document::SnapshotDoc;
 pub(crate) use model_cmd::checked_slice;
@@ -190,15 +190,15 @@ USAGE:
     gev --update | --rollback  install a verified release or restore the previous version
 
 RESEARCH LOGS
-    Embedded asks record by default only with effective SHELL. NEED-only asks and -c default to off.
+    Embedded asks record by default only with effective SHELL; -c defaults to off.
     A leading --log records prompts, document context, requests, responses and usage.
     GEV_AI_LOG_DIR overrides ai.toml log_dir. The default destination is ~/.gev/sessions.
     Set log_dir = \"\" to disable recording when GEV_AI_LOG_DIR is unset or blank.
 
 SHELL EXECUTION
     Use -a/--agent on an ordinary embedded ask to enable autonomous SHELL execution for that
-    invocation without editing a profile; it inherits the effective provider, model, credentials,
-    NEED setting and other configuration. SHELL remains off by default; profiles may also opt in.
+    invocation without editing a profile; it inherits the effective provider, model, credentials
+    and other configuration. SHELL remains off by default; profiles may also opt in.
     -a cannot be combined with -c, --backend daemon, --session or --detach. Ineligible invocations
     report why execution is unavailable.
 

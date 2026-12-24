@@ -15,8 +15,9 @@
 //! `<log_dir>/<YYYYMMDD-HHMMSS>-<id>/` holding
 //! `events.jsonl` (one JSON object per event) and
 //! `payloads/` (sidecar files: the exact request bodies
-//! sent, the assembled responses, the fetched chunks),
-//! referenced from the events by relative path. The log
+//! sent and the assembled responses; historical retrieval
+//! records from older logs remain readable), referenced
+//! from the events by relative path. The log
 //! is separate from the conversation: the panel's history
 //! and transcript never read it.
 //!
@@ -33,7 +34,7 @@
 //! A turn's records can also complete out of order:
 //! when a conversation is cleared mid-stream, its
 //! `turn_end` is written before the in-flight request
-//! (or retrieval) lands. The late record is still
+//! lands late. The late record is still
 //! written in full, and a `turn_amend` event then
 //! corrects the turn's stored totals — and the
 //! session's — append-only, in place of nothing.
@@ -645,6 +646,9 @@ impl UsageSums {
 struct TurnAgg {
     started: Option<Instant>,
     requests: u64,
+    // Historical aggregate fields retained in serialized
+    // output for legacy log/reader compatibility. Live
+    // NEED retrieval no longer increments them.
     need_rounds: u64,
     fetched_lines: u64,
     fetched_bytes: u64,
@@ -669,7 +673,7 @@ struct Inner {
     errors: u64,
     turns: HashMap<u64, TurnAgg>,
     /// A turn's aggregates after its `turn_end`, kept
-    /// so a request or retrieval that lands late (its
+    /// so a request that lands late (its
     /// conversation was cleared mid-stream) can still
     /// correct them — via a `turn_amend` event — and
     /// the session totals.
@@ -721,15 +725,6 @@ pub struct ResponseData {
     /// The full reasoning text, when the provider
     /// streamed any.
     pub reasoning: String,
-    /// The raw `NEED:` line, when the reply was one
-    /// AND the turn's NEED capability was enabled —
-    /// i.e. the line was an executed retrieval
-    /// request (C2). A reply containing NEED-shaped
-    /// text under a disabled capability is ordinary
-    /// answer text (**syntactic NEED text**, never
-    /// executed) and records `None` here; its full
-    /// text still stands in `content`.
-    pub need_line: Option<String>,
     /// The stream ended early (cancelled, or an error
     /// mid-stream): the text is what arrived.
     pub partial: bool,
@@ -767,17 +762,6 @@ pub struct RequestTrace {
     pub logger: Arc<AiLogger>,
     pub turn_id: u64,
     pub request_id: u64,
-    /// The turn's effective NEED capability (C2): the
-    /// worker's request-end classification may record
-    /// a response's NEED line as an executed retrieval
-    /// request only when the capability was enabled
-    /// for the turn. With it disabled, NEED-shaped
-    /// text in a response is **syntactic NEED text**
-    /// — ordinary answer text — and is never recorded
-    /// as a retrieval request. Non-session spawn paths
-    /// construct traces with this enabled, preserving
-    /// the legacy classification.
-    pub need_enabled: bool,
 }
 
 /// One started execution's `execution_start` record (A8/B6).
@@ -834,17 +818,6 @@ pub struct ExecutionAttemptRecord {
     pub reason: String,
 }
 
-/// How a payload sidecar's bytes are interpreted. The producer
-/// states this explicitly; it is never inferred from payload shape
-/// (plain retrieval text that happens to be `true`, `null` or
-/// `1234` is still plain text).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PayloadKind {
-    /// Structured JSON: scrubbed structurally (string values only).
-    Json,
-    /// Plain text: scrubbed by the text path.
-    Text,
-}
 
 /// One session's logger. All methods are best-effort
 /// and never fail the caller; see the module docs.
@@ -880,9 +853,6 @@ pub(crate) enum Feedback {
     Refusal {
         execution_id: u64,
     },
-    Fetched {
-        retrieval_id: u64,
-    },
     MustAnswer {
         #[serde(skip_serializing_if = "Option::is_none")]
         execution_id: Option<u64>,
@@ -899,7 +869,7 @@ pub(crate) struct BorrowedEnd<'a> {
     pub time_to_first_token_ms: Option<u64>,
     pub usage: Option<&'a serde_json::Value>,
     pub error: Option<&'a str>,
-    pub response: Option<(&'a str, &'a str, Option<&'a str>, bool)>,
+    pub response: Option<(&'a str, &'a str, bool)>,
 }
 
 impl AiLogger {
@@ -976,10 +946,9 @@ impl AiLogger {
             error: end.error.map(str::to_owned),
             response: end
                 .response
-                .map(|(content, reasoning, need_line, partial)| ResponseData {
+                .map(|(content, reasoning, partial)| ResponseData {
                     content: content.into(),
                     reasoning: reasoning.into(),
-                    need_line: need_line.map(str::to_owned),
                     partial,
                 }),
         })
@@ -1117,70 +1086,32 @@ impl AiLogger {
 
     // -- scrubbing ------------------------------------
 
-    /// Scrub `bytes` as plain text, returning the cleaned bytes
-    /// and how many secret occurrences were replaced. Both the
-    /// raw secret bytes and their JSON-escaped representation
-    /// are scrubbed, so a secret containing quotes,
-    /// backslashes, newlines or tabs cannot leak through a
-    /// serialized payload.
-    fn scrub_bytes_with(secrets: &[String], bytes: &[u8]) -> (Vec<u8>, usize) {
-        let mut out = bytes.to_vec();
-        let mut count = 0;
-        for secret in secrets {
-            let (next, hits) = replace_all(&out, secret.as_bytes(), b"[redacted]");
-            out = next;
-            count += hits;
-            if let Ok(quoted) = serde_json::to_string(secret) {
-                let escaped = quoted
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .unwrap_or("");
-                if !escaped.is_empty() && escaped.as_bytes() != secret.as_bytes() {
-                    let (next, hits) = replace_all(&out, escaped.as_bytes(), b"[redacted]");
-                    out = next;
-                    count += hits;
-                }
-            }
-        }
-        (out, count)
-    }
-
-    /// Scrub one payload sidecar. A payload declared structured JSON
-    /// is scrubbed structurally: only string values are rewritten, so
-    /// keys, numbers, booleans, nulls and JSON syntax are never
-    /// corrupted (a secret equal to `true`, `null`, `1234` or a
-    /// field name cannot break the payload). When no string value
-    /// changes, the original bytes are written unchanged. A payload
-    /// declared structured JSON that cannot be parsed is omitted
-    /// rather than silently passed through an unsafe representation.
-    /// A plain-text payload is always scrubbed through the plain-text
-    /// byte-level path. Returns `None` when a sensitive payload
-    /// cannot be persisted without compromising its structure.
-    fn scrub_payload(
-        secrets: &[String],
-        bytes: &[u8],
-        kind: PayloadKind,
-    ) -> Option<(Vec<u8>, usize)> {
+    /// Scrub one JSON payload sidecar structurally: only
+    /// string values are rewritten, so keys, numbers,
+    /// booleans, nulls and JSON syntax are never corrupted
+    /// (a secret equal to `true`, `null`, `1234` or a field
+    /// name cannot break the payload). When no string value
+    /// changes, the original bytes are written unchanged. A
+    /// payload that cannot be parsed is omitted rather than
+    /// silently passed through an unsafe representation.
+    /// Returns `None` when a sensitive payload cannot be
+    /// persisted without compromising its structure.
+    fn scrub_payload(secrets: &[String], bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
         if secrets.is_empty() {
             return Some((bytes.to_vec(), 0));
         }
-        match kind {
-            PayloadKind::Json => {
-                let mut value = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
-                let count = scrub_json_values(&mut value, secrets);
-                if count == 0 {
-                    return Some((bytes.to_vec(), 0));
-                }
-                let out = serde_json::to_vec(&value).ok()?;
-                // Defensive: a structurally scrubbed payload must
-                // still parse as JSON; otherwise omit it.
-                if serde_json::from_slice::<serde_json::Value>(&out).is_err() {
-                    return None;
-                }
-                Some((out, count))
-            }
-            PayloadKind::Text => Some(Self::scrub_bytes_with(secrets, bytes)),
+        let mut value = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+        let count = scrub_json_values(&mut value, secrets);
+        if count == 0 {
+            return Some((bytes.to_vec(), 0));
         }
+        let out = serde_json::to_vec(&value).ok()?;
+        // Defensive: a structurally scrubbed payload must
+        // still parse as JSON; otherwise omit it.
+        if serde_json::from_slice::<serde_json::Value>(&out).is_err() {
+            return None;
+        }
+        Some((out, count))
     }
 
     // -- writing (callers hold the lock) ---------------
@@ -1227,10 +1158,9 @@ impl AiLogger {
         dir: &Path,
         name: &str,
         bytes: &[u8],
-        kind: PayloadKind,
     ) -> PayloadWrite {
         let secrets = inner.secrets.snapshot();
-        let Some((scrubbed, redactions)) = Self::scrub_payload(&secrets, bytes, kind) else {
+        let Some((scrubbed, redactions)) = Self::scrub_payload(&secrets, bytes) else {
             // A sensitive payload that cannot be persisted without
             // compromising its structure or privacy is omitted
             // explicitly (the referencing event records a null
@@ -1453,7 +1383,7 @@ impl AiLogger {
         let name = format!("t{turn_id}-r{request_id}-request.json");
         let sha = sha256_hex(body);
         let mut inner = self.synchronous().lock().unwrap();
-        let written = Self::write_payload(&mut inner, &self.dir, &name, body, PayloadKind::Json);
+        let written = Self::write_payload(&mut inner, &self.dir, &name, body);
         let mut fields = serde_json::json!({
             "turn_id": turn_id,
             "request_id": request_id,
@@ -1491,7 +1421,6 @@ impl AiLogger {
                     (
                         v.content.as_str(),
                         v.reasoning.as_str(),
-                        v.need_line.as_deref(),
                         v.partial,
                     )
                 }),
@@ -1508,7 +1437,6 @@ impl AiLogger {
             let body = serde_json::json!({
                 "content": resp.content,
                 "reasoning": resp.reasoning,
-                "need": resp.need_line,
                 "partial": resp.partial,
             })
             .to_string();
@@ -1517,7 +1445,6 @@ impl AiLogger {
                 &self.dir,
                 &name,
                 body.as_bytes(),
-                PayloadKind::Json,
             );
             if written.written {
                 response_ref = format!("payloads/{name}").into();
@@ -1568,86 +1495,6 @@ impl AiLogger {
             Self::write_event(&mut inner, &self.session_id, "turn_amend", fields);
         }
         true
-    }
-
-    /// Record one NEED retrieval: the request verbatim
-    /// (kind + argument, plus the raw reply line when
-    /// known) and the complete result text — exactly
-    /// what was appended to the conversation — as a
-    /// sidecar.
-    #[allow(clippy::too_many_arguments)]
-    pub fn retrieval(
-        &self,
-        turn_id: u64,
-        retrieval_id: u64,
-        request_id: u64,
-        kind: &str,
-        argument: &str,
-        raw_line: Option<&str>,
-        result_text: &str,
-        lines: usize,
-        duration_ms: u64,
-    ) {
-        if let Storage::Embedded(p) = &self.storage {
-            return p.retrieval(
-                turn_id,
-                retrieval_id,
-                request_id,
-                kind,
-                argument,
-                raw_line,
-                result_text,
-                lines,
-                duration_ms,
-            );
-        }
-        let name = format!("t{turn_id}-ret{retrieval_id}-result.txt");
-        let mut inner = self.synchronous().lock().unwrap();
-        let written = Self::write_payload(
-            &mut inner,
-            &self.dir,
-            &name,
-            result_text.as_bytes(),
-            PayloadKind::Text,
-        );
-        let mut amend = None;
-        if let Some(agg) = inner.turns.get_mut(&turn_id) {
-            agg.need_rounds += 1;
-            agg.fetched_lines += lines as u64;
-            agg.fetched_bytes += result_text.len() as u64;
-        } else if let Some(agg) = inner.finalized.get_mut(&turn_id) {
-            // Late, like a late `request_end`: correct
-            // the stored totals here, the session's
-            // below, and append a `turn_amend`.
-            agg.need_rounds += 1;
-            agg.fetched_lines += lines as u64;
-            agg.fetched_bytes += result_text.len() as u64;
-            amend = Some(Self::amend_fields(turn_id, "late_retrieval", agg));
-        }
-        if amend.is_some() {
-            inner.session_need_rounds += 1;
-        }
-        let mut fields = serde_json::json!({
-            "turn_id": turn_id,
-            "retrieval_id": retrieval_id,
-            "request_id": request_id,
-            "need": {
-                "kind": kind,
-                "argument": argument,
-                "raw": raw_line,
-            },
-            "payload": if written.written { serde_json::json!(format!("payloads/{name}")) } else { serde_json::Value::Null },
-            "lines": lines,
-            "bytes": result_text.len(),
-            "duration_ms": duration_ms,
-        });
-        if written.written && written.redacted {
-            fields["redacted"] = true.into();
-        }
-        Self::write_event(&mut inner, &self.session_id, "retrieval", fields);
-        if let Some(fields) = amend {
-            Self::write_event(&mut inner, &self.session_id, "turn_amend", fields);
-        }
     }
 
     /// Record a shell execution's committed dispatch
@@ -1776,8 +1623,8 @@ impl AiLogger {
     }
 
     /// Record a user turn's end: the outcome and the
-    /// turn's aggregates, summed from the request and
-    /// retrieval records this logger has seen.
+    /// turn's aggregates, summed from the request
+    /// records this logger has seen.
     pub fn turn_end(&self, turn_id: u64, outcome: &str) {
         if let Storage::Embedded(p) = &self.storage {
             return p.finish(turn_id, outcome);
@@ -1794,7 +1641,7 @@ impl AiLogger {
         let usage = agg.usage.clone();
         inner.session_usage.absorb(&usage);
         // Keep the finalized totals: a request or
-        // retrieval that lands after this point (its
+        // request that lands after this point (its
         // conversation was cleared mid-stream) corrects
         // them — and the session's — through a
         // `turn_amend` event, never by rewriting this
@@ -1855,31 +1702,6 @@ impl Drop for AiLogger {
     }
 }
 
-/// Replace every occurrence of `needle` in `hay` with
-/// `repl` (byte-level; the payloads are text, but this
-/// never has to care), returning the result and the
-/// replacement count.
-fn replace_all(hay: &[u8], needle: &[u8], repl: &[u8]) -> (Vec<u8>, usize) {
-    if needle.is_empty() || hay.len() < needle.len() {
-        return (hay.to_vec(), 0);
-    }
-    let mut out = Vec::with_capacity(hay.len());
-    let mut count = 0;
-    let mut i = 0;
-    while i + needle.len() <= hay.len() {
-        if &hay[i..i + needle.len()] == needle {
-            out.extend_from_slice(repl);
-            i += needle.len();
-            count += 1;
-        } else {
-            out.push(hay[i]);
-            i += 1;
-        }
-    }
-    out.extend_from_slice(&hay[i..]);
-    (out, count)
-}
-
 /// The request parameters both hosts record on
 /// `session_start`: the asks the request builder
 /// actually sends. No top-level `usage` ask exists in
@@ -1924,7 +1746,7 @@ pub fn turn_effective_record(
         "provider": cfg.provider_name,
         "model": cfg.model,
         "context_policy": cfg.context_policy.as_str(),
-        "capabilities": { "need": cfg.capabilities.need },
+        "capabilities": { "shell": cfg.capabilities.shell },
         "system_prompt_extra_sha256": sha256_hex(cfg.system_prompt_extra.as_bytes()),
         "system_prompt_extra_chars": cfg.system_prompt_extra.chars().count(),
         "user_prompt_applied": user_prompt_applied,
@@ -1967,7 +1789,6 @@ pub fn session_start_record(
         },
         "request_params": standard_request_params(),
         "soft_cap_tokens": crate::session::SOFT_CAP_TOKENS,
-        "max_fetch_rounds": crate::session::MAX_FETCH_ROUNDS,
         "log_dir": log_dir,
     });
     if let (Some(base), Some(extra)) = (fields.as_object_mut(), extra.as_object()) {
@@ -2162,12 +1983,13 @@ mod tests {
             sha256_hex(b"secret sauce instructions")
         );
         assert_eq!(eff["user_prompt_applied"], true);
-        // C2: the effective NEED capability is part
-        // of the per-turn record.
-        assert_eq!(eff["capabilities"]["need"], true);
-        cfg.capabilities.need = false;
+        // The effective shell capability is part of the
+        // per-turn record; the retired need key is absent.
+        assert_eq!(eff["capabilities"]["shell"], false);
+        assert!(eff["capabilities"].get("need").is_none());
+        cfg.capabilities.shell = true;
         let effective = turn_effective_record(&cfg, crate::context::HostPromptKind::Cli, true);
-        assert_eq!(effective["capabilities"]["need"], false);
+        assert_eq!(effective["capabilities"]["shell"], true);
         assert!(
             !start.to_string().contains("secret sauce"),
             "the prompt text is not duplicated: {start}"
@@ -2445,7 +2267,6 @@ mod tests {
             logger: logger.clone(),
             turn_id: 1,
             request_id: 1,
-            need_enabled: true,
         };
         let lock = logger.synchronous().lock().unwrap();
         let facts = RequestFacts::new();
@@ -2528,7 +2349,6 @@ mod tests {
             response: Some(ResponseData {
                 content: "the answer".into(),
                 reasoning: String::new(),
-                need_line: None,
                 partial: false,
             }),
         });
@@ -2579,7 +2399,6 @@ mod tests {
             response: Some(ResponseData {
                 content: "the answer".into(),
                 reasoning: "thought".into(),
-                need_line: None,
                 partial: false,
             }),
         });
@@ -2654,7 +2473,6 @@ mod tests {
             response: Some(ResponseData {
                 content: "half an ans".into(),
                 reasoning: String::new(),
-                need_line: None,
                 partial: true,
             }),
         }));
@@ -2688,8 +2506,7 @@ mod tests {
         let body = format!(r#"{{"model":"m","note":"{secret}"}}"#);
         logger.request_start(1, 1, body.as_bytes(), "stub", "m", "http://x/v1");
         // The secret in the response alters
-        // request_end's sidecar; in a retrieval
-        // result, the retrieval event's.
+        // request_end's sidecar.
         assert!(logger.request_end(RequestEnd {
             turn_id: 1,
             request_id: 1,
@@ -2702,21 +2519,9 @@ mod tests {
             response: Some(ResponseData {
                 content: format!("the key is {secret}"),
                 reasoning: String::new(),
-                need_line: Some("NEED: lines 1-2".into()),
                 partial: false,
             }),
         }));
-        logger.retrieval(
-            1,
-            1,
-            1,
-            "lines",
-            "1-2",
-            Some("NEED: lines 1-2"),
-            &format!("fetched {secret} text"),
-            2,
-            3,
-        );
         logger.turn_end(1, "answered");
         logger.session_end();
 
@@ -2728,7 +2533,6 @@ mod tests {
                 "turn_start",
                 "request_start",
                 "request_end",
-                "retrieval",
                 "turn_end",
                 "session_end"
             ]
@@ -2738,16 +2542,15 @@ mod tests {
         assert_eq!(events[0]["redactions"], 1, "the question's secret: {}", events[0]);
         assert_eq!(events[1]["redacted"], true, "body sidecar altered: {}", events[1]);
         assert_eq!(events[2]["redacted"], true, "response sidecar altered: {}", events[2]);
-        assert_eq!(events[3]["redacted"], true, "retrieval sidecar altered: {}", events[3]);
         // The secret travelled in no event line of its
-        // own here, so none of these three gained a
+        // own here, so none of these gained a
         // `redactions` count…
-        for e in &events[1..4] {
+        for e in &events[1..3] {
             assert!(e.get("redactions").is_none(), "payload mark only: {e}");
         }
         // …and the events that carried no secret at
         // all gained no marker of either kind.
-        for e in &events[4..] {
+        for e in &events[3..] {
             assert!(e.get("redacted").is_none(), "unmarked: {e}");
             assert!(e.get("redactions").is_none(), "uncounted: {e}");
         }
@@ -2780,15 +2583,13 @@ mod tests {
             response: Some(ResponseData {
                 content: "clean answer".into(),
                 reasoning: String::new(),
-                need_line: None,
                 partial: false,
             }),
         }));
-        logger.retrieval(1, 1, 1, "lines", "1-2", Some("NEED: lines 1-2"), "clean text", 1, 1);
         logger.turn_end(1, "answered");
         logger.session_end();
         let events = read_events(&dir);
-        assert_eq!(events.len(), 7);
+        assert_eq!(events.len(), 6);
         for e in &events {
             assert!(e.get("redacted").is_none(), "no payload mark: {e}");
             assert!(e.get("redactions").is_none(), "no line count: {e}");
@@ -2927,75 +2728,6 @@ mod tests {
         for event in &events {
             assert_eq!(event["session_id"], logger.session_id());
         }
-    }
-
-    #[test]
-    fn late_retrieval_amends_the_finalized_turn() {
-        let (logger, dir, _guard) = temp_logger(None);
-        let target = TargetInfo {
-            kind: "section",
-            ranges: vec![(1, 3)],
-            breadcrumb: "x.rs › fn a".into(),
-        };
-        logger.turn_start(1, "q?", &target, serde_json::Value::Null);
-        logger.request_start(1, 1, b"{}", "stub", "m", "http://x/v1");
-        assert!(logger.request_end(RequestEnd {
-            turn_id: 1,
-            request_id: 1,
-            outcome: "completed",
-            status: Some(200),
-            duration_ms: 10,
-            time_to_first_token_ms: Some(2),
-            usage: Some(serde_json::json!({"prompt_tokens": 10, "completion_tokens": 4})),
-            error: None,
-            response: Some(ResponseData {
-                content: "NEED: lines 1-2".into(),
-                reasoning: String::new(),
-                need_line: Some("NEED: lines 1-2".into()),
-                partial: false,
-            }),
-        }));
-        logger.turn_end(1, "cancelled");
-        // The fetch that was in flight when the
-        // conversation was cleared lands late.
-        logger.retrieval(
-            1,
-            1,
-            1,
-            "lines",
-            "1-2",
-            Some("NEED: lines 1-2"),
-            "line one\nline two",
-            2,
-            4,
-        );
-        logger.session_end();
-
-        let events = read_events(&dir);
-        let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
-        assert_eq!(
-            kinds,
-            [
-                "turn_start",
-                "request_start",
-                "request_end",
-                "turn_end",
-                "retrieval",
-                "turn_amend",
-                "session_end"
-            ]
-        );
-        assert_eq!(events[3]["need_rounds"], 0);
-        let amend = &events[5];
-        assert_eq!(amend["turn_id"], 1);
-        assert_eq!(amend["reason"], "late_retrieval");
-        assert_eq!(amend["requests"], 1);
-        assert_eq!(amend["need_rounds"], 1);
-        assert_eq!(amend["fetched_lines"], 2);
-        assert_eq!(amend["fetched_bytes"], 17);
-        let end = &events[6];
-        assert_eq!(end["requests"], 1);
-        assert_eq!(end["need_rounds"], 1);
     }
 
     #[test]
@@ -3160,22 +2892,6 @@ mod tests {
         let sidecar = std::fs::read_to_string(dir.join("payloads/t1-r1-request.json")).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&sidecar).unwrap();
         assert_eq!(parsed["content"], "[redacted]");
-        // Plain-text retrieval sidecar uses the text-redaction path.
-        let (logger, dir, _guard) = temp_logger(Some("PLAIN_SECRET_X"));
-        logger.retrieval(
-            1,
-            1,
-            1,
-            "lines",
-            "1-2",
-            None,
-            "line one PLAIN_SECRET_X line two",
-            2,
-            3,
-        );
-        let text = std::fs::read_to_string(dir.join("payloads/t1-ret1-result.txt")).unwrap();
-        assert!(!text.contains("PLAIN_SECRET_X"), "{text}");
-        assert!(text.contains("[redacted]"), "{text}");
     }
 
     fn run_streaming(secrets: &[String], chunks: &[&str]) -> (String, usize) {
@@ -3265,34 +2981,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_text_retrieval_scalars_always_take_the_text_redaction_path() {
-        for secret in ["true", "false", "null", "1234"] {
-            let payloads = [
-                secret.to_string(),
-                format!(" {secret} "),
-                format!("  {secret}\n"),
-                format!("\"{secret}\""),
-                format!("[\"{secret}\",\"other\"]"),
-                format!("{{\"k\": \"{secret}\"}}"),
-            ];
-            for (i, payload) in payloads.iter().enumerate() {
-                let (logger, dir, _guard) = temp_logger(Some(secret));
-                logger.retrieval(1, 1, 1, "lines", "1", None, payload, 1, 0);
-                let sidecar =
-                    std::fs::read_to_string(dir.join("payloads/t1-ret1-result.txt")).unwrap();
-                assert!(
-                    !sidecar.contains(secret),
-                    "plain-text retrieval payload {payload:?} leaked secret {secret:?} (case {i})"
-                );
-                assert!(sidecar.contains("[redacted]"), "{sidecar}");
-                let events = read_events(&dir);
-                let ret = events
-                    .iter()
-                    .find(|e| e["kind"] == "retrieval")
-                    .expect("retrieval record");
-                assert_eq!(ret["redacted"], true, "{ret}");
-                    }
-        }
+    fn structured_json_scalars_always_take_the_json_redaction_path() {
         // Genuine structured JSON keeps structure, keys, booleans,
         // numbers and validity while scrubbing string values.
         for secret in ["true", "false", "null", "1234"] {

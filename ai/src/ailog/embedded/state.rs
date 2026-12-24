@@ -150,7 +150,6 @@ struct Turn {
     requests: Vec<Claim>,
     executions: Vec<Claim>,
     pending: Option<(u64, u64, u64)>,
-    retrievals: Vec<u64>,
 }
 impl Turn {
     fn unfinished(&self) -> bool {
@@ -207,7 +206,6 @@ pub(super) enum Action<'a> {
     Finish(u64),
     Request(u64, u64),
     Answer(u64, u64, UsageSums),
-    Fetch(u64, u64, u64, u64),
     Execute(u64, u64, Option<(u64, u64)>),
     Attempt(u64, u64),
     End(u64, u64, u64, Option<(u64, u64)>),
@@ -372,7 +370,6 @@ impl Producer {
                         requests: Vec::with_capacity(24),
                         executions: Vec::with_capacity(17),
                         pending: None,
-                        retrievals: Vec::with_capacity(4),
                     });
                     start = Some(&mut turns.back_mut()?.published);
                 }
@@ -394,7 +391,6 @@ impl Producer {
                 }
                 Request(id, _)
                 | Answer(id, ..)
-                | Fetch(id, ..)
                 | Execute(id, ..)
                 | Attempt(id, _)
                 | End(id, ..) => {
@@ -463,22 +459,6 @@ impl Producer {
                             a.usage.absorb(usage);
                             totals.usage.absorb(usage);
                             overflow = !old && totals.usage.incomplete;
-                        }
-                        Fetch(_, retrieval, lines, bytes) => {
-                            if t.retrievals.contains(&retrieval) {
-                                return Some(false);
-                            }
-                            if t.retrievals.len() == 4 {
-                                progress.advance();
-                                progress.drop_event(false);
-                                self.loss();
-                                return Some(false);
-                            }
-                            t.retrievals.push(retrieval);
-                            a.need_rounds += 1;
-                            totals.need_rounds += 1;
-                            a.fetched_lines = a.fetched_lines.saturating_add(lines);
-                            a.fetched_bytes = a.fetched_bytes.saturating_add(bytes);
                         }
                         End(_, eid, duration, dispatch) => {
                             let Some(claim) = t.executions.iter_mut().find(|c| c.id == eid) else {

@@ -12,7 +12,6 @@ use gev_ai::ailog::TargetInfo;
 use gev_ai::client::AiConfig;
 use gev_ai::exec::ExecScope;
 use gev_ai::exec::{ResourceStatus, RetirementSummary, ShellExecutor};
-use gev_ai::retrieval::HostDocument;
 use gev_ai::session::{AnswerSink, Outcome, Session};
 use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -47,7 +46,6 @@ pub(crate) struct ShellAsk<'a> {
     pub question: &'a str,
     pub message: String,
     pub target: &'a TargetInfo,
-    pub doc: &'a dyn HostDocument,
 }
 
 pub(crate) fn run_one_shot(
@@ -100,7 +98,6 @@ pub(crate) fn run_one_shot(
             ask.question,
             ask.message,
             ask.target,
-            ask.doc,
             sink.as_ref(),
             |_| check_fresh(&mut fresh, None, sink.as_ref()),
             || interrupt.load(Ordering::SeqCst),
@@ -267,7 +264,7 @@ impl EmbeddedOwner {
             owner.driver.attach_exec_scope(scope.clone())
                 .map_err(|_| "embedded shell scope attachment refused")?;
             owner.drive(
-                owner.generation, ask.question, ask.message, ask.target, ask.doc, interrupt,
+                owner.generation, ask.question, ask.message, ask.target, interrupt,
                 |sink| check_fresh(&mut fresh, Some(&scope), sink), note_event, |_| {},
             )
         }))
@@ -382,7 +379,6 @@ impl EmbeddedOwner {
         question: &str,
         message: String,
         target: &gev_ai::ailog::TargetInfo,
-        doc: &dyn gev_ai::retrieval::HostDocument,
         interrupt: &AtomicBool,
         mut fresh: impl FnMut(Option<&diagnostics::Diagnostics>) -> bool,
         mut emit: impl FnMut(Option<&diagnostics::Diagnostics>, &Event) -> bool,
@@ -413,7 +409,6 @@ impl EmbeddedOwner {
             question,
             message,
             target,
-            doc,
             sink,
             |_| fresh(report),
             || {
@@ -471,7 +466,6 @@ pub(crate) mod tests {
         cfg: AiConfig,
         store: Option<crate::Store>,
         target: &gev_ai::ailog::TargetInfo,
-        doc: &dyn gev_ai::retrieval::HostDocument,
     ) {
         use crate::session_driver::Event;
         use gev_ai::session::{AnswerDisposition, HoldStage, Outcome};
@@ -499,7 +493,6 @@ pub(crate) mod tests {
                         "question",
                         "question".into(),
                         target,
-                        doc,
                         &stop,
                         |_| true,
                         |_, event| {
@@ -530,7 +523,6 @@ pub(crate) mod tests {
                         "stale",
                         "stale".into(),
                         target,
-                        doc,
                         &stop,
                         |_| true,
                         |_, _| panic!("retired generation delivered"),

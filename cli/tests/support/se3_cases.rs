@@ -10,19 +10,6 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-struct Empty;
-impl gev_ai::retrieval::HostDocument for Empty {
-    fn source_lines(&self) -> &[String] {
-        &[]
-    }
-    fn section_entries(&self) -> Vec<gev_ai::retrieval::SectionEntry> {
-        vec![]
-    }
-    fn find_match_lines(&self, _: &str) -> Vec<usize> {
-        vec![]
-    }
-}
-
 fn config(case: &str) -> AiConfig {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut cfg = AiConfig::default();
@@ -306,7 +293,6 @@ pub(crate) fn child(case: &str, outstanding: bool) -> i32 {
             "question",
             message,
             &target,
-            &Empty,
             &stop,
             |_| true,
             |_, event| {
@@ -492,7 +478,6 @@ pub(crate) fn shell_ask(case: &str) -> i32 {
             question: "question",
             message: if case == "retry-freshness" { "x".repeat(100_000) } else { "question".into() },
             target: &TargetInfo { kind: "document", ranges: vec![], breadcrumb: String::new() },
-            doc: &Empty,
         },
         Ok(scope()),
         diagnostics::Diagnostics::stderr(),
@@ -686,7 +671,7 @@ fn d2_health_survives_recording_faults() {
                     SendOutcome::Dispatched
                 );
                 watchdog(|| {
-                    s.poll(&Empty);
+                    s.poll();
                     s.live_dispatch().is_some()
                 });
                 wait.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -701,7 +686,7 @@ fn d2_health_survives_recording_faults() {
                     if transfer {
                         s.retirement_summary().is_some()
                     } else {
-                        s.poll(&Empty)
+                        s.poll()
                             .iter()
                             .any(|o| matches!(o, Outcome::TurnEnded))
                     }

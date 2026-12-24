@@ -3,8 +3,7 @@
 Press `a` in view mode (structure or comments view) and a
 conversation panel opens at the bottom of the frame: ask
 about the file you are looking at and the model answers in
-the panel, fetching more of the file itself when what it
-was given is not enough. The AI is a guest in
+the panel from the context the policy attaches. The AI is a guest in
 the viewer: **with no AI configured, gev-editor behaves exactly
 as it did before the feature existed** — same rendering,
 same keys, and `a` opens a panel that explains what is
@@ -276,8 +275,8 @@ you are looking at, and nothing else:
 There is no `Target:` line for the cursor, no
 cursor-section reference, and no attached cursor
 source: without a selection, the question concerns
-the document as a whole, and anything the model
-needs beyond the visible rows it fetches with NEED.
+the document as a whole and the model works from the
+visible view alone.
 
 **`folded`** — the model is given what
 you are looking at, plus the cursor named:
@@ -324,65 +323,38 @@ Under any policy, follow-up questions are sent
 bare, with the conversation history carrying the
 context, and the token soft cap applies to the first
 message as assembled (view plus any attached block,
-under `view` and `folded`). The whole file's source is never
-sent up front — that is what the fetch loop is for.
+under `view` and `folded`).
 
 The system prompt has two layers: your
 `system_prompt_extra` (if any) on top of a **fixed
 protocol core** gev-editor always appends — the context
-format, the marker conventions, the NEED syntax below,
-and the instruction to ask rather than guess. The
-core's context-description paragraph matches the
-policy: under `view` it tells the model it is
-seeing your current folded view of the whole file,
-that no target is marked and the question concerns
-the document as a whole unless a selection is
-attached, and that collapsed sections appear as
-header lines only, their bodies not in its context;
-under `folded` it describes the same view with the
-target as a reference the model must fetch before
-answering about it;
-everything else in the core — the NEED syntax, the
-fetch rules — is identical under all three policies. The
-core is not editable in v1: editing it away would
-break the fetch loop silently. The system prompt
-stays stable across a conversation (per-request
-material rides in the messages), which is also what
-provider prompt caching wants.
+format, the marker conventions, and the instruction to
+answer about the target. The core's context-description
+paragraph matches the policy: under `view` it tells the
+model it is seeing your current folded view of the whole
+file, that no target is marked and the question concerns
+the document as a whole unless a selection is attached,
+and that collapsed sections appear as header lines only,
+their bodies not in its context; under `folded` it
+describes the same view with the target as a reference
+whose source is not attached unless selected lines are
+included; everything else in the core is identical under
+all three policies. The core is not editable in v1. The
+system prompt stays stable across a conversation
+(per-request material rides in the messages), which is
+also what provider prompt caching wants.
 
-## The NEED fetch loop
+## Conversation context
 
-One section is often not enough to answer. When the
-model needs more of the file, it replies with exactly
-one request line instead of guessing:
-
-```
-NEED: lines <a>-<b>
-NEED: section "<breadcrumb path>"
-NEED: find "<term>"
-```
-
-gev-editor scans each completed reply for a NEED line; a reply
-containing one is treated as a request, not an answer.
-gev-editor fetches the chunk **locally, from the current file
-only** (no network), appends it to the conversation as
-a labelled message (`[gev fetched: …]`, lines numbered),
-shows a notice in the transcript (`fetching lines
-500–560 · +38 lines`), and resends. Every fetch is
-visible; nothing is fetched silently. At most **four
-fetch rounds per question** — after that the model is
-told to answer with what it has and say what it could
-not verify. Fetched chunks stay in the conversation
-history.
-
-This is a plain-text convention, not native tool
-calling, so it works on any chat model — including
-free-tier models with no tool-use support. It is a
-convention, not a guarantee: a weak model may malform a
-request or never ask. The parser is lenient about
-quoting and spacing, the round cap bounds the cost, and
-the transcript shows every fetch, so a misbehaving loop
-is visible rather than silent.
+The conversation has no local retrieval loop. The model
+sees the context assembled for the first message (under
+the chosen policy) plus the conversation history, and
+answers from that context. The retired plain-text `NEED:`
+protocol is not parsed: a reply that mentions `NEED:` is
+ordinary answer text, with no fetch, notice, or
+redispatch. Follow-up questions carry history and any
+selected-line context; nothing else is read from the
+file during a turn.
 
 ## Asking for a rewrite: selection-based AI editing
 
@@ -454,7 +426,7 @@ writes a session directory
     key env var's **name** and whether it is set, the
     `system_prompt_extra` text, the effective
     `context_policy`, the fixed request parameters,
-    the token soft cap, the NEED round cap.
+    and the token soft cap.
   - `turn_start` — the original question, verbatim,
     and the target descriptor (kind — section,
     selection, gap, or document; a `view`-policy ask
@@ -470,39 +442,34 @@ writes a session directory
     included when the provider reports them), the
     error text when failed, and a reference to the
     response sidecar: the complete assembled response
-    — content, reasoning, the raw `NEED:` line when
-    the reply was one — marked `partial` when the
-    stream ended early.
-  - `retrieval` — one per NEED fetch: the request
-    (kind + argument, plus the raw reply line), a
-    reference to a sidecar holding the complete
-    fetched text exactly as appended to the
-    conversation, the line count, and the fetch
-    duration.
+    — content and reasoning — marked `partial` when
+    the stream ended early.
   - `turn_end` — the outcome (`answered`, `error`,
     `cancelled`, `cap_stopped`) and the turn's
-    aggregates: request and NEED-round counts, summed
-    usage (input/output, cache-read/write and
-    reasoning tokens when reported, cost), total
-    duration, fetched lines/bytes.
+    aggregates: request count, summed usage
+    (input/output, cache-read/write and reasoning
+    tokens when reported, cost), total duration, and
+    shell aggregates when present. Historical
+    NEED-round and fetched lines/bytes fields remain
+    serialized as zero for legacy log compatibility;
+    no live retrieval event is written.
   - `turn_amend` — appended only when a request or
-    retrieval lands after its turn already ended
-    (possible when a conversation is cleared
+    execution record lands after its turn already
+    ended (possible when a conversation is cleared
     mid-stream, so the in-flight record arrives after
     `turn_end`): the turn's corrected cumulative
     totals — the same aggregate fields as `turn_end`
     — with `reason` (`late_request_end` or
-    `late_retrieval`). Earlier events are never
-    rewritten, and the session totals include the
-    correction.
+    `late_execution_start`). Earlier events are
+    never rewritten, and the session totals include
+    the correction.
   - `session_end` — turn/request totals and the
     count of log writes that failed (`log_errors`).
     Written on exit, best-effort.
 - `payloads/` — the sidecar files the events
   reference (`t<turn>-r<request>-request.json`,
-  `…-response.json`, `t<turn>-ret<n>-result.txt`).
-  Request bodies are the exact bytes sent, never a
-  re-serialisation.
+  `…-response.json`). Request bodies are the exact
+  bytes sent, never a re-serialisation.
 
 The log is a research record, separate from the
 conversation: the panel never reads it. **The API
@@ -528,10 +495,9 @@ panel, or gev-editor's exit.
   any selected lines the view does not show); under
   `folded`, the view plus a reference to the target;
   under `full`, the file's
-  outline and the target section's source — plus any
-  chunks the model fetches through the NEED loop. All
-  of it goes to the `base_url` in `ai.toml`, and
-  nowhere else.
+  outline and the target section's source. All of it
+  goes to the `base_url` in `ai.toml`, and nowhere
+  else.
 - The API key is read from the environment variable
   `api_key_env` names, at send time. It is never
   written to a config file, never logged, and never

@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 
 use gev_ai::ailog::TargetInfo;
 use gev_ai::client::{AiConfig, ChatMessage};
-use gev_ai::retrieval::HostDocument;
 use gev_ai::session::{
     AnswerSink, DispatchDescription, ExecutionTransition, Outcome, RequestSnapshot, SendOutcome, Session,
 };
@@ -248,7 +247,6 @@ impl Driver {
         question: &str,
         first_message: String,
         target: &TargetInfo,
-        doc: &dyn HostDocument,
         logging: &LogSetting,
         cancelled: impl FnMut() -> bool,
         emit: impl FnMut(Event) -> bool,
@@ -257,7 +255,6 @@ impl Driver {
             question,
             first_message,
             target,
-            doc,
             logging,
             cancelled,
             emit,
@@ -270,13 +267,12 @@ impl Driver {
         question: &str,
         first_message: String,
         target: &TargetInfo,
-        doc: &dyn HostDocument,
         logging: &LogSetting,
         cancelled: impl FnMut() -> bool,
         emit: impl FnMut(Event) -> bool,
         observe: impl FnMut(Boundary),
     ) {
-        self.drive_capturing(question, first_message, target, doc, logging, cancelled, emit, observe, |_, _| {});
+        self.drive_capturing(question, first_message, target, logging, cancelled, emit, observe, |_, _| {});
     }
 
     pub(crate) fn drive_capturing(
@@ -284,14 +280,13 @@ impl Driver {
         question: &str,
         first_message: String,
         target: &TargetInfo,
-        doc: &dyn HostDocument,
         logging: &LogSetting,
         cancelled: impl FnMut() -> bool,
         emit: impl FnMut(Event) -> bool,
         observe: impl FnMut(Boundary),
         capture: impl FnMut(&[Outcome], &Session),
     ) {
-        self.drive_inner(question, first_message, target, doc, Some(logging), None, false, |_| true, cancelled, emit, observe, capture);
+        self.drive_inner(question, first_message, target, Some(logging), None, false, |_| true, cancelled, emit, observe, capture);
     }
 
     pub(crate) fn drive_embedded(
@@ -299,7 +294,6 @@ impl Driver {
         question: &str,
         first_message: String,
         target: &TargetInfo,
-        doc: &dyn HostDocument,
         sink: Option<&Diagnostics>,
         fresh: impl FnMut() -> bool,
         cancelled: impl FnMut() -> bool,
@@ -308,7 +302,7 @@ impl Driver {
         capture: impl FnMut(&[Outcome], &Session),
     ) {
         let mut fresh = fresh;
-        self.drive_inner(question, first_message, target, doc, None, sink, false, |_| fresh(), cancelled, emit, observe, capture);
+        self.drive_inner(question, first_message, target, None, sink, false, |_| fresh(), cancelled, emit, observe, capture);
     }
 
     pub(crate) fn drive_shell(
@@ -316,7 +310,6 @@ impl Driver {
         question: &str,
         first_message: String,
         target: &TargetInfo,
-        doc: &dyn HostDocument,
         sink: Option<&Diagnostics>,
         fresh: impl FnMut(&Session) -> bool,
         cancelled: impl FnMut() -> bool,
@@ -324,7 +317,7 @@ impl Driver {
         observe: impl FnMut(Boundary),
         capture: impl FnMut(&[Outcome], &Session),
     ) {
-        self.drive_inner(question, first_message, target, doc, None, sink, true, fresh, cancelled, emit, observe, capture);
+        self.drive_inner(question, first_message, target, None, sink, true, fresh, cancelled, emit, observe, capture);
     }
 
     fn drive_inner(
@@ -332,7 +325,6 @@ impl Driver {
         question: &str,
         first_message: String,
         target: &TargetInfo,
-        doc: &dyn HostDocument,
         legacy: Option<&LogSetting>,
         sink: Option<&Diagnostics>,
         shell: bool,
@@ -444,7 +436,7 @@ impl Driver {
             let mut ended = false;
             let before = self.session.request_ordinal();
             let streaming = self.session.streaming();
-            let batch = self.session.poll(doc);
+            let batch = self.session.poll();
             if let Some(budget) = &mut budget {
                 budget.reconcile(self.session.execution_transition());
             }
@@ -587,7 +579,7 @@ impl Driver {
     }
 }
 
-/// Only a final answer reaches stdout, even when NEED replies arrived first.
+/// Only a final answer reaches stdout.
 /// The disposition decisions — what accumulates, what a
 /// completion commits or drops, which notices collect —
 /// are gev-ai's shared `AnswerSink` (PG1); this type

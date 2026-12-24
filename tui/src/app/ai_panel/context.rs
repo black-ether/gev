@@ -1,8 +1,7 @@
 //! Document targets and context assembly: the ask-target
 //! snapshot, the three context policies, the preview and
-//! pending-message wording, and the `HostDocument` adapter the
-//! session reads. Split out of `ai_panel.rs`; the panel keeps
-//! its state.
+//! pending-message wording. Split out of `ai_panel.rs`; the
+//! panel keeps its state.
 
 use super::*;
 
@@ -19,59 +18,6 @@ pub(super) fn section_at<'a>(sections: &'a [Section], path: &[usize]) -> Option<
         level = &s.children;
     }
     current
-}
-
-/// The panel as the retrieval engine's host
-/// document (A4): the model's current file —
-/// its live lines and its active section tree —
-/// offered through the engine's plain-data
-/// interface. The engine resolves the NEED
-/// forms; everything document-shaped stays
-/// here: the tree traversal that flattens
-/// sections into breadcrumb entries, and find
-/// itself.
-pub(super) struct PanelDocument<'a> {
-    pub(super) lines: &'a [String],
-    pub(super) sections: &'a [Section],
-}
-
-impl ai::HostDocument for PanelDocument<'_> {
-    fn source_lines(&self) -> &[String] {
-        self.lines
-    }
-
-    fn section_entries(&self) -> Vec<ai::SectionEntry> {
-        // All sections, by their breadcrumb path
-        // (without the file name — the protocol's
-        // spelling), in tree order.
-        fn collect(
-            sections: &[Section],
-            trail: &mut Vec<String>,
-            out: &mut Vec<ai::SectionEntry>,
-        ) {
-            for s in sections {
-                trail.push(ai::section_title(s));
-                out.push(ai::SectionEntry {
-                    path: trail.join(" > "),
-                    start_line: s.start_line,
-                    end_line: s.end_line,
-                });
-                collect(&s.children, trail, out);
-                trail.pop();
-            }
-        }
-        let mut out = Vec::new();
-        collect(self.sections, &mut Vec::new(), &mut out);
-        out
-    }
-
-    fn find_match_lines(&self, term: &str) -> Vec<usize> {
-        let line_refs: Vec<&str> = self.lines.iter().map(String::as_str).collect();
-        crate::find::find_all(&line_refs, term)
-            .into_iter()
-            .map(|m| m.line)
-            .collect()
-    }
 }
 
 impl Model {

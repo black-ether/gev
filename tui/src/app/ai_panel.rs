@@ -11,7 +11,7 @@
 //! and management), `settings` (the C3.2 view),
 //! `slash` (local commands) and `draw` (the panel's
 //! rendering). The conversation lifecycle — send,
-//! the event drain, the NEED fetch loop — lives in
+//! the event drain and shell loop — lives in
 //! the panel's `Session` (see `gev_ai::session`); the
 //! panel drives it (`poll_ai_events`) and applies its
 //! outcomes to the transcript, deciding nothing
@@ -89,8 +89,8 @@ pub(super) enum AiEntry {
         usage: Option<ai::Usage>,
         cancelled: bool,
     },
-    /// A fetch notice, an error, or another panel-level
-    /// fact, rendered muted.
+    /// An error or another panel-level fact, rendered
+    /// muted.
     Notice(String),
 }
 
@@ -107,7 +107,7 @@ pub struct AiPanel {
     /// the resolved config snapshot (a fresh load
     /// each open, so an `ai.toml` edit takes effect
     /// on the next open), the API history, the
-    /// in-flight request, the NEED loop counters,
+    /// in-flight request, the shell loop counters,
     /// the soft-cap gate and the research-logging
     /// group. The panel holds no shadow of any of
     /// it — reads and writes go through the session.

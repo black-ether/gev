@@ -1010,7 +1010,6 @@ use gev_ai::ailog::TargetInfo;
 use gev_ai::client::{AiConfig, AiProviders, Capabilities, ChatMessage};
 use gev_ai::context::system_content;
 use gev_ai::exec::ExecScope;
-use gev_ai::retrieval::HostDocument;
 use gev_ai::session::{Outcome, Refusal, SendOutcome, Session};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -1078,20 +1077,6 @@ fn shell_reply(command: &str) -> String {
     sse_reply(&format!("<:SHELL_Start:>\n{inner}\n<:SHELL_End:>"))
 }
 
-struct StubDoc;
-
-impl HostDocument for StubDoc {
-    fn source_lines(&self) -> &[String] {
-        &[]
-    }
-    fn section_entries(&self) -> Vec<gev_ai::retrieval::SectionEntry> {
-        Vec::new()
-    }
-    fn find_match_lines(&self, _term: &str) -> Vec<usize> {
-        Vec::new()
-    }
-}
-
 fn stub_config(dir: &gev_ai::temp::TestDir, base_url: &str) -> AiConfig {
     let path = dir.path().join("ai.toml");
     std::fs::write(
@@ -1100,10 +1085,7 @@ fn stub_config(dir: &gev_ai::temp::TestDir, base_url: &str) -> AiConfig {
     )
     .unwrap();
     let mut cfg = AiProviders::load_from(&path).resolve(None, None);
-    cfg.capabilities = Capabilities {
-        need: true,
-        shell: true,
-    };
+    cfg.capabilities = Capabilities { shell: true };
     cfg
 }
 
@@ -1118,8 +1100,8 @@ fn stub_scope(dir: &gev_ai::temp::TestDir) -> ExecScope {
     )
 }
 
-fn wait_dispatch(session: &mut Session, doc: &dyn HostDocument) -> ExecutionId {
-    let outcomes = drive_until(session, doc, |o| {
+fn wait_dispatch(session: &mut Session) -> ExecutionId {
+    let outcomes = drive_until(session, |o| {
         o.iter()
             .any(|o| matches!(o, Outcome::AnswerCompleted { .. }))
     });
@@ -1134,13 +1116,12 @@ fn wait_dispatch(session: &mut Session, doc: &dyn HostDocument) -> ExecutionId {
 
 fn drive_until(
     session: &mut Session,
-    doc: &dyn HostDocument,
     mut stop: impl FnMut(&[Outcome]) -> bool,
 ) -> Vec<Outcome> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut out = Vec::new();
     loop {
-        out.extend(session.poll(doc));
+        out.extend(session.poll());
         if stop(&out) {
             return out;
         }
@@ -1164,13 +1145,12 @@ fn send_question(session: &mut Session, cfg: &AiConfig, question: &str) -> SendO
 fn run_one_shell_turn(
     session: &mut Session,
     cfg: &AiConfig,
-    doc: &dyn HostDocument,
     question: &str,
 ) {
     let outcome = send_question(session, cfg, question);
     assert!(matches!(outcome, SendOutcome::Dispatched), "send: {outcome:?}");
-    wait_dispatch(session, doc);
-    drive_until(session, doc, |o| {
+    wait_dispatch(session);
+    drive_until(session, |o| {
         o.iter().any(|o| matches!(o, Outcome::TurnEnded))
     });
 }
@@ -1195,15 +1175,14 @@ fn session_barrier_holds_while_mock_custody_unresolved_and_releases_on_reclaim()
     session.set_config(cfg.clone());
     session.attach_exec_scope(stub_scope(&dir)).expect("attach scope");
     session.attach_executor(mock.clone()).expect("attach mock");
-    let doc = StubDoc;
 
-    run_one_shell_turn(&mut session, &cfg, &doc, "run it");
+    run_one_shell_turn(&mut session, &cfg, "run it");
     // The result was delivered and the turn ended — but custody
     // is unresolved, so the barrier is STILL held: a new send
     // is refused, and elapsed time alone changes nothing.
     let custody_id = mock.last_custody_id().expect("custody minted");
     std::thread::sleep(Duration::from_millis(50));
-    let _ = session.poll(&doc);
+    let _ = session.poll();
     match send_question(&mut session, &cfg, "again") {
         SendOutcome::Refused(Refusal::ExecutionActive) => {}
         other => panic!("expected ExecutionActive refusal, got {other:?}"),
@@ -1217,7 +1196,7 @@ fn session_barrier_holds_while_mock_custody_unresolved_and_releases_on_reclaim()
     mock.set_custody_phase(custody_id, CustodyPhase::Reclaimed);
     let outcome = send_question(&mut session, &cfg, "again");
     assert!(matches!(outcome, SendOutcome::Dispatched), "{outcome:?}");
-    drive_until(&mut session, &doc, |o| {
+    drive_until(&mut session, |o| {
         o.iter().any(|o| matches!(o, Outcome::TurnEnded))
     });
 }
@@ -1242,9 +1221,8 @@ fn session_abandon_releases_barrier_with_recorded_transition() {
     session.set_config(cfg.clone());
     session.attach_exec_scope(stub_scope(&dir)).expect("attach scope");
     session.attach_executor(mock.clone()).expect("attach mock");
-    let doc = StubDoc;
 
-    run_one_shell_turn(&mut session, &cfg, &doc, "run it");
+    run_one_shell_turn(&mut session, &cfg, "run it");
     match send_question(&mut session, &cfg, "again") {
         SendOutcome::Refused(Refusal::ExecutionActive) => {}
         other => panic!("expected ExecutionActive refusal, got {other:?}"),
@@ -1257,7 +1235,7 @@ fn session_abandon_releases_barrier_with_recorded_transition() {
     assert!(report.resources_not_reclaimed);
     let outcome = send_question(&mut session, &cfg, "again");
     assert!(matches!(outcome, SendOutcome::Dispatched), "{outcome:?}");
-    drive_until(&mut session, &doc, |o| {
+    drive_until(&mut session, |o| {
         o.iter().any(|o| matches!(o, Outcome::TurnEnded))
     });
 }
@@ -1279,10 +1257,9 @@ fn session_barrier_with_real_executor_holds_until_registry_reclaims() {
     // the real executor re-resolves from the prepared env.
     session.attach_exec_scope(stub_scope(&dir)).expect("attach scope");
     session.attach_executor(executor.clone()).expect("attach executor");
-    let doc = StubDoc;
 
     let seam = SeamGuard::enumeration_failure();
-    run_one_shell_turn(&mut session, &cfg, &doc, "run it");
+    run_one_shell_turn(&mut session, &cfg, "run it");
     // Result delivered, turn ended, custody unresolved: held.
     match send_question(&mut session, &cfg, "again") {
         SendOutcome::Refused(Refusal::ExecutionActive) => {}
@@ -1294,7 +1271,7 @@ fn session_barrier_with_real_executor_holds_until_registry_reclaims() {
     seam.off();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        let _ = session.poll(&doc);
+        let _ = session.poll();
         if session.custody_status().is_none() {
             break;
         }
@@ -1303,7 +1280,7 @@ fn session_barrier_with_real_executor_holds_until_registry_reclaims() {
     }
     let outcome = send_question(&mut session, &cfg, "again");
     assert!(matches!(outcome, SendOutcome::Dispatched), "{outcome:?}");
-    drive_until(&mut session, &doc, |o| {
+    drive_until(&mut session, |o| {
         o.iter().any(|o| matches!(o, Outcome::TurnEnded))
     });
 }
@@ -1612,9 +1589,8 @@ fn session_panic_after_unresolved_result_keeps_barrier() {
     session.set_config(cfg.clone());
     session.attach_exec_scope(stub_scope(&dir)).expect("attach scope");
     session.attach_executor(wrapper).expect("attach wrapper");
-    let doc = StubDoc;
     let seam = SeamGuard::enumeration_failure();
-    run_one_shell_turn(&mut session, &cfg, &doc, "run it");
+    run_one_shell_turn(&mut session, &cfg, "run it");
     let outstanding = keeper.outstanding_custody();
     assert!(!outstanding.is_empty(), "registry entry preserved: {outstanding:?}");
     let reported = session.custody_status().expect("Session recovered custody report");
@@ -1630,7 +1606,7 @@ fn session_panic_after_unresolved_result_keeps_barrier() {
     seam.off();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        let _ = session.poll(&doc);
+        let _ = session.poll();
         if session.custody_status().is_none() {
             break;
         }
@@ -1639,7 +1615,7 @@ fn session_panic_after_unresolved_result_keeps_barrier() {
     }
     let next = send_question(&mut session, &cfg, "again");
     assert!(matches!(next, SendOutcome::Dispatched), "{next:?}");
-    drive_until(&mut session, &doc, |o| {
+    drive_until(&mut session, |o| {
         o.iter().any(|o| matches!(o, Outcome::TurnEnded))
     });
 }
@@ -1659,10 +1635,9 @@ fn registered_supervisor_panic_preserves_custody_and_barrier() {
     session.set_config(cfg.clone());
     session.attach_exec_scope(stub_scope(&dir)).expect("attach scope");
     session.attach_executor(executor.clone()).expect("attach executor");
-    let doc = StubDoc;
     let enum_seam = SeamGuard::enumeration_failure();
     let panic_seam = SeamGuard::panic_in_supervisor();
-    run_one_shell_turn(&mut session, &cfg, &doc, "run it");
+    run_one_shell_turn(&mut session, &cfg, "run it");
     assert!(
         !executor.outstanding_custody().is_empty(),
         "supervisor panic must settle/transfer custody into the registry"
@@ -1677,7 +1652,7 @@ fn registered_supervisor_panic_preserves_custody_and_barrier() {
     enum_seam.off();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        let _ = session.poll(&doc);
+        let _ = session.poll();
         if session.custody_status().is_none() {
             break;
         }
@@ -1686,7 +1661,7 @@ fn registered_supervisor_panic_preserves_custody_and_barrier() {
     }
     let next = send_question(&mut session, &cfg, "again");
     assert!(matches!(next, SendOutcome::Dispatched), "{next:?}");
-    drive_until(&mut session, &doc, |o| {
+    drive_until(&mut session, |o| {
         o.iter().any(|o| matches!(o, Outcome::TurnEnded))
     });
 }
@@ -1707,13 +1682,12 @@ fn transferred_custody_is_observable_and_abandonable_through_session() {
     session.set_config(cfg.clone());
     session.attach_exec_scope(stub_scope(&dir)).expect("attach scope");
     session.attach_executor(executor.clone()).expect("attach executor");
-    let doc = StubDoc;
     let seam = SeamGuard::enumeration_failure();
     assert!(matches!(
         send_question(&mut session, &cfg, "run it"),
         SendOutcome::Dispatched
     ));
-    wait_dispatch(&mut session, &doc);
+    wait_dispatch(&mut session);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !marker.exists() {
         assert!(Instant::now() < deadline, "command never started");
@@ -1722,7 +1696,7 @@ fn transferred_custody_is_observable_and_abandonable_through_session() {
     session.reset();
     let deadline = Instant::now() + Duration::from_secs(15);
     let report = loop {
-        let _ = session.poll(&doc);
+        let _ = session.poll();
         if let Some(report) = session.custody_status() {
             break report;
         }
@@ -1745,7 +1719,7 @@ fn transferred_custody_is_observable_and_abandonable_through_session() {
     assert!(abandoned.resources_not_reclaimed, "{abandoned:?}");
     let next = send_question(&mut session, &cfg, "again");
     assert!(matches!(next, SendOutcome::Dispatched), "{next:?}");
-    drive_until(&mut session, &doc, |o| {
+    drive_until(&mut session, |o| {
         o.iter().any(|o| matches!(o, Outcome::TurnEnded))
     });
     seam.off();
@@ -2258,13 +2232,12 @@ fn host_summary_carries_stream_completeness_and_lower_bound_wording() {
     session.set_config(cfg.clone());
     session.attach_exec_scope(stub_scope(&dir)).expect("attach scope");
     session.attach_executor(mock).expect("attach mock");
-    let doc = StubDoc;
     assert!(matches!(
         send_question(&mut session, &cfg, "run it"),
         SendOutcome::Dispatched
     ));
-    wait_dispatch(&mut session, &doc);
-    let outcomes = drive_until(&mut session, &doc, |o| {
+    wait_dispatch(&mut session);
+    let outcomes = drive_until(&mut session, |o| {
         o.iter().any(|o| matches!(o, Outcome::TurnEnded))
     });
     let summary = outcomes
@@ -2338,9 +2311,8 @@ fn mock_progress_is_forwarded_on_poll_thread_not_worker_thread() {
     session
         .attach_execution_sink(sink.clone())
         .expect("attach sink");
-    let doc = StubDoc;
     let main_thread = std::thread::current().id();
-    run_one_shell_turn(&mut session, &cfg, &doc, "run it");
+    run_one_shell_turn(&mut session, &cfg, "run it");
     let sink_thread = sink.thread.lock().unwrap().expect("sink called");
     let snapshots = sink.snapshots.lock().unwrap().clone();
     assert_eq!(snapshots, vec!["mock-progress".to_string()]);
@@ -2367,14 +2339,13 @@ fn attach_operations_refuse_while_active_or_custody_held() {
     let scope = stub_scope(&dir);
     session.attach_exec_scope(scope.clone()).expect("attach scope");
     session.attach_executor(mock.clone()).expect("attach mock");
-    let doc = StubDoc;
     assert!(matches!(
         send_question(&mut session, &cfg, "go"),
         SendOutcome::Dispatched
     ));
     let (release, gate) = std::sync::mpsc::channel();
     session.gate_next_worker(gate);
-    let id = wait_dispatch(&mut session, &doc);
+    let id = wait_dispatch(&mut session);
     let replacement = Arc::new(MockExecutor::new());
     assert_eq!(
         session.attach_executor(replacement.clone()),
@@ -2408,7 +2379,7 @@ fn attach_operations_refuse_while_active_or_custody_held() {
         Err(LoggerAttachRefusal::ExecutionActive)
     );
     assert!(session.cancel_execution(id));
-    drive_until(&mut session, &doc, |o| {
+    drive_until(&mut session, |o| {
         o.iter().any(|o| matches!(o, Outcome::TurnEnded))
     });
 
@@ -2428,7 +2399,7 @@ fn attach_operations_refuse_while_active_or_custody_held() {
         .attach_exec_scope(stub_scope(&dir2))
         .expect("attach scope");
     session2.attach_executor(mock2.clone()).expect("attach mock");
-    run_one_shell_turn(&mut session2, &cfg2, &StubDoc, "run it");
+    run_one_shell_turn(&mut session2, &cfg2, "run it");
     assert_eq!(
         session2.attach_executor(Arc::new(MockExecutor::new())),
         Err(LoggerAttachRefusal::CustodyOutstanding)
@@ -2470,13 +2441,12 @@ fn watch_ack_then_evict_does_not_resurrect_session_barrier() {
     session.set_config(cfg.clone());
     session.attach_exec_scope(stub_scope(&dir)).expect("scope");
     session.attach_executor(executor.clone()).expect("executor");
-    let doc = StubDoc;
     let seam = SeamGuard::enumeration_failure();
     assert!(matches!(
         send_question(&mut session, &cfg, "run it"),
         SendOutcome::Dispatched
     ));
-    wait_dispatch(&mut session, &doc);
+    wait_dispatch(&mut session);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !marker.exists() {
         assert!(Instant::now() < deadline, "command never started");
@@ -2485,7 +2455,7 @@ fn watch_ack_then_evict_does_not_resurrect_session_barrier() {
     session.reset();
     let deadline = Instant::now() + Duration::from_secs(15);
     let report = loop {
-        let _ = session.poll(&doc);
+        let _ = session.poll();
         if let Some(report) = session.custody_status() {
             break report;
         }
@@ -2502,7 +2472,7 @@ fn watch_ack_then_evict_does_not_resurrect_session_barrier() {
     // report via the watch and releases the Session barrier.
     let next = send_question(&mut session, &cfg, "again");
     assert!(matches!(next, SendOutcome::Dispatched), "{next:?}");
-    drive_until(&mut session, &doc, |o| {
+    drive_until(&mut session, |o| {
         o.iter().any(|o| matches!(o, Outcome::TurnEnded))
     });
     // Capacity pressure: filler dispatches evict the acknowledged
@@ -2528,7 +2498,7 @@ fn watch_ack_then_evict_does_not_resurrect_session_barrier() {
         matches!(later, SendOutcome::Dispatched),
         "barrier resurrected after ack+evict: {later:?}"
     );
-    drive_until(&mut session, &doc, |o| {
+    drive_until(&mut session, |o| {
         o.iter().any(|o| matches!(o, Outcome::TurnEnded))
     });
 }
@@ -2781,8 +2751,7 @@ fn panic_before_registration_has_recorded_session_abandonment_and_shutdown() {
     session.set_config(cfg.clone());
     session.attach_exec_scope(stub_scope(&dir)).expect("scope");
     session.attach_executor(wrapper).expect("executor");
-    let doc = StubDoc;
-    run_one_shell_turn(&mut session, &cfg, &doc, "run it");
+    run_one_shell_turn(&mut session, &cfg, "run it");
     let affected = dispatch
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2834,7 +2803,7 @@ fn panic_before_registration_has_recorded_session_abandonment_and_shutdown() {
     );
     let next = send_question(&mut session, &cfg, "again");
     assert!(matches!(next, SendOutcome::Dispatched), "{next:?}");
-    drive_until(&mut session, &doc, |o| {
+    drive_until(&mut session, |o| {
         o.iter().any(|o| matches!(o, Outcome::TurnEnded))
     });
 }
@@ -2862,12 +2831,11 @@ fn reset_panic_before_registration_is_abandonable() {
     session.set_config(cfg.clone());
     session.attach_exec_scope(stub_scope(&dir)).expect("scope");
     session.attach_executor(wrapper).expect("executor");
-    let doc = StubDoc;
     assert!(matches!(
         send_question(&mut session, &cfg, "run it"),
         SendOutcome::Dispatched
     ));
-    wait_dispatch(&mut session, &doc);
+    wait_dispatch(&mut session);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !entered.load(std::sync::atomic::Ordering::SeqCst) {
         assert!(Instant::now() < deadline, "wrapper never entered execute");
@@ -2883,7 +2851,7 @@ fn reset_panic_before_registration_is_abandonable() {
         .expect("dispatch recorded before panic");
     let deadline = Instant::now() + Duration::from_secs(10);
     let report = loop {
-        let _ = session.poll(&doc);
+        let _ = session.poll();
         if let Some(report) = session.custody_status() {
             break report;
         }
@@ -2905,7 +2873,7 @@ fn reset_panic_before_registration_is_abandonable() {
     assert!(abandoned.resources_not_reclaimed, "{abandoned:?}");
     let next = send_question(&mut session, &cfg, "again");
     assert!(matches!(next, SendOutcome::Dispatched), "{next:?}");
-    drive_until(&mut session, &doc, |o| {
+    drive_until(&mut session, |o| {
         o.iter().any(|o| matches!(o, Outcome::TurnEnded))
     });
 }
@@ -2926,9 +2894,8 @@ fn session_abandon_after_registration_panic_records_registry_abandonment() {
     session.set_config(cfg.clone());
     session.attach_exec_scope(stub_scope(&dir)).expect("scope");
     session.attach_executor(wrapper).expect("wrapper");
-    let doc = StubDoc;
     let seam = SeamGuard::enumeration_failure();
-    run_one_shell_turn(&mut session, &cfg, &doc, "run it");
+    run_one_shell_turn(&mut session, &cfg, "run it");
     let report = session.custody_status().expect("recovered registry report");
     assert_ne!(report.custody_id, CustodyId(0), "{report:?}");
     assert!(!report.phase.releases_barrier(), "{report:?}");
@@ -2939,7 +2906,7 @@ fn session_abandon_after_registration_panic_records_registry_abandonment() {
     assert!(session.abandon_custody().is_none(), "repeated abandonment is a no-op");
     let next = send_question(&mut session, &cfg, "again");
     assert!(matches!(next, SendOutcome::Dispatched), "{next:?}");
-    drive_until(&mut session, &doc, |o| {
+    drive_until(&mut session, |o| {
         o.iter().any(|o| matches!(o, Outcome::TurnEnded))
     });
     seam.off();
@@ -2961,8 +2928,7 @@ fn attach_logger_refreshes_settled_custody_before_refusal() {
     session.set_config(cfg.clone());
     session.attach_exec_scope(stub_scope(&dir)).expect("scope");
     session.attach_executor(mock.clone()).expect("mock");
-    let doc = StubDoc;
-    run_one_shell_turn(&mut session, &cfg, &doc, "run it");
+    run_one_shell_turn(&mut session, &cfg, "run it");
     let custody_id = mock.last_custody_id().expect("custody minted");
     assert!(matches!(
         session.attach_logger({
@@ -2995,12 +2961,11 @@ fn transferred_custody_settlement_clears_stale_executor_references() {
     session.set_config(cfg.clone());
     session.attach_exec_scope(stub_scope(&dir)).expect("scope");
     session.attach_executor(old_executor.clone()).expect("old executor");
-    let doc = StubDoc;
     assert!(matches!(
         send_question(&mut session, &cfg, "run it"),
         SendOutcome::Dispatched
     ));
-    wait_dispatch(&mut session, &doc);
+    wait_dispatch(&mut session);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !marker.exists() {
         assert!(Instant::now() < deadline, "command never started");
@@ -3009,7 +2974,7 @@ fn transferred_custody_settlement_clears_stale_executor_references() {
     session.reset();
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let _ = session.poll(&doc);
+        let _ = session.poll();
         if session.custody_status().is_none() {
             break;
         }

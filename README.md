@@ -14,7 +14,7 @@ Cargo packages:
 
 `gev` works on its own. Register `gev-editor` to open and edit
 documents from `gev`. Install `rrg` separately to add structural
-retrieval over source files. Building all three places their
+outline context over source files. Building all three places their
 binaries side by side in `target/release/`.
 
 ## gev — ask, generate, manage
@@ -36,7 +36,7 @@ after shutdown. Each invocation starts a new conversation by default.
 let an ordinary embedded ask execute commands autonomously in the
 invocation directory. `-a` is an invocation-level override: it needs
 no profile creation or edit and inherits the effective provider,
-model, credentials, NEED setting and other configuration.
+model, credentials and other configuration.
 `gev -a --provider DeepSeek "task"` combines it with a one-off
 provider choice. SHELL remains disabled by default; profiles may still
 enable it permanently with `shell = true` under `[capabilities]`.
@@ -48,8 +48,8 @@ the ask without execution. Ctrl+C cancels an active turn.
 **Document context.** Pipe text in, or point at a file, and the
 question is asked about that document. When an `rrg` binary is
 available, gev reads the file once into a snapshot and uses rrg's
-outline of those exact bytes for structural retrieval; without
-rrg, the document is sent as plain text.
+outline of those exact bytes to build the context; without rrg, the
+document is sent as plain text.
 
 ```sh
 git log --oneline -20 | gev "summarise these commits"
@@ -83,7 +83,7 @@ blocks the send rather than silently falling back to another
 provider.
 
 **Research logging.** Embedded asks record by default only when effective
-SHELL is enabled (including `gev -a`). Built-in and NEED-only asks and
+SHELL is enabled (including `gev -a`). Built-in default asks and
 command generation (`gev -c`) leave recording off by default. Use a
 leading `--log` to record an invocation. Logs retain prompts, document
 context, requests, responses, usage and internal execution details
@@ -132,9 +132,8 @@ scrollback when you quit.
   editor, Ctrl+F searches just the section you are editing.
 - **Ask and rewrite** — press `a` to ask an AI model about the
   section at the cursor or a selection, in a panel at the bottom
-  of the frame. The model gets the section and the file's
-  outline and can fetch more of the file itself when that is not
-  enough. Ask for a rewrite on a selection and a clean reply
+  of the frame. The model gets the context selected by the
+  configured context policy. Ask for a rewrite on a selection and a clean reply
   lands as an unsaved draft in the editor — Ctrl+S commits it,
   Esc throws it away. Bring your own key (OpenRouter by default)
   in `~/.config/gev/ai.toml`; with nothing configured, the editor
@@ -157,7 +156,7 @@ with every section labelled by the exact source lines it spans.
 It was built for coding agents and small language models that
 cannot afford to read a file whole: an outline costs a fraction
 of the tokens and tells the reader precisely which lines are
-worth fetching next. It is just as handy for a human landing in
+worth opening next. It is just as handy for a human landing in
 unfamiliar code.
 
 ```text

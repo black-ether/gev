@@ -441,11 +441,9 @@ pub(super) fn freshness_change_text(
             installed.provider_name, installed.model, fresh.model
         ),
         FreshnessChange::CapabilitiesChanged => format!(
-            "the capabilities for profile '{}' changed from need {}, shell {} to need {}, shell {}",
+            "the capabilities for profile '{}' changed from shell {} to shell {}",
             installed.profile_name,
-            installed.capabilities.need,
             installed.capabilities.shell,
-            fresh.capabilities.need,
             fresh.capabilities.shell
         ),
     }
@@ -655,7 +653,6 @@ pub(super) fn dispatch_after_prepare(
             question: &turn.question,
             message,
             target: &turn.target,
-            doc: turn.document(),
         },
         scope,
         Diagnostics::stderr(),

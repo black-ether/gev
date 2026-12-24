@@ -66,7 +66,6 @@ use gev_ai::manage::{
     SelectOutcome, SelectionHalf,
 };
 use gev_ai::aistate::{self, AiSlice, AiStateOp};
-use gev_ai::retrieval::HostDocument;
 use gev_ai::session::{Outcome, Refusal, SendOutcome, Session};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -445,22 +444,6 @@ fn document_target() -> gev_ai::ailog::TargetInfo {
     }
 }
 
-struct EmptyDoc;
-
-impl HostDocument for EmptyDoc {
-    fn source_lines(&self) -> &[String] {
-        &[]
-    }
-
-    fn section_entries(&self) -> Vec<gev_ai::retrieval::SectionEntry> {
-        Vec::new()
-    }
-
-    fn find_match_lines(&self, _term: &str) -> Vec<usize> {
-        Vec::new()
-    }
-}
-
 /// A host that renders only committed final
 /// answers (the A5e clean-output shape).
 #[derive(Default)]
@@ -486,11 +469,11 @@ impl CleanHost {
     }
 }
 
-fn drive(session: &mut Session, doc: &dyn HostDocument) -> Vec<Outcome> {
+fn drive(session: &mut Session) -> Vec<Outcome> {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut out = Vec::new();
     loop {
-        out.extend(session.poll(doc));
+        out.extend(session.poll());
         if out.iter().any(|o| matches!(o, Outcome::TurnEnded)) {
             return out;
         }
@@ -549,7 +532,7 @@ fn converse(
         &document_target(),
     );
     assert_eq!(outcome, SendOutcome::Dispatched, "the send dispatches");
-    let outcomes = drive(&mut session, &EmptyDoc);
+    let outcomes = drive(&mut session);
     let mut host = CleanHost::default();
     host.apply(&outcomes);
     assert!(

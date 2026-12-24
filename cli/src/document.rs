@@ -2,8 +2,6 @@ use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
 
-use gev_ai::retrieval::HostDocument;
-
 // ---- The path-like rejection (R3.2) --------------
 //
 // Local and pure: no config load, no network. A
@@ -96,22 +94,6 @@ fn locate_rrg() -> Option<PathBuf> {
 // end of the turn, rendering only the committed
 // Final answer.
 
-pub(super) struct EmptyDoc;
-
-impl HostDocument for EmptyDoc {
-    fn source_lines(&self) -> &[String] {
-        &[]
-    }
-
-    fn section_entries(&self) -> Vec<gev_ai::retrieval::SectionEntry> {
-        Vec::new()
-    }
-
-    fn find_match_lines(&self, _term: &str) -> Vec<usize> {
-        Vec::new()
-    }
-}
-
 // ---- Document snapshots (A8f) --------------------
 //
 // A document turn serves ONE snapshot: the bytes
@@ -127,10 +109,10 @@ impl HostDocument for EmptyDoc {
 // mismatch is the malformed class and degrades to
 // the plain document (no retry, no refusal).
 // After that check the original path is never read again —
-// every NEED fetch (lines, section, find) is
-// served from the snapshot in-process, so a file
-// changing on disk mid-turn cannot leak into the
-// turn. gev links no part of rrg for any of this.
+// every context product is built from the snapshot
+// in-process, so a file changing on disk mid-turn cannot
+// leak into the turn. gev links no part of rrg for any
+// of this.
 
 /// FNV-1a 64-bit over `data`, first 6 hex chars of
 /// the 16-digit form — rrg's `fnv1a_hex`, mirrored
@@ -168,14 +150,13 @@ pub(super) fn normalize_lines(text: &str) -> Vec<String> {
 }
 
 /// One document snapshot: the turn's whole world.
-/// `lines` is the content every fetch serves;
+/// `lines` is the snapshotted source content;
 /// `tree` is the (possibly empty) rrg structure
 /// over those lines, from which the context
-/// products (outline, folded view) are rendered;
-/// `sections` is the flat entry list NEED section
-/// fetches resolve against. (The snapshot's
-/// content hash lives in `SnapshotParts` at build
-/// time, where the contract check consumes it.)
+/// products (outline, folded view) are rendered.
+/// (The snapshot's content hash lives in
+/// `SnapshotParts` at build time, where the
+/// contract check consumes it.)
 pub(super) struct SnapshotDoc {
     /// Display name for the context message's
     /// `File:` line (the `--file` path as given,
@@ -192,7 +173,6 @@ pub(super) struct SnapshotDoc {
     pub(super) lang: String,
     pub(super) tree: Vec<RrgSection>,
     pub(super) lines: Vec<String>,
-    pub(super) sections: Vec<gev_ai::retrieval::SectionEntry>,
 }
 
 impl SnapshotDoc {
@@ -206,15 +186,13 @@ pub(super)     fn from_piped(text: &str) -> SnapshotDoc {
             lang: "text".to_string(),
             tree: Vec::new(),
             lines: normalize_lines(text),
-            sections: Vec::new(),
         }
     }
 
     /// The whole document as a context target:
     /// the CLI's only target (no cursor exists in
     /// CLI form, so no section target is
-    /// fabricated; the NEED loop is how a section
-    /// gets asked for).
+    /// fabricated).
     fn whole_target(&self) -> gev_ai::context::Target {
         let source = self.lines.join("\n");
         let end = self.lines.len().max(1);
@@ -246,8 +224,7 @@ pub(super)     fn from_piped(text: &str) -> SnapshotDoc {
     /// expanded — the CLI has no expansion state,
     /// mirroring an editor session whose expansion
     /// set is empty — so no section body and no
-    /// nested header appears; NEED is how deeper
-    /// content is reached.
+    /// nested header appears.
 pub(super)     fn view_text(&self) -> String {
         let mut covered = vec![false; self.lines.len() + 2];
         for s in &self.tree {
@@ -332,37 +309,6 @@ pub(super)     fn context_message(
             ),
         }
     }
-}
-
-impl HostDocument for SnapshotDoc {
-    fn source_lines(&self) -> &[String] {
-        &self.lines
-    }
-
-    fn section_entries(&self) -> Vec<gev_ai::retrieval::SectionEntry> {
-        self.sections.clone()
-    }
-
-    /// Find over the snapshot: the 0-based index of
-    /// every match of `term`, one entry per
-    /// occurrence (a line matching three times
-    /// appears three times) — the trait's spelling,
-    /// served from the snapshot's lines, never from
-    /// a subprocess re-read (contract C5).
-    fn find_match_lines(&self, term: &str) -> Vec<usize> {
-        find_snapshot_lines(&self.lines, term)
-    }
-}
-
-pub(super) fn find_snapshot_lines(lines: &[String], term: &str) -> Vec<usize> {
-    if term.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        out.extend(std::iter::repeat_n(index, line.matches(term).count()));
-    }
-    out
 }
 
 /// One section of rrg's JSON outline, as gev reads
@@ -552,37 +498,9 @@ pub(super) fn render_outline_text(sections: &[RrgSection]) -> String {
     out
 }
 
-/// The flat section entries for NEED section
-/// fetches: breadcrumb paths (titles joined with
-/// ` > `, no file name — the retrieval protocol's
-/// spelling) with line ranges, in tree order.
-pub(super) fn flatten_section_entries(
-    sections: &[RrgSection],
-) -> Vec<gev_ai::retrieval::SectionEntry> {
-    fn walk(
-        out: &mut Vec<gev_ai::retrieval::SectionEntry>,
-        sections: &[RrgSection],
-        crumbs: &mut Vec<String>,
-    ) {
-        for s in sections {
-            crumbs.push(rrg_section_title(s));
-            out.push(gev_ai::retrieval::SectionEntry {
-                path: crumbs.join(" > "),
-                start_line: s.start_line,
-                end_line: s.end_line,
-            });
-            walk(out, &s.children, crumbs);
-            crumbs.pop();
-        }
-    }
-    let mut out = Vec::new();
-    walk(&mut out, sections, &mut Vec::new());
-    out
-}
-
 /// The verified parts of one snapshot read: the
-/// normalized lines every fetch serves, and the
-/// content hash that identifies them.
+/// normalized lines the context is built from, and
+/// the content hash that identifies them.
 pub(super) struct SnapshotParts {
     lines: Vec<String>,
     hash: String,
@@ -649,21 +567,18 @@ fn plain_doc(name: &str, lang: &str, parts: &SnapshotParts) -> SnapshotDoc {
         lang: lang.to_string(),
         tree: Vec::new(),
         lines: parts.lines.clone(),
-        sections: Vec::new(),
     }
 }
 
 /// A structural document: rrg's snapshot-verified
 /// outline over the snapshot's lines.
 fn structural_doc(name: &str, parts: &SnapshotParts, outline: RrgOutline) -> SnapshotDoc {
-    let sections = flatten_section_entries(&outline.sections);
     SnapshotDoc {
         name: name.to_string(),
         header: base_name(name),
         lang: outline.lang.clone(),
         tree: outline.sections,
         lines: parts.lines.clone(),
-        sections,
     }
 }
 
@@ -712,16 +627,17 @@ pub(super) fn build_file_document(path_str: &str) -> Result<SnapshotDoc, i32> {
     let Some(rrg) = locate_rrg() else {
         eprintln!(
             "gev: note: rrg was not found beside gev or on PATH, so \
-             structural retrieval is unavailable for {path_str}; asking \
-             with the document alone."
+             the structural outline is unavailable for {path_str}; \
+             asking with the document alone."
         );
         return Ok(plain_doc(path_str, &lang, &parts));
     };
     let Some(temp) = write_snapshot_temp(&bytes, ext_raw.as_deref()) else {
         eprintln!(
             "gev: note: rrg could not produce an outline for {path_str} \
-             (it failed to run or exited with an error), so structural \
-             retrieval is unavailable; asking with the document alone."
+             (it failed to run or exited with an error), so the \
+             structural outline is unavailable; asking with the document \
+             alone."
         );
         return Ok(plain_doc(path_str, &lang, &parts));
     };
@@ -735,7 +651,7 @@ pub(super) fn build_file_document(path_str: &str) -> Result<SnapshotDoc, i32> {
         RrgOutcome::Outline(_) | RrgOutcome::Malformed => {
             eprintln!(
                 "gev: note: rrg's outline for {path_str} could not be \
-                 understood, so structural retrieval is unavailable; \
+                 understood, so the structural outline is unavailable; \
                  asking with the document alone."
             );
             Ok(plain_doc(path_str, &lang, &parts))
@@ -744,7 +660,7 @@ pub(super) fn build_file_document(path_str: &str) -> Result<SnapshotDoc, i32> {
             eprintln!(
                 "gev: note: rrg could not produce an outline for \
                  {path_str} (it failed to run or exited with an error), \
-                 so structural retrieval is unavailable; asking with the \
+                 so the structural outline is unavailable; asking with the \
                  document alone."
             );
             Ok(plain_doc(path_str, &lang, &parts))

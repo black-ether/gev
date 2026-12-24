@@ -317,36 +317,25 @@ pub struct SelectionBlock {
 /// The typed capability configuration (C2/SE1): the
 /// behavioral toggles a named profile controls,
 /// shared through gev-ai so every host enforces the
-/// same resolved values. `need` is the NEED retrieval
-/// protocol; `shell` is the shell-execution request
-/// capability. There are no placeholder fields: a new
-/// capability joins this struct when it is implemented,
-/// not before.
+/// same resolved values. `shell` is the shell-execution
+/// request capability. There are no placeholder fields:
+/// a new capability joins this struct when it is
+/// implemented, not before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capabilities {
-    /// The NEED retrieval protocol is active: a model
-    /// reply containing NEED syntax is a fetch request
-    /// the Session engine executes. When false, such a
-    /// reply is ordinary response text.
-    pub need: bool,
     /// The shell-execution request protocol is active:
     /// a model reply containing the SHELL grammar is an
     /// authorized autonomous execution request when a host
-    /// executor is available. Disabled by default —
-    /// deliberately asymmetric with `need`: shell
-    /// executes, NEED only reads.
+    /// executor is available. Disabled by default.
     pub shell: bool,
 }
 
 impl Default for Capabilities {
-    /// The legacy behavior: NEED enabled, shell disabled.
-    /// The built-in default profile and every profile that
-    /// omits the settings resolve to this.
+    /// Shell execution is disabled by default. The
+    /// built-in default profile and every profile that
+    /// omits the setting resolve to this.
     fn default() -> Self {
-        Capabilities {
-            need: true,
-            shell: false,
-        }
+        Capabilities { shell: false }
     }
 }
 
@@ -1171,9 +1160,8 @@ pub enum FreshnessChange {
     CredentialChanged,
     /// The effective model changed.
     ModelChanged,
-    /// The effective capabilities changed: either
-    /// `need` or `shell` moved between the installed
-    /// and fresh resolutions (SE1-F).
+    /// The effective capability `shell` moved between
+    /// the installed and fresh resolutions (SE1-F).
     CapabilitiesChanged,
 }
 
@@ -1196,8 +1184,7 @@ pub enum FreshnessChange {
 ///    `api_key_env` — the reference an `env`
 ///    provider's key is resolved through),
 /// 7. the model,
-/// 8. the effective capabilities (`capabilities`,
-///    both `need` and `shell`).
+/// 8. the effective capability (`capabilities.shell`).
 ///
 /// The comparison is deliberately field-scoped,
 /// NOT a whole-config equality: the shared layers
@@ -1449,8 +1436,7 @@ model = "google/gemma-4-31b-it:free"
 #   "view" (the default): your current folded view of
 #     the file — every row as you see it folded — and
 #     nothing else. The cursor plays no part: no target
-#     is named and no source is attached, so the model
-#     fetches what it needs through the fetch loop.
+#     is named and no source is attached.
 #     Lines you select are attached only where the view
 #     does not already show them.
 #   "folded": the view, plus the cursor's section named
@@ -1467,13 +1453,13 @@ model = "google/gemma-4-31b-it:free"
 # protocol instructions, which always apply.
 # system_prompt_extra = ""
 
-# Research logs retain prompts, document context, requests, responses,
-# usage and fetches as JSONL and payload files. Embedded asks record by
-# default with effective SHELL only. NEED-only asks and gev -c default
-# to off. A leading --log requests recording for one CLI invocation.
-# A nonblank GEV_AI_LOG_DIR overrides log_dir. With neither set, a
-# requested recording uses ~/.gev/sessions. Set log_dir = "" to disable
-# recording if there is no environment override. The editor requires
-# a configured destination. API keys are scrubbed.
+# Research logs retain prompts, document context, requests, responses
+# and usage as JSONL and payload files. Embedded asks record by default
+# with effective SHELL only; gev -c defaults to off. A leading --log
+# requests recording for one CLI invocation. A nonblank GEV_AI_LOG_DIR
+# overrides log_dir. With neither set, a requested recording uses
+# ~/.gev/sessions. Set log_dir = "" to disable recording if there is no
+# environment override. The editor requires a configured destination.
+# API keys are scrubbed.
 # log_dir = ""
 "##;
