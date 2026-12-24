@@ -164,6 +164,7 @@ struct State {
     totals: TurnAgg,
     completed: u64,
     disabled: bool,
+    metadata: Metadata,
 }
 
 pub(in crate::ailog) struct Producer {
@@ -174,8 +175,19 @@ pub(in crate::ailog) struct Producer {
     id: String,
 }
 
-pub(super) enum Action {
+// Only fingerprints of the scrubbed projections are retained.
+#[derive(Default, Clone, Copy)]
+struct Metadata {
+    title: Option<[u8; 32]>,
+    repository: Option<[u8; 32]>,
+}
+
+pub(super) enum Action<'a> {
+    #[cfg(test)]
     Plain,
+    Seed(&'a Value),
+    Title(Option<&'a str>),
+    Repository(Option<&'a Value>),
     Turn(u64),
     Finish(u64),
     Request(u64, u64),
@@ -194,7 +206,7 @@ impl Producer {
         &self,
         kind: &'static str,
         class: Class,
-        action: Action,
+        action: Action<'_>,
         side: Option<(&str, Payload<'_>)>,
         fields: impl Fn(&mut Encoder, bool) -> io::Result<()>,
     ) -> bool {
@@ -217,7 +229,21 @@ impl Producer {
                 };
                 prepared = Snapshot::get(&self.secrets).and_then(|snap| {
                     let (unit, reduced) = event.prepare(&self.ledger, &snap, &fields)?;
-                    Some((snap.revision, unit, reduced))
+                    let mut update = Metadata::default();
+                    match action {
+                        Action::Seed(v) => {
+                            if let Some(title) = v.get("title") {
+                                update.title = Some(snap.title(title.as_str()).ok()?);
+                            }
+                            if let Some(repository) = v.get("repository") {
+                                update.repository = Some(snap.repository(Some(repository)).ok()?);
+                            }
+                        }
+                        Action::Title(title) => update.title = Some(snap.title(title).ok()?),
+                        Action::Repository(v) => update.repository = Some(snap.repository(v).ok()?),
+                        _ => {}
+                    }
+                    Some((snap.revision, unit, reduced, update))
                 });
             }
             let mut s = self.state.lock().ok()?;
@@ -228,6 +254,14 @@ impl Producer {
                 return Some(false);
             }
             let active = s.channel.is_some();
+            if !active
+                && !matches!(
+                    action,
+                    Action::Answer(..) | Action::End(..) | Action::Finish(..)
+                )
+            {
+                return Some(false);
+            }
             let mut allowed = active;
             let mut start = None;
             let mut amendment = None;
@@ -238,22 +272,27 @@ impl Producer {
                 watermark,
                 completed,
                 totals,
+                metadata,
                 ..
             } = &mut *s;
             use Action::*;
             match action {
+                #[cfg(test)]
                 Plain => {}
+                Title(_) | Repository(_) | Seed(_) => {}
                 Turn(id) => {
                     if watermark.is_some_and(|n| id <= n) {
                         return Some(false);
                     }
+                    *watermark = Some(id);
                     if turns.len() == 9 {
                         if turns.front()?.unfinished() {
-                            return None;
+                            // Reject the new turn, retaining late terminal rights.
+                            self.loss();
+                            return Some(false);
                         }
                         turns.pop_front();
                     }
-                    *watermark = Some(id);
                     turns.push_back(super::state::Turn {
                         id,
                         closed: false,
@@ -268,7 +307,10 @@ impl Producer {
                     start = Some(&mut turns.back_mut()?.published);
                 }
                 Finish(id) => {
-                    let t = turns.iter_mut().find(|t| t.id == id)?;
+                    let Some(t) = turns.iter_mut().find(|t| t.id == id) else {
+                        self.loss();
+                        return Some(false);
+                    };
                     if t.closed {
                         return Some(false);
                     }
@@ -301,7 +343,8 @@ impl Producer {
                                 return Some(false);
                             }
                             if claims.len() == max {
-                                return None;
+                                self.loss();
+                                return Some(false);
                             }
                             let attempt = matches!(action, Attempt(..));
                             if !matches!(action, Request(..)) {
@@ -316,7 +359,10 @@ impl Producer {
                             start = Some(&mut claims.last_mut()?.published);
                         }
                         Answer(_, rid, ref usage) => {
-                            let claim = t.requests.iter_mut().find(|c| c.id == rid)?;
+                            let Some(claim) = t.requests.iter_mut().find(|c| c.id == rid) else {
+                                self.loss();
+                                return Some(false);
+                            };
                             if claim.ended {
                                 return Some(false);
                             }
@@ -334,7 +380,10 @@ impl Producer {
                             a.fetched_bytes = a.fetched_bytes.saturating_add(bytes);
                         }
                         End(_, eid, duration) => {
-                            let claim = t.executions.iter_mut().find(|c| c.id == eid)?;
+                            let Some(claim) = t.executions.iter_mut().find(|c| c.id == eid) else {
+                                self.loss();
+                                return Some(false);
+                            };
                             if claim.ended {
                                 return Some(false);
                             }
@@ -355,7 +404,7 @@ impl Producer {
             // Only fixed-size fields remain. Lock order is state -> revision.
             let mut sent = false;
             if allowed {
-                if let Some((revision, mut u, reduced)) = prepared {
+                if let Some((revision, mut u, reduced, update)) = prepared {
                     if reduced {
                         self.loss()
                     }
@@ -365,7 +414,17 @@ impl Producer {
                     }
                     let guard = self.secrets.inner.lock().ok()?;
                     if guard.revision == revision {
+                        if matches!(action, Title(_)) && update.title == metadata.title
+                            || matches!(action, Repository(_))
+                                && update.repository == metadata.repository
+                        {
+                            return Some(true);
+                        }
                         sent = channel.as_ref()?.0.try_send(u).is_ok();
+                        if sent {
+                            metadata.title = update.title.or(metadata.title);
+                            metadata.repository = update.repository.or(metadata.repository);
+                        }
                     }
                 }
             }
@@ -375,7 +434,7 @@ impl Producer {
             if !sent {
                 self.loss()
             }
-            if let Some((id, a)) = amendment {
+            if let Some((id, a)) = amendment.filter(|_| allowed) {
                 if !self.amend(&channel.as_ref()?.0, id, kind, &a) {
                     self.loss()
                 }
@@ -430,8 +489,10 @@ impl Producer {
                 }
             }
             header(&mut end, &self.id, "session_end")?;
-            write!(end,",\"turns\":{completed},\"requests\":{},\"need_rounds\":{},\"usage\":{},\"log_errors\":{}}}\n",
-                a.requests,a.need_rounds,a.usage.to_json(),self.errors.load(Ordering::Acquire))?;
+            write!(end, ",\"turns\":{completed},\"requests\":{},\"need_rounds\":{},\"usage\":{},\"log_errors\":",
+                a.requests,a.need_rounds,a.usage.to_json())?;
+            end.error_count = Some(end.data.len());
+            writeln!(end, "{:20}}}", self.errors.load(Ordering::Acquire))?;
             end.failure = end.data.len();
             if tx.try_send(end).is_err() {
                 self.loss()

@@ -53,3 +53,5 @@ you can continue and finish the task now
 ```
 
 Windows gev-ai lib embedded passed 14, including the gated operation matrix, stalled writer child, real ACL, junction, hard link and concurrent reader tests. The byte-only compatibility parser now runs inside encoder admission and rejects excess containers. Windows and Linux broad verification follows from this checkpoint.
+
+Windows gev-ai lib embedded passed 18. Verified sidecar failures after seal update the footer, deduplication keeps scrubbed fingerprints only, racing claims retain a single winner across seal, and 56 ordinary plus six lifecycle slots still leave both footers available. Rejecting turn overflow leaves an older pending end claim intact.

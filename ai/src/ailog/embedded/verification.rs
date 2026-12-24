@@ -275,7 +275,7 @@ fn concurrent_encoders_stale_revision_and_seal() {
             r.send(()).unwrap()
         }
         for t in threads {
-            assert!(t.join().unwrap())
+            assert_eq!(t.join().unwrap(), !seal)
         }
         drop(close);
         let rows: Vec<_> = rx
@@ -360,4 +360,173 @@ fn disconnected_receiver_and_abandoned_construction_return_credit() {
     drop(close);
     drop(rx);
     empty(&l)
+}
+
+#[test]
+fn seeded_metadata_and_pending_claims_stay_bounded() {
+    let (sender, rx) = mpsc::sync_channel(SLOTS);
+    let (_, done) = mpsc::sync_channel(1);
+    let pipe = Pipe {
+        sender,
+        dir: PathBuf::new(),
+        done,
+    };
+    let (log, close) = state::attach(&new_session_id(), pipe, Arc::default(), || {
+        Some((
+            vec![Some("key-canary-123".into())],
+            json!({"title":"original","repository":{"name":"origin"}}),
+        ))
+    })
+    .unwrap();
+    log.metadata_update(Some("original"));
+    log.repository_update(Some(json!({"name":"origin"})));
+    for _ in 0..2 {
+        log.metadata_update(None);
+        log.repository_update(None)
+    }
+    for turn in 1..=10 {
+        log.turn_start(turn, "question", &target(), Value::Null);
+        if turn == 1 {
+            log.request_start(1, 1, b"{}", "p", "m", "url")
+        }
+        log.turn_end(turn, "answered")
+    }
+    assert!(log.request_end(end(1)));
+    assert!(!log.request_end(end(1)));
+    log.turn_start(11, "ok", &target(), Value::Null);
+    log.turn_end(11, "answered");
+    log.turn_start(1, "replay", &target(), Value::Null);
+    drop(close);
+    let rows: Vec<_> = rx
+        .into_iter()
+        .map(|u| events(&u.data[u.payload..u.failure]).pop().unwrap())
+        .collect();
+    let count = |kind: &str| rows.iter().filter(|v| v["kind"] == kind).count();
+    assert_eq!(count("metadata_update"), 1);
+    assert_eq!(count("repository_update"), 1);
+    assert_eq!(count("turn_start"), 10);
+    assert_eq!(count("turn_amend"), 1);
+    assert_eq!(count("request_end"), 1);
+    assert_eq!(rows.last().unwrap()["turns"], 10);
+    assert!(rows.iter().all(|v| v["turn_id"] != 10));
+}
+#[test]
+fn oversized_snapshot_withholds_evidence_without_truncating_protection() {
+    let (log, close, rx) = queued();
+    let huge = "K".repeat(65537);
+    log.add_secret(Some(&huge));
+    assert!(log.secret_set().snapshot().contains(&huge));
+    log.metadata_update(Some("nonpublishable"));
+    drop(close);
+    assert!(log.log_errors() > 0);
+    assert_eq!(rx.into_iter().count(), 2);
+}
+
+#[test]
+fn racing_ends_have_one_claim_even_after_seal() {
+    for sealed in [true, false] {
+        let (log, receipt, rx) = queued();
+        log.turn_start(1, "question", &target(), Value::Null);
+        log.request_start(1, 1, b"{}", "p", "m", "url");
+        if sealed {
+            log.session_end()
+        }
+        let gate = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                gate.wait();
+                log.request_end(end(1))
+            });
+            let mut cancel = end(1);
+            cancel.outcome = "cancelled";
+            gate.wait();
+            assert_ne!(log.request_end(cancel), worker.join().unwrap());
+        });
+        log.turn_end(1, "answered");
+        drop(receipt);
+        let kinds: Vec<_> = rx
+            .into_iter()
+            .map(|u| {
+                let row: Value = serde_json::from_slice(&u.data[u.payload..u.failure]).unwrap();
+                row["kind"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(kinds.last().unwrap(), "session_end");
+        assert_eq!(
+            kinds.iter().filter(|s| *s == "request_end").count(),
+            usize::from(!sealed)
+        );
+        assert_eq!(
+            kinds.iter().filter(|s| *s == "recording_health").count(),
+            usize::from(sealed)
+        );
+    }
+}
+
+#[test]
+fn saturation_keeps_two_footer_slots_and_suppresses_orphan_execution_end() {
+    let (log, receipt, rx) = queued();
+    let ledger = producer(&log).ledger.clone();
+    let in_flight = rx.recv().unwrap();
+    for i in 0..57 {
+        log.metadata_update(Some(&format!("title-{i}")))
+    }
+    log.turn_start(1, "q", &target(), Value::Null);
+    for execution_id in 1..=4 {
+        assert!(log.execution_attempt(ExecutionAttemptRecord {
+            turn_id: 1,
+            execution_id,
+            disposition: "refused".into(),
+            reason: "key-canary-123".into()
+        }));
+    }
+    {
+        let l = ledger.lock().unwrap();
+        assert_eq!(
+            (l.ordinary.slots, l.regular.slots, l.footer.slots),
+            (56, 62, 2)
+        );
+    }
+    log.execution_start(ExecutionStartRecord {
+        turn_id: 1,
+        execution_id: 5,
+        origin_turn: 1,
+        origin_request: 1,
+        command: "key-canary-123".into(),
+        dialect: "bash".into(),
+        executable: "bash".into(),
+        cwd: ".".into(),
+        timeout_s: 1,
+        timeout_clamped: false,
+        process_started: false,
+    });
+    drop(in_flight);
+    assert!(log.execution_end(ExecutionEndRecord {
+        turn_id: 1,
+        execution_id: 5,
+        outcome: "completed".into(),
+        exit_code: Some(0),
+        duration_ms: 3,
+        raw_bytes_observed: 0,
+        sanitised_bytes_produced: 0,
+        retained_bytes: 0,
+        omitted_bytes: 0,
+        sanitised_lines_produced: 0,
+        retained_lines: 0,
+        omitted_lines: 0,
+        redactions: 0,
+        cleanup: "complete".into(),
+        capture_status: "complete".into(),
+        artifact_status: "none".into()
+    }));
+    drop(receipt);
+    let rows: Vec<_> = rx
+        .into_iter()
+        .map(|u| events(&u.data).pop().unwrap())
+        .collect();
+    assert_eq!(rows.len(), 63);
+    assert_eq!(rows[61]["kind"], "recording_health");
+    assert_eq!(rows[62]["kind"], "session_end");
+    assert!(!rows.iter().any(|r| r["kind"] == "execution_end"));
+    empty(&ledger)
 }

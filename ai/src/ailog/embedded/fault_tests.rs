@@ -231,6 +231,7 @@ fn exercise(at: Point, busy: &'static AtomicBool) {
             assert_eq!(rows[4]["outcome"], "cancelled");
             assert_eq!(rows[6]["kind"], "session_end");
             if expected == RecordingStatus::Degraded {
+                assert_eq!(rows[6]["log_errors"], 1);
                 assert_eq!(rows[2].get("payload"), Some(&Value::Null));
                 assert_eq!(rows[2]["payload_omitted"], "storage");
                 assert!(rows[2].get("sha256").is_none());

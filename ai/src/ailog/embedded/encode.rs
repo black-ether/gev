@@ -12,6 +12,16 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    pub fn title(&self, title: Option<&str>) -> Result<[u8; 32]> {
+        let mut hash = Hash(Sha256::new());
+        Encoder::new(&mut hash, self).nullable(title.filter(|s| !s.is_empty()))?;
+        Ok(hash.0.finish())
+    }
+    pub fn repository(&self, v: Option<&Value>) -> Result<[u8; 32]> {
+        let mut hash = Hash(Sha256::new());
+        Encoder::new(&mut hash, self).json(v.unwrap_or(&Value::Null), 0)?;
+        Ok(hash.0.finish())
+    }
     // Two concurrent encoders, each with at most 32 KiB including
     // both raw and JSON-escaped spellings and the vector indices.
     pub fn get(set: &SecretSet) -> Option<Self> {
@@ -47,6 +57,7 @@ pub(super) struct Encoder<'a> {
     hits: usize,
     work: usize,
     input: usize,
+    request: bool,
 }
 
 impl<'a> Encoder<'a> {
@@ -57,6 +68,7 @@ impl<'a> Encoder<'a> {
             hits: 0,
             work: 64 * MIB,
             input: 4 * MIB,
+            request: false,
         }
     }
     fn consume(&mut self, n: usize) -> Result {
@@ -126,6 +138,12 @@ impl<'a> Encoder<'a> {
         let mut comma = depth == 0;
         for (key, value) in v.as_object().ok_or(BAD)? {
             self.consume(key.len())?;
+            if ["headers", "authorization", "env", "environment", "api_key"]
+                .iter()
+                .any(|k| key.eq_ignore_ascii_case(k))
+            {
+                return Err(BAD.into());
+            }
             if depth == 0 && matches!(key.as_str(), "ts" | "session_id" | "kind" | "redactions") {
                 return Err(BAD.into());
             }
@@ -142,7 +160,11 @@ impl<'a> Encoder<'a> {
             comma = true;
             serde_json::to_writer(&mut self.out, key)?;
             self.raw(b":")?;
-            if key == "role" && matches!(value.as_str(), Some("system" | "user" | "assistant")) {
+            if self.request
+                && depth == 4
+                && key == "role"
+                && matches!(value.as_str(), Some("system" | "user" | "assistant"))
+            {
                 serde_json::to_writer(&mut self.out, value)?;
             } else {
                 self.json(value, depth + 1)?;
@@ -289,6 +311,7 @@ impl Payload<'_> {
     fn project(&self, e: &mut Encoder) -> Result {
         match self {
             Self::Request(v, wire) => {
+                e.request = true;
                 if wire.len() > 3 * MIB {
                     return Err(BAD.into());
                 }
@@ -307,6 +330,7 @@ impl Payload<'_> {
             // fanout before parsing, inside the two-encoder admission limit.
             // Noncanonical input (including duplicate keys) is omitted.
             Self::Wire(wire) => {
+                e.request = true;
                 if wire.len() > 1024
                     || wire
                         .iter()
@@ -491,9 +515,11 @@ impl Encoder<'_> {
     }
     pub fn tag(&mut self, k: &str, v: &str) -> Result {
         match v {
-            "completed" | "error" | "cancelled" | "refused" | "malformed" | "denied" | "lines"
-            | "section" | "find" | "timeout" | "success" | "failed" | "bash" | "pwsh"
-            | "complete" | "omitted" | "none" | "ok" | "exited" => self.field(k, v),
+            "answered" | "cap_stopped" | "completed" | "error" | "cancelled" | "refused"
+            | "malformed" | "denied" | "lines" | "section" | "find" | "timeout" | "success"
+            | "failed" | "bash" | "pwsh" | "complete" | "omitted" | "none" | "ok" | "exited" => {
+                self.field(k, v)
+            }
             _ => self.text(k, v),
         }
     }

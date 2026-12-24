@@ -213,6 +213,7 @@ struct Unit {
     payload: usize,
     success: usize,
     failure: usize,
+    error_count: Option<usize>,
     _charge: Charge,
 }
 
@@ -227,6 +228,7 @@ impl Unit {
             payload: 0,
             success: 0,
             failure: 0,
+            error_count: None,
             _charge: charge,
         })
     }
@@ -298,7 +300,16 @@ fn publish(storage: &mut impl Destination, u: &Unit, errors: &AtomicU64) -> io::
 }
 
 fn drain(mut storage: impl Destination, rx: Receiver<Unit>, errors: &AtomicU64) -> bool {
-    for unit in rx {
+    for mut unit in rx {
+        // Sidecars can fail after seal. Fill the producer's fixed-width
+        // JSON number only after all earlier units have been processed.
+        if let Some(offset) = unit.error_count {
+            let field = &mut unit.data[offset..offset + 20];
+            if write!(&mut &mut field[..], "{:20}", errors.load(Ordering::Acquire)).is_err() {
+                errors.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        }
         if publish(&mut storage, &unit, errors).is_err() {
             errors.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -458,20 +469,24 @@ use Class::{Lifecycle, Ordinary};
 
 impl Producer {
     fn start(&self, v: &Value) -> bool {
-        self.submit("session_start", Lifecycle, Action::Plain, None, |e, _| {
+        self.submit("session_start", Lifecycle, Action::Seed(v), None, |e, _| {
             e.members(v, 0)
         })
     }
     pub(super) fn title(&self, title: Option<&str>) {
-        self.submit("metadata_update", Ordinary, Action::Plain, None, |e, _| {
-            e.optional("title", title.filter(|s| !s.is_empty()))
-        });
+        self.submit(
+            "metadata_update",
+            Ordinary,
+            Action::Title(title),
+            None,
+            |e, _| e.optional("title", title.filter(|s| !s.is_empty())),
+        );
     }
     pub(super) fn repository(&self, v: Option<&Value>) {
         self.submit(
             "repository_update",
             Ordinary,
-            Action::Plain,
+            Action::Repository(v),
             None,
             |e, _| e.value("repository", v.unwrap_or(&Value::Null)),
         );

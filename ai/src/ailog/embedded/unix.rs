@@ -21,6 +21,9 @@ fn verify(file: &File, fresh: bool, dir: bool) -> io::Result<()> {
         return Err(DENIED.into());
     }
     // Require known local permission and exclusive-create semantics.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    return Err(DENIED.into());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     unsafe {
         let mut fs = std::mem::zeroed();
         if libc::fstatfs(file.as_raw_fd(), &mut fs) != 0 {
