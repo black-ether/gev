@@ -2,11 +2,16 @@
 //! standard stream lock, the driver, or a reference to the platform owner.
 use std::fs::File;
 use std::io::{self, Write};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::panic::{self, PanicHookInfo};
+use std::sync::{Arc, mpsc::{self, Receiver, SyncSender}};
 use std::time::{Duration, Instant};
+
+use gev_ai::exec::RetirementSummary;
+use gev_ai::session::{AnswerDisposition, Outcome, Session};
 
 pub(crate) const MAX_BYTES: usize = 4096;
 const FLUSH: Duration = Duration::from_millis(100);
+const NOTES: usize = 8;
 
 fn duplicate() -> io::Result<File> {
     #[cfg(unix)]
@@ -24,7 +29,7 @@ fn duplicate() -> io::Result<File> {
 }
 
 pub(crate) struct Diagnostics {
-    normal: SyncSender<String>,
+    normal: Arc<SyncSender<String>>,
     urgent: SyncSender<String>,
     ack: Receiver<bool>,
 }
@@ -35,7 +40,7 @@ impl Diagnostics {
     }
 
     fn start(mut output: impl Write + Send + 'static) -> io::Result<Self> {
-        let (normal, notes) = mpsc::sync_channel::<String>(1);
+        let (normal, notes) = mpsc::sync_channel::<String>(NOTES);
         let (urgent, final_note) = mpsc::sync_channel::<String>(1);
         let (done, ack) = mpsc::channel();
         std::thread::Builder::new()
@@ -63,7 +68,7 @@ impl Diagnostics {
                 }
             })?;
         Ok(Self {
-            normal,
+            normal: Arc::new(normal),
             urgent,
             ack,
         })
@@ -75,6 +80,58 @@ impl Diagnostics {
         }
     }
 
+    pub(crate) fn panic_hook(sink: Option<&Self>) -> PanicHook {
+        let sender = sink.map(|sink| Arc::downgrade(&sink.normal));
+        let previous = panic::take_hook();
+        panic::set_hook(Box::new(move |_| {
+            if let Some(sender) = sender.as_ref().and_then(|sender| sender.upgrade()) {
+                let _ = sender.try_send("gev: a failure occurred during the shell-aware ask\n".into());
+            }
+        }));
+        PanicHook(Some(previous))
+    }
+
+    pub(crate) fn shell_batch(&self, batch: &[Outcome], session: &Session) {
+        for item in batch {
+            match item {
+                Outcome::ExecutionRefused { execution_id, reason } => {
+                    let reason = session.diagnostic_field(reason, 512);
+                    self.submit(&format!("gev: shell execution {} refused: {}\n", execution_id.0, reason.text));
+                }
+                Outcome::AnswerCompleted { disposition: AnswerDisposition::DiscardedShell, .. } => {
+                    if let Some(info) = session.live_dispatch() {
+                        let cwd = if info.cwd.withheld { "[withheld]" } else { &info.cwd.text };
+                        self.submit(&format!(
+                            "gev: shell execution {} dispatch {} prepared ({:?}, cwd {})\n",
+                            info.execution_id.0, info.dispatch_id.0, info.dialect, cwd
+                        ));
+                    }
+                }
+                Outcome::ExecutionCompleted { execution_id, .. } => {
+                    if let Some(result) = session.retirement_summary().filter(|r| r.execution_id == *execution_id) {
+                        self.shell_result(&result);
+                    }
+                }
+                Outcome::Notice(_) => self.submit("gev: the provider request or turn failed\n"),
+                Outcome::Disconnected => self.submit("gev: the provider request ended unexpectedly\n"),
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn shell_result(&self, result: &RetirementSummary) {
+        let status = match (result.exit_code, result.signal) {
+            (Some(code), _) => format!(", exit {code}"),
+            (_, Some(signal)) => format!(", signal {signal}"),
+            _ => String::new(),
+        };
+        self.submit(&format!(
+            "gev: shell execution {} dispatch {} {}{} ({} ms, capture {}, cleanup {})\n",
+            result.execution_id.0, result.dispatch_id.0, result.outcome, status,
+            result.duration.as_millis(), result.capture, result.cleanup
+        ));
+    }
+
     pub(crate) fn begin_close(self, summary: Option<String>) -> Option<DiagnosticReceipt> {
         if let Some(text) = summary {
             if text.len() > MAX_BYTES || self.urgent.try_send(text).is_err() {
@@ -83,6 +140,18 @@ impl Diagnostics {
         }
         drop(self.normal);
         Some(DiagnosticReceipt(self.ack))
+    }
+}
+
+type Hook = Box<dyn Fn(&PanicHookInfo<'_>) + Send + Sync + 'static>;
+
+pub(crate) struct PanicHook(Option<Hook>);
+
+impl Drop for PanicHook {
+    fn drop(&mut self) {
+        if let Some(previous) = self.0.take().filter(|_| !std::thread::panicking()) {
+            panic::set_hook(previous);
+        }
     }
 }
 
@@ -168,7 +237,9 @@ mod tests {
             written.recv_timeout(Duration::from_secs(5)).unwrap(),
             "first"
         );
-        sink.submit("queued");
+        for _ in 0..NOTES {
+            sink.submit("queued");
+        }
         sink.submit("lost");
         let window = FlushWindow(Instant::now());
         assert!(!sink

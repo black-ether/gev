@@ -11,9 +11,6 @@ use crate::setup::{
     ensure_model, first_run, key_resolution_text, prompt_for_key, Store,
 };
 
-// C1 checkpoint: compile the pre-bind seam in the normal CLI; exercise it
-// through tests until the owned dispatch is connected in C2.
-#[allow(dead_code)]
 pub(super) mod shell_scope;
 
 pub(super) fn env_get(name: &str) -> Option<std::ffi::OsString> {
@@ -464,6 +461,25 @@ pub(super) fn verify_fresh_before_dispatch(
     sel: &Selection,
     scope: Option<&gev_ai::exec::ExecScope>,
 ) -> Result<(), i32> {
+    check_fresh_before_dispatch(ai_path, state_path, installed, sel, scope).map_err(|error| {
+        eprintln!("gev: {}", error.detail);
+        1
+    })
+}
+
+#[derive(Debug)]
+pub(super) struct FreshnessError {
+    detail: String,
+    pub(super) safe: &'static str,
+}
+
+pub(super) fn check_fresh_before_dispatch(
+    ai_path: &Path,
+    state_path: Option<&Path>,
+    installed: &AiConfig,
+    sel: &Selection,
+    scope: Option<&gev_ai::exec::ExecScope>,
+) -> Result<(), FreshnessError> {
     let names = fresh_dispatch_snapshot(ai_path, state_path, installed, sel, scope.is_some())?;
     if let Some(scope) = scope {
         use gev_ai::exec::env_names_equal;
@@ -471,10 +487,8 @@ pub(super) fn verify_fresh_before_dispatch(
             names.len() == scope.credential_vars.len()
                 && names.iter().all(|name| scope.credential_vars.iter().any(|n| env_names_equal(name, n)))
         }) {
-            eprintln!(
-                "gev: shell credential exclusions changed or could not be verified; +                 nothing was sent. Run gev again under the current configuration."
-            );
-            return Err(1);
+            const REASON: &str = "shell credential exclusions changed or could not be verified; nothing was sent. Run gev again under the current configuration.";
+            return Err(FreshnessError { detail: REASON.to_owned(), safe: REASON });
         }
     }
     Ok(())
@@ -489,19 +503,21 @@ fn fresh_dispatch_snapshot(
     installed: &AiConfig,
     sel: &Selection,
     check_names: bool,
-) -> Result<Result<Vec<OsString>, &'static str>, i32> {
+) -> Result<Result<Vec<OsString>, &'static str>, FreshnessError> {
     let state = match state_path {
         Some(path) => match gev_ai::aistate::read_document_checked(path) {
             Ok(state) => state,
             Err(reason) => {
-                eprintln!(
-                    "gev: the AI state file at {} could not be read reliably \
+                return Err(FreshnessError {
+                    detail: format!(
+                    "the AI state file at {} could not be read reliably \
                      ({reason}); refusing to ask over stale security state. \
                      Fix or remove the file, or open gev-editor. Nothing \
                      was sent.",
                     path.display()
-                );
-                return Err(1);
+                    ),
+                    safe: "the AI state file could not be read reliably. Nothing was sent. Fix or remove it, then run gev again.",
+                });
             }
         },
         None => None,
@@ -538,22 +554,37 @@ fn fresh_dispatch_snapshot(
             // mid-invocation (or turned malformed) was
             // reported as "the provider '' ... is no
             // longer configured".
-            eprintln!(
-                "gev: the configuration selected for this invocation no \
+            return Err(FreshnessError {
+                detail: format!(
+                "the configuration selected for this invocation no \
                  longer resolves: {e} — nothing was sent. Run gev \
                  again to ask under the current configuration."
-            );
-            return Err(1);
+                ),
+                safe: "the configuration selected for this invocation no longer resolves. Nothing was sent. Run gev again.",
+            });
         }
     };
     if let Some(change) = gev_ai::client::freshness_change(installed, &fresh) {
-        eprintln!(
-            "gev: {} since this invocation resolved its configuration — \
+        use gev_ai::client::FreshnessChange::*;
+        let safe = match change {
+            ProfileChanged => "the active profile changed. Nothing was sent. Run gev again.",
+            ProviderBlocked => "the selected provider was removed or blocked. Nothing was sent. Run gev again.",
+            ProviderChanged => "the selected provider changed. Nothing was sent. Run gev again.",
+            EndpointChanged => "the provider endpoint changed. Nothing was sent. Run gev again.",
+            AuthChanged => "the provider authentication method changed. Nothing was sent. Run gev again.",
+            CredentialChanged => "the provider credential reference changed. Nothing was sent. Run gev again.",
+            ModelChanged => "the selected model changed. Nothing was sent. Run gev again.",
+            CapabilitiesChanged => "the effective capabilities changed. Nothing was sent. Run gev again.",
+        };
+        return Err(FreshnessError {
+            detail: format!(
+            "{} since this invocation resolved its configuration — \
              nothing was sent. Run gev again to ask under the current \
              configuration.",
             freshness_change_text(change, installed, &fresh)
-        );
-        return Err(1);
+            ),
+            safe,
+        });
     }
     if !check_names {
         return Ok(Ok(Vec::new()));

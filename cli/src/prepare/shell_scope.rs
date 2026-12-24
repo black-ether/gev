@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use gev_ai::exec::{ExecScope, DETERMINISTIC_ENV_ADDITIONS};
 
-use super::{fresh_dispatch_snapshot, PreparedAsk, Selection};
+use super::{fresh_dispatch_snapshot, FreshnessError, PreparedAsk, Selection};
 use crate::prompt::SecretSetup;
 
 pub(crate) enum ShellPreparation {
@@ -18,7 +18,7 @@ pub(crate) fn prepare(
     ai_path: &Path,
     state_path: Option<&Path>,
     selection: &Selection,
-) -> Result<ShellPreparation, i32> {
+) -> Result<ShellPreparation, FreshnessError> {
     if !prepared.config.capabilities.shell {
         return Ok(ShellPreparation::Disabled);
     }

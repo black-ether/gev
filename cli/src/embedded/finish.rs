@@ -21,14 +21,7 @@ impl Clock for Instant {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Turn {
-    pub answer: AnswerSink,
-    pub failed: bool,
-    pub interrupted: bool,
-    pub commands: Vec<RetirementSummary>,
-}
-
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct Completion {
     pub original: i32,
     pub answer: Option<String>,
@@ -48,22 +41,11 @@ impl Completion {
     /// Consume the only delivery opportunity, including on a short write
     /// followed by failure. Neither the answer nor the original outcome
     /// depends on whether a warning reached stderr.
-    pub fn deliver(self, mut output: impl Write) -> i32 {
-        let delivered = self.answer.is_some_and(|s| {
-            let newline = !s.ends_with('\n');
-            output.write_all(s.as_bytes()).is_ok()
-                && (!newline || output.write_all(b"\n").is_ok())
-                && output.flush().is_ok()
-        });
-        if !self.health.clean() {
-            3
-        } else if self.interrupted {
-            130
-        } else if !delivered || self.original != 0 {
-            1
-        } else {
-            0
-        }
+    pub fn deliver(self, output: impl Write, interrupt: &AtomicBool) -> i32 {
+        super::deliver(
+            self.answer.as_deref(), self.original != 0, self.health.clean(),
+            self.interrupted, interrupt, output,
+        )
     }
 }
 
@@ -94,9 +76,10 @@ impl EmbeddedOwner {
     }
 
     pub(super) fn finish(mut self, interrupt: &AtomicBool, clock: impl Clock) -> Completion {
-        let original = if self.turn.interrupted {
+        let answered = self.turn.captured.answer.committed().is_some();
+        let original = if self.turn.interrupted && !answered {
             130
-        } else if self.turn.failed || self.turn.answer.committed().is_none() {
+        } else if self.turn.failed || !answered {
             1
         } else {
             0
@@ -144,11 +127,16 @@ impl EmbeddedOwner {
         if let Some(last) = self.driver.terminal() {
             if !self
                 .turn
-                .commands
+                .captured.commands
                 .iter()
                 .any(|r| r.dispatch_id == last.dispatch_id)
             {
-                self.turn.commands.push(last);
+                if self.report {
+                    if let Some(sink) = &self.diagnostics {
+                        sink.shell_result(&last);
+                    }
+                }
+                self.turn.captured.commands.push(last);
             }
         }
         let retirement = clock.elapsed().saturating_sub(registry);
@@ -161,8 +149,8 @@ impl EmbeddedOwner {
             .driver
             .finish_recording(self.diagnostics.take(), summary, window);
         Completion {
-            answer: self.turn.answer.committed().map(str::to_owned),
-            commands: self.turn.commands,
+            answer: self.turn.captured.answer.committed().map(str::to_owned),
+            commands: self.turn.captured.commands,
             original,
             interrupted: self.turn.interrupted || interrupt.load(Ordering::SeqCst),
             health,
@@ -230,18 +218,19 @@ mod tests {
                 recording_wait: Duration::ZERO,
             };
             let mut partial = Broken::default();
-            assert_eq!(make().deliver(&mut partial), expected);
+            let latch = AtomicBool::new(false);
+            assert_eq!(make().deliver(&mut partial, &latch), expected);
             assert_eq!(partial.writes, 2);
             assert_eq!(partial.bytes, b"an");
             let mut flush = Broken {
                 flush_failure: true,
                 ..Default::default()
             };
-            assert_eq!(make().deliver(&mut flush), expected);
+            assert_eq!(make().deliver(&mut flush, &latch), expected);
             assert_eq!(flush.bytes, b"answer\n");
             let mut ok = vec![];
             assert_eq!(
-                make().deliver(&mut ok),
+                make().deliver(&mut ok, &latch),
                 if expected == 1 { 0 } else { expected }
             );
             assert_eq!(ok, b"answer\n");

@@ -91,6 +91,14 @@ pub struct DispatchDescription {
     pub cwd: DisplayField,
 }
 
+/// Monotonic timestamps from the host's poll thread. Consumption precedes
+/// result processing and any synchronous provider redispatch in that poll.
+#[derive(Clone, Copy, Debug)]
+pub struct ExecutionTiming {
+    pub installed: Instant,
+    pub consumed: Option<Instant>,
+}
+
 impl DispatchDescription {
     pub(super) fn new(origin: RequestOrigin, req: &PreparedExecRequest) -> Self {
         let secrets = req.redaction.secrets();
@@ -124,6 +132,16 @@ pub struct ExecutionHold {
 }
 
 impl Session {
+    pub fn execution_timing(&self) -> Option<ExecutionTiming> {
+        self.execution_timing
+    }
+
+    /// Project host diagnostics against the currently registered secrets
+    /// using the same display escaping as live dispatch descriptions.
+    pub fn diagnostic_field(&self, input: &str, limit: usize) -> DisplayField {
+        DisplayField::new(Some(input), &self.secrets.snapshot(), limit)
+    }
+
     pub fn execution_hold(&mut self) -> Option<ExecutionHold> {
         self.refresh_custody_hold();
         let (origin, execution_id, dispatch_id) = self.hold_key.as_ref()?;

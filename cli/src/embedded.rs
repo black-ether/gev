@@ -1,17 +1,19 @@
-#![allow(dead_code)]
-
-//! Private process owner. No production route constructs it yet.
+//! Private process owner for the shell-aware embedded ask.
 //!
 //! The owner retains the concrete platform executor for diagnostic views and
 //! attaches a clone of the same `Arc` as the Session's replaceable executor.
 //! It holds the single `Driver` privately; there is no clone, deref, escape
 //! accessor, downcast or per-turn executor factory.
 
-use crate::session_driver::{Driver, Event};
 use crate::diagnostics;
 use crate::recording::Setting;
+use crate::session_driver::{Driver, Event};
+use gev_ai::ailog::TargetInfo;
+use gev_ai::client::AiConfig;
+use gev_ai::exec::ExecScope;
 use gev_ai::exec::{ResourceStatus, RetirementSummary, ShellExecutor};
-use gev_ai::session::{AnswerSink, Outcome};
+use gev_ai::retrieval::HostDocument;
+use gev_ai::session::{AnswerSink, Outcome, Session};
 use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{
@@ -20,6 +22,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+#[path = "embedded/interrupt.rs"]
+mod interrupt;
+
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[path = "embedded/finish.rs"]
 mod finish;
@@ -27,12 +32,172 @@ mod finish;
 #[path = "embedded/health.rs"]
 mod health;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use finish::{Completion, Turn};
+use finish::Completion;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use gev_ai::exec::unix_shell::UnixShellExecutor as PlatformExecutor;
 #[cfg(windows)]
 use gev_ai::exec::WindowsShellExecutor as PlatformExecutor;
+
+pub(crate) struct ShellAsk<'a> {
+    pub config: AiConfig,
+    pub store: Option<crate::Store>,
+    pub logging: Setting,
+    pub prompt: &'a str,
+    pub question: &'a str,
+    pub message: String,
+    pub target: &'a TargetInfo,
+    pub doc: &'a dyn HostDocument,
+}
+
+pub(crate) fn run_one_shot(
+    ask: ShellAsk<'_>,
+    scope: Result<ExecScope, &'static str>,
+    sink: Option<diagnostics::Diagnostics>,
+    mut fresh: impl FnMut(Option<&ExecScope>) -> Result<(), &'static str>,
+    output: impl Write,
+) -> i32 {
+    let _hook = diagnostics::Diagnostics::panic_hook(sink.as_ref());
+    let guard = interrupt::Interrupt::install();
+    let unset = AtomicBool::new(false);
+    let interrupt = guard.as_ref().map_or(&unset, |guard| guard.latch());
+    let scope = scope.and_then(|scope| guard.as_ref().map(|_| scope).map_err(|reason| *reason));
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let reason = match scope {
+        Ok(scope) => {
+            match EmbeddedOwner::run_one(ask, scope, interrupt, sink, fresh) {
+                Ok(completion) => return completion.deliver(output, interrupt),
+                Err((sink, reason)) => {
+                    let window = diagnostics::FlushWindow(Instant::now());
+                    if let Some(receipt) = sink.and_then(|sink| sink.begin_close(Some(reason))) {
+                        receipt.wait(window.remaining());
+                    }
+                    return if interrupt.load(Ordering::SeqCst) { 130 } else { 1 };
+                }
+            }
+        }
+        Err(reason) => reason,
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let reason = scope.err().unwrap_or("this platform has no embedded shell executor");
+    if let Some(sink) = &sink {
+        sink.submit(&format!("gev: SHELL is enabled but execution is unavailable: {reason}\n"));
+    }
+    let mut driver = Driver::new_embedded(
+        ask.config, ask.store, ask.prompt, gev_ai::context::HostPromptKind::Cli, ask.logging,
+    );
+    let mut turn = Turn::default();
+    let Turn { captured, failed, interrupted } = &mut turn;
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        driver.drive_shell(
+            ask.question,
+            ask.message,
+            ask.target,
+            ask.doc,
+            sink.as_ref(),
+            |_| check_fresh(&mut fresh, None, sink.as_ref()),
+            || interrupt.load(Ordering::SeqCst),
+            |event| {
+                note_status(&event, failed, interrupted);
+                note_event(sink.as_ref(), &event)
+            },
+            |_| {},
+            |batch, session| captured.apply(batch, session, sink.as_ref()),
+        );
+    }));
+    let retired = catch_unwind(AssertUnwindSafe(|| driver.cancel()));
+    turn.failed |= result.is_err() || retired.is_err();
+    driver.finish_recording(sink, None, diagnostics::FlushWindow(Instant::now()));
+    deliver(turn.captured.answer.committed(), turn.failed, true, turn.interrupted, interrupt, output)
+}
+
+fn check_fresh(
+    fresh: &mut impl FnMut(Option<&ExecScope>) -> Result<(), &'static str>,
+    scope: Option<&ExecScope>,
+    sink: Option<&diagnostics::Diagnostics>,
+) -> bool {
+    match fresh(scope) {
+        Ok(()) => true,
+        Err(reason) => {
+            if let Some(sink) = sink {
+                sink.submit(&format!("gev: {reason}\n"));
+            }
+            false
+        }
+    }
+}
+
+fn note_event(sink: Option<&diagnostics::Diagnostics>, event: &Event) -> bool {
+    if let Some(sink) = sink {
+        match event {
+            Event::Diagnostic(text) => sink.submit(&format!("{text}\n")),
+            Event::Failed(text) => sink.submit(&format!("gev: {text}\n")),
+            Event::Cancelled => sink.submit("gev: cancelled\n"),
+            Event::TimedOut => sink.submit("gev: the non-execution time limit was reached\n"),
+            _ => {}
+        }
+    }
+    true
+}
+
+#[derive(Default)]
+struct Turn {
+    captured: Captured,
+    failed: bool,
+    interrupted: bool,
+}
+
+fn note_status(event: &Event, failed: &mut bool, interrupted: &mut bool) {
+    *failed |= matches!(event, Event::Failed(_) | Event::TimedOut | Event::Engine(Outcome::Disconnected));
+    *interrupted |= matches!(event, Event::Cancelled);
+}
+
+#[derive(Default)]
+struct Captured {
+    answer: AnswerSink,
+    commands: Vec<RetirementSummary>,
+}
+
+impl Captured {
+    fn apply(&mut self, batch: &[Outcome], session: &Session, sink: Option<&diagnostics::Diagnostics>) {
+        for outcome in batch {
+            self.answer.apply(outcome);
+            if let Outcome::ExecutionCompleted { execution_id, .. } = outcome {
+                if let Some(facts) = session.retirement_summary().filter(|r| r.execution_id == *execution_id) {
+                    self.commands.push(facts);
+                }
+            }
+        }
+        if let Some(sink) = sink {
+            sink.shell_batch(batch, session);
+        }
+    }
+}
+
+fn deliver(
+    answer: Option<&str>,
+    failed: bool,
+    clean: bool,
+    interrupted: bool,
+    interrupt: &AtomicBool,
+    mut output: impl Write,
+) -> i32 {
+    let delivered = answer.is_some_and(|s| {
+        output.write_all(s.as_bytes()).is_ok()
+            && (s.ends_with('\n') || output.write_all(b"\n").is_ok())
+            && output.flush().is_ok()
+    });
+    if !clean {
+        3
+    } else if interrupted || interrupt.load(Ordering::SeqCst) {
+        130
+    } else if !delivered || failed {
+        1
+    } else {
+        0
+    }
+}
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) struct EmbeddedOwner {
@@ -43,6 +208,7 @@ pub(crate) struct EmbeddedOwner {
     generation: u64,
     retiring: bool,
     diagnostics: Option<diagnostics::Diagnostics>,
+    report: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -74,9 +240,33 @@ impl EmbeddedOwner {
             generation: 0,
             retiring: false,
             diagnostics: None,
+            report: false,
         })
     }
 
+    fn run_one(
+        ask: ShellAsk<'_>,
+        scope: ExecScope,
+        interrupt: &AtomicBool,
+        sink: Option<diagnostics::Diagnostics>,
+        mut fresh: impl FnMut(Option<&ExecScope>) -> Result<(), &'static str>,
+    ) -> Result<Completion, (Option<diagnostics::Diagnostics>, String)> {
+        let mut owner = match Self::bind(ask.config, ask.store, ask.prompt, ask.logging) {
+            Ok(owner) => owner,
+            Err(_) => return Err((sink, "gev: could not bind the embedded shell owner\n".into())),
+        };
+        owner.report = true;
+        Ok(owner.run_bound(interrupt, sink, |owner| {
+            owner.driver.attach_exec_scope(scope.clone())
+                .map_err(|_| "embedded shell scope attachment refused")?;
+            owner.drive(
+                owner.generation, ask.question, ask.message, ask.target, ask.doc, interrupt,
+                |sink| check_fresh(&mut fresh, Some(&scope), sink), note_event, |_| {},
+            )
+        }))
+    }
+
+    #[cfg(test)]
     fn run(
         config: gev_ai::client::AiConfig,
         store: Option<crate::Store>,
@@ -109,6 +299,11 @@ impl EmbeddedOwner {
                 .attached_to(&(self.executor.clone() as Arc<dyn ShellExecutor>)));
             operation(&mut self)
         }));
+        if self.report {
+            if let (Some(sink), Ok(Err(reason))) = (&self.diagnostics, &result) {
+                sink.submit(&format!("gev: {reason}\n"));
+            }
+        }
         self.turn.failed |= !matches!(result, Ok(Ok(())));
         self.finish(interrupt, Instant::now())
     }
@@ -126,6 +321,7 @@ impl EmbeddedOwner {
         }
     }
 
+    #[cfg(test)]
     fn reusable(&mut self) -> bool {
         self.attached
             && self.generation != u64::MAX
@@ -136,6 +332,7 @@ impl EmbeddedOwner {
             && !self.resources().iter().any(|r| r.charged)
     }
 
+    #[cfg(test)]
     fn resume(&mut self) -> bool {
         if !self.reusable() {
             return false;
@@ -144,6 +341,7 @@ impl EmbeddedOwner {
         true
     }
 
+    #[cfg(test)]
     fn replace(
         &mut self,
         config: gev_ai::client::AiConfig,
@@ -166,6 +364,7 @@ impl EmbeddedOwner {
         Ok(())
     }
 
+    #[cfg(test)]
     fn cancel_execution(&mut self, generation: u64, id: gev_ai::exec::ExecutionId) -> bool {
         generation == self.generation && !self.retiring && self.driver.cancel_execution(id)
     }
@@ -178,8 +377,9 @@ impl EmbeddedOwner {
         target: &gev_ai::ailog::TargetInfo,
         doc: &dyn gev_ai::retrieval::HostDocument,
         interrupt: &AtomicBool,
-        mut emit: impl FnMut(crate::session_driver::Event) -> bool,
-        mut observe: impl FnMut(crate::session_driver::Boundary),
+        mut fresh: impl FnMut(Option<&diagnostics::Diagnostics>) -> bool,
+        mut emit: impl FnMut(Option<&diagnostics::Diagnostics>, &Event) -> bool,
+        observe: impl FnMut(crate::session_driver::Boundary),
     ) -> Result<(), &'static str> {
         // Only resuming/replacing a retired owner uses the independent A
         // fence. Ordinary sends retain B1's backend reserve/refusal path.
@@ -199,14 +399,16 @@ impl EmbeddedOwner {
                 epoch.set(epoch.get().saturating_add(1));
             }
         };
-        let turn = &mut self.turn;
-        self.driver.drive_embedded(
+        let Turn { captured, failed, interrupted } = &mut self.turn;
+        let sink = self.diagnostics.as_ref();
+        let report = sink.filter(|_| self.report);
+        self.driver.drive_shell(
             question,
             message,
             target,
             doc,
-            self.diagnostics.as_ref(),
-            || true,
+            sink,
+            |_| fresh(report),
             || {
                 let stop = interrupt.load(Ordering::SeqCst);
                 if stop {
@@ -219,34 +421,16 @@ impl EmbeddedOwner {
                     Event::TimedOut if interrupt.load(Ordering::SeqCst) => Event::Cancelled,
                     event => event,
                 };
-                let timeout = matches!(event, crate::session_driver::Event::TimedOut);
-                turn.failed |= matches!(
-                    event,
-                    Event::Failed(_) | Event::TimedOut | Event::Engine(Outcome::Disconnected)
-                );
-                turn.interrupted |= matches!(event, Event::Cancelled);
-                let delivered = emit(event);
-                turn.failed |= !delivered;
-                if !delivered || timeout || turn.interrupted {
+                note_status(&event, failed, interrupted);
+                let delivered = emit(report, &event);
+                *failed |= !delivered;
+                if !delivered || matches!(event, Event::TimedOut | Event::Cancelled) {
                     invalidate();
                 }
                 delivered
             },
-            |boundary| {
-                if !retiring.get() {
-                    observe(boundary);
-                }
-            },
-            |batch, session| {
-                for outcome in batch {
-                    turn.answer.apply(outcome);
-                    if matches!(outcome, Outcome::ExecutionCompleted { .. }) {
-                        if let Some(facts) = session.retirement_summary() {
-                            turn.commands.push(facts);
-                        }
-                    }
-                }
-            },
+            observe,
+            |batch, session| captured.apply(batch, session, report),
         );
         if self.retiring {
             self.driver.cancel();
@@ -264,26 +448,6 @@ impl EmbeddedOwner {
 
     pub(crate) fn pending_deposit_authorities(&self) -> Result<usize, String> {
         self.executor.pending_deposit_authorities()
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub(crate) struct EmbeddedOwner {
-    _driver: Driver,
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-impl EmbeddedOwner {
-    pub(crate) fn new(_driver: Driver) -> Result<Self, String> {
-        Err("embedded shell execution is unsupported on this target".to_string())
-    }
-
-    pub(crate) fn resources(&self) -> Vec<ResourceStatus> {
-        Vec::new()
-    }
-
-    pub(crate) fn pending_deposit_authorities(&self) -> Result<usize, String> {
-        Err("embedded shell execution is unsupported on this target".to_string())
     }
 }
 
@@ -330,7 +494,8 @@ pub(crate) mod tests {
                         target,
                         doc,
                         &stop,
-                        |event| {
+                        |_| true,
+                        |_, event| {
                             !matches!(
                                 event,
                                 Event::Engine(Outcome::AnswerCompleted {
@@ -360,7 +525,8 @@ pub(crate) mod tests {
                         target,
                         doc,
                         &stop,
-                        |_| panic!("retired generation delivered"),
+                        |_| true,
+                        |_, _| panic!("retired generation delivered"),
                         |_| panic!("retired observation")
                     )
                     .is_err());
