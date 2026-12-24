@@ -1307,3 +1307,169 @@ fn bounded_allocations_reject_oversized_wire_data_without_admitting_calls() {
     assert!(!events.iter().any(|e| matches!(e, AiEvent::Completed(_))));
     stub.finish();
 }
+
+#[test]
+fn deltas_after_finish_reason_block_the_batch_while_same_chunk_finish_is_accepted() {
+    let complete_call = choice_event(
+        call_delta(
+            0,
+            Some("call_a"),
+            Some("function"),
+            Some("shell"),
+            Some(r#"{"command":"echo alpha"}"#),
+        ),
+        None,
+    );
+    let finish_tool_calls = choice_event(json!({}), Some("tool_calls"));
+    let late_call = choice_event(
+        call_delta(
+            1,
+            Some("call_b"),
+            Some("function"),
+            Some("shell"),
+            Some(r#"{"command":"echo late"}"#),
+        ),
+        None,
+    );
+    assert_failure_response(
+        sse_response(&[complete_call.clone(), finish_tool_calls, late_call], true),
+        "non-empty delta arrived after finish_reason",
+    );
+
+    let late_content = [
+        choice_event(json!({"content": "hi"}), None),
+        choice_event(json!({}), Some("stop")),
+        choice_event(json!({"content": " late"}), None),
+    ];
+    assert_failure_response(
+        sse_response(&late_content, true),
+        "non-empty delta arrived after finish_reason",
+    );
+
+    let late_reasoning = [
+        choice_event(json!({"content": "hi"}), None),
+        choice_event(json!({}), Some("stop")),
+        choice_event(json!({"reasoning_content": "late thought"}), None),
+    ];
+    assert_failure_response(
+        sse_response(&late_reasoning, true),
+        "non-empty delta arrived after finish_reason",
+    );
+
+    let same_chunk = [choice_event(
+        call_delta(
+            0,
+            Some("call_a"),
+            Some("function"),
+            Some("shell"),
+            Some(r#"{"command":"echo same"}"#),
+        ),
+        Some("tool_calls"),
+    )];
+    let (events, stub) = run_response(sse_response(&same_chunk, true));
+    let response = completed(&events);
+    assert_eq!(response.calls.len(), 1);
+    assert_eq!(
+        response.calls[0]
+            .decoded_arguments
+            .as_ref()
+            .unwrap()
+            .command,
+        "echo same"
+    );
+    stub.finish();
+
+    let legal_trailers = [
+        same_chunk[0].clone(),
+        choice_event(json!({}), Some("tool_calls")),
+        choice_event(json!({}), None),
+        event(json!({"choices": [], "usage": {"prompt_tokens": 2, "completion_tokens": 1}})),
+    ];
+    let (events, stub) = run_response(sse_response(&legal_trailers, true));
+    let response = completed(&events);
+    assert_eq!(response.calls.len(), 1);
+    assert_eq!(response.usage.as_ref().unwrap().prompt_tokens, Some(2));
+    stub.finish();
+}
+
+#[test]
+fn duplicate_json_keys_in_native_sse_frames_block_the_batch() {
+    let duplicate_id = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_first","id":"call_second","type":"function","function":{"name":"shell","arguments":"{\"command\":\"x\"}"}}]}}]}"#.to_string();
+    assert_failure_response(
+        sse_response(
+            &[duplicate_id, choice_event(json!({}), Some("tool_calls"))],
+            true,
+        ),
+        "duplicate JSON field",
+    );
+
+    let duplicate_finish_reason =
+        r#"{"choices":[{"delta":{},"finish_reason":"stop","finish_reason":"tool_calls"}]}"#
+            .to_string();
+    assert_failure_response(
+        sse_response(&[duplicate_finish_reason], true),
+        "duplicate JSON field",
+    );
+}
+
+#[test]
+fn leading_utf8_bom_is_stripped_on_the_native_path() {
+    let payloads = [choice_event(json!({"content": "hello"}), Some("stop"))];
+    let mut body = vec![0xEF, 0xBB, 0xBF];
+    body.extend(sse_payloads(&payloads, true));
+    let response = http_response(200, "OK", "text/event-stream", body.len(), &body);
+    let (events, stub) = run_response(response);
+    let response = completed(&events);
+    assert_eq!(response.text, "hello");
+    assert_eq!(response.finish_reason.as_deref(), Some("stop"));
+    stub.finish();
+
+    let call_payloads = [choice_event(
+        call_delta(
+            0,
+            Some("call_a"),
+            Some("function"),
+            Some("shell"),
+            Some(r#"{"command":"echo ok"}"#),
+        ),
+        Some("tool_calls"),
+    )];
+    let mut body = vec![0xEF, 0xBB, 0xBF];
+    body.extend(sse_payloads(&call_payloads, true));
+    let response = http_response(200, "OK", "text/event-stream", body.len(), &body);
+    let body_start = find(&response, b"\r\n\r\n").unwrap() + 4;
+    let parts = split_at(response, vec![body_start + 1, body_start + 2]);
+    let stub = start_stub(StubScript::close_parts(parts, Duration::from_millis(5)));
+    let events = run_native(&stub);
+    let response = completed(&events);
+    assert_eq!(response.calls.len(), 1);
+    assert_eq!(response.calls[0].provider_call_id, "call_a");
+    stub.finish();
+}
+
+#[test]
+fn nonzero_choice_index_blocks_the_batch_and_zero_index_is_accepted() {
+    let nonzero = event(json!({
+        "choices": [{"index": 1, "delta": {"content": "wrong"}}]
+    }));
+    assert_failure_response(sse_response(&[nonzero], true), "unsupported choice index 1");
+
+    let non_integer = event(json!({
+        "choices": [{"index": "0", "delta": {"content": "wrong"}}]
+    }));
+    assert_failure_response(sse_response(&[non_integer], true), "choice index must be 0");
+
+    let zero_payloads = [
+        event(json!({
+            "choices": [{"index": 0, "delta": {"content": "ok"}}]
+        })),
+        event(json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        })),
+    ];
+    let (events, stub) = run_response(sse_response(&zero_payloads, true));
+    let response = completed(&events);
+    assert_eq!(response.text, "ok");
+    assert_eq!(response.finish_reason.as_deref(), Some("stop"));
+    stub.finish();
+}

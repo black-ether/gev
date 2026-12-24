@@ -779,6 +779,17 @@ fn process_sse_line(
     if data.is_empty() {
         return LineFlow::Continue;
     }
+    if mode == StreamMode::Native {
+        if let Err(e) = crate::exec::reject_duplicate_json_fields(data) {
+            if e.contains("duplicate field") {
+                return LineFlow::Failed(failed_from_partial(
+                    started,
+                    partial,
+                    format!("duplicate JSON field in SSE frame: {e}"),
+                ));
+            }
+        }
+    }
     let v = match serde_json::from_str::<serde_json::Value>(data) {
         Ok(v) => v,
         Err(e) => {
@@ -884,6 +895,28 @@ fn process_native_chunk(
             "malformed SSE data: choice 0 must be an object".to_string(),
         ));
     };
+    match choice.get("index") {
+        None => {}
+        Some(value) => match value.as_u64() {
+            Some(0) => {}
+            Some(index) => {
+                return LineFlow::Failed(failed_from_partial(
+                    started,
+                    partial,
+                    format!(
+                        "unsupported choice index {index}: only choice 0 is consumed"
+                    ),
+                ))
+            }
+            None => {
+                return LineFlow::Failed(failed_from_partial(
+                    started,
+                    partial,
+                    "malformed SSE data: choice index must be 0".to_string(),
+                ))
+            }
+        },
+    }
     let finish_reason = match choice.get("finish_reason").filter(|v| !v.is_null()) {
         None => None,
         Some(value) => match value.as_str() {
@@ -897,6 +930,10 @@ fn process_native_chunk(
             }
         },
     };
+    let had_finish_before = partial
+        .native
+        .as_ref()
+        .is_some_and(|native| native.finish_reason.is_some());
     if let Some(finish_reason) = finish_reason {
         let result = {
             let native = partial.native.as_mut().expect("native assembly state");
@@ -919,6 +956,21 @@ fn process_native_chunk(
             }
         },
     };
+    if had_finish_before {
+        match validate_delta_after_finish(delta) {
+            Ok(false) => {}
+            Ok(true) => {
+                return LineFlow::Failed(failed_from_partial(
+                    started,
+                    partial,
+                    "non-empty delta arrived after finish_reason".to_string(),
+                ))
+            }
+            Err(error) => {
+                return LineFlow::Failed(failed_from_partial(started, partial, error))
+            }
+        }
+    }
     let result = {
         let ReqPartial {
             content,
@@ -941,6 +993,39 @@ fn process_native_chunk(
             LineFlow::Continue
         }
     }
+}
+
+fn validate_delta_after_finish(
+    delta: &serde_json::Map<String, serde_json::Value>,
+) -> Result<bool, String> {
+    if delta
+        .get("function_call")
+        .filter(|v| !v.is_null())
+        .is_some()
+    {
+        return Ok(true);
+    }
+    for key in ["content", "reasoning", "reasoning_content"] {
+        match delta.get(key) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(text)) if text.is_empty() => {}
+            Some(serde_json::Value::String(_)) => return Ok(true),
+            Some(_) => return Err(format!("malformed SSE data: {key} must be a string")),
+        }
+    }
+    match delta.get("reasoning_details").filter(|v| !v.is_null()) {
+        None => {}
+        Some(serde_json::Value::Array(items)) if items.is_empty() => {}
+        Some(serde_json::Value::Array(_)) => return Ok(true),
+        Some(_) => return Err("malformed reasoning_details: expected an array".to_string()),
+    }
+    match delta.get("tool_calls").filter(|v| !v.is_null()) {
+        None => {}
+        Some(serde_json::Value::Array(calls)) if calls.is_empty() => {}
+        Some(serde_json::Value::Array(_)) => return Ok(true),
+        Some(_) => return Err("malformed tool_calls: expected an array".to_string()),
+    }
+    Ok(false)
 }
 
 fn process_native_delta(
@@ -1171,6 +1256,7 @@ async fn run_stream_async(
     // accumulation behavior (E2 B2.6); the native path
     // bounds each frame before accepting the response.
     let mut buffer: Vec<u8> = Vec::new();
+    let mut first_native_line = mode == StreamMode::Native;
     let outcome = 'stream: loop {
         if cancel.load(Ordering::Relaxed) {
             break ReqOutcome::cancelled(started, partial);
@@ -1236,12 +1322,18 @@ async fn run_stream_async(
                     ),
                 );
             }
-            let raw = if buffer.is_empty() {
+            let mut raw = if buffer.is_empty() {
                 part.to_vec()
             } else {
                 buffer.extend_from_slice(part);
                 std::mem::take(&mut buffer)
             };
+            if first_native_line {
+                first_native_line = false;
+                if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                    raw.drain(..3);
+                }
+            }
             if cancel.load(Ordering::Relaxed) {
                 break 'stream ReqOutcome::cancelled(started, partial);
             }
