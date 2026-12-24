@@ -21,6 +21,7 @@ binaries side by side in `target/release/`.
 
 ```sh
 gev "how do I list the five largest files here?"
+gev -a "run the tests and summarise the failures"
 ```
 
 `gev` sends the question to your configured AI provider and
@@ -31,11 +32,18 @@ Exit codes are 0 (success), 1 (failure), 2 (usage error),
 takes precedence. Gev attempts to deliver any committed final answer
 after shutdown. Each invocation starts a new conversation by default.
 
-**Shell execution.** Set `shell = true` under `[capabilities]` in
-the selected profile to let ordinary embedded asks execute commands
-autonomously in the invocation directory. SHELL defaults to off.
-When an enabled invocation cannot attach the executor, gev reports why
-and continues the ask without execution. Ctrl+C cancels an active turn.
+**Agent / shell execution.** Use `gev -a "task"` (or `--agent`) to
+let an ordinary embedded ask execute commands autonomously in the
+invocation directory. `-a` is an invocation-level override: it needs
+no profile creation or edit and inherits the effective provider,
+model, credentials, NEED setting and other configuration.
+`gev -a --provider DeepSeek "task"` combines it with a one-off
+provider choice. SHELL remains disabled by default; profiles may still
+enable it permanently with `shell = true` under `[capabilities]`.
+`-a` applies only to ordinary embedded asks — it is rejected with
+`-c`, `--backend daemon`, `--session` and `--detach`. When an enabled
+invocation cannot attach the executor, gev reports why and continues
+the ask without execution. Ctrl+C cancels an active turn.
 
 **Document context.** Pipe text in, or point at a file, and the
 question is asked about that document. When an `rrg` binary is
@@ -75,13 +83,14 @@ blocks the send rather than silently falling back to another
 provider.
 
 **Research logging.** Embedded asks record by default only when effective
-SHELL is enabled. Built-in and NEED-only asks and command generation
-(`gev -c`) leave recording off by default. Use a leading `--log` to
-record an invocation. Logs retain prompts, document context, requests,
-responses and usage under `~/.gev/sessions` by default. A nonblank
-`GEV_AI_LOG_DIR` takes precedence over `log_dir` in `ai.toml`.
-Set `log_dir = ""` to disable recording when there is no environment
-override.
+SHELL is enabled (including `gev -a`). Built-in and NEED-only asks and
+command generation (`gev -c`) leave recording off by default. Use a
+leading `--log` to record an invocation. Logs retain prompts, document
+context, requests, responses, usage and internal execution details
+(dispatch IDs, capture completeness and cleanup status) under
+`~/.gev/sessions` by default. A nonblank `GEV_AI_LOG_DIR` takes
+precedence over `log_dir` in `ai.toml`. Set `log_dir = ""` to disable
+recording when there is no environment override.
 
 **Editor.** `gev open <path>` and `gev new <path>` run the registered
 `gev-editor` extension and propagate its exit code. You can also

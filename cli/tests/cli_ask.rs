@@ -51,6 +51,21 @@ fn sse_reply(text: &str) -> String {
     )
 }
 
+fn sse_raw_response(events: &[String]) -> String {
+    let mut body = String::new();
+    for event in events {
+        body.push_str("data: ");
+        body.push_str(event);
+        body.push_str("\n\n");
+    }
+    body.push_str("data: [DONE]\n\n");
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
@@ -177,6 +192,19 @@ fn shell_home(stub: &Stub) -> TempHome {
     home
 }
 
+fn agent_home(tag: &str, stub: &Stub) -> TempHome {
+    let home = TempHome::new(tag);
+    std::fs::write(
+        home.ai(),
+        format!(
+            "[[providers]]\nname = \"C2 Fixture\"\nbase_url = {:?}\nmodel = \"fixture-model\"\nauth = \"none\"\n",
+            stub.base_url,
+        ),
+    )
+    .unwrap();
+    home
+}
+
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn shell_command(home: &TempHome, args: &[&str], extra_env: &[(&str, &std::path::Path)]) -> Command {
     let cmd = home.command(args, extra_env);
@@ -292,6 +320,318 @@ fn production_shell_off_and_ineligible_routes_stay_executor_free() {
         }
         assert_eq!(stub.dropped(), 0);
     }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn production_agent_flag_runs_autonomously_without_a_profile_and_records_by_default() {
+    let stub = shell_stub(vec![shell_proposal(), REPLY.into()]);
+    let home = agent_home("agent-default", &stub);
+    let logs = home.root.join("logs");
+    let ai_before = std::fs::read(home.ai()).unwrap();
+    let output = shell_command(
+        &home,
+        &["-a", "task"],
+        &[("GEV_AI_LOG_DIR", &logs)],
+    )
+    .stdin(std::process::Stdio::null())
+    .output()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert_eq!(
+        std::fs::read_to_string(home.root.join("work/execution-marker"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["ran"],
+    );
+    assert!(!home.ai().parent().unwrap().join("profiles").exists());
+    assert_eq!(std::fs::read(home.ai()).unwrap(), ai_before);
+    assert!(!home.state().exists(), "an agent ask writes no state");
+
+    let err = stderr(&output);
+    assert!(
+        err.contains("gev: asking C2 Fixture (fixture-model)…"),
+        "provider/model announcement restored: {err}"
+    );
+    assert!(err.contains("exit 7"), "actual failure remains visible: {err}");
+    assert!(!err.contains("dispatch"), "dispatch IDs are not routine output: {err}");
+    assert!(!err.contains("capture"), "capture detail is not routine output: {err}");
+    assert!(!err.contains("cleanup complete"), "successful cleanup is not routine output: {err}");
+    assert!(!err.contains("provider request or turn reported a problem"), "{err}");
+
+    let rows: Vec<serde_json::Value> =
+        std::fs::read_to_string(session_dirs(&logs)[0].join("events.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+    assert_eq!(rows[0]["kind"], "session_start");
+    let start = rows.iter().find(|row| row["kind"] == "execution_start").unwrap();
+    let end = rows.iter().find(|row| row["kind"] == "execution_end").unwrap();
+    assert_eq!(start["dispatch_id"], end["dispatch_id"]);
+    assert_eq!(end["capture_status"], "complete");
+    assert_eq!(end["cleanup"], "complete");
+    assert_eq!(rows.last().unwrap()["kind"], "session_end");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn production_agent_records_by_default_even_without_a_command() {
+    let stub = shell_stub(vec![REPLY.into()]);
+    let home = agent_home("agent-record-nocommand", &stub);
+    let logs = home.root.join("logs");
+    let output = shell_command(
+        &home,
+        &["-a", "task"],
+        &[("GEV_AI_LOG_DIR", &logs)],
+    )
+    .stdin(std::process::Stdio::null())
+    .output()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    let dirs = session_dirs(&logs);
+    assert_eq!(dirs.len(), 1, "effective SHELL records by default");
+    let text = std::fs::read_to_string(dirs[0].join("events.jsonl")).unwrap();
+    assert!(text.contains("\"kind\":\"session_start\""));
+    assert!(text.contains("\"kind\":\"session_end\""));
+    assert!(!text.contains("\"kind\":\"execution_start\""));
+    assert!(!home.ai().parent().unwrap().join("profiles").exists());
+    assert!(!home.state().exists());
+    let err = stderr(&output);
+    assert!(err.contains("gev: asking C2 Fixture (fixture-model)…"), "{err}");
+    assert!(!err.contains("shell execution"), "clean no-command ask is quiet: {err}");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn production_agent_combines_with_provider_override_and_clean_success_output() {
+    let proposal = format!(
+        "<:SHELL_Start:>\n{}\n<:SHELL_End:>",
+        serde_json::json!({"command": "echo ran >> execution-marker"})
+    );
+    let stub = shell_stub(vec![proposal, REPLY.into()]);
+    let home = TempHome::new("agent-provider");
+    std::fs::write(
+        home.ai(),
+        format!(
+            "log_dir = \"\"\n[[providers]]\nname = \"First\"\nbase_url = {:?}\nmodel = \"first-model\"\nauth = \"none\"\n[[providers]]\nname = \"DeepSeek\"\nbase_url = {:?}\nmodel = \"ds-model\"\nauth = \"none\"\n",
+            stub.base_url, stub.base_url
+        ),
+    )
+    .unwrap();
+    std::fs::write(home.state(), "ai_provider = \"First\"\n").unwrap();
+    let ai_before = std::fs::read(home.ai()).unwrap();
+    let state_before = std::fs::read(home.state()).unwrap();
+    let output = shell_command(
+        &home,
+        &["-a", "--provider", "DeepSeek", "task"],
+        &[],
+    )
+    .stdin(std::process::Stdio::null())
+    .output()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert_eq!(
+        std::fs::read_to_string(home.root.join("work/execution-marker"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["ran"],
+    );
+    let requests = stub.bodies();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].contains("\"model\":\"ds-model\""), "{}", requests[0]);
+    assert!(requests[0].contains("task"));
+    let err = stderr(&output);
+    assert!(err.contains("gev: asking DeepSeek (ds-model)…"), "{err}");
+    assert!(!err.contains("shell execution"), "successful execution is routine: {err}");
+    assert!(!err.contains("dispatch"), "{err}");
+    assert!(!err.contains("capture"), "{err}");
+    assert!(!err.contains("cleanup"), "{err}");
+    assert_eq!(std::fs::read(home.ai()).unwrap(), ai_before);
+    assert_eq!(std::fs::read(home.state()).unwrap(), state_before);
+    assert!(!home.ai().parent().unwrap().join("profiles").exists());
+    assert!(!home.home.join(".gev").exists(), "explicit blank log_dir stays off");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn production_agent_incompatible_combinations_are_rejected_before_sending() {
+    let stub = start_stub(REPLY);
+    let home = agent_home("agent-conflicts", &stub);
+    for (args, expected) in [
+        (&["-a", "-c", "instruction"][..], "-c"),
+        (&["-c", "instruction", "-a"][..], "-c"),
+        (&["--agent", "-c", "instruction"][..], "-c"),
+        (&["-a", "--backend", "daemon", "task"][..], "--backend daemon"),
+        (&["-a", "--session", "new", "task"][..], "--session"),
+        (&["-a", "--detach", "task"][..], "--detach"),
+    ] {
+        let output = home.run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {}", stderr(&output));
+        assert_eq!(stdout(&output), "", "{args:?}");
+        let err = stderr(&output);
+        assert!(err.contains("-a/--agent") || err.contains("--agent"), "{args:?}: {err}");
+        assert!(err.contains(expected), "{args:?}: {err}");
+    }
+    assert!(stub.heads().is_empty(), "usage errors send nothing");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn production_provider_errors_are_actionable_bounded_redacted_and_recorded_privately() {
+    let http_body = format!(
+        "{{\"error\":{{\"message\":\"bad request for key {CANARY}\"}}}}"
+    );
+    let http_response = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        http_body.len(),
+        http_body
+    );
+    let sse_event = serde_json::json!({
+        "error": {"message": format!("stream failed for {CANARY}")}
+    })
+    .to_string();
+    let sse_response = sse_raw_response(&[sse_event]);
+    let huge = format!(
+        "{{\"error\":{{\"message\":\"{}\"}}}}",
+        "x".repeat(10000)
+    );
+    let huge_response = format!(
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        huge.len(),
+        huge
+    );
+    let mut responses = vec![http_response, sse_response, huge_response].into_iter();
+    let stub = start_stub_with_response(
+        move || responses.next().expect("scripted provider response"),
+        || {},
+    );
+
+    for (tag, args, expected_status, expected_detail, log_fragment) in [
+        (
+            "http400",
+            vec!["--log", "question"],
+            "HTTP 400",
+            "bad request for key [redacted]",
+            Some("http400"),
+        ),
+        (
+            "sse200",
+            vec!["--log", "question"],
+            "HTTP 200",
+            "stream failed for [redacted]",
+            Some("sse200"),
+        ),
+        ("huge", vec!["question"], "HTTP 500", "…", None),
+    ] {
+        let home = canary_home(tag, &stub);
+        let logs = home.root.join(format!("{}.logs", log_fragment.unwrap_or("none")));
+        let output = if let Some(_) = log_fragment {
+            home.run_with_env(&args, &[("GEV_AI_LOG_DIR", &logs)])
+        } else {
+            home.run(&args)
+        };
+        assert_eq!(output.status.code(), Some(1), "{tag}: {}", stderr(&output));
+        assert_eq!(stdout(&output), "", "{tag}");
+        let err = stderr(&output);
+        assert!(err.contains(expected_status), "{tag}: {err}");
+        assert!(err.contains(expected_detail), "{tag}: {err}");
+        assert!(!err.contains(CANARY), "{tag}: secret leaked: {err}");
+        assert!(!err.contains("provider request or turn reported a problem"), "{tag}: {err}");
+        assert!(err.len() <= 4096, "{tag}: error bounded: {}", err.len());
+        if let Some(_) = log_fragment {
+            let files = walk_files(&logs);
+            assert!(files.iter().any(|p| p.ends_with("events.jsonl")), "{tag}: recorded");
+            let mut saw_redaction = false;
+            for relative in &files {
+                let bytes = std::fs::read(logs.join(relative)).unwrap();
+                assert!(
+                    !bytes.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()),
+                    "{tag}: recording leaked secret in {}",
+                    relative.display()
+                );
+                if bytes.windows(10).any(|w| w == b"[redacted]") {
+                    saw_redaction = true;
+                }
+            }
+            assert!(saw_redaction, "{tag}: recording scrub is visible");
+        }
+    }
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn production_empty_and_reasoning_only_responses_fail_without_execution() {
+    let empty = sse_raw_response(&[
+        serde_json::json!({"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 0}})
+            .to_string(),
+    ]);
+    let whitespace = sse_raw_response(&[
+        serde_json::json!({"choices": [{"delta": {"content": "   \n\t "}}]}).to_string(),
+    ]);
+    let reasoning_proposal = format!(
+        "<:SHELL_Start:>\n{}\n<:SHELL_End:>",
+        serde_json::json!({"command": "echo from-reasoning > reasoning-marker"})
+    );
+    let reasoning = sse_raw_response(&[
+        serde_json::json!({"choices": [{"delta": {"reasoning": reasoning_proposal}}]}).to_string(),
+    ]);
+    let responses = vec![empty.clone(), whitespace, reasoning, empty];
+    let mut responses = responses.into_iter();
+    let stub = start_stub_with_response(
+        move || responses.next().expect("scripted provider response"),
+        || {},
+    );
+    let home = agent_home("empty-responses", &stub);
+
+    for (tag, args) in [
+        ("empty", vec!["question"]),
+        ("whitespace", vec!["question"]),
+    ] {
+        let output = home.run(&args);
+        assert_eq!(output.status.code(), Some(1), "{tag}: {}", stderr(&output));
+        assert_eq!(stdout(&output), "", "{tag}: no successful answer");
+        let err = stderr(&output);
+        assert!(err.contains("empty answer"), "{tag}: {err}");
+        assert!(!err.contains("provider request or turn reported a problem"), "{tag}: {err}");
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    {
+        let output = shell_command(&home, &["-a", "task"], &[])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert_eq!(stdout(&output), "");
+        let err = stderr(&output);
+        assert!(err.contains("empty answer"), "{err}");
+        assert!(!err.contains("provider request or turn reported a problem"), "{err}");
+        assert!(
+            !home.root.join("work/reasoning-marker").exists(),
+            "reasoning was not executed as a command"
+        );
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = home.run(&["-a", "task"]);
+    }
+
+    let output = home.run(&["-c", "instruction"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "");
+    let err = stderr(&output);
+    assert!(err.contains("the model returned no command"), "{err}");
+    assert!(!err.contains("provider request or turn reported a problem"), "{err}");
+    assert_eq!(stub.bodies().len(), if cfg!(any(windows, target_os = "linux", target_os = "macos")) { 4 } else { 3 });
+    assert_eq!(stub.dropped(), 0);
 }
 
 impl Stub {

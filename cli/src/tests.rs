@@ -1179,6 +1179,7 @@ fn resolve_selection_applies_overrides_for_one_invocation() {
         provider: Some("Beta".to_string()),
         model: None,
         profile: None,
+        agent: false,
     };
     let cfg = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles")).unwrap();
     assert_eq!(cfg.provider_name, "Beta");
@@ -1188,6 +1189,7 @@ fn resolve_selection_applies_overrides_for_one_invocation() {
         provider: Some("Beta".to_string()),
         model: Some("stub/beta-9".to_string()),
         profile: None,
+        agent: false,
     };
     let cfg = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles")).unwrap();
     assert_eq!(cfg.model, "stub/beta-9");
@@ -1197,6 +1199,7 @@ fn resolve_selection_applies_overrides_for_one_invocation() {
         provider: None,
         model: Some("stub/alpha-9".to_string()),
         profile: None,
+        agent: false,
     };
     let cfg = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles")).unwrap();
     assert_eq!(cfg.provider_name, "Alpha");
@@ -1213,6 +1216,7 @@ fn resolve_selection_applies_overrides_for_one_invocation() {
         provider: Some("Beta".to_string()),
         model: None,
         profile: None,
+        agent: false,
     };
     let cfg = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles")).unwrap();
     assert_eq!(cfg.model, "stub/beta-7");
@@ -1333,6 +1337,7 @@ fn resolve_selection_refuses_unknown_and_blocked_names() {
         provider: Some("NeverExisted".to_string()),
         model: None,
         profile: None,
+        agent: false,
     };
     let err = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles"))
         .expect_err("an unknown provider is an error, not a fallthrough");
@@ -1352,6 +1357,7 @@ fn resolve_selection_refuses_unknown_and_blocked_names() {
         provider: Some("Beta".to_string()),
         model: None,
         profile: None,
+        agent: false,
     };
     let cfg = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles"))
         .expect("a blocked name still resolves — to the stand-in");
@@ -1360,6 +1366,167 @@ fn resolve_selection_refuses_unknown_and_blocked_names() {
         "the blocked stand-in, not Beta itself and not a substitute"
     );
     assert_eq!(cfg.provider_name, "Beta");
+}
+
+#[test]
+fn agent_flag_parses_and_rejects_incompatible_forms() {
+    let parsed = parse_ask_args(&tokens(&["-a", "task"])).unwrap();
+    assert!(parsed.agent);
+    assert_eq!(parsed.question_tokens.as_deref(), Some(&["task".to_string()][..]));
+
+    let parsed = parse_ask_args(&tokens(&[
+        "-a", "--provider", "DeepSeek", "--model", "r1", "task",
+    ]))
+    .unwrap();
+    assert!(parsed.agent);
+    assert_eq!(parsed.provider.as_deref(), Some("DeepSeek"));
+    assert_eq!(parsed.model.as_deref(), Some("r1"));
+    assert_eq!(parsed.question_tokens.as_deref(), Some(&["task".to_string()][..]));
+
+    let parsed = parse_ask_args(&tokens(&["--agent", "task"])).unwrap();
+    assert!(parsed.agent);
+    assert!(parse_ask_args(&tokens(&["task", "-a"])).is_err());
+    assert!(parse_ask_args(&tokens(&["task", "--agent"])).is_err());
+
+    for args in [
+        &["-a", "-c", "instruction"][..],
+        &["--agent", "-c", "instruction"][..],
+        &["-c", "instruction", "-a"][..],
+        &["-c", "instruction", "--agent"][..],
+    ] {
+        let err = match parse_command_args(&tokens(args)).expect("the -c form is recognised") {
+            Ok(_) => panic!("{args:?}: agent activation is incompatible with -c"),
+            Err(err) => err,
+        };
+        let rendered = err.render();
+        assert!(
+            rendered.contains("-a/--agent") && rendered.contains("does not apply"),
+            "{args:?}: {rendered}"
+        );
+    }
+
+    assert_eq!(run(&tokens(&["-a", "--backend", "daemon", "task"])), 2);
+    assert_eq!(run(&tokens(&["--agent", "--backend", "daemon", "task"])), 2);
+    assert_eq!(run(&tokens(&["-a", "--session", "new", "task"])), 2);
+    assert_eq!(run(&tokens(&["-a", "--detach", "task"])), 2);
+}
+
+#[test]
+fn agent_override_enables_shell_without_altering_other_configuration() {
+    let providers = AiProviders::from_toml_str(TWO_PROVIDERS);
+    let slice = gev_ai::aistate::AiSlice::default();
+    let dir = gev_ai::temp::TestDir::new("gev-agent-resolve");
+    std::fs::write(
+        dir.join("quiet.toml"),
+        "provider = \"Alpha\"\n[capabilities]\nneed = false\nshell = false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("shell.toml"),
+        "provider = \"Alpha\"\n[capabilities]\nneed = true\nshell = true\n",
+    )
+    .unwrap();
+
+    // Agent activation inherits provider/model/NEED and only enables SHELL.
+    let sel = Selection {
+        provider: Some("Beta".to_string()),
+        model: Some("override-model".to_string()),
+        profile: Some("quiet".to_string()),
+        agent: true,
+    };
+    let cfg = resolve_selection(&providers, &slice, &sel, &dir).unwrap();
+    assert_eq!(cfg.provider_name, "Beta");
+    assert_eq!(cfg.model, "override-model");
+    assert_eq!(cfg.profile_name, "quiet");
+    assert!(!cfg.capabilities.need);
+    assert!(cfg.capabilities.shell);
+
+    // Without the flag the profile's disabled SHELL stays disabled.
+    let sel_off = Selection {
+        agent: false,
+        ..sel
+    };
+    let cfg = resolve_selection(&providers, &slice, &sel_off, &dir).unwrap();
+    assert!(!cfg.capabilities.shell);
+    assert!(!cfg.capabilities.need);
+
+    // Profile-based activation is preserved without the flag.
+    let sel_profile = Selection {
+        profile: Some("shell".to_string()),
+        ..Selection::NONE
+    };
+    let cfg = resolve_selection(&providers, &slice, &sel_profile, &dir).unwrap();
+    assert!(cfg.capabilities.shell);
+    assert!(cfg.capabilities.need);
+
+    // Default profile SHELL remains off unless -a is given.
+    let cfg = resolve_selection(&providers, &slice, &Selection::NONE, &dir).unwrap();
+    assert!(!cfg.capabilities.shell);
+    let sel_agent = Selection {
+        agent: true,
+        ..Selection::NONE
+    };
+    let cfg = resolve_selection(&providers, &slice, &sel_agent, &dir).unwrap();
+    assert!(cfg.capabilities.shell);
+    assert!(cfg.capabilities.need);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn agent_override_integrates_with_capability_freshness_checks() {
+    let stub = start_flow_stub(true);
+    let (home, profile_path) = se1_f_profile_home(
+        "agent-freshness",
+        &stub,
+        "provider = \"Flow Alpha\"\n[capabilities]\nneed = false\nshell = false\n",
+    );
+    let sel = Selection {
+        profile: Some("work".to_string()),
+        agent: true,
+        ..Selection::NONE
+    };
+    let prepared = prepare_for_backend(
+        &mut ScriptedPrompt::new(),
+        &home.ai(),
+        Some(&home.state()),
+        &sel,
+    )
+    .expect("the agent-enabled profile prepares");
+    assert!(prepared.config.capabilities.shell);
+    assert!(!prepared.config.capabilities.need);
+
+    // Toggling the profile's shell value does not change the effective
+    // capability under -a, so the freshness check accepts it.
+    std::fs::write(
+        &profile_path,
+        "provider = \"Flow Alpha\"\n[capabilities]\nneed = false\nshell = true\n",
+    )
+    .unwrap();
+    check_fresh_before_dispatch(
+        &home.ai(),
+        Some(&home.state()),
+        &prepared.config,
+        &sel,
+        None,
+    )
+    .expect("effective capabilities remain equivalent");
+
+    // A NEED change is still a real capability freshness refusal.
+    std::fs::write(
+        &profile_path,
+        "provider = \"Flow Alpha\"\n[capabilities]\nneed = true\nshell = true\n",
+    )
+    .unwrap();
+    let err = check_fresh_before_dispatch(
+        &home.ai(),
+        Some(&home.state()),
+        &prepared.config,
+        &sel,
+        None,
+    )
+    .expect_err("a real effective capability change still refuses");
+    let rendered = format!("{err:?}");
+    assert!(rendered.contains("capabilities"), "{rendered}");
 }
 
 #[test]
@@ -1475,6 +1642,8 @@ fn help_is_terse_and_does_not_advertise_the_delimiter() {
     // the guard has no override.)
     assert!(HELP.contains("gev \"question\""));
     assert!(HELP.contains("gev -c \"instruction\""), "the -c form is listed since A8h: {HELP}");
+    assert!(HELP.contains("gev -a \"task\""), "agent activation is documented: {HELP}");
+    assert!(HELP.contains("--agent"), "the long agent flag is listed: {HELP}");
     assert!(HELP.contains("--shell <name>"), "the shell flag is listed since A8h: {HELP}");
     assert!(HELP.contains("gev --log \"question\""), "the one flag is listed: {HELP}");
     assert!(HELP.contains("gev --file <path>"), "file is listed since A8f: {HELP}");
@@ -2398,6 +2567,7 @@ fn se3_c1_checked_exclusions_include_skipped_and_shadowed_definitions() {
         provider: Some("Flow Alpha".into()),
         model: Some("override".into()),
         profile: Some("work".into()),
+        agent: false,
     };
     let prepared = prepare_for_backend(&mut ScriptedPrompt::new(), &home.ai(), Some(&home.state()), &selection).unwrap();
     assert_eq!(prepared.config.model, "override");
@@ -3173,6 +3343,7 @@ fn a8h_command_overrides_compose_and_write_no_state() {
         provider: Some("Flow Beta".to_string()),
         model: Some("stub/beta-9".to_string()),
         profile: None,
+        agent: false,
     };
     let mut prompt = ScriptedPrompt::new();
     let (code, answer) = flow_command(

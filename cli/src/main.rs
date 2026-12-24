@@ -173,6 +173,7 @@ gev — ask a question, answered by your configured AI provider
 
 USAGE:
     gev \"question\"             ask (gev --log \"question\": with research logging)
+    gev -a \"task\"              ask with autonomous SHELL execution (-a/--agent, this once)
     … | gev \"question\"         piped text is the document (no question: the question)
     gev -c \"instruction\"       print a shell command for it (--shell <name>: that dialect)
     gev --detach \"…\"           ask as a daemon-owned execution (gev --attach / --cancel-turn <turn> follow or end it)
@@ -195,8 +196,11 @@ RESEARCH LOGS
     Set log_dir = \"\" to disable recording when GEV_AI_LOG_DIR is unset or blank.
 
 SHELL EXECUTION
-    Embedded asks can execute commands when the selected profile explicitly enables SHELL.
-    SHELL defaults to off. An ineligible invocation reports why execution is unavailable.
+    Use -a/--agent on an ordinary embedded ask to enable autonomous SHELL execution for that
+    invocation without editing a profile; it inherits the effective provider, model, credentials,
+    NEED setting and other configuration. SHELL remains off by default; profiles may also opt in.
+    -a cannot be combined with -c, --backend daemon, --session or --detach. Ineligible invocations
+    report why execution is unavailable.
 
 EXIT CODES: 0 success · 1 failure · 2 usage error · 3 unconfirmed shell shutdown · 130 interrupted
 ";
@@ -364,6 +368,8 @@ fn text_args(args: &[OsString]) -> Vec<String> {
 
 struct AskArgs {
     log: bool,
+    agent: bool,
+    backend: Option<daemon::Backend>,
     file: Option<String>,
     provider: Option<String>,
     model: Option<String>,
@@ -404,6 +410,9 @@ enum AskParseError {
     /// A flag that belongs to the ask form used
     /// with `-c` (A8h): `--file`.
     NotWithCommand(&'static str),
+    /// A leading `--backend` value that is not
+    /// `embedded` or `daemon`.
+    InvalidBackend,
 }
 
 impl AskParseError {
@@ -430,6 +439,9 @@ impl AskParseError {
             AskParseError::NotWithCommand(flag) => format!(
                 "gev: {flag} does not apply to `gev -c` (see `gev --help`)\n"
             ),
+            AskParseError::InvalidBackend => {
+                "gev: --backend expects embedded or daemon\n".to_string()
+            }
         }
     }
 }
@@ -437,6 +449,8 @@ impl AskParseError {
 fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
     let mut parsed = AskArgs {
         log: false,
+        agent: false,
+        backend: None,
         file: None,
         provider: None,
         model: None,
@@ -449,6 +463,19 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
     while i < args.len() {
         let arg = args[i].as_str();
         match arg {
+            "-a" | "--agent" => {
+                parsed.agent = true;
+                i += 1;
+            }
+            "--backend" => {
+                let backend = match args.get(i + 1).map(String::as_str) {
+                    Some("embedded") => daemon::Backend::Embedded,
+                    Some("daemon") => daemon::Backend::Daemon,
+                    _ => return Err(AskParseError::InvalidBackend),
+                };
+                parsed.backend = Some(backend);
+                i += 2;
+            }
             "--log" => {
                 parsed.log = true;
                 i += 1;
@@ -488,7 +515,10 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
     }
     let rest = &args[i..];
     if !rest.is_empty() {
-        if let Some(flag) = rest.iter().find(|a| a.starts_with("--")) {
+        if let Some(flag) = rest
+            .iter()
+            .find(|a| a.starts_with("--") || a.as_str() == "-a")
+        {
             return Err(AskParseError::FlagInQuestion(flag.clone()));
         }
         parsed.question_tokens = Some(rest.to_vec());
@@ -510,7 +540,7 @@ fn ai_route(
     args: &[String],
     read_stdin: impl FnOnce() -> Result<Option<String>, i32>,
 ) -> i32 {
-    let (backend, backend_explicit, args) = match args {
+    let (mut backend, mut backend_explicit, args) = match args {
         [flag, value, rest @ ..] if flag == "--backend" => match value.as_str() {
             "embedded" => (daemon::Backend::Embedded, true, rest),
             "daemon" => (daemon::Backend::Daemon, true, rest),
@@ -548,6 +578,26 @@ fn ai_route(
             return 2;
         }
     };
+    if let Some(parsed_backend) = parsed.backend {
+        backend = parsed_backend;
+        backend_explicit = true;
+    }
+    if parsed.agent
+        && (backend == daemon::Backend::Daemon || parsed.session.is_some() || parsed.detach)
+    {
+        let conflict = if parsed.session.is_some() {
+            "--session"
+        } else if parsed.detach {
+            "--detach"
+        } else {
+            "--backend daemon"
+        };
+        eprintln!(
+            "gev: -a/--agent cannot be combined with {conflict} — autonomous SHELL \
+             execution is available for ordinary embedded asks only"
+        );
+        return 2;
+    }
     // PG4: retained sessions are a daemon feature, so
     // `--session` selects the daemon backend — except
     // against an explicit `--backend embedded`, which
@@ -609,6 +659,7 @@ fn ai_route(
             provider: parsed.provider,
             model: parsed.model,
             profile: parsed.profile,
+            agent: parsed.agent,
         },
         log: parsed.log,
         backend,

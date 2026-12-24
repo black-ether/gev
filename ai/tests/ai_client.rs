@@ -285,6 +285,54 @@ fn http_401_and_429_surface_as_errors() {
 }
 
 #[test]
+fn http_error_details_preserve_status_provider_text_and_bounds() {
+    for (status, body, expected) in [
+        (403, r#"{"error":"forbidden detail"}"#, "forbidden detail"),
+        (502, "upstream plain failure", "upstream plain failure"),
+    ] {
+        let stub = start_stub(vec![json_response(status, body)]);
+        let events = run(&cfg(&stub.base_url));
+        match events.last() {
+            Some(AiEvent::Error(m)) => {
+                assert!(m.contains(&format!("HTTP {status}")), "status preserved: {m}");
+                assert!(m.contains(expected), "provider detail preserved: {m}");
+            }
+            other => panic!("expected an error event, got {other:?}"),
+        }
+    }
+
+    let huge = format!(r#"{{"error":{{"message":"{}"}}}}"#, "x".repeat(5000));
+    let stub = start_stub(vec![json_response(500, &huge)]);
+    let events = run(&cfg(&stub.base_url));
+    match events.last() {
+        Some(AiEvent::Error(m)) => {
+            assert!(m.starts_with("HTTP 500: "), "{m}");
+            assert!(m.chars().count() <= 600, "error detail is bounded: {}", m.len());
+            assert!(m.ends_with('…'), "bounded detail is marked: {m}");
+        }
+        other => panic!("expected an error event, got {other:?}"),
+    }
+}
+
+#[test]
+fn sse_error_after_http_200_keeps_status_and_provider_detail() {
+    let stub = start_stub(vec![sse_response(&[
+        r#"{"error":{"message":"provider overloaded mid-stream","code":503}}"#,
+    ])]);
+    let events = run(&cfg(&stub.base_url));
+    match events.last() {
+        Some(AiEvent::Error(m)) => {
+            assert!(m.contains("HTTP 200"), "the HTTP status is preserved: {m}");
+            assert!(
+                m.contains("provider overloaded mid-stream"),
+                "the SSE provider detail is preserved: {m}"
+            );
+        }
+        other => panic!("expected an error event, got {other:?}"),
+    }
+}
+
+#[test]
 fn cancel_stops_the_stream_without_a_done() {
     // A slow drip: one token, a long pause, then the
     // rest. Cancelling after the first token must end

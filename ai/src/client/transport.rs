@@ -440,15 +440,12 @@ fn process_sse_line(
     let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
         return LineFlow::Continue; // a malformed chunk must not kill the stream
     };
-    if let Some(err) = v.get("error") {
-        let msg = err
-            .get("message")
-            .and_then(|m| m.as_str())
-            .unwrap_or("provider error");
+    if let Some(err) = v.get("error").filter(|err| !err.is_null()) {
+        let msg = sse_error_message(partial.status, err);
         let mut out = ReqOutcome::failed(
             started,
             partial.status,
-            msg.to_string(),
+            msg,
             std::mem::take(&mut partial.content),
         );
         out.reasoning = std::mem::take(&mut partial.reasoning);
@@ -771,15 +768,85 @@ fn friendly_reqwest_error(e: &reqwest::Error) -> String {
     format!("request failed: {}", reqwest_error_cause(e))
 }
 
+/// Bounded, single-line provider detail for a user-facing error.
+fn bounded_error_detail(text: &str) -> String {
+    const LIMIT: usize = 512;
+    let collapsed = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    let normalized = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= LIMIT {
+        return normalized;
+    }
+    let mut out: String = normalized.chars().take(LIMIT - 1).collect();
+    out.push('…');
+    out
+}
+
+fn json_error_detail(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) if !text.trim().is_empty() => Some(text.clone()),
+        serde_json::Value::Object(map) => {
+            for key in ["message", "detail", "reason"] {
+                if let Some(text) = map.get(key).and_then(|v| v.as_str()) {
+                    if !text.trim().is_empty() {
+                        return Some(text.to_string());
+                    }
+                }
+            }
+            for key in ["error", "detail", "reason"] {
+                if let Some(detail) = map.get(key).and_then(json_error_detail) {
+                    return Some(detail);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn error_detail_from_body(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let detail = match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(value) => {
+            let detail = value
+                .get("error")
+                .and_then(json_error_detail)
+                .or_else(|| json_error_detail(&value))?;
+            detail
+        }
+        Err(_) => trimmed.to_string(),
+    };
+    let detail = bounded_error_detail(&detail);
+    (!detail.is_empty()).then_some(detail)
+}
+
+fn sse_error_message(status: Option<u16>, error: &serde_json::Value) -> String {
+    let detail = json_error_detail(error).or_else(|| {
+        let compact = serde_json::to_string(error).unwrap_or_default();
+        (!compact.is_empty() && compact != "null").then_some(compact)
+    });
+    let detail = detail
+        .map(|detail| bounded_error_detail(&detail))
+        .filter(|detail| !detail.is_empty())
+        .unwrap_or_else(|| "provider error".to_string());
+    match status {
+        Some(status) => format!("HTTP {status}: {detail}"),
+        None => detail,
+    }
+}
+
 /// The user-facing text for a non-2xx response: the
 /// provider's own error message when the body carries
 /// one, behind the status code. Never includes request
 /// material.
 pub(super) fn http_error_message(status: u16, body: &str) -> String {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
-        if let Some(msg) = v.pointer("/error/message").and_then(|m| m.as_str()) {
-            return format!("HTTP {status}: {msg}");
-        }
+    if let Some(detail) = error_detail_from_body(body) {
+        return format!("HTTP {status}: {detail}");
     }
     let hint = match status {
         401 => " — the API key was rejected; check the environment variable",

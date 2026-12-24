@@ -57,6 +57,15 @@ pub(crate) fn run_one_shot(
     mut fresh: impl FnMut(Option<&ExecScope>) -> Result<(), &'static str>,
     output: impl Write,
 ) -> i32 {
+    let announce = format!(
+        "gev: asking {} ({})…\n",
+        ask.config.provider_name, ask.config.model
+    );
+    if let Some(sink) = &sink {
+        sink.submit(&announce);
+    } else {
+        eprint!("{announce}");
+    }
     let _hook = diagnostics::Diagnostics::panic_hook(sink.as_ref());
     let guard = interrupt::Interrupt::install();
     let unset = AtomicBool::new(false);
@@ -66,9 +75,6 @@ pub(crate) fn run_one_shot(
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let reason = match scope {
         Ok(scope) => {
-            if let Some(sink) = &sink {
-                sink.submit("gev: asking the configured provider…\n");
-            }
             match EmbeddedOwner::run_one(ask, scope, interrupt, sink, fresh) {
                 Ok(completion) => return completion.deliver(output, interrupt),
                 Err((sink, reason)) => {

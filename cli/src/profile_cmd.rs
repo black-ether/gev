@@ -36,11 +36,15 @@ USAGE:
     gev profile use <name> editor gev-editor opens under this profile
 
 A profile sets provider/model selection, the user system prompt, the
-context policy and the [capabilities] section (need = true/false, the
-NEED retrieval protocol; omitted means enabled) for the frontends
-assigned to it. Provider definitions and credentials are shared and
-stay under `gev model`. The built-in 'default' profile is gev's
-historical behavior and has no file.
+context policy and the [capabilities] section for the frontends
+assigned to it: need = true/false controls the NEED retrieval protocol
+(omitted means enabled), and shell = true/false enables autonomous
+SHELL execution (omitted/default false). For a one-invocation shell
+override without editing a profile, use `gev -a \"task\"` (or --agent)
+on an ordinary embedded ask; it inherits the effective provider, model,
+credentials, NEED setting and other configuration. Provider definitions
+and credentials are shared and stay under `gev model`. The built-in
+'default' profile is gev's historical behavior and has no file.
 ";
 
 /// The route entry: resolve the configuration paths,
@@ -202,6 +206,10 @@ fn show_profile(
             "  capabilities.need: {}",
             if loaded.capabilities.need { "enabled" } else { "disabled" }
         );
+        println!(
+            "  capabilities.shell: {}",
+            if loaded.capabilities.shell { "enabled" } else { "disabled" }
+        );
     }
     // The effective resolution, when a configuration
     // exists to resolve against.
@@ -220,11 +228,12 @@ fn show_profile(
                     );
                 } else {
                     println!(
-                        "  effective: {} / {} (context policy {}, NEED {})",
+                        "  effective: {} / {} (context policy {}, NEED {}, SHELL {})",
                         cfg.provider_name,
                         if cfg.model.is_empty() { "(no model)" } else { &cfg.model },
                         cfg.context_policy.as_str(),
-                        if cfg.capabilities.need { "enabled" } else { "disabled" }
+                        if cfg.capabilities.need { "enabled" } else { "disabled" },
+                        if cfg.capabilities.shell { "enabled" } else { "disabled" }
                     );
                 }
             }
@@ -661,6 +670,13 @@ mod tests {
             );
             (code, prompt)
         }
+    }
+
+    #[test]
+    fn profile_help_documents_shell_capability_and_agent_override() {
+        assert!(PROFILE_HELP.contains("shell = true/false"), "{PROFILE_HELP}");
+        assert!(PROFILE_HELP.contains("gev -a \"task\""), "{PROFILE_HELP}");
+        assert!(PROFILE_HELP.contains("--agent"), "{PROFILE_HELP}");
     }
 
     #[test]

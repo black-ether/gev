@@ -106,6 +106,14 @@ pub(super) struct Selection {
     /// daemon, protocol v8) — never a resolved config.
     #[serde(default)]
     pub(super) profile: Option<String>,
+    /// The invocation-level `-a`/`--agent` override. It
+    /// applies only to ordinary embedded asks (the route
+    /// rejects daemon/command combinations) and enables
+    /// effective SHELL without changing any profile or
+    /// persisted state. Skipped on the daemon wire so the
+    /// protocol shape is unchanged.
+    #[serde(skip, default)]
+    pub(super) agent: bool,
 }
 
 impl Selection {
@@ -116,6 +124,7 @@ pub(super)     const NONE: Selection = Selection {
         provider: None,
         model: None,
         profile: None,
+        agent: false,
     };
 
     fn active(&self) -> bool {
@@ -157,39 +166,43 @@ pub(super) fn resolve_selection(
     .map_err(|e| e.to_string())?;
     let profile = gev_ai::profile::load_profile(profiles_dir, &profile_name)
         .map_err(|e| e.to_string())?;
-    if !profile.is_default() {
+    let mut cfg = if !profile.is_default() {
         let base = gev_ai::profile::resolve_profile_config(providers, slice, &profile)?;
-        return gev_ai::profile::apply_profile_overrides(
+        gev_ai::profile::apply_profile_overrides(
             providers,
             slice,
             &profile,
             &base,
             sel.provider.as_deref(),
             sel.model.as_deref(),
-        );
-    }
-    let Some(name) = &sel.provider else {
+        )?
+    } else if let Some(name) = &sel.provider {
+        let merged = providers.merged_with_state(slice);
+        let known = merged.provider_named(name).is_some()
+            || merged
+                .selection_blocks
+                .iter()
+                .any(|b| &b.provider_name == name)
+            || merged.auth_rejections.iter().any(|r| &r.name == name);
+        if !known {
+            return Err(format!(
+                "no provider named '{name}' is configured — see `gev model \
+                 list`. Nothing was sent."
+            ));
+        }
+        let model_override = sel.model.as_deref().or_else(|| slice.model_for(name));
+        merged.resolve(Some(name), model_override)
+    } else {
         let mut cfg = providers.resolve_for_use(slice);
         if let Some(model) = &sel.model {
             cfg.model = model.clone();
         }
-        return Ok(cfg);
+        cfg
     };
-    let merged = providers.merged_with_state(slice);
-    let known = merged.provider_named(name).is_some()
-        || merged
-            .selection_blocks
-            .iter()
-            .any(|b| &b.provider_name == name)
-        || merged.auth_rejections.iter().any(|r| &r.name == name);
-    if !known {
-        return Err(format!(
-            "no provider named '{name}' is configured — see `gev model \
-             list`. Nothing was sent."
-        ));
+    if sel.agent {
+        cfg.capabilities.shell = true;
     }
-    let model_override = sel.model.as_deref().or_else(|| slice.model_for(name));
-    Ok(merged.resolve(Some(name), model_override))
+    Ok(cfg)
 }
 
 pub(super) fn prepare(

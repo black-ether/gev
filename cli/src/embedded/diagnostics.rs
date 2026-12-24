@@ -7,7 +7,7 @@ use std::sync::{Arc, mpsc::{self, Receiver, SyncSender}};
 use std::time::{Duration, Instant};
 
 use gev_ai::exec::RetirementSummary;
-use gev_ai::session::{AnswerDisposition, Outcome, Session};
+use gev_ai::session::{Outcome, Session};
 
 pub(crate) const MAX_BYTES: usize = 4096;
 const FLUSH: Duration = Duration::from_millis(100);
@@ -98,21 +98,12 @@ impl Diagnostics {
                     let reason = session.diagnostic_field(reason, 512);
                     self.submit(&format!("gev: shell execution {} refused: {}\n", execution_id.0, reason.text));
                 }
-                Outcome::AnswerCompleted { disposition: AnswerDisposition::DiscardedShell, .. } => {
-                    if let Some(info) = session.live_dispatch() {
-                        let cwd = if info.cwd.withheld { "[withheld]" } else { &info.cwd.text };
-                        self.submit(&format!(
-                            "gev: shell execution {} dispatch {} prepared ({:?}, cwd {})\n",
-                            info.execution_id.0, info.dispatch_id.0, info.dialect, cwd
-                        ));
-                    }
-                }
                 Outcome::ExecutionCompleted { execution_id, .. } => {
                     if let Some(result) = session.retirement_summary().filter(|r| r.execution_id == *execution_id) {
                         self.shell_result(&result);
                     }
                 }
-                Outcome::Notice(_) => self.submit("gev: the provider request or turn reported a problem\n"),
+                Outcome::Notice(text) => self.submit(&format!("gev: {text}\n")),
                 Outcome::Disconnected => self.submit("gev: the provider request ended unexpectedly\n"),
                 _ => {}
             }
@@ -120,16 +111,28 @@ impl Diagnostics {
     }
 
     pub(crate) fn shell_result(&self, result: &RetirementSummary) {
-        let status = match (result.exit_code, result.signal) {
-            (Some(code), _) => format!(", exit {code}"),
-            (_, Some(signal)) => format!(", signal {signal}"),
-            _ => String::new(),
+        // Routine dispatch and completion details live in the session
+        // recording. Terminal output carries only a failure or incomplete
+        // cleanup; a clean zero-exit execution is silent here.
+        if result.outcome == "exited"
+            && result.exit_code == Some(0)
+            && result.cleanup == "complete"
+        {
+            return;
+        }
+        let mut status = match (result.outcome, result.exit_code, result.signal) {
+            ("exited", Some(code), _) => format!("exited with exit {code}"),
+            ("signalled", _, Some(signal)) => format!("signalled, signal {signal}"),
+            ("timed_out", _, _) => "timed out".to_string(),
+            ("cancelled", _, _) => "cancelled".to_string(),
+            ("spawn_failed", _, _) => "spawn failed".to_string(),
+            ("uncertain", _, _) => "execution outcome uncertain".to_string(),
+            (outcome, _, _) => outcome.replace('_', " "),
         };
-        self.submit(&format!(
-            "gev: shell execution {} dispatch {} {}{} ({} ms, capture {}, cleanup {})\n",
-            result.execution_id.0, result.dispatch_id.0, result.outcome, status,
-            result.duration.as_millis(), result.capture, result.cleanup
-        ));
+        if result.cleanup != "complete" {
+            status.push_str(&format!(", cleanup {}", result.cleanup.replace('_', " ")));
+        }
+        self.submit(&format!("gev: shell execution {status}\n"));
     }
 
     pub(crate) fn begin_close(self, summary: Option<String>) -> Option<DiagnosticReceipt> {

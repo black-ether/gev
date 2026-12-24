@@ -622,16 +622,36 @@ impl Output {
     }
 
     pub(crate) fn finish(self) -> Result<String, i32> {
+        self.finish_inner(false)
+    }
+
+    /// Command generation keeps its named empty-generation failure:
+    /// a response with no content is not a command, so it reports the
+    /// established `no command` diagnostic rather than a generic answer
+    /// failure.
+    pub(crate) fn finish_command(self) -> Result<String, i32> {
+        self.finish_inner(true)
+    }
+
+    fn finish_inner(self, command: bool) -> Result<String, i32> {
         if self.failed {
             return Err(1);
         }
         if let Some(answer) = self.sink.committed() {
             return Ok(answer.to_string());
         }
-        for notice in self.sink.notices() {
+        let notices = self.sink.notices();
+        if command
+            && notices.len() == 1
+            && notices[0] == "the model returned an empty answer"
+        {
+            eprintln!("gev: the model returned no command");
+            return Err(1);
+        }
+        for notice in notices {
             eprintln!("gev: {notice}");
         }
-        if self.sink.notices().is_empty() {
+        if notices.is_empty() {
             eprintln!("gev: the turn ended without an answer");
         }
         Err(1)

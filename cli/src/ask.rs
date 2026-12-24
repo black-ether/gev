@@ -268,6 +268,7 @@ pub(super) fn run_turn(
     }
     match stale {
         Some(code) => Err(code),
+        None if kind == gev_ai::context::HostPromptKind::CliCommand => output.finish_command(),
         None => output.finish(),
     }
 }

@@ -1394,6 +1394,14 @@ impl Session {
         self.turn_capabilities.map(|c| c.need).unwrap_or(true)
     }
 
+    /// Render one actionable error notice through the shared
+    /// diagnostic projection: redact registered secrets, escape
+    /// controls and bound the text before any host can print it.
+    fn error_notice(&self, detail: &str) -> String {
+        const LIMIT: usize = 1024;
+        format!("error — {}", self.diagnostic_field(detail, LIMIT).text)
+    }
+
     /// The active turn's shell capability, from its snapshot
     /// (SE1): disabled when no turn snapshot stands. The CLI
     /// command-generation host prompt (`gev -c`) stays
@@ -1879,10 +1887,7 @@ impl Session {
             Ok(()) => PollEnd::Redispatched,
             Err(r) => {
                 self.log_turn_error = true;
-                outcomes.push(Outcome::Notice(format!(
-                    "error — {}",
-                    mid_turn_refusal_text(r)
-                )));
+                outcomes.push(Outcome::Notice(self.error_notice(&mid_turn_refusal_text(r))));
                 PollEnd::Finished
             }
         }
@@ -2518,10 +2523,7 @@ impl Session {
         };
         if let Err(r) = self.dispatch(source) {
             self.log_turn_error = true;
-            outcomes.push(Outcome::Notice(format!(
-                "error — {}",
-                mid_turn_refusal_text(r)
-            )));
+            outcomes.push(Outcome::Notice(self.error_notice(&mid_turn_refusal_text(r))));
             self.cancel = None;
             self.turn_capabilities = None;
             self.finish_turn_log();
@@ -2603,7 +2605,7 @@ impl Session {
                 Ok(AiEvent::Error(msg)) => {
                     self.end_request(RequestEndKind::Error, None);
                     self.log_turn_error = true;
-                    outcomes.push(Outcome::Notice(format!("error — {msg}")));
+                    outcomes.push(Outcome::Notice(self.error_notice(&msg)));
                     end = PollEnd::Finished;
                     break;
                 }
@@ -2688,7 +2690,8 @@ impl Session {
     ) -> PollEnd {
         let text = std::mem::take(&mut self.cur_answer);
         self.cur_reasoning.clear();
-        if text.is_empty() {
+        if text.trim().is_empty() {
+            self.log_turn_error = true;
             outcomes.push(Outcome::AnswerCompleted {
                 usage,
                 disposition: AnswerDisposition::Empty,
@@ -2744,10 +2747,7 @@ impl Session {
                     Ok(()) => PollEnd::Redispatched,
                     Err(r) => {
                         self.log_turn_error = true;
-                        outcomes.push(Outcome::Notice(format!(
-                            "error — {}",
-                            mid_turn_refusal_text(r)
-                        )));
+                        outcomes.push(Outcome::Notice(self.error_notice(&mid_turn_refusal_text(r))));
                         PollEnd::Finished
                     }
                 };
@@ -2813,10 +2813,7 @@ impl Session {
             Ok(()) => PollEnd::Redispatched,
             Err(r) => {
                 self.log_turn_error = true;
-                outcomes.push(Outcome::Notice(format!(
-                    "error — {}",
-                    mid_turn_refusal_text(r)
-                )));
+                outcomes.push(Outcome::Notice(self.error_notice(&mid_turn_refusal_text(r))));
                 PollEnd::Finished
             }
         }
@@ -2936,6 +2933,83 @@ mod sink_tests {
         assert_eq!(sink.notices(), ["first", "second"]);
         assert_eq!(sink.committed(), None);
         assert_eq!(sink.pending(), "");
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    struct Empty;
+    impl HostDocument for Empty {
+        fn source_lines(&self) -> &[String] {
+            &[]
+        }
+        fn section_entries(&self) -> Vec<crate::retrieval::SectionEntry> {
+            vec![]
+        }
+        fn find_match_lines(&self, _: &str) -> Vec<usize> {
+            vec![]
+        }
+    }
+
+    #[test]
+    fn provider_error_notices_are_redacted_bounded_and_actionable() {
+        let mut session = Session::new();
+        session.add_secret(Some("canary-secret"));
+        let (tx, rx) = mpsc::channel();
+        tx.send(AiEvent::Error(format!(
+            "HTTP 400: bad key canary-secret {}",
+            "x".repeat(4000)
+        )))
+        .unwrap();
+        drop(tx);
+        session.install_request(rx, Arc::new(AtomicBool::new(false)));
+        let outcomes = session.poll(&Empty);
+        let notice = outcomes
+            .iter()
+            .find_map(|outcome| match outcome {
+                Outcome::Notice(text) => Some(text),
+                _ => None,
+            })
+            .expect("a provider error notice is emitted");
+        assert!(notice.contains("HTTP 400"), "{notice}");
+        assert!(notice.contains("bad key"), "{notice}");
+        assert!(notice.contains("[redacted]"), "{notice}");
+        assert!(!notice.contains("canary-secret"), "{notice}");
+        assert!(notice.chars().count() <= 1040, "bounded: {}", notice.len());
+        assert!(!notice.contains('\n') && !notice.contains('\u{1b}'), "{notice}");
+    }
+
+    #[test]
+    fn whitespace_only_answer_is_an_empty_failure_not_a_final() {
+        let mut session = Session::new();
+        let (tx, rx) = mpsc::channel();
+        tx.send(AiEvent::Token(" \n\t ".to_string())).unwrap();
+        tx.send(AiEvent::Done { usage: None }).unwrap();
+        drop(tx);
+        session.install_request(rx, Arc::new(AtomicBool::new(false)));
+        let outcomes = session.poll(&Empty);
+        assert!(outcomes.iter().any(|outcome| matches!(
+            outcome,
+            Outcome::AnswerCompleted {
+                disposition: AnswerDisposition::Empty,
+                ..
+            }
+        )));
+        assert!(!outcomes.iter().any(|outcome| matches!(
+            outcome,
+            Outcome::AnswerCompleted {
+                disposition: AnswerDisposition::Final,
+                ..
+            }
+        )));
+        assert!(outcomes.iter().any(|outcome| matches!(
+            outcome,
+            Outcome::Notice(text) if text.contains("empty answer")
+        )));
     }
 }
 

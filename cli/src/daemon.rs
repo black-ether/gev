@@ -1857,6 +1857,7 @@ fn request_from_turn(
             provider: selection.provider.clone(),
             model: selection.model.clone(),
             profile: selection.profile.clone(),
+            agent: false,
         },
         system_prompt: system_prompt.to_string(),
         question: turn.question.clone(),
