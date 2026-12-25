@@ -1,8 +1,8 @@
-Agent: Codex (implementation), Pi (verification and closeout)
+Agent: Codex (implementation), Pi (verification, closeout and post-acceptance closeout), Ether (independent acceptance)
 Start time: 2026-12-25 09:52:15 +0800
-End time: 2026-12-25 10:55:35 +0800
+End time: 2026-12-25 12:11:14 +0800
 
-- Outcome: done
+- Outcome: done — independently accepted by Ether at `783742d` (closeout `e715b1d`); acceptance closeout completed test-only (F1) with no production changes.
 
 ## Requirements checklist
 
@@ -23,6 +23,13 @@ End time: 2026-12-25 10:55:35 +0800
 - [x] Complete this existing task record, commit and push the verified implementation
 - [x] Submit for independent evaluation
 - [x] Do not start Step 4 or modify other project documentation
+- [x] Complete the post-acceptance closeout at `783742d` / `e715b1d`
+- [x] Correct the scheduling-racy F1 cancellation regression test to assert lifecycle guarantees rather than worker scheduling order
+- [x] Verify the corrected test through repeated isolated and parallel runs
+- [x] Preserve accepted production behavior; no Step 4, context-management or unrelated documentation changes
+- [x] Record H1, recording edge-path risks and gevh recording compatibility as Step 5 verification obligations
+- [x] Record the 8 MiB request-bound behavior as superseded by the upcoming context management milestone
+- [x] Commit and push the acceptance closeout
 
 ## What changed
 
@@ -36,13 +43,19 @@ End time: 2026-12-25 10:55:35 +0800
   - Restored the non-NEED editor regressions lost in Step 2 as `tui/src/app/tests/ai_stream.rs` (8 cases: full-policy byte pin, partial-answer cancel, pre-token cancel, thinking-only cancel, cancel-claim logging, error history rule, worker disconnect, disconnect entry-index reset) and added 2 editor tool-free cases.
   - Added Step 3 verification coverage in `ai/tests/se1_shell.rs`: hard 8 MiB context failure (initial refusal and post-drain block/reset), cleanup-blocked sibling in one native batch, replay rejection on model/endpoint change plus reset, embedded recorder claim retirement across 26 requests and 24 executions, request/response sidecar scrubbing with invocation-ID linkage for provider IDs and arguments in both sync and embedded recorders, and late terminal execution rows/amendments after cancellation. Extended the terminal retention test for the intentional removal of marker escaping (test-only change in `ai/src/exec/terminal.rs`).
   - Added daemon tool-free coverage and explicit IPC mixed-version refusal tests for v9 and v11 in both directions in `cli/tests/cli_pipes.rs`.
+- Acceptance closeout (test and record only; accepted production behavior unchanged):
+  - Ether's independent E1 evaluation accepted NT1 Step 3 at implementation `783742d` and closeout `e715b1d` (no blocker/high/medium production findings; Low F1 test flake and H1 strictness note plus recording/gevh risks).
+  - Commit `96dc5bd` corrects F1 in `ai/tests/se1_shell.rs`: `native_cancellation_discards_the_batch_and_records_unstarted_siblings` no longer requires `execution_start` to follow `turn_end`. It asserts the actual guarantees: one cancelled execution and end record linked to invocation 0, start before end, a cancelled terminal outcome, `execution_end` follows the closed turn via `late_execution_end`, and `late_execution_start` appears if and only if the start row itself landed after `turn_end`. Both valid worker-scheduling interleavings pass.
+  - Updated `docs/NT1-NATIVE-SHELL-IMPLEMENTATION-PLAN-CODEX.md` Step 5 to carry H1, H2 recording edge-path risks and H3 gevh compatibility forward as verification obligations.
+  - The accepted 8 MiB request-bound behavior is recorded here as superseded for its long-term limit/threshold/reset policy by the upcoming context management milestone; acceptance at `783742d` was scoped to fail-safe behavior only, and this closeout changes neither production nor that bound.
 
 ## How
 
 - 8 MiB request bound review: `MAX_REQUEST_BYTES = 8 * 1024 * 1024` in `ai/src/session/native.rs` is newly introduced by `c374986`, not inherited from `69af82e` (the prior code had only the soft token input warning and the now-removed cumulative attempt/observation caps). Its purpose is to bound outbound provider context independently of tool counts and the input warning, fulfilling the NT0/plan requirement to protect outbound context independently of observation totals and fail explicitly if context cannot fit; it aligns with `docs/ENGINEERING.md` "A hard request-size bound protects provider context across complete exchanges." It is not a cumulative execution cap and therefore does not conflict with the accepted no-cumulative-cap policy.
 - Behavior when history exceeds the bound: `build_outbound` serializes the complete request (system + history + staged tail) and returns `Refusal::ContextTooLarge` above 8 MiB. An initial send refuses before dispatch/history mutation (the soft-cap gate may first return `CapWarning` for oversized input). After a drained native batch, `commit_native_batch` sets `replay_blocked`, records `native_batch` status `context_limit`, emits the explicit `native tool exchange exceeds the request context bound` notice, discards the staged assistant/tool exchange rather than committing it, and ends the turn as an error; subsequent sends require `reset` (the retained oversized history can trigger the input warning once more before `ReplayRequiresReset`). `reset` clears history and the replay block. No change was made to this bound.
 - No textual-fallback/dual-protocol or cumulative-cap production path was introduced. Direct source inspection confirmed no production references to retired marker parsing, `ParsedShellRequest`, `MAX_SHELL_ATTEMPTS`, `MAX_SHELL_OBSERVATION_BYTES`, `must_answer`, `cap_stopped`, or synthetic user feedback; `SOFT_CAP_TOKENS` remains the accepted input warning and per-process command/timeout bounds remain.
-- Verification ran against implementation `c374986` plus test/correction commit `783742d`; this closing commit changes the task record only. No Step 4 work, overflow storage, parallel execution, Anthropic support, CLI progress visualization, or other project documentation was changed.
+- Verification ran against implementation `c374986` plus test/correction commit `783742d`; the verification closing commit `e715b1d` changed the task record only. The post-acceptance closeout changes only the F1 test (`96dc5bd`) and this record/Step 5 plan obligations; accepted production behavior is unchanged. No Step 4 work, overflow storage, parallel execution, Anthropic support, CLI progress visualization, or unrelated project documentation was changed.
+- Accepted 8 MiB scope and supersession: `e715b1d`/E1 acceptance judged only fail-safe behavior (no history corruption, duplicate execution or lifecycle compromise). The longer-term limit/threshold/reset policy is superseded by the upcoming context management milestone; no bound change was made here.
 
 ## Verification
 
@@ -60,13 +73,24 @@ Per-target results on Debian WSL Unix (ext4 native worktree) at `783742d`:
 
 - Focused affected coverage explicitly re-run and passing on both hosts where applicable: `ai_native_wire`, `se1_shell`, `ai_session`, `ai_stored`, `ai_client`, `ai_host_proof`, `cli_ask`, `cli_command`, `cli_pipes`, `se3_embedded`, editor `ai_stream`/context/proposal suites. `git diff --check` passed before the closing commit.
 
+Post-acceptance F1 verification at `96dc5bd` (Windows):
+
+- Isolated repeated exact-test runs: `cargo test --manifest-path ai/Cargo.toml --test se1_shell native_cancellation_discards_the_batch_and_records_unstarted_siblings -- --exact --quiet` passed **30/30** fresh-process runs.
+- Parallel-target repeated runs: `cargo test --manifest-path ai/Cargo.toml --test se1_shell --quiet` passed **3/3** runs, **60/60 tests** each.
+- `git diff --check` passed. No production file changed in `96dc5bd`.
+
 ## Left over
 
-- No Step 3-scope defects or unverified Step 3 requirements remain. Step 4 (private overflow storage) and Step 5 (real-provider/platform release verification and gevh linkage) remain out of scope and were not started.
+- No unresolved Step 3-scope defect remains after the F1 test-only correction. Independent acceptance is recorded at `783742d` / `e715b1d`; F1 correction is `96dc5bd`. Step 4 (private overflow storage) and Step 5 (real-provider/platform release verification and gevh linkage) remain out of scope and were not started.
+- Step 5 verification obligations carried forward from the accepted E1 evaluation (also recorded in the Step 5 plan bullet):
+  - **H1 — tool-free shape strictness:** Verify per-endpoint tool-free stream behavior for malformed/non-canonical tool-call shapes (non-SSE JSON `message.tool_calls`, top-level `tool_calls`, non-array choices, malformed SSE frames). Keep any added behavior as fixture-verified endpoint rules; Step 3 production was not reopened.
+  - **H2 — recording edge paths:** Verify record completeness on failure paths: Session drop mid-batch can leave orphan `native_invocation` rows; key-resolution failure at batch commit records `native_batch` committed and extends history without a follow-up `request_start.consumes`; invalid-batch and host-cancel paths can omit native rows. No execution is lost or duplicated, and append-only orphan rows are inherent to the accepted SE3-D model.
+  - **H3 — gevh recording compatibility:** Coordinate gevh's legacy/native reader fixtures, including a legacy-log fixture for the changed `consumes` shape, preservation of historical `need`/`retrieval` readability, and native-link projection or consistent gap reporting.
+- 8 MiB request-bound policy supersession: Accepted behavior (initial pre-dispatch refusal; post-drain context-limit block/reset; fail-safe only) is historical for Step 3. Its long-term limit/threshold/reset policy is superseded by the upcoming context management milestone; this closeout made no production change.
 - Pre-existing/environmental verification limitations: Windows console-probe OS error 206 and the non-interactive interrupt fixture; WSL `tui` 9 repository tests blocked by the HOME-relative git wrapper; WSL `cli_delegate` parallel fork/binary-copy ETXTBSY flake in untouched extension fixtures.
 - `cli/src/daemon.rs` module comments still contain historical `{"version": 9, ...}` examples; not changed because the assignment prohibits modifying other project documentation without explicit permission.
-- Pre-existing owner working-tree edits to `AGENTS.md` and `docs/Flowork.md` were present during closeout and left untouched/uncommitted; the task record is the only closing commit change.
-- Final working tree after the closing commit: clean except those pre-existing owner edits to `AGENTS.md` and `docs/Flowork.md`.
+- Pre-existing owner working-tree edits to `AGENTS.md` and `docs/Flowork.md` were present during the verification closeout and left untouched/uncommitted there; they were subsequently committed separately as `1e83c74` and are included in the acceptance-closeout push without modification.
+- Final working tree after the acceptance-closeout commit: clean except the pre-existing untracked research report `docs/Pi-style context compaction and overflow recovery for Gev.md`, left untouched/uncommitted.
 
 ## Original prompt
 
