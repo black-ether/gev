@@ -48,6 +48,10 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The embedded writer's process-wide BUSY permit allows one file-backed
+/// logger at a time; serialize tests that bootstrap one.
+static EMBEDDED_BOOTSTRAP_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 struct Stub {
     base_url: String,
     bodies: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -434,10 +438,25 @@ fn native_cancellation_discards_the_batch_and_records_unstarted_siblings() {
     assert_eq!(mock.calls(), 0);
     assert_eq!(lock_unpoisoned(&stub.bodies).len(), 1);
     let events = events(&logger);
+    let invocations = events_of(&events, "native_invocation");
     let results = events_of(&events, "native_result");
+    assert_eq!(invocations.len(), 2);
     assert_eq!(results[0]["status"], "cancelled");
     assert_eq!(results[1]["status"], "skipped");
     assert_eq!(events_of(&events, "native_batch")[0]["status"], "cancelled");
+    let starts = events_of(&events, "execution_start");
+    let ends = events_of(&events, "execution_end");
+    assert_eq!(starts.len(), 1);
+    assert_eq!(ends.len(), 1);
+    assert_eq!(starts[0]["invocation_id"], invocations[0]["invocation_id"]);
+    assert_eq!(ends[0]["invocation_id"], invocations[0]["invocation_id"]);
+    let pos = |kind: &str| events.iter().position(|event| event["kind"] == kind).unwrap();
+    assert!(pos("turn_end") < pos("execution_start"), "late execution rows follow the closed turn");
+    assert!(pos("execution_start") < pos("execution_end"));
+    let amends: Vec<_> = events_of(&events, "turn_amend");
+    assert_eq!(amends.len(), 2);
+    assert_eq!(amends[0]["reason"], "late_execution_start");
+    assert_eq!(amends[1]["reason"], "late_execution_end");
 }
 
 fn drive_until(
@@ -4449,6 +4468,7 @@ mod d2_replay;
 
 #[test]
 fn d2_mixed_turn_links_only_the_inserted_message() {
+    let _bootstrap_lock = lock_unpoisoned(&EMBEDDED_BOOTSTRAP_TEST_LOCK);
     use gev_ai::ailog::{bootstrap_embedded_logger, RecordingStatus};
     let tmp = TempDir::new("mixed");
     let proposal = shell_json("echo same", None, None);
@@ -4563,5 +4583,387 @@ fn d2_mixed_turn_links_only_the_inserted_message() {
             row["observation"],
             body["messages"].as_array().unwrap().last().unwrap()["content"]
         );
+    }
+}
+
+// ---- Step 3 verification additions ----
+
+#[test]
+fn native_hard_context_bound_refuses_and_blocks_replay_after_drained_batch() {
+    let tmp = TempDir::new("native-context");
+    let stub = start_stub(vec![
+        reply_shell(&shell_json("echo big", None, None)),
+        reply_one("after reset"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, true);
+    let mock = Arc::new(MockExecutor::new());
+    mock.script_result_with(
+        ExecOutcome::Exited(0),
+        big_excerpt(),
+        CleanupStatus::Complete,
+        0,
+    );
+
+    // An initial request already over the hard bound refuses before dispatch.
+    let mut over = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(mock.clone()));
+    let huge = "q".repeat(8 * 1024 * 1024 + 1);
+    assert!(matches!(send(&mut over, &cfg, &huge), SendOutcome::CapWarning { .. }));
+    assert_eq!(send(&mut over, &cfg, &huge), SendOutcome::Refused(Refusal::ContextTooLarge));
+    assert!(lock_unpoisoned(&stub.bodies).is_empty());
+
+    // A request that fits initially can push over the bound once the complete
+    // native exchange (assistant calls + tool results) joins the follow-up.
+    let question = "q".repeat(8 * 1024 * 1024 - 20 * 1024);
+    let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(mock.clone()));
+    assert!(matches!(send(&mut session, &cfg, &question), SendOutcome::CapWarning { .. }));
+    assert_eq!(send(&mut session, &cfg, &question), SendOutcome::Dispatched);
+    wait_dispatch(&mut session);
+    let outcomes = wait_turn_end(&mut session);
+    assert!(
+        outcomes.iter().any(|outcome| matches!(outcome,
+            Outcome::Notice(text) if text.contains("exceeds the request context bound")
+        )),
+        "{outcomes:?}"
+    );
+    assert_eq!(mock.calls(), 1);
+    let requests = lock_unpoisoned(&stub.bodies);
+    assert_eq!(requests.len(), 1, "no follow-up over the bound was dispatched");
+    assert!(requests[0].len() <= 8 * 1024 * 1024);
+    assert_eq!(session.history().len(), 1);
+    assert_eq!(session.history()[0].content(), question);
+    drop(requests);
+
+    // The retained oversized history warns once more before the replay block.
+    assert!(matches!(send(&mut session, &cfg, "small again"), SendOutcome::CapWarning { .. }));
+    assert_eq!(
+        send(&mut session, &cfg, "small again"),
+        SendOutcome::Refused(Refusal::ReplayRequiresReset)
+    );
+    session.reset();
+    assert_eq!(send(&mut session, &cfg, "after reset"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    assert!(outcomes.iter().any(|outcome| matches!(outcome,
+        Outcome::AnswerCompleted { disposition: AnswerDisposition::Final, .. }
+    )));
+    assert_eq!(lock_unpoisoned(&stub.bodies).len(), 2);
+    assert_eq!(mock.calls(), 1);
+}
+
+#[test]
+fn native_cleanup_blocked_sibling_refuses_without_replacing_custody() {
+    use gev_ai::exec::CustodyPhase;
+    let tmp = TempDir::new("native-cleanup-sibling");
+    let stub = start_stub(vec![
+        tool_reply(
+            &[
+                native_call(0, "first", r#"{"command":"echo first"}"#),
+                native_call(1, "second", r#"{"command":"echo second"}"#),
+            ],
+            "",
+            (10, 2),
+        ),
+        reply_one("done"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, true);
+    let mock = Arc::new(MockExecutor::new());
+    mock.mint_custody_in_phase(CustodyPhase::Unresolved);
+    let logger = make_logger(&tmp);
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        Some(logger.clone()),
+        Some(mock.clone()),
+    );
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let (_, _, view) = wait_dispatch(&mut session);
+    let outcomes = wait_turn_end(&mut session);
+    assert_eq!(mock.calls(), 1, "the cleanup-blocked sibling never runs");
+    assert!(outcomes.iter().any(|outcome| matches!(outcome,
+        Outcome::ExecutionCompleted { .. }
+    )));
+    assert!(outcomes.iter().any(|outcome| matches!(outcome,
+        Outcome::ExecutionRefused { reason, .. } if reason.contains("still active")
+    )));
+    assert_eq!(session.custody_status().unwrap().dispatch_id, view.dispatch_id);
+    assert_eq!(
+        send(&mut session, &cfg, "again"),
+        SendOutcome::Refused(Refusal::ExecutionActive)
+    );
+
+    let requests = lock_unpoisoned(&stub.bodies);
+    assert_eq!(requests.len(), 2);
+    let follow: serde_json::Value = serde_json::from_slice(&requests[1]).unwrap();
+    let messages = follow["messages"].as_array().unwrap();
+    assert_eq!(messages[2]["tool_calls"].as_array().unwrap().len(), 2);
+    assert_eq!(messages[3]["role"], "tool");
+    assert!(messages[3]["content"].as_str().unwrap().contains("cleanup failed"));
+    assert_eq!(messages[4]["role"], "tool");
+    assert!(messages[4]["content"].as_str().unwrap().contains("execution refused"));
+    assert!(messages[4]["content"].as_str().unwrap().contains("still active"));
+    drop(requests);
+
+    let rows = events(&logger);
+    let invocations = events_of(&rows, "native_invocation");
+    let results = events_of(&rows, "native_result");
+    assert_eq!(invocations.len(), 2);
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["status"], "failed");
+    assert_eq!(results[0]["error_kind"], "execution");
+    assert_eq!(results[1]["status"], "refused");
+    assert_eq!(results[1]["error_kind"], "custody");
+    assert_eq!(events_of(&rows, "execution_start").len(), 1);
+    assert_eq!(events_of(&rows, "execution_end").len(), 1);
+    let attempts = events_of(&rows, "execution_attempt");
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0]["invocation_id"], invocations[1]["invocation_id"]);
+    let follow_start = events_of(&rows, "request_start")[1];
+    for index in 0..2 {
+        assert_eq!(follow_start["consumes"][index]["invocation_id"], invocations[index]["invocation_id"]);
+        assert_eq!(follow_start["consumes"][index]["invocation_id"], results[index]["invocation_id"]);
+    }
+
+    mock.set_custody_phase(mock.last_custody_id().unwrap(), CustodyPhase::Reclaimed);
+    session.poll();
+    assert!(session.custody_status().is_none());
+}
+
+#[test]
+fn native_replay_route_change_refuses_until_reset() {
+    for change in ["model", "endpoint"] {
+        let tmp = TempDir::new(&format!("native-route-{change}"));
+        let stub = start_stub(vec![
+            reply_shell(&shell_json("echo once", None, None)),
+            reply_one("first final"),
+            reply_one("after reset"),
+        ]);
+        let cfg = config(&tmp, &stub.base_url, true);
+        let mock = Arc::new(MockExecutor::new());
+        mock.script_outcome(ExecOutcome::Exited(0));
+        let mut session = shell_session(
+            &cfg,
+            scope(&tmp, shell_file(&tmp)),
+            None,
+            Some(mock.clone()),
+        );
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        wait_dispatch(&mut session);
+        let outcomes = wait_turn_end(&mut session);
+        assert!(outcomes.iter().any(|outcome| matches!(outcome,
+            Outcome::AnswerCompleted { disposition: AnswerDisposition::Final, .. }
+        )));
+        let mut changed = cfg.clone();
+        if change == "model" {
+            changed.model = "other/model".to_string();
+        } else {
+            changed.base_url = format!("{}/other", stub.base_url);
+        }
+        session.set_config(changed.clone());
+        assert_eq!(
+            send(&mut session, &changed, "changed"),
+            SendOutcome::Refused(Refusal::ReplayRequiresReset)
+        );
+        assert_eq!(lock_unpoisoned(&stub.bodies).len(), 2);
+        session.reset();
+        session.set_config(cfg.clone());
+        assert_eq!(send(&mut session, &cfg, "after reset"), SendOutcome::Dispatched);
+        let outcomes = wait_turn_end(&mut session);
+        assert!(outcomes.iter().any(|outcome| matches!(outcome,
+            Outcome::AnswerCompleted { disposition: AnswerDisposition::Final, .. }
+        )));
+        assert_eq!(lock_unpoisoned(&stub.bodies).len(), 3);
+        assert_eq!(mock.calls(), 1);
+    }
+}
+
+#[test]
+fn native_embedded_recorder_retires_claims_past_fixed_capacity() {
+    let _bootstrap_lock = lock_unpoisoned(&EMBEDDED_BOOTSTRAP_TEST_LOCK);
+    use gev_ai::ailog::{bootstrap_embedded_logger, RecordingStatus};
+    let tmp = TempDir::new("native-retire");
+    let request = shell_json("echo hi", None, None);
+    let mut script: Vec<_> = (0..25)
+        .map(|index| {
+            if index == 0 {
+                reply_shell("bad arguments")
+            } else {
+                reply_shell(&request)
+            }
+        })
+        .collect();
+    script.push(reply_one("done"));
+    let stub = start_stub(script);
+    let cfg = config(&tmp, &stub.base_url, true);
+    let mock = Arc::new(MockExecutor::new());
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        None,
+        Some(mock.clone()),
+    );
+    #[cfg(windows)]
+    let base = tmp.0.join("logs");
+    #[cfg(unix)]
+    let base = tmp.0.canonicalize().unwrap().join("logs");
+    let (logger, close) = bootstrap_embedded_logger(&base, session.id(), || {
+        Some((vec![], serde_json::json!({"capabilities":{"shell":true}})))
+    })
+    .unwrap();
+    session.attach_logger(logger.clone()).unwrap();
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    assert_eq!(mock.calls(), 24);
+    assert!(outcomes.iter().any(|outcome| matches!(outcome,
+        Outcome::AnswerCompleted { disposition: AnswerDisposition::Final, .. }
+    )));
+    assert_eq!(
+        close.close(Instant::now() + Duration::from_secs(2)),
+        RecordingStatus::Complete
+    );
+    let rows = events(&logger);
+    assert_eq!(events_of(&rows, "request_start").len(), 26);
+    assert_eq!(events_of(&rows, "request_end").len(), 26);
+    assert_eq!(events_of(&rows, "execution_attempt").len(), 1);
+    assert_eq!(events_of(&rows, "execution_start").len(), 24);
+    assert_eq!(events_of(&rows, "execution_end").len(), 24);
+    assert_eq!(events_of(&rows, "native_invocation").len(), 25);
+    assert_eq!(events_of(&rows, "native_result").len(), 25);
+    assert_eq!(events_of(&rows, "native_batch").len(), 25);
+    assert!(rows.iter().all(|row| row["recording_incomplete"] != true));
+    let turn_end = events_of(&rows, "turn_end")[0];
+    assert_eq!(turn_end["shell_attempts"], 25);
+    assert_eq!(turn_end["shell_executions"], 24);
+    assert_eq!(rows.last().unwrap()["kind"], "session_end");
+    assert_eq!(rows.last().unwrap()["requests"], 26);
+    assert_eq!(rows.last().unwrap()["log_errors"], 0);
+}
+
+#[test]
+fn native_recordings_scrub_provider_ids_and_arguments_while_linking_invocations() {
+    let _bootstrap_lock = lock_unpoisoned(&EMBEDDED_BOOTSTRAP_TEST_LOCK);
+    use gev_ai::ailog::{bootstrap_embedded_logger, RecordingStatus};
+    for mode in ["sync", "embedded"] {
+        let tmp = TempDir::new(&format!("native-sidecar-{mode}"));
+        let secret = "SECRET_PROVIDER_AND_ARGS";
+        let id1 = format!("call_{secret}_one");
+        let id2 = format!("call_{secret}_two");
+        let args1 = format!(r#"{{"command":"echo {secret}"}}"#);
+        let args2 = format!(r#"{{"command":"{secret}""#);
+        let stub = start_stub(vec![
+            tool_reply(
+                &[
+                    native_call(0, &id1, &args1),
+                    native_call(1, &id2, &args2),
+                ],
+                "",
+                (10, 2),
+            ),
+            reply_one("done"),
+        ]);
+        let cfg = config(&tmp, &stub.base_url, true);
+        let mock = Arc::new(MockExecutor::new());
+        mock.script_outcome(ExecOutcome::Exited(0));
+        let logger = if mode == "sync" {
+            Some(make_logger(&tmp))
+        } else {
+            None
+        };
+        let mut session = shell_session(
+            &cfg,
+            scope(&tmp, shell_file(&tmp)),
+            logger.clone(),
+            Some(mock),
+        );
+        let close = if mode == "embedded" {
+            #[cfg(windows)]
+            let base = tmp.0.join("logs");
+            #[cfg(unix)]
+            let base = tmp.0.canonicalize().unwrap().join("logs");
+            let (embedded, close) = bootstrap_embedded_logger(&base, session.id(), || {
+                Some((vec![], serde_json::json!({"capabilities":{"shell":true}})))
+            })
+            .unwrap();
+            session.attach_logger(embedded.clone()).unwrap();
+            Some((embedded, close))
+        } else {
+            None
+        };
+        session.add_secret(Some(secret));
+        let logger = match &close {
+            Some((embedded, _)) => embedded.clone(),
+            None => logger.unwrap(),
+        };
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let outcomes = wait_turn_end(&mut session);
+        assert!(outcomes.iter().any(|outcome| matches!(outcome,
+            Outcome::AnswerCompleted { disposition: AnswerDisposition::Final, .. }
+        )));
+        if let Some((_, close)) = close {
+            assert_eq!(
+                close.close(Instant::now() + Duration::from_secs(2)),
+                RecordingStatus::Complete
+            );
+        } else {
+            logger.session_end();
+        }
+
+        let wire = lock_unpoisoned(&stub.bodies);
+        assert_eq!(wire.len(), 2);
+        assert!(String::from_utf8_lossy(&wire[1]).contains(&id1));
+        assert!(String::from_utf8_lossy(&wire[1]).contains(&id2));
+        assert!(String::from_utf8_lossy(&wire[1]).contains(secret));
+        drop(wire);
+
+        let all = all_logger_text(&logger);
+        assert!(!all.contains(secret), "{mode}: secret leaked in recording");
+        let rows = events(&logger);
+        let requests = events_of(&rows, "request_start");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1]["protocol"], gev_ai::client::NATIVE_SHELL_PROTOCOL);
+        let invocations = events_of(&rows, "native_invocation");
+        let results = events_of(&rows, "native_result");
+        assert_eq!(invocations.len(), 2);
+        assert_eq!(results.len(), 2);
+        let follow = requests[1]["consumes"].as_array().unwrap();
+        assert_eq!(follow.len(), 2);
+        for index in 0..2 {
+            assert_eq!(follow[index]["origin_request"], 1);
+            assert_eq!(follow[index]["invocation_id"], invocations[index]["invocation_id"]);
+            assert_eq!(follow[index]["invocation_id"], results[index]["invocation_id"]);
+            assert_eq!(follow[index]["provider_call_id"], invocations[index]["provider_call_id"]);
+            assert_eq!(follow[index]["provider_call_id"], results[index]["provider_call_id"]);
+            assert!(follow[index]["provider_call_id"].as_str().unwrap().contains("[redacted]"));
+        }
+        let starts = events_of(&rows, "execution_start");
+        let ends = events_of(&rows, "execution_end");
+        assert_eq!(starts.len(), 1);
+        assert_eq!(ends.len(), 1);
+        assert_eq!(starts[0]["invocation_id"], invocations[0]["invocation_id"]);
+        assert_eq!(ends[0]["invocation_id"], invocations[0]["invocation_id"]);
+        let attempts = events_of(&rows, "execution_attempt");
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0]["invocation_id"], invocations[1]["invocation_id"]);
+
+        let request_sidecar = logger
+            .session_dir()
+            .join(requests[1]["payload"].as_str().unwrap());
+        let request_body: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(request_sidecar).unwrap()).unwrap();
+        let calls = request_body["messages"][2]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        for call in calls {
+            assert_eq!(call["function"]["arguments"], "[redacted]");
+            assert!(call["id"].as_str().unwrap().contains("[redacted]"));
+        }
+        let response_sidecar = logger
+            .session_dir()
+            .join(events_of(&rows, "request_end")[0]["response"].as_str().unwrap());
+        let response: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(response_sidecar).unwrap()).unwrap();
+        let recorded_calls = response["native"]["tool_calls"].as_array().unwrap();
+        assert_eq!(recorded_calls.len(), 2);
+        for call in recorded_calls {
+            assert_eq!(call["arguments"], "[redacted]");
+            assert!(call["provider_call_id"].as_str().unwrap().contains("[redacted]"));
+        }
     }
 }

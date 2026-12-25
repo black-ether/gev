@@ -345,8 +345,10 @@ mod tests {
                 for text in [
                     "界\n".repeat(1999) + "tail",
                     "A".repeat(51195) + "tail",
-                    "<:SHELL_Start:>".repeat(3000) + "tail",
+                    "<:SHELL_Start:>".repeat(4000) + "tail",
                 ] {
+                    let exceeds_limits = text.len() > OutputLimits::default().max_bytes
+                        || text.lines().count() > OutputLimits::default().max_lines;
                     let mut r = ExecResult::new(
                         ExecutionId(1),
                         ExecOutcome::Uncertain("key\r\n\u{1b}".into()),
@@ -376,7 +378,7 @@ mod tests {
                     );
                     assert!(fits(&o.text) && o.text.contains("tail") && o.clipped);
                     assert_eq!(o.text.contains("lower bound"), !complete);
-                    assert_eq!(r.output.truncated(), truncated);
+                    assert_eq!(r.output.truncated(), truncated || exceeds_limits);
                     assert_eq!(
                         r.output.sanitised_bytes_produced,
                         r.output.retained_bytes + r.output.omitted_bytes

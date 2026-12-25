@@ -31,6 +31,33 @@ Implementation revision `c374986301410b56f2b2ace5e0eb0a90d0a108ef` on `feat/agen
 - Agent: Codex
 - Started: 2026-12-25 09:52:15 +0800
 - Baseline: `7960af2` on `feat/agent-cli-usability`, containing `54a9535` and `69af82e`. No active Step 3 record was present in the checkout or upstream baseline.
+## Scope-changing follow-up (Pi takeover)
+
+Take over NT1 Step 3 from Codex on `feat/agent-cli-usability`.
+
+- Implementation: `c374986`
+- Active Flowork task record: `0ca8c14`
+
+Fetch origin and continue the existing task record under Flowork. Do not create a separate task.
+
+Complete the remaining verification and closeout steps:
+
+- Restore the non-NEED regression coverage lost during Step 2.
+- Verify integrated native SHELL execution, ordered multi-call batches, correlated results, cancellation and recording.
+- Verify complete removal of textual SHELL and cumulative execution caps.
+- Verify preservation of execution safety, custody, capability freshness, credential protection and tool-free behavior.
+- Verify IPC v10 and explicit mixed-version rejection.
+- Run affected local regression suites.
+- Investigate failures and correct demonstrated defects within Step 3 scope.
+
+Review the 8 MiB request bound documented by Codex. Establish its purpose, whether it is inherited or newly introduced, and what happens when accumulated history exceeds it. Report any conflict with the accepted no-cumulative-cap policy before changing it.
+
+Do not redesign working implementation or introduce new features.
+
+Complete the existing task record, commit and push the verified implementation, and submit for independent evaluation.
+
+Do not start Step 4. Do not modify other project documentation without explicit permission.
+
 
 ## Original prompt
 

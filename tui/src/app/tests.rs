@@ -12,6 +12,7 @@ use std::sync::Arc;
 mod ai_chat;
 mod ai_drafts;
 mod ai_selection;
+mod ai_stream;
 mod chrome;
 mod commands;
 mod editing;

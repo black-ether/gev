@@ -3656,6 +3656,102 @@ fn daemon_refuses_a_version_3_request_frame_cleanly() {
     assert_eq!(stub.dropped(), 0);
 }
 
+#[test]
+fn daemon_shell_profile_remains_tool_free() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-tool-free", &stub, "auth = \"none\"");
+    write_profile(
+        &home,
+        "shell",
+        "provider = \"Fixture\"\n[capabilities]\nshell = true\n",
+    );
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let output = home.run(&["--backend", "daemon", "--profile", "shell", "ordinary question"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1);
+    let body: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert!(body.get("tools").is_none(), "daemon advertises no shell tool: {body}");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_refuses_v9_and_v11_request_frames_cleanly() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-mixed-client", &stub, "auth = \"none\"");
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    for version in [9u64, 11u64] {
+        let mut stream = std::os::unix::net::UnixStream::connect(daemon_socket_path(&home)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let admission = read_json_frame(&mut stream);
+        assert_eq!(admission, serde_json::json!({"Ready": {"version": PROTOCOL_VERSION}}));
+        write_json_frame(
+            &mut stream,
+            &serde_json::json!({
+                "version": version,
+                "selection": {"provider": null, "model": null},
+                "system_prompt": "",
+                "question": "explain alpha",
+                "ranges": [],
+                "breadcrumb": "",
+                "document": {"lines": []},
+                "assembly": null,
+                "logging": "Off",
+            }),
+        );
+        let events = read_events_until_finished(&mut stream);
+        assert!(
+            events.iter().any(|e| {
+                e["Failed"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("incompatible AI daemon protocol version"))
+            }),
+            "version {version}: clean incompatibility refusal: {events:?}"
+        );
+    }
+    assert!(stub.bodies().is_empty(), "zero provider requests");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_client_refuses_v9_and_v11_daemons_cleanly() {
+    for version in [9u64, 11u64] {
+        let stub = start_scripted_stub(&[REPLY]);
+        let home = daemon_fixture(&format!("daemon-mixed-daemon-v{version}"), &stub, "auth = \"none\"");
+        let path = daemon_socket_path(&home);
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let dir = path.parent().unwrap();
+            match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("runtime dir: {error}"),
+            }
+        }
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let fake = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            write_json_frame(&mut stream, &serde_json::json!({"Ready": {"version": version}}));
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        let output = home.run(&["--backend", "daemon", "ordinary question"]);
+        assert_eq!(output.status.code(), Some(1), "version {version}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains("incompatible AI daemon protocol version"),
+            "version {version}: clean incompatibility refusal: {}",
+            stderr(&output)
+        );
+        assert!(stub.bodies().is_empty(), "version {version}: zero provider requests");
+        let _ = fake.join();
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn daemon_client_refuses_a_version_3_daemon_cleanly() {
