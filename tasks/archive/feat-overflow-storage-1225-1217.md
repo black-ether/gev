@@ -1,7 +1,8 @@
 Agent: Pi
 Start time: 2026-12-25 12:17:10 +0800
+End time: 2026-12-25 12:57:13 +0800
 
-- Outcome:
+- Outcome: done — implemented, locally verified on Windows and targeted Unix, committed and pushed for independent evaluation.
 
 ## Requirements checklist
 
@@ -19,8 +20,8 @@ Start time: 2026-12-25 12:17:10 +0800
 - [x] Apply resolved profile settings consistently in embedded and daemon execution
 - [x] Cover required verification scenarios and subsequent SHELL retrieval
 - [x] Run affected local test suites
-- [ ] Complete task record, commit, push and submit for evaluation
-- [ ] Do not begin Step 5
+- [x] Complete task record, commit, push and submit for evaluation
+- [x] Do not begin Step 5
 
 ## What changed
 
@@ -114,6 +115,12 @@ Windows local at implementation (scratch logs under
   recording artifact metadata; and a real-shell two-request native SHELL loop
   whose subsequent SHELL call reads the advertised omitted lines from the
   artifact and returns them to the model.
+- Targeted Debian WSL Unix verification at implementation `7b7f40f`
+  (native ext4 worktree, removed after verification):
+  `cargo test --manifest-path ai/Cargo.toml --test se1_shell nt1_step4_`
+  passed 12/12 including the real `/bin/sh` subsequent-retrieval loop; full
+  `se1_shell` passed 70/70; targeted lib suites passed profile 3/3, spool 2/2
+  and stale-temp sweep 1/1.
 - Cross-platform release verification remains Step 5 scope per assignment.
 
 ## Left over
@@ -121,6 +128,11 @@ Windows local at implementation (scratch logs under
 - Independent evaluation of NT1 Step 4.
 - Step 5 release verification (real-provider endpoint/model loops, complete
   cross-platform/release gates, gevh reader coordination) not started.
+- Working tree after the implementation commit `7b7f40f` and closing record
+  commit is clean except the pre-existing untracked owner research report
+  `docs/Pi-style context compaction and overflow recovery for Gev.md`, left
+  untouched/uncommitted.
+- Task-owned scratch logs and the WSL verification worktree were removed.
 
 ## Original prompt
 Implement NT1 Step 4 — Tool result overflow storage, following Flowork.
