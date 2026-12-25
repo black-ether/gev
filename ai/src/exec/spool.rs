@@ -1,7 +1,7 @@
 //! Private, bounded, asynchronous overflow spool for SHELL tool results.
 //!
-//! The collector hands sanitized, credential-redacted UTF-8 fragments to a
-//! per-execution [`SpillHandle`]. Collection never performs file I/O: a small
+//! The collector hands sanitized UTF-8 fragments to a per-execution
+//! [`SpillHandle`]. Collection never performs file I/O: a small
 //! bounded queue feeds one writer thread. A file is created only when the
 //! collector's inline bound is crossed, under a private Session-owned runtime
 //! directory, and every artifact is bounded individually and across the live
@@ -51,7 +51,6 @@ pub enum ArtifactStatus {
     OmittedFileLimit,
     OmittedWriteDeadline,
     OmittedCancelled,
-    OmittedRedactionUnavailable,
     OmittedReferenceUnfit,
 }
 
@@ -70,7 +69,6 @@ impl ArtifactStatus {
             Self::OmittedFileLimit => "omitted_file_limit",
             Self::OmittedWriteDeadline => "omitted_write_deadline",
             Self::OmittedCancelled => "omitted_cancelled",
-            Self::OmittedRedactionUnavailable => "omitted_redaction_unavailable",
             Self::OmittedReferenceUnfit => "omitted_reference_unfit",
         }
     }
@@ -362,7 +360,7 @@ impl Drop for HandleToken {
 /// Cloneable collector-side handle. Dropping the last handle aborts an
 /// unfinished writer; a completed artifact stays registered with the Session.
 #[derive(Clone)]
-pub(crate) struct SpillHandle {
+pub struct SpillHandle {
     token: Arc<HandleToken>,
 }
 

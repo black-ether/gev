@@ -47,7 +47,6 @@ fn merged_eof_and_exact_exit_with_pending_data_at_natural_exit() {
             &mut spec,
             ExecControl::new(),
             OutputLimits::default(),
-            &["secret".into()],
             &mut |_| {},
         );
         complete(&run);
@@ -56,8 +55,7 @@ fn merged_eof_and_exact_exit_with_pending_data_at_natural_exit() {
         assert_eq!(output.raw_bytes_observed, b"eof:stdout:secret:stderr".len());
         assert!(output.text.starts_with("eof:stdout:"));
         assert!(output.text.ends_with(":stderr"));
-        assert!(output.boundary_safe_redaction && !output.text.contains("secret"));
-        assert_eq!(run.result.redactions, 1);
+        assert!(output.text.contains("secret"));
         let stream = run.result.stream.unwrap();
         assert!(stream.complete && stream.eof_reached);
         if defer {
@@ -94,7 +92,7 @@ fn silent_exit_and_many_turns_preserve_stream_vs_retention() {
 struct CancelOnFourth(AtomicUsize, ExecControl);
 impl ExecutionSink for CancelOnFourth {
     fn progress(&self, snapshot: &OutputSnapshot) {
-        assert!(snapshot.boundary_safe_redaction);
+        assert!(!snapshot.text.contains('\x1b'));
         if self.0.fetch_add(1, Ordering::SeqCst) == 3 {
             self.1.cancel();
         }
@@ -122,8 +120,7 @@ fn continuous_output_checks_control_inside_turn_and_preserves_final_drain() {
                 max_bytes: 256,
                 max_lines: 50,
             },
-            &[],
-            &mut |c| {
+            &mut |c: &BoundedCollector| {
                 if cancel {
                     sink.progress(&c.progress_snapshot());
                 }
@@ -260,7 +257,7 @@ fn external_writer_drain_deadline_and_real_cancellation_allow_complete_cleanup()
     let lease = published.lease.as_mut().unwrap();
     start_read(lease);
     let mut ignore = |_: &BoundedCollector| {};
-    let mut capture = Capture::new(OutputLimits::default(), &[], &mut ignore);
+    let mut capture = Capture::new(OutputLimits::default(), &mut ignore);
     let start = Instant::now();
     let attempt = inline_capture_cleanup(published.reservation.as_ref(), lease, Some(&mut capture));
     assert!(start.elapsed() >= reader::DRAIN_BOUND);
@@ -289,7 +286,7 @@ fn zero_members_and_real_pending_io_retain_storage_then_discard_late_data_or_eof
         let ids = reader.identities();
         reader.faults().cancel_result = Some(Cancellation::Failed(5));
         let mut ignore = |_: &BoundedCollector| {};
-        let mut capture = Capture::new(OutputLimits::default(), &[], &mut ignore);
+        let mut capture = Capture::new(OutputLimits::default(), &mut ignore);
         let start = Instant::now();
         let attempt =
             inline_capture_cleanup(published.reservation.as_ref(), lease, Some(&mut capture));
@@ -310,7 +307,7 @@ fn zero_members_and_real_pending_io_retain_storage_then_discard_late_data_or_eof
         );
         let frozen = combined::stream_report(reader.evidence());
         assert_eq!(frozen.stop, StreamStop::Deadline);
-        assert_eq!(capture.finish().0.raw_bytes_observed, 0);
+        assert_eq!(capture.finish().raw_bytes_observed, 0);
         let before = (query_calls(), test_seams::terminate_process_calls());
         if data {
             write_to(writer.raw().unwrap(), b"late");
@@ -408,8 +405,7 @@ fn process_only_retry_keeps_reader_proof_and_frozen_cancellation() {
         &mut spec,
         control,
         OutputLimits::default(),
-        &[],
-        &mut |c| sink.progress(&c.progress_snapshot()),
+        &mut |c: &BoundedCollector| sink.progress(&c.progress_snapshot()),
     );
     assert_eq!(run.result.outcome, ExecOutcome::Cancelled);
     assert!(run.result.custody_id.is_some());
@@ -574,8 +570,7 @@ fn running_and_final_drain_consumer_panics_never_replay_or_repeat_process_proof(
                 &mut spec,
                 ExecControl::new(),
                 OutputLimits::default(),
-                &[],
-                &mut |c| sink.progress(&c.progress_snapshot()),
+                &mut |c: &BoundedCollector| sink.progress(&c.progress_snapshot()),
             )
         }))
         .unwrap_err();
@@ -930,7 +925,7 @@ fn real_leader_signal_beats_cancel_and_expiry_with_a_pending_read() {
     let control = ExecControl::new();
     control.cancel();
     let mut ignore = |_: &BoundedCollector| {};
-    let mut capture = Capture::new(OutputLimits::default(), &[], &mut ignore);
+    let mut capture = Capture::new(OutputLimits::default(), &mut ignore);
     let cause = supervise_running_leader(lease, &control, Instant::now(), &mut capture);
     assert!(matches!(cause, TerminalCause::Natural(0)));
     assert!(!lease.reader.as_ref().unwrap().io_settled());
@@ -941,6 +936,6 @@ fn real_leader_signal_beats_cancel_and_expiry_with_a_pending_read() {
     let report = combined::stream_report(lease.reader.as_ref().unwrap().evidence());
     assert!(report.complete);
     assert_eq!(report.drain_handed_bytes, 8);
-    assert_eq!(capture.finish().0.text, "buffered");
+    assert_eq!(capture.finish().text, "buffered");
     assert_eq!(published.settle(None, None), None);
 }

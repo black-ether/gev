@@ -369,7 +369,6 @@ where
         duration: started.elapsed(),
         timeout_clamped: req.timeout_clamped,
         output: OutputExcerpt::empty(),
-        redactions: 0,
         cleanup: CleanupStatus::Complete,
         custody_id: None,
         stream: None,
@@ -381,7 +380,6 @@ where
             duration: started.elapsed(),
             timeout_clamped: req.timeout_clamped,
             output: OutputExcerpt::empty(),
-            redactions: 0,
             cleanup: CleanupStatus::Complete,
             custody_id: None,
             stream: None,
@@ -477,7 +475,7 @@ impl Drop for ProgressMailboxGuard {
 /// `ExecutionSink` code never runs on the supervisor/worker
 /// thread, and no forwarding thread exists. The Session pulls
 /// snapshots via `take_progress` and forwards them through its
-/// redaction boundary on `poll()`. The `sink` argument of
+/// presentation boundary on `poll()`. The `sink` argument of
 /// `execute` is therefore deliberately not called by this
 /// executor.
 pub struct UnixShellExecutor {
@@ -544,7 +542,6 @@ impl ShellExecutor for UnixShellExecutor {
             duration: started.elapsed(),
             timeout_clamped: req.timeout_clamped,
             output: OutputExcerpt::empty(),
-            redactions: 0,
             cleanup: CleanupStatus::Complete,
             custody_id: None,
             stream: None,
@@ -569,10 +566,9 @@ impl ShellExecutor for UnixShellExecutor {
             Ok(reservation) => reservation,
             Err(reason) => return failed(reason),
         };
-        let collector = Arc::new(Mutex::new(BoundedCollector::with_redaction_and_spill(
+        let collector = Arc::new(Mutex::new(BoundedCollector::with_spill(
             req.output_limits,
-            req.redaction.secrets(),
-            req.redaction.spill(),
+            req.spill.clone(),
         )));
         let mailbox: Arc<Mutex<Option<OutputSnapshot>>> = Arc::new(Mutex::new(None));
         self.mailboxes
@@ -632,9 +628,7 @@ impl ShellExecutor for UnixShellExecutor {
                 BoundedCollector::new(req.output_limits)
             }
         };
-        let (excerpt, redactions) = collector.finish_with_redactions();
-        result.output = excerpt;
-        result.redactions = redactions;
+        result.output = collector.finish();
         result.stream = drain.as_ref().map(stream_report);
         result
     }
@@ -681,7 +675,7 @@ impl ShellExecutor for UnixShellExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::{ExecutionId, OutputLimits, RedactionConfig};
+    use crate::exec::{ExecutionId, OutputLimits};
     use std::os::unix::fs::PermissionsExt as _;
 
     fn env_with_path(path: &str) -> Vec<(OsString, OsString)> {
@@ -716,7 +710,7 @@ mod tests {
             timeout: std::time::Duration::from_secs(300),
             timeout_clamped: false,
             output_limits: OutputLimits::default(),
-            redaction: RedactionConfig::default(),
+            spill: None,
         }
     }
 

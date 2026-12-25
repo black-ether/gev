@@ -270,7 +270,6 @@ pub(crate) fn execute_process(
         &policy,
         control,
         OutputLimits::default(),
-        &[],
         None,
         &mut |_| {},
     )
@@ -284,7 +283,6 @@ pub(crate) fn execute_with_output(
     spec: &mut WindowsProcessSpec,
     control: ExecControl,
     limits: OutputLimits,
-    secrets: &[String],
     progress: &mut dyn FnMut(&BoundedCollector),
 ) -> WindowsProcessRun {
     let policy = resources::configured_policy();
@@ -295,7 +293,6 @@ pub(crate) fn execute_with_output(
         &policy,
         control,
         limits,
-        secrets,
         None,
         progress,
     )
@@ -311,7 +308,6 @@ pub(super) fn execute_with_output_using_policy(
     policy: &WindowsResourcePolicy,
     control: ExecControl,
     limits: OutputLimits,
-    secrets: &[String],
     spill: Option<crate::exec::spool::SpillHandle>,
     progress: &mut dyn FnMut(&BoundedCollector),
 ) -> WindowsProcessRun {
@@ -472,7 +468,7 @@ pub(super) fn execute_with_output_using_policy(
             &mut setup, execution_id, timeout_clamped, started, ExecOutcome::SpawnFailed(reason),
         );
     }
-    let mut capture = Capture::new_with_spill(limits, secrets, spill, progress);
+    let mut capture = Capture::new_with_spill(limits, spill, progress);
     if let Err(reason) = setup.prepare_stdio() {
         return finish_prelaunch_run(
             &mut setup, execution_id, timeout_clamped, started, ExecOutcome::SpawnFailed(reason),
@@ -655,10 +651,10 @@ pub(super) fn execute_with_output_using_policy(
         .and_then(|lease| lease.reader.as_ref())
         .map(|reader| combined::stream_report(reader.evidence()));
     let custody_id = published.settle(last_error, live_members);
-    let (output, redactions) = if stream.is_some() {
+    let output = if stream.is_some() {
         capture.finish()
     } else {
-        (OutputExcerpt::empty(), 0)
+        OutputExcerpt::empty()
     };
     let result = ExecResult {
         execution_id,
@@ -666,7 +662,6 @@ pub(super) fn execute_with_output_using_policy(
         duration: started.elapsed(),
         timeout_clamped,
         output,
-        redactions,
         cleanup,
         custody_id,
         stream,

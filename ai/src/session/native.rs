@@ -54,23 +54,8 @@ impl Session {
         advertised: bool,
         tail: impl IntoIterator<Item = &'a Message>,
     ) -> Result<Outbound, Refusal> {
-        let limits = OutputLimits::configured(
-            cfg.max_inline_output_bytes,
-            cfg.max_inline_output_lines,
-        );
         let mut messages = vec![Message::system(self.turn_system(cfg))];
-        messages.extend(self.history.iter().chain(tail).cloned().map(|mut message| {
-            if let Message::ToolResults(results) = &mut message {
-                for result in results {
-                    result.bounded_text = bounded_result(
-                        std::mem::take(&mut result.bounded_text),
-                        &self.secrets,
-                        limits,
-                    );
-                }
-            }
-            message
-        }));
+        messages.extend(self.history.iter().chain(tail).cloned());
         let invalid_arguments = messages.iter().any(|message| {
             matches!(message, Message::Assistant { calls, .. }
                 if calls.iter().any(|call| call.decoded_arguments.is_err()))
@@ -83,7 +68,7 @@ impl Session {
             let cwd = scope
                 .map(|scope| scope.base_cwd.clone())
                 .unwrap_or_else(|| self.start_cwd.clone());
-            Some((dialect.to_string(), self.secrets.redact(&cwd.to_string_lossy()).0))
+            Some((dialect.to_string(), cwd.to_string_lossy().into_owned()))
         } else {
             if messages.iter().any(|message| match message {
                 Message::Assistant { calls, .. } => !calls.is_empty(),
@@ -296,7 +281,6 @@ impl Session {
                 .as_ref()
                 .map(|cfg| cfg.api_key_env.as_str()),
         );
-        let (snapshot, revision) = self.secrets.snapshot_with_revision();
         let limits = OutputLimits::configured(
             self.turn_config
                 .as_ref()
@@ -308,7 +292,6 @@ impl Session {
                 .unwrap_or(crate::client::DEFAULT_MAX_INLINE_OUTPUT_LINES),
         );
         let spill = self.spool.handle_for(execution_id);
-        let secrets = exec::terminal::expanded_secret_keys(&snapshot, limits.max_bytes);
         Ok((
             PreparedExecRequest {
                 execution_id,
@@ -320,7 +303,7 @@ impl Session {
                 timeout: Duration::from_secs(timeout),
                 timeout_clamped: false,
                 output_limits: limits,
-                redaction: RedactionConfig::with_revision(secrets, revision).with_spill(spill),
+                spill,
             },
             executor,
         ))
@@ -406,7 +389,7 @@ impl Session {
             .as_ref()
             .map(|cfg| OutputLimits::configured(cfg.max_inline_output_bytes, cfg.max_inline_output_lines))
             .unwrap_or_default();
-        let text = bounded_result(text, &self.secrets, limits);
+        let text = bounded_result(text, limits);
         let batch = self.pending_batch.as_mut().expect("active batch");
         let next = batch.results.len();
         let slot = &batch.slots[next];
@@ -557,21 +540,11 @@ impl Session {
     }
 }
 
-fn bounded_result(text: String, secrets: &SecretSet, limits: OutputLimits) -> String {
-    let (text, _) = secrets.redact(&text);
+fn bounded_result(text: String, limits: OutputLimits) -> String {
     let text = exec::terminal::bounded_result(text, limits);
-    let keys = secrets.snapshot();
-    if !text.is_empty() && !keys.iter().any(|key| text.contains(key)) {
-        return text;
+    if text.is_empty() {
+        "[gev shell: result unavailable]".into()
+    } else {
+        text
     }
-    const WITHHELD: &str = "[gev shell: result withheld]";
-    if !keys.iter().any(|key| WITHHELD.contains(key)) {
-        return WITHHELD.into();
-    }
-    // Keep the protocol content nonempty even for a credential equal to
-    // a character in the fixed diagnostic.
-    ('\u{2580}'..='\u{10ffff}')
-        .find(|character| !keys.iter().any(|key| key.chars().eq([*character])))
-        .expect("registered secrets cannot exhaust Unicode")
-        .to_string()
 }

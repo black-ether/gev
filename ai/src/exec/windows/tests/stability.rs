@@ -505,7 +505,7 @@ fn warmed_mixed_resource_stability() {
 fn facade_workers_return_to_warm_baseline_and_shutdown_closes_admission() {
     use crate::exec::windows_shell::{resolve_windows_shell, ShellSelection};
     use crate::exec::{
-        NullSink, PreparedExecRequest, RedactionConfig, ShellExecutor, WindowsShellExecutor,
+        NullSink, PreparedExecRequest, ShellExecutor, WindowsShellExecutor,
     };
 
     let _fixture = fixture_guard();
@@ -528,7 +528,7 @@ fn facade_workers_return_to_warm_baseline_and_shutdown_closes_admission() {
         timeout: Duration::from_secs(10),
         timeout_clamped: false,
         output_limits: OutputLimits::default(),
-        redaction: RedactionConfig::new(vec!["private".into()]),
+        spill: None,
     };
     let executor = Arc::new(WindowsShellExecutor::new());
     let mut warm = None;
@@ -569,7 +569,7 @@ fn facade_workers_return_to_warm_baseline_and_shutdown_closes_admission() {
             match case {
                 "output" => {
                     assert_eq!(result.outcome, ExecOutcome::Exited(259));
-                    assert_eq!(result.redactions, 1);
+                    assert!(result.output.text.contains("private"));
                     assert_eq!(result.output.capture, crate::exec::CaptureStatus::Truncated);
                 }
                 "cancel" => assert_eq!(result.outcome, ExecOutcome::Cancelled),

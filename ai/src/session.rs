@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::ailog::{self, redact_with, AiLogger, RequestTrace, SecretSet, TargetInfo};
+use super::ailog::{self, AiLogger, RequestTrace, SecretSet, TargetInfo};
 use super::client::{
     resolve_key_live, spawn_native_request, AiConfig, AiEvent, ChatMessage, CredentialStore,
     InvocationId, KeyResolution, Message, ReasoningReplay, RequestFacts, ToolStatus, Usage,
@@ -23,7 +23,7 @@ use super::exec::{
     self, ArtifactReference, ArtifactStatus, CleanupFailure, CleanupStatus, CustodyId,
     CustodyPhase, CustodyReport, CustodyWatch, DispatchId, ExecControl, ExecDialect, ExecHandle,
     ExecOutcome, ExecResult, ExecScope, ExecutionId, ExecutionSink, NullSink, OutputLimits,
-    OutputSnapshot, PreparedExecRequest, RedactionConfig, ShellExecutor, ShutdownOutcome,
+    OutputSnapshot, PreparedExecRequest, ShellExecutor, ShutdownOutcome,
     StreamCaptureReport,
 };
 
@@ -196,7 +196,7 @@ pub enum AnswerDisposition {
 
 /// The display-safe summary of a terminal shell result
 /// carried by [`Outcome::ExecutionCompleted`]. Never
-/// carries the environment map or raw unredacted output.
+/// carries the environment map or raw output text.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExecResultSummary {
     /// `exited`, `signalled`, `timed_out`, `cancelled`,
@@ -208,7 +208,6 @@ pub struct ExecResultSummary {
     pub reason: Option<String>,
     pub duration_ms: u64,
     pub timeout_clamped: bool,
-    pub redactions: usize,
     /// `complete`, `survivors_possible`, or `failed`.
     pub cleanup: String,
     pub cleanup_reason: Option<String>,
@@ -239,7 +238,6 @@ impl ExecResultSummary {
             reason: result.outcome.detail().map(str::to_string),
             duration_ms: result.duration.as_millis().min(u64::MAX as u128) as u64,
             timeout_clamped: result.timeout_clamped,
-            redactions: result.redactions,
             cleanup: result.cleanup.as_str().to_string(),
             cleanup_reason: result.cleanup.detail().map(str::to_string),
             raw_bytes_observed: result.output.raw_bytes_observed,
@@ -423,84 +421,11 @@ pub struct CancelReport {
     pub answer_had_text: bool,
 }
 
-/// Progress sink wrapper: each `OutputSnapshot` is a complete,
-/// bounded, independently sanitised display snapshot (never an
-/// incremental chunk), so it is redacted as a whole against the
-/// live registered-secret set — never fed into a streaming redactor
-/// as if consecutive snapshots were consecutive chunks. A snapshot
-/// whose producer did not attest boundary-safe redaction cannot be
-/// shown safe, so it is omitted rather than forwarded. In a complete
-/// cumulative snapshot the only possible not-yet-completed secret is
-/// a trailing prefix of one, which is withheld (the next snapshot or
-/// the final output resolves it); no redaction tail is ever held
-/// back indefinitely.
-struct RedactingSink {
-    inner: Arc<dyn ExecutionSink>,
-    secrets: SecretSet,
-    /// Revision of the secret set the execution's collector was
-    /// configured with. Truncated snapshots are only trusted while
-    /// the live set still has this revision: a late-registered
-    /// secret could sit as an invisible fragment at a head/tail
-    /// retention seam. Complete snapshots are always re-redacted
-    /// as a whole against the live set.
-    collection_revision: u64,
-}
-
-/// Drop a trailing fragment that is a proper prefix of a registered
-/// secret. Used on complete display snapshots: anything withheld is
-/// still resolved by a later snapshot or the final output.
-fn withhold_partial_secret_suffix(secrets: &[String], text: &str) -> String {
-    let mut keep = text.len();
-    let boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
-    for secret in secrets {
-        let sbytes = secret.as_bytes();
-        if sbytes.len() < 2 {
-            continue;
-        }
-        for &idx in &boundaries {
-            let k = text.len() - idx;
-            if k == 0 || k >= sbytes.len() || idx >= keep {
-                continue;
-            }
-            if text.as_bytes()[idx..] == sbytes[..k] {
-                keep = idx;
-            }
-        }
-    }
-    text[..keep].to_string()
-}
-
-impl ExecutionSink for RedactingSink {
-    fn progress(&self, snapshot: &OutputSnapshot) {
-        // Safe redaction cannot be established for a snapshot whose
-        // producer did not attest it (truncated or not): omit it.
-        if !snapshot.boundary_safe_redaction {
-            return;
-        }
-        // One consistent snapshot of the secret set: the revision
-        // check and the redaction below use the same secrets.
-        let (secrets, current_revision) = self.secrets.snapshot_with_revision();
-        // A truncated snapshot's boundary safety was attested against
-        // the secret set in force when it was collected. If a secret
-        // was registered since, a fragment at the head/tail seam
-        // cannot be detected by whole-snapshot redaction: omit it.
-        if snapshot.truncated && current_revision != self.collection_revision {
-            return;
-        }
-        let mut out = snapshot.clone();
-        if !secrets.is_empty() {
-            let (clean, _) = redact_with(&secrets, &snapshot.text);
-            out.text = withhold_partial_secret_suffix(&secrets, &clean);
-        }
-        self.inner.progress(&out);
-    }
-}
-
 /// Bounded single-slot replaceable mailbox handed to every executor
 /// (including the mock) as its `ExecutionSink` (SE2a.3-C1). Its
 /// `progress` only stores non-blockingly on the executor/supervisor
 /// thread — arbitrary host sink code never runs there. `Session::poll`
-/// drains the mailbox and forwards through [`RedactingSink`] on the
+/// drains the mailbox and forwards it to the host's sink on the
 /// host's poll thread.
 struct MailboxSink {
     mailbox: Arc<std::sync::Mutex<Option<OutputSnapshot>>>,
@@ -685,12 +610,11 @@ pub struct Session {
     exec_sink: Arc<dyn ExecutionSink>,
     /// Session-owned private overflow artifact manager (NT1 Step 4).
     spool: exec::spool::SpoolManager,
-    /// Registered secrets shared with the logger when one is
-    /// attached; owned by Session otherwise, so redaction works
-    /// independently of persistent logging.
+    /// Registered provider credentials shared with the logger when
+    /// one is attached, so resolved keys are scrubbed from records.
     secrets: SecretSet,
     last_request: Option<RequestSnapshot>,
-    live_description: Option<(u64, DispatchDescription)>,
+    live_description: Option<DispatchDescription>,
     #[cfg(feature = "test-support")]
     worker_gate: Option<Receiver<()>>,
     #[cfg(feature = "test-support")]
@@ -728,10 +652,10 @@ pub struct Session {
     /// Progress forwarding source for the live execution
     /// (SE2a.3-C1): executor, dispatch identity, bounded session
     /// mailbox (populated by the MailboxSink handed to every
-    /// executor including the mock), and the redacting host sink.
-    /// On `poll`, snapshots are pulled and forwarded through the
-    /// redacting sink — so host sink code runs on the host's poll
-    /// thread, never on a supervisor or worker thread.
+    /// executor including the mock), and the host sink. On `poll`,
+    /// snapshots are pulled and forwarded to the host sink — so host
+    /// sink code runs on the host's poll thread, never on a
+    /// supervisor or worker thread.
     exec_progress: Option<ExecProgress>,
     /// Non-Complete live result delivered without any custody token
     /// or recoverable per-dispatch report (SE2a.3-C1). Keeps the
@@ -943,8 +867,8 @@ impl Session {
     /// `Err` and mutates nothing — the current logger,
     /// the shared secret-set identity, the pending
     /// request and execution ownership stay untouched.
-    /// On success, previously registered Session
-    /// secrets join the logger's shared secret set.
+    /// On success, previously registered Session secrets join
+    /// the logger's shared scrubbing set.
     pub fn attach_logger(&mut self, log: Arc<AiLogger>) -> Result<(), LoggerAttachRefusal> {
         // Refresh registry custody before deciding refusal: a report
         // that has already reached a releasing phase must not refuse
@@ -954,9 +878,8 @@ impl Session {
             return Err(refusal);
         }
         // Share one registered-secret set between the logger and
-        // the Session: host registrations on the logger protect
-        // model-facing observations too, and Session registrations
-        // protect every record.
+        // the Session so provider keys resolved on either side are
+        // scrubbed from log records.
         let set = log.secret_set();
         set.merge_from(&self.secrets);
         self.secrets = set;
@@ -981,11 +904,9 @@ impl Session {
         None
     }
 
-    /// Register a credential value for scrubbing from model-facing
-    /// observations, subsequent provider requests, progress
-    /// snapshots, executor diagnostics and (when attached) log
-    /// records. Works with logging on or off. Every non-empty value
-    /// is scrubbed; there is no minimum-length restriction.
+    /// Register a credential value with the log scrubbing set.
+    /// Every non-empty value is registered; there is no
+    /// minimum-length restriction.
     pub fn add_secret(&mut self, secret: Option<&str>) {
         self.secrets.add(secret);
     }
@@ -1128,7 +1049,7 @@ impl Session {
     /// the first request of a turn, by `dispatch`
     /// for each shell redispatch — and the value it
     /// returns is the value dispatched and the value
-    /// registered with the logger's redaction set.
+    /// registered with the logger's scrubbing set.
     fn resolve_request_key(&self, cfg: &AiConfig) -> KeyResolution {
         resolve_key_live(cfg, self.store.as_deref())
     }
@@ -1211,7 +1132,7 @@ impl Session {
         // the first request's one resolution
         // (A6e-E4): the value resolved here is the
         // value the dispatch below sends, and it is
-        // registered with the logger's redaction set
+        // registered with the logger's scrubbing set
         // now, before the turn's first record.
         let mut dispatch_key: Option<String> = None;
         if cfg.wants_key() {
@@ -1720,16 +1641,11 @@ impl Session {
         let id = request.execution_id;
         let producer = self.request_origin();
         let origin = (producer.turn, producer.request);
-        let description = DispatchDescription::new(producer, &request);
+        let description = DispatchDescription::new(producer, &request, &self.secrets.snapshot());
         let control = ExecControl::new();
         let (tx, rx) = mpsc::channel();
-        let collection_revision = request.redaction.revision();
         let logger = self.log.clone();
-        let sink: Arc<dyn ExecutionSink> = Arc::new(RedactingSink {
-            inner: self.exec_sink.clone(),
-            secrets: self.secrets.clone(),
-            collection_revision,
-        });
+        let sink: Arc<dyn ExecutionSink> = self.exec_sink.clone();
         let mailbox: Arc<std::sync::Mutex<Option<OutputSnapshot>>> =
             Arc::new(std::sync::Mutex::new(None));
         let worker_sink: Arc<dyn ExecutionSink> = Arc::new(MailboxSink {
@@ -1754,8 +1670,7 @@ impl Session {
             invocation: self.pending_batch.as_ref().and_then(PendingBatch::live_invocation),
             dialect: request.shell.dialect,
             cwd: request.cwd.clone(),
-            secrets: self.secrets.clone(),
-            spill: request.redaction.spill(),
+            spill: request.spill.clone(),
         };
         let invocation = context.invocation;
         let worker_request = request;
@@ -1865,14 +1780,13 @@ impl Session {
                 origin.0,
             )
             .with_context(context)
-            .with_redaction_revision(collection_revision)
             .with_executor(pinned_executor)
             .with_dispatch_id(dispatch_id);
         self.exec_handle = Some(LiveWorker { handle, ticket, rx });
         self.execution_transition = Some(ExecutionTransition::Installed(Instant::now()));
         self.hold_key = Some((description.origin.clone(), id, dispatch_id));
         self.terminal = None;
-        self.live_description = Some((collection_revision, description));
+        self.live_description = Some(description);
         self.exec_progress = Some(progress);
         Ok(())
     }
@@ -2077,7 +1991,7 @@ impl Session {
         }
         let LiveWorker { handle, ticket, rx } = self.exec_handle.take().unwrap();
         let ExecHandle { worker, execution_id: exec_id, logger, turn_id, timeout_clamped,
-            output_limits: limits, redaction_revision: collection_revision, executor: result_executor,
+            output_limits: limits, executor: result_executor,
             dispatch_id, context, .. } = handle;
         let mut obligation = exec::PollObligation { id: exec_id, dispatch: dispatch_id, executor: result_executor.clone(), summary: None };
         drop(ticket); // disconnected empty slot: poll alone owns the join
@@ -2139,7 +2053,6 @@ impl Session {
             dispatch_id,
             timeout_clamped,
             limits,
-            collection_revision,
             logger.as_deref(),
             turn_id,
         );
@@ -2197,9 +2110,9 @@ impl Session {
         // SE2a.3-C1 progress forwarding: pull the latest snapshot
         // from the session mailbox (populated by MailboxSink for
         // every executor, including the mock) or the executor's
-        // dispatch-keyed mailbox, and forward it through the
-        // redacting sink here, on the host's poll thread — host sink
-        // code never runs on a supervisor or worker thread.
+        // dispatch-keyed mailbox, and forward it to the host sink
+        // here, on the host's poll thread — host sink code never
+        // runs on a supervisor or worker thread.
         if let Some(progress) = &self.exec_progress {
             let from_mailbox = progress
                 .mailbox
@@ -2557,7 +2470,7 @@ mod b1_guard_tests {
                 timeout: Duration::from_secs(10),
                 timeout_clamped: false,
                 output_limits: OutputLimits::default(),
-                redaction: RedactionConfig::default(),
+                spill: None,
             };
             match case {
                 "reclaim" => test_seams::arm_job_query_failure(5, usize::MAX),
@@ -2640,7 +2553,7 @@ mod b1_guard_tests {
                 execution_id: ExecutionId(7), dispatch_id: dispatch, command: "echo x".into(),
                 shell: ResolvedShell { dialect: ExecDialect::Bash, executable: std::env::current_exe().unwrap() },
                 cwd: std::env::current_dir().unwrap(), env: vec![], timeout: Duration::from_secs(1), timeout_clamped: false,
-                output_limits: OutputLimits::default(), redaction: RedactionConfig::default(),
+                output_limits: OutputLimits::default(), spill: None,
             };
             assert_eq!(s.start_execution(req, mock.clone()).is_err(), fail);
             let mut outcomes = vec![];
@@ -2712,7 +2625,7 @@ mod b1_guard_tests {
             timeout: Duration::from_secs(120),
             timeout_clamped: false,
             output_limits: OutputLimits::default(),
-            redaction: RedactionConfig::default(),
+            spill: None,
         };
         let control = session.exec_handle.as_ref().unwrap().handle.control.clone();
         assert!(session.start_execution(request, executor.clone()).is_err());

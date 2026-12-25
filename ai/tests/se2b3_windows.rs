@@ -6,7 +6,7 @@ use gev_ai::exec::windows_shell::{
 };
 use gev_ai::exec::{
     CaptureStatus, CleanupStatus, CustodyPhase, DispatchId, ExecControl, ExecOutcome, ExecResult,
-    ExecutionId, ExecutionSink, OutputLimits, OutputSnapshot, PreparedExecRequest, RedactionConfig,
+    ExecutionId, ExecutionSink, OutputLimits, OutputSnapshot, PreparedExecRequest,
     ShellExecutor, WindowsShellExecutor,
 };
 use std::sync::Arc;
@@ -30,7 +30,7 @@ fn request(command: &str) -> PreparedExecRequest {
         timeout: Duration::from_secs(15),
         timeout_clamped: true,
         output_limits: OutputLimits::default(),
-        redaction: RedactionConfig::default(),
+        spill: None,
     }
 }
 
@@ -125,26 +125,16 @@ fn native_exit_bits_empty_environment_and_encoded_fidelity() {
 }
 
 #[test]
-fn secret_longer_than_reader_chunk_is_scrubbed_before_truncation() {
+fn credential_shaped_output_is_raw_and_truncated_without_scrubbing() {
     let executor = WindowsShellExecutor::new();
-    let mut req = request("'head' + ('x' * 8190) + 'end-key' + ('m' * 60000) + 'end-key' + 'tail'");
-    req.redaction = RedactionConfig::new(vec![
-        format!("{}end-key", "x".repeat(8190)),
-        "end-key".into(),
-    ]);
-    req.output_limits = OutputLimits {
-        max_bytes: 256,
-        max_lines: 10,
-    };
+    let req = request("'head' + ('x' * 8190) + 'end-key' + ('m' * 60000) + 'end-key' + 'tail'");
     let r = run(&executor, req);
     assert_eq!(r.outcome, ExecOutcome::Exited(0));
-    assert_eq!(r.redactions, 2);
     assert_eq!(r.output.capture, CaptureStatus::Truncated);
-    assert!(r.output.boundary_safe_redaction && r.output.retained_bytes <= 256);
-    assert!(r.output.text.starts_with("head[redacted]"));
-    assert!(r.output.text.trim_end().ends_with("[redacted]tail"));
-    assert!(!format!("{r:?}").contains("end-key"));
-    assert!(!r.output.text.contains("xxx"));
+    assert!(r.output.retained_bytes <= OutputLimits::default().max_bytes);
+    assert!(r.output.text.starts_with("head"));
+    assert!(r.output.text.trim_end().ends_with("tail"));
+    assert!(!r.output.text.contains("[redacted]"));
 }
 
 #[test]
@@ -152,10 +142,9 @@ fn same_execution_id_has_isolated_live_progress_and_independent_cancellation() {
     let executor = Arc::new(WindowsShellExecutor::new());
     let mut workers = Vec::new();
     for label in ["alpha", "bravo"] {
-        let mut req = request(&format!(
+        let req = request(&format!(
             "'{label}:hide-me:' + ('x' * 6000); Start-Sleep 30"
         ));
-        req.redaction = RedactionConfig::new(vec!["hide-me".into()]);
         let dispatch = req.dispatch_id;
         let control = ExecControl::new();
         let cancel = control.clone();
@@ -172,8 +161,8 @@ fn same_execution_id_has_isolated_live_progress_and_independent_cancellation() {
             assert!(Instant::now() < end && !worker.is_finished(), "no progress");
             std::thread::sleep(Duration::from_millis(5));
         };
-        assert!(snapshot.text.starts_with(&format!("{label}:[redacted]:")));
-        assert!(snapshot.boundary_safe_redaction && !snapshot.text.contains("hide-me"));
+        assert!(snapshot.text.starts_with(&format!("{label}:hide-me:")));
+        assert!(!snapshot.text.contains("[redacted]"));
         // A host holding the owned snapshot can block indefinitely.
         // The worker must join without waiting for that consumer.
         let (release, blocked) = std::sync::mpsc::channel();
@@ -189,8 +178,8 @@ fn same_execution_id_has_isolated_live_progress_and_independent_cancellation() {
         consumer.join().unwrap();
         assert_eq!(r.outcome, ExecOutcome::Cancelled);
         assert_eq!(r.cleanup, CleanupStatus::Complete);
-        assert_eq!(r.redactions, 1);
         assert!(r.output.text.starts_with(label));
+        assert!(!r.output.text.contains("[redacted]"));
         assert!(executor.take_progress(dispatch).is_none());
         let report = executor.custody_status_for_dispatch(dispatch).unwrap();
         assert_eq!(report.phase, CustodyPhase::Reclaimed);

@@ -285,7 +285,7 @@ fn shell_request(
         timeout,
         timeout_clamped: false,
         output_limits: Default::default(),
-        redaction: Default::default(),
+        spill: None,
     }
 }
 

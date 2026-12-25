@@ -200,7 +200,6 @@ fn run_prepared(
         duration: started.elapsed(),
         timeout_clamped: req.timeout_clamped,
         output: OutputExcerpt::empty(),
-        redactions: 0,
         cleanup: CleanupStatus::Complete,
         custody_id: None,
         stream: None,
@@ -225,8 +224,7 @@ fn run_prepared(
         resource_policy,
         control,
         req.output_limits,
-        req.redaction.secrets(),
-        req.redaction.spill(),
+        req.spill.clone(),
         &mut |collector| mailbox.publish(collector),
     )
     .result

@@ -83,15 +83,12 @@ fn normalize_secrets(secrets: &[String]) -> Vec<String> {
 }
 
 /// The shared registered-secret set: hosts and the Session
-/// register credentials here; the logger, collector and
-/// progress redactor all read from the same set. Redaction
-/// therefore works whether or not persistent logging is on.
+/// register provider credentials here for log scrubbing. The
+/// logger and the embedded recorder read from the same set.
 ///
-/// The set carries a revision that advances whenever a new
-/// secret is registered. Boundary-safe redaction of truncated
-/// output is only valid for the exact secret-set snapshot it was
-/// collected against; consumers compare revisions to decide
-/// whether truncated output can still be trusted.
+/// The set carries a revision that advances whenever a new secret
+/// is registered; the embedded encoder uses it to refuse submitting
+/// an event prepared against an older secret snapshot.
 #[derive(Clone, Default)]
 pub struct SecretSet {
     inner: Arc<Mutex<SecretState>>,
@@ -132,26 +129,10 @@ impl SecretSet {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.inner.lock().unwrap().secrets.is_empty()
-    }
-
-    /// The current revision of the secret set.
-    pub fn revision(&self) -> u64 {
-        self.inner.lock().unwrap().revision
-    }
-
     /// A deterministic snapshot, longest secret first.
     pub fn snapshot(&self) -> Vec<String> {
-        self.snapshot_with_revision().0
-    }
-
-    /// A deterministic snapshot together with its revision,
-    /// taken under one lock so the secrets and revision are
-    /// always consistent with each other.
-    pub fn snapshot_with_revision(&self) -> (Vec<String>, u64) {
         let inner = self.inner.lock().unwrap();
-        (normalize_secrets(&inner.secrets), inner.revision)
+        normalize_secrets(&inner.secrets)
     }
 
     /// Merge another set's secrets into this one.
@@ -159,11 +140,6 @@ impl SecretSet {
         for secret in other.snapshot() {
             self.add(Some(&secret));
         }
-    }
-
-    /// Whole-string redaction.
-    pub fn redact(&self, text: &str) -> (String, usize) {
-        redact_with(&self.snapshot(), text)
     }
 }
 
@@ -190,81 +166,6 @@ pub fn redact_with(secrets: &[String], text: &str) -> (String, usize) {
         }
     }
     (out, count)
-}
-
-/// Streaming redaction: holds back a suffix of at most
-/// `longest_secret - 1` bytes at every feed boundary so a
-/// secret split across chunks is still replaced as a whole.
-/// `finish` flushes the held suffix (redacting any shorter
-/// secret fully contained in it).
-pub struct StreamingRedactor {
-    secrets: Vec<String>,
-    longest: usize,
-    pending: String,
-}
-
-impl StreamingRedactor {
-    pub fn new(secrets: &[String]) -> StreamingRedactor {
-        let secrets = normalize_secrets(secrets);
-        let longest = secrets.iter().map(|s| s.len()).max().unwrap_or(0);
-        StreamingRedactor {
-            secrets,
-            longest,
-            pending: String::new(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn carry(&self) -> (usize, usize) {
-        (self.pending.len(), self.pending.capacity())
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.secrets.is_empty()
-    }
-
-    pub fn feed(&mut self, text: &str) -> (String, usize) {
-        if self.secrets.is_empty() {
-            return (text.to_string(), 0);
-        }
-        let mut buf = std::mem::take(&mut self.pending);
-        buf.push_str(text);
-        let mut out = String::with_capacity(buf.len());
-        let mut count = 0usize;
-        let mut i = 0usize;
-        while i < buf.len() {
-            let rest = &buf[i..];
-            if let Some(secret) = self.secrets.iter().find(|s| rest.starts_with(s.as_str())) {
-                // A shorter match that is a proper prefix of what
-                // could still become a longer registered secret must
-                // wait for more input (or end of stream): whole-input
-                // redaction picks the longest match at this position.
-                if self
-                    .secrets
-                    .iter()
-                    .any(|t| t.len() > rest.len() && t.starts_with(rest))
-                {
-                    break;
-                }
-                out.push_str("[redacted]");
-                i += secret.len();
-                count += 1;
-                continue;
-            }
-            if buf.len() - i < self.longest {
-                break;
-            }
-            let ch = rest.chars().next().expect("non-empty rest");
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-        self.pending = buf[i..].to_string();
-        (out, count)
-    }
-
-    pub fn finish(self) -> (String, usize) {
-        redact_with(&self.secrets, &self.pending)
-    }
 }
 
 /// Scrub string values inside a JSON value tree before
@@ -825,7 +726,7 @@ pub struct ExecutionEndRecord {
     pub duration_ms: u64,
     /// Raw byte count observed from the merged stream.
     pub raw_bytes_observed: usize,
-    /// Sanitised UTF-8 bytes produced (post-sanitisation, post-redaction).
+    /// Sanitised UTF-8 bytes produced.
     pub sanitised_bytes_produced: usize,
     /// Sanitised bytes retained in the excerpt (`retained + omitted == produced`).
     pub retained_bytes: usize,
@@ -834,7 +735,6 @@ pub struct ExecutionEndRecord {
     pub sanitised_lines_produced: usize,
     pub retained_lines: usize,
     pub omitted_lines: usize,
-    pub redactions: usize,
     pub cleanup: String,
     pub capture_status: String,
     pub artifact_status: String,
@@ -1141,9 +1041,8 @@ impl AiLogger {
     }
 
     /// The shared secret set this logger scrubs with: a
-    /// Session attaching this logger can adopt it so
-    /// registrations made on either side protect the
-    /// model-facing observation path as well.
+    /// Session attaching this logger adopts it so provider keys
+    /// resolved on either side are scrubbed from log records.
     pub fn secret_set(&self) -> SecretSet {
         self.secrets.clone()
     }
@@ -1751,7 +1650,6 @@ impl AiLogger {
             "sanitised_lines_produced": rec.sanitised_lines_produced,
             "retained_lines": rec.retained_lines,
             "omitted_lines": rec.omitted_lines,
-            "redactions": rec.redactions,
             "cleanup": rec.cleanup,
             "capture_status": rec.capture_status,
             "artifact_status": rec.artifact_status,
@@ -3042,92 +2940,6 @@ mod tests {
         let sidecar = std::fs::read_to_string(dir.join("payloads/t1-r1-request.json")).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&sidecar).unwrap();
         assert_eq!(parsed["content"], "[redacted]");
-    }
-
-    fn run_streaming(secrets: &[String], chunks: &[&str]) -> (String, usize) {
-        let mut redactor = StreamingRedactor::new(secrets);
-        let mut out = String::new();
-        let mut count = 0;
-        for chunk in chunks {
-            let (clean, n) = redactor.feed(chunk);
-            out.push_str(&clean);
-            count += n;
-        }
-        let (clean, n) = redactor.finish();
-        out.push_str(&clean);
-        count += n;
-        (out, count)
-    }
-
-    fn split_streaming(secrets: &[String], input: &str, split: usize) -> (String, usize) {
-        let mut redactor = StreamingRedactor::new(secrets);
-        let (a, n1) = redactor.feed(&input[..split]);
-        let (b, n2) = redactor.feed(&input[split..]);
-        let (c, n3) = redactor.finish();
-        (format!("{a}{b}{c}"), n1 + n2 + n3)
-    }
-
-    #[test]
-    fn streaming_redaction_is_chunk_independent_with_prefix_overlapping_secrets() {
-        // (secrets, input, explicitly specified expected output)
-        let cases: Vec<(Vec<&str>, &str, &str)> = vec![
-            (vec!["a", "abcd"], "abcd", "[redacted]"),
-            (vec!["abcd", "a"], "abcd", "[redacted]"),
-            (vec!["ab", "abcd"], "xx abcd yy", "xx [redacted] yy"),
-            (
-                vec!["a", "ab", "abc", "abcd"],
-                "abcd abc ab a",
-                "[redacted] [redacted] [redacted] [redacted]",
-            ),
-            (vec!["abc", "bcd"], "abcd", "[redacted]d"),
-            (vec!["aa"], "aaaaa", "[redacted][redacted]a"),
-            (vec!["a", "abcd"], "abcd abcd abcd", "[redacted] [redacted] [redacted]"),
-            // Incomplete longer match at end of stream resolves to the
-            // shorter registered secret.
-            (vec!["a", "abcd"], "xx ab", "xx [redacted]b"),
-            (vec!["ab", "abcd"], "xx ab", "xx [redacted]"),
-            // Multibyte secrets, including prefix overlap and splits.
-            (vec!["é", "aé"], "aéx", "[redacted]x"),
-            (vec!["é", "éé"], "ééx", "[redacted]x"),
-            (vec!["€x", "a€x"], "a€x b€x", "[redacted] b[redacted]"),
-        ];
-        for (secret_refs, input, expected) in &cases {
-            let input: &str = input;
-            let list: Vec<String> = secret_refs.iter().map(|s| s.to_string()).collect();
-            let normalized = normalize_secrets(&list);
-            let (whole, whole_n) = redact_with(&normalized, input);
-            assert_eq!(&whole, expected, "whole reference for {input:?}");
-            let single = run_streaming(&list, &[input]);
-            assert_eq!(single, (expected.to_string(), whole_n), "single feed {input:?}");
-            // Every possible split point (char boundaries only).
-            for (idx, _) in input.char_indices().skip(1) {
-                let split = split_streaming(&list, input, idx);
-                assert_eq!(split, single, "split {idx} of {input:?}");
-            }
-            // Single-character chunks.
-            let chars: Vec<&str> = input.char_indices().map(|(i, c)| &input[i..i + c.len_utf8()]).collect();
-            let per_char = run_streaming(&list, &chars);
-            assert_eq!(per_char, single, "char chunks of {input:?}");
-            // Irregular chunk sizes (including chunks shorter than a
-            // held prefix).
-            for size in [1usize, 2, 3, 5] {
-                let mut pieces = Vec::new();
-                let mut rest = input;
-                while !rest.is_empty() {
-                    let mut cut = 0;
-                    for (i, c) in rest.char_indices() {
-                        if i >= size && i > cut {
-                            break;
-                        }
-                        cut = i + c.len_utf8();
-                    }
-                    pieces.push(&rest[..cut]);
-                    rest = &rest[cut..];
-                }
-                let chunked = run_streaming(&list, &pieces);
-                assert_eq!(chunked, single, "chunk size {size} of {input:?}");
-            }
-        }
     }
 
     #[test]

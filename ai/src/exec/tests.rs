@@ -31,7 +31,7 @@ fn custody_watch_outstanding_is_idempotent_after_confirmed_settlement() {
         timeout: Duration::from_secs(30),
         timeout_clamped: false,
         output_limits: OutputLimits::default(),
-        redaction: RedactionConfig::default(),
+        spill: None,
     };
     let dispatch = req.dispatch_id;
     let result = mock.execute(req, ExecControl::new(), Arc::new(NullSink));
@@ -76,7 +76,7 @@ fn prepared_request_debug_hides_the_environment_map() {
         timeout: Duration::from_secs(120),
         timeout_clamped: false,
         output_limits: OutputLimits::default(),
-        redaction: RedactionConfig::default(),
+        spill: None,
     };
     let debug = format!("{req:?}");
     assert!(!debug.contains("SECRET_VALUE"), "env value leaked: {debug}");

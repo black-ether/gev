@@ -302,7 +302,7 @@ impl UnixProcessSpec {
 /// docs, unwind custody). This function owns no reader thread: it
 /// polls the nonblocking output descriptor itself, and closes
 /// every descriptor it opened before returning. Output
-/// retention/redaction is the caller's responsibility (the
+/// retention/sanitisation is the caller's responsibility (the
 /// accepted bounded collector is wired in SE2a.3); the returned
 /// [`ExecResult::output`] is the empty excerpt in this foundation
 /// slice.
@@ -402,7 +402,6 @@ where
         duration,
         timeout_clamped: spec.timeout_clamped,
         output: OutputExcerpt::empty(),
-        redactions: 0,
         cleanup,
         custody_id: None,
         stream: None,

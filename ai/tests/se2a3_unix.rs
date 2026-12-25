@@ -31,7 +31,7 @@ use gev_ai::exec::unix_shell::{
 use gev_ai::exec::{
     CleanupStatus, CustodyId, CustodyPhase, CustodyReport, DispatchId, ExecControl, ExecOutcome,
     ExecResult, ExecutionId, ExecutionSink, NullSink, OutputLimits, OutputSnapshot,
-    PreparedExecRequest, RedactionConfig, ResolvedShell, ShellExecutor, ShutdownOutcome,
+    PreparedExecRequest, ResolvedShell, ShellExecutor, ShutdownOutcome,
     StreamCaptureReport, StreamStop,
 };
 use gev_ai::session::LoggerAttachRefusal;
@@ -117,7 +117,7 @@ fn request(
         timeout: Duration::from_secs(30),
         timeout_clamped: false,
         output_limits: OutputLimits::default(),
-        redaction: RedactionConfig::default(),
+        spill: None,
     }
 }
 
@@ -689,18 +689,17 @@ fn mailbox_progress_is_pulled_not_pushed_and_sink_untouched_during_execute() {
 }
 
 #[test]
-fn secret_split_across_chunks_never_appears_in_snapshots_or_output() {
+fn credential_shaped_output_is_raw_in_snapshots_and_result() {
     let _g = serial();
-    let dir = gev_ai::temp::TestDir::new("se2a3-secret-split");
+    let dir = gev_ai::temp::TestDir::new("se2a3-raw-output");
     let cwd = std::fs::canonicalize(dir.path()).unwrap();
     let executor = Arc::new(UnixShellExecutor::new());
-    let mut req = request(
+    let req = request(
         31,
         "printf '%*s' 4096 '' | tr ' ' x; printf 'topsecret'; sleep 0.1; printf 'value\\n'; sleep 0.1; printf '%*s' 4096 '' | tr ' ' z; printf 'after\\n'",
         &cwd,
         base_env(),
     );
-    req.redaction = RedactionConfig::new(vec!["topsecretvalue".to_string()]);
     let dispatch = req.dispatch_id;
     let runner = {
         let executor = executor.clone();
@@ -719,13 +718,13 @@ fn secret_split_across_chunks_never_appears_in_snapshots_or_output() {
     }
     let result = runner.join().expect("execution thread");
     for snap in &pulled {
-        assert!(!snap.contains("topsecretvalue"), "secret in snapshot: {snap}");
-        assert!(!snap.contains("topsecret"), "secret prefix in snapshot: {snap}");
+        assert!(!snap.contains("[redacted]"), "snapshot must be raw: {snap}");
     }
     let output = &result.output;
-    assert!(!output.text.contains("topsecretvalue"), "{output:?}");
-    assert!(!output.text.contains("topsecret"), "{output:?}");
+    assert!(!output.text.contains("[redacted]"), "{output:?}");
+    assert!(output.text.contains("topsecretvalue"), "{output:?}");
     assert!(output.text.contains("after"), "{output:?}");
+    assert!(pulled.iter().any(|s| s.contains("topsecret") || s.contains("after")));
 }
 
 #[test]
@@ -2224,7 +2223,6 @@ fn host_summary_carries_stream_completeness_and_lower_bound_wording() {
         retained_lines: 1,
         omitted_lines: 19,
         capture: gev_ai::exec::CaptureStatus::Truncated,
-        boundary_safe_redaction: false,
     };
     result.stream = Some(StreamCaptureReport {
         drain_handed_bytes: 12,
@@ -2309,7 +2307,6 @@ fn mock_progress_is_forwarded_on_poll_thread_not_worker_thread() {
         observed_bytes: 13,
         observed_lines: 1,
         truncated: false,
-        boundary_safe_redaction: true,
     });
     let sink = Arc::new(ThreadRecordingSink {
         thread: Mutex::new(None),

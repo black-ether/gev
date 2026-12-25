@@ -12,7 +12,7 @@ use gev_ai::exec::unix::CustodyRegistry;
 use gev_ai::exec::unix_shell::{resolve_unix_shell, ShellSelection, UnixShellExecutor};
 use gev_ai::exec::{
     CustodyId, CustodyPhase, CustodyReport, DispatchId, ExecControl, ExecOutcome, ExecResult,
-    ExecutionId, NullSink, OutputLimits, PreparedExecRequest, RedactionConfig, ResolvedShell,
+    ExecutionId, NullSink, OutputLimits, PreparedExecRequest, ResolvedShell,
     ShellExecutor, ShutdownOutcome,
 };
 use std::ffi::OsString;
@@ -60,7 +60,7 @@ fn request(
         timeout: Duration::from_secs(30),
         timeout_clamped: false,
         output_limits: OutputLimits::default(),
-        redaction: RedactionConfig::default(),
+        spill: None,
     }
 }
 

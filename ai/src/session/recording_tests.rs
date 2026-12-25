@@ -21,7 +21,7 @@ fn recording() -> ailog::BlockedRecording {
     fixture
 }
 
-fn request(dispatch_id: DispatchId, secrets: &SecretSet) -> PreparedExecRequest {
+fn request(dispatch_id: DispatchId) -> PreparedExecRequest {
     PreparedExecRequest {
         execution_id: ExecutionId(4),
         dispatch_id,
@@ -35,7 +35,7 @@ fn request(dispatch_id: DispatchId, secrets: &SecretSet) -> PreparedExecRequest 
         timeout: Duration::from_secs(1),
         timeout_clamped: true,
         output_limits: OutputLimits::default(),
-        redaction: RedactionConfig::with_revision(secrets.snapshot(), secrets.revision()),
+        spill: None,
     }
 }
 
@@ -86,7 +86,7 @@ fn d2_recording_cannot_change_join_publication() {
                     let (sent, wait) = mpsc::channel();
                     let (resume, gate) = mpsc::channel();
                     s.gate_worker_return(sent, gate);
-                    s.start_execution(request(dispatch, &s.secrets), mock.clone())
+                    s.start_execution(request(dispatch), mock.clone())
                         .unwrap();
                     wait.recv_timeout(LIMIT).unwrap();
                     let ticket = &s.exec_handle.as_ref().unwrap().ticket;
@@ -166,7 +166,7 @@ fn d2_recording_cannot_change_join_publication() {
                                 assert!(rows.iter().all(|r| r["kind"] != "request_start"));
                             } else {
                                 let text = end["observation"].as_str().unwrap();
-                                assert!(text.contains("[redacted]") && !text.contains("key-canary-123"));
+                                assert!(text.contains("private key-canary-123") && !text.contains("[redacted]"));
                             }
                         }
                     }
@@ -192,7 +192,7 @@ fn d2_retirement_before_worker_entry() {
         s.waiter_exit = Some(ack);
         let mock = Arc::new(MockExecutor::new());
         let dispatch = DispatchId::mint();
-        s.start_execution(request(dispatch, &s.secrets), mock.clone())
+        s.start_execution(request(dispatch), mock.clone())
             .unwrap();
         s.cancel();
         assert!(s.attach_executor(Arc::new(MockExecutor::new())).is_err());

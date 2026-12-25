@@ -497,7 +497,6 @@ fn saturation_keeps_two_footer_slots_and_suppresses_orphan_execution_end() {
         sanitised_lines_produced: 0,
         retained_lines: 0,
         omitted_lines: 0,
-        redactions: 0,
         cleanup: "complete".into(),
         capture_status: "complete".into(),
         artifact_status: "none".into()

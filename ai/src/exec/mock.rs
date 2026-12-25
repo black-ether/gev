@@ -71,12 +71,11 @@ impl MockExecutor {
         outcome: ExecOutcome,
         output: OutputExcerpt,
         cleanup: CleanupStatus,
-        redactions: usize,
+        _redactions: usize,
     ) {
         let mut result = ExecResult::new(super::ExecutionId(0), outcome);
         result.output = output;
         result.cleanup = cleanup;
-        result.redactions = redactions;
         self.script_result(result);
     }
 
@@ -431,7 +430,7 @@ mod tests {
             timeout: Duration::from_secs(120),
             timeout_clamped: false,
             output_limits: super::super::OutputLimits::default(),
-            redaction: super::super::RedactionConfig::default(),
+            spill: None,
         }
     }
 
@@ -444,7 +443,6 @@ mod tests {
             observed_bytes: 7,
             observed_lines: 1,
             truncated: false,
-            boundary_safe_redaction: false,
         });
         let result = mock.execute(
             request(11),

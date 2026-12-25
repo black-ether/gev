@@ -2,24 +2,22 @@
 //! no threads.
 //!
 //! One incremental UTF-8 decoder (replacement on invalid
-//! sequences), one streaming control-sequence sanitiser, an
-//! optional streaming secret redactor, and a fixed-size head+tail
-//! retention window (25% head / 75% tail). Decoding and tail
+//! sequences), one streaming control-sequence sanitiser, and a
+//! fixed-size head+tail retention window (25% head / 75% tail). Decoding and tail
 //! maintenance are batched/amortized so invalid input stays
 //! linear-time and memory-bounded.
 //!
 //! Accounting separates the two units explicitly:
 //! - `raw_bytes_observed`: raw bytes taken from the merged stream;
-//! - `sanitised_bytes_produced`: UTF-8 bytes of the sanitised,
-//!   redacted stream, with `retained_bytes + omitted_bytes` always
-//!   equal to it. Line counts are in the sanitised unit too.
+//! - `sanitised_bytes_produced`: UTF-8 bytes of the sanitised stream,
+//!   with `retained_bytes + omitted_bytes` always equal to it. Line
+//!   counts are in the sanitised unit too.
 //!
 //! Feed the same byte stream in any chunking and the finished
 //! excerpt is identical.
 
 use super::{CaptureStatus, OutputExcerpt, OutputLimits};
 use super::spool::SpillHandle;
-use crate::ailog::StreamingRedactor;
 
 /// Fixed decode window: the collector never materialises more
 /// than this many input bytes at once.
@@ -173,22 +171,11 @@ pub fn normalize_excerpt(excerpt: &mut OutputExcerpt, limits: OutputLimits) {
 // Presentation has its own smaller budget after reserving framing.
 // Keep escape and replacement tokens atomic at both cuts.
 pub(super) fn presentation(text: &str, limits: OutputLimits) -> String {
-    let mut head = char_boundary_floor(text, limits.head_bytes())
+    let head = char_boundary_floor(text, limits.head_bytes())
         .min(line_prefix_end(text, limits.head_lines()));
     let mut tail = char_boundary_ceil(text, text.len().saturating_sub(limits.tail_bytes()));
     let excess = count_lines(text).saturating_sub(limits.tail_lines());
     tail = tail.max(line_prefix_end(text, excess)).max(head);
-    for token in ["[redacted]"] {
-        for (start, _) in text.match_indices(token) {
-            let end = start + token.len();
-            if start < head && head < end {
-                head = start;
-            }
-            if start < tail && tail < end {
-                tail = end;
-            }
-        }
-    }
     format!("{}\n[...]\n{}", &text[..head], &text[tail..])
 }
 
@@ -277,20 +264,16 @@ pub struct BoundedCollector {
     combine_scratch: Vec<u8>,
     decode_scratch: String,
     sanitize_scratch: String,
-    redact_scratch: String,
-    redactor: Option<StreamingRedactor>,
-    boundary_safe_redaction: bool,
     spill: Option<SpillHandle>,
     spill_active: bool,
     sanitizer: Sanitizer,
     // Raw capture accounting.
     raw_bytes_observed: usize,
-    // Sanitised observation accounting (post-sanitisation, post-redaction).
+    // Sanitised observation accounting.
     sanitised_bytes_produced: usize,
     observed_newlines: usize,
     observed_has_text: bool,
     observed_ends_newline: bool,
-    redactions: usize,
     // Retention state.
     truncated: bool,
     full: String,
@@ -310,9 +293,6 @@ impl BoundedCollector {
             combine_scratch: Vec::new(),
             decode_scratch: String::new(),
             sanitize_scratch: String::new(),
-            redact_scratch: String::new(),
-            redactor: None,
-            boundary_safe_redaction: false,
             spill: None,
             spill_active: false,
             sanitizer: Sanitizer::new(),
@@ -321,7 +301,6 @@ impl BoundedCollector {
             observed_newlines: 0,
             observed_has_text: false,
             observed_ends_newline: false,
-            redactions: 0,
             truncated: false,
             full: String::new(),
             head: String::new(),
@@ -333,25 +312,14 @@ impl BoundedCollector {
         }
     }
 
-    /// A collector configured with the Session's registered-secret
-    /// set: secrets are removed across chunk and truncation
-    /// boundaries before retention, and the excerpt carries the
-    /// boundary-safe attestation.
-    pub fn with_redaction(limits: OutputLimits, secrets: &[String]) -> BoundedCollector {
-        Self::with_redaction_and_spill(limits, secrets, None)
-    }
-
-    /// Collector with boundary-safe redaction and an optional asynchronous
-    /// overflow spool. The spool receives exactly the sanitized, redacted
-    /// stream and only becomes active when an inline limit is crossed.
-    pub(crate) fn with_redaction_and_spill(
+    /// Collector with an optional asynchronous overflow spool. The
+    /// spool receives exactly the sanitized stream and only becomes
+    /// active when an inline limit is crossed.
+    pub(crate) fn with_spill(
         limits: OutputLimits,
-        secrets: &[String],
         spill: Option<SpillHandle>,
     ) -> BoundedCollector {
         let mut c = BoundedCollector::new(limits);
-        c.redactor = Some(StreamingRedactor::new(secrets));
-        c.boundary_safe_redaction = true;
         c.spill = spill;
         c
     }
@@ -372,10 +340,6 @@ impl BoundedCollector {
         self.sanitised_bytes_produced
     }
 
-    pub fn redaction_count(&self) -> usize {
-        self.redactions
-    }
-
     fn account(&mut self, extra: usize) {
         let live = self.full.len()
             + self.head.len()
@@ -383,7 +347,6 @@ impl BoundedCollector {
             + self.decode_pending.len()
             + self.decode_scratch.len()
             + self.sanitize_scratch.len()
-            + self.redact_scratch.len()
             + extra;
         if live > self.peak_working {
             self.peak_working = live;
@@ -481,23 +444,7 @@ impl BoundedCollector {
         out.clear();
         self.sanitizer.feed(text, &mut out);
         if !out.is_empty() {
-            if self.redactor.is_some() {
-                let mut redacted = std::mem::take(&mut self.redact_scratch);
-                redacted.clear();
-                let count = {
-                    let redactor = self.redactor.as_mut().expect("checked");
-                    let (clean, count) = redactor.feed(&out);
-                    redacted.push_str(&clean);
-                    count
-                };
-                self.redactions += count;
-                if !redacted.is_empty() {
-                    self.feed_sanitized(&redacted);
-                }
-                self.redact_scratch = redacted;
-            } else {
-                self.feed_sanitized(&out);
-            }
+            self.feed_sanitized(&out);
         }
         self.sanitize_scratch = out;
     }
@@ -506,8 +453,8 @@ impl BoundedCollector {
         if s.is_empty() {
             return;
         }
-        // Sanitised observation accounting (post-sanitisation,
-        // post-redaction): every byte fed here was produced.
+        // Sanitised observation accounting: every byte fed here was
+        // produced.
         self.sanitised_bytes_produced += s.len();
         self.observed_newlines += s.bytes().filter(|b| *b == b'\n').count();
         self.observed_has_text = true;
@@ -618,12 +565,7 @@ impl BoundedCollector {
     /// so far (SE2a.3 mailbox): a complete, bounded, independently
     /// sanitised display snapshot in the `OutputSnapshot`
     /// representation — the retained text (head+tail when
-    /// truncated), never a delta. The retained text has already
-    /// passed the streaming redactor, so a secret split across
-    /// chunks cannot appear here whole; a trailing partial
-    /// secret is still inside the redactor, not in the retained
-    /// text. The Session additionally re-redacts and withholds
-    /// partial-secret suffixes at its boundary.
+    /// truncated), never a delta.
     pub fn progress_snapshot(&self) -> super::OutputSnapshot {
         let (text, truncated) = if self.truncated {
             (format!("{}{}", self.head, self.tail), true)
@@ -635,28 +577,14 @@ impl BoundedCollector {
             observed_bytes: self.raw_bytes_observed,
             observed_lines: self.sanitised_lines_produced(),
             truncated,
-            boundary_safe_redaction: self.boundary_safe_redaction,
         }
     }
 
-    pub fn finish(self) -> OutputExcerpt {
-        self.finish_with_redactions().0
-    }
-
-    /// Finish, returning the excerpt and the number of secret
-    /// redactions the collector applied.
-    pub fn finish_with_redactions(mut self) -> (OutputExcerpt, usize) {
+    pub fn finish(mut self) -> OutputExcerpt {
         if !self.decode_pending.is_empty() {
             let pending = std::mem::take(&mut self.decode_pending);
             let lossy = String::from_utf8_lossy(&pending).into_owned();
             self.sanitize_and_feed_text(&lossy);
-        }
-        if let Some(redactor) = self.redactor.take() {
-            let (rest, count) = redactor.finish();
-            self.redactions += count;
-            if !rest.is_empty() {
-                self.feed_sanitized(&rest);
-            }
         }
         if self.truncated {
             self.trim_tail();
@@ -691,9 +619,8 @@ impl BoundedCollector {
             retained_lines,
             omitted_lines,
             capture,
-            boundary_safe_redaction: self.boundary_safe_redaction,
         };
-        (excerpt, self.redactions)
+        excerpt
     }
 }
 
@@ -702,18 +629,6 @@ pub fn collect(bytes: &[u8], limits: OutputLimits) -> OutputExcerpt {
     let mut c = BoundedCollector::new(limits);
     c.push(bytes);
     c.finish()
-}
-
-/// Convenience: collect with a registered-secret set, returning
-/// the excerpt and the redaction count.
-pub fn collect_with_redaction(
-    bytes: &[u8],
-    limits: OutputLimits,
-    secrets: &[String],
-) -> (OutputExcerpt, usize) {
-    let mut c = BoundedCollector::with_redaction(limits, secrets);
-    c.push(bytes);
-    c.finish_with_redactions()
 }
 
 #[cfg(test)]
@@ -725,10 +640,6 @@ mod tests {
             max_lines,
             max_bytes,
         }
-    }
-
-    fn secrets(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
     }
 
     #[test]
@@ -743,7 +654,25 @@ mod tests {
         assert_eq!(out.sanitised_lines_produced, 2);
         assert_eq!(out.retained_lines, 2);
         assert_eq!(out.omitted_lines, 0);
-        assert!(!out.boundary_safe_redaction);
+    }
+
+    #[test]
+    fn raw_credential_shaped_output_is_never_scrubbed() {
+        let secret = "sk-session-configured-key-1234567890";
+        let input = format!("before {secret} after\n");
+        let mut c = BoundedCollector::new(OutputLimits::default());
+        c.push(input.as_bytes());
+        let out = c.finish();
+        assert_eq!(out.text, input);
+        let snapshot = {
+            let mut c = BoundedCollector::new(OutputLimits::default());
+            c.push(input.as_bytes());
+            c.progress_snapshot()
+        };
+        assert_eq!(snapshot.text, input);
+        assert_eq!(out.raw_bytes_observed, input.len());
+        assert_eq!(out.sanitised_bytes_produced, input.len());
+        assert_eq!(out.omitted_bytes, 0);
     }
 
     #[test]
@@ -809,8 +738,6 @@ mod tests {
             out.sanitised_bytes_produced,
             out.retained_bytes + out.omitted_bytes
         );
-        // A split multibyte sequence across feed boundaries decodes the
-        // same as the whole stream.
         let euro = "€\n".as_bytes();
         let mut c = BoundedCollector::new(OutputLimits::default());
         for b in euro {
@@ -822,7 +749,6 @@ mod tests {
         assert_eq!(split.raw_bytes_observed, whole.raw_bytes_observed);
         assert_eq!(split.sanitised_lines_produced, whole.sanitised_lines_produced);
 
-        // Replacement expansion across truncation: invariant and omitted > 0.
         let mut c = BoundedCollector::new(limits(100, 30));
         c.push(&[0xffu8; 11]);
         let out = c.finish();
@@ -835,26 +761,11 @@ mod tests {
     }
 
     #[test]
-    fn ansi_sanitisation_and_redaction_keep_the_invariant() {
+    fn ansi_sanitisation_keeps_the_byte_and_line_invariants() {
         let bytes = b"\x1b[31mred\x1b[0m \x1b]0;title\x07tail\r\n";
         let out = collect(bytes, OutputLimits::default());
         assert_eq!(out.text, "red tail\n");
         assert_eq!(out.raw_bytes_observed, bytes.len());
-        assert_eq!(out.sanitised_bytes_produced, out.text.len());
-        assert_eq!(out.omitted_bytes, 0);
-        assert_eq!(
-            out.sanitised_bytes_produced,
-            out.retained_bytes + out.omitted_bytes
-        );
-
-        let secret = "SUPER_SECRET_TOKEN";
-        let input = format!("before {secret} after\n");
-        let (out, redactions) =
-            collect_with_redaction(input.as_bytes(), OutputLimits::default(), &secrets(&[secret]));
-        assert_eq!(out.text, "before [redacted] after\n");
-        assert_eq!(redactions, 1);
-        assert!(out.boundary_safe_redaction);
-        assert_eq!(out.raw_bytes_observed, input.len());
         assert_eq!(out.sanitised_bytes_produced, out.text.len());
         assert_eq!(out.omitted_bytes, 0);
         assert_eq!(
@@ -897,56 +808,6 @@ mod tests {
     }
 
     #[test]
-    fn redaction_holds_across_chunks_overlaps_and_truncation_seams() {
-        let token = "SECRET_PART_A";
-        let token2 = "PART_A_AND_SECRET_PART_B";
-        let list = secrets(&[token, token2]);
-        let input = format!("x {token2} y {token} z {} {token}\n", "pad".repeat(2000));
-        let (baseline, count) =
-            collect_with_redaction(input.as_bytes(), limits(20, 120), &list);
-        assert!(count >= 2, "{count}");
-        assert!(baseline.text.contains("[redacted]"));
-        assert!(!baseline.text.contains(token), "{}", baseline.text);
-        assert!(!baseline.text.contains(token2), "{}", baseline.text);
-        // Overlapping matches: the longest secret wins deterministically.
-        let (overlap, overlap_count) =
-            collect_with_redaction(token2.as_bytes(), OutputLimits::default(), &list);
-        assert_eq!(overlap.text, "[redacted]");
-        assert_eq!(overlap_count, 1);
-        for chunk_size in [1usize, 2, 3, 7, 13, 64, 4096] {
-            let mut c = BoundedCollector::with_redaction(limits(20, 120), &list);
-            for piece in input.as_bytes().chunks(chunk_size) {
-                c.push(piece);
-            }
-            let (out, n) = c.finish_with_redactions();
-            assert_eq!(out, baseline, "chunk size {chunk_size}");
-            assert_eq!(n, count, "chunk size {chunk_size}");
-            assert_eq!(
-                out.sanitised_bytes_produced,
-                out.retained_bytes + out.omitted_bytes
-            );
-        }
-        // Secret straddling the head/omitted seam must not leave a prefix
-        // or suffix in the retained text.
-        let seam = format!(
-            "a{}{}b",
-            "H".repeat(25000),
-            token
-        );
-        let (out, _) = collect_with_redaction(seam.as_bytes(), OutputLimits::default(), &list);
-        assert!(!out.text.contains("SECRET_PART"), "partial secret leaked: {}", &out.text[..out.text.len().min(200)]);
-        // Secret split across the tail retention boundary.
-        let seam2 = format!(
-            "{}{}{}",
-            token,
-            "T".repeat(50000),
-            "z"
-        );
-        let (out, _) = collect_with_redaction(seam2.as_bytes(), OutputLimits::default(), &list);
-        assert!(!out.text.contains("SECRET_PART"));
-    }
-
-    #[test]
     fn ten_mebibyte_stream_has_bounded_working_memory() {
         let block = vec![b'a'; 64 * 1024];
         let mut c = BoundedCollector::new(OutputLimits::default());
@@ -984,7 +845,6 @@ mod tests {
         assert_eq!(out.omitted_bytes, 4);
         assert_eq!(out.retained_lines, 0);
         assert_eq!(out.omitted_lines, 1);
-        // Exact fit at both limits is not truncation.
         let exact = collect(b"abc\n", limits(1, 4));
         assert_eq!(exact.capture, CaptureStatus::Complete);
         assert_eq!(exact.text, "abc\n");
@@ -993,7 +853,6 @@ mod tests {
 
     #[test]
     fn head_tail_seams_do_not_overlap_or_lose_accounting() {
-        // Distinct bytes make any duplicated or lost segment visible.
         let text: String = (0..2000)
             .map(|i| char::from(b'a' + (i % 26) as u8))
             .collect();
@@ -1001,8 +860,6 @@ mod tests {
             let out = collect(text.as_bytes(), limits(max_lines, max_bytes));
             assert!(out.retained_bytes + out.omitted_bytes == out.sanitised_bytes_produced);
             assert!(out.retained_bytes <= max_bytes || max_lines == 0);
-            // No overlap: head is a prefix, tail is a suffix, and the two
-            // cannot cover more than the produced stream.
             assert!(out.retained_bytes <= text.len());
         }
     }
@@ -1019,7 +876,6 @@ mod tests {
             retained_lines: 1,
             omitted_lines: 0,
             capture: CaptureStatus::Complete,
-            boundary_safe_redaction: true,
         };
         normalize_excerpt(&mut excerpt, limits(10, 50));
         assert_eq!(excerpt.capture, CaptureStatus::Truncated);
@@ -1034,7 +890,6 @@ mod tests {
             excerpt.sanitised_lines_produced,
             excerpt.retained_lines + excerpt.omitted_lines
         );
-        // An over-claiming inconsistent excerpt is normalized too.
         let mut bad = OutputExcerpt::empty();
         bad.text = "abc".to_string();
         bad.capture = CaptureStatus::Truncated;
@@ -1050,10 +905,6 @@ mod tests {
     #[test]
     fn invalid_utf8_large_inputs_stay_linear_and_correct() {
         use std::time::Instant;
-        // 1 MiB of invalid UTF-8, mixed valid/invalid, and 1-byte chunks.
-        // Baseline (quadratic) took ~30 s release for a single 1 MiB push;
-        // this asserts a generous bound so it catches the old behaviour
-        // without depending on tight timings.
         let start = Instant::now();
         let invalid = vec![0xffu8; 1024 * 1024];
         let out = collect(&invalid, OutputLimits::default());
@@ -1086,26 +937,16 @@ mod tests {
         );
     }
 
-    fn chunked_excerpt(
-        bytes: &[u8],
-        limits: OutputLimits,
-        chunk: usize,
-        with_secrets: Option<&[String]>,
-    ) -> (OutputExcerpt, usize) {
-        let mut c = match with_secrets {
-            Some(list) => BoundedCollector::with_redaction(limits, list),
-            None => BoundedCollector::new(limits),
-        };
+    fn chunked_excerpt(bytes: &[u8], limits: OutputLimits, chunk: usize) -> OutputExcerpt {
+        let mut c = BoundedCollector::new(limits);
         for piece in bytes.chunks(chunk.max(1)) {
             c.push(piece);
         }
-        c.finish_with_redactions()
+        c.finish()
     }
 
     #[test]
     fn chunking_is_independent_when_byte_and_line_bounds_both_bind() {
-        // SE1-C2 R2 reproduction: 25-byte lines x 20,000 at default
-        // limits (retention used to depend on caller chunking).
         let input = b"aaaaaaaaaaaaaaaaaaaaaaaa\n".repeat(20_000);
         let whole = collect(&input, OutputLimits::default());
         assert!(
@@ -1115,7 +956,7 @@ mod tests {
             whole.retained_lines
         );
         for chunk in [1usize, 7, 100, 1000, 4096, 65536] {
-            let (out, _) = chunked_excerpt(&input, OutputLimits::default(), chunk, None);
+            let out = chunked_excerpt(&input, OutputLimits::default(), chunk);
             assert_eq!(out, whole, "chunk {chunk}");
             assert_eq!(
                 out.sanitised_bytes_produced,
@@ -1124,8 +965,6 @@ mod tests {
             );
         }
 
-        // Tiny limits 4 lines / 64 bytes: 82-byte chunks used to
-        // retain 24 lines (a bound violation).
         let mut tiny_input = vec![b'x'; 300];
         tiny_input.extend_from_slice(b"[redacted]");
         for _ in 0..100 {
@@ -1135,7 +974,7 @@ mod tests {
         let whole = collect(&tiny_input, tiny);
         assert!(whole.retained_bytes <= 64 && whole.retained_lines <= 4);
         for chunk in [1usize, 7, 82, 100, 4096] {
-            let (out, _) = chunked_excerpt(&tiny_input, tiny, chunk, None);
+            let out = chunked_excerpt(&tiny_input, tiny, chunk);
             assert_eq!(out, whole, "tiny chunk {chunk}");
             assert!(out.retained_bytes <= 64, "chunk {chunk}: {}", out.retained_bytes);
             assert!(out.retained_lines <= 4, "chunk {chunk}: {}", out.retained_lines);
@@ -1144,13 +983,12 @@ mod tests {
     }
 
     #[test]
-    fn chunking_matrix_covers_redaction_utf8_limits_and_overlap() {
-        let list = secrets(&["SUPER_SECRET_TOKEN", "abcd"]);
+    fn chunking_matrix_covers_utf8_limits_and_truncation() {
         let mut input = Vec::new();
-        input.extend_from_slice(b"start SUPER_SECRET_TOKEN \xff\xfe ");
+        input.extend_from_slice(b"start text \xff\xfe ");
         input.extend_from_slice("€😀".as_bytes());
         for i in 0..300 {
-            input.extend_from_slice(format!("line {i} SUPER_SECRET_TOKEN abcd ").as_bytes());
+            input.extend_from_slice(format!("line {i} value\n").as_bytes());
             input.extend_from_slice(b"\xff\n");
         }
         let cases = [
@@ -1162,134 +1000,19 @@ mod tests {
             limits(3, 7),
         ];
         for lim in cases {
-            let (base, base_n) = collect_with_redaction(&input, lim, &list);
-            assert!(!base.text.contains("SUPER_SECRET_TOKEN"));
-            assert!(!base.text.contains("abcd"));
+            let base = collect(&input, lim);
             assert_eq!(base.sanitised_bytes_produced, base.retained_bytes + base.omitted_bytes);
             assert_eq!(
                 base.sanitised_lines_produced,
                 base.retained_lines + base.omitted_lines
             );
             for chunk in [1usize, 2, 3, 7, 13, 64, 4096] {
-                let (out, n) = chunked_excerpt(&input, lim, chunk, Some(&list));
+                let out = chunked_excerpt(&input, lim, chunk);
                 assert_eq!(out, base, "limits {lim:?} chunk {chunk}");
-                assert_eq!(n, base_n, "limits {lim:?} chunk {chunk}");
                 assert!(out.retained_bytes <= lim.max_bytes, "limits {lim:?} chunk {chunk}");
                 assert!(out.retained_lines <= lim.max_lines, "limits {lim:?} chunk {chunk}");
                 assert_eq!(out.sanitised_bytes_produced, out.retained_bytes + out.omitted_bytes);
             }
         }
     }
-
-    #[test]
-    fn chunking_matrix_covers_prefix_overlapping_secrets() {
-        // Prefix-overlapping and self-overlapping secret sets must be
-        // chunk-independent, including at trim boundaries.
-        let sets: Vec<Vec<String>> = vec![
-            secrets(&["a", "abcd"]),
-            secrets(&["ab", "abcd"]),
-            secrets(&["a", "ab", "abc", "abcd"]),
-            secrets(&["abc", "bcd"]),
-            secrets(&["aa"]),
-            secrets(&["é", "éé"]),
-        ];
-        // Independently specified whole-input expectations for the
-        // complete (untruncated) case.
-        let explicit = [
-            (secrets(&["a", "abcd"]), b"abcd".as_slice(), "[redacted]".to_string()),
-            (secrets(&["ab", "abcd"]), b"xx abcd yy\n".as_slice(), "xx [redacted] yy\n".to_string()),
-            (secrets(&["abc", "bcd"]), b"abcd\n".as_slice(), "[redacted]d\n".to_string()),
-            (secrets(&["aa"]), b"aaaaa\n".as_slice(), "[redacted][redacted]a\n".to_string()),
-        ];
-        for (list, input, expected) in &explicit {
-            let whole = collect_with_redaction(input, OutputLimits::default(), list);
-            assert_eq!(&whole.0.text, expected);
-            for chunk in [1usize, 2, 3] {
-                let (out, n) = chunked_excerpt(input, OutputLimits::default(), chunk, Some(list));
-                assert_eq!(&out, &whole.0, "explicit chunk {chunk}");
-                assert_eq!(n, whole.1, "explicit chunk {chunk}");
-            }
-        }
-        let mut input = Vec::new();
-        input.extend_from_slice(b"abcd abc ab a ");
-        input.extend_from_slice("aé éé €x ".as_bytes());
-        input.extend_from_slice(b"\xff\xfe ");
-        for i in 0..400 {
-            input.extend_from_slice(format!("line {i} abcd abcd abcd ").as_bytes());
-            input.extend_from_slice("éé aé ".as_bytes());
-            input.extend_from_slice(b"\xff\n");
-        }
-        let limit_sets = [
-            OutputLimits::default(),
-            limits(1000, 64),
-            limits(4, 64),
-            limits(2, 17),
-            limits(0, 0),
-            limits(3, 7),
-        ];
-        for list in &sets {
-            for lim in limit_sets {
-                let (base, base_n) = collect_with_redaction(&input, lim, list);
-                assert_eq!(
-                    base.sanitised_bytes_produced,
-                    base.retained_bytes + base.omitted_bytes
-                );
-                assert_eq!(
-                    base.sanitised_lines_produced,
-                    base.retained_lines + base.omitted_lines
-                );
-                assert!(base.retained_bytes <= lim.max_bytes);
-                assert!(base.retained_lines <= lim.max_lines);
-                for chunk in [1usize, 2, 3, 7, 13, 64, 4096] {
-                    let (out, n) = chunked_excerpt(&input, lim, chunk, Some(list));
-                    assert_eq!(out, base, "secrets {list:?} limits {lim:?} chunk {chunk}");
-                    assert_eq!(n, base_n, "secrets {list:?} limits {lim:?} chunk {chunk}");
-                    assert_eq!(
-                        out.sanitised_bytes_produced,
-                        out.retained_bytes + out.omitted_bytes
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn d2_streaming_carry_and_allocated_capacity() {
-    let key = "界\"\\token";
-    let keys = vec![key.to_string(), "界".into(), "~".into()];
-    let text = "界\x1b[0m\"\\token~tail";
-    for i in 0..=text.len() {
-        let mut c = BoundedCollector::with_redaction(OutputLimits::default(), &keys);
-        c.push(&text.as_bytes()[..i]);
-        c.push(&text.as_bytes()[i..]);
-        assert_eq!(c.finish().text, "[redacted][redacted]tail");
-    }
-    let mut c = BoundedCollector::with_redaction(OutputLimits::default(), &keys);
-    let block = vec![b'a'; 32768];
-    let mut peak = 0;
-    let mut carry = 0;
-    for _ in 0..257 {
-        c.push(&block);
-        let (len, capacity) = c.redactor.as_ref().unwrap().carry();
-        assert!(len < key.len());
-        carry = carry.max(capacity);
-        peak = peak.max(
-            c.decode_pending.capacity()
-                + c.combine_scratch.capacity()
-                + c.decode_scratch.capacity()
-                + c.sanitize_scratch.capacity()
-                + c.redact_scratch.capacity()
-                + c.full.capacity()
-                + c.head.capacity()
-                + c.tail.capacity()
-                + capacity,
-        );
-    }
-    println!(
-        "allocated buffers {peak}, carry {carry}, estimated {}",
-        c.peak_working_memory_bytes()
-    );
-    assert!(peak < 512 * 1024 && carry <= key.len());
-    assert!(c.finish().truncated());
 }

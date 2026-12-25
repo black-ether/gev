@@ -100,7 +100,6 @@ pub(super) fn pre_spawn_run(
             duration: started.elapsed(),
             timeout_clamped,
             output: OutputExcerpt::empty(),
-            redactions: 0,
             cleanup,
             custody_id: None,
             stream: None,

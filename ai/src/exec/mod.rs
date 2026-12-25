@@ -200,7 +200,7 @@ impl CaptureStatus {
 /// - raw capture: `raw_bytes_observed` counts the bytes taken from the
 ///   merged stream before any decoding or sanitisation;
 /// - sanitised UTF-8 observation: `sanitised_bytes_produced` counts the
-///   UTF-8 bytes of the sanitised, redacted stream, and
+///   UTF-8 bytes of the sanitised stream, and
 ///   `retained_bytes = text.len()` + `omitted_bytes` always equals it.
 ///
 /// Line counts are in the sanitised observation unit as well.
@@ -211,8 +211,8 @@ pub struct OutputExcerpt {
     pub text: String,
     /// Raw byte count observed from the merged stream (capture unit).
     pub raw_bytes_observed: usize,
-    /// Sanitised UTF-8 bytes produced (post-sanitisation and
-    /// post-redaction); equals `retained_bytes + omitted_bytes`.
+    /// Sanitised UTF-8 bytes produced; equals
+    /// `retained_bytes + omitted_bytes`.
     pub sanitised_bytes_produced: usize,
     /// UTF-8 byte count of `text`.
     pub retained_bytes: usize,
@@ -226,11 +226,6 @@ pub struct OutputExcerpt {
     pub omitted_lines: usize,
     /// Whether a retention bound forced head+tail truncation.
     pub capture: CaptureStatus,
-    /// True only when the excerpt was produced with boundary-safe
-    /// redaction of the registration set carried by the request.
-    /// The Session fails closed on a truncated excerpt whose
-    /// producer cannot make that claim while secrets are registered.
-    pub boundary_safe_redaction: bool,
 }
 
 impl OutputExcerpt {
@@ -245,78 +240,11 @@ impl OutputExcerpt {
             retained_lines: 0,
             omitted_lines: 0,
             capture: CaptureStatus::Complete,
-            boundary_safe_redaction: false,
         }
     }
 
     pub fn truncated(&self) -> bool {
         self.capture == CaptureStatus::Truncated
-    }
-}
-
-/// The registered-secret set carried with a prepared request so an
-/// executor's bounded collector can redact across chunk and
-/// truncation boundaries without the Session importing executor
-/// internals. Its `Debug` never prints secret values.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct RedactionConfig {
-    secrets: Vec<String>,
-    /// Revision of the secret set when `secrets` was snapshotted.
-    revision: u64,
-    /// Optional per-execution overflow spool attached by the Session.
-    spill: Option<spool::SpillHandle>,
-}
-
-impl RedactionConfig {
-    pub fn new(secrets: Vec<String>) -> RedactionConfig {
-        RedactionConfig {
-            secrets,
-            revision: 0,
-            spill: None,
-        }
-    }
-
-    /// A config carrying the secret set's revision alongside the
-    /// secrets taken in the same snapshot.
-    pub fn with_revision(secrets: Vec<String>, revision: u64) -> RedactionConfig {
-        RedactionConfig {
-            secrets,
-            revision,
-            spill: None,
-        }
-    }
-
-    pub(crate) fn with_spill(mut self, spill: Option<spool::SpillHandle>) -> RedactionConfig {
-        self.spill = spill;
-        self
-    }
-
-    pub(crate) fn spill(&self) -> Option<spool::SpillHandle> {
-        self.spill.clone()
-    }
-
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    pub fn secrets(&self) -> &[String] {
-        &self.secrets
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.secrets.is_empty()
-    }
-
-    pub fn redact(&self, text: &str) -> (String, usize) {
-        crate::ailog::redact_with(&self.secrets, text)
-    }
-}
-
-impl std::fmt::Debug for RedactionConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RedactionConfig")
-            .field("secret_count", &self.secrets.len())
-            .finish()
     }
 }
 
@@ -336,9 +264,8 @@ pub struct PreparedExecRequest {
     /// no harness timeout ceiling, so preparation reports `false`.
     pub timeout_clamped: bool,
     pub output_limits: OutputLimits,
-    /// Registered secrets the executor must apply through its
-    /// collector (see `OutputExcerpt::boundary_safe_redaction`).
-    pub redaction: RedactionConfig,
+    /// Optional per-execution overflow spool attached by the Session.
+    pub spill: Option<spool::SpillHandle>,
 }
 
 impl std::fmt::Debug for PreparedExecRequest {
@@ -353,7 +280,7 @@ impl std::fmt::Debug for PreparedExecRequest {
             .field("timeout", &self.timeout)
             .field("timeout_clamped", &self.timeout_clamped)
             .field("output_limits", &self.output_limits)
-            .field("redaction", &self.redaction)
+            .field("spill", &self.spill)
             .finish()
     }
 }
@@ -392,11 +319,9 @@ impl ExecControl {
 ///   one another or be dropped; a host renders each one on its own
 ///   and never concatenates snapshots.
 /// - The snapshot must be generated from output that has already
-///   passed through the executor's sanitisation, boundary-safe
-///   redaction and bounded-retention stages (the same collector
-///   pipeline that produces `OutputExcerpt`), so a secret split
-///   across input chunks or a truncation seam cannot reach a
-///   snapshot.
+///   passed through the executor's sanitisation and bounded-retention
+///   stages (the same collector pipeline that produces
+///   `OutputExcerpt`).
 /// - `observed_bytes` is the raw byte count observed from the
 ///   merged stream so far (capture unit, same as
 ///   `OutputExcerpt::raw_bytes_observed`).
@@ -407,13 +332,6 @@ impl ExecControl {
 ///   excerpt with an omitted middle (the bounded-retention stage);
 ///   false means `text` is the complete sanitised output observed
 ///   so far.
-/// - `boundary_safe_redaction` carries the same attestation as
-///   `OutputExcerpt::boundary_safe_redaction`: true only when the
-///   snapshot text was produced after boundary-safe redaction of
-///   the request's registered-secret set. The Session forwards only
-///   attested snapshots (whole-snapshot redacted again against the
-///   live secret set); an unattested or otherwise unsafe snapshot is
-///   omitted rather than exposing potentially sensitive fragments.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OutputSnapshot {
     /// Complete display snapshot text (not an incremental chunk).
@@ -425,10 +343,6 @@ pub struct OutputSnapshot {
     /// True when `text` is a bounded head+tail excerpt with an
     /// omitted middle.
     pub truncated: bool,
-    /// True only when `text` was generated through boundary-safe
-    /// redaction of the request's registered-secret set.
-    #[serde(default)]
-    pub boundary_safe_redaction: bool,
 }
 
 /// Progress-only sink. Methods never block, return no disposition,
@@ -585,7 +499,6 @@ pub struct ExecResult {
     pub duration: Duration,
     pub timeout_clamped: bool,
     pub output: OutputExcerpt,
-    pub redactions: usize,
     pub cleanup: CleanupStatus,
     /// Custody token for unresolved process custody at the
     /// moment this result is delivered (SE2a.3): `Some` only
@@ -619,7 +532,6 @@ impl ExecResult {
             duration: Duration::ZERO,
             timeout_clamped: false,
             output: OutputExcerpt::empty(),
-            redactions: 0,
             cleanup: CleanupStatus::Complete,
             custody_id: None,
             stream: None,
@@ -839,21 +751,10 @@ pub enum ShutdownOutcome {
 ///   or with cleanup status != `Complete` naming the specific
 ///   unreclaimed resource. Returning with a still-blocked detached
 ///   reader is a contract violation, not a cleanup status.
-/// - **Redaction:** configure the bounded collector with
-///   `req.redaction` so registered secrets are removed across chunk
-///   and truncation boundaries; set
-///   `OutputExcerpt::boundary_safe_redaction = true` only when that
-///   was done. If the executor cannot establish safe excerpt
-///   handling it must leave the flag false and the Session fails
-///   closed for a truncated excerpt.
 /// - **Progress snapshots:** emit [`OutputSnapshot`]s as complete,
 ///   bounded, independently sanitised display snapshots generated
 ///   from output that has already passed through the collector's
-///   sanitisation, boundary-safe redaction and bounded-retention
-///   stages; set `OutputSnapshot::boundary_safe_redaction = true`
-///   only when that was done. The Session omits snapshots whose
-///   safety cannot be established, and redacts every forwarded
-///   snapshot again against the live registered-secret set.
+///   sanitisation and bounded-retention stages.
 /// - **Output bounds:** respect `req.output_limits`; the Session
 ///   re-enforces them at the replacement boundary.
 /// - **Identity:** Session owns the execution ID and timeout-clamp
@@ -930,10 +831,9 @@ pub trait ShellExecutor: Send + Sync {
     /// Sessions sharing an executor cannot collide or read each
     /// other's progress. The Unix executor's supervisor callback
     /// only publishes to its bounded per-dispatch mailbox; the
-    /// Session forwards what this returns through its redaction
-    /// boundary on `poll()`. The default is safe here because a
-    /// missing snapshot is a droppable progress hint, never a
-    /// safety fact.
+    /// Session forwards what this returns on `poll()`. The default
+    /// is safe here because a missing snapshot is a droppable
+    /// progress hint, never a safety fact.
     fn take_progress(&self, _dispatch: DispatchId) -> Option<OutputSnapshot> {
         None
     }
@@ -1415,7 +1315,6 @@ fn end_record(turn_id: u64, result: &ExecResult, artifact_status: &str) -> Execu
         sanitised_lines_produced: result.output.sanitised_lines_produced,
         retained_lines: result.output.retained_lines,
         omitted_lines: result.output.omitted_lines,
-        redactions: result.redactions,
         cleanup: result.cleanup.as_str().to_string(),
         capture_status: result.output.capture.as_str().to_string(),
         artifact_status: artifact_status.to_string(),
@@ -1440,10 +1339,6 @@ pub struct ExecHandle {
     pub(crate) output_limits: OutputLimits,
     pub(crate) logger: Option<Arc<AiLogger>>,
     pub(crate) turn_id: u64,
-    /// Secret-set revision the execution's redaction config was
-    /// collected against; truncated output is only trusted while
-    /// the live secret set still has this revision.
-    pub(crate) redaction_revision: u64,
     /// The pinned executor that ran (or is running) this
     /// dispatch (SE2a.3): lets custody observers query the
     /// executor's registry for the dispatch's custody token
@@ -1472,7 +1367,6 @@ impl ExecHandle {
             output_limits,
             logger,
             turn_id,
-            redaction_revision: 0,
             executor: None,
             dispatch_id: DispatchId(0),
         }
@@ -1480,11 +1374,6 @@ impl ExecHandle {
 
     pub(crate) fn with_context(mut self, context: terminal::Context) -> Self {
         self.context = Some(context);
-        self
-    }
-
-    pub(crate) fn with_redaction_revision(mut self, revision: u64) -> ExecHandle {
-        self.redaction_revision = revision;
         self
     }
 
@@ -1514,7 +1403,6 @@ fn parked_result(execution_id: ExecutionId, outcome: ExecOutcome, cleanup: Clean
         duration: Duration::ZERO,
         timeout_clamped: false,
         output: OutputExcerpt::empty(),
-        redactions: 0,
         cleanup,
         custody_id: None,
         stream: None,
@@ -1578,16 +1466,15 @@ pub fn resolve_lexical_path(base: &Path, path: &Path) -> PathBuf {
 pub fn collect_for_request(
     req: &PreparedExecRequest,
     chunks: &[&[u8]],
-) -> (OutputExcerpt, usize) {
-    let mut collector = collector::BoundedCollector::with_redaction_and_spill(
+) -> OutputExcerpt {
+    let mut collector = collector::BoundedCollector::with_spill(
         req.output_limits,
-        req.redaction.secrets(),
-        req.redaction.spill(),
+        req.spill.clone(),
     );
     for chunk in chunks {
         collector.push(chunk);
     }
-    collector.finish_with_redactions()
+    collector.finish()
 }
 
 #[cfg(test)]

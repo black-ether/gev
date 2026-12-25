@@ -1,5 +1,6 @@
 //! Poll-boundary observations, independent of recording and IPC.
 use super::*;
+use crate::ailog::redact_with;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestOrigin {
@@ -100,8 +101,11 @@ pub enum ExecutionTransition {
 }
 
 impl DispatchDescription {
-    pub(super) fn new(origin: RequestOrigin, req: &PreparedExecRequest) -> Self {
-        let secrets = req.redaction.secrets();
+    pub(super) fn new(
+        origin: RequestOrigin,
+        req: &PreparedExecRequest,
+        secrets: &[String],
+    ) -> Self {
         Self {
             origin,
             execution_id: req.execution_id,
@@ -191,13 +195,7 @@ impl Session {
     }
 
     pub fn live_dispatch(&self) -> Option<DispatchDescription> {
-        let (revision, description) = self.live_description.as_ref()?;
-        let mut view = description.clone();
-        if self.secrets.revision() != *revision {
-            view.command = DisplayField::withheld();
-            view.cwd = DisplayField::withheld();
-        }
-        Some(view)
+        self.live_description.clone()
     }
 
     pub fn request_ordinal(&self) -> u64 {

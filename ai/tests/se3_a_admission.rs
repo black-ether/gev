@@ -39,7 +39,7 @@ mod native {
         use super::*;
         use gev_ai::exec::unix::test_support;
         use gev_ai::exec::unix_shell::{resolve_unix_shell, ShellSelection};
-        use gev_ai::exec::{OutputLimits, RedactionConfig, ResolvedShell};
+        use gev_ai::exec::{OutputLimits, ResolvedShell};
 
         pub(crate) fn cwd(dir: &gev_ai::temp::TestDir) -> PathBuf {
             std::fs::canonicalize(dir.path()).expect("canonical cwd")
@@ -75,7 +75,7 @@ mod native {
                 timeout: Duration::from_secs(30),
                 timeout_clamped: false,
                 output_limits: OutputLimits::default(),
-                redaction: RedactionConfig::default(),
+                spill: None,
             }
         }
 
@@ -110,7 +110,7 @@ mod native {
         use gev_ai::exec::windows_shell::{
             prepare_shell_and_env, test_support, ShellSelection,
         };
-        use gev_ai::exec::{OutputLimits, RedactionConfig, ResolvedShell};
+        use gev_ai::exec::{OutputLimits, ResolvedShell};
 
         pub(crate) fn cwd(dir: &gev_ai::temp::TestDir) -> PathBuf {
             dir.path().to_path_buf()
@@ -155,7 +155,7 @@ mod native {
                 timeout: Duration::from_secs(30),
                 timeout_clamped: false,
                 output_limits: OutputLimits::default(),
-                redaction: RedactionConfig::default(),
+                spill: None,
             }
         }
 

@@ -14,7 +14,7 @@ use gev_ai::exec::unix_shell::{
 };
 use gev_ai::exec::{
     build_child_environment, CleanupStatus, ExecControl, ExecDialect, ExecOutcome, ExecutionId,
-    OutputLimits, PreparedExecRequest, RedactionConfig, ResolvedShell,
+    OutputLimits, PreparedExecRequest, ResolvedShell,
     DETERMINISTIC_ENV_ADDITIONS,
 };
 use std::ffi::{OsStr, OsString};
@@ -50,7 +50,7 @@ fn request(command: &str, cwd: &Path, env: Vec<(OsString, OsString)>) -> Prepare
         timeout: Duration::from_secs(10),
         timeout_clamped: false,
         output_limits: OutputLimits::default(),
-        redaction: RedactionConfig::default(),
+        spill: None,
     }
 }
 

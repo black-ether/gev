@@ -4,12 +4,11 @@
 use gev_ai::ailog::{AiLogger, TargetInfo};
 use gev_ai::client::{AiConfig, AiProviders, Capabilities, ChatMessage};
 use gev_ai::context::{system_content, HostPromptKind};
-use gev_ai::exec::collector::collect_with_redaction;
 use gev_ai::exec::mock::MockExecutor;
 use gev_ai::exec::{
     resolve_lexical_path, write_execution_end, write_execution_start, CaptureStatus, CleanupStatus,
     ExecControl, ExecDialect, ExecOutcome, ExecResult, ExecScope, ExecutionId, ExecutionSink,
-    OutputExcerpt, OutputLimits, OutputSnapshot, PreparedExecRequest, RedactionConfig,
+    OutputExcerpt, OutputLimits, OutputSnapshot, PreparedExecRequest,
     ResolvedShell, ShellExecutor,
 };
 use gev_ai::session::{
@@ -726,7 +725,6 @@ fn se1_logger_absence_changes_nothing_about_result_delivery() {
             retained_lines: 1,
             omitted_lines: 0,
             capture: CaptureStatus::Complete,
-            boundary_safe_redaction: false,
         },
         CleanupStatus::Complete,
         0,
@@ -1238,7 +1236,7 @@ fn se1_cancellation_during_blocking_execute_and_precancelled_control() {
             timeout: Duration::from_secs(120),
             timeout_clamped: false,
             output_limits: Default::default(),
-            redaction: RedactionConfig::default(),
+            spill: None,
         };
         write_execution_start(Some(&logger), 1, (1, 1), &request);
         let result = mock.execute(
@@ -1421,7 +1419,6 @@ fn big_excerpt() -> OutputExcerpt {
         retained_lines: 1,
         omitted_lines: 0,
         capture: CaptureStatus::Complete,
-        boundary_safe_redaction: false,
     }
 }
 
@@ -1677,7 +1674,6 @@ fn se1_result_observations_cover_variants_cleanup_counts_and_inert_delimiters() 
         retained_lines: 1,
         omitted_lines: 19,
         capture: CaptureStatus::Truncated,
-        boundary_safe_redaction: false,
     };
     mock.script_result_with(
         ExecOutcome::Exited(0),
@@ -1691,7 +1687,6 @@ fn se1_result_observations_cover_variants_cleanup_counts_and_inert_delimiters() 
             retained_lines: 1,
             omitted_lines: 0,
             capture: CaptureStatus::Complete,
-            boundary_safe_redaction: false,
         },
         CleanupStatus::Complete,
         0,
@@ -1739,7 +1734,6 @@ fn se1_result_observations_cover_variants_cleanup_counts_and_inert_delimiters() 
             retained_lines: 4,
             omitted_lines: 0,
             capture: CaptureStatus::Complete,
-            boundary_safe_redaction: false,
         },
         CleanupStatus::Complete,
         0,
@@ -1789,7 +1783,6 @@ fn se1_result_observations_cover_variants_cleanup_counts_and_inert_delimiters() 
     assert_eq!(completed[5].outcome, "uncertain");
     assert_eq!(completed[5].cleanup, "failed");
     assert_eq!(completed[5].cleanup_reason.as_deref(), Some("reader still blocked"));
-    assert_eq!(completed[5].redactions, 2);
     assert_eq!(completed[6].exit_code, Some(5));
 
     let obs = observations(&session);
@@ -1866,7 +1859,6 @@ impl ShellExecutor for SecondExecutor {
             retained_lines: 1,
             omitted_lines: 0,
             capture: CaptureStatus::Complete,
-            boundary_safe_redaction: false,
         };
         result
     }
@@ -1918,7 +1910,6 @@ fn se1_executor_substitution_runs_the_same_session_flow() {
             retained_lines: 1,
             omitted_lines: 0,
             capture: CaptureStatus::Complete,
-            boundary_safe_redaction: false,
         },
         CleanupStatus::Complete,
         0,
@@ -1980,7 +1971,6 @@ impl ShellExecutor for OrderCheckingExecutor {
             retained_lines: 1,
             omitted_lines: 0,
             capture: CaptureStatus::Complete,
-            boundary_safe_redaction: false,
         };
         result
     }
@@ -2207,7 +2197,7 @@ fn se1_b1_send_while_execution_live_is_refused_without_mutating_active_turn() {
 }
 
 #[test]
-fn se1_b2_secret_scrubbed_from_observations_requests_diagnostics_and_progress() {
+fn se1_b2_credential_shaped_output_is_raw_across_session_surfaces() {
     for with_logger in [true, false] {
         let tmp = TempDir::new(if with_logger { "b2-log" } else { "b2-nolog" });
         let stub = start_stub(vec![
@@ -2230,7 +2220,7 @@ fn se1_b2_secret_scrubbed_from_observations_requests_diagnostics_and_progress() 
         mock.script_result_with(
             ExecOutcome::Exited(0),
             OutputExcerpt {
-                text: first_text,
+                text: first_text.clone(),
                 raw_bytes_observed: first_len,
                 sanitised_bytes_produced: first_len,
                 retained_bytes: first_len,
@@ -2239,9 +2229,10 @@ fn se1_b2_secret_scrubbed_from_observations_requests_diagnostics_and_progress() 
                 retained_lines: 1,
                 omitted_lines: 0,
                 capture: CaptureStatus::Complete,
-                boundary_safe_redaction: true,
             },
-            CleanupStatus::Failed(gev_ai::exec::CleanupFailure::new(format!("cleanup failed {canary}"))),
+            CleanupStatus::Failed(gev_ai::exec::CleanupFailure::new(format!(
+                "cleanup failed {canary}"
+            ))),
             0,
         );
         mock.script_result_with(
@@ -2251,23 +2242,17 @@ fn se1_b2_secret_scrubbed_from_observations_requests_diagnostics_and_progress() 
             0,
         );
         let split = 10;
-        // Complete cumulative display snapshots (SE1-C2): each is an
-        // independently sanitised snapshot, attested boundary-safe.
-        // The first ends in a prefix of the secret, which the
-        // Session's sink withholds rather than exposing.
         mock.script_progress(OutputSnapshot {
             text: format!("start {}", &canary[..split]),
             observed_bytes: 6 + split,
             observed_lines: 1,
             truncated: false,
-            boundary_safe_redaction: true,
         });
         mock.script_progress(OutputSnapshot {
             text: format!("start {canary} end"),
             observed_bytes: 6 + canary.len() + 4,
             observed_lines: 1,
             truncated: false,
-            boundary_safe_redaction: true,
         });
         let received_snapshots = Arc::new(Mutex::new(Vec::new()));
         let mut session = shell_session(
@@ -2291,9 +2276,6 @@ fn se1_b2_secret_scrubbed_from_observations_requests_diagnostics_and_progress() 
                 .iter()
                 .any(|o| matches!(o, Outcome::ExecutionCompleted { .. }))
         }));
-        // The first scripted result carried a non-Complete cleanup; the
-        // mock minted custody evidence and the Session barrier holds
-        // until it is explicitly released/abandoned (SE2a.3-C1).
         if let Some(report) = session.abandon_custody() {
             assert!(report.phase.releases_barrier(), "{report:?}");
         }
@@ -2301,23 +2283,27 @@ fn se1_b2_secret_scrubbed_from_observations_requests_diagnostics_and_progress() 
         outcomes.extend(outs2);
         outcomes.extend(wait_turn_end(&mut session));
         assert_eq!(mock.calls(), 2);
-        // History and observations carry no canary.
-        for message in session.history() {
-            assert!(
-                !message.content().contains(canary),
-                "canary leaked into history: {}",
-                message.content()
-            );
-        }
         let obs = observations(&session);
         assert_eq!(obs.len(), 2, "{obs:?}");
-        for o in &obs {
-            assert!(!o.contains(canary), "canary leaked into observation: {o}");
-            assert!(!o.contains("SE1_PRIV_CANARY"), "{o}");
-            assert!(o.contains("[redacted]"), "redaction visible: {o}");
-        }
-        // Outcomes (host-facing summary) carry no canary in reasons or
-        // cleanup text.
+        assert!(
+            obs[0].contains(&first_text) && obs[0].contains(&format!("cleanup failed {canary}")),
+            "raw first observation: {}",
+            obs[0]
+        );
+        assert!(
+            obs[1].contains(&format!("spawn failed {canary}")),
+            "raw second observation: {}",
+            obs[1]
+        );
+        assert!(obs.iter().all(|o| !o.contains("[redacted]")), "{obs:?}");
+        assert!(
+            session.history().iter().any(|message| match message {
+                gev_ai::client::Message::ToolResults(results) =>
+                    results.iter().any(|result| result.bounded_text.contains(canary)),
+                _ => false,
+            }),
+            "raw credential-shaped output must reach history"
+        );
         let completed: Vec<&ExecResultSummary> = outcomes
             .iter()
             .filter_map(|o| match o {
@@ -2326,52 +2312,42 @@ fn se1_b2_secret_scrubbed_from_observations_requests_diagnostics_and_progress() 
             })
             .collect();
         assert_eq!(completed.len(), 2, "{outcomes:?}");
-        for summary in &completed {
-            assert!(!format!("{summary:?}").contains(canary));
-            assert!(summary.redactions >= 1, "{summary:?}");
-        }
         assert_eq!(
             completed[0].cleanup_reason.as_deref(),
-            Some("cleanup failed [redacted]")
+            Some(format!("cleanup failed {canary}").as_str())
         );
         assert_eq!(
             completed[1].reason.as_deref(),
-            Some("spawn failed [redacted]")
+            Some(format!("spawn failed {canary}").as_str())
         );
-        // Subsequent provider requests carry no canary.
         let bodies = lock_unpoisoned(&stub.bodies);
         assert_eq!(bodies.len(), 3);
-        for body in bodies.iter() {
-            let text = String::from_utf8_lossy(body);
-            assert!(!text.contains(canary), "canary leaked into provider body");
-        }
-        // Progress snapshots: each execution's replaceable mailbox
-        // coalesces its scripted snapshots to the surviving complete
-        // display snapshot, redacted as a whole; no secret prefix is
-        // exposed.
-        let snaps = lock_unpoisoned(&received_snapshots).clone();
-        assert_eq!(snaps.len(), 2, "one surviving snapshot per execution: {snaps:?}");
-        for s in &snaps {
-            assert!(!s.contains(canary), "canary in snapshot: {s}");
-            assert!(!s.contains("SE1_PRIV_C"), "partial secret in snapshot: {s}");
-            assert!(!s.contains("ANARY_SECRET"), "partial secret in snapshot: {s}");
-        }
         assert!(
-            snaps.iter().any(|s| s.contains("[redacted]")),
-            "progress redaction visible: {snaps:?}"
+            bodies
+                .iter()
+                .any(|body| String::from_utf8_lossy(body).contains(canary)),
+            "the model follow-up delivers the raw output"
+        );
+        assert!(
+            !bodies
+                .iter()
+                .skip(1)
+                .any(|body| String::from_utf8_lossy(body).contains("[redacted]")),
+            "provider bodies carry raw output"
+        );
+        drop(bodies);
+        let snaps = lock_unpoisoned(&received_snapshots).clone();
+        assert_eq!(snaps.len(), 2);
+        assert!(
+            snaps.iter().any(|s| s.contains(canary)) && snaps.iter().all(|s| !s.contains("[redacted]")),
+            "raw progress snapshots: {snaps:?}"
         );
         if let Some(logger) = &logger {
-            let mut files = Vec::new();
-            collect_files(logger.session_dir(), &mut files);
-            for file in files {
-                let bytes = std::fs::read(&file).unwrap();
-                let text = String::from_utf8_lossy(&bytes);
-                assert!(
-                    !text.contains(canary),
-                    "raw canary persisted in {}",
-                    file.display()
-                );
-            }
+            let all = all_logger_text(logger);
+            assert!(
+                !all.contains(canary),
+                "the transport/request recording boundary still scrubs the key"
+            );
         }
     }
 }
@@ -2387,7 +2363,7 @@ impl ExecutionSink for RecordingSink {
 }
 
 #[test]
-fn se1_b2_truncated_excerpt_without_boundary_safe_redaction_fails_closed() {
+fn se1_b2_truncated_excerpt_is_delivered_raw_without_withholding() {
     let tmp = TempDir::new("b2-failclosed");
     let stub = start_stub(vec![
         reply_shell(&shell_json("echo hi", None, None)),
@@ -2396,13 +2372,13 @@ fn se1_b2_truncated_excerpt_without_boundary_safe_redaction_fails_closed() {
     let cfg = config(&tmp, &stub.base_url, true);
     let canary = "TRUNCATED_SECRET_CANARY_42";
     let partial = &canary[..14];
-    let text = format!("visible prefix {partial} suffix");
+    let text = format!("visible prefix {partial} suffix {canary}");
     let text_len = text.len();
     let mock = Arc::new(MockExecutor::new());
     mock.script_result_with(
         ExecOutcome::Exited(0),
         OutputExcerpt {
-            text,
+            text: text.clone(),
             raw_bytes_observed: 4096,
             sanitised_bytes_produced: text_len,
             retained_bytes: text_len,
@@ -2411,7 +2387,6 @@ fn se1_b2_truncated_excerpt_without_boundary_safe_redaction_fails_closed() {
             retained_lines: 1,
             omitted_lines: 0,
             capture: CaptureStatus::Truncated,
-            boundary_safe_redaction: false,
         },
         CleanupStatus::Complete,
         0,
@@ -2428,13 +2403,10 @@ fn se1_b2_truncated_excerpt_without_boundary_safe_redaction_fails_closed() {
     let outcomes = wait_turn_end(&mut session);
     let obs = observations(&session);
     assert_eq!(obs.len(), 1);
-    assert!(
-        obs[0].contains("[output omitted: replacement executor did not provide boundary-safe redaction"),
-        "{}",
-        obs[0]
-    );
-    assert!(!obs[0].contains("visible prefix"), "{}", obs[0]);
-    assert!(!obs[0].contains(partial), "partial secret leaked: {}", obs[0]);
+    assert!(obs[0].contains("visible prefix"), "{}", obs[0]);
+    assert!(obs[0].contains(canary), "raw output delivered: {}", obs[0]);
+    assert!(!obs[0].contains("[redacted]"), "{}", obs[0]);
+    assert!(!obs[0].contains("[output omitted"), "{}", obs[0]);
     let summary = outcomes
         .iter()
         .find_map(|o| match o {
@@ -2442,19 +2414,16 @@ fn se1_b2_truncated_excerpt_without_boundary_safe_redaction_fails_closed() {
             _ => None,
         })
         .expect("completion outcome");
-    assert_eq!(summary.retained_bytes, 0);
-    assert_eq!(summary.omitted_bytes, text_len);
+    assert_eq!(summary.retained_bytes, text_len);
+    assert_eq!(summary.omitted_bytes, 0);
     assert_eq!(summary.sanitised_bytes_produced, text_len);
     assert_eq!(summary.raw_bytes_observed, 4096);
     let bodies = lock_unpoisoned(&stub.bodies);
-    for body in bodies.iter() {
-        let raw = String::from_utf8_lossy(body);
-        assert!(!raw.contains(partial), "partial secret in provider body");
-    }
+    assert!(String::from_utf8_lossy(&bodies[1]).contains(canary));
 }
 
 #[test]
-fn se1_b2_collector_boundary_safe_truncated_excerpt_is_delivered_redacted() {
+fn se1_b2_collector_truncated_excerpt_is_delivered_raw() {
     let tmp = TempDir::new("b2-safe");
     let secret = "SEAM_SECRET_TOKEN_99";
     let input = format!(
@@ -2463,20 +2432,17 @@ fn se1_b2_collector_boundary_safe_truncated_excerpt_is_delivered_redacted() {
         secret,
         "T".repeat(50000)
     );
-    let list = vec![secret.to_string()];
-    let (excerpt, redactions) =
-        collect_with_redaction(input.as_bytes(), OutputLimits::default(), &list);
-    assert!(excerpt.boundary_safe_redaction);
-    assert!(redactions >= 1);
+    let excerpt = gev_ai::exec::collector::collect(input.as_bytes(), OutputLimits::default());
     assert!(excerpt.truncated());
-    assert!(!excerpt.text.contains(secret));
+    assert!(!excerpt.text.contains("[redacted]"));
+    assert!(excerpt.text.contains(&secret[..12]), "{}", excerpt.text);
     let stub = start_stub(vec![
         reply_shell(&shell_json("echo hi", None, None)),
         reply_one("done"),
     ]);
     let cfg = config(&tmp, &stub.base_url, true);
     let mock = Arc::new(MockExecutor::new());
-    mock.script_result_with(ExecOutcome::Exited(0), excerpt, CleanupStatus::Complete, redactions);
+    mock.script_result_with(ExecOutcome::Exited(0), excerpt, CleanupStatus::Complete, 0);
     let mut session = shell_session(
         &cfg,
         scope(&tmp, shell_file(&tmp)),
@@ -2489,14 +2455,12 @@ fn se1_b2_collector_boundary_safe_truncated_excerpt_is_delivered_redacted() {
     let _ = wait_turn_end(&mut session);
     let obs = observations(&session);
     assert_eq!(obs.len(), 1);
-    assert!(!obs[0].contains(secret), "{}", obs[0]);
-    assert!(!obs[0].contains("SEAM_SECRET"), "{}", obs[0]);
+    assert!(!obs[0].contains("[redacted]"), "{}", obs[0]);
     assert!(
         !obs[0].contains("[output omitted"),
-        "boundary-safe output must not be failed closed: {}",
+        "truncated raw output is not failed closed: {}",
         obs[0]
     );
-    assert!(obs[0].contains("[redacted]"), "{}", obs[0]);
 }
 
 #[test]
@@ -2581,7 +2545,6 @@ impl ShellExecutor for BadMetadataExecutor {
             retained_lines: 1,
             omitted_lines: 0,
             capture: CaptureStatus::Complete,
-            boundary_safe_redaction: false,
         };
         result
     }
@@ -2712,7 +2675,6 @@ fn text_result(id: ExecutionId, outcome: ExecOutcome, text: &str) -> ExecResult 
         retained_lines: 1,
         omitted_lines: 0,
         capture: CaptureStatus::Complete,
-        boundary_safe_redaction: true,
     };
     result
 }
@@ -3017,18 +2979,17 @@ fn se1_b1c_cleanup_violation_keeps_barrier_and_reports_failure() {
     assert_eq!(Session::new().attach_executor(weak.upgrade().unwrap()), Err(LoggerAttachRefusal::CustodyOutstanding));
 }
 
-fn attested_snap(text: &str, truncated: bool, boundary_safe_redaction: bool) -> OutputSnapshot {
+fn attested_snap(text: &str, truncated: bool, _boundary_safe_redaction: bool) -> OutputSnapshot {
     OutputSnapshot {
         text: text.to_string(),
         observed_bytes: text.len(),
         observed_lines: 1,
         truncated,
-        boundary_safe_redaction,
     }
 }
 
 #[test]
-fn se1_b2p_progress_snapshots_are_whole_independently_sanitised_snapshots() {
+fn se1_b2p_progress_snapshots_are_raw_independently_sanitised_snapshots() {
     let tmp = TempDir::new("b2p-progress");
     let canary = "ROLLING_SECRET_CANARY_31";
     let stub = start_stub(vec![
@@ -3088,19 +3049,14 @@ fn se1_b2p_progress_snapshots_are_whole_independently_sanitised_snapshots() {
     let snaps = lock_unpoisoned(&received).clone();
     assert_eq!(
         snaps,
-        vec!["head [redacted] tail".to_string()],
-        "mailbox coalesces replaceable snapshots; the surviving attested \
-         snapshot is whole-redacted: {snaps:?}"
+        vec![format!("head {canary} tail")],
+        "mailbox coalesces replaceable snapshots and forwards the raw surviving snapshot: {snaps:?}"
     );
-    for s in &snaps {
-        assert!(!s.contains("ROLLING_SEC"), "partial secret in snapshot: {s}");
-        assert!(!s.contains(canary), "secret in snapshot: {s}");
-    }
-    // The final observation is complete and carries the full redaction.
+    assert!(!snaps[0].contains("[redacted]"));
     let obs = observations(&session);
     assert_eq!(obs.len(), 1);
-    assert!(obs[0].contains("output [redacted] tail"), "{}", obs[0]);
-    assert!(!obs[0].contains(canary));
+    assert!(obs[0].contains(&format!("output {canary} tail")), "{}", obs[0]);
+    assert!(!obs[0].contains("[redacted]"), "{}", obs[0]);
 }
 
 struct GateProgressExecutor {
@@ -3150,7 +3106,7 @@ impl ShellExecutor for GateProgressExecutor {
 }
 
 #[test]
-fn se1_b2p_late_registered_secret_protects_forwarded_progress() {
+fn se1_b2p_late_registered_secret_does_not_redact_progress_or_output() {
     let tmp = TempDir::new("b2p-late");
     let canary = "LATE_SECRET_CANARY_64";
     let stub = start_stub(vec![
@@ -3177,164 +3133,18 @@ fn se1_b2p_late_registered_secret_protects_forwarded_progress() {
     wait_until("executor entered", Duration::from_secs(5), || {
         *lock_unpoisoned(&entered)
     });
-    // Registered only after dispatch: the live secret set still guards
-    // every forwarded snapshot (whole-snapshot redaction).
     session.add_secret(Some(canary));
     *lock_unpoisoned(&release) = true;
     let _ = wait_turn_end(&mut session);
     let snaps = lock_unpoisoned(&received).clone();
-    assert_eq!(snaps.len(), 1);
-    assert!(!snaps[0].contains(canary), "late-registered secret leaked: {:?}", snaps[0]);
-    assert!(snaps[0].contains("[redacted]"), "{:?}", snaps[0]);
+    assert_eq!(snaps, vec![format!("progress {canary} tail")]);
+    assert!(!snaps[0].contains("[redacted]"));
     let obs = observations(&session);
-    assert!(!obs[0].contains(canary));
+    assert!(obs[0].contains(&format!("out {canary} tail")));
+    assert!(!obs[0].contains("[redacted]"));
 }
 
-#[test]
-fn se1_b3s_short_secrets_protected_across_session_surfaces() {
-    use gev_ai::ailog::ExecutionStartRecord;
-    for secret in ["z", "qz", "wqz", "vwqz"] {
-        let tmp = TempDir::new("b3s-short");
-        let stub = start_stub(vec![
-            reply_shell(&shell_json("echo hi", None, None)),
-            reply_one("done"),
-        ]);
-        let cfg = config(&tmp, &stub.base_url, true);
-        let logger = make_logger(&tmp);
-        let mock = Arc::new(MockExecutor::new());
-        let mut result = text_result(
-            ExecutionId(0),
-            ExecOutcome::Exited(0),
-            &format!("output canary-{secret}-end tail"),
-        );
-        result.cleanup = CleanupStatus::Failed(gev_ai::exec::CleanupFailure::new(format!("cleanup canary-{secret}-end")));
-        mock.script_result(result);
-        mock.script_progress(attested_snap(
-            &format!("progress canary-{secret}-end tail"),
-            false,
-            true,
-        ));
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let mut session = shell_session(
-            &cfg,
-            scope(&tmp, shell_file(&tmp)),
-            Some(logger.clone()),
-            Some(mock.clone()),
-        );
-        session.add_secret(Some(secret));
-        session
-            .attach_execution_sink(Arc::new(RecordingSink {
-                snapshots: received.clone(),
-            }))
-            .unwrap();
-        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-        wait_dispatch(&mut session);
-        let outcomes = wait_turn_end(&mut session);
-        let raw = format!("canary-{secret}-end");
-        let redacted = "canary-[redacted]-end".to_string();
-        let obs = observations(&session);
-        assert_eq!(obs.len(), 1);
-        assert!(
-            !obs[0].contains(&raw),
-            "short secret {secret:?} in observation: {}",
-            obs[0]
-        );
-        assert!(obs[0].contains(&redacted), "{}", obs[0]);
-        let summary = outcomes
-            .iter()
-            .find_map(|o| match o {
-                Outcome::ExecutionCompleted { result, .. } => Some(result),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(
-            summary.cleanup_reason.as_deref(),
-            Some(format!("cleanup {redacted}").as_str()),
-            "short secret {secret:?} in diagnostics"
-        );
-        let snaps = lock_unpoisoned(&received).clone();
-        assert_eq!(snaps.len(), 1);
-        assert!(
-            snaps[0].contains(&format!("progress {redacted} tail")),
-            "snapshot redacted: {:?}",
-            snaps[0]
-        );
-        assert!(!snaps[0].contains(&raw));
-        let bodies = lock_unpoisoned(&stub.bodies);
-        assert!(!bodies.is_empty());
-        let last_body = String::from_utf8_lossy(bodies.last().unwrap()).into_owned();
-        assert!(
-            !last_body.contains(&raw),
-            "short secret in next provider body"
-        );
-        assert!(last_body.contains(&redacted));
-        drop(bodies);
-        // Persisted command fields and payload sidecars (through the
-        // logger directly, so the model-authored command is not in the
-        // session history path).
-        let logger_tmp = TempDir::new("b3s-logger");
-        let logger2 = make_logger(&logger_tmp);
-        logger2.add_secret(Some(secret));
-        logger2.execution_start(ExecutionStartRecord {
-            turn_id: 1,
-            execution_id: 1,
-            origin_turn: 1,
-            origin_request: 1,
-            command: format!("echo {raw}"),
-            dialect: "bash".to_string(),
-            executable: "/bin/bash".to_string(),
-            cwd: "/tmp".to_string(),
-            timeout_s: 120,
-            timeout_clamped: false,
-            process_started: false,
-        });
-        let body = serde_json::json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": format!("key {raw} here")}],
-            "n": 42,
-            "b": true,
-            "z": null
-        });
-        logger2.request_start(1, 1, body.to_string().as_bytes(), "p", "m", "http://x");
-        let evs = events(&logger2);
-        let start = &events_of(&evs, "execution_start")[0];
-        assert_eq!(start["command"], format!("echo {redacted}"));
-        assert_eq!(start["kind"], "execution_start");
-        let sidecar =
-            std::fs::read_to_string(logger2.session_dir().join("payloads/t1-r1-request.json"))
-                .unwrap();
-        assert!(!sidecar.contains(&raw), "short secret persisted in sidecar");
-        let parsed: serde_json::Value =
-            serde_json::from_str(&sidecar).expect("sidecar stays valid JSON");
-        assert_eq!(parsed["n"], 42);
-        assert_eq!(parsed["b"], true);
-        assert_eq!(parsed["z"], serde_json::Value::Null);
-        assert_eq!(parsed["messages"][0]["content"], format!("key {redacted} here"));
-        // No logger file contains the raw secret-bearing sentinel.
-        let mut files = Vec::new();
-        collect_files(logger.session_dir(), &mut files);
-        collect_files(logger2.session_dir(), &mut files);
-        for file in &files {
-            let text = String::from_utf8_lossy(&std::fs::read(file).unwrap()).into_owned();
-            assert!(
-                !text.contains(&raw),
-                "short secret {secret:?} persisted in {}",
-                file.display()
-            );
-        }
-        for line in std::fs::read_to_string(logger2.session_dir().join("events.jsonl"))
-            .unwrap()
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-        {
-            serde_json::from_str::<serde_json::Value>(line).expect("event line stays valid JSON");
-        }
-    }
-}
-
-// ---- 18. SE1-C3 regressions (B2-P-R, B3-L-R, R2-R) ----
-
-fn truncated_excerpt(text: &str, boundary_safe_redaction: bool) -> OutputExcerpt {
+fn truncated_excerpt(text: &str, _boundary_safe_redaction: bool) -> OutputExcerpt {
     let bytes = text.len();
     OutputExcerpt {
         text: text.to_string(),
@@ -3346,7 +3156,6 @@ fn truncated_excerpt(text: &str, boundary_safe_redaction: bool) -> OutputExcerpt
         retained_lines: 1,
         omitted_lines: 0,
         capture: CaptureStatus::Truncated,
-        boundary_safe_redaction,
     }
 }
 
@@ -3361,311 +3170,6 @@ fn all_logger_text(logger: &AiLogger) -> String {
         }
     }
     out
-}
-
-struct LateSeamExecutor {
-    entered: Arc<Mutex<bool>>,
-    release: Arc<Mutex<bool>>,
-    canary: String,
-}
-
-impl ShellExecutor for LateSeamExecutor {
-    fn custody_status(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
-        None
-    }
-
-    fn outstanding_custody(&self) -> Vec<gev_ai::exec::CustodyReport> {
-        Vec::new()
-    }
-
-    fn shutdown(&self, _deadline: Duration) -> gev_ai::exec::ShutdownOutcome {
-        gev_ai::exec::ShutdownOutcome::Drained
-    }
-
-    fn abandon_custody(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
-        None
-    }
-
-    fn execute(
-        &self,
-        req: PreparedExecRequest,
-        _control: ExecControl,
-        sink: Arc<dyn ExecutionSink>,
-    ) -> ExecResult {
-        *lock_unpoisoned(&self.entered) = true;
-        while !*lock_unpoisoned(&self.release) {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        let c = &self.canary;
-        // Truncated snapshots whose boundary safety was attested against
-        // the prepare-time secret set: head seam prefix, tail seam suffix,
-        // a full secret, and a safe-looking truncated snapshot. All are
-        // omitted once the secret set has changed. The complete snapshot
-        // is emitted last so it is the snapshot left in the Session's
-        // single-slot replaceable mailbox.
-        sink.progress(&attested_snap(
-            &format!("headhead {}tailtailtailtail", &c[..14]),
-            true,
-            true,
-        ));
-        sink.progress(&attested_snap(
-            &format!("headhead {} tailtail", &c[c.len() - 12..]),
-            true,
-            true,
-        ));
-        sink.progress(&attested_snap(
-            &format!("head {c} tail"),
-            true,
-            true,
-        ));
-        sink.progress(&attested_snap("head safe tail", true, true));
-        sink.progress(&attested_snap(&format!("progress {c} tail"), false, true));
-        let mut result = ExecResult::new(req.execution_id, ExecOutcome::Exited(0));
-        result.output = truncated_excerpt(
-            &format!("head {} tail {c}", &c[..14]),
-            true,
-        );
-        result
-    }
-}
-
-#[test]
-fn se1_b2pr_changed_secret_set_omits_truncated_progress_and_excerpt() {
-    let canary = "LATE_SECRET_CANARY_64";
-    let partial_head = &canary[..14];
-    let partial_tail = &canary[canary.len() - 12..];
-    for with_logger in [false, true] {
-        let tmp = TempDir::new("b2pr-late-seam");
-        let stub = start_stub(vec![
-            reply_shell(&shell_json("echo hi", None, None)),
-            reply_one("done"),
-        ]);
-        let cfg = config(&tmp, &stub.base_url, true);
-        let logger = if with_logger {
-            Some(make_logger(&tmp))
-        } else {
-            None
-        };
-        let entered = Arc::new(Mutex::new(false));
-        let release = Arc::new(Mutex::new(false));
-        let exec = Arc::new(LateSeamExecutor {
-            entered: entered.clone(),
-            release: release.clone(),
-            canary: canary.to_string(),
-        });
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let mut session = shell_session(
-            &cfg,
-            scope(&tmp, shell_file(&tmp)),
-            logger.clone(),
-            Some(exec),
-        );
-        session
-            .attach_execution_sink(Arc::new(RecordingSink {
-                snapshots: received.clone(),
-            }))
-            .unwrap();
-        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-        wait_dispatch(&mut session);
-        wait_until("executor entered", Duration::from_secs(5), || {
-            *lock_unpoisoned(&entered)
-        });
-        // Registered mid-execution: the prepare-time secret set did not
-        // include it, so truncated output can no longer be trusted.
-        session.add_secret(Some(canary));
-        *lock_unpoisoned(&release) = true;
-        let _ = wait_turn_end(&mut session);
-        let snaps = lock_unpoisoned(&received).clone();
-        assert_eq!(
-            snaps,
-            vec!["progress [redacted] tail".to_string()],
-            "only the complete snapshot survives late registration (log={with_logger}): {snaps:?}"
-        );
-        let obs = observations(&session);
-        assert_eq!(obs.len(), 1);
-        assert!(
-            obs[0].contains("output omitted"),
-            "truncated final excerpt must fail closed: {}",
-            obs[0]
-        );
-        for text in [obs[0], &snaps[0]] {
-            assert!(!text.contains(canary), "full secret leaked: {text}");
-            assert!(!text.contains(partial_head), "head seam partial leaked: {text}");
-            assert!(!text.contains(partial_tail), "tail seam partial leaked: {text}");
-        }
-        for body in lock_unpoisoned(&stub.bodies).iter() {
-            let body = String::from_utf8_lossy(body);
-            assert!(!body.contains(canary), "provider body leaked full secret");
-            assert!(!body.contains(partial_head), "provider body leaked head partial");
-            assert!(!body.contains(partial_tail), "provider body leaked tail partial");
-        }
-        if let Some(logger) = &logger {
-            let all = all_logger_text(logger);
-            assert!(!all.contains(canary), "log leaked full secret");
-            assert!(!all.contains(partial_head), "log leaked head partial");
-            assert!(!all.contains(partial_tail), "log leaked tail partial");
-        }
-    }
-}
-
-#[test]
-fn se1_b2pr_secret_registered_after_preparation_before_delivery_omits_truncated() {
-    let canary = "PREP_LATE_CANARY_77";
-    let partial_head = &canary[..12];
-    let tmp = TempDir::new("b2pr-prep-late");
-    let stub = start_stub(vec![
-        reply_shell(&shell_json("echo hi", None, None)),
-        reply_one("done"),
-    ]);
-    let cfg = config(&tmp, &stub.base_url, true);
-    let mock = Arc::new(MockExecutor::new());
-    // Executor prepared its snapshots/excerpt against the prepare-time
-    // secret set (empty), then the host registers a secret before the
-    // worker enters execute. Only complete output may be forwarded.
-    mock.script_progress(attested_snap(
-        &format!("headhead {}tailtail", partial_head),
-        true,
-        true,
-    ));
-    // Complete snapshot emitted last so it survives the single-slot
-    // replaceable mailbox after the truncated snapshots.
-    mock.script_progress(attested_snap(
-        &format!("complete {canary} tail"),
-        false,
-        true,
-    ));
-    let mut result = ExecResult::new(ExecutionId(0), ExecOutcome::Exited(0));
-    result.output = truncated_excerpt(&format!("head {partial_head} tail"), true);
-    mock.script_result(result);
-    let received = Arc::new(Mutex::new(Vec::new()));
-    let mut session = shell_session(
-        &cfg,
-        scope(&tmp, shell_file(&tmp)),
-        None,
-        Some(mock.clone()),
-    );
-    session
-        .attach_execution_sink(Arc::new(RecordingSink {
-            snapshots: received.clone(),
-        }))
-        .unwrap();
-    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    let release = gate_worker(&mut session);
-    wait_dispatch(&mut session);
-    session.add_secret(Some(canary));
-    let view = session.live_dispatch().unwrap();
-    assert!(view.command.withheld && view.cwd.withheld);
-    release.send(()).unwrap();
-    let _ = wait_turn_end(&mut session);
-    let snaps = lock_unpoisoned(&received).clone();
-    assert_eq!(snaps, vec!["complete [redacted] tail".to_string()]);
-    let obs = observations(&session);
-    assert!(obs[0].contains("output omitted"), "{}", obs[0]);
-    assert!(!obs[0].contains(partial_head), "{}", obs[0]);
-    assert!(!obs[0].contains(canary), "{}", obs[0]);
-}
-
-struct UnchangedSeamsExecutor {
-    canary: String,
-    safe_truncated: OutputExcerpt,
-}
-
-impl ShellExecutor for UnchangedSeamsExecutor {
-    fn custody_status(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
-        None
-    }
-
-    fn outstanding_custody(&self) -> Vec<gev_ai::exec::CustodyReport> {
-        Vec::new()
-    }
-
-    fn shutdown(&self, _deadline: Duration) -> gev_ai::exec::ShutdownOutcome {
-        gev_ai::exec::ShutdownOutcome::Drained
-    }
-
-    fn abandon_custody(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
-        None
-    }
-
-    fn execute(
-        &self,
-        req: PreparedExecRequest,
-        _control: ExecControl,
-        sink: Arc<dyn ExecutionSink>,
-    ) -> ExecResult {
-        let c = &self.canary;
-        sink.progress(&attested_snap(&format!("progress {c} tail"), false, true));
-        sink.progress(&attested_snap(&self.safe_truncated.text, true, true));
-        let mut result = ExecResult::new(req.execution_id, ExecOutcome::Exited(0));
-        result.output = self.safe_truncated.clone();
-        result
-    }
-}
-
-#[test]
-fn se1_b2pr_unchanged_secret_set_retains_safe_complete_and_truncated_output() {
-    let canary = "UNCHANGED_SECRET_CANARY_91";
-    let tmp = TempDir::new("b2pr-unchanged");
-    let stub = start_stub(vec![
-        reply_shell(&shell_json("echo hi", None, None)),
-        reply_one("done"),
-    ]);
-    let cfg = config(&tmp, &stub.base_url, true);
-    // Honest collector-produced truncated excerpt: the secret is present
-    // at both the head and tail retention seams and removed before
-    // retention.
-    let limits = OutputLimits {
-        max_lines: 4,
-        max_bytes: 64,
-    };
-    let input = format!(
-        "HHHHHHHHHH{canary}{}{canary}TTTT",
-        "M".repeat(200)
-    );
-    let (excerpt, _) = collect_with_redaction(
-        input.as_bytes(),
-        limits,
-        &[canary.to_string()],
-    );
-    assert!(excerpt.truncated());
-    assert!(excerpt.boundary_safe_redaction);
-    assert!(!excerpt.text.contains(canary));
-    assert!(excerpt.text.contains("[redacted]"));
-    assert!(!excerpt.text.contains(&canary[..10]));
-    assert!(!excerpt.text.contains(&canary[canary.len() - 10..]));
-    let received = Arc::new(Mutex::new(Vec::new()));
-    let mut session = shell_session(
-        &cfg,
-        scope(&tmp, shell_file(&tmp)),
-        None,
-        Some(Arc::new(UnchangedSeamsExecutor {
-            canary: canary.to_string(),
-            safe_truncated: excerpt.clone(),
-        })),
-    );
-    // Registered before preparation: the collection revision matches.
-    session.add_secret(Some(canary));
-    session
-        .attach_execution_sink(Arc::new(RecordingSink {
-            snapshots: received.clone(),
-        }))
-        .unwrap();
-    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    wait_dispatch(&mut session);
-    let _ = wait_turn_end(&mut session);
-    let snaps = lock_unpoisoned(&received).clone();
-    assert_eq!(
-        snaps,
-        vec![excerpt.text.clone()],
-        "mailbox coalesces to the last safe truncated snapshot: {snaps:?}"
-    );
-    let obs = observations(&session);
-    assert_eq!(obs.len(), 1);
-    assert!(!obs[0].contains("output omitted"), "{}", obs[0]);
-    assert!(obs[0].contains("[redacted]"), "{}", obs[0]);
-    assert!(!obs[0].contains(canary), "{}", obs[0]);
-    assert!(!obs[0].contains(&canary[..10]), "{}", obs[0]);
-    assert!(!obs[0].contains(&canary[canary.len() - 10..]), "{}", obs[0]);
 }
 
 // ---- 19. SE1-C4 logger attachment lifecycle regressions ----
@@ -3729,11 +3233,9 @@ impl ShellExecutor for GatedHanaExecutor {
 
 #[test]
 fn se1_c4_attach_logger_during_live_execution_refused_without_mutation() {
-    // Hana's B2-P-R2 reproduction: a logger carrying secret B is offered
-    // while an execution is live. The invalid attachment route is closed,
-    // and B added through the supported registration path is redacted in
-    // complete progress while revision-sensitive truncated output is
-    // omitted.
+    // A logger carrying secret B is offered while an execution is live.
+    // The invalid attachment route is closed; registering B mid-execution
+    // leaves raw progress and output unchanged.
     for existing_logger in [false, true] {
         let tmp = TempDir::new("c4-live");
         let secret_a = "SE1_C4_SECRET_A_1234";
@@ -3805,7 +3307,7 @@ fn se1_c4_attach_logger_during_live_execution_refused_without_mutation() {
             "refused attachment merged Session secrets into the offered logger"
         );
         // Supported path: registering B mid-execution mutates the shared
-        // secret set in place so the live RedactingSink sees it.
+        // logger scrubbing set in place.
         session.add_secret(Some(secret_b));
         if let Some(expected) = &initial {
             assert!(
@@ -3822,28 +3324,22 @@ fn se1_c4_attach_logger_during_live_execution_refused_without_mutation() {
         let snaps = lock_unpoisoned(&received).clone();
         assert_eq!(
             snaps,
-            vec!["complete [redacted] [redacted] tail".to_string()],
-            "complete snapshot re-redacted; truncated snapshot omitted (existing={existing_logger}): {snaps:?}"
+            vec![format!("complete {secret_a} {secret_b} tail")],
+            "raw snapshot forwarded (existing={existing_logger}): {snaps:?}"
         );
-        for text in &snaps {
-            assert!(!text.contains(secret_a));
-            assert!(!text.contains(secret_b));
-            assert!(!text.contains(partial_b));
-        }
+        assert!(!snaps[0].contains("[redacted]"));
         let obs = observations(&session);
         assert_eq!(obs.len(), 1);
         assert!(
-            obs[0].contains("output omitted"),
-            "truncated final excerpt must fail closed: {}",
+            obs[0].contains(&format!("head {partial_b} tail")),
+            "raw truncated final excerpt delivered: {}",
             obs[0]
         );
-        assert!(!obs[0].contains(secret_a));
-        assert!(!obs[0].contains(secret_b));
-        assert!(!obs[0].contains(partial_b));
+        assert!(!obs[0].contains("[redacted]"));
+        assert!(!obs[0].contains("output omitted"));
         if let Some(logger) = &initial {
             let all = all_logger_text(logger);
-            assert!(!all.contains(secret_b), "log leaked full secret");
-            assert!(!all.contains(partial_b), "log leaked partial secret");
+            assert!(!all.contains(secret_b), "transport log still scrubs the full provider key");
         }
     }
 }
@@ -4105,7 +3601,6 @@ mod se2b3 {
                     assert_eq!(result.outcome, "exited");
                     assert_eq!(result.signal, None);
                     assert_eq!(result.cleanup, "complete");
-                    assert_eq!(result.redactions, 1);
                     Some(result.exit_code.unwrap())
                 }
                 _ => None,
@@ -4116,14 +3611,14 @@ mod se2b3 {
         assert_eq!(output.len(), 4);
         assert!(output
             .iter()
-            .all(|o| o.contains("result:[redacted]") && !o.contains("credential")));
+            .all(|o| o.contains("result:native-secret") && !o.contains("credential") && !o.contains("[redacted]")));
         let records = events(&logger);
         assert_eq!(events_of(&records, "execution_start").len(), 4);
         assert_eq!(events_of(&records, "execution_end").len(), 4);
         assert!(!format!("{records:?}").contains("native-secret"));
         assert!(lock_unpoisoned(&stub.bodies)
             .iter()
-            .all(|body| !String::from_utf8_lossy(body).contains("native-secret")));
+            .any(|body| String::from_utf8_lossy(body).contains("result:native-secret")));
     }
 
     #[test]
@@ -4165,7 +3660,7 @@ mod se2b3 {
             });
             assert!(lock_unpoisoned(&snapshots)
                 .iter()
-                .all(|s| s.starts_with("[redacted]") && !s.contains("native-secret")));
+                .all(|s| s.starts_with("native-secret") && !s.contains("[redacted]")));
             assert_eq!(
                 send(&mut session, &cfg, "blocked"),
                 SendOutcome::Refused(Refusal::ExecutionActive)
@@ -4974,7 +4469,7 @@ impl ShellExecutor for CollectorExecutor {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let script = lock_unpoisoned(&self.scripts).remove(0);
         let refs: Vec<&[u8]> = script.chunks.iter().map(|chunk| chunk.as_slice()).collect();
-        let (output, redactions) = gev_ai::exec::collect_for_request(&req, &refs);
+        let output = gev_ai::exec::collect_for_request(&req, &refs);
         self.entered.store(true, Ordering::SeqCst);
         if self.cancel_gate {
             while !control.is_cancelled() {
@@ -4989,7 +4484,6 @@ impl ShellExecutor for CollectorExecutor {
         };
         let mut result = ExecResult::new(req.execution_id, outcome);
         result.output = output;
-        result.redactions = redactions;
         result.cleanup = script.cleanup;
         result
     }
@@ -5070,8 +4564,8 @@ fn nt1_step4_overflow_spools_and_reports_exact_ranges() {
 }
 
 #[test]
-fn nt1_step4_profile_limits_and_redaction_apply_to_spool() {
-    let tmp = TempDir::new("step4-redact");
+fn nt1_step4_profile_limits_and_raw_output_apply_to_spool() {
+    let tmp = TempDir::new("step4-raw");
     let stub = start_stub(vec![reply_shell(&shell_json("echo big", None, None)), reply_one("done")]);
     let mut cfg = config(&tmp, &stub.base_url, true);
     cfg.max_inline_output_bytes = 4096;
@@ -5079,7 +4573,7 @@ fn nt1_step4_profile_limits_and_redaction_apply_to_spool() {
     let secret = "SPOOL_SECRET_CANARY_42";
     let mut text = String::new();
     for i in 0..20 {
-        if i == 7 {
+        if i == 0 {
             text.push_str(secret);
         } else {
             text.push_str(&format!("value-{i:02}"));
@@ -5103,12 +4597,12 @@ fn nt1_step4_profile_limits_and_redaction_apply_to_spool() {
     let _ = wait_turn_end(&mut session);
     let obs = observations(&session);
     assert_eq!(obs.len(), 1, "{obs:?}");
-    assert!(!obs[0].contains(secret), "{}", obs[0]);
+    assert!(!obs[0].contains("[redacted]"), "{}", obs[0]);
     let path = artifact_path_from(obs[0]).expect("artifact path");
     let persisted = std::fs::read_to_string(&path).unwrap();
-    assert!(!persisted.contains(secret), "secret persisted in artifact");
-    assert!(persisted.contains("[redacted]"));
-    assert!(persisted.contains("value-00\n") && persisted.contains("value-19\n"));
+    assert!(persisted.contains(secret), "credential persisted verbatim in artifact");
+    assert!(!persisted.contains("[redacted]"));
+    assert!(persisted.contains("value-01\n") && persisted.contains("value-19\n"));
     let artifact = session
         .history()
         .iter()
@@ -5325,21 +4819,20 @@ impl ShellExecutor for PausedCollectorExecutor {
     ) -> ExecResult {
         let script = lock_unpoisoned(&self.script).take().expect("one script");
         let refs: Vec<&[u8]> = script.chunks.iter().map(|chunk| chunk.as_slice()).collect();
-        let (output, redactions) = gev_ai::exec::collect_for_request(&req, &refs);
+        let output = gev_ai::exec::collect_for_request(&req, &refs);
         self.entered.store(true, Ordering::SeqCst);
         if let Some(rx) = lock_unpoisoned(&self.release).take() {
             let _ = rx.recv_timeout(Duration::from_secs(5));
         }
         let mut result = ExecResult::new(req.execution_id, script.outcome);
         result.output = output;
-        result.redactions = redactions;
         result.cleanup = script.cleanup;
         result
     }
 }
 
 #[test]
-fn nt1_step4_changed_redaction_revision_withholds_inline_and_discards_artifact() {
+fn nt1_step4_late_secret_registration_keeps_inline_and_artifact_raw() {
     let canary = "LATE_SPOOL_CANARY_77";
     let tmp = TempDir::new("step4-late-secret");
     let stub = start_stub(vec![reply_shell(&shell_json("echo big", None, None)), reply_one("done")]);
@@ -5373,15 +4866,15 @@ fn nt1_step4_changed_redaction_revision_withholds_inline_and_discards_artifact()
     let _ = wait_turn_end(&mut session);
     let obs = observations(&session);
     assert_eq!(obs.len(), 1, "{obs:?}");
-    assert!(!obs[0].contains(canary), "{}", obs[0]);
-    assert!(obs[0].contains("output omitted"), "{}", obs[0]);
-    assert!(artifact_path_from(obs[0]).is_none(), "{}", obs[0]);
-    assert_eq!(session.test_spool_counts(), (0, 0, 0));
+    assert!(!obs[0].contains("[redacted]"), "{}", obs[0]);
+    let path = artifact_path_from(obs[0]).expect("raw artifact reference");
+    let persisted = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(persisted, text);
+    assert!(!persisted.contains("[redacted]"));
     let rows = events(&logger);
-    assert_eq!(
-        events_of(&rows, "execution_end")[0]["artifact_status"],
-        "omitted_redaction_unavailable"
-    );
+    assert_eq!(events_of(&rows, "execution_end")[0]["artifact_status"], "available");
+    session.reset();
+    assert!(!path.exists());
 }
 
 #[test]
@@ -5978,8 +5471,131 @@ fn shell_hands_model_inputs_to_the_os() {
     assert!(tools[3].contains("kept"), "{}", tools[3]);
 }
 
+#[cfg(any(unix, windows))]
 #[test]
-fn nt1_step4_default_limits_trigger_overflow_and_escaped_secret_redacts_in_file() {
+fn r4_configured_key_and_credential_shaped_output_stay_raw_inline_overflow_and_recording() {
+    let _bootstrap_lock = lock_unpoisoned(&EMBEDDED_BOOTSTRAP_TEST_LOCK);
+    use gev_ai::ailog::{bootstrap_embedded_logger, RecordingStatus};
+    let tmp = TempDir::new("r4-raw-fidelity");
+    let key = "r4-configured-key-0123456789";
+    let credential_shape = "sk-credential-shaped-canary-9876543210";
+    let key_env = "GEV_R4_CONFIGURED_KEY";
+    std::env::set_var(key_env, key);
+    #[cfg(unix)]
+    let command = format!(
+        "printf '%s\\n' '{}'; i=2; while [ \"$i\" -le 39 ]; do printf 'line-%s\\n' \"$i\"; i=$((i+1)); done; printf '%s %s\\n' '{}' '{}'",
+        credential_shape, credential_shape, key
+    );
+    #[cfg(windows)]
+    let command = format!(
+        "Write-Output '{}'; 2..39 | ForEach-Object {{ Write-Output \"line-$_\" }}; Write-Output '{} {}'",
+        credential_shape, credential_shape, key
+    );
+    let stub = start_stub(vec![
+        tool_reply(
+            &[native_call(0, "call_raw", &shell_json(&command, None, None))],
+            "",
+            (10, 2),
+        ),
+        reply_one("done"),
+    ]);
+    let path = tmp.0.join("ai.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "base_url = \"{}\"\nmodel = \"stub/model\"\napi_key_env = \"{key_env}\"\n",
+            stub.base_url
+        ),
+    )
+    .unwrap();
+    let mut cfg = AiProviders::load_from(&path).resolve(None, None).unwrap();
+    cfg.capabilities = Capabilities { shell: true };
+    assert!(cfg.wants_key());
+    cfg.max_inline_output_bytes = 4096;
+    cfg.max_inline_output_lines = 8;
+    #[cfg(unix)]
+    let (shell, executor): (ResolvedShell, Arc<dyn ShellExecutor>) = {
+        use gev_ai::exec::unix_shell::{resolve_unix_shell, ShellSelection, UnixShellExecutor};
+        let shell = resolve_unix_shell(
+            ShellSelection::Auto,
+            &std::env::vars_os().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        (shell, Arc::new(UnixShellExecutor::new()))
+    };
+    #[cfg(windows)]
+    let (shell, executor): (ResolvedShell, Arc<dyn ShellExecutor>) = {
+        use gev_ai::exec::windows_shell::{resolve_windows_shell, ShellSelection};
+        use gev_ai::exec::WindowsShellExecutor;
+        let shell = resolve_windows_shell(
+            ShellSelection::Explicit("pwsh"),
+            &std::env::vars_os().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        (shell, Arc::new(WindowsShellExecutor::new()))
+    };
+    let mut env = vec![];
+    #[cfg(unix)]
+    env.push((OsString::from("PATH"), OsString::from("/usr/bin:/bin")));
+    #[cfg(windows)]
+    env.push((
+        OsString::from("SystemRoot"),
+        std::env::var_os("SystemRoot").unwrap(),
+    ));
+    let scope = ExecScope::new(tmp.0.path().to_path_buf(), shell, env);
+    let mut session = shell_session(&cfg, scope, None, Some(executor));
+    #[cfg(windows)]
+    let base = tmp.0.join("logs");
+    #[cfg(unix)]
+    let base = tmp.0.canonicalize().unwrap().join("logs");
+    let (logger, close) = bootstrap_embedded_logger(&base, session.id(), || {
+        Some((
+            vec![Some(key.to_string())],
+            serde_json::json!({"capabilities": {"shell": true}}),
+        ))
+    })
+    .unwrap();
+    session.attach_logger(logger.clone()).unwrap();
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    assert!(outcomes.iter().any(|outcome| matches!(
+        outcome,
+        Outcome::ExecutionCompleted { result, .. }
+            if result.outcome == "exited" && result.exit_code == Some(0)
+    )));
+    let obs = observations(&session);
+    assert_eq!(obs.len(), 1, "{obs:?}");
+    assert!(obs[0].contains(credential_shape), "inline result raw: {}", obs[0]);
+    assert!(obs[0].contains(key), "inline configured key raw: {}", obs[0]);
+    assert!(!obs[0].contains("[redacted]"), "{}", obs[0]);
+    let artifact_path = artifact_path_from(obs[0]).expect("overflow artifact reference");
+    let persisted = std::fs::read_to_string(&artifact_path).unwrap();
+    assert!(persisted.contains(credential_shape));
+    assert!(persisted.contains(key));
+    assert!(!persisted.contains("[redacted]"));
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 2);
+    let follow = String::from_utf8_lossy(&bodies[1]);
+    assert!(follow.contains(credential_shape) && follow.contains(key));
+    drop(bodies);
+    assert_eq!(
+        close.close(Instant::now() + Duration::from_secs(2)),
+        RecordingStatus::Complete
+    );
+    let rows = events(&logger);
+    let end = events_of(&rows, "execution_end");
+    assert_eq!(end.len(), 1, "{rows:?}");
+    let recorded = end[0]["observation"].as_str().expect("recorded tool result");
+    assert!(recorded.contains(credential_shape), "recorded raw: {recorded}");
+    assert!(recorded.contains(key), "recorded key raw: {recorded}");
+    assert!(!recorded.contains("[redacted]"), "{recorded}");
+    session.reset();
+    assert!(!artifact_path.exists());
+    std::env::remove_var(key_env);
+}
+
+#[test]
+fn nt1_step4_default_limits_trigger_overflow_and_raw_escaped_credential_in_file() {
     // Default limits: 2,000 lines / 50 KiB. A 2,100-line output spills and
     // the inline result stays within the default bounds.
     {
@@ -6002,7 +5618,7 @@ fn nt1_step4_default_limits_trigger_overflow_and_escaped_secret_redacts_in_file(
         assert_eq!(persisted, text);
         assert!(obs[0].contains("available lines: 1-2100"), "{}", obs[0]);
     }
-    // Escaped credential spelling is redacted across chunks and persisted bytes.
+    // Escaped credential-shaped text is persisted raw across chunks.
     {
         let tmp = TempDir::new("step4-escaped-secret");
         let stub = start_stub(vec![reply_shell(&shell_json("echo big", None, None)), reply_one("done")]);
@@ -6030,15 +5646,15 @@ fn nt1_step4_default_limits_trigger_overflow_and_escaped_secret_redacts_in_file(
         assert_eq!(obs.len(), 1, "{obs:?}");
         let path = artifact_path_from(obs[0]).expect("artifact");
         let persisted = std::fs::read_to_string(&path).unwrap();
-        assert!(!persisted.contains(escaped), "escaped secret persisted");
-        assert!(!persisted.contains("secret-line"), "secret fragment persisted");
-        assert!(persisted.contains("[redacted]"));
-        assert!(!obs[0].contains("secret-line"));
+        assert!(persisted.contains(escaped), "raw escaped credential text persisted");
+        assert!(persisted.contains("secret-line"));
+        assert!(!persisted.contains("[redacted]"));
+        assert!(!obs[0].contains("[redacted]"));
     }
 }
 
 #[test]
-fn nt1_step4_small_inline_budget_keeps_artifact_reference_and_short_secret_withholds_file() {
+fn nt1_step4_small_inline_budget_keeps_artifact_reference_and_short_secret_raw() {
     {
         let tmp = TempDir::new("step4-small-budget");
         let stub = start_stub(vec![reply_shell(&shell_json("echo big", None, None)), reply_one("done")]);
@@ -6086,12 +5702,9 @@ fn nt1_step4_small_inline_budget_keeps_artifact_reference_and_short_secret_withh
         let _ = wait_turn_end(&mut session);
         let obs = observations(&session);
         assert_eq!(obs.len(), 1, "{obs:?}");
-        assert!(artifact_path_from(obs[0]).is_none(), "{}", obs[0]);
-        assert!(!obs[0].contains('a'), "{}", obs[0]);
-        assert_eq!(session.test_spool_counts(), (0, 0, 0));
-        let rows = events(&logger);
-        let end = events_of(&rows, "execution_end")[0];
-        assert!(end.get("artifact").is_none());
-        assert_ne!(end["artifact_status"], "available");
+        let path = artifact_path_from(obs[0]).expect("artifact reference retained");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(!obs[0].contains("[redacted]"), "{}", obs[0]);
+        let _ = &logger;
     }
 }

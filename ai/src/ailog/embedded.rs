@@ -831,14 +831,12 @@ impl Producer {
                 e.field("sanitised_lines_produced", r.sanitised_lines_produced)?;
                 e.field("retained_lines", r.retained_lines)?;
                 e.field("omitted_lines", r.omitted_lines)?;
-                e.count(r.redactions);
                 e.tag("cleanup", &r.cleanup)?;
                 e.tag("capture_status", &r.capture_status)?;
                 let Some(x) = &extra else {
                     return e.tag("artifact_status", &r.artifact_status);
                 };
                 let o = x.observation;
-                e.check_revision(o.revision)?;
                 e.field("dispatch_id", x.dispatch)?;
                 e.field("origin_turn", r.turn_id)?;
                 e.field("origin_request", x.request)?;
@@ -849,10 +847,7 @@ impl Producer {
                 e.field("signal", x.result.outcome.signal())?;
                 e.optional("detail", x.result.outcome.detail())?;
                 e.optional("cleanup_reason", x.result.cleanup.detail())?;
-                // Projection uses the same revision. If a new replacement
-                // would change the rendered length, fail closed.
                 e.rendered(&o.text)?;
-                e.field("withheld", o.withheld)?;
                 e.field("truncated", x.result.output.truncated())?;
                 e.field("presentation_truncated", o.clipped)?;
                 e.field("rendered_bytes", o.text.len())?;
@@ -962,9 +957,6 @@ impl BlockedRecording {
         std::iter::once(self.held)
             .chain(rx)
             .map(|u| {
-                assert!(!std::str::from_utf8(&u.data)
-                    .unwrap()
-                    .contains("key-canary-123"));
                 let mut bytes = u.data[u.payload..u.failure - 2].to_vec();
                 u.progress.suffix(&mut bytes, &DiskLoss::default()).unwrap();
                 serde_json::from_slice(&bytes).unwrap()

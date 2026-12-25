@@ -57,7 +57,7 @@ fn mailbox_enforces_both_thresholds_and_removes_slots_on_unwind() {
     let dispatch = DispatchId::mint();
     let mut mailbox = ProgressMailbox::open(&executor.mailboxes, dispatch).unwrap();
     assert!(ProgressMailbox::open(&executor.mailboxes, dispatch).is_err());
-    let mut c = BoundedCollector::with_redaction(OutputLimits::default(), &["TOPSECRET".into()]);
+    let mut c = BoundedCollector::new(OutputLimits::default());
     c.push(&[b'a'; 4093]);
     mailbox.publish(&c);
     assert!(executor.take_progress(dispatch).is_none());
@@ -68,7 +68,7 @@ fn mailbox_enforces_both_thresholds_and_removes_slots_on_unwind() {
     mailbox.publish(&c);
     let first = executor.take_progress(dispatch).unwrap();
     assert_eq!(first.observed_bytes, 4096);
-    assert!(!first.text.contains("TOP"));
+    assert!(first.text.ends_with("TOP"));
     assert!(executor.take_progress(dispatch).is_none());
     // Advance past the interval without sleeping. Leave the second
     // snapshot unread and verify that the third replaces it.
@@ -78,8 +78,8 @@ fn mailbox_enforces_both_thresholds_and_removes_slots_on_unwind() {
         mailbox.publish(&c);
     }
     let last = executor.take_progress(dispatch).unwrap();
-    assert!(last.text.contains("[redacted]") && last.text.contains('d'));
-    assert!(last.boundary_safe_redaction && !last.text.contains("TOPSECRET"));
+    assert!(last.text.contains("TOPSECRET") && last.text.contains('d'));
+    assert!(!last.text.contains("[redacted]"));
     assert!(executor.take_progress(dispatch).is_none());
     drop(mailbox);
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -236,7 +236,7 @@ fn production_git_bash_and_powershell_command_lines_keep_their_shapes() {
         timeout: std::time::Duration::from_secs(30),
         timeout_clamped: false,
         output_limits: Default::default(),
-        redaction: Default::default(),
+        spill: None,
     };
 
     let bash = git_root.join("bin").join("bash.exe");
@@ -459,7 +459,7 @@ fn prepared_request_validation_and_transport_shaping() {
         timeout: std::time::Duration::from_secs(30),
         timeout_clamped: false,
         output_limits: Default::default(),
-        redaction: Default::default(),
+        spill: None,
     };
     let req = make("printf ok");
     let spec = spec_from_prepared(&req).unwrap();
@@ -553,7 +553,7 @@ fn boundary_sizes_are_exact_and_names_the_limit() {
         timeout: std::time::Duration::from_secs(30),
         timeout_clamped: false,
         output_limits: Default::default(),
-        redaction: Default::default(),
+        spill: None,
     };
     // Binary search the exact Git Bash command-length boundary in UTF-16 units.
     let mut lo = 1usize;

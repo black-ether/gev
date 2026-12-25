@@ -476,7 +476,6 @@ fn run_waiter(state: Arc<State>, wait: mpsc::Receiver<()>) {
         state.dispatch,
         handle.timeout_clamped,
         handle.output_limits,
-        handle.redaction_revision,
         handle.logger.as_deref(),
         handle.turn_id,
     );

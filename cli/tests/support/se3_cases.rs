@@ -155,7 +155,7 @@ fn assert_closed(executor: &PlatformExecutor) {
             timeout: Duration::from_secs(2),
             timeout_clamped: false,
             output_limits: Default::default(),
-            redaction: Default::default(),
+            spill: None,
         },
         ExecControl::new(),
         Arc::new(NullSink),

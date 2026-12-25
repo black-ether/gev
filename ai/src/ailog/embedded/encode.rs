@@ -215,21 +215,10 @@ impl<'a> Encoder<'a> {
         }
     }
     pub fn rendered(&mut self, value: &str) -> Result {
-        let before = self.hits;
-        self.text("observation", value)?;
-        if self.hits != before {
-            return Err(BAD.into());
-        }
-        Ok(())
-    }
-    pub fn check_revision(&self, revision: u64) -> Result {
-        if revision != self.secrets.revision {
-            return Err(BAD.into());
-        }
-        Ok(())
-    }
-    pub fn count(&mut self, n: usize) {
-        self.hits = self.hits.saturating_add(n)
+        self.consume(value.len())?;
+        self.out.write_all(b",\"observation\":\"")?;
+        fragment(self.out, value, true)?;
+        self.out.write_all(b"\"")
     }
     pub fn prompt_hash(&mut self, s: &str) -> Result {
         let mut hash = Hash(Sha256::new());
@@ -572,7 +561,7 @@ impl Encoder<'_> {
             | "omitted_storage_unavailable" | "omitted_storage_failure"
             | "omitted_quota_exhausted" | "omitted_file_limit"
             | "omitted_write_deadline" | "omitted_cancelled"
-            | "omitted_redaction_unavailable" | "omitted_reference_unfit" => {
+            | "omitted_reference_unfit" => {
                 self.field(k, v)
             }
             _ => self.text(k, v),

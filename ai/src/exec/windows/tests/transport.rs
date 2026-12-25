@@ -513,7 +513,7 @@ fn transport_spec_powershell_args_encoding_and_private_variable_isolation() {
         timeout: Duration::from_secs(30),
         timeout_clamped: true,
         output_limits: Default::default(),
-        redaction: Default::default(),
+        spill: None,
     };
     let spec = spec_from_prepared(&req).unwrap();
     assert_eq!(spec.execution_id, ExecutionId(9));
@@ -589,7 +589,7 @@ fn transport_spec_rejects_wsl_and_unverified_pinned_shells() {
         timeout: Duration::from_secs(30),
         timeout_clamped: false,
         output_limits: Default::default(),
-        redaction: Default::default(),
+        spill: None,
     };
 
     let wsl = dir.path().join("System32").join("bash.exe");
@@ -700,7 +700,7 @@ fn prepared_request(
         timeout: Duration::from_secs(10),
         timeout_clamped: false,
         output_limits: Default::default(),
-        redaction: Default::default(),
+        spill: None,
     }
 }
 

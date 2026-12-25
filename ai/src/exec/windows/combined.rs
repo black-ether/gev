@@ -12,20 +12,18 @@ pub(super) struct Capture<'a> {
 impl<'a> Capture<'a> {
     pub(super) fn new(
         limits: OutputLimits,
-        secrets: &[String],
         progress: &'a mut dyn FnMut(&BoundedCollector),
     ) -> Self {
-        Self::new_with_spill(limits, secrets, None, progress)
+        Self::new_with_spill(limits, None, progress)
     }
 
     pub(super) fn new_with_spill(
         limits: OutputLimits,
-        secrets: &[String],
         spill: Option<crate::exec::spool::SpillHandle>,
         progress: &'a mut dyn FnMut(&BoundedCollector),
     ) -> Self {
         Self {
-            collector: BoundedCollector::with_redaction_and_spill(limits, secrets, spill),
+            collector: BoundedCollector::with_spill(limits, spill),
             progress,
         }
     }
@@ -36,8 +34,8 @@ impl<'a> Capture<'a> {
         (self.progress)(&self.collector);
     }
 
-    pub(super) fn finish(self) -> (OutputExcerpt, usize) {
-        self.collector.finish_with_redactions()
+    pub(super) fn finish(self) -> OutputExcerpt {
+        self.collector.finish()
     }
 }
 
@@ -245,31 +243,29 @@ pub(super) fn finish_reader(
 fn capture_sanitizes_split_controls_and_invalid_utf8_at_both_limits() {
     use crate::exec::CaptureStatus;
     for (max_bytes, extra, capture) in [
-        (64, "", CaptureStatus::Complete),
-        (64, "x", CaptureStatus::Truncated),
+        (60, "", CaptureStatus::Complete),
+        (60, "x", CaptureStatus::Truncated),
         (128, "\ne", CaptureStatus::Truncated),
     ] {
         let mut progress = |c: &BoundedCollector| {
             let snapshot = c.progress_snapshot();
-            assert!(snapshot.boundary_safe_redaction);
-            assert!(!snapshot.text.contains("secret") && !snapshot.text.contains('\x1b'));
+            assert!(!snapshot.text.contains('\x1b'));
         };
         let limits = OutputLimits {
             max_bytes,
             max_lines: 4,
         };
-        let mut c = Capture::new(limits, &["secret".into()], &mut progress);
+        let mut c = Capture::new(limits, &mut progress);
         c.push(b"\xff\x1b[");
         c.push(b"31msec");
         c.push(b"ret\nb\nc\n");
-        // 3 replacement bytes, 10 for [redacted], 5 for the newlines
+        // 3 replacement bytes, 6 for "secret", 5 for the newlines
         // and letters, then the fourth line.
         c.push(&[b'd'; 46]);
         c.push(extra.as_bytes());
-        let (excerpt, count) = c.finish();
-        assert_eq!(count, 1);
+        let excerpt = c.finish();
         assert_eq!(excerpt.capture, capture);
-        assert!(excerpt.text.starts_with("�[redacted]"));
+        assert!(excerpt.text.starts_with("\u{fffd}secret"));
         assert!(excerpt.retained_bytes <= max_bytes && excerpt.retained_lines <= 4);
     }
 }
