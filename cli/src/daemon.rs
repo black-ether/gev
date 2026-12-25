@@ -343,6 +343,7 @@ mod local;
 mod local;
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -354,6 +355,7 @@ use gev_ai::client::{AiConfig, AiProviders, AuthMethod};
 use gev_ai::session::Session;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+use crate::embedded::{daemon_executor, ProcessExecutor};
 use crate::session_driver::{Driver, Event, LogSetting, Output, TURN_TIMEOUT};
 use crate::{Selection, Turn};
 
@@ -392,8 +394,13 @@ use crate::{Selection, Turn};
 /// binds the profile identity it was created under.
 /// 9 removes the NEED-only document `sections` field
 /// and the retired answer/outcome NEED variants.
+/// 10 was the post-R1 daemon protocol. 11 adds the
+/// session-create request's optional client environment
+/// snapshot; the snapshot is sent only when opening a
+/// new daemon session and is never logged or retained
+/// on disk.
 ///
-/// v8-to-v9 transition: a v8 daemon and a v9 client
+/// v10-to-v11 transition: a v10 daemon and a v11 client
 /// refuse each other at admission and at the
 /// request-frame check, with zero provider requests;
 /// the refusal names the incompatibility. Upgrading
@@ -406,7 +413,7 @@ use crate::{Selection, Turn};
 /// what the stop output counts, and by design they
 /// do not survive a restart. Stop the old daemon,
 /// then the new binary starts its own.
-const VERSION: u16 = 10;
+const VERSION: u16 = 11;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSY: &str = "the AI daemon is busy with another session";
@@ -455,6 +462,121 @@ struct Request {
     /// dispatches it to a daemon-owned execution that
     /// survives its consumer connections.
     detach: bool,
+    /// Full client environment snapshot, sent only when
+    /// opening a new session (one-shot or create). It is
+    /// decoded into the Session in memory and never logged.
+    environment: Option<EncodedEnvironment>,
+}
+
+/// Lossless wire form of an OsString pair list: each name/value is
+/// hex-encoded platform bytes (Unix raw bytes; Windows UTF-16LE code
+/// units), so non-UTF-8 entries survive the JSON frame intact.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncodedEnvironment {
+    entries: Vec<EncodedEnvironmentEntry>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncodedEnvironmentEntry {
+    name: String,
+    value: String,
+}
+
+impl EncodedEnvironment {
+    fn capture() -> Self {
+        Self {
+            entries: std::env::vars_os()
+                .map(|(name, value)| EncodedEnvironmentEntry {
+                    name: encode_environment_os(&name),
+                    value: encode_environment_os(&value),
+                })
+                .collect(),
+        }
+    }
+
+    fn decode(&self) -> Result<Vec<(OsString, OsString)>, ()> {
+        self.entries
+            .iter()
+            .map(|entry| {
+                Ok((
+                    decode_environment_os(&entry.name)?,
+                    decode_environment_os(&entry.value)?,
+                ))
+            })
+            .collect()
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(char::from(HEX[(byte >> 4) as usize]));
+        out.push(char::from(HEX[(byte & 0x0f) as usize]));
+    }
+    out
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn hex_decode(text: &str) -> Result<Vec<u8>, ()> {
+    let bytes = text.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return Err(());
+    }
+    bytes
+        .chunks_exact(2)
+        .map(|pair| {
+            let high = hex_nibble(pair[0]).ok_or(())?;
+            let low = hex_nibble(pair[1]).ok_or(())?;
+            Ok((high << 4) | low)
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn encode_environment_os(value: &OsStr) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    hex_encode(value.as_bytes())
+}
+
+#[cfg(unix)]
+fn decode_environment_os(text: &str) -> Result<OsString, ()> {
+    use std::os::unix::ffi::OsStringExt;
+    Ok(OsString::from_vec(hex_decode(text)?))
+}
+
+#[cfg(windows)]
+fn encode_environment_os(value: &OsStr) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    let mut bytes = Vec::new();
+    for unit in value.encode_wide() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    hex_encode(&bytes)
+}
+
+#[cfg(windows)]
+fn decode_environment_os(text: &str) -> Result<OsString, ()> {
+    use std::os::windows::ffi::OsStringExt;
+    let bytes = hex_decode(text)?;
+    if bytes.len() % 2 != 0 {
+        return Err(());
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    Ok(OsString::from_wide(&units))
 }
 
 /// A request's session selection (PG4). Exactly one of
@@ -1747,6 +1869,9 @@ fn ask_over_ipc(
     });
     let request = request_from_turn(turn, selection, system_prompt, logging, session, detach);
     write_frame(&mut stream, &request)?;
+    // The environment snapshot is no longer needed on the client once the
+    // create frame is on the wire.
+    drop(request);
     stream.set_read_timeout(Some(TURN_TIMEOUT + IO_TIMEOUT))?;
     let mut output = Output::default();
     let mut session_id = String::new();
@@ -1838,6 +1963,7 @@ fn request_from_turn(
     session: Option<SessionSel>,
     detach: bool,
 ) -> Request {
+    let sends_environment = session.as_ref().is_none_or(|sel| sel.create);
     Request {
         version: VERSION,
         selection: Selection {
@@ -1866,6 +1992,7 @@ fn request_from_turn(
         logging,
         session,
         detach,
+        environment: sends_environment.then(EncodedEnvironment::capture),
     }
 }
 
@@ -2083,6 +2210,10 @@ pub(crate) fn serve() -> io::Result<()> {
     // drops with this frame too.
     let registry = Arc::new(ExecRegistry::default());
     let ttl = session_ttl();
+    // One process-owned shell executor for every daemon session. Each
+    // fresh Session gets this Arc; retained sessions keep theirs with
+    // the session across connections.
+    let executor: ProcessExecutor = daemon_executor().map_err(|reason| invalid(&reason))?;
     // PG6 lifecycle state (L1/L4/L6''): identity and
     // start instant for status and metadata, plus the
     // one synchronized lifecycle state the accept
@@ -2171,8 +2302,9 @@ pub(crate) fn serve() -> io::Result<()> {
         let root = Arc::clone(&root);
         let store = Arc::clone(&store);
         let registry = Arc::clone(&registry);
+        let executor = Arc::clone(&executor);
         std::thread::spawn(move || {
-            let _ = serve_client(stream, &root, permit, &store, &registry, ttl);
+            let _ = serve_client(stream, &root, permit, &store, &registry, ttl, &executor);
         });
     }
 }
@@ -2897,6 +3029,7 @@ fn serve_detached(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_client(
     mut stream: local::Stream,
     root: &Path,
@@ -2904,6 +3037,7 @@ fn serve_client(
     store: &Arc<SessionStore>,
     registry: &Arc<ExecRegistry>,
     ttl: Duration,
+    executor: &ProcessExecutor,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -2923,7 +3057,7 @@ fn serve_client(
     // the old fields and default the new optional ones.
     let raw = read_frame_bytes(&mut stream)?;
     let value: serde_json::Value = serde_json::from_slice(&raw)
-        .map_err(|error| invalid(&format!("invalid AI daemon request ({error})")))?;
+        .map_err(|_| invalid("invalid AI daemon request"))?;
     if value.get("version").and_then(serde_json::Value::as_u64) != Some(u64::from(VERSION)) {
         return refuse_before_dispatch(
             &mut stream,
@@ -2940,12 +3074,12 @@ fn serve_client(
     }
     let mut request: Request = match serde_json::from_value(value) {
         Ok(request) => request,
-        Err(error) => {
+        Err(_) => {
             return refuse_before_dispatch(
                 &mut stream,
                 &mut events,
                 permit,
-                format!("invalid AI daemon request ({error})"),
+                "invalid AI daemon request".into(),
             );
         }
     };
@@ -3068,6 +3202,30 @@ fn serve_client(
             }
         }
     }
+    // A new session adopts the client's environment snapshot; a
+    // resumed retained session keeps the snapshot fixed at its
+    // creation and never replaces it. Decode failures stay generic
+    // so malformed frames cannot echo environment content.
+    let environment = match mode {
+        Mode::Resume => None,
+        _ => match &request.environment {
+            None => None,
+            Some(encoded) => match encoded.decode() {
+                Ok(env) => Some(env),
+                Err(()) => {
+                    return refuse_before_dispatch(
+                        &mut stream,
+                        &mut events,
+                        permit,
+                        "invalid AI daemon request".into(),
+                    );
+                }
+            },
+        },
+    };
+    // The decoded snapshot lives on the Session only; drop the encoded copy
+    // from the request before any dispatch work begins.
+    request.environment = None;
     let cfg = match resolve(root, &request) {
         Ok(cfg) => cfg,
         Err(reason) => {
@@ -3116,13 +3274,22 @@ fn serve_client(
             taken_last_used = Some(retained.last_used);
             Driver::from_session(retained.session, cfg, None, &request.system_prompt, host_kind)
         }
-        None => Driver::new_with_id(
-            cfg,
-            None,
-            &request.system_prompt,
-            events.session_id.clone(),
-            host_kind,
-        ),
+        None => {
+            let mut driver = Driver::new_with_id(
+                cfg,
+                None,
+                &request.system_prompt,
+                events.session_id.clone(),
+                host_kind,
+            );
+            if let Some(environment) = environment {
+                driver.set_execution_environment(environment);
+            }
+            driver
+                .attach_shell_executor(Arc::clone(executor))
+                .map_err(|_| invalid("the daemon shell executor could not be attached"))?;
+            driver
+        }
     };
     // The executing session adopted the connection's
     // identity; its turn identity is the one the
@@ -3647,6 +3814,69 @@ mod tests {
         let map = store.lock().unwrap();
         assert!(!map.contains_key("sess-old"));
         assert!(map.contains_key("sess-fresh"));
+    }
+
+    #[test]
+    fn forwarded_environment_transport_round_trips_platform_os_strings_losslessly() {
+        #[cfg(unix)]
+        let (name, value) = {
+            use std::os::unix::ffi::OsStringExt;
+            (
+                OsString::from_vec(vec![b'G', 0xff, b'_', 0x80]),
+                OsString::from_vec(vec![0xfe, b'v', b'a', b'l']),
+            )
+        };
+        #[cfg(windows)]
+        let (name, value) = {
+            use std::os::windows::ffi::OsStringExt;
+            (
+                OsString::from_wide(&[0x0047, 0xD800]),
+                OsString::from_wide(&[0xDC00, 0x0076]),
+            )
+        };
+        let encoded = EncodedEnvironment {
+            entries: vec![EncodedEnvironmentEntry {
+                name: encode_environment_os(&name),
+                value: encode_environment_os(&value),
+            }],
+        };
+        let frame = serde_json::to_vec(&encoded).unwrap();
+        let parsed: EncodedEnvironment = serde_json::from_slice(&frame).unwrap();
+        let decoded = parsed.decode().expect("lossless round trip");
+        assert_eq!(decoded, vec![(name, value)]);
+        assert!(EncodedEnvironment {
+            entries: vec![EncodedEnvironmentEntry {
+                name: "zz".into(),
+                value: "0".into(),
+            }],
+        }
+        .decode()
+        .is_err());
+    }
+
+    #[test]
+    fn environment_is_sent_only_when_opening_a_session() {
+        let one_shot =
+            request_from_turn(&Turn::bare("q"), &Selection::NONE, "", LogSetting::Off, None, false);
+        assert!(one_shot.environment.is_some());
+        let create = request_from_turn(
+            &Turn::bare("q"),
+            &Selection::NONE,
+            "",
+            LogSetting::Off,
+            Some(SessionSel::create()),
+            false,
+        );
+        assert!(create.environment.is_some());
+        let resume = request_from_turn(
+            &Turn::bare("q"),
+            &Selection::NONE,
+            "",
+            LogSetting::Off,
+            Some(SessionSel::resume("sess-x".into())),
+            false,
+        );
+        assert!(resume.environment.is_none());
     }
 
     #[test]

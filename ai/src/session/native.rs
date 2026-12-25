@@ -311,9 +311,11 @@ impl Session {
 
     fn resolve_default_scope(&self) -> Result<ExecScope, String> {
         let cwd = self.start_cwd.clone();
-        let source = exec::sanitize_environment(
-            &std::env::vars_os().collect::<Vec<(OsString, OsString)>>(),
-        );
+        let source = match &self.execution_environment {
+            Some(env) => env.clone(),
+            None => std::env::vars_os().collect::<Vec<(OsString, OsString)>>(),
+        };
+        let source = exec::sanitize_environment(&source);
         let names: Vec<OsString> = self
             .turn_config
             .as_ref()

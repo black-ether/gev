@@ -38,6 +38,21 @@ use gev_ai::exec::unix_shell::UnixShellExecutor as PlatformExecutor;
 #[cfg(windows)]
 use gev_ai::exec::WindowsShellExecutor as PlatformExecutor;
 
+/// Process-owned platform shell executor handle used by the daemon route.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) type ProcessExecutor = Arc<dyn ShellExecutor>;
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn platform_executor() -> Result<Arc<PlatformExecutor>, String> {
+    Ok(Arc::new(PlatformExecutor::for_embedded_host()?))
+}
+
+/// Construct the daemon process's single platform shell executor.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn daemon_executor() -> Result<ProcessExecutor, String> {
+    Ok(platform_executor()?)
+}
+
 pub(crate) struct ShellAsk<'a> {
     pub config: AiConfig,
     pub store: Option<crate::Store>,
@@ -211,7 +226,7 @@ impl EmbeddedOwner {
                 return Err("embedded process owner already claimed".into());
             }
         }
-        let executor = Arc::new(PlatformExecutor::for_embedded_host()?);
+        let executor = platform_executor()?;
         Ok(Self {
             executor,
             driver,

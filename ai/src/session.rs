@@ -603,6 +603,11 @@ pub struct Session {
     /// absent, Session defaults cwd to its start directory and
     /// resolves the shell at first use.
     exec_scope: Option<ExecScope>,
+    /// Environment snapshot forwarded by a daemon client when this
+    /// session was created. In memory only and fixed for the
+    /// session's life; `None` means scope resolution reads the
+    /// process environment as before (the embedded route).
+    execution_environment: Option<Vec<(OsString, OsString)>>,
     /// Process invocation directory captured when the Session starts.
     start_cwd: PathBuf,
     /// Optional host sink for execution progress
@@ -724,6 +729,7 @@ impl Session {
             log_turn_error: false,
             executor: None,
             exec_scope: None,
+            execution_environment: None,
             start_cwd: std::env::current_dir().unwrap_or_default(),
             exec_sink: Arc::new(NullSink),
             spool: exec::spool::SpoolManager::new(),
@@ -1012,6 +1018,16 @@ impl Session {
         }
         self.exec_scope = Some(scope);
         Ok(())
+    }
+
+    /// Install the environment snapshot a daemon client sent when it
+    /// created this session. The snapshot is fixed for the session's
+    /// life (a later call is ignored) and is never logged or recorded;
+    /// scope resolution sanitizes it like any local environment.
+    pub fn set_execution_environment(&mut self, env: Vec<(OsString, OsString)>) {
+        if self.execution_environment.is_none() {
+            self.execution_environment = Some(env);
+        }
     }
 
     /// Attach the host sink for live execution progress

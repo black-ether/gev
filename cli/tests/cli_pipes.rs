@@ -52,16 +52,20 @@ fn json_escape(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn sse_reply(text: &str) -> String {
-    let body = format!(
-        "data: {{\"choices\": [{{\"delta\": {{\"content\": \"{}\"}}}}]}}\n\ndata: {{\"choices\": [], \"usage\": {{\"prompt_tokens\": 42, \"completion_tokens\": 6}}}}\n\ndata: [DONE]\n\n",
-        json_escape(text)
-    );
+fn sse_response(body: &str) -> String {
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     )
+}
+
+fn sse_reply(text: &str) -> String {
+    let body = format!(
+        "data: {{\"choices\": [{{\"delta\": {{\"content\": \"{}\"}}}}]}}\n\ndata: {{\"choices\": [], \"usage\": {{\"prompt_tokens\": 42, \"completion_tokens\": 6}}}}\n\ndata: [DONE]\n\n",
+        json_escape(text)
+    );
+    sse_response(&body)
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -124,6 +128,14 @@ fn start_scripted_stub(replies: &[&str]) -> Stub {
 
 fn start_scripted_stub_with(
     replies: &[&str],
+    send: impl FnMut(usize, &mut std::net::TcpStream, &str) -> bool + Send + 'static,
+) -> Stub {
+    let responses: Vec<String> = replies.iter().map(|r| sse_reply(r)).collect();
+    start_response_stub(responses, send)
+}
+
+fn start_response_stub(
+    responses: Vec<String>,
     mut send: impl FnMut(usize, &mut std::net::TcpStream, &str) -> bool + Send + 'static,
 ) -> Stub {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -136,7 +148,6 @@ fn start_scripted_stub_with(
     let seen_bodies = bodies.clone();
     let dropped_count = dropped.clone();
     let stop_flag = stop.clone();
-    let responses: Vec<String> = replies.iter().map(|r| sse_reply(r)).collect();
     let handle = std::thread::spawn(move || {
         let mut served = 0usize;
         while !stop_flag.load(Ordering::SeqCst) {
@@ -420,7 +431,7 @@ const REPLY: &str = "Alpha answers from the CLI.";
 /// Fixtures that deliberately speak a STALE version
 /// (3, 5) keep their literals — they pin the refusal
 /// of old protocols, not the current one.
-const PROTOCOL_VERSION: u64 = 10;
+const PROTOCOL_VERSION: u64 = 11;
 
 /// A home whose one Stored provider points at the
 /// stub, credential stored under the file backend.
@@ -3744,12 +3755,306 @@ fn daemon_shell_profile_advertises_shell() {
 }
 
 #[cfg(unix)]
+fn files_under(dir: &Path) -> Vec<(PathBuf, String)> {
+    fn visit(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                visit(&path, out);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                out.push((path, String::from_utf8_lossy(&bytes).into_owned()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(dir, &mut out);
+    out
+}
+
+#[cfg(unix)]
+fn assert_logs_omit(paths: &[(PathBuf, String)], needles: &[&str]) {
+    for (path, text) in paths {
+        for needle in needles {
+            assert!(
+                !text.contains(needle),
+                "forwarded environment content {needle:?} leaked into {}:\n{text}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
 #[test]
-fn daemon_refuses_v9_and_v11_request_frames_cleanly() {
+fn daemon_session_uses_client_environment_and_keeps_it_out_of_logs() {
+    use std::os::unix::fs::PermissionsExt;
+    let marker_name = "GEV_R5_CLIENT_MARKER_9F2C";
+    let marker_value = "r5-marker-value-7B4E";
+    let command = "printf 'marker=%s shell=%s\\n' \"$GEV_R5_MARKER_CHECK\" \"$GEV_R5_SHELL\"";
+    let tool_event = serde_json::json!({"choices": [{
+        "delta": {"tool_calls": [{
+            "index": 0, "id": "call_env", "type": "function",
+            "function": {"name": "shell", "arguments": serde_json::json!({"command": command}).to_string()},
+        }]},
+        "finish_reason": "tool_calls",
+    }]});
+    let tool_body = format!("data: {tool_event}\n\ndata: [DONE]\n\n");
+    let responses = vec![sse_response(&tool_body), sse_reply("client env answer")];
+    let stub = start_response_stub(responses, |_, stream, response| {
+        stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
+    });
+    let home = daemon_fixture("daemon-client-env", &stub, "auth = \"none\"");
+    write_profile(
+        &home,
+        "shell",
+        "provider = \"Fixture\"\n[capabilities]\nshell = true\n",
+    );
+    let bin = home.root.join("client-shell-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let wrapper = bin.join("bash");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"$GEV_DAEMON_MARKER\" = \"{marker_value}\" ]; then\n  export GEV_R5_MARKER_CHECK=matched\nelse\n  export GEV_R5_MARKER_CHECK=missed\nfi\nexport GEV_R5_SHELL=client-path-shell\nexec /bin/bash \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path_value = format!("{}:/usr/bin:/bin", bin.display());
+
+    let started = daemon_cmd(&home, &["daemon", "start"]);
+    assert_eq!(started.status.code(), Some(0), "{}", stderr(&started));
+    let mut cmd = home.base_command(Path::new(env!("CARGO_BIN_EXE_gev")));
+    cmd.env("GEV_DAEMON_MARKER", marker_value)
+        .env("PATH", &path_value)
+        .args([
+            "--backend",
+            "daemon",
+            "--profile",
+            "shell",
+            "--session",
+            "new",
+            "--log",
+            "environment question",
+        ]);
+    let output = cmd.output().unwrap();
+    let stopped = daemon_cmd(&home, &["daemon", "stop"]);
+    assert_eq!(stopped.status.code(), Some(0), "{}", stderr(&stopped));
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "client env answer\n");
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2, "tool call plus follow-up");
+    assert!(
+        bodies[1].contains("marker=matched shell=client-path-shell"),
+        "the command saw the forwarded marker and PATH-selected shell: {}",
+        bodies[1]
+    );
+
+    let log_root = home.home.join(".gev").join("sessions");
+    let mut logs = files_under(&log_root);
+    assert!(!logs.is_empty(), "the logged daemon session wrote recording files");
+    let daemon_log = daemon_config_dir(&home).join("daemon.log");
+    if let Ok(text) = std::fs::read_to_string(&daemon_log) {
+        logs.push((daemon_log, text));
+    }
+    assert_logs_omit(&logs, &[marker_name, marker_value, &path_value]);
+    assert!(!bodies[0].contains(marker_value) && !bodies[1].contains(marker_value));
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_transport_preserves_non_utf8_environment_value() {
+    use std::os::unix::ffi::OsStrExt;
+    let command = "bytes=$(printf '%s' \"$GEV_R5_NONUTF8\" | od -An -tx1 | tr -d ' \\n'); printf 'bytes=%s\\n' \"$bytes\"";
+    let tool_event = serde_json::json!({"choices": [{
+        "delta": {"tool_calls": [{
+            "index": 0, "id": "call_nonutf8", "type": "function",
+            "function": {"name": "shell", "arguments": serde_json::json!({"command": command}).to_string()},
+        }]},
+        "finish_reason": "tool_calls",
+    }]});
+    let tool_body = format!("data: {tool_event}\n\ndata: [DONE]\n\n");
+    let responses = vec![sse_response(&tool_body), sse_reply("non utf8 answer")];
+    let stub = start_response_stub(responses, |_, stream, response| {
+        stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
+    });
+    let home = daemon_fixture("daemon-nonutf8-env", &stub, "auth = \"none\"");
+    write_profile(
+        &home,
+        "shell",
+        "provider = \"Fixture\"\n[capabilities]\nshell = true\n",
+    );
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let mut cmd = home.base_command(Path::new(env!("CARGO_BIN_EXE_gev")));
+    cmd.env("PATH", "/usr/bin:/bin")
+        .env(
+            std::ffi::OsStr::from_bytes(b"GEV_R5_NONUTF8"),
+            std::ffi::OsStr::from_bytes(&[b'v', 0xff, 0xfe]),
+        )
+        .args([
+            "--backend",
+            "daemon",
+            "--profile",
+            "shell",
+            "non utf8 question",
+        ]);
+    let output = cmd.output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "non utf8 answer\n");
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(
+        bodies[1].contains("bytes=76fffe"),
+        "the non-UTF-8 value reached the command intact: {}",
+        bodies[1]
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_invalid_environment_frame_does_not_echo_snapshot_content() {
+    let marker_name = "GEV_R5_INVALID_SECRET_4A1B";
+    let marker_value = "r5-invalid-frame-value-2D6F";
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-invalid-env-frame", &stub, "auth = \"none\"");
+    let started = daemon_cmd(&home, &["daemon", "start"]);
+    assert_eq!(started.status.code(), Some(0), "{}", stderr(&started));
+
+    let mut stream = std::os::unix::net::UnixStream::connect(daemon_socket_path(&home)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let admission = read_json_frame(&mut stream);
+    assert_eq!(admission, serde_json::json!({"Ready": {"version": PROTOCOL_VERSION}}));
+    write_json_frame(
+        &mut stream,
+        &serde_json::json!({
+            "version": PROTOCOL_VERSION,
+            "selection": {"provider": null, "model": null},
+            "system_prompt": "",
+            "question": "q",
+            "ranges": [],
+            "breadcrumb": "",
+            "document": {"lines": []},
+            "assembly": null,
+            "logging": "Off",
+            "session": {"create": true, "id": null},
+            "detach": false,
+            "environment": {"entries": [{"name": 7, "value": marker_value}]},
+        }),
+    );
+    let events = read_events_until_finished(&mut stream);
+    let failed = events
+        .iter()
+        .find_map(|event| event["Failed"].as_str())
+        .expect("invalid frame refused with Failed");
+    assert_eq!(failed, "invalid AI daemon request");
+    assert!(!failed.contains(marker_value));
+
+    // A syntactically invalid JSON frame containing the same content also
+    // closes without writing the payload into any error or log.
+    let mut raw_stream =
+        std::os::unix::net::UnixStream::connect(daemon_socket_path(&home)).unwrap();
+    raw_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let _ = read_json_frame(&mut raw_stream);
+    let raw = format!(
+        "{{\"version\":{PROTOCOL_VERSION},\"environment\":{{\"entries\":[{{\"name\":\"{marker_name}\",\"value\":\"{marker_value}\"}}"
+    );
+    let bytes = raw.as_bytes();
+    raw_stream
+        .write_all(&(bytes.len() as u32).to_be_bytes())
+        .unwrap();
+    raw_stream.write_all(bytes).unwrap();
+    let mut buf = [0u8; 1];
+    assert!(matches!(raw_stream.read(&mut buf), Ok(0) | Err(_)));
+
+    let stopped = daemon_cmd(&home, &["daemon", "stop"]);
+    assert_eq!(stopped.status.code(), Some(0), "{}", stderr(&stopped));
+    let daemon_log = daemon_config_dir(&home).join("daemon.log");
+    let logs = std::fs::read_to_string(&daemon_log)
+        .map(|text| vec![(daemon_log, text)])
+        .unwrap_or_default();
+    assert_logs_omit(&logs, &[marker_name, marker_value]);
+    assert!(files_under(&home.home.join(".gev").join("sessions")).is_empty());
+    assert!(stub.bodies().is_empty());
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_spawn_failure_does_not_echo_forwarded_environment() {
+    let marker_name = "GEV_R5_SPAWN_SECRET_6C8E";
+    let marker_value = "r5-spawn-failure-value-3A9D";
+    let command = "printf 'never\0'";
+    let tool_event = serde_json::json!({"choices": [{
+        "delta": {"tool_calls": [{
+            "index": 0, "id": "call_spawn", "type": "function",
+            "function": {"name": "shell", "arguments": serde_json::json!({"command": command}).to_string()},
+        }]},
+        "finish_reason": "tool_calls",
+    }]});
+    let tool_body = format!("data: {tool_event}\n\ndata: [DONE]\n\n");
+    let responses = vec![sse_response(&tool_body), sse_reply("spawn failure recovered")];
+    let stub = start_response_stub(responses, |_, stream, response| {
+        stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
+    });
+    let home = daemon_fixture("daemon-spawn-failure-env", &stub, "auth = \"none\"");
+    write_profile(
+        &home,
+        "shell",
+        "provider = \"Fixture\"\n[capabilities]\nshell = true\n",
+    );
+    let started = daemon_cmd(&home, &["daemon", "start"]);
+    assert_eq!(started.status.code(), Some(0), "{}", stderr(&started));
+    let mut cmd = home.base_command(Path::new(env!("CARGO_BIN_EXE_gev")));
+    cmd.env(marker_name, marker_value)
+        .args([
+            "--backend",
+            "daemon",
+            "--profile",
+            "shell",
+            "--session",
+            "new",
+            "--log",
+            "spawn failure question",
+        ]);
+    let output = cmd.output().unwrap();
+    let stopped = daemon_cmd(&home, &["daemon", "stop"]);
+    assert_eq!(stopped.status.code(), Some(0), "{}", stderr(&stopped));
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "spawn failure recovered\n");
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(
+        bodies[1].contains("contains NUL"),
+        "the follow-up carries the spawn failure tool error: {}",
+        bodies[1]
+    );
+    assert!(!bodies[0].contains(marker_value) && !bodies[1].contains(marker_value));
+    let log_root = home.home.join(".gev").join("sessions");
+    let mut logs = files_under(&log_root);
+    assert!(!logs.is_empty(), "the logged daemon session wrote recording files");
+    let daemon_log = daemon_config_dir(&home).join("daemon.log");
+    if let Ok(text) = std::fs::read_to_string(&daemon_log) {
+        logs.push((daemon_log, text));
+    }
+    assert_logs_omit(&logs, &[marker_name, marker_value]);
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_refuses_v10_and_v12_request_frames_cleanly() {
     let stub = start_scripted_stub(&[REPLY]);
     let home = daemon_fixture("daemon-mixed-client", &stub, "auth = \"none\"");
     let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
-    for version in [9u64, 11u64] {
+    for version in [10u64, 12u64] {
         let mut stream = std::os::unix::net::UnixStream::connect(daemon_socket_path(&home)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -3786,8 +4091,8 @@ fn daemon_refuses_v9_and_v11_request_frames_cleanly() {
 
 #[cfg(unix)]
 #[test]
-fn daemon_client_refuses_v9_and_v11_daemons_cleanly() {
-    for version in [9u64, 11u64] {
+fn daemon_client_refuses_v10_and_v12_daemons_cleanly() {
+    for version in [10u64, 12u64] {
         let stub = start_scripted_stub(&[REPLY]);
         let home = daemon_fixture(&format!("daemon-mixed-daemon-v{version}"), &stub, "auth = \"none\"");
         let path = daemon_socket_path(&home);

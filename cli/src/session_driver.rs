@@ -558,6 +558,13 @@ impl Driver {
         self.session.attach_executor(executor)
     }
 
+    pub(crate) fn set_execution_environment(
+        &mut self,
+        env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    ) {
+        self.session.set_execution_environment(env);
+    }
+
     #[allow(dead_code)]
     pub(crate) fn attach_exec_scope(
         &mut self,
