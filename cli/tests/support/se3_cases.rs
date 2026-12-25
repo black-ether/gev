@@ -299,7 +299,6 @@ pub(crate) fn child(case: &str, outstanding: bool) -> i32 {
             message,
             &target,
             &stop,
-            |_| true,
             |_, event| {
                 match event {
                     Event::Dispatched if case == "stop" => {
@@ -472,7 +471,6 @@ pub(crate) fn shell_ask(case: &str) -> i32 {
     let cfg = config("native");
     let root = PathBuf::from(std::env::var_os("GEV_D3_FIXTURE").unwrap());
     let log = root.join("logs");
-    let mut checks = 0;
     let mut out = Vec::new();
     let status = run_one_shot(
         ShellAsk {
@@ -481,32 +479,21 @@ pub(crate) fn shell_ask(case: &str) -> i32 {
             logging: Setting::Directory { path: log.clone(), explicit: false },
             prompt: "",
             question: "question",
-            message: if case == "retry-freshness" { "x".repeat(100_000) } else { "question".into() },
+            message: "question".into(),
             target: &TargetInfo { kind: "document", ranges: vec![], breadcrumb: String::new() },
         },
         Some(scope()),
         diagnostics::Diagnostics::stderr(),
-        |scope| {
-            assert!(scope.is_some());
-            checks += 1;
-            if case == "freshness" || (case == "retry-freshness" && checks == 2) {
-                assert!(recording_rows(&log).iter().any(|row| row["kind"] == "session_start"));
-                return Err("fixture freshness check refused the send");
-            }
-            Ok(())
-        },
         &mut out,
     );
     let rows = recording_rows(&log);
     assert_eq!(rows.last().unwrap()["kind"], "session_end");
     assert!(!rows.iter().any(|row| row["kind"] == "execution_shutdown"));
     if case == "composed" {
-        assert_eq!(checks, 1, "redispatch must use the committed scope");
         assert_eq!(out, b"answer\n");
         assert_eq!(std::fs::read_to_string("execution-marker").unwrap().trim(), "ran");
         assert!(root.join("request-1.json").is_file());
     } else {
-        assert_eq!(checks, if case == "retry-freshness" { 2 } else { 1 });
         assert!(out.is_empty());
         assert!(!Path::new("execution-marker").exists());
         assert!(!root.join("request-0.json").exists());

@@ -119,7 +119,7 @@ fn context_policy_parses_with_view_as_default() {
         ContextPolicy::View
     );
     let p = AiProviders::from_toml_str("context_policy = \"full\"\n");
-    assert_eq!(p.resolve(None, None).context_policy, ContextPolicy::Full);
+    assert_eq!(p.resolve(None, None).unwrap().context_policy, ContextPolicy::Full);
 }
 
 #[test]
@@ -233,21 +233,21 @@ fn resolve_prefers_state_then_config_then_first_and_model_override_wins() {
          [[providers]]\nname = \"Second\"\nbase_url = \"https://two/v1\"\nmodel = \"m2\"\n",
     );
     // Config selector beats list order.
-    let cfg = p.resolve(None, None);
+    let cfg = p.resolve(None, None).unwrap();
     assert_eq!(cfg.provider_name, "Second");
     assert_eq!(cfg.model, "m2");
     // The state-active provider beats the selector.
-    let cfg = p.resolve(Some("First"), None);
+    let cfg = p.resolve(Some("First"), None).unwrap();
     assert_eq!(cfg.provider_name, "First");
     assert_eq!(cfg.base_url, "https://one/v1");
     // A stale state name falls back to the selector.
-    let cfg = p.resolve(Some("Gone"), None);
+    let cfg = p.resolve(Some("Gone"), None).unwrap();
     assert_eq!(cfg.provider_name, "Second");
     // The per-provider model override beats the
     // provider's own model; a blank one does not.
-    let cfg = p.resolve(Some("First"), Some("picked/model"));
+    let cfg = p.resolve(Some("First"), Some("picked/model")).unwrap();
     assert_eq!(cfg.model, "picked/model");
-    let cfg = p.resolve(Some("First"), Some("  "));
+    let cfg = p.resolve(Some("First"), Some("  ")).unwrap();
     assert_eq!(cfg.model, "m1");
 }
 
@@ -1535,7 +1535,7 @@ fn a6d_fix_rejections_are_recorded_structured_and_ride_the_merge() {
 }
 
 #[test]
-fn a6d_fix_resolve_blocks_a_rejected_pick_and_selector() {
+fn a6d_fix_resolve_reports_rejected_pick_and_selector_as_config_errors() {
     let text = concat!(
         "provider = \"AlsoBroken\"\n",
         "[[providers]]\nname = \"Broken\"\nbase_url = \"https://b.example/v1\"\nauth = \"bogus\"\nmodel = \"b/1\"\n",
@@ -1543,56 +1543,25 @@ fn a6d_fix_resolve_blocks_a_rejected_pick_and_selector() {
         "[[providers]]\nname = \"Local\"\nbase_url = \"https://l.example/v1\"\napi_key_env = \"\"\nmodel = \"l/1\"\n",
     );
     let p = AiProviders::from_toml_str(text);
-    // The state pick names a rejected provider:
-    // blocked — NOT the selector's provider, NOT
-    // the first entry, NOT the default.
-    let cfg = p.resolve(Some("Broken"), None);
-    assert_eq!(cfg.provider_name, "Broken");
-    assert_eq!(cfg.base_url, "", "the blocked config has no endpoint");
-    let block = cfg.selection_block.expect("the block is carried");
-    assert_eq!(block.provider_name, "Broken");
-    assert!(block.reason.contains("unrecognized auth value"));
-    // No pick: the config selector names the
-    // other rejected provider — blocked the same
-    // way (the pick's absence does not unblock
-    // the selector's rejection).
-    let cfg = p.resolve(None, None);
-    assert_eq!(cfg.provider_name, "AlsoBroken");
-    let block = cfg.selection_block.expect("the block is carried");
-    assert!(block.reason.contains("requires a credential reference"));
-    // An unselected resolution (a pick naming a
-    // listed provider) is untouched by the
-    // rejections around it.
-    let cfg = p.resolve(Some("Local"), None);
+    let error = p.resolve(Some("Broken"), None).expect_err("rejected pick is an error");
+    assert!(error.contains("Broken") && error.contains("unrecognized auth value"), "{error}");
+    let error = p.resolve(None, None).expect_err("rejected selector is an error");
+    assert!(error.contains("AlsoBroken") && error.contains("requires a credential reference"), "{error}");
+    let cfg = p.resolve(Some("Local"), None).unwrap();
     assert_eq!(cfg.provider_name, "Local");
     assert_eq!(cfg.base_url, "https://l.example/v1");
-    assert!(cfg.selection_block.is_none());
 }
 
 #[test]
-fn a6d_fix_resolve_blocks_the_only_provider_instead_of_the_default() {
-    // The characterized scenario C at engine
-    // level: the rejected provider is the only
-    // one defined and the pick names it. The
-    // list's stand-in is the built-in default —
-    // resolution must NOT hand it out as the
-    // send target.
+fn a6d_fix_resolve_reports_the_only_provider_instead_of_the_default() {
     let p = AiProviders::from_toml_str(
         "[[providers]]\nname = \"Broken\"\nbase_url = \"https://b.example/v1\"\nauth = \"bogus\"\n",
     );
     assert_eq!(p.list, vec![Provider::default_openrouter()]);
-    let cfg = p.resolve(Some("Broken"), None);
-    assert_eq!(cfg.provider_name, "Broken");
-    assert_ne!(cfg.base_url, DEFAULT_BASE_URL);
-    assert_eq!(cfg.base_url, "");
-    assert!(cfg.selection_block.is_some());
-    // With NO explicit selection, the same set
-    // resolves to the default exactly as before:
-    // the block belongs to the selection, not
-    // the set.
-    let cfg = p.resolve(None, None);
+    let error = p.resolve(Some("Broken"), None).expect_err("rejected pick is an error");
+    assert!(error.contains("Broken"), "{error}");
+    let cfg = p.resolve(None, None).unwrap();
     assert_eq!(cfg.provider_name, "OpenRouter");
-    assert!(cfg.selection_block.is_none());
 }
 
 #[test]
@@ -1604,254 +1573,63 @@ fn a6d_fix_resolve_keeps_the_deleted_provider_fallthrough() {
     );
     let p = AiProviders::from_toml_str(text);
     assert!(p.auth_rejections.is_empty());
-    // A pick naming a provider absent for a
-    // non-auth reason falls through to the
-    // selector, as it always has — no block.
-    let cfg = p.resolve(Some("Gone"), None);
+    let cfg = p.resolve(Some("Gone"), None).unwrap();
     assert_eq!(cfg.provider_name, "Local");
-    assert!(cfg.selection_block.is_none());
-    // With no selector either, the first entry.
     let p = AiProviders::from_toml_str(concat!(
         "[[providers]]\nname = \"Local\"\nbase_url = \"https://l.example/v1\"\napi_key_env = \"\"\nmodel = \"l/1\"\n",
         "[[providers]]\nname = \"Other\"\nbase_url = \"https://o.example/v1\"\napi_key_env = \"\"\nmodel = \"o/1\"\n",
     ));
-    let cfg = p.resolve(Some("Gone"), None);
+    let cfg = p.resolve(Some("Gone"), None).unwrap();
     assert_eq!(cfg.provider_name, "Local");
-    assert!(cfg.selection_block.is_none());
-    // And a deleted pick in front of a REJECTED
-    // selector still blocks: the walk skips the
-    // absent name and stops at the rejection.
     let p = AiProviders::from_toml_str(concat!(
         "provider = \"Broken\"\n",
         "[[providers]]\nname = \"Broken\"\nbase_url = \"https://b.example/v1\"\nauth = \"bogus\"\n",
         "[[providers]]\nname = \"Local\"\nbase_url = \"https://l.example/v1\"\napi_key_env = \"\"\nmodel = \"l/1\"\n",
     ));
-    let cfg = p.resolve(Some("Gone"), None);
-    assert_eq!(cfg.provider_name, "Broken");
-    assert!(cfg.selection_block.is_some());
-}
-
-/// A8d (W2): the send-time freshness comparison
-/// is field-scoped over the six security fields.
-/// Each mutation of the installed config is
-/// classified by name; the shared layers and an
-/// identical config are not changes.
-#[test]
-fn a8d_freshness_change_classifies_each_security_field() {
-    let installed = AiConfig {
-        provider_name: "Alpha".to_string(),
-        base_url: "https://alpha.example/v1".to_string(),
-        model: "a/1".to_string(),
-        api_key_env: String::new(),
-        auth: AuthMethod::Stored,
-        credential: "alpha-main".to_string(),
-        system_prompt_extra: String::new(),
-        context_policy: ContextPolicy::Full,
-        max_inline_output_bytes: crate::client::DEFAULT_MAX_INLINE_OUTPUT_BYTES,
-        max_inline_output_lines: crate::client::DEFAULT_MAX_INLINE_OUTPUT_LINES,
-        profile_name: "default".to_string(),
-        capabilities: Capabilities::default(),
-        selection_block: None,
-    };
-    assert_eq!(freshness_change(&installed, &installed.clone()), None);
-
-    // The shared layers are not security fields:
-    // drift there is not a freshness change.
-    let mut fresh = installed.clone();
-    fresh.system_prompt_extra = "a longer layer".to_string();
-    fresh.context_policy = ContextPolicy::View;
-    assert_eq!(freshness_change(&installed, &fresh), None);
-
-    // (1) A removal block covering the selection.
-    let block = SelectionBlock {
-        provider_name: "Alpha".to_string(),
-        reason: "provider \"Alpha\" was removed".to_string(),
-    };
-    let fresh = blocked_config(&block, "", ContextPolicy::Full);
-    assert_eq!(
-        freshness_change(&installed, &fresh),
-        Some(FreshnessChange::ProviderBlocked)
-    );
-
-    // (2) A different provider resolved.
-    let mut fresh = installed.clone();
-    fresh.provider_name = "Beta".to_string();
-    assert_eq!(
-        freshness_change(&installed, &fresh),
-        Some(FreshnessChange::ProviderChanged)
-    );
-
-    // (3) The full endpoint — a PATH-only change
-    // on the same origin registers (the
-    // comparison is not origin-only).
-    let mut fresh = installed.clone();
-    fresh.base_url = "https://alpha.example/v2".to_string();
-    assert_eq!(
-        freshness_change(&installed, &fresh),
-        Some(FreshnessChange::EndpointChanged)
-    );
-
-    // (4) The authentication method.
-    let mut fresh = installed.clone();
-    fresh.auth = AuthMethod::Env;
-    assert_eq!(
-        freshness_change(&installed, &fresh),
-        Some(FreshnessChange::AuthChanged)
-    );
-
-    // (5) The credential reference — the stored
-    // identifier, and the env reference alike.
-    let mut fresh = installed.clone();
-    fresh.credential = "alpha-other".to_string();
-    assert_eq!(
-        freshness_change(&installed, &fresh),
-        Some(FreshnessChange::CredentialChanged)
-    );
-    let mut fresh = installed.clone();
-    fresh.api_key_env = "ALPHA_KEY".to_string();
-    assert_eq!(
-        freshness_change(&installed, &fresh),
-        Some(FreshnessChange::CredentialChanged)
-    );
-
-    // (6) The model.
-    let mut fresh = installed.clone();
-    fresh.model = "a/2".to_string();
-    assert_eq!(
-        freshness_change(&installed, &fresh),
-        Some(FreshnessChange::ModelChanged)
-    );
-}
-
-/// SE1-F: the effective capability participates in the shared
-/// freshness comparison. Each transition classifies as
-/// CapabilitiesChanged; unchanged capabilities never produce a
-/// difference.
-#[test]
-fn se1_f_freshness_change_classifies_capability_changes() {
-    let base = AiConfig {
-        capabilities: Capabilities { shell: false },
-        ..AiConfig::default()
-    };
-    assert_eq!(freshness_change(&base, &base.clone()), None);
-
-    let cases = [
-        ("shell false -> true", (false, true)),
-        ("shell true -> false", (true, false)),
-    ];
-    for (label, (installed_shell, fresh_shell)) in cases {
-        let installed = AiConfig {
-            capabilities: Capabilities { shell: installed_shell },
-            ..base.clone()
-        };
-        let fresh = AiConfig {
-            capabilities: Capabilities { shell: fresh_shell },
-            ..base.clone()
-        };
-        assert_eq!(
-            freshness_change(&installed, &fresh),
-            Some(FreshnessChange::CapabilitiesChanged),
-            "{label}"
-        );
-    }
-
-    // Existing field precedence is unchanged: a model change still
-    // classifies as ModelChanged even when capabilities changed too.
-    let mut fresh = base.clone();
-    fresh.model = "a/changed".to_string();
-    fresh.capabilities.shell = true;
-    assert_eq!(
-        freshness_change(&base, &fresh),
-        Some(FreshnessChange::ModelChanged)
-    );
+    let error = p.resolve(Some("Gone"), None).expect_err("rejected selector is an error");
+    assert!(error.contains("Broken"), "{error}");
 }
 
 #[test]
-fn a6f3_resolve_enforces_removal_blocks() {
-    // The set as it stands after a removal
-    // promoted a shadowed twin: the twin
-    // (endpoint two) is the effective "Twin",
-    // and the removal recorded a block on the
-    // name (A6f-3, carried requirement 4).
+fn a6f3_resolve_reports_removal_blocks_as_config_errors() {
     let text = "[[providers]]\nname = \"Twin\"\nbase_url = \"https://two.example/v1\"\nmodel = \"t/2\"\n\n[[providers]]\nname = \"Other\"\nbase_url = \"https://o.example/v1\"\nmodel = \"o/1\"\n";
     let mut p = AiProviders::from_toml_str(text);
     p.selection_blocks = vec![SelectionBlock {
         provider_name: "Twin".to_string(),
         reason: "provider \"Twin\" was removed and a different definition now stands under its name".to_string(),
     }];
-    // A selection naming the blocked name stops
-    // BEFORE the list lookup: the promoted twin
-    // is listed, and is not sent to.
-    let cfg = p.resolve(Some("Twin"), None);
-    assert_eq!(cfg.provider_name, "Twin");
-    assert_eq!(cfg.base_url, "", "the blocked config has no endpoint");
-    assert!(cfg.selection_block.is_some());
-    // The fallthrough stops too: with no
-    // selection, the first entry IS the blocked
-    // name.
-    let cfg = p.resolve(None, None);
-    assert!(cfg.selection_block.is_some());
-    // A model override is not a provider
-    // selection: it does not lift the block.
-    let cfg = p.resolve(Some("Twin"), Some("another-model"));
-    assert!(cfg.selection_block.is_some());
-    // The block is name-scoped: an explicit
-    // selection of a different provider
-    // resolves normally.
-    let cfg = p.resolve(Some("Other"), None);
+    let error = p.resolve(Some("Twin"), None).expect_err("blocked selection errors");
+    assert!(error.contains("Twin") && error.contains("removed"), "{error}");
+    let error = p.resolve(None, None).expect_err("blocked stand-in errors");
+    assert!(error.contains("Twin"), "{error}");
+    let error = p.resolve(Some("Twin"), Some("another-model")).expect_err("model override does not lift block");
+    assert!(error.contains("Twin"), "{error}");
+    let cfg = p.resolve(Some("Other"), None).unwrap();
     assert_eq!(cfg.provider_name, "Other");
     assert_eq!(cfg.base_url, "https://o.example/v1");
-    assert!(cfg.selection_block.is_none());
 
-    // The default stand-in: the set is the
-    // built-in default alone and the block
-    // names a provider no longer in the list —
-    // the default does not silently inherit the
-    // removed selection's sends.
     let mut p = AiProviders::from_toml_str("");
     p.selection_blocks = vec![SelectionBlock {
         provider_name: "Gone".to_string(),
         reason: "provider \"Gone\" was removed and the built-in default provider now stands in".to_string(),
     }];
-    let cfg = p.resolve(None, None);
-    assert_eq!(
-        cfg.selection_block
-            .as_ref()
-            .map(|b| b.provider_name.as_str()),
-        Some("Gone")
-    );
-    // Explicitly selecting the default itself
-    // is an explicit selection, and resolves.
-    let cfg = p.resolve(Some("OpenRouter"), None);
-    assert!(cfg.selection_block.is_none());
+    let error = p.resolve(None, None).expect_err("vacated selection blocks fallthrough");
+    assert!(error.contains("Gone"), "{error}");
+    let cfg = p.resolve(Some("OpenRouter"), None).unwrap();
     assert_eq!(cfg.base_url, DEFAULT_BASE_URL);
 }
 
 #[test]
 fn a6g_resolve_fallthrough_guard_covers_any_stand_in() {
-    // A6g step 1 (carried requirement 2): the
-    // fallthrough guard A6f-3 built for the
-    // built-in default standing alone now fires
-    // for ANY stand-in when a block names a
-    // provider no longer in the list — the
-    // removed selection's sends are inherited
-    // by nobody implicitly.
     let gone_block = SelectionBlock {
         provider_name: "Gone".to_string(),
         reason: "provider \"Gone\" was removed and nothing stands under its name".to_string(),
     };
-    // Stand-in: another listed provider.
     let text = "[[providers]]\nname = \"Alpha\"\nbase_url = \"https://a.example/v1\"\nmodel = \"a/1\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"https://b.example/v1\"\nmodel = \"b/1\"\n";
     let mut p = AiProviders::from_toml_str(text);
     p.selection_blocks = vec![gone_block.clone()];
-    let cfg = p.resolve(None, None);
-    assert_eq!(
-        cfg.selection_block.as_ref().map(|b| b.provider_name.as_str()),
-        Some("Gone"),
-        "the listed stand-in does not inherit the removed selection"
-    );
-    // Stand-in: a state fallback (a merged-in
-    // entry is a list entry like any other).
+    let error = p.resolve(None, None).expect_err("listed stand-in does not inherit");
+    assert!(error.contains("Gone"), "{error}");
     let file = AiProviders::from_toml_str(
         "[[providers]]\nname = \"Alpha\"\nbase_url = \"https://a.example/v1\"\nmodel = \"a/1\"\n",
     );
@@ -1865,27 +1643,17 @@ fn a6g_resolve_fallthrough_guard_covers_any_stand_in() {
     };
     let mut p = file.merged_with_fallbacks(&[fallback]);
     p.selection_blocks = vec![gone_block.clone()];
-    let cfg = p.resolve(None, None);
-    assert!(cfg.selection_block.is_some(), "the fallback stand-in is guarded too");
-    // The guard is name-scoped and selection
-    // beats it: explicitly selecting a listed
-    // provider resolves, block notwithstanding.
-    let cfg = p.resolve(Some("Fallback"), None);
+    let error = p.resolve(None, None).expect_err("fallback stand-in is guarded too");
+    assert!(error.contains("Gone"), "{error}");
+    let cfg = p.resolve(Some("Fallback"), None).unwrap();
     assert_eq!(cfg.provider_name, "Fallback");
-    assert!(cfg.selection_block.is_none());
-    // A block naming a LISTED provider does
-    // not extend to a different stand-in: the
-    // walk's own stop and the stand-in stop
-    // (above, in the A6f-3 pin) are the only
-    // listed-name enforcements.
     let mut p = AiProviders::from_toml_str(text);
     p.selection_blocks = vec![SelectionBlock {
         provider_name: "Beta".to_string(),
         reason: "provider \"Beta\" was removed and a different definition now stands under its name".to_string(),
     }];
-    let cfg = p.resolve(None, None);
+    let cfg = p.resolve(None, None).unwrap();
     assert_eq!(cfg.provider_name, "Alpha");
-    assert!(cfg.selection_block.is_none());
 }
 
 #[test]
@@ -1928,7 +1696,8 @@ fn a6d_resolution_dispatches_on_the_method_alone() {
     let cfg = AiProviders::from_toml_str(
         "[[providers]]\nname = \"E\"\nbase_url = \"https://e.example/v1\"\napi_key_env = \"\"\nauth = \"env\"\n",
     )
-    .resolve(None, None);
+    .resolve(None, None)
+    .unwrap();
     assert_eq!(resolve_key_outcome(&cfg), KeyResolution::Missing);
 }
 
@@ -2005,7 +1774,7 @@ fn a6d_auth_fields_survive_resolution_and_merge() {
     let p = AiProviders::from_toml_str(
         "[[providers]]\nname = \"S\"\nbase_url = \"https://s.example/v1\"\nauth = \"stored\"\ncredential = \"s-main\"\nmodel = \"s/1\"\n",
     );
-    let cfg = p.resolve(None, None);
+    let cfg = p.resolve(None, None).unwrap();
     assert_eq!(cfg.auth, AuthMethod::Stored);
     assert_eq!(cfg.credential, "s-main");
     // The shared assembly carries them too.
@@ -2085,10 +1854,10 @@ fn a6f1_engine_merge_is_case_sensitive_and_pick_matching_is_exact() {
     // and a third case variant selects NEITHER
     // — resolution falls through to the first
     // entry (no selector in this file).
-    let cfg = merged.resolve(Some("mixed"), None);
+    let cfg = merged.resolve(Some("mixed"), None).unwrap();
     assert_eq!(cfg.provider_name, "mixed");
     assert_eq!(cfg.base_url, "http://state.example/v1");
-    let cfg = merged.resolve(Some("MIXED"), None);
+    let cfg = merged.resolve(Some("MIXED"), None).unwrap();
     assert_eq!(
         cfg.provider_name, "Mixed",
         "a case-variant pick matches nothing and falls through"
@@ -2115,7 +1884,7 @@ fn a6f1_engine_exact_name_fallback_is_shadowed_by_the_file_entry() {
     )]);
     assert_eq!(merged.list.len(), 1);
     assert_eq!(merged.list[0].base_url, "https://file.example/v1");
-    let cfg = merged.resolve(Some("Local"), None);
+    let cfg = merged.resolve(Some("Local"), None).unwrap();
     assert_eq!(cfg.base_url, "https://file.example/v1");
     assert_eq!(cfg.api_key_env, "FILE_KEY");
     assert_eq!(cfg.model, "file/m");

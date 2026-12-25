@@ -157,7 +157,6 @@ fn cfg(base_url: &str) -> AiConfig {
         max_inline_output_lines: gev_ai::client::DEFAULT_MAX_INLINE_OUTPUT_LINES,
         profile_name: "default".to_string(),
         capabilities: gev_ai::client::Capabilities::default(),
-        selection_block: None,
     }
 }
 

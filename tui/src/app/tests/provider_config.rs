@@ -25,17 +25,93 @@ fn editor_default_profile_advertises_shell() {
 }
 
 #[test]
-fn a6d_fix_rejected_config_selector_blocks_the_send() {
-    // Scenario B, flipped. The ai.toml `provider =`
-    // selector names "Broken"; Broken's entry is
-    // `auth = "stored"` with no credential reference
-    // and is rejected at load. As characterized, the
-    // dead selector fell through to the first
-    // surviving entry and the session targeted its
-    // endpoint, ready to send. Now the session's
-    // config is the blocked stand-in and a send
-    // refuses — Local's endpoint (the stub) receives
-    // nothing.
+fn mid_session_provider_switch_attempts_new_provider_and_warns_once() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let err_body = r#"{"error":{"message":"boom"}}"#;
+    let err = format!(
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        err_body.len(),
+        err_body
+    );
+    let (url, bodies) = ai_stub_recording(vec![
+        ai_sse(&["Alpha answer."]),
+        err,
+        ai_sse(&["Beta answer."]),
+    ]);
+    let toml = format!(
+        "[[providers]]\nname = \"Alpha\"\nbase_url = \"{url}\"\nmodel = \"a/1\"\napi_key_env = \"\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"{url}\"\nmodel = \"b/1\"\napi_key_env = \"\"\n"
+    );
+    let (_home, mut m, _state_path) = a7f2_panel(
+        "mid-session-provider-switch",
+        &toml,
+        "ai_provider = \"Alpha\"\n",
+    );
+    let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
+    m.ai
+        .models_cache
+        .push(("Alpha".to_string(), Ok(Vec::new())));
+    m.ai
+        .models_cache
+        .push(("Beta".to_string(), Ok(Vec::new())));
+    m.open_ai_panel();
+    a8d_send(&mut m);
+    ai_wait_idle(&mut m);
+    assert_eq!(ai_answers(&m), vec!["Alpha answer.".to_string()]);
+
+    // Switch provider during the active session.
+    press_ctrl(&mut m, KeyCode::Char('p'));
+    press(&mut m, KeyCode::Down);
+    press(&mut m, KeyCode::Enter);
+    press(&mut m, KeyCode::Esc);
+    assert_eq!(
+        m.ai.session.config().map(|c| c.provider_name.as_str()),
+        Some("Beta")
+    );
+
+    a8d_send(&mut m);
+    ai_wait_idle(&mut m);
+    let seen = lock_unpoisoned(&bodies);
+    assert_eq!(seen.len(), 2, "the next request was attempted against Beta");
+    let body: serde_json::Value = serde_json::from_slice(&seen[1]).unwrap();
+    assert_eq!(body["model"], "b/1");
+    let notices = ai_notices(&m);
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|n| n.contains("the session history was built under a different provider"))
+            .count(),
+        1,
+        "the provider change warns once: {notices:?}"
+    );
+    assert!(
+        notices.iter().any(|n| n.contains("HTTP 500: boom")),
+        "the new provider's actual error is returned: {notices:?}"
+    );
+    assert!(
+        !notices.iter().any(|n| n.contains("start a new conversation")),
+        "no preemptive replay refusal: {notices:?}"
+    );
+    drop(seen);
+
+    a8d_send(&mut m);
+    ai_wait_idle(&mut m);
+    assert_eq!(lock_unpoisoned(&bodies).len(), 3);
+    assert_eq!(
+        ai_answers(&m),
+        vec!["Alpha answer.".to_string(), "Beta answer.".to_string()]
+    );
+    assert_eq!(
+        ai_notices(&m)
+            .iter()
+            .filter(|n| n.contains("the session history was built under a different provider"))
+            .count(),
+        1,
+        "the warning is not repeated on later sends"
+    );
+}
+
+#[test]
+fn a6d_fix_rejected_config_selector_is_a_configuration_error() {
     let (url, bodies) = ai_stub_recording(vec![ai_sse(&["unused"])]);
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let text = format!(
@@ -49,20 +125,14 @@ fn a6d_fix_rejected_config_selector_blocks_the_send() {
         &gev_ai::aistate::AiSlice::default(),
     );
     assert_eq!(m.ai.providers.len(), 1, "{:?}", m.ai.providers);
-    let cfg = m.ai.session.config().expect("a config is applied");
-    assert_eq!(cfg.provider_name, "Broken");
-    assert_eq!(cfg.base_url, "", "the blocked config targets nothing");
-    let block = cfg
-        .selection_block
-        .as_ref()
-        .expect("the resolution carries the block");
+    assert!(m.ai.session.config().is_none(), "no config installed on resolution error");
+    let error = m.ai.config_error.clone().expect("configuration error recorded");
     assert!(
-        block.reason.contains("requires a credential reference"),
-        "the block names the cause: {}",
-        block.reason
+        error.contains("Broken") && error.contains("requires a credential reference"),
+        "{error}"
     );
     let notices = ai_notices(&m);
-    assert_eq!(notices.len(), 2, "rejection + block: {notices:?}");
+    assert_eq!(notices.len(), 2, "rejection + configuration error: {notices:?}");
     assert!(
         notices[0].contains("provider \"Broken\"")
             && notices[0].contains("requires a credential reference"),
@@ -70,43 +140,25 @@ fn a6d_fix_rejected_config_selector_blocks_the_send() {
         notices[0]
     );
     assert!(
-        notices[1].contains("sending is blocked"),
-        "the block is noticed: {}",
+        notices[1].contains("AI configuration error") && notices[1].contains("Broken"),
+        "the configuration error is noticed: {}",
         notices[1]
     );
     assert!(
         !notices.iter().any(|n| n.contains("is active instead")),
         "no substitution is presented as active: {notices:?}"
     );
-    // A send refuses; the substitute's endpoint
-    // receives nothing.
     m.ai.input = "What does a do?".to_string();
     m.ai.input_cursor = m.ai.input.chars().count();
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    {
-        let bodies = lock_unpoisoned(&bodies);
-        assert_eq!(bodies.len(), 0, "no request left the machine");
-    }
+    assert!(lock_unpoisoned(&bodies).is_empty(), "no request left the machine");
     assert!(ai_answers(&m).is_empty(), "no answer arrived");
     assert!(m.ai.session.history_is_empty());
 }
 
 #[test]
-fn a6d_fix_rejected_only_provider_blocks_instead_of_the_built_in_default() {
-    // Scenario C, flipped. The rejected provider is
-    // the ONLY one defined, and the state pick names
-    // it. As characterized, the built-in OpenRouter
-    // default stood in — the panel was armed to send
-    // to openrouter.ai, an endpoint in no user
-    // configuration, as soon as the default's key
-    // variable was present (it is set below, the
-    // exact characterized conditions). Now the
-    // working list still shows the stand-in entry
-    // (a display matter), but the session's config
-    // is the blocked stand-in naming Broken: the
-    // default never becomes the send target, key or
-    // no key, and a send refuses outright.
+fn a6d_fix_rejected_only_provider_is_a_configuration_error_instead_of_the_built_in_default() {
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let _key_env = EnvRestore::set(
         "OPENROUTER_API_KEY",
@@ -121,40 +173,22 @@ fn a6d_fix_rejected_only_provider_blocks_instead_of_the_built_in_default() {
     assert_eq!(m.ai.providers.len(), 1, "{:?}", m.ai.providers);
     assert_eq!(m.ai.providers[0].name, "OpenRouter");
     assert_eq!(m.ai.active_provider, 0);
-    let cfg = m.ai.session.config().expect("a config is applied");
-    assert_eq!(cfg.provider_name, "Broken");
-    assert_eq!(
-        cfg.base_url, "",
-        "no endpoint — and certainly not the built-in default's"
-    );
-    assert_ne!(cfg.base_url, "https://openrouter.ai/api/v1");
     assert!(
-        cfg.selection_block.is_some(),
-        "the block is carried even with the default's key variable set"
+        m.ai.session.config().is_none(),
+        "no configuration and certainly not the built-in default"
     );
-    // Two notices — the rejection and the block. No
-    // setup notice (the blocked config wants no
-    // key), and nothing presents the built-in
-    // default as the active substitute.
+    let error = m.ai.config_error.clone().expect("configuration error recorded");
+    assert!(error.contains("Broken") && error.contains("unrecognized auth value"), "{error}");
     let notices = ai_notices(&m);
-    assert_eq!(notices.len(), 2, "rejection + block: {notices:?}");
+    assert_eq!(notices.len(), 2, "rejection + configuration error: {notices:?}");
+    assert!(notices[0].contains("provider \"Broken\""), "the rejection is noticed: {}", notices[0]);
     assert!(
-        notices[0].contains("provider \"Broken\""),
-        "the rejection is noticed: {}",
-        notices[0]
-    );
-    assert!(
-        notices[1].contains("sending is blocked"),
-        "the block is noticed: {}",
+        notices[1].contains("AI configuration error") && notices[1].contains("Broken"),
+        "the configuration error is noticed: {}",
         notices[1]
     );
-    assert!(
-        !notices.iter().any(|n| n.contains("is active instead")),
-        "no stand-in is presented as active: {notices:?}"
-    );
+    assert!(!notices.iter().any(|n| n.contains("is active instead")));
     assert_eq!(m.state_ai.provider.as_deref(), Some("Broken"));
-    // A send refuses outright: nothing streams,
-    // nothing is recorded, no answer arrives.
     m.ai.input = "What does a do?".to_string();
     m.ai.input_cursor = m.ai.input.chars().count();
     press(&mut m, KeyCode::Enter);
@@ -163,25 +197,14 @@ fn a6d_fix_rejected_only_provider_blocks_instead_of_the_built_in_default() {
     assert!(m.ai.session.history_is_empty());
     assert!(ai_answers(&m).is_empty());
     let notices = ai_notices(&m);
-    assert_eq!(notices.len(), 3, "the refusal is noticed too: {notices:?}");
     assert!(
-        notices[2].contains("sending is blocked"),
-        "the refusal names the block: {}",
-        notices[2]
+        notices.iter().any(|n| n.contains("cannot send") && n.contains("Broken")),
+        "the refusal is noticed too: {notices:?}"
     );
 }
 
 #[test]
-fn a6d_fix_rejected_pick_persists_blocked_and_revives_when_the_definition_is_fixed() {
-    // Scenario D, flipped in its first half. The
-    // open never rewrites the pick: the stale
-    // selection stays in the AI slice — so as
-    // characterized the substitution recurred on
-    // every launch; now the BLOCK recurs instead.
-    // And when the user repairs the auth definition
-    // in ai.toml, the next open honors the original
-    // selection again with no re-selection step —
-    // that half is unchanged.
+fn a6d_fix_rejected_pick_persists_error_and_revives_when_the_definition_is_fixed() {
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let broken = "[[providers]]\nname = \"Local\"\nbase_url = \"http://localhost:11434/v1\"\napi_key_env = \"\"\nmodel = \"l/1\"\n\
         [[providers]]\nname = \"Broken\"\nbase_url = \"https://broken.example/v1\"\nauth = \"bogus\"\nmodel = \"b/1\"\n";
@@ -190,45 +213,25 @@ fn a6d_fix_rejected_pick_persists_blocked_and_revives_when_the_definition_is_fix
         ..gev_ai::aistate::AiSlice::default()
     };
     let (home, mut m) = a6a_open_panel("fix-revive", Some(broken), &state);
-    assert_eq!(
-        m.ai.session.config().map(|c| c.provider_name.as_str()),
-        Some("Broken"),
-        "the selection is blocked while the pick is rejected — not substituted"
-    );
+    assert!(m.ai.session.config().is_none(), "no config while the pick is rejected");
     assert!(
-        m.ai.session
-            .config()
-            .is_some_and(|c| c.selection_block.is_some()),
-        "the block is armed"
+        m.ai.config_error.as_deref().is_some_and(|e| e.contains("Broken")),
+        "the configuration error names the rejected provider"
     );
     assert_eq!(
         m.state_ai.provider.as_deref(),
         Some("Broken"),
         "the open left the stale pick in place"
     );
-    // The user fixes the definition (drops the
-    // invalid `auth` line) and reopens: the
-    // original selection revives, unblocked.
     let fixed = "[[providers]]\nname = \"Local\"\nbase_url = \"http://localhost:11434/v1\"\napi_key_env = \"\"\nmodel = \"l/1\"\n\
         [[providers]]\nname = \"Broken\"\nbase_url = \"https://broken.example/v1\"\napi_key_env = \"\"\nmodel = \"b/1\"\n";
     home.write_ai_toml(fixed);
     m.open_ai_panel();
     assert_eq!(m.ai.providers.len(), 2, "{:?}", m.ai.providers);
-    assert_eq!(
-        m.ai.session.config().map(|c| c.provider_name.as_str()),
-        Some("Broken"),
-        "the repaired provider is the selection again"
-    );
-    assert_eq!(
-        m.ai.session.config().map(|c| c.base_url.as_str()),
-        Some("https://broken.example/v1")
-    );
-    assert!(
-        m.ai.session
-            .config()
-            .is_some_and(|c| c.selection_block.is_none()),
-        "the repair lifted the block"
-    );
+    let cfg = m.ai.session.config().expect("a config is applied");
+    assert_eq!(cfg.provider_name, "Broken");
+    assert_eq!(cfg.base_url, "https://broken.example/v1");
+    assert!(m.ai.config_error.is_none(), "the repair cleared the configuration error");
     assert_eq!(
         ai_notices(&m)
             .iter()
@@ -236,14 +239,6 @@ fn a6d_fix_rejected_pick_persists_blocked_and_revives_when_the_definition_is_fix
             .count(),
         1,
         "the reopen added no new rejection — the one notice is the first open's"
-    );
-    assert_eq!(
-        ai_notices(&m)
-            .iter()
-            .filter(|n| n.contains("sending is blocked"))
-            .count(),
-        1,
-        "the reopen added no new block notice either"
     );
 }
 
@@ -268,10 +263,8 @@ fn a6d_fix_repairing_the_definition_lifts_the_block_and_sends_to_the_repaired_pr
     };
     let (home, mut m) = a6a_open_panel("fix-repair", Some(&broken), &state);
     assert!(
-        m.ai.session
-            .config()
-            .is_some_and(|c| c.selection_block.is_some()),
-        "blocked while the definition is invalid"
+        m.ai.session.config().is_none() && m.ai.config_error.is_some(),
+        "no config while the definition is invalid"
     );
     m.ai.input = "What does a do?".to_string();
     m.ai.input_cursor = m.ai.input.chars().count();
@@ -290,7 +283,7 @@ fn a6d_fix_repairing_the_definition_lifts_the_block_and_sends_to_the_repaired_pr
     let cfg = m.ai.session.config().expect("a config is applied");
     assert_eq!(cfg.provider_name, "Broken");
     assert_eq!(cfg.base_url, url);
-    assert!(cfg.selection_block.is_none(), "the repair lifted the block");
+    assert!(m.ai.config_error.is_none(), "the repair cleared the configuration error");
     m.ai.input = "What does a do?".to_string();
     m.ai.input_cursor = m.ai.input.chars().count();
     press(&mut m, KeyCode::Enter);
@@ -330,10 +323,6 @@ fn a6d_fix_deleted_pick_falls_through_with_a_substitution_notice() {
     let cfg = m.ai.session.config().expect("a config is applied");
     assert_eq!(cfg.provider_name, "Local");
     assert_eq!(cfg.base_url, url);
-    assert!(
-        cfg.selection_block.is_none(),
-        "a provider absent for a non-auth reason does not block"
-    );
     let notices = ai_notices(&m);
     assert_eq!(
         notices.len(),
@@ -951,11 +940,13 @@ fn a6a_engine_config(
     state: &gev_ai::aistate::AiSlice,
 ) -> ai::AiConfig {
     let merged = parsed.merged_with_state(state);
-    let pick = merged.resolve(state.provider.as_deref(), None);
-    let mut cfg = merged.resolve(
-        state.provider.as_deref(),
-        state.model_for(&pick.provider_name),
-    );
+    let pick = merged.resolve(state.provider.as_deref(), None).expect("fixture resolves");
+    let mut cfg = merged
+        .resolve(
+            state.provider.as_deref(),
+            state.model_for(&pick.provider_name),
+        )
+        .expect("fixture resolves");
     // Editor sessions default to shell enabled under the built-in
     // default profile; the engine's legacy resolve keeps its own default.
     cfg.capabilities.shell = true;
@@ -1036,11 +1027,8 @@ fn c1_editor_missing_assigned_profile_refuses() {
     let mut m = two_root_model();
     m.state_ai = state;
     m.open_ai_panel();
-    let cfg = m.ai.session.config().expect("a config is installed").clone();
-    assert!(
-        cfg.selection_block.is_some(),
-        "a missing assigned profile installs the blocked stand-in: {cfg:?}"
-    );
+    assert!(m.ai.session.config().is_none(), "no config installed for missing profile");
+    assert!(m.ai.config_error.is_some(), "configuration error recorded");
     drop(m);
     drop(home);
 }
@@ -1064,12 +1052,8 @@ fn e1_b1_editor_missing_profile_with_state_pick_still_refuses() {
     let mut m = two_root_model();
     m.state_ai = state;
     m.open_ai_panel();
-    let cfg = m.ai.session.config().expect("a config is installed").clone();
-    assert!(
-        cfg.selection_block.is_some(),
-        "a missing assigned profile refuses even with a state pick: {cfg:?}"
-    );
-    assert_ne!(cfg.model, "legacy/override");
+    assert!(m.ai.session.config().is_none(), "missing assigned profile installs no config");
+    assert!(m.ai.config_error.is_some(), "configuration error recorded");
     drop(m);
     drop(home);
 }
@@ -1100,12 +1084,11 @@ fn e1_b2_editor_undefined_profile_provider_refuses() {
     let mut m = two_root_model();
     m.state_ai = state;
     m.open_ai_panel();
-    let cfg = m.ai.session.config().expect("a config is installed").clone();
+    assert!(m.ai.session.config().is_none(), "undefined profile provider installs no config");
     assert!(
-        cfg.selection_block.is_some(),
-        "an undefined profile provider refuses: {cfg:?}"
+        m.ai.config_error.as_deref().is_some_and(|e| e.contains("Ghost")),
+        "the configuration error names the undefined provider"
     );
-    assert_ne!(cfg.provider_name, "Alpha", "no providers[0] substitution");
     drop(m);
     drop(home);
 }
@@ -1159,13 +1142,9 @@ fn e1_b3_editor_profile_edits_apply_at_the_next_turn() {
 }
 
 #[test]
-fn se1_f_editor_freshness_gate_refuses_capability_change_without_dispatch() {
-    // SE1-F: under a named profile, a capability-only profile edit
-    // between turns refuses the stale preparation without a provider
-    // request; the next Enter then uses the freshly resolved profile.
+fn se1_f_editor_profile_capability_edit_applies_at_next_send() {
     let _guard = lock_unpoisoned(&HOME_LOCK);
-    let (url, bodies) =
-        ai_stub_recording(vec![ai_sse(&["one"]), ai_sse(&["two"])]);
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["one"]), ai_sse(&["two"])]);
     let (home, mut m, _state_path) = a7f2_panel(
         "se1f-editor-shell",
         &a8d_toml(&url),
@@ -1187,31 +1166,16 @@ fn se1_f_editor_freshness_gate_refuses_capability_change_without_dispatch() {
 
     std::fs::write(&profile_path, "provider = \"Alpha\"\n[capabilities]\nshell = true\n").unwrap();
     a8d_send(&mut m);
-    assert!(!m.ai.streaming(), "the stale preparation refused");
-    assert_eq!(
-        lock_unpoisoned(&bodies).len(),
-        1,
-        "zero provider requests on refusal"
-    );
-    let notices = ai_notices(&m);
-    assert!(
-        notices.iter().any(|n| {
-            n.contains("sending refused")
-                && n.contains("capabilities for profile \"work\" changed from")
-                && n.contains("shell false to shell true")
-        }),
-        "notice names the capability change: {notices:?}"
-    );
-    let cfg = m.ai.session.config().expect("fresh config installed");
-    assert!(cfg.capabilities.shell, "shell adopted");
-
-    a8d_send(&mut m);
     ai_wait_idle(&mut m);
     assert_eq!(
         lock_unpoisoned(&bodies).len(),
         2,
-        "subsequent send dispatches under the fresh profile"
+        "the edited profile resolves and dispatches on the next send"
     );
+    let body: serde_json::Value = serde_json::from_slice(&lock_unpoisoned(&bodies)[1]).unwrap();
+    assert_eq!(body["tools"][0]["function"]["name"], "shell");
+    let cfg = m.ai.session.config().expect("fresh config installed");
+    assert!(cfg.capabilities.shell, "shell adopted");
     drop(m);
     drop(home);
 }
@@ -1366,11 +1330,8 @@ fn e3_n1_standin_recovers_by_still_open_send_after_reset() {
     .unwrap();
     let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
     m.open_ai_panel();
-    let cfg = m.ai.session.config().expect("a config is installed").clone();
-    assert!(
-        cfg.selection_block.is_some(),
-        "the missing assigned profile installs the stand-in: {cfg:?}"
-    );
+    assert!(m.ai.session.config().is_none(), "missing assigned profile installs no config");
+    assert!(m.ai.config_error.is_some(), "configuration error recorded");
     // Repair the assignment, reset the conversation,
     // and send without reopening the panel.
     std::fs::write(&state_path, "profile_editor = \"other\"\n").unwrap();
@@ -1531,11 +1492,8 @@ fn e2_n1_deleted_bound_profile_recovers_after_reset() {
     std::fs::remove_file(home.config_dir().join("profiles").join("research.toml")).unwrap();
     m.reset_ai_conversation();
     m.open_ai_panel();
-    let cfg = m.ai.session.config().expect("a config is installed").clone();
-    assert!(
-        cfg.selection_block.is_some(),
-        "the deleted, still-assigned profile refuses: {cfg:?}"
-    );
+    assert!(m.ai.session.config().is_none(), "deleted assigned profile installs no config");
+    assert!(m.ai.config_error.is_some());
     // Reassign and reset: the new conversation
     // resolves the new assignment.
     std::fs::write(&_state_path, "profile_editor = \"other\"\n").unwrap();
@@ -1543,7 +1501,7 @@ fn e2_n1_deleted_bound_profile_recovers_after_reset() {
     m.open_ai_panel();
     let cfg = m.ai.session.config().expect("a config is installed").clone();
     assert_eq!(cfg.profile_name, "other", "recovery after reassignment: {cfg:?}");
-    assert!(cfg.selection_block.is_none());
+    assert!(m.ai.config_error.is_none());
     drop(m);
     drop(home);
 }

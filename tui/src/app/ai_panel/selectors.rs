@@ -503,7 +503,7 @@ impl Model {
                 // blocked — say exactly that, and
                 // refresh so the panel shows the
                 // blocked truth.
-                self.ai_reresolve();
+                let _ = self.ai_reresolve();
                 self.ai_notice(format!(
                     "{name} selected for profile '{profile_name}', but the removal \
                      block against it could not be lifted: {detail} — it remains \
@@ -515,7 +515,7 @@ impl Model {
         // Refresh the resolution through the one
         // path, so the installed config is the
         // resolver's result for the updated profile.
-        self.ai_reresolve();
+        let _ = self.ai_reresolve();
         if lifted {
             self.ai_notice(format!(
                 "{name} selected for profile '{profile_name}' — its removal block is lifted"
@@ -554,12 +554,12 @@ impl Model {
             use gev_ai::profile::ModelPick;
             match gev_ai::profile::record_model_pick(&dir, &self.ai.profile.name, name, id) {
                 Ok(ModelPick::ModelOnly) => {
-                    self.ai_reresolve();
+                    let _ = self.ai_reresolve();
                     self.ai_notice(format!("model switched to {id} ({name})"));
                     return true;
                 }
                 Ok(ModelPick::ProviderAndModel) => {
-                    self.ai_reresolve();
+                    let _ = self.ai_reresolve();
                     self.ai_notice(format!(
                         "model switched to {id} ({name}) — saved to profile '{}'",
                         self.ai.profile.name
@@ -597,14 +597,11 @@ impl Model {
                 } else {
                     ai::Capabilities { shell: true }
                 };
-                self.ai.session.set_config(cfg);
+                if self.ai.config_error.is_none() {
+                    self.ai.session.set_config(cfg);
+                    self.ai.pending_override = Some((name.to_string(), Some(id.to_string())));
+                }
             }
-            // The pick stands for the NEXT turn only:
-            // the freshness gate reapplies it over the
-            // adopted profile resolution and consumes
-            // it, rather than the gate silently
-            // reverting an announced switch (E1).
-            self.ai.pending_override = Some((name.to_string(), Some(id.to_string())));
             self.ai_notice(format!(
                 "model switched to {id} ({name}) for the next ask only — {name} is not profile '{}' provider, so nothing was saved",
                 self.ai.profile.name
@@ -673,24 +670,10 @@ impl Model {
                 }
             }
         }
-        // The explicit selection supersedes an
-        // armed block on this name in the session,
-        // whatever the write's outcome (the disk
-        // lift is the management layer's, reported
-        // above; a selection of a DIFFERENT name
-        // disarms through ai_apply_provider's
-        // moved-on rule, as before).
         if !self.ai_named_profile() {
             self.state_ai.provider = Some(name.clone());
         }
-        if self
-            .ai
-            .selection_block
-            .as_ref()
-            .is_some_and(|b| b.provider_name == name)
-        {
-            self.ai.selection_block = None;
-        }
+        self.ai.config_error = None;
         self.ai_apply_provider();
         // The provider-driven credential check
         // (A6g completion): selecting a stored
@@ -1063,7 +1046,7 @@ impl Model {
                 // the blocked provider itself or the
                 // listed provider the user moves to.
                 // It is a selection, not an edit.
-                if i == self.ai.active_provider && self.ai.selection_block.is_none() {
+                if i == self.ai.active_provider && self.ai.config_error.is_none() {
                     // A Stored active provider whose
                     // credential is absent gets its
                     // automatic key prompt first (the

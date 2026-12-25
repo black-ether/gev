@@ -1091,7 +1091,7 @@ fn stub_config(dir: &gev_ai::temp::TestDir, base_url: &str) -> AiConfig {
         format!("base_url = \"{base_url}\"\nmodel = \"stub/model\"\napi_key_env = \"\"\n"),
     )
     .unwrap();
-    let mut cfg = AiProviders::load_from(&path).resolve(None, None);
+    let mut cfg = AiProviders::load_from(&path).resolve(None, None).unwrap();
     cfg.capabilities = Capabilities { shell: true };
     cfg
 }

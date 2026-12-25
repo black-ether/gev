@@ -185,7 +185,7 @@ fn load_stub_config(dir: &TempDir, base_url: &str) -> gev_ai::client::AiConfig {
         format!("base_url = \"{base_url}\"\nmodel = \"stub/model\"\napi_key_env = \"\"\n"),
     )
     .unwrap();
-    let cfg = AiProviders::load_from(&path).resolve(None, None);
+    let cfg = AiProviders::load_from(&path).resolve(None, None).unwrap();
     assert_eq!(cfg.base_url, base_url, "the temp ai.toml resolved");
     assert_eq!(cfg.model, "stub/model");
     assert!(!cfg.wants_key(), "the stub provider is keyless");
@@ -443,35 +443,12 @@ fn session_send_refuses_a_rejected_selection_and_never_transmits() {
     let providers = AiProviders::load_from(&path);
     assert_eq!(providers.auth_rejections.len(), 1);
 
-    // The blocked resolution: the config names the
-    // rejected provider and carries the block.
-    let blocked = providers.resolve(Some("Broken"), None);
-    assert_eq!(blocked.provider_name, "Broken");
-    assert_eq!(blocked.base_url, "", "the blocked config has no endpoint");
-    let block = blocked
-        .selection_block
-        .clone()
-        .expect("the block is carried");
-    assert_eq!(block.provider_name, "Broken");
-
-    let mut session = Session::new();
-    session.set_config(blocked.clone());
-    let question = "What does the widget do?";
-    let outcome = session.send(
-        question,
-        pending(&session, &blocked, question),
-        &document_target(),
-    );
-    assert_eq!(
-        outcome,
-        SendOutcome::Refused(Refusal::SelectedProviderRejected),
-        "the engine refuses the send — no panel involved"
-    );
-    assert!(session.history_is_empty(), "a refused send records no turn");
-    assert!(
-        session.poll().is_empty(),
-        "nothing is in flight after the refusal"
-    );
+    // The rejected selection is an ordinary configuration
+    // error; no config is produced and no request can be sent.
+    let error = providers
+        .resolve(Some("Broken"), None)
+        .expect_err("rejected selection is a configuration error");
+    assert!(error.contains("Broken") && error.contains("bogus"), "{error}");
     assert_eq!(
         lock_unpoisoned(&stub.bodies).len(),
         0,
@@ -482,8 +459,9 @@ fn session_send_refuses_a_rejected_selection_and_never_transmits() {
     // (valid) provider — the selection moved, so
     // the block is gone — and the send goes out to
     // that provider only.
-    let chosen = providers.resolve(Some("Local"), None);
-    assert!(chosen.selection_block.is_none());
+    let question = "What does the widget do?";
+    let chosen = providers.resolve(Some("Local"), None).unwrap();
+    let mut session = Session::new();
     session.set_config(chosen.clone());
     let outcome = session.send(
         question,
@@ -559,7 +537,7 @@ fn a8g_logger_redacts_the_key_from_events_and_payloads() {
         ),
     )
     .unwrap();
-    let cfg = AiProviders::load_from(&path).resolve(None, None);
+    let cfg = AiProviders::load_from(&path).resolve(None, None).unwrap();
     assert!(cfg.wants_key(), "the stub provider carries a key");
     assert_eq!(
         gev_ai::client::resolve_key(&cfg).as_deref(),

@@ -1,6 +1,5 @@
 use super::super::ai_panel::AiEntry;
 use super::*;
-use std::sync::Arc;
 
 #[test]
 fn ai_open_without_a_key_opens_with_the_setup_notice() {
@@ -286,81 +285,55 @@ fn a6d_fix_rejected_state_pick_blocks_the_send_and_a_switch_lifts_it() {
         ..gev_ai::aistate::AiSlice::default()
     };
     let (_home, mut m) = a6a_open_panel("fix-pick", Some(&text), &state);
-    // The rejected entry never loads; Local is the
-    // whole working list (a display matter — the
-    // transmission invariant is the config's).
     assert_eq!(m.ai.providers.len(), 1, "{:?}", m.ai.providers);
     assert_eq!(m.ai.providers[0].name, "Local");
     assert_eq!(m.ai.active_provider, 0);
-    let cfg = m.ai.session.config().expect("a config is applied");
-    assert_eq!(cfg.provider_name, "Broken");
-    assert_eq!(cfg.base_url, "", "the blocked config targets nothing");
-    let block = cfg
-        .selection_block
-        .as_ref()
-        .expect("the resolution carries the block");
-    assert_eq!(block.provider_name, "Broken");
+    assert!(m.ai.session.config().is_none(), "no config is installed for a rejected pick");
+    let error = m.ai.config_error.clone().expect("configuration error recorded");
     assert!(
-        block.reason.contains("unrecognized auth value \"bogus\""),
-        "the block names the cause: {}",
-        block.reason
+        error.contains("Broken") && error.contains("unrecognized auth value \"bogus\""),
+        "the error names the cause: {error}"
     );
-    // Two notices: the rejection itself, then the
-    // block. Nothing names a substitute as active.
     let notices = ai_notices(&m);
-    assert_eq!(notices.len(), 2, "rejection + block: {notices:?}");
+    assert_eq!(notices.len(), 2, "rejection + configuration error: {notices:?}");
     assert!(
         notices[0].contains("provider \"Broken\"") && notices[0].contains("the entry was ignored"),
         "the rejection is noticed: {}",
         notices[0]
     );
     assert!(
-        notices[1].contains("sending is blocked") && notices[1].contains("\"Broken\""),
-        "the block is noticed: {}",
+        notices[1].contains("AI configuration error") && notices[1].contains("Broken"),
+        "the configuration error is noticed: {}",
         notices[1]
     );
     assert!(
         !notices.iter().any(|n| n.contains("is active instead")),
         "no substitution is presented as active: {notices:?}"
     );
-    // The stale pick is untouched by the open.
     assert_eq!(m.state_ai.provider.as_deref(), Some("Broken"));
-    // A send refuses — and nothing reaches the stub
-    // at the substitute's endpoint.
     m.ai.input = "What does a do?".to_string();
     m.ai.input_cursor = m.ai.input.chars().count();
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    {
-        let bodies = lock_unpoisoned(&bodies);
-        assert_eq!(bodies.len(), 0, "no request left the machine");
-    }
+    assert!(lock_unpoisoned(&bodies).is_empty(), "no request left the machine");
     assert!(ai_answers(&m).is_empty(), "no answer arrived");
-    assert!(
-        m.ai.session.history_is_empty(),
-        "a refused send records no turn"
-    );
+    assert!(m.ai.session.history_is_empty());
     let notices = ai_notices(&m);
-    assert_eq!(notices.len(), 3, "the refusal is noticed too: {notices:?}");
     assert!(
-        notices[2].contains("sending is blocked") && notices[2].contains("\"Broken\""),
-        "the refusal names the cause: {}",
-        notices[2]
+        notices.iter().any(|n| n.contains("cannot send") && n.contains("Broken")),
+        "the refusal is noticed too: {notices:?}"
     );
-    // Lift (b): the user explicitly switches to
-    // Local in the dropdown. (The model cache is
-    // pre-seeded so opening the switcher does not
-    // fire a /models fetch at the stub.)
+    // Explicitly switching to Local supersedes the rejected selection.
     m.ai.models_cache
         .push(("Local".to_string(), Ok(Vec::new())));
     press_ctrl(&mut m, KeyCode::Char('p'));
-    assert!(m.ai.dropdown.is_some(), "the switcher opens while blocked");
+    assert!(m.ai.dropdown.is_some(), "the switcher opens while the error stands");
     press(&mut m, KeyCode::Enter);
     assert_eq!(m.state_ai.provider.as_deref(), Some("Local"));
     let cfg = m.ai.session.config().expect("a config is applied");
     assert_eq!(cfg.provider_name, "Local");
     assert_eq!(cfg.base_url, url);
-    assert!(cfg.selection_block.is_none(), "the switch lifted the block");
+    assert!(m.ai.config_error.is_none(), "the switch cleared the configuration error");
     // The switcher stays open on the provider's row
     // after a switch; close it before asking.
     press(&mut m, KeyCode::Esc);
@@ -420,13 +393,11 @@ fn a7f2_reopen_adopts_a_state_defined_providers_removal_and_block() {
         m.state_ai.providers.is_empty(),
         "the working slice adopted the removal"
     );
-    let cfg = m.ai.session.config().expect("a config is applied");
-    assert_eq!(cfg.provider_name, "Twin");
+    assert!(m.ai.session.config().is_none(), "no config is installed for the removed selection");
     assert!(
-        cfg.selection_block.is_some(),
-        "resolution is the blocked stand-in, not the removed provider"
+        m.ai.config_error.as_deref().is_some_and(|e| e.contains("Twin")),
+        "the configuration error names the removed selection"
     );
-    assert!(cfg.base_url.is_empty(), "the stand-in has no endpoint");
     // Nothing is written back: the exit flush
     // derives no providers op from the adopted
     // slice, so B's file stands byte-for-byte in
@@ -478,13 +449,11 @@ fn a7f2_reopen_adopts_the_block_on_a_promoted_twin() {
         m.ai.providers.iter().any(|p| p.name == "Twin"),
         "the state twin still stands in the list"
     );
-    let cfg = m.ai.session.config().expect("a config is applied");
-    assert_eq!(cfg.provider_name, "Twin");
+    assert!(m.ai.session.config().is_none(), "the twin does not resolve while blocked");
     assert!(
-        cfg.selection_block.is_some(),
-        "the twin resolves BLOCKED under the adopted block, not unblocked"
+        m.ai.config_error.as_deref().is_some_and(|e| e.contains("Twin")),
+        "the adopted block produces a configuration error"
     );
-    assert!(cfg.base_url.is_empty(), "the stand-in has no endpoint");
     assert_eq!(m.state_ai.blocked.len(), 1, "the block was adopted");
 }
 
@@ -591,10 +560,8 @@ fn a7f2_reopen_filters_intent_against_fresh_removals_and_blocks() {
     // adopted block it resolves to the stand-in —
     // it cannot resurrect or un-block Twin.
     assert_eq!(m.state_ai.provider.as_deref(), Some("Twin"));
-    let cfg = m.ai.session.config().expect("a config is applied");
-    assert_eq!(cfg.provider_name, "Twin");
-    assert!(cfg.selection_block.is_some(), "the pick resolves blocked");
-    assert!(cfg.base_url.is_empty());
+    assert!(m.ai.session.config().is_none(), "the pick resolves to a configuration error");
+    assert!(m.ai.config_error.as_deref().is_some_and(|e| e.contains("Twin")));
     // The exit flush lands only the pick; no
     // definition, no override, block intact.
     m.flush_state_on_exit();
@@ -632,12 +599,7 @@ fn a7f2_reopen_fails_closed_when_the_state_file_cannot_be_read_reliably() {
         notices.iter().any(|n| n.contains("could not be re-read reliably")),
         "the failure is announced, not silent: {notices:?}"
     );
-    let cfg = m.ai.session.config().expect("a config is applied");
-    assert!(
-        cfg.selection_block.is_some(),
-        "the only config is the blocked stand-in — no stale send is possible"
-    );
-    assert!(cfg.base_url.is_empty(), "the stand-in has no endpoint");
+    assert!(m.ai.session.config().is_none(), "no stale config is installed");
     // Not sticky: repair the file, re-open, and
     // resolution is the real provider again.
     std::fs::write(&state_path, "ai_provider = \"Alpha\"\n").unwrap();
@@ -645,7 +607,7 @@ fn a7f2_reopen_fails_closed_when_the_state_file_cannot_be_read_reliably() {
     assert!(m.ai.state_unreliable.is_none(), "a successful read clears the failure");
     let cfg = m.ai.session.config().expect("a config is applied");
     assert_eq!(cfg.provider_name, "Alpha");
-    assert!(cfg.selection_block.is_none(), "the real provider resolves again");
+    assert!(m.ai.config_error.is_none(), "the real provider resolves again");
 }
 
 /// A7f.2: a state file ABSENT at open is not a
@@ -671,7 +633,7 @@ fn a7f2_reopen_treats_an_absent_state_file_as_empty_not_unreliable() {
     );
     let cfg = m.ai.session.config().expect("a config is applied");
     assert_eq!(cfg.provider_name, "Alpha");
-    assert!(cfg.selection_block.is_none());
+    assert!(m.ai.config_error.is_none());
 }
 
 /// A7f.2 no-op case: nothing changed on disk
@@ -702,7 +664,7 @@ fn a7f2_reopen_with_no_disk_change_is_a_no_op() {
     );
     let cfg = m.ai.session.config().expect("a config is applied");
     assert_eq!(cfg.provider_name, "Beta");
-    assert!(cfg.selection_block.is_none());
+    assert!(m.ai.config_error.is_none());
 }
 
 /// Open the panel on Alpha in a staged home and
@@ -717,39 +679,30 @@ fn a8d_open_panel(
     let cfg = m.ai.session.config().expect("a config is applied");
     assert_eq!(cfg.provider_name, "Alpha");
     assert_eq!(cfg.base_url, url);
-    assert!(cfg.selection_block.is_none());
+    assert!(m.ai.config_error.is_none());
     (home, m, state_path)
 }
 
-/// The refusal assertions every changed case
-/// shares: no dispatch, no recorded request, and
-/// a notice naming the change.
-fn a8d_assert_refused(
-    m: &Model,
-    bodies: &Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
-    wording: &str,
-) {
-    assert!(!m.ai.streaming(), "the refused send never dispatched");
-    assert!(
-        lock_unpoisoned(bodies).is_empty(),
-        "zero requests reached the stub"
-    );
-    let notices = ai_notices(m);
-    assert!(
-        notices
-            .iter()
-            .any(|n| n.contains("sending refused") && n.contains(wording)),
-        "a notice names the change ({wording}): {notices:?}"
-    );
+#[test]
+fn a8d_send_applies_a_changed_configuration_at_the_next_operation() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["Alpha answers."])]);
+    let (home, mut m, _state_path) = a8d_open_panel("a8d-model", &url);
+    home.write_ai_toml(&a8d_toml(&url).replace("model = \"a/1\"", "model = \"a/2\""));
+    a8d_send(&mut m);
+    ai_wait_idle(&mut m);
+    let bodies = lock_unpoisoned(&bodies);
+    assert_eq!(bodies.len(), 1, "the send dispatched under the current configuration");
+    let body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+    assert_eq!(body["model"], "a/2", "the changed model is current");
+    assert_eq!(ai_answers(&m), vec!["Alpha answers.".to_string()]);
 }
 
 #[test]
-fn a8d_send_refuses_when_the_provider_was_removed_and_blocked() {
+fn a8d_send_reports_an_ordinary_configuration_error_when_the_selection_is_removed() {
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let (url, bodies) = ai_stub_recording(vec![ai_sse(&["unreachable"])]);
     let (home, mut m, state_path) = a8d_open_panel("a8d-removed", &url);
-    // B removes Alpha (its definition leaves
-    // ai.toml) and records the removal block.
     home.write_ai_toml(
         "[[providers]]\nname = \"Beta\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"b/1\"\napi_key_env = \"\"\n",
     );
@@ -759,86 +712,15 @@ fn a8d_send_refuses_when_the_provider_was_removed_and_blocked() {
     )
     .unwrap();
     a8d_send(&mut m);
-    a8d_assert_refused(&m, &bodies, "was removed or is now blocked");
-    // The refusal leaves the panel in the
-    // post-removal truth: the installed config is
-    // now the blocked stand-in, not re-armed with
-    // the stale resolution.
-    let cfg = m.ai.session.config().expect("a config is applied");
-    assert_eq!(cfg.provider_name, "Alpha");
-    assert!(cfg.selection_block.is_some(), "the stand-in is installed");
-    assert!(cfg.base_url.is_empty(), "the stand-in has no endpoint");
-}
-
-#[test]
-fn a8d_send_refuses_when_the_selection_moved_to_another_provider() {
-    let _guard = lock_unpoisoned(&HOME_LOCK);
-    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["unreachable"])]);
-    let (_home, mut m, state_path) = a8d_open_panel("a8d-selection", &url);
-    // B selects Beta instead.
-    std::fs::write(&state_path, "ai_provider = \"Beta\"\n").unwrap();
-    a8d_send(&mut m);
-    a8d_assert_refused(&m, &bodies, "the selected provider changed");
-}
-
-#[test]
-fn a8d_send_refuses_when_the_endpoint_path_changed() {
-    let _guard = lock_unpoisoned(&HOME_LOCK);
-    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["unreachable"])]);
-    let (home, mut m, _state_path) = a8d_open_panel("a8d-endpoint", &url);
-    // B re-points Alpha: same origin, new path —
-    // the full endpoint is compared, not the
-    // origin alone.
-    home.write_ai_toml(&a8d_toml(&format!("{url}/v2")));
-    a8d_send(&mut m);
-    a8d_assert_refused(&m, &bodies, "the endpoint for \"Alpha\" changed");
-}
-
-#[test]
-fn a8d_send_refuses_when_the_auth_method_changed() {
-    let _guard = lock_unpoisoned(&HOME_LOCK);
-    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["unreachable"])]);
-    let (home, mut m, _state_path) = a8d_open_panel("a8d-auth", &url);
-    home.write_ai_toml(&format!(
-        "[[providers]]\nname = \"Alpha\"\nbase_url = \"{url}\"\nmodel = \"a/1\"\nauth = \"env\"\napi_key_env = \"ALPHA_KEY\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"b/1\"\napi_key_env = \"\"\n"
-    ));
-    a8d_send(&mut m);
-    a8d_assert_refused(&m, &bodies, "the authentication method for \"Alpha\" changed");
-}
-
-#[test]
-fn a8d_send_refuses_when_the_credential_reference_changed() {
-    let _guard = lock_unpoisoned(&HOME_LOCK);
-    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["unreachable"])]);
-    // Alpha's auth is pinned to "none", so its key
-    // reference (the env var name) can change
-    // without the method changing with it.
-    let (home, mut m, state_path) = a7f2_panel(
-        "a8d-credential",
-        &format!(
-            "[[providers]]\nname = \"Alpha\"\nbase_url = \"{url}\"\nmodel = \"a/1\"\nauth = \"none\"\napi_key_env = \"\"\n"
-        ),
-        "ai_provider = \"Alpha\"\n",
+    ai_wait_idle(&mut m);
+    assert!(!m.ai.streaming(), "the invalid configuration never dispatched");
+    assert!(lock_unpoisoned(&bodies).is_empty(), "zero requests reached the stub");
+    assert!(m.ai.session.config().is_none());
+    let notices = ai_notices(&m);
+    assert!(
+        notices.iter().any(|n| n.contains("cannot send") && n.contains("Alpha")),
+        "an ordinary configuration error is announced: {notices:?}"
     );
-    let _ = &state_path;
-    m.open_ai_panel();
-    let cfg = m.ai.session.config().expect("a config is applied");
-    assert_eq!(cfg.provider_name, "Alpha");
-    home.write_ai_toml(&format!(
-        "[[providers]]\nname = \"Alpha\"\nbase_url = \"{url}\"\nmodel = \"a/1\"\nauth = \"none\"\napi_key_env = \"ALPHA_KEY\"\n"
-    ));
-    a8d_send(&mut m);
-    a8d_assert_refused(&m, &bodies, "the credential reference for \"Alpha\" changed");
-}
-
-#[test]
-fn a8d_send_refuses_when_the_model_changed() {
-    let _guard = lock_unpoisoned(&HOME_LOCK);
-    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["unreachable"])]);
-    let (home, mut m, _state_path) = a8d_open_panel("a8d-model", &url);
-    home.write_ai_toml(&a8d_toml(&url).replace("model = \"a/1\"", "model = \"a/2\""));
-    a8d_send(&mut m);
-    a8d_assert_refused(&m, &bodies, "the model for \"Alpha\" changed");
 }
 
 #[test]
@@ -894,10 +776,5 @@ fn a8d_send_fails_closed_when_the_state_file_becomes_unreadable() {
         notices.iter().any(|n| n.contains("could not be re-read reliably")),
         "the failure is announced, not silent: {notices:?}"
     );
-    let cfg = m.ai.session.config().expect("a config is applied");
-    assert!(
-        cfg.selection_block.is_some(),
-        "the only config is the blocked stand-in — no stale send is possible"
-    );
-    assert!(cfg.base_url.is_empty());
+    assert!(m.ai.session.config().is_none(), "no stale config is installed");
 }

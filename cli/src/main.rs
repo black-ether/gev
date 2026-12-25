@@ -152,9 +152,7 @@ pub(crate) use document::render_outline_text;
 #[cfg(test)]
 pub(crate) use document::SnapshotDoc;
 pub(crate) use model_cmd::checked_slice;
-pub(crate) use prepare::{
-    env_get, freshness_change_text, refusal_text, resolve_selection, Selection,
-};
+pub(crate) use prepare::{env_get, refusal_text, resolve_selection, Selection};
 pub(crate) use prompt::{Prompt, TerminalPrompt};
 pub(crate) use setup::Store;
 

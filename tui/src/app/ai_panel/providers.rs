@@ -1100,21 +1100,14 @@ impl Model {
             // it, not because any global state moved.
             self.ai_scoped_select(&name, &state_path);
         } else {
-            self.ai_reresolve();
+            let _ = self.ai_reresolve();
             if let Some(idx) = self.ai.providers.iter().position(|p| p.name == name) {
                 self.ai.active_provider = idx;
             }
             if !self.ai_named_profile() {
                 self.state_ai.provider = Some(name.clone());
             }
-            if self
-                .ai
-                .selection_block
-                .as_ref()
-                .is_some_and(|b| b.provider_name == name)
-            {
-                self.ai.selection_block = None;
-            }
+            self.ai.config_error = None;
             self.ai_apply_provider();
         }
         // The same-page key store (follow-up 5):
@@ -1348,7 +1341,7 @@ impl Model {
             _ => {}
         }
         self.ai_reload_state();
-        self.ai_reresolve();
+        let _ = self.ai_reresolve();
         // Landing after an edit (A6g completion):
         // a conversion to Stored with no credential
         // yet opens the masked key entry at once;
@@ -2175,18 +2168,13 @@ impl Model {
             CredentialFate::NotApplicable => {}
         }
         self.ai_reload_state();
-        self.ai_reresolve();
+        let _ = self.ai_reresolve();
         // If the removal left the session blocked
         // (the removed name was the selection), say
         // so in the block's own terms, as the open
         // does.
-        if let Some(cfg) = self.ai.session.config().cloned() {
-            if let Some(block) = &cfg.selection_block {
-                self.ai_notice(format!(
-                    "the selected provider \"{}\" can't be used — sending is blocked until its definition is repaired or you select another provider (Ctrl+P)",
-                    block.provider_name
-                ));
-            }
+        if let Some(error) = self.ai.config_error.clone() {
+            self.ai_notice(format!("AI configuration error: {error}"));
         }
     }
 

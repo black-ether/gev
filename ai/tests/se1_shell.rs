@@ -199,7 +199,7 @@ fn load_stub_config(dir: &TempDir, base_url: &str) -> AiConfig {
         format!("base_url = \"{base_url}\"\nmodel = \"stub/model\"\napi_key_env = \"\"\n"),
     )
     .unwrap();
-    let cfg = AiProviders::load_from(&path).resolve(None, None);
+    let cfg = AiProviders::load_from(&path).resolve(None, None).unwrap();
     assert_eq!(cfg.base_url, base_url);
     cfg
 }
@@ -4758,13 +4758,13 @@ fn native_cleanup_blocked_sibling_refuses_without_replacing_custody() {
 }
 
 #[test]
-fn native_replay_route_change_refuses_until_reset() {
+fn native_replay_route_change_dispatches_next_request() {
     for change in ["model", "endpoint"] {
         let tmp = TempDir::new(&format!("native-route-{change}"));
         let stub = start_stub(vec![
             reply_shell(&shell_json("echo once", None, None)),
             reply_one("first final"),
-            reply_one("after reset"),
+            reply_one("changed final"),
         ]);
         let cfg = config(&tmp, &stub.base_url, true);
         let mock = Arc::new(MockExecutor::new());
@@ -4790,17 +4790,20 @@ fn native_replay_route_change_refuses_until_reset() {
         session.set_config(changed.clone());
         assert_eq!(
             send(&mut session, &changed, "changed"),
-            SendOutcome::Refused(Refusal::ReplayRequiresReset)
+            SendOutcome::Dispatched,
+            "{change}: provider/model switching is attempted"
         );
-        assert_eq!(lock_unpoisoned(&stub.bodies).len(), 2);
-        session.reset();
-        session.set_config(cfg.clone());
-        assert_eq!(send(&mut session, &cfg, "after reset"), SendOutcome::Dispatched);
         let outcomes = wait_turn_end(&mut session);
         assert!(outcomes.iter().any(|outcome| matches!(outcome,
             Outcome::AnswerCompleted { disposition: AnswerDisposition::Final, .. }
         )));
-        assert_eq!(lock_unpoisoned(&stub.bodies).len(), 3);
+        let requests = lock_unpoisoned(&stub.bodies);
+        assert_eq!(requests.len(), 3);
+        if change == "model" {
+            let body: serde_json::Value = serde_json::from_slice(&requests[2]).unwrap();
+            assert_eq!(body["model"], "other/model");
+        }
+        drop(requests);
         assert_eq!(mock.calls(), 1);
     }
 }

@@ -165,39 +165,6 @@ fn logger_creation_success_resolves_once_and_redacts() {
 
 
 #[test]
-fn embedded_soft_cap_retry_rechecks_freshness_before_commit() {
-    use crate::session_driver::{Driver, Event};
-    use std::cell::Cell;
-    let mut cfg = AiConfig::default();
-    cfg.auth = gev_ai::client::AuthMethod::None;
-    let mut driver = Driver::new_embedded(
-        cfg, None, CLI_SYSTEM_PROMPT, gev_ai::context::HostPromptKind::Cli,
-        crate::recording::Setting::Off,
-    );
-    let turn = Turn::bare("soft cap");
-    let checks = Cell::new(0);
-    let mut warnings = 0;
-    driver.drive_embedded(
-        &turn.question, "x".repeat(100_000), &turn.target,
-        None,
-        || {
-            checks.set(checks.get() + 1);
-            checks.get() == 1
-        },
-        || false,
-        |event| {
-            assert!(matches!(event, Event::Diagnostic(note) if note.contains("over the soft cap")));
-            assert_eq!(checks.get(), 1);
-            warnings += 1;
-            true
-        },
-        |_| panic!("stale retry crossed an observation boundary"),
-        |_, _| panic!("stale retry reached poll"),
-    );
-    assert_eq!((checks.get(), warnings, driver.committed_turns()), (2, 1, 0));
-}
-
-#[test]
 fn a_bare_word_is_a_question() {
     assert_eq!(path_like_input(&tokens(&["hello"])), None);
 }
@@ -1314,13 +1281,9 @@ fn resolve_selection_refuses_unknown_and_blocked_names() {
         profile: None,
         agent: false,
     };
-    let cfg = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles"))
-        .expect("a blocked name still resolves — to the stand-in");
-    assert!(
-        cfg.selection_block.is_some(),
-        "the blocked stand-in, not Beta itself and not a substitute"
-    );
-    assert_eq!(cfg.provider_name, "Beta");
+    let err = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles"))
+        .expect_err("a blocked name is an ordinary configuration error");
+    assert!(err.contains("Beta") && err.contains("removed"), "{err}");
 }
 
 #[test]
@@ -1421,60 +1384,6 @@ fn agent_override_enables_shell_without_altering_other_configuration() {
     let cfg = resolve_selection(&providers, &slice, &sel_agent, &dir).unwrap();
     assert!(cfg.capabilities.shell);
     std::fs::remove_dir_all(&dir).ok();
-}
-
-#[test]
-fn agent_override_integrates_with_capability_freshness_checks() {
-    let stub = start_flow_stub(true);
-    let (home, profile_path) = se1_f_profile_home(
-        "agent-freshness",
-        &stub,
-        "provider = \"Flow Alpha\"\n[capabilities]\nshell = false\n",
-    );
-    let sel = Selection {
-        profile: Some("work".to_string()),
-        agent: true,
-        ..Selection::NONE
-    };
-    let prepared = prepare_for_backend(
-        &mut ScriptedPrompt::new(),
-        &home.ai(),
-        Some(&home.state()),
-        &sel,
-    )
-    .expect("the agent-enabled profile prepares");
-    assert!(prepared.config.capabilities.shell);
-
-    // Toggling the profile's shell value does not change the effective
-    // capability under -a, so the freshness check accepts it.
-    std::fs::write(
-        &profile_path,
-        "provider = \"Flow Alpha\"\n[capabilities]\nshell = true\n",
-    )
-    .unwrap();
-    check_fresh_before_dispatch(
-        &home.ai(),
-        Some(&home.state()),
-        &prepared.config,
-        &sel,
-        None,
-    )
-    .expect("effective capabilities remain equivalent");
-
-    // The retired `need` key is ignored: toggling it is not a freshness change.
-    std::fs::write(
-        &profile_path,
-        "provider = \"Flow Alpha\"\n[capabilities]\nneed = true\nshell = true\n",
-    )
-    .unwrap();
-    check_fresh_before_dispatch(
-        &home.ai(),
-        Some(&home.state()),
-        &prepared.config,
-        &sel,
-        None,
-    )
-    .expect("retired need key does not change effective capabilities");
 }
 
 #[test]
@@ -1965,9 +1874,6 @@ fn flow_ask(
             store,
             log_dir_cfg.as_deref(),
             false,
-            &home.ai(),
-            Some(&home.state()),
-            &Selection::NONE,
         ) {
             Ok(answer) => (0, Some(answer)),
             Err(code) => (code, None),
@@ -2246,7 +2152,7 @@ fn a8b_cli_setup_is_usable_by_the_editor_surface() {
 
     let slice = gev_ai::aistate::load_from_path_checked(&home.state()).unwrap();
     let providers = AiProviders::load_from(&home.ai());
-    let cfg = providers.resolve_for_use(&slice);
+    let cfg = providers.resolve_for_use(&slice).unwrap();
     assert_eq!(cfg.provider_name, "Stub Interop");
     let store = gev_ai::gevcard::installed_store(&home.ai())
         .unwrap()
@@ -2260,7 +2166,6 @@ fn a8b_cli_setup_is_usable_by_the_editor_surface() {
         "gev: asking (test)",
         CLI_SYSTEM_PROMPT,
         gev_ai::context::HostPromptKind::Cli,
-        || Ok(()),
     ) {
         Ok(answer) => (0, Some(answer)),
         Err(code) => (code, None),
@@ -2280,8 +2185,6 @@ fn a8b_cli_setup_is_usable_by_the_editor_surface() {
 // through the engine's own comparison over a
 // fresh resolution, and asserts the gate's
 // refusal separately.
-
-use gev_ai::client::FreshnessChange;
 
 const A8D_BETA: &str = "\n[[providers]]\nname = \"Flow Beta\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"stub/beta-1\"\napi_key_env = \"\"\n";
 
@@ -2303,147 +2206,34 @@ fn a8d_home(tag: &str, stub: &FlowStub, extra: &str) -> FlowHome {
     home
 }
 
-fn a8d_prepare(home: &FlowHome) -> AiConfig {
+#[test]
+fn a8d_dispatch_proceeds_after_configuration_changed_since_prepare() {
+    let stub = start_flow_stub(true);
+    let home = a8d_home("w2-changed", &stub, "");
     let mut prompt = ScriptedPrompt::new();
-    let (cfg, _store, _log) = prepare(&mut prompt, &home.ai(), Some(&home.state()), &Selection::NONE)
-        .expect("the staged home prepares");
-    assert_eq!(cfg.provider_name, "Flow Alpha");
-    cfg
-}
-
-/// The fresh resolution, through the engine
-/// surface, so a test can name the class the
-/// gate must find.
-fn a8d_fresh(home: &FlowHome) -> AiConfig {
-    let slice = gev_ai::aistate::load_from_path_checked(&home.state()).unwrap();
-    AiProviders::load_from(&home.ai()).resolve_for_use(&slice)
-}
-
-fn a8d_assert_refused(home: &FlowHome, cfg: &AiConfig, class: FreshnessChange) {
-    assert_eq!(
-        gev_ai::client::freshness_change(cfg, &a8d_fresh(home)),
-        Some(class),
-        "the fresh resolution differs on the expected field"
-    );
-    assert!(
-        verify_fresh_before_dispatch(&home.ai(), Some(&home.state()), cfg, &Selection::NONE, None).is_err(),
-        "the pre-dispatch check refuses"
-    );
-}
-
-#[test]
-fn a8d_predispatch_refuses_a_provider_removed_and_blocked_after_prepare() {
-    let stub = start_flow_stub(true);
-    let home = a8d_home("w2-removed", &stub, A8D_BETA);
-    let cfg = a8d_prepare(&home);
-    // Process B removes the selected provider:
-    // the definition leaves ai.toml and the
-    // removal block is recorded in state (the
-    // aftermath the management layer leaves).
-    std::fs::write(
-        home.ai(),
-        "[[providers]]\nname = \"Flow Beta\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"stub/beta-1\"\napi_key_env = \"\"\n",
-    )
-    .unwrap();
-    std::fs::write(
-        home.state(),
-        "ai_provider = \"Flow Alpha\"\n\n[[ai_blocked]]\nname = \"Flow Alpha\"\nreason = \"provider \\\"Flow Alpha\\\" was removed\"\n",
-    )
-    .unwrap();
-    a8d_assert_refused(&home, &cfg, FreshnessChange::ProviderBlocked);
-    assert!(stub.heads().is_empty(), "zero requests reached the stub");
-    assert_eq!(stub.dropped(), 0);
-}
-
-#[test]
-fn a8d_predispatch_refuses_an_endpoint_path_change_after_prepare() {
-    let stub = start_flow_stub(true);
-    let home = a8d_home("w2-endpoint", &stub, "");
-    let cfg = a8d_prepare(&home);
-    // Same origin, different PATH: the
-    // comparison is over the full endpoint, not
-    // the origin alone.
-    let moved = stub.base_url.trim_end_matches("/v1").to_string() + "/v2";
+    let (cfg, store, log_dir_cfg) =
+        prepare(&mut prompt, &home.ai(), Some(&home.state()), &Selection::NONE).expect("prepare");
+    assert_eq!(cfg.model, "stub/alpha-1");
     std::fs::write(
         home.ai(),
         format!(
-            "[[providers]]\nname = \"Flow Alpha\"\nbase_url = \"{moved}\"\nmodel = \"stub/alpha-1\"\napi_key_env = \"\"\n"
-        ),
-    )
-    .unwrap();
-    a8d_assert_refused(&home, &cfg, FreshnessChange::EndpointChanged);
-    assert!(stub.heads().is_empty(), "zero requests reached the stub");
-    assert_eq!(stub.dropped(), 0);
-}
-
-#[test]
-fn a8d_predispatch_refuses_an_auth_method_change_after_prepare() {
-    let stub = start_flow_stub(true);
-    let home = a8d_home("w2-auth", &stub, "");
-    let cfg = a8d_prepare(&home);
-    std::fs::write(
-        home.ai(),
-        format!(
-            "[[providers]]\nname = \"Flow Alpha\"\nbase_url = \"{}\"\nmodel = \"stub/alpha-1\"\nauth = \"env\"\napi_key_env = \"FLOW_ALPHA_KEY\"\n",
+            "[[providers]]\nname = \"Flow Alpha\"\nbase_url = \"{}\"\nmodel = \"stub/alpha-2\"\napi_key_env = \"\"\n",
             stub.base_url
         ),
     )
     .unwrap();
-    a8d_assert_refused(&home, &cfg, FreshnessChange::AuthChanged);
-    assert!(stub.heads().is_empty(), "zero requests reached the stub");
-    assert_eq!(stub.dropped(), 0);
-}
-
-#[test]
-fn a8d_predispatch_refuses_a_credential_reference_change_after_prepare() {
-    let stub = start_flow_stub(true);
-    // Alpha's auth is pinned to "none", so the
-    // env reference can change without the
-    // method changing with it.
-    let home = FlowHome::new("w2-credential");
-    std::fs::write(home.ai(), a8d_alpha_entry(&stub, "auth = \"none\"\n")).unwrap();
-    std::fs::write(home.state(), "ai_provider = \"Flow Alpha\"\n").unwrap();
-    let cfg = a8d_prepare(&home);
-    std::fs::write(
-        home.ai(),
-        format!(
-            "[[providers]]\nname = \"Flow Alpha\"\nbase_url = \"{}\"\nmodel = \"stub/alpha-1\"\nauth = \"none\"\napi_key_env = \"FLOW_ALPHA_KEY\"\n",
-            stub.base_url
-        ),
+    let answer = dispatch_plain_after_prepare(
+        &Turn::bare("hello?"),
+        &cfg,
+        store,
+        log_dir_cfg.as_deref(),
+        false,
     )
-    .unwrap();
-    a8d_assert_refused(&home, &cfg, FreshnessChange::CredentialChanged);
-    assert!(stub.heads().is_empty(), "zero requests reached the stub");
-    assert_eq!(stub.dropped(), 0);
-}
-
-#[test]
-fn a8d_predispatch_refuses_a_model_change_after_prepare() {
-    let stub = start_flow_stub(true);
-    let home = a8d_home("w2-model", &stub, "");
-    let cfg = a8d_prepare(&home);
-    std::fs::write(
-        home.ai(),
-        format!(
-            "[[providers]]\nname = \"Flow Alpha\"\nbase_url = \"{}\"\nmodel = \"stub/alpha-9\"\napi_key_env = \"\"\n",
-            stub.base_url
-        ),
-    )
-    .unwrap();
-    a8d_assert_refused(&home, &cfg, FreshnessChange::ModelChanged);
-    assert!(stub.heads().is_empty(), "zero requests reached the stub");
-    assert_eq!(stub.dropped(), 0);
-}
-
-#[test]
-fn a8d_predispatch_refuses_a_selection_change_after_prepare() {
-    let stub = start_flow_stub(true);
-    let home = a8d_home("w2-selection", &stub, A8D_BETA);
-    let cfg = a8d_prepare(&home);
-    // Process B selects the other provider.
-    std::fs::write(home.state(), "ai_provider = \"Flow Beta\"\n").unwrap();
-    a8d_assert_refused(&home, &cfg, FreshnessChange::ProviderChanged);
-    assert!(stub.heads().is_empty(), "zero requests reached the stub");
+    .expect("the operation keeps the prepared configuration and dispatches");
+    assert_eq!(answer, FLOW_REPLY);
+    let heads = stub.bodies();
+    assert_eq!(heads.len(), 1, "one request reached the prepared endpoint");
+    assert!(heads[0].contains("stub/alpha-1"), "prepared model used: {}", heads[0]);
     assert_eq!(stub.dropped(), 0);
 }
 
@@ -2461,8 +2251,8 @@ fn se1_f_profile_home(tag: &str, stub: &FlowStub, profile_text: &str) -> (FlowHo
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-fn c1_scope(home: &FlowHome, prepared: &PreparedAsk, selection: &Selection) -> gev_ai::exec::ExecScope {
-    match shell_scope::prepare(prepared, &home.ai(), Some(&home.state()), selection).unwrap() {
+fn c1_scope(home: &FlowHome, prepared: &PreparedAsk) -> gev_ai::exec::ExecScope {
+    match shell_scope::prepare(prepared, &home.ai(), Some(&home.state())).unwrap() {
         shell_scope::ShellPreparation::Enabled(Some(scope)) => scope,
         shell_scope::ShellPreparation::Disabled => panic!("fixture did not enable SHELL"),
         shell_scope::ShellPreparation::Enabled(None) => panic!("fixture could not pin a scope"),
@@ -2530,7 +2320,7 @@ fn se3_c1_checked_exclusions_include_skipped_and_shadowed_definitions() {
     };
     let prepared = prepare_for_backend(&mut ScriptedPrompt::new(), &home.ai(), Some(&home.state()), &selection).unwrap();
     assert_eq!(prepared.config.model, "override");
-    let scope = c1_scope(&home, &prepared, &selection);
+    let scope = c1_scope(&home, &prepared);
     assert_eq!(scope.base_cwd, std::env::current_dir().unwrap());
     for name in [
         "OPENROUTER_API_KEY", "FLAT_KEY", "SHADOW_KEY", "SKIPPED_KEY", "REJECTED_KEY",
@@ -2539,31 +2329,20 @@ fn se3_c1_checked_exclusions_include_skipped_and_shadowed_definitions() {
         assert!(scope.credential_vars.contains(&OsString::from(name)), "{name}");
     }
     assert_eq!(scope.credential_vars.len(), if cfg!(windows) { 7 } else { 8 });
-    let verify = |scope| verify_fresh_before_dispatch(
-        &home.ai(), Some(&home.state()), &prepared.config, &selection, scope,
-    );
-    assert!(verify(Some(&scope)).is_ok());
-
     std::fs::write(home.state(), state.replace("\"STATE_SKIPPED_KEY\"", "42")).unwrap();
-    assert!(verify(None).is_ok());
-    assert!(verify(Some(&scope)).is_err());
     assert!(matches!(
-        shell_scope::prepare(&prepared, &home.ai(), Some(&home.state()), &selection),
-        Err(error) if error.safe.contains("provider definitions could not be checked")
+        shell_scope::prepare(&prepared, &home.ai(), Some(&home.state())),
+        Err(error) if error.contains("provider definitions could not be checked")
     ));
-    // Make the selected definition resolve identically from state even when
-    // the checked provider parse fails. The ordinary gate can still pass.
     let fallback_state = format!(
         "profile_cli = \"work\"\n{}",
         a8d_alpha_entry(&stub, "auth = \"none\"\n").replace("[[providers]]", "[[ai_providers]]"),
     );
     std::fs::write(home.state(), fallback_state).unwrap();
     std::fs::write(home.ai(), "api_key_env = [\"ambiguous\"]\n").unwrap();
-    assert!(verify(None).is_ok());
-    assert!(verify(Some(&scope)).is_err());
     assert!(matches!(
-        shell_scope::prepare(&prepared, &home.ai(), Some(&home.state()), &selection),
-        Err(error) if error.safe.contains("provider definitions could not be checked")
+        shell_scope::prepare(&prepared, &home.ai(), Some(&home.state())),
+        Err(error) if error.contains("provider definitions could not be checked")
     ));
     assert!(stub.heads().is_empty());
 }
@@ -2586,7 +2365,7 @@ fn se3_c1_committed_dispatch_uses_pinned_scope_after_profile_edit() {
     let prepared = prepare_for_backend(
         &mut ScriptedPrompt::new(), &home.ai(), Some(&home.state()), &Selection::NONE,
     ).unwrap();
-    let scope = c1_scope(&home, &prepared, &Selection::NONE);
+    let scope = c1_scope(&home, &prepared);
     let mock = Arc::new(MockExecutor::new());
     mock.script_outcome(ExecOutcome::Exited(0));
     let mut driver = Driver::new_embedded(
@@ -2596,15 +2375,8 @@ fn se3_c1_committed_dispatch_uses_pinned_scope_after_profile_edit() {
     driver.attach_exec_scope(scope.clone()).unwrap();
     let turn = Turn::bare("question");
     let mut output = Output::default();
-    let mut checks = 0;
     driver.drive_embedded(
         &turn.question, turn.question.clone(), &turn.target, None,
-        || {
-            checks += 1;
-            verify_fresh_before_dispatch(
-                &home.ai(), Some(&home.state()), &prepared.config, &Selection::NONE, Some(&scope),
-            ).is_ok()
-        },
         || false,
         |event| {
             if matches!(event, Event::Dispatched) {
@@ -2616,7 +2388,6 @@ fn se3_c1_committed_dispatch_uses_pinned_scope_after_profile_edit() {
         |_| {},
         |_, _| {},
     );
-    assert_eq!(checks, 1);
     assert_eq!(output.finish().unwrap(), FLOW_REPLY);
     assert_eq!(stub.chat_heads().len(), 2);
     let requests = mock.requests();
@@ -2624,103 +2395,6 @@ fn se3_c1_committed_dispatch_uses_pinned_scope_after_profile_edit() {
     assert_eq!(requests[0].shell, scope.shell);
     assert_eq!(requests[0].cwd, scope.base_cwd);
     assert!(requests[0].env == scope.child_environment(Some(&prepared.config.api_key_env)));
-}
-
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-#[test]
-fn se3_c1_final_exclusions_checked_after_bootstrap_and_on_cap_retry() {
-    use crate::recording::Setting;
-    use crate::session_driver::{Driver, Event};
-    use gev_ai::client::{CredentialEnvelope, CredentialError, CredentialStore, StoreError};
-
-    #[cfg(windows)]
-    if !c1_windows_scope_child() {
-        return;
-    }
-    struct EditDuringBootstrap {
-        ai: PathBuf,
-        edited: String,
-        origin: String,
-    }
-    impl CredentialStore for EditDuringBootstrap {
-        fn resolve_credential(&self, _: &str) -> Result<String, StoreError> {
-            panic!("stored lookup must use the envelope")
-        }
-
-        fn get_credential(&self, _: &str) -> Result<CredentialEnvelope, CredentialError> {
-            std::fs::write(&self.ai, &self.edited).unwrap();
-            Ok(CredentialEnvelope::new(&self.origin, FLOW_SECRET).unwrap())
-        }
-    }
-    for after_bootstrap in [true, false] {
-        let stub = start_flow_stub(true);
-        let (home, _) = se1_f_profile_home(
-            "c1-final-check", &stub, "provider = \"Flow Alpha\"\n[capabilities]\nshell = true\n",
-        );
-        let providers = format!(
-            "{}\n[[providers]]\napi_key_env = \"C1_PREPARED_ONLY\"\n",
-            a8d_alpha_entry(&stub, "auth = \"stored\"\ncredential = \"alpha-main\"\n"),
-        );
-        let providers = format!("[gevcard]\nstorage = \"file\"\n\n{providers}");
-        std::fs::write(home.ai(), &providers).unwrap();
-        let origin = gev_ai::client::endpoint_origin(&stub.base_url).unwrap().canonical();
-        let file = gev_ai::gevcard::FileCredentialStore::new(home.gevcard());
-        file.put_credential(
-            "alpha-main", &CredentialEnvelope::new(&origin, FLOW_SECRET).unwrap(),
-        ).unwrap();
-        let prepared = prepare_for_backend(
-            &mut ScriptedPrompt::new(), &home.ai(), Some(&home.state()), &Selection::NONE,
-        ).unwrap();
-        let scope = c1_scope(&home, &prepared, &Selection::NONE);
-        let edited = providers.replace("C1_PREPARED_ONLY", "C1_NEW_CREDENTIAL");
-        let (setting, store, message) = if after_bootstrap {
-            (
-                Setting::Directory { path: home.root.join("logs"), explicit: true },
-                Some(Arc::new(EditDuringBootstrap { ai: home.ai(), edited: edited.clone(), origin }) as Store),
-                "question".to_owned(),
-            )
-        } else {
-            (Setting::Off, prepared.store, "x".repeat(100_000))
-        };
-        let mut driver = Driver::new_embedded(
-            prepared.config.clone(), store, "", gev_ai::context::HostPromptKind::Cli, setting,
-        );
-        let mock = Arc::new(gev_ai::exec::mock::MockExecutor::new());
-        driver.attach_shell_executor(mock.clone()).unwrap();
-        driver.attach_exec_scope(scope.clone()).unwrap();
-        let turn = Turn::bare("question");
-        let mut checks = 0;
-        let mut warnings = 0;
-        driver.drive_shell(
-            &turn.question, message, &turn.target, None,
-            |_| {
-                checks += 1;
-                verify_fresh_before_dispatch(
-                    &home.ai(), Some(&home.state()), &prepared.config, &Selection::NONE, Some(&scope),
-                ).is_ok()
-            },
-            || false,
-            |event| {
-                assert!(!after_bootstrap);
-                assert!(matches!(event, Event::Diagnostic(note) if note.contains("over the soft cap")));
-                warnings += 1;
-                std::fs::write(home.ai(), &edited).unwrap();
-                true
-            },
-            |_| panic!("stale scope dispatched"),
-            |_, _| panic!("stale scope reached poll"),
-        );
-        assert_eq!(checks, if after_bootstrap { 1 } else { 2 });
-        assert_eq!(warnings, usize::from(!after_bootstrap));
-        assert_eq!(std::fs::read_to_string(home.ai()).unwrap(), edited);
-        assert!(verify_fresh_before_dispatch(
-            &home.ai(), Some(&home.state()), &prepared.config, &Selection::NONE, None,
-        ).is_ok(), "the selected configuration still compares equal");
-        assert_eq!(driver.committed_turns(), 0);
-        assert!(stub.heads().is_empty());
-        assert!(mock.requests().is_empty());
-        driver.finish_recording(None, None, crate::diagnostics::FlushWindow(std::time::Instant::now()));
-    }
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -2841,12 +2515,11 @@ fn se3_c1_secret_service_does_not_gate_shell() {
         assert_eq!(std::fs::read(marker).unwrap(), b"launched");
         assert!(prepared.store.is_some());
         assert!(matches!(
-            shell_scope::prepare(&prepared, &home.ai(), Some(&home.state()), &Selection::NONE),
+            shell_scope::prepare(&prepared, &home.ai(), Some(&home.state())),
             Ok(shell_scope::ShellPreparation::Enabled(Some(_)))
         ));
         let answer = dispatch_plain_after_prepare(
             &Turn::bare("question"), &prepared.config, prepared.store, Some(""), false,
-            &home.ai(), Some(&home.state()), &Selection::NONE,
         ).unwrap();
         assert_eq!(answer, FLOW_REPLY);
         return;
@@ -2898,60 +2571,6 @@ fn se3_c1_terminal_restoration_fixture() {
 }
 
 #[test]
-fn se1_f_predispatch_refuses_capability_change_after_prepare_with_zero_requests() {
-    let cases = [
-        (
-            "se1f-shell-on",
-            "provider = \"Flow Alpha\"\n[capabilities]\nshell = false\n",
-            "provider = \"Flow Alpha\"\n[capabilities]\nshell = true\n",
-            "shell false to shell true",
-        ),
-        (
-            "se3-c1-shell-off",
-            "provider = \"Flow Alpha\"\n[capabilities]\nshell = true\n",
-            "provider = \"Flow Alpha\"\n[capabilities]\nshell = false\n",
-            "shell true to shell false",
-        ),
-    ];
-    for (tag, before, after, wording) in cases {
-        let stub = start_flow_stub(true);
-        let (home, profile_path) = se1_f_profile_home(tag, &stub, before);
-        let mut prompt = ScriptedPrompt::new();
-        let prepared =
-            prepare_for_backend(&mut prompt, &home.ai(), Some(&home.state()), &Selection::NONE)
-                .expect("the staged profile prepares");
-        let cfg = &prepared.config;
-        assert_eq!(cfg.profile_name, "work");
-        std::fs::write(&profile_path, after).unwrap();
-        let slice = gev_ai::aistate::load_from_path_checked(&home.state()).unwrap();
-        let providers = AiProviders::load_from(&home.ai());
-        let profiles_dir = home.ai().parent().unwrap().join("profiles");
-        let fresh = resolve_selection(&providers, &slice, &Selection::NONE, &profiles_dir).unwrap();
-        assert_eq!(
-            gev_ai::client::freshness_change(cfg, &fresh),
-            Some(FreshnessChange::CapabilitiesChanged),
-            "{tag}: capability-only change classified"
-        );
-        let text = freshness_change_text(FreshnessChange::CapabilitiesChanged, cfg, &fresh);
-        assert!(
-            text.contains("capabilities") && text.contains(wording),
-            "{tag}: diagnostic: {text}"
-        );
-        let status = dispatch_after_prepare(
-            &Turn::bare("hello?"),
-            prepared,
-            false,
-            &home.ai(),
-            Some(&home.state()),
-            &Selection::NONE,
-        );
-        assert_eq!(status, 1, "{tag}: the pre-dispatch check refuses");
-        assert!(stub.heads().is_empty(), "{tag}: zero provider requests reached the stub");
-        assert_eq!(stub.dropped(), 0);
-    }
-}
-
-#[test]
 fn se1_f_predispatch_accepts_equivalent_default_capabilities() {
     let stub = start_flow_stub(true);
     let (home, profile_path) = se1_f_profile_home(
@@ -2976,11 +2595,8 @@ fn se1_f_predispatch_accepts_equivalent_default_capabilities() {
         store,
         log_dir_cfg.as_deref(),
         false,
-        &home.ai(),
-        Some(&home.state()),
-        &Selection::NONE,
     )
-    .expect("equivalent default capabilities are not a freshness change");
+    .expect("the prepared configuration still dispatches");
     assert_eq!(answer, FLOW_REPLY);
     assert_eq!(stub.chat_heads().len(), 1, "the turn dispatched normally");
     assert_eq!(stub.dropped(), 0);
@@ -3005,38 +2621,16 @@ fn a8d_predispatch_ignores_an_unrelated_providers_change() {
         ),
     )
     .unwrap();
-    assert_eq!(
-        gev_ai::client::freshness_change(&cfg, &a8d_fresh(&home)),
-        None,
-        "an unrelated provider's change is not a freshness change"
-    );
     let answer = dispatch_plain_after_prepare(
         &Turn::bare("hello?"),
         &cfg,
         store,
         log_dir_cfg.as_deref(),
         false,
-        &home.ai(),
-        Some(&home.state()),
-        &Selection::NONE,
     )
-    .expect("the turn dispatches under the unchanged resolution");
+    .expect("the turn dispatches under its prepared resolution");
     assert_eq!(answer, FLOW_REPLY);
     assert_eq!(stub.chat_heads().len(), 1, "the send went out normally");
-    assert_eq!(stub.dropped(), 0);
-}
-
-#[test]
-fn a8d_predispatch_fails_closed_on_an_unreadable_state_file() {
-    let stub = start_flow_stub(true);
-    let home = a8d_home("w2-unreadable", &stub, "");
-    let cfg = a8d_prepare(&home);
-    std::fs::write(home.state(), "not [valid toml").unwrap();
-    assert!(
-        verify_fresh_before_dispatch(&home.ai(), Some(&home.state()), &cfg, &Selection::NONE, None).is_err(),
-        "an unreliable fresh read refuses, never sends on stale state"
-    );
-    assert!(stub.heads().is_empty(), "zero requests reached the stub");
     assert_eq!(stub.dropped(), 0);
 }
 
@@ -3104,26 +2698,15 @@ fn a8d_predispatch_refuses_a_change_made_during_interactive_setup() {
         prepare(&mut prompt, &home.ai(), Some(&home.state()), &Selection::NONE).expect("setup completes");
     assert!(prompt.fired, "the saboteur acted during setup");
     assert_eq!(cfg.base_url, stub.base_url, "the resolution predates the change");
-    assert_eq!(
-        gev_ai::client::freshness_change(&cfg, &a8d_fresh(&home)),
-        Some(FreshnessChange::EndpointChanged)
-    );
     let result = dispatch_plain_after_prepare(
         &Turn::bare("hello?"),
         &cfg,
         store,
         log_dir_cfg.as_deref(),
         false,
-        &home.ai(),
-        Some(&home.state()),
-        &Selection::NONE,
     );
-    assert!(result.is_err(), "the pre-dispatch check refuses the turn");
-    assert!(
-        stub.chat_heads().is_empty(),
-        "zero chat requests reached the stub: {:?}",
-        stub.heads()
-    );
+    assert_eq!(result.as_deref(), Ok(FLOW_REPLY), "the prepared configuration dispatches");
+    assert_eq!(stub.chat_heads().len(), 1, "one request reached the prepared endpoint");
     assert_eq!(stub.dropped(), 0);
 }
 
@@ -3156,9 +2739,6 @@ fn flow_command(
             store,
             log_dir_cfg.as_deref(),
             false,
-            &home.ai(),
-            Some(&home.state()),
-            sel,
             dialect,
             basis,
         ) {
@@ -3225,16 +2805,13 @@ fn a8h_command_flow_sends_the_dialect_prompt() {
 }
 
 #[test]
-fn a8h_command_dispatch_refuses_a_freshness_change_with_zero_requests() {
+fn a8h_command_dispatch_proceeds_after_configuration_change() {
     let stub = start_flow_stub(true);
     let home = a8d_home("cmd-fresh", &stub, "");
     let mut prompt = ScriptedPrompt::new();
     let (cfg, store, log_dir_cfg) =
         prepare(&mut prompt, &home.ai(), Some(&home.state()), &Selection::NONE)
             .expect("the staged home prepares");
-    // Process B moves the endpoint after
-    // prepare: the -c dispatch hits the same
-    // A8d gate as the ask's and refuses.
     let moved = stub.base_url.trim_end_matches("/v1").to_string() + "/v2";
     std::fs::write(
         home.ai(),
@@ -3249,14 +2826,11 @@ fn a8h_command_dispatch_refuses_a_freshness_change_with_zero_requests() {
         store,
         log_dir_cfg.as_deref(),
         false,
-        &home.ai(),
-        Some(&home.state()),
-        &Selection::NONE,
         ShellDialect::Bash,
         ShellBasis::Explicit,
     );
-    assert!(result.is_err(), "the freshness gate refuses the -c dispatch");
-    assert!(stub.heads().is_empty(), "zero requests reached the stub");
+    assert_eq!(result.as_deref(), Ok(FLOW_REPLY));
+    assert_eq!(stub.heads().len(), 1, "the prepared endpoint handled the request");
     assert_eq!(stub.dropped(), 0);
 }
 
@@ -3639,7 +3213,7 @@ fn a8e_model_use_switches_provider_and_sets_model() {
     assert_eq!(slice.provider.as_deref(), Some("Flow Beta"));
     assert_eq!(slice.model_for("Flow Beta"), Some("stub/beta-2"));
     // Resolution sees the remembered model.
-    let cfg = AiProviders::load_from(&home.ai()).resolve_for_use(&slice);
+    let cfg = AiProviders::load_from(&home.ai()).resolve_for_use(&slice).unwrap();
     assert_eq!(cfg.provider_name, "Flow Beta");
     assert_eq!(cfg.model, "stub/beta-2");
 
@@ -3728,11 +3302,10 @@ fn a8e_model_use_lifts_a_removal_block() {
         "the staged removal recorded the block"
     );
     let merged = AiProviders::load_from(&home.ai()).merged_with_state(&slice);
-    let cfg = merged.resolve(Some("Twin"), None);
-    assert!(
-        cfg.selection_block.is_some(),
-        "a resolution for the blocked name is the blocked stand-in"
-    );
+    let error = merged
+        .resolve(Some("Twin"), None)
+        .expect_err("a resolution for the blocked name is an ordinary error");
+    assert!(error.contains("Twin"), "{error}");
     // The explicit selection lifts the block —
     // the A6 lift, through the CLI verb.
     let mut prompt = ScriptedPrompt::new();
@@ -3745,8 +3318,7 @@ fn a8e_model_use_lifts_a_removal_block() {
     );
     let slice = gev_ai::aistate::load_from_path(&home.state());
     assert!(slice.blocked.is_empty(), "the block record is gone");
-    let cfg = AiProviders::load_from(&home.ai()).resolve_for_use(&slice);
-    assert!(cfg.selection_block.is_none());
+    let cfg = AiProviders::load_from(&home.ai()).resolve_for_use(&slice).unwrap();
     assert_eq!(cfg.provider_name, "Twin");
     assert_eq!(
         cfg.base_url, twin_stub.base_url,
@@ -3862,8 +3434,10 @@ fn a8e_model_status_reports_a_blocked_selection() {
     );
     let mut prompt = ScriptedPrompt::new();
     assert_eq!(model_run(&mut prompt, &home, &[]), 1, "status reports the block");
+    assert!(prompt.notes_text().contains("Gone"), "{}", prompt.notes_text());
     let mut prompt = ScriptedPrompt::new();
-    assert_eq!(model_run(&mut prompt, &home, &["list"]), 0, "list still reports");
+    assert_eq!(model_run(&mut prompt, &home, &["list"]), 1, "list reports the configuration error");
+    assert!(prompt.notes_text().contains("Gone"), "{}", prompt.notes_text());
     let mut prompt = ScriptedPrompt::new();
     let code = model_run(&mut prompt, &home, &["use", "Stays"]);
     assert_eq!(code, 0, "notes: {}", prompt.notes_text());
@@ -3945,7 +3519,6 @@ fn picker_row(name: &str, model: &str, current: bool) -> ProviderRow {
         model: model.to_string(),
         auth: gev_ai::client::AuthMethod::Stored,
         current,
-        blocked: false,
     }
 }
 
@@ -4735,7 +4308,7 @@ fn shell_driver_captures_and_retires_a_redispatch_when_time_or_interrupt_wins() 
         let mut ended = Vec::new();
         driver.drive_shell(
             "question", "question".into(), &Turn::bare("question").target,
-            None, |_| true, || latched.get(),
+            None, || latched.get(),
             |event| {
                 match event {
                     Event::TimedOut => { assert!(!interrupted); observed_stop.set(true); }

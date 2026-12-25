@@ -325,7 +325,7 @@ fn stored_provider_runs_the_full_path_in_a_second_host() {
     let store = installed_store(&ai_path)
         .expect("the policy loads")
         .expect("the file backend is in force");
-    let cfg = AiProviders::load_from(&ai_path).resolve(Some("Stub"), None);
+    let cfg = AiProviders::load_from(&ai_path).resolve(Some("Stub"), None).unwrap();
     assert_eq!(cfg.auth, gev_ai::client::AuthMethod::Stored);
     assert!(cfg.wants_key());
 
@@ -453,7 +453,7 @@ fn stored_resolution_reads_the_store_once_and_redacts_that_value() {
     // logger's redaction set holds.
     let stub = start_stub(vec![reply(&["first sk-rot-1 second sk-rot-2"], (9, 4))]);
     let ai_path = write_stored_ai_toml(&tmp, &stub.base_url);
-    let cfg = AiProviders::load_from(&ai_path).resolve(Some("Stub"), None);
+    let cfg = AiProviders::load_from(&ai_path).resolve(Some("Stub"), None).unwrap();
 
     let store = Arc::new(RotatingStore {
         reads: Mutex::new(0),
@@ -537,7 +537,7 @@ impl CredentialStore for FixedStore {
 
 fn stored_cfg(dir: &TempDir, base_url: &str) -> gev_ai::client::AiConfig {
     let ai_path = write_stored_ai_toml(dir, base_url);
-    AiProviders::load_from(&ai_path).resolve(Some("Stub"), None)
+    AiProviders::load_from(&ai_path).resolve(Some("Stub"), None).unwrap()
 }
 
 #[test]
@@ -657,19 +657,10 @@ fn stored_refusals_match_the_editor_outcomes() {
         )
         .unwrap();
         let providers = AiProviders::load_from(&path);
-        let blocked = providers.resolve(Some("Broken"), None);
-        assert!(blocked.selection_block.is_some());
-        let mut session = Session::new();
-        session.set_config(blocked.clone());
-        let outcome = session.send(
-            question,
-            pending(&session, &blocked, question),
-            &document_target(),
-        );
-        assert_eq!(
-            outcome,
-            SendOutcome::Refused(Refusal::SelectedProviderRejected)
-        );
+        let error = providers
+            .resolve(Some("Broken"), None)
+            .expect_err("a rejected selected provider is a configuration error");
+        assert!(error.contains("Broken") && error.contains("bogus"), "{error}");
         assert_eq!(lock_unpoisoned(&stub.bodies).len(), 0);
     }
 }

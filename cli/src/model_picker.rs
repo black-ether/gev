@@ -460,9 +460,7 @@ pub(super)     fn view_lines(&self) -> Vec<String> {
                 for (pos, &i) in visible.iter().enumerate() {
                     let row = &self.rows[i];
                     let cursor = if pos == self.selected { ">" } else { " " };
-                    let mark = if row.blocked {
-                        "!"
-                    } else if row.current {
+                    let mark = if row.current {
                         "*"
                     } else {
                         " "
@@ -543,11 +541,8 @@ fn picker_refresh(
     ai_path: &Path,
     state_path: Option<&Path>,
 ) {
-    if let Ok((rows, note)) = provider_rows(prompt, ai_path, state_path) {
+    if let Ok(rows) = provider_rows(prompt, ai_path, state_path) {
         picker.set_rows(rows);
-        if let Some(note) = note {
-            picker.message = Some(format!("gev: {note}"));
-        }
     }
 }
 
@@ -682,14 +677,11 @@ fn picker_loop(
 /// raw mode cannot be armed the plain status
 /// report stands in.
 pub(super) fn model_picker(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>) -> i32 {
-    let (rows, blocked_note) = match provider_rows(prompt, ai_path, state_path) {
+    let rows = match provider_rows(prompt, ai_path, state_path) {
         Ok(rows) => rows,
         Err(code) => return code,
     };
     let mut picker = ModelPicker::new(rows);
-    if let Some(note) = blocked_note {
-        picker.message = Some(format!("gev: {note}"));
-    }
     if crossterm::terminal::enable_raw_mode().is_err() {
         return model_status(prompt, ai_path, state_path);
     }

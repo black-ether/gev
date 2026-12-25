@@ -2079,7 +2079,7 @@ fn a8g_clean_home_end_to_end_sequence() {
     let slice = gev_ai::aistate::load_from_path(&state);
     let resolved = gev_ai::client::AiProviders::load_from(&ai)
         .merged_with_state(&slice)
-        .resolve_for_use(&slice);
+        .resolve_for_use(&slice).unwrap();
     assert_eq!(resolved.provider_name, "Cli Beta", "the editor resolves the CLI's selection");
     assert_eq!(resolved.model, "stub/beta-1");
 

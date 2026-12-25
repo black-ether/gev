@@ -2172,7 +2172,7 @@ pub fn resolve_profile_config(
     profile: &Profile,
 ) -> Result<AiConfig, String> {
     if profile.is_default() {
-        let mut cfg = providers.resolve_for_use(slice);
+        let mut cfg = providers.resolve_for_use(slice)?;
         cfg.profile_name = DEFAULT_PROFILE.to_string();
         apply_profile_limits(&mut cfg, profile);
         return Ok(cfg);
@@ -2193,23 +2193,17 @@ pub fn resolve_profile_config(
         .iter()
         .find(|b| b.provider_name == name)
     {
-        let mut cfg = crate::client::blocked_config(block, extra, policy);
-        cfg.profile_name = profile.name.clone();
-        cfg.capabilities = profile.capabilities;
-        apply_profile_limits(&mut cfg, profile);
-        return Ok(cfg);
+        return Err(format!(
+            "the selected provider '{}' is blocked: {}",
+            block.provider_name, block.reason
+        ));
     }
     let Some(provider) = merged.provider_named(&name) else {
         if let Some(rejection) = merged.auth_rejections.iter().find(|r| r.name == name) {
-            let block = crate::client::SelectionBlock {
-                provider_name: rejection.name.clone(),
-                reason: rejection.reason.clone(),
-            };
-            let mut cfg = crate::client::blocked_config(&block, extra, policy);
-            cfg.profile_name = profile.name.clone();
-            cfg.capabilities = profile.capabilities;
-            apply_profile_limits(&mut cfg, profile);
-            return Ok(cfg);
+            return Err(format!(
+                "the selected provider '{}' is blocked: {}",
+                rejection.name, rejection.reason
+            ));
         }
         return Err(format!(
             "profile '{}' names provider '{name}', which is not configured — see `gev model list`. Nothing was sent.",
@@ -2259,7 +2253,7 @@ pub fn apply_profile_overrides(
         }
         return Ok(cfg);
     };
-    if name == base.provider_name && base.selection_block.is_none() {
+    if name == base.provider_name {
         let mut cfg = base.clone();
         if let Some(model) = sel_model {
             cfg.model = model.to_string();
@@ -2274,23 +2268,17 @@ pub fn apply_profile_overrides(
         .iter()
         .find(|b| b.provider_name == name)
     {
-        let mut cfg = crate::client::blocked_config(block, extra, policy);
-        cfg.profile_name = profile.name.clone();
-        cfg.capabilities = profile.capabilities;
-        apply_profile_limits(&mut cfg, profile);
-        return Ok(cfg);
+        return Err(format!(
+            "the selected provider '{}' is blocked: {}",
+            block.provider_name, block.reason
+        ));
     }
     let Some(provider) = merged.provider_named(name) else {
         if let Some(rejection) = merged.auth_rejections.iter().find(|r| r.name == name) {
-            let block = crate::client::SelectionBlock {
-                provider_name: rejection.name.clone(),
-                reason: rejection.reason.clone(),
-            };
-            let mut cfg = crate::client::blocked_config(&block, extra, policy);
-            cfg.profile_name = profile.name.clone();
-            cfg.capabilities = profile.capabilities;
-            apply_profile_limits(&mut cfg, profile);
-            return Ok(cfg);
+            return Err(format!(
+                "the selected provider '{}' is blocked: {}",
+                rejection.name, rejection.reason
+            ));
         }
         return Err(format!(
             "no provider named '{name}' is configured — see `gev model list`. Nothing was sent."
@@ -2534,17 +2522,6 @@ mod tests {
     }
 
     #[test]
-    fn se1_f_freshness_change_detects_shell_capability_only_differences() {
-        let installed = crate::client::AiConfig::default();
-        let mut fresh = installed.clone();
-        fresh.capabilities.shell = !installed.capabilities.shell;
-        assert_eq!(
-            crate::client::freshness_change(&installed, &fresh),
-            Some(crate::client::FreshnessChange::CapabilitiesChanged)
-        );
-    }
-
-    #[test]
     fn se1_f_omitted_and_explicit_default_capabilities_are_equivalent() {
         let slice = AiSlice::default();
         let providers = providers();
@@ -2562,17 +2539,9 @@ mod tests {
         ] {
             let explicit = resolve(text);
             assert_eq!(explicit.capabilities, omitted.capabilities, "{label}");
-            assert_eq!(
-                crate::client::freshness_change(&omitted, &explicit),
-                None,
-                "{label}: equivalent effective capabilities are not a freshness change"
-            );
         }
         let changed = resolve("provider = \"Alpha\"\n[capabilities]\nshell = true\n");
-        assert_eq!(
-            crate::client::freshness_change(&omitted, &changed),
-            Some(crate::client::FreshnessChange::CapabilitiesChanged)
-        );
+        assert_ne!(changed.capabilities, omitted.capabilities);
     }
 
     #[test]

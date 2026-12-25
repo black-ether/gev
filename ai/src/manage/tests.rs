@@ -1389,7 +1389,7 @@ fn send_path_cfg(
     ai: &Path,
     state_path: &Path,
     pick: Option<&str>,
-) -> crate::client::AiConfig {
+) -> Result<crate::client::AiConfig, String> {
     let state = load_state(state_path);
     let parsed = AiProviders::load_from(ai);
     parsed.merged_with_state(&state.ai).resolve(pick, None)
@@ -1441,33 +1441,14 @@ fn a6f3_remove_file_promotion_of_the_selected_provider_blocks_the_name() {
     assert_eq!(state.ai.blocked[0].name, "Twin");
     assert!(state.ai.blocked[0].reason.contains("https://state.test/v1"));
 
-    // The send path: a resolution FOR the
-    // blocked name is the blocked stand-in,
-    // and a session holding it refuses the
-    // send with the blocked-selection refusal.
-    let cfg = send_path_cfg(&ai, &state_path, Some("Twin"));
-    assert_eq!(cfg.provider_name, "Twin");
-    assert_eq!(cfg.base_url, "", "no endpoint on a blocked config");
-    assert!(cfg.selection_block.is_some());
-    let mut session = crate::session::Session::new();
-    session.set_config(cfg);
-    let target = crate::ailog::TargetInfo {
-        kind: "document",
-        ranges: Vec::new(),
-        breadcrumb: String::new(),
-    };
-    let sent = session.send("anything", Vec::new(), &target);
-    assert_eq!(
-        sent,
-        crate::session::SendOutcome::Refused(
-            crate::session::Refusal::SelectedProviderRejected
-        )
-    );
-    // The block is name-scoped: the surviving
-    // provider resolves normally.
-    let cfg = send_path_cfg(&ai, &state_path, Some("Other"));
+    // The send path: a resolution FOR the blocked name is an
+    // ordinary configuration error, and the surviving provider
+    // resolves normally.
+    let error = send_path_cfg(&ai, &state_path, Some("Twin"))
+        .expect_err("blocked selection is a config error");
+    assert!(error.contains("Twin"), "{error}");
+    let cfg = send_path_cfg(&ai, &state_path, Some("Other")).unwrap();
     assert_eq!(cfg.provider_name, "Other");
-    assert!(cfg.selection_block.is_none());
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1502,9 +1483,10 @@ fn a6f3_remove_state_promotion_blocks_in_the_same_transaction_and_an_edit_lifts_
     assert!(outcome.selection_blocked);
     let state = load_state(&state_path);
     assert_eq!(state.ai.blocked.len(), 1);
-    // A send for the name refuses...
-    let cfg = send_path_cfg(&ai, &state_path, Some("Twin"));
-    assert!(cfg.selection_block.is_some());
+    // A send for the name reports a configuration error...
+    let error = send_path_cfg(&ai, &state_path, Some("Twin"))
+        .expect_err("blocked selection is a config error");
+    assert!(error.contains("Twin"), "{error}");
     // ...until a management operation
     // re-asserts the name's definition: an
     // edit of the promoted provider lifts its
@@ -1520,10 +1502,9 @@ fn a6f3_remove_state_promotion_blocks_in_the_same_transaction_and_an_edit_lifts_
     ));
     let state = load_state(&state_path);
     assert!(state.ai.blocked.is_empty(), "the edit lifted the block");
-    let cfg = send_path_cfg(&ai, &state_path, Some("Twin"));
+    let cfg = send_path_cfg(&ai, &state_path, Some("Twin")).unwrap();
     assert_eq!(cfg.provider_name, "Twin");
     assert_eq!(cfg.base_url, "https://b.test/v1");
-    assert!(cfg.selection_block.is_none());
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1557,8 +1538,9 @@ fn a6f3_remove_file_selector_selected_promotion_clears_the_selector_and_blocks()
     assert_eq!(state.ai.blocked[0].name, "Twin");
     // And the name is blocked on the send
     // path even though the selector is gone.
-    let cfg = send_path_cfg(&ai, &state_path, Some("Twin"));
-    assert!(cfg.selection_block.is_some());
+    let error = send_path_cfg(&ai, &state_path, Some("Twin"))
+        .expect_err("blocked selection is a config error");
+    assert!(error.contains("Twin"), "{error}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1619,17 +1601,14 @@ fn a6g_remove_state_namevacated_selected_blocks() {
     // the send path reaches the fallthrough —
     // and the guard stops it there rather than
     // handing the session to "Existing".
-    let cfg = send_path_cfg(&ai, &state_path, None);
-    assert!(
-        cfg.selection_block.is_some(),
-        "the fallthrough refuses while the block stands"
-    );
+    let error = send_path_cfg(&ai, &state_path, None)
+        .expect_err("the fallthrough refuses while the block stands");
+    assert!(error.contains("Gone"), "{error}");
     // An explicit selection of a standing
     // provider resolves normally (the block is
     // name-scoped).
-    let cfg = send_path_cfg(&ai, &state_path, Some("Stays"));
+    let cfg = send_path_cfg(&ai, &state_path, Some("Stays")).unwrap();
     assert_eq!(cfg.provider_name, "Stays");
-    assert!(cfg.selection_block.is_none());
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1656,13 +1635,13 @@ fn a6g_remove_file_namevacated_selector_selected_blocks() {
     let state = load_state(&state_path);
     assert_eq!(state.ai.blocked.len(), 1);
     assert_eq!(state.ai.blocked[0].name, "Gone");
-    // The fallthrough refuses; an explicit
+    // The fallthrough reports a configuration error; an explicit
     // selection resolves.
-    let cfg = send_path_cfg(&ai, &state_path, None);
-    assert!(cfg.selection_block.is_some());
-    let cfg = send_path_cfg(&ai, &state_path, Some("Stays"));
+    let error = send_path_cfg(&ai, &state_path, None)
+        .expect_err("the fallthrough refuses while the block stands");
+    assert!(error.contains("Gone"), "{error}");
+    let cfg = send_path_cfg(&ai, &state_path, Some("Stays")).unwrap();
     assert_eq!(cfg.provider_name, "Stays");
-    assert!(cfg.selection_block.is_none());
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1701,10 +1680,9 @@ fn a6g_select_provider_lifts_its_own_names_block() {
     let state = load_state(&state_path);
     assert!(state.ai.blocked.is_empty(), "the block lifted");
     assert_eq!(state.ai.provider.as_deref(), Some("Twin"));
-    let cfg = send_path_cfg(&ai, &state_path, Some("Twin"));
+    let cfg = send_path_cfg(&ai, &state_path, Some("Twin")).unwrap();
     assert_eq!(cfg.provider_name, "Twin");
     assert_eq!(cfg.base_url, "https://b.test/v1");
-    assert!(cfg.selection_block.is_none(), "a send resolves after the lift");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1742,13 +1720,13 @@ fn a6g_select_provider_leaves_other_names_blocks_in_force() {
     assert_eq!(state.ai.blocked[0].name, "Gone");
     assert_eq!(state.ai.provider.as_deref(), Some("Stays"));
     // The selection resolves for itself...
-    let cfg = send_path_cfg(&ai, &state_path, Some("Stays"));
+    let cfg = send_path_cfg(&ai, &state_path, Some("Stays")).unwrap();
     assert_eq!(cfg.provider_name, "Stays");
-    assert!(cfg.selection_block.is_none());
     // ...while the blocked name, named as a
-    // selection again, still refuses.
-    let cfg = send_path_cfg(&ai, &state_path, Some("Gone"));
-    assert!(cfg.selection_block.is_some());
+    // selection again, still reports a configuration error.
+    let error = send_path_cfg(&ai, &state_path, Some("Gone"))
+        .expect_err("blocked selection is a config error");
+    assert!(error.contains("Gone"), "{error}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -2204,8 +2182,7 @@ fn a6f3_add_activation_lifts_a_recorded_block() {
         "the activation lifted every recorded block"
     );
     assert_eq!(state.ai.provider.as_deref(), Some("NewOne"));
-    let cfg = send_path_cfg(&ai, &state_path, Some("NewOne"));
-    assert!(cfg.selection_block.is_none());
+    let _cfg = send_path_cfg(&ai, &state_path, Some("NewOne")).unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 

@@ -286,7 +286,7 @@ impl Driver {
         observe: impl FnMut(Boundary),
         capture: impl FnMut(&[Outcome], &Session),
     ) {
-        self.drive_inner(question, first_message, target, Some(logging), None, false, |_| true, cancelled, emit, observe, capture);
+        self.drive_inner(question, first_message, target, Some(logging), None, false, cancelled, emit, observe, capture);
     }
 
     pub(crate) fn drive_embedded(
@@ -295,14 +295,12 @@ impl Driver {
         first_message: String,
         target: &TargetInfo,
         sink: Option<&Diagnostics>,
-        fresh: impl FnMut() -> bool,
         cancelled: impl FnMut() -> bool,
         emit: impl FnMut(Event) -> bool,
         observe: impl FnMut(Boundary),
         capture: impl FnMut(&[Outcome], &Session),
     ) {
-        let mut fresh = fresh;
-        self.drive_inner(question, first_message, target, None, sink, false, |_| fresh(), cancelled, emit, observe, capture);
+        self.drive_inner(question, first_message, target, None, sink, false, cancelled, emit, observe, capture);
     }
 
     pub(crate) fn drive_shell(
@@ -311,13 +309,12 @@ impl Driver {
         first_message: String,
         target: &TargetInfo,
         sink: Option<&Diagnostics>,
-        fresh: impl FnMut(&Session) -> bool,
         cancelled: impl FnMut() -> bool,
         emit: impl FnMut(Event) -> bool,
         observe: impl FnMut(Boundary),
         capture: impl FnMut(&[Outcome], &Session),
     ) {
-        self.drive_inner(question, first_message, target, None, sink, true, fresh, cancelled, emit, observe, capture);
+        self.drive_inner(question, first_message, target, None, sink, true, cancelled, emit, observe, capture);
     }
 
     fn drive_inner(
@@ -328,7 +325,6 @@ impl Driver {
         legacy: Option<&LogSetting>,
         sink: Option<&Diagnostics>,
         shell: bool,
-        mut fresh: impl FnMut(&Session) -> bool,
         mut cancelled: impl FnMut() -> bool,
         mut emit: impl FnMut(Event) -> bool,
         mut observe: impl FnMut(Boundary),
@@ -367,10 +363,6 @@ impl Driver {
         if self.check_shell_stop(budget.as_ref(), &mut cancelled, &mut emit, &mut observe) {
             return;
         }
-        let current = fresh(&self.session);
-        if self.check_shell_stop(budget.as_ref(), &mut cancelled, &mut emit, &mut observe) || !current {
-            return;
-        }
         let mut outcome = self.session.send(question, messages.clone(), target);
         if let SendOutcome::CapWarning { est_tokens } = outcome {
             if self.check_shell_stop(budget.as_ref(), &mut cancelled, &mut emit, &mut observe) {
@@ -386,10 +378,6 @@ impl Driver {
                 return;
             }
             if self.check_shell_stop(budget.as_ref(), &mut cancelled, &mut emit, &mut observe) {
-                return;
-            }
-            let current = fresh(&self.session);
-            if self.check_shell_stop(budget.as_ref(), &mut cancelled, &mut emit, &mut observe) || !current {
                 return;
             }
             outcome = self.session.send(question, messages, target);
@@ -588,12 +576,19 @@ impl Driver {
 pub(crate) struct Output {
     sink: AnswerSink,
     failed: bool,
+    printed_notices: usize,
 }
 
 impl Output {
     pub(crate) fn apply(&mut self, event: Event) {
         match event {
-            Event::Engine(outcome) => self.sink.apply(&outcome),
+            Event::Engine(outcome) => {
+                if let Outcome::Notice(text) = &outcome {
+                    eprintln!("gev: {text}");
+                    self.printed_notices += 1;
+                }
+                self.sink.apply(&outcome);
+            }
             Event::Diagnostic(text) => eprintln!("{text}"),
             Event::Failed(text) => {
                 eprintln!("gev: {text}");
@@ -640,7 +635,7 @@ impl Output {
             eprintln!("gev: the model returned no command");
             return Err(1);
         }
-        for notice in notices {
+        for notice in notices.iter().skip(self.printed_notices) {
             eprintln!("gev: {notice}");
         }
         if notices.is_empty() {

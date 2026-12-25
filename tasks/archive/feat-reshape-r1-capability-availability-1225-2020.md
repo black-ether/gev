@@ -58,3 +58,51 @@ Native Debian WSL checkout (temporary worktree on f0a259f + this diff, ext4 targ
 - WSL scratch worktree removed; WSL checkout left untouched with its pre-existing files.
 
 ## Original prompt
+# GEV Reshape — R1: Capability availability
+
+Fetch origin and create `feat/gev-reshape` from `f0a259f` on
+`feat/agent-cli-usability`. Do not modify the original branch.
+
+Goal: when agent mode is on, the native SHELL tool is advertised.
+Nothing in the harness decides in advance whether shell execution
+is allowed to work; if something is wrong with the environment,
+the failure surfaces as a tool error when the model calls SHELL.
+
+## Changes
+
+- Explicit `-a` overrides any profile capability setting that
+  would disable shell. The profile may hold a default; it may not
+  veto an explicit `-a`.
+- Editor sessions default to shell mode enabled.
+- Remove runtime host enablement gates (per-platform opt-in
+  conditions on SHELL advertisement).
+- Remove scope pinning as an eligibility requirement. Replacement
+  behaviour: the working directory defaults to the process
+  invocation directory at session start; the shell executable is
+  resolved via PATH / platform default at first use. Resolution
+  failures are tool errors, not a missing tool.
+- Decouple terminal reader release, terminal restoration
+  verification, and the Linux Secret Service condition from shell
+  availability. They may still gate their own features; they no
+  longer gate SHELL.
+- Preserve direct-command routing: prompts classified as direct
+  CLI commands still do not advertise SHELL.
+
+This prompt covers R1 only — configuration freshness, execution
+input validation and redaction are separate later parts; leave
+them as they are.
+
+## Working rules
+
+Prefer deletion over replacement; do not add abstractions to
+reorganise what remains. Remove tests that covered removed
+gates; keep or update tests for surviving behaviour. Run the
+targeted regression tests and a local smoke test (agent session
+with a conflicting profile must advertise SHELL and execute a
+real command). If something blocks a removal, record the blocker
+— do not reintroduce a removed restriction under a different
+name.
+
+Commit the coherent change set and push `feat/gev-reshape`.
+Report: mechanisms removed, observable behaviour changes,
+verification results, production code added/removed, final commit.

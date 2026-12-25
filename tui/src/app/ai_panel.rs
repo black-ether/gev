@@ -251,16 +251,10 @@ pub struct AiPanel {
     /// session-only selection must not be silently
     /// reverted by the gate it was announced under).
     pub(super) pending_override: Option<(String, Option<String>)>,
-    /// The selection block armed at the last open
-    /// (A6d follow-up): the explicitly selected
-    /// provider was rejected for an invalid
-    /// authentication definition, so the session's
-    /// config is the blocked stand-in and sends
-    /// refuse. Re-derived from a fresh load at every
-    /// open (a repaired definition lifts it there);
-    /// an explicit provider selection supersedes it
-    /// (see `ai_apply_provider`).
-    selection_block: Option<ai::SelectionBlock>,
+    /// Ordinary configuration resolution error for the
+    /// panel's current selection. While set, no session
+    /// config is installed and sends do not dispatch.
+    pub(super) config_error: Option<String>,
     /// A7f.2 fail-closed state: the open-time
     /// reconcile could not read the fresh AI slice
     /// reliably, so the panel must not resolve or
@@ -547,17 +541,19 @@ impl Model {
         // provider was deleted or renamed) keeps its
         // historical fallthrough — but the substitute
         // is named, so the switch is never silent.
-        if let Some(block) = &selected.selection_block {
-            self.ai_notice(format!(
-                "the selected provider \"{}\" can't be used — sending is blocked until its definition is repaired or you select another provider (Ctrl+P)",
-                block.provider_name
-            ));
-        } else if let Some(requested) = &requested {
-            if selected.provider_name != *requested {
-                self.ai_notice(format!(
-                    "selected provider \"{requested}\" is unavailable — \"{}\" is active instead",
-                    selected.provider_name
-                ));
+        match &selected {
+            Err(error) => {
+                self.ai_notice(format!("AI configuration error: {error}"));
+            }
+            Ok(cfg) => {
+                if let Some(requested) = &requested {
+                    if cfg.provider_name != *requested {
+                        self.ai_notice(format!(
+                            "selected provider \"{requested}\" is unavailable — \"{}\" is active instead",
+                            cfg.provider_name
+                        ));
+                    }
+                }
             }
         }
         // The panel always opens — a missing key is a
@@ -610,7 +606,7 @@ impl Model {
         // the prompt for the same reason: nothing
         // provider-shaped may be driven from state
         // whose fresh contents are unknown.
-        if selected.selection_block.is_none() && self.ai.state_unreliable.is_none() {
+        if selected.is_ok() && self.ai.state_unreliable.is_none() {
             let idx = self.ai.active_provider;
             self.ai_maybe_prompt_credential(idx);
         }

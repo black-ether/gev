@@ -1842,6 +1842,62 @@ fn daemon_events_and_log_share_one_session_identity() {
     );
 }
 
+#[test]
+fn daemon_current_config_change_and_provider_switch_warn_once() {
+    let alpha = start_scripted_stub(&[REPLY]);
+    let beta = start_scripted_stub(&[REPLY, REPLY]);
+    let home = TempHome::new_without_credentials("daemon-config-change");
+    std::fs::write(
+        home.ai(),
+        format!(
+            "[[providers]]\nname = \"Alpha\"\nbase_url = \"{}\"\nmodel = \"fixture-alpha\"\nauth = \"none\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"{}\"\nmodel = \"fixture-beta\"\nauth = \"none\"\n",
+            alpha.base_url, beta.base_url
+        ),
+    )
+    .unwrap();
+    std::fs::write(home.state(), "ai_provider = \"Alpha\"\n").unwrap();
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let created = home.run(&["--session", "new", "first question"]);
+    assert_eq!(created.status.code(), Some(0), "{}", stderr(&created));
+    assert_eq!(stdout(&created), format!("{REPLY}\n"));
+    let id = stderr(&created)
+        .lines()
+        .find_map(|line| line.strip_prefix("gev: session "))
+        .expect("session id")
+        .trim()
+        .to_string();
+    assert_eq!(alpha.bodies().len(), 1);
+    assert_eq!(beta.bodies().len(), 0);
+
+    // Another process changes the current configuration between operations.
+    std::fs::write(home.state(), "ai_provider = \"Beta\"\n").unwrap();
+    let switched = home.run(&["--session", &id, "second question"]);
+    assert_eq!(switched.status.code(), Some(0), "{}", stderr(&switched));
+    assert_eq!(stdout(&switched), format!("{REPLY}\n"));
+    assert_eq!(alpha.bodies().len(), 1, "the old provider is not reused");
+    assert_eq!(beta.bodies().len(), 1, "the current config resolves the next turn");
+    assert!(
+        beta.bodies()[0].contains("fixture-beta"),
+        "the switched provider's model is current: {}",
+        beta.bodies()[0]
+    );
+    let warnings = stderr(&switched)
+        .matches("the session history was built under a different provider")
+        .count();
+    assert_eq!(warnings, 1, "the switch warns once: {}", stderr(&switched));
+
+    let continued = home.run(&["--session", &id, "third question"]);
+    assert_eq!(continued.status.code(), Some(0), "{}", stderr(&continued));
+    assert_eq!(beta.bodies().len(), 2);
+    assert!(
+        !stderr(&continued).contains("was built under a different provider"),
+        "the warning is not repeated: {}",
+        stderr(&continued)
+    );
+    assert_eq!(alpha.dropped(), 0);
+    assert_eq!(beta.dropped(), 0);
+}
+
 /// PG4: a session created with `--session new` is
 /// retained by the daemon across invocations — the
 /// daemon-issued id is printed to stderr only, a resume
@@ -2215,7 +2271,8 @@ fn e1_blocked_provider_override_rules() {
     let refused = home.run(&["--profile", "blockedprof", "a question"]);
     assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
     assert_eq!(stub.bodies().len(), 0);
-    // An override to a valid unblocked provider bypasses.
+    // A blocked profile provider is an ordinary configuration error:
+    // an override does not rescue the invalid profile resolution.
     let bypass = home.run(&[
         "--profile",
         "blockedprof",
@@ -2223,8 +2280,8 @@ fn e1_blocked_provider_override_rules() {
         "Fixture",
         "a question",
     ]);
-    assert_eq!(bypass.status.code(), Some(0), "{}", stderr(&bypass));
-    assert_eq!(stub.bodies().len(), 1, "the bypass ask sent");
+    assert_eq!(bypass.status.code(), Some(1), "{}", stderr(&bypass));
+    assert_eq!(stub.bodies().len(), 0, "no request for the invalid profile");
     // An override TO the blocked provider never bypasses its block.
     let to_blocked = home.run(&[
         "--profile",
@@ -2234,7 +2291,17 @@ fn e1_blocked_provider_override_rules() {
         "a question",
     ]);
     assert_eq!(to_blocked.status.code(), Some(1), "{}", stderr(&to_blocked));
-    assert_eq!(stub.bodies().len(), 1, "no request to the blocked provider");
+    assert_eq!(stub.bodies().len(), 0, "no request to the blocked provider");
+    // A valid profile override to a valid unblocked provider still sends.
+    let valid = home.run(&[
+        "--profile",
+        "goodprof",
+        "--provider",
+        "Fixture",
+        "a question",
+    ]);
+    assert_eq!(valid.status.code(), Some(0), "{}", stderr(&valid));
+    assert_eq!(stub.bodies().len(), 1, "the valid override ask sent");
     assert_eq!(stub.dropped(), 0);
 }
 

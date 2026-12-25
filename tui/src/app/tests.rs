@@ -487,7 +487,6 @@ fn ai_test_config(base_url: &str) -> ai::AiConfig {
         max_inline_output_lines: gev_ai::client::DEFAULT_MAX_INLINE_OUTPUT_LINES,
         profile_name: "default".to_string(),
         capabilities: ai::Capabilities::default(),
-        selection_block: None,
     }
 }
 

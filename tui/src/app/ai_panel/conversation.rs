@@ -154,7 +154,7 @@ impl Model {
         // conversation it was installed for another
         // binding.)
         self.ai.profile_error = None;
-        self.ai.selection_block = None;
+        self.ai.config_error = None;
         self.ai.profile = gev_ai::profile::Profile::builtin_default();
     }
 
@@ -184,16 +184,10 @@ impl Model {
     /// the warning the preview line shows; the
     /// second sends.
     pub(super) fn ai_send(&mut self) {
-        if self.ai.streaming() || self.ai.session.config().is_none() {
+        if self.ai.streaming() {
             return;
         }
-        // A8d (W2): no send under a configuration
-        // another process has since changed — the
-        // freshness gate re-resolves from fresh
-        // state and refuses the turn on any
-        // security-field difference, before the
-        // question is even assembled.
-        if !self.ai_freshness_gate() {
+        if !self.ai_resolve_before_send() {
             return;
         }
         // A reset (reload) may have cleared the target
@@ -241,22 +235,6 @@ impl Model {
             // preview line shows it. Nothing else
             // happens on this Enter.
             ai::SendOutcome::CapWarning { .. } => {}
-            // The selection block (A6d follow-up): the
-            // send refused in the engine, before any
-            // endpoint was involved. The wording names
-            // the cause — the selected provider's
-            // invalid authentication definition — and
-            // both ways out.
-            ai::SendOutcome::Refused(ai::Refusal::SelectedProviderRejected) => {
-                let detail = cfg
-                    .selection_block
-                    .as_ref()
-                    .map(|b| format!("\"{}\" ({})", b.provider_name, b.reason))
-                    .unwrap_or_else(|| format!("\"{}\"", cfg.provider_name));
-                self.ai_notice(format!(
-                    "sending is blocked: the selected provider {detail} has an invalid authentication definition — repair it in ai.toml, or press Ctrl+P to select another provider"
-                ));
-            }
             ai::SendOutcome::Refused(ai::Refusal::NoKey) => {
                 self.ai_notice(ai_setup_notice(&cfg));
             }

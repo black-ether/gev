@@ -312,7 +312,7 @@ fn stage(
     let store = installed_store(&ai_path)
         .expect("the policy loads")
         .expect("the file backend is in force");
-    let cfg = AiProviders::load_from(&ai_path).resolve(Some("Real"), None);
+    let cfg = AiProviders::load_from(&ai_path).resolve(Some("Real"), None).unwrap();
     let mut session = Session::new();
     session.set_config(cfg.clone());
     session.attach_store(store);

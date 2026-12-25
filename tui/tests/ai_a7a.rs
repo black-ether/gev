@@ -75,12 +75,11 @@ fn a7e_snapshot_assembly_resolves_the_selector_and_a_fallback_pick() {
     let slice = AiSlice::default();
     let (dir, ai) = fixture("selector");
     let parsed = AiProviders::load_from(&ai);
-    let cfg = parsed.resolve_for_use(&slice);
+    let cfg = parsed.resolve_for_use(&slice).unwrap();
     assert_eq!(cfg.provider_name, "Alpha");
     assert_eq!(cfg.base_url, "https://alpha.test/v1");
     assert_eq!(cfg.model, "alpha/m1");
     assert_eq!(cfg.api_key_env, "ALPHA_KEY");
-    assert!(cfg.selection_block.is_none());
     std::fs::remove_dir_all(&dir).ok();
 
     // Pick the state-fallback provider: the merged
@@ -100,13 +99,12 @@ fn a7e_snapshot_assembly_resolves_the_selector_and_a_fallback_pick() {
     let merged = parsed.merged_with_state(&slice);
     let names: Vec<&str> = merged.list.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["Alpha", "Beta", "Gamma"]);
-    let cfg = parsed.resolve_for_use(&slice);
+    let cfg = parsed.resolve_for_use(&slice).unwrap();
     assert_eq!(cfg.provider_name, "Gamma");
     assert_eq!(cfg.base_url, "https://gamma.test/v1");
     assert_eq!(cfg.model, "gamma/m1");
     assert_eq!(cfg.auth, AuthMethod::Stored);
     assert_eq!(cfg.credential, "gamma-main");
-    assert!(cfg.selection_block.is_none());
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -153,18 +151,10 @@ fn a7e_snapshot_assembly_blocks_a_removed_selection() {
     assert_eq!(standing.base_url, "https://beta.test/v1");
     assert_eq!(merged.selection_blocks.len(), 1);
     assert_eq!(merged.selection_blocks[0].provider_name, "Beta");
-    let cfg = parsed.resolve_for_use(&slice);
-    assert_eq!(cfg.provider_name, "Beta");
-    let block = cfg
-        .selection_block
-        .clone()
-        .expect("the block is carried");
-    assert_eq!(block.provider_name, "Beta");
-    assert_eq!(block.reason, "removed; a twin stands in");
-    assert!(
-        cfg.base_url.is_empty() && cfg.model.is_empty() && cfg.api_key_env.is_empty(),
-        "the blocked stand-in carries nothing sendable: {cfg:?}"
-    );
+    let error = parsed
+        .resolve_for_use(&slice)
+        .expect_err("blocked selection is an ordinary configuration error");
+    assert!(error.contains("Beta") && error.contains("removed; a twin stands in"), "{error}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -189,13 +179,14 @@ fn a7e_resolve_for_use_applies_the_remembered_override() {
     slice.set_model("Alpha", "alpha/override");
     let (dir, ai) = fixture("override");
     let parsed = AiProviders::load_from(&ai);
-    let for_use = parsed.resolve_for_use(&slice);
+    let for_use = parsed.resolve_for_use(&slice).unwrap();
     assert_eq!(for_use.provider_name, "Alpha");
     assert_eq!(for_use.model, "alpha/override", "the remembered override");
     assert_eq!(for_use.base_url, "https://alpha.test/v1");
     let panel_shape = parsed
         .merged_with_state(&slice)
-        .resolve(slice.provider.as_deref(), None);
+        .resolve(slice.provider.as_deref(), None)
+        .unwrap();
     assert_eq!(panel_shape.provider_name, "Alpha");
     assert_eq!(panel_shape.model, "alpha/m1", "the definition's model");
     let mut for_use_rest = for_use.clone();

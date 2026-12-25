@@ -52,7 +52,6 @@ pub(crate) fn run_one_shot(
     ask: ShellAsk<'_>,
     scope: Option<ExecScope>,
     sink: Option<diagnostics::Diagnostics>,
-    fresh: impl FnMut(Option<&ExecScope>) -> Result<(), &'static str>,
     output: impl Write,
 ) -> i32 {
     let announce = format!(
@@ -71,7 +70,7 @@ pub(crate) fn run_one_shot(
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
-        match EmbeddedOwner::run_one(ask, scope, interrupt, sink, fresh) {
+        match EmbeddedOwner::run_one(ask, scope, interrupt, sink) {
             Ok(completion) => return completion.deliver(output, interrupt),
             Err((sink, reason)) => {
                 diagnostics::Diagnostics::finish_note(sink, reason);
@@ -93,7 +92,6 @@ pub(crate) fn run_one_shot(
                 ask.message,
                 ask.target,
                 sink.as_ref(),
-                |_| check_fresh(&mut fresh, None, sink.as_ref()),
                 || interrupt.load(Ordering::SeqCst),
                 |event| {
                     note_status(&event, failed, interrupted);
@@ -107,22 +105,6 @@ pub(crate) fn run_one_shot(
         turn.failed |= result.is_err() || retired.is_err();
         driver.finish_recording(sink, None, diagnostics::FlushWindow(Instant::now()));
         deliver(turn.captured.answer.committed(), turn.failed, true, turn.interrupted, interrupt, output)
-    }
-}
-
-fn check_fresh(
-    fresh: &mut impl FnMut(Option<&ExecScope>) -> Result<(), &'static str>,
-    scope: Option<&ExecScope>,
-    sink: Option<&diagnostics::Diagnostics>,
-) -> bool {
-    match fresh(scope) {
-        Ok(()) => true,
-        Err(reason) => {
-            if let Some(sink) = sink {
-                sink.submit(&format!("gev: {reason}\n"));
-            }
-            false
-        }
     }
 }
 
@@ -247,7 +229,6 @@ impl EmbeddedOwner {
         scope: Option<ExecScope>,
         interrupt: &AtomicBool,
         sink: Option<diagnostics::Diagnostics>,
-        mut fresh: impl FnMut(Option<&ExecScope>) -> Result<(), &'static str>,
     ) -> Result<Completion, (Option<diagnostics::Diagnostics>, String)> {
         let mut owner = match Self::bind(ask.config, ask.store, ask.prompt, ask.logging) {
             Ok(owner) => owner,
@@ -262,7 +243,7 @@ impl EmbeddedOwner {
             }
             owner.drive(
                 owner.generation, ask.question, ask.message, ask.target, interrupt,
-                |sink| check_fresh(&mut fresh, scope.as_ref(), sink), note_event, |_| {},
+                note_event, |_| {},
             )
         }))
     }
@@ -377,7 +358,6 @@ impl EmbeddedOwner {
         message: String,
         target: &gev_ai::ailog::TargetInfo,
         interrupt: &AtomicBool,
-        mut fresh: impl FnMut(Option<&diagnostics::Diagnostics>) -> bool,
         mut emit: impl FnMut(Option<&diagnostics::Diagnostics>, &Event) -> bool,
         observe: impl FnMut(crate::session_driver::Boundary),
     ) -> Result<(), &'static str> {
@@ -407,7 +387,6 @@ impl EmbeddedOwner {
             message,
             target,
             sink,
-            |_| fresh(report),
             || {
                 let stop = interrupt.load(Ordering::SeqCst);
                 if stop {
@@ -491,7 +470,6 @@ pub(crate) mod tests {
                         "question".into(),
                         target,
                         &stop,
-                        |_| true,
                         |_, event| {
                             !matches!(
                                 event,
@@ -521,7 +499,6 @@ pub(crate) mod tests {
                         "stale".into(),
                         target,
                         &stop,
-                        |_| true,
                         |_, _| panic!("retired generation delivered"),
                         |_| panic!("retired observation")
                     )

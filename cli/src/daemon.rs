@@ -2206,12 +2206,6 @@ fn resolve(root: &Path, request: &Request) -> Result<AiConfig, String> {
         &request.selection,
         &root.join("profiles"),
     )?;
-    if let Some(block) = &cfg.selection_block {
-        return Err(format!(
-            "the selected provider '{}' is blocked: {}",
-            block.provider_name, block.reason
-        ));
-    }
     if cfg.auth != AuthMethod::None {
         return Err(KEYLESS_ONLY.into());
     }
@@ -2279,31 +2273,6 @@ fn whole_target(assembly: &Assembly, lines: &[String]) -> gev_ai::context::Targe
         }],
         container: None,
     }
-}
-
-/// The dispatch-time freshness recheck (G3/E1, placed per E2):
-/// re-resolve the request's selection from a fresh checked load
-/// immediately before the driver dispatches and compare with the
-/// initial resolution using gev-ai's freshness semantics — the
-/// daemon-side mirror of embedded mode's
-/// verify_fresh_before_dispatch. The comparison covers exactly the
-/// fields `freshness_change` compares: the selection block, the
-/// provider name, the endpoint, the auth method, the credential
-/// reference (credential id or key env var), the model, and the
-/// effective capability (shell). A change in one of
-/// those landing between resolution and dispatch refuses here,
-/// before anything is sent. This restores no client
-/// agreement: both resolutions are the daemon's own, from its own
-/// current files.
-fn recheck_fresh(root: &Path, request: &Request, resolved: &AiConfig) -> Result<(), String> {
-    let fresh = resolve(root, request)?;
-    if let Some(change) = gev_ai::client::freshness_change(resolved, &fresh) {
-        return Err(format!(
-            "{} since the daemon resolved the configuration for this ask; nothing was sent",
-            crate::freshness_change_text(change, resolved, &fresh)
-        ));
-    }
-    Ok(())
 }
 
 /// Refuse an admitted connection that submitted a
@@ -3159,20 +3128,10 @@ fn serve_client(
     // identity; its turn identity is the one the
     // pre-driver events already carried.
     events.turn_id = driver.turn_id();
-    // Dispatch-time freshness (E2 placement): the recheck runs
-    // here — after assembly, control-thread setup, and driver
-    // construction, immediately before drive — and the asking
-    // diagnostic is reported only after it succeeds, so a
-    // refusal carries no `asking …` line and the names are the
-    // verified resolution's own.
-    let recheck = recheck_fresh(root, &request, &resolved);
-    if request.detach && recheck.is_ok() {
+    if request.detach {
         // PG5: dispatch to a daemon-owned execution and
         // serve this connection as its first consumer.
-        // A freshness refusal (the `recheck` error)
-        // dispatches nothing and falls through to the
-        // ordinary refusal path below. The turn
-        // identity is reserved now (amendment D1′):
+        // The turn identity is reserved now (amendment D1′):
         // the execution registers under it, and the
         // number is burned even if the turn ends
         // before committing.
@@ -3213,42 +3172,32 @@ fn serve_client(
                 }
             }
         });
-        // Assigned on every `recheck` path below before
-        // any read (the Ok arm from the diagnostic write,
-        // the Err arm from the refusal write).
         let mut send_error;
         let mut timed_out = false;
-        let mut refused = false;
         let mut drove = false;
-        match recheck {
-            Ok(()) => {
-                let mut written = events.write(
+        {
+            let mut written = events.write(
+                &mut stream,
+                Event::Diagnostic(format!(
+                    "gev: asking {} ({})…",
+                    resolved.provider_name, resolved.model
+                )),
+            );
+            // A created session's daemon-issued id
+            // is reported before dispatch, on the
+            // diagnostic channel (stderr at the
+            // client; stdout stays answer-only). If
+            // the first turn never commits, nothing
+            // is retained under the id (PG4).
+            if written.is_ok() && mode == Mode::Create {
+                written = events.write(
                     &mut stream,
-                    Event::Diagnostic(format!(
-                        "gev: asking {} ({})…",
-                        resolved.provider_name, resolved.model
-                    )),
+                    Event::Diagnostic(format!("gev: session {}", events.session_id)),
                 );
-                // A created session's daemon-issued id
-                // is reported before dispatch, on the
-                // diagnostic channel (stderr at the
-                // client; stdout stays answer-only). If
-                // the first turn never commits, nothing
-                // is retained under the id (PG4).
-                if written.is_ok() && mode == Mode::Create {
-                    written = events.write(
-                        &mut stream,
-                        Event::Diagnostic(format!("gev: session {}", events.session_id)),
-                    );
-                }
-                send_error = written.err();
             }
-            Err(reason) => {
-                refused = true;
-                send_error = events.write(&mut stream, Event::Failed(reason)).err();
-            }
+            send_error = written.err();
         }
-        if !refused && send_error.is_none() {
+        if send_error.is_none() {
             drove = true;
             driver.drive(
                 &request.question,
@@ -3516,11 +3465,8 @@ mod tests {
     }
 
     #[test]
-    fn daemon_freshness_recheck_catches_changes_after_resolution() {
-        // Deterministic seam for the resolve→dispatch window: resolve
-        // against a temp config root, change the configuration on
-        // disk, and the recheck must refuse; unchanged, it must pass.
-        let root = gev_ai::temp::TestDir::new("gev-daemon-fresh");
+    fn daemon_resolution_reads_the_current_configuration() {
+        let root = gev_ai::temp::TestDir::new("gev-daemon-current");
         let write = |model: &str| {
             std::fs::write(
                 root.join("ai.toml"),
@@ -3539,75 +3485,11 @@ mod tests {
             None,
             false,
         );
-        let resolved = resolve(&root, &request).expect("initial resolution");
-        assert!(recheck_fresh(&root, &request, &resolved).is_ok());
+        let first = resolve(&root, &request).expect("initial resolution");
+        assert_eq!(first.model, "model-a");
         write("model-b");
-        let error = recheck_fresh(&root, &request, &resolved)
-            .expect_err("a model change between resolution and dispatch refuses");
-        assert!(error.contains("model-b"), "the change is named: {error}");
-        assert!(error.contains("nothing was sent"), "{error}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn se1_f_daemon_recheck_catches_capability_change_after_resolution() {
-        // Deterministic seam for the resolve->dispatch window under a
-        // named profile: equal effective defaults pass, then a
-        // capability-only edit refuses before anything is sent.
-        let root = gev_ai::temp::TestDir::new("gev-daemon-se1f-fresh");
-        std::fs::create_dir_all(root.join("profiles")).unwrap();
-        std::fs::write(
-            root.join("ai.toml"),
-            "[[providers]]\nname = \"Fixture\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"model-a\"\nauth = \"none\"\n",
-        )
-        .unwrap();
-        let write_profile = |caps: &str| {
-            std::fs::write(
-                root.join("profiles").join("work.toml"),
-                format!("provider = \"Fixture\"\n{caps}"),
-            )
-            .unwrap();
-        };
-        write_profile("[capabilities]\nneed = true\nshell = false\n");
-        let mut request = request_from_turn(
-            &Turn::bare("q"),
-            &Selection::NONE,
-            "",
-            LogSetting::Off,
-            None,
-            false,
-        );
-        request.selection.profile = Some("work".to_string());
-        let resolved = resolve(&root, &request).expect("initial resolution");
-        assert_eq!(
-            resolved.capabilities,
-            gev_ai::client::Capabilities::default()
-        );
-        assert!(recheck_fresh(&root, &request, &resolved).is_ok());
-        // Omitted capabilities and the retired need key resolve to the
-        // same effective capabilities.
-        write_profile("");
-        assert!(
-            recheck_fresh(&root, &request, &resolved).is_ok(),
-            "omitted and explicit default capabilities are equivalent"
-        );
-        write_profile("[capabilities]\nneed = false\n");
-        assert!(
-            recheck_fresh(&root, &request, &resolved).is_ok(),
-            "the retired need key is ignored"
-        );
-        // Capability-only shell edits in either direction refuse.
-        for (caps, wording) in [
-            ("[capabilities]\nshell = true\n", "shell false to shell true"),
-            ("[capabilities]\nneed = true\nshell = true\n", "shell false to shell true"),
-        ] {
-            write_profile(caps);
-            let error = recheck_fresh(&root, &request, &resolved)
-                .expect_err("a capability change between resolution and dispatch refuses");
-            assert!(error.contains("capabilities"), "{wording}: {error}");
-            assert!(error.contains(wording), "{wording}: {error}");
-            assert!(error.contains("nothing was sent"), "{wording}: {error}");
-        }
+        let second = resolve(&root, &request).expect("current resolution");
+        assert_eq!(second.model, "model-b");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -56,12 +56,8 @@ fn a6g_switch_to_a_blocked_provider_lifts_its_block_and_a_send_resolves() {
     let (url, bodies) = ai_stub_recording(vec![ai_sse(&["Lifted answer."])]);
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let (_home, mut m, state_path) = a6g_blocked_panel("a6g-lift", &url);
-    let cfg = m.ai.session.config().expect("a config is applied");
-    assert_eq!(cfg.provider_name, "Twin");
-    assert!(
-        cfg.selection_block.is_some(),
-        "the panel opens blocked on the removed selection"
-    );
+    assert!(m.ai.session.config().is_none(), "the panel opens with no config on the removed selection");
+    assert!(m.ai.config_error.is_some(), "the removed selection is a configuration error");
     // Pre-seed the model caches so opening the
     // switcher fires no /models fetch.
     m.ai.models_cache
@@ -91,7 +87,7 @@ fn a6g_switch_to_a_blocked_provider_lifts_its_block_and_a_send_resolves() {
     let cfg = m.ai.session.config().expect("a config is applied");
     assert_eq!(cfg.provider_name, "Twin");
     assert_eq!(cfg.base_url, url);
-    assert!(cfg.selection_block.is_none(), "the session resolves Twin now");
+    assert!(m.ai.config_error.is_none(), "the session resolves Twin now");
     press(&mut m, KeyCode::Esc);
     // And a send goes out — to Twin, the provider
     // the user just explicitly selected.
@@ -118,8 +114,7 @@ fn a6g_model_pick_on_a_blocked_provider_lifts_nothing() {
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let (_home, mut m, state_path) =
         a6g_blocked_panel("a6g-model-nolift", "http://127.0.0.1:9/v1");
-    let cfg = m.ai.session.config().expect("a config is applied");
-    assert!(cfg.selection_block.is_some(), "the panel opens blocked");
+    assert!(m.ai.session.config().is_none() && m.ai.config_error.is_some(), "the panel opens with a configuration error");
     m.ai.models_cache.push((
         "Twin".to_string(),
         Ok(vec![ai::ModelInfo {
@@ -149,10 +144,9 @@ fn a6g_model_pick_on_a_blocked_provider_lifts_nothing() {
     let state = crate::state::load_from_path(&state_path);
     assert_eq!(state.ai.blocked.len(), 1, "the block was not lifted");
     assert_eq!(state.ai.blocked[0].name, "Twin");
-    let cfg = m.ai.session.config().expect("a config is applied");
     assert!(
-        cfg.selection_block.is_some(),
-        "a model pick leaves the session blocked"
+        m.ai.session.config().is_none() && m.ai.config_error.is_some(),
+        "a model pick leaves the configuration error standing"
     );
     // A send still refuses, with the block's
     // refusal notice.
@@ -597,17 +591,14 @@ fn a6g_remove_of_the_selected_provider_blocks_the_session() {
     let state = crate::state::load_from_path(&home.config_dir().join("state.toml"));
     assert_eq!(state.ai.blocked.len(), 1, "the removal set the block");
     assert_eq!(state.ai.blocked[0].name, "Alpha");
-    let cfg = m.ai.session.config().expect("a config is applied");
     assert!(
-        cfg.selection_block.is_some(),
-        "the session is blocked, not substituted"
+        m.ai.session.config().is_none() && m.ai.config_error.is_some(),
+        "the session has no config and reports a configuration error, not a substitute"
     );
     let notices = ai_notices(&m);
     assert!(
-        notices
-            .iter()
-            .any(|n| n.contains("sending is blocked")),
-        "the block is announced: {notices:?}"
+        notices.iter().any(|n| n.contains("AI configuration error")),
+        "the configuration error is announced: {notices:?}"
     );
 }
 

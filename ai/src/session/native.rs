@@ -16,17 +16,6 @@ pub(super) struct Outbound {
     pub(super) invalid_arguments: bool,
 }
 
-pub(super) struct ReplayRoute {
-    endpoint: String,
-    model: String,
-}
-
-impl ReplayRoute {
-    pub(super) fn matches(&self, cfg: &AiConfig) -> bool {
-        self.endpoint == cfg.base_url && self.model == cfg.model
-    }
-}
-
 struct Slot {
     invocation: InvocationId,
     execution: ExecutionId,
@@ -121,15 +110,6 @@ impl Session {
             body,
             invalid_arguments,
         })
-    }
-
-    pub(super) fn pin_replay_route(&mut self) {
-        if let Some(cfg) = &self.turn_config {
-            self.replay_route.get_or_insert_with(|| ReplayRoute {
-                endpoint: cfg.base_url.clone(),
-                model: cfg.model.clone(),
-            });
-        }
     }
 
     pub(super) fn accept_native_response(
@@ -543,7 +523,6 @@ impl Session {
             );
         };
         self.record_batch(&batch.origin, batch.slots.len(), "committed");
-        self.pin_replay_route();
         let Message::ToolResults(results_slice) = &results else {
             unreachable!()
         };

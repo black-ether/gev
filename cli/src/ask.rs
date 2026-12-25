@@ -105,7 +105,6 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
             spec.log,
             &ai_path,
             state_path.as_deref(),
-            &spec.selection,
         )
     }
 }
@@ -220,27 +219,18 @@ pub(super) fn run_turn(
     announce: &str,
     system_prompt: &str,
     kind: gev_ai::context::HostPromptKind,
-    mut verify_fresh: impl FnMut() -> Result<(), i32>,
 ) -> Result<String, i32> {
     eprintln!("{announce}");
     let setting = Setting::resolve(cfg, kind, log, log_dir_cfg, &env_get);
     let sink = (setting != Setting::Off).then(Diagnostics::stderr).flatten();
     let mut driver = session_driver::Driver::new_embedded(cfg.clone(), store, system_prompt, kind, setting);
     let mut output = session_driver::Output::default();
-    let mut stale = None;
     let driven = catch_unwind(AssertUnwindSafe(|| {
         driver.drive_embedded(
             &turn.question,
             turn.first_message(cfg.context_policy),
             &turn.target,
             sink.as_ref(),
-            || match verify_fresh() {
-                Ok(()) => true,
-                Err(code) => {
-                    stale = Some(code);
-                    false
-                }
-            },
             || false,
             |event| {
                 output.apply(event);
@@ -256,9 +246,9 @@ pub(super) fn run_turn(
     if let Err(panic) = driven.and(retired) {
         resume_unwind(panic);
     }
-    match stale {
-        Some(code) => Err(code),
-        None if kind == gev_ai::context::HostPromptKind::CliCommand => output.finish_command(),
-        None => output.finish(),
+    if kind == gev_ai::context::HostPromptKind::CliCommand {
+        output.finish_command()
+    } else {
+        output.finish()
     }
 }

@@ -200,15 +200,13 @@ pub(super) fn model_status(prompt: &mut dyn Prompt, ai_path: &Path, state_path: 
         Err(code) => return code,
     };
     let providers = AiProviders::load_from(ai_path);
-    let cfg = providers.resolve_for_use(&slice);
-    if let Some(block) = &cfg.selection_block {
-        println!("provider: {} (blocked)", block.provider_name);
-        println!("reason:   {}", block.reason);
-        prompt.note(
-            "gev: repair the provider, or select another with `gev model use <name>`.",
-        );
-        return 1;
-    }
+    let cfg = match providers.resolve_for_use(&slice) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            prompt.note(&format!("gev: {e}"));
+            return 1;
+        }
+    };
     println!("provider: {}", cfg.provider_name);
     println!(
         "model:    {}",
@@ -322,7 +320,13 @@ fn model_list(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>
                 return 1;
             }
         },
-        None => (file.resolve_for_use(&slice), None),
+        None => match file.resolve_for_use(&slice) {
+            Ok(cfg) => (cfg, None),
+            Err(e) => {
+                prompt.note(&format!("gev: {e}"));
+                return 1;
+            }
+        },
     };
     if let Some(profile) = &named {
         println!(
@@ -330,11 +334,7 @@ fn model_list(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>
             profile.name
         );
     }
-    let current: Option<&str> = if cfg.selection_block.is_some() {
-        None
-    } else {
-        Some(cfg.provider_name.as_str())
-    };
+    let current: Option<&str> = Some(cfg.provider_name.as_str());
     println!("providers:");
     for p in &merged.list {
         let marker = if Some(p.name.as_str()) == current { "*" } else { " " };
@@ -359,12 +359,6 @@ fn model_list(prompt: &mut dyn Prompt, ai_path: &Path, state_path: Option<&Path>
             "  {marker} {} — model {model} — auth {}",
             p.name,
             p.auth.as_str()
-        );
-    }
-    if let Some(block) = &cfg.selection_block {
-        println!(
-            "  ! {} is the selected provider but is blocked: {}",
-            block.provider_name, block.reason
         );
     }
     for err in &file.auth_errors {
@@ -1068,7 +1062,6 @@ pub(super) struct ProviderRow {
     pub(super) model: String,
     pub(super) auth: gev_ai::client::AuthMethod,
     pub(super) current: bool,
-    pub(super) blocked: bool,
 }
 
 /// The rows for the picker, over the checked
@@ -1082,26 +1075,19 @@ pub(super) fn provider_rows(
     prompt: &mut dyn Prompt,
     ai_path: &Path,
     state_path: Option<&Path>,
-) -> Result<(Vec<ProviderRow>, Option<String>), i32> {
+) -> Result<Vec<ProviderRow>, i32> {
     let slice = checked_slice(prompt, state_path)?;
     let file = AiProviders::load_from(ai_path);
     let merged = file.merged_with_state(&slice);
-    let cfg = file.resolve_for_use(&slice);
-    let current: Option<&str> = if cfg.selection_block.is_some() {
-        None
-    } else {
-        Some(cfg.provider_name.as_str())
-    };
-    let mut blocked_note = None;
-    if let Some(block) = &cfg.selection_block {
-        if !merged.list.iter().any(|p| p.name == block.provider_name) {
-            blocked_note = Some(format!(
-                "{} is the selected provider but is blocked: {}",
-                block.provider_name, block.reason
-            ));
+    let cfg = match file.resolve_for_use(&slice) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            prompt.note(&format!("gev: {e}"));
+            return Err(1);
         }
-    }
-    let rows = merged
+    };
+    let current = Some(cfg.provider_name.as_str());
+    Ok(merged
         .list
         .iter()
         .map(|p| {
@@ -1118,15 +1104,9 @@ pub(super) fn provider_rows(
                 },
                 auth: p.auth,
                 current: Some(p.name.as_str()) == current,
-                blocked: cfg
-                    .selection_block
-                    .as_ref()
-                    .map(|b| b.provider_name == p.name)
-                    .unwrap_or(false),
             }
         })
-        .collect();
-    Ok((rows, blocked_note))
+        .collect())
 }
 
 /// Discovery for one provider, the `ensure_model`

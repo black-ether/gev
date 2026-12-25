@@ -402,12 +402,6 @@ pub struct AiConfig {
     /// The Session engine enforces it; hosts never
     /// interpret it on their own.
     pub capabilities: Capabilities,
-    /// Set when this config is the blocked stand-in
-    /// for a rejected selected provider (see
-    /// `SelectionBlock`): the endpoint fields are
-    /// empty — the config names the rejected
-    /// provider and can send nothing.
-    pub selection_block: Option<SelectionBlock>,
 }
 
 impl Default for AiConfig {
@@ -425,7 +419,6 @@ impl Default for AiConfig {
             max_inline_output_lines: DEFAULT_MAX_INLINE_OUTPUT_LINES,
             profile_name: "default".to_string(),
             capabilities: Capabilities::default(),
-            selection_block: None,
         }
     }
 }
@@ -934,7 +927,7 @@ impl AiProviders {
     /// builder and `resolve` directly — that
     /// difference is deliberate and named, not a
     /// divergence this operation papers over.
-    pub fn resolve_for_use(&self, slice: &crate::aistate::AiSlice) -> AiConfig {
+    pub fn resolve_for_use(&self, slice: &crate::aistate::AiSlice) -> Result<AiConfig, String> {
         self.merged_with_state(slice).resolve(
             slice.provider.as_deref(),
             slice.provider.as_deref().and_then(|p| slice.model_for(p)),
@@ -1014,32 +1007,31 @@ impl AiProviders {
         &self,
         active: Option<&str>,
         model_override: Option<&str>,
-    ) -> AiConfig {
+    ) -> Result<AiConfig, String> {
         for name in [active, self.preferred.as_deref()].into_iter().flatten() {
             if let Some(block) = self
                 .selection_blocks
                 .iter()
                 .find(|b| b.provider_name == name)
             {
-                return blocked_config(block, &self.system_prompt_extra, self.context_policy);
+                return Err(format!(
+                    "the selected provider '{}' is blocked: {}",
+                    block.provider_name, block.reason
+                ));
             }
             if let Some(provider) = self.provider_named(name) {
-                return config_for(
+                return Ok(config_for(
                     provider,
                     model_override,
                     &self.system_prompt_extra,
                     self.context_policy,
-                );
+                ));
             }
             if let Some(rejection) = self.auth_rejections.iter().find(|r| r.name == name) {
-                return blocked_config(
-                    &SelectionBlock {
-                        provider_name: rejection.name.clone(),
-                        reason: rejection.reason.clone(),
-                    },
-                    &self.system_prompt_extra,
-                    self.context_policy,
-                );
+                return Err(format!(
+                    "the selected provider '{}' is blocked: {}",
+                    rejection.name, rejection.reason
+                ));
             }
         }
         let provider = self
@@ -1052,21 +1044,27 @@ impl AiProviders {
             .iter()
             .find(|b| b.provider_name == provider.name)
         {
-            return blocked_config(block, &self.system_prompt_extra, self.context_policy);
+            return Err(format!(
+                "the selected provider '{}' is blocked: {}",
+                block.provider_name, block.reason
+            ));
         }
         if let Some(block) = self
             .selection_blocks
             .iter()
             .find(|b| self.provider_named(&b.provider_name).is_none())
         {
-            return blocked_config(block, &self.system_prompt_extra, self.context_policy);
+            return Err(format!(
+                "the selected provider '{}' is blocked: {}",
+                block.provider_name, block.reason
+            ));
         }
-        config_for(
+        Ok(config_for(
             &provider,
             model_override,
             &self.system_prompt_extra,
             self.context_policy,
-        )
+        ))
     }
 }
 
@@ -1104,154 +1102,7 @@ pub fn config_for(
         max_inline_output_lines: DEFAULT_MAX_INLINE_OUTPUT_LINES,
         profile_name: "default".to_string(),
         capabilities: Capabilities::default(),
-        selection_block: None,
     }
-}
-
-/// The blocked stand-in config for a rejected
-/// selected provider: it names the provider and
-/// carries the `SelectionBlock`, with no endpoint,
-/// no key source and no model — nothing about it
-/// can be sent anywhere. This is the assembly
-/// `AiProviders::resolve` returns for the blocked
-/// case, shared with hosts that hold their own
-/// working list (the editor's panel re-applies it
-/// for as long as the blocked selection stands).
-pub fn blocked_config(
-    block: &SelectionBlock,
-    system_prompt_extra: &str,
-    context_policy: ContextPolicy,
-) -> AiConfig {
-    AiConfig {
-        provider_name: block.provider_name.clone(),
-        base_url: String::new(),
-        model: String::new(),
-        api_key_env: String::new(),
-        auth: AuthMethod::None,
-        credential: String::new(),
-        system_prompt_extra: system_prompt_extra.to_string(),
-        context_policy,
-        max_inline_output_bytes: DEFAULT_MAX_INLINE_OUTPUT_BYTES,
-        max_inline_output_lines: DEFAULT_MAX_INLINE_OUTPUT_LINES,
-        profile_name: "default".to_string(),
-        capabilities: Capabilities::default(),
-        selection_block: Some(block.clone()),
-    }
-}
-
-/// One security-relevant way a freshly resolved
-/// config can differ from the config a session was
-/// installed with (A8d, the W2 freshness gate). The
-/// classes are the refusal vocabulary both hosts
-/// render: a gate that finds one of these refuses
-/// the turn before dispatch — it never silently
-/// substitutes the fresh values, and never sends
-/// under the stale ones.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FreshnessChange {
-    /// The profile identity the config was resolved
-    /// under changed (C1): the assignment or binding
-    /// moved to a different profile between resolution
-    /// and dispatch. Identity only — a profile's
-    /// *contents* changing is caught by the fields
-    /// below when it moves anything security-relevant,
-    /// and prompt/policy contents are deliberately not
-    /// compared, as before.
-    ProfileChanged,
-    /// A removal block now covers the selected
-    /// provider (it was removed by another process,
-    /// or its definition is now rejected): the fresh
-    /// resolution is the blocked stand-in.
-    ProviderBlocked,
-    /// The fresh resolution names a different
-    /// provider than the installed config (the
-    /// selection moved, or the installed provider
-    /// is gone and resolution fell through).
-    ProviderChanged,
-    /// The full endpoint — origin AND path — of the
-    /// selected provider changed.
-    EndpointChanged,
-    /// The selected provider's authentication
-    /// method changed.
-    AuthChanged,
-    /// The credential reference the selected
-    /// provider resolves its key through changed:
-    /// the stored credential identifier, or the
-    /// environment variable an `env` provider names.
-    CredentialChanged,
-    /// The effective model changed.
-    ModelChanged,
-    /// The effective capability `shell` moved between
-    /// the installed and fresh resolutions (SE1-F).
-    CapabilitiesChanged,
-}
-
-/// The W2 send-time freshness comparison (A8d):
-/// `installed` (the config a session was resolved
-/// with) against `fresh` (a resolution made from
-/// freshly loaded state at turn start, through
-/// [`AiProviders::merged_with_state`] /
-/// [`AiProviders::resolve_for_use`]). Returns the
-/// FIRST differing freshness-relevant field, or
-/// `None` when the two agree on all of:
-///
-/// 1. the profile identity,
-/// 2. removal blocks covering the selection,
-/// 3. the selected provider's identity,
-/// 4. the full endpoint (the whole `base_url`
-///    string — origin and path, not origin alone),
-/// 5. the authentication method,
-/// 6. the credential reference (`credential`, and
-///    `api_key_env` — the reference an `env`
-///    provider's key is resolved through),
-/// 7. the model,
-/// 8. the effective capability (`capabilities.shell`).
-///
-/// The comparison is deliberately field-scoped,
-/// NOT a whole-config equality: the shared layers
-/// (`system_prompt_extra`, `context_policy`) are
-/// not compared, and a change to any OTHER
-/// provider cannot register here at all, because
-/// both inputs are single-provider resolutions of
-/// the same selection. A host that finds a change
-/// refuses the turn; the fresh values are adopted,
-/// if at all, by the host's ordinary re-resolution
-/// for the NEXT turn — never adopted silently for
-/// the turn that detected them.
-pub fn freshness_change(installed: &AiConfig, fresh: &AiConfig) -> Option<FreshnessChange> {
-    if fresh.profile_name != installed.profile_name {
-        return Some(FreshnessChange::ProfileChanged);
-    }
-    if fresh.selection_block != installed.selection_block {
-        return Some(if fresh.selection_block.is_some() {
-            FreshnessChange::ProviderBlocked
-        } else {
-            // The block the installed config carries
-            // no longer stands in the fresh
-            // resolution: the selection's security
-            // posture changed under the session.
-            FreshnessChange::ProviderChanged
-        });
-    }
-    if fresh.provider_name != installed.provider_name {
-        return Some(FreshnessChange::ProviderChanged);
-    }
-    if fresh.base_url != installed.base_url {
-        return Some(FreshnessChange::EndpointChanged);
-    }
-    if fresh.auth != installed.auth {
-        return Some(FreshnessChange::AuthChanged);
-    }
-    if fresh.credential != installed.credential || fresh.api_key_env != installed.api_key_env {
-        return Some(FreshnessChange::CredentialChanged);
-    }
-    if fresh.model != installed.model {
-        return Some(FreshnessChange::ModelChanged);
-    }
-    if fresh.capabilities != installed.capabilities {
-        return Some(FreshnessChange::CapabilitiesChanged);
-    }
-    None
 }
 
 impl AiConfig {
@@ -1261,7 +1112,7 @@ impl AiConfig {
     /// malformed file yields the defaults wholesale, a
     /// partial file the defaults per missing field.
     pub fn from_toml_str(text: &str) -> AiConfig {
-        AiProviders::from_toml_str(text).resolve(None, None)
+        AiProviders::from_toml_str(text).resolve(None, None).unwrap_or_default()
     }
 
     /// The host the preview line names: the base URL

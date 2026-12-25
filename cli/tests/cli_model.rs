@@ -254,22 +254,20 @@ fn model_use_and_rm_work_without_a_terminal() {
         stderr(&output)
     );
     let output = home.run(&["model", "list"]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "list reports the ordinary configuration error"
+    );
+    let err = stderr(&output);
+    assert!(
+        err.contains("Cli Beta") && err.contains("blocked"),
+        "the configuration error names the removed selection: {err}"
+    );
     let out = stdout(&output);
     assert!(
         !out.contains("Cli Beta —"),
         "beta's definition is gone from the list: {out}"
-    );
-    assert!(
-        out.contains("! Cli Beta is the selected provider but is blocked"),
-        "the block on the vacated name is disclosed: {out}"
-    );
-    assert!(
-        out.contains("Cli Fallback"),
-        "the state fallback survived the CLI's writes untouched: {out}"
-    );
-    assert!(
-        !out.contains("* Cli Alpha"),
-        "no provider is current while the fallthrough is blocked: {out}"
     );
     let output = home.run(&["model"]);
     assert_eq!(

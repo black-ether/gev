@@ -334,7 +334,7 @@ fn load_config(dir: &Path, name: &str, base_url: &str) -> AiConfig {
         ),
     )
     .expect("write stub config");
-    let mut cfg = AiProviders::load_from(&path).resolve(None, None);
+    let mut cfg = AiProviders::load_from(&path).resolve(None, None).unwrap();
     cfg.capabilities = Capabilities { shell: true };
     cfg
 }

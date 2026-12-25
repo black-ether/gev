@@ -3,7 +3,7 @@
 //! drive the lifecycle through `poll` and consume its presentation outcomes.
 
 mod native;
-use native::{PendingBatch, ReplayRoute};
+use native::PendingBatch;
 mod observation;
 pub use observation::*;
 use std::ffi::OsString;
@@ -83,16 +83,6 @@ pub enum Refusal {
     ExecutionActive,
     /// The active provider has no model chosen.
     NoModel,
-    /// The explicitly selected provider was rejected
-    /// for an invalid authentication definition (A6d
-    /// follow-up): the resolved config carries a
-    /// `SelectionBlock`, and no request may be
-    /// transmitted — to any endpoint — until the
-    /// definition is repaired or another provider is
-    /// explicitly selected. Enforced here, in the
-    /// engine, so every host resolving through it
-    /// gets the block, not only the editor's panel.
-    SelectedProviderRejected,
 }
 
 /// Why `Session::attach_logger` refused: attaching or replacing the
@@ -627,9 +617,12 @@ pub struct Session {
     turn_config: Option<AiConfig>,
     shell_advertised: bool,
     pending_batch: Option<PendingBatch>,
-    replay_route: Option<ReplayRoute>,
     replay_blocked: bool,
     sent_invalid_arguments: bool,
+    /// Provider of the most recent committed turn in this
+    /// conversation, used to warn once when it changes.
+    last_turn_provider: Option<String>,
+    pending_notice: Option<String>,
     /// The current input already drew the over-cap
     /// warning; a second send goes through. Any input
     /// edit clears it (the host calls
@@ -793,9 +786,10 @@ impl Session {
             turn_config: None,
             shell_advertised: false,
             pending_batch: None,
-            replay_route: None,
             replay_blocked: false,
             sent_invalid_arguments: false,
+            last_turn_provider: None,
+            pending_notice: None,
             cap_warned: false,
             store: None,
             log: None,
@@ -927,6 +921,12 @@ impl Session {
     /// has been handed in.
     pub fn config(&self) -> Option<&AiConfig> {
         self.config.as_ref()
+    }
+
+    /// Drop the host's resolved configuration snapshot so
+    /// no send can use a configuration that failed to resolve.
+    pub fn clear_config(&mut self) {
+        self.config = None;
     }
 
     /// Attach the host-created research logger (the
@@ -1200,16 +1200,6 @@ impl Session {
         if self.active_turn.is_some() || self.rx.is_some() {
             return SendOutcome::Refused(Refusal::TurnActive);
         }
-        // The selection block is checked before
-        // everything else: a blocked config has no
-        // endpoint, no key and no model by
-        // construction, and none of those absences is
-        // the story — the story is that the send is
-        // refused, full stop, so the user's request
-        // can never reach a substitute endpoint.
-        if cfg.selection_block.is_some() {
-            return SendOutcome::Refused(Refusal::SelectedProviderRejected);
-        }
         // The panel opens even when the active provider
         // is unusable; sending is where that refuses.
         // The refusal names the resolution class
@@ -1242,9 +1232,7 @@ impl Session {
             return SendOutcome::CapWarning { est_tokens: est };
         }
         let shell_advertised = self.shell_available(&cfg);
-        if self.replay_blocked || self.replay_route.as_ref().is_some_and(|route| {
-            !shell_advertised || !route.matches(&cfg)
-        }) {
+        if self.replay_blocked {
             return SendOutcome::Refused(Refusal::ReplayRequiresReset);
         }
         let user = messages.into_iter().last().map(|last| Message::user(last.content));
@@ -1297,6 +1285,17 @@ impl Session {
                 self.layer1_applied(&cfg),
             );
         }
+        if !self.history.is_empty() {
+            if let Some(previous) = self.last_turn_provider.as_deref() {
+                if previous != cfg.provider_name {
+                    self.pending_notice = Some(format!(
+                        "warning — the session history was built under a different provider ({previous}); continuing with {}",
+                        cfg.provider_name
+                    ));
+                }
+            }
+        }
+        self.last_turn_provider = Some(cfg.provider_name.clone());
         self.history.extend(user);
         self.turn_config = Some(cfg);
         self.shell_advertised = shell_advertised;
@@ -1504,8 +1503,9 @@ impl Session {
         self.close_turn_cancelled();
         self.spool.reset();
         self.history.clear();
-        self.replay_route = None;
         self.replay_blocked = false;
+        self.last_turn_provider = None;
+        self.pending_notice = None;
         self.cur_reasoning.clear();
         self.cur_answer.clear();
         self.cap_warned = false;
@@ -2202,6 +2202,9 @@ impl Session {
     pub fn poll(&mut self) -> Vec<Outcome> {
         self.execution_transition = None;
         let mut outcomes = Vec::new();
+        if let Some(text) = self.pending_notice.take() {
+            outcomes.push(Outcome::Notice(text));
+        }
         // SE2a.3-C1 progress forwarding: pull the latest snapshot
         // from the session mailbox (populated by MailboxSink for
         // every executor, including the mock) or the executor's
@@ -2336,9 +2339,6 @@ impl Session {
             });
             outcomes.push(Outcome::Notice("the model returned an empty answer".into()));
             return PollEnd::Finished;
-        }
-        if replay.is_some() {
-            self.pin_replay_route();
         }
         self.history.push(Message::assistant(Some(text), replay, Vec::new()));
         outcomes.push(Outcome::AnswerCompleted {

@@ -416,7 +416,10 @@ fn effective_set_with_slice(ai: &std::path::Path, slice: &AiSlice) -> AiProvider
 /// remembers — the engine's resolve-for-use
 /// (A7e), whose semantics are exactly this host
 /// shape canonised.
-fn host_cfg(ai: &std::path::Path, state_path: &std::path::Path) -> gev_ai::client::AiConfig {
+fn host_cfg(
+    ai: &std::path::Path,
+    state_path: &std::path::Path,
+) -> Result<gev_ai::client::AiConfig, String> {
     let slice = aistate::load_from_path(state_path);
     AiProviders::load_from(ai).resolve_for_use(&slice)
 }
@@ -693,7 +696,7 @@ fn second_host_drives_the_full_management_lifecycle() {
     )
     .expect("the model pick transaction commits");
     let _ = commit;
-    let cfg = host_cfg(&ai, &state_path);
+    let cfg = host_cfg(&ai, &state_path).unwrap();
     assert_eq!(cfg.provider_name, "Host Alpha");
     assert_eq!(cfg.base_url, stub.base_url);
     assert_eq!(cfg.auth, AuthMethod::Stored);
@@ -784,7 +787,7 @@ fn second_host_drives_the_full_management_lifecycle() {
     // Everything in memory is dropped; the host is
     // rebuilt from the temp home's files alone.
     drop(store);
-    let cfg2 = host_cfg(&ai, &state_path);
+    let cfg2 = host_cfg(&ai, &state_path).unwrap();
     assert_eq!(cfg2.provider_name, "Host Alpha");
     assert_eq!(cfg2.model, "stub/alpha-9", "the model pick survived the restart");
     assert_eq!(cfg2.credential, alpha_id);
@@ -820,7 +823,7 @@ fn second_host_drives_the_full_management_lifecycle() {
     );
     let set = effective_set(&ai, &state_path);
     assert_eq!(set.list.len(), 1, "only Alpha remains effective");
-    assert_eq!(host_cfg(&ai, &state_path).provider_name, "Host Alpha");
+    assert_eq!(host_cfg(&ai, &state_path).unwrap().provider_name, "Host Alpha");
 }
 
 // ---- Security: origin mismatch (7a) -------------------
@@ -861,7 +864,7 @@ fn stored_credential_refuses_a_repointed_endpoint() {
         KeyResolution::OriginMismatch,
         "the repointed endpoint may not draw the key"
     );
-    let cfg = host_cfg(&ai, &state_path);
+    let cfg = host_cfg(&ai, &state_path).unwrap();
     assert_eq!(cfg.provider_name, "Gamma");
     let mut session = Session::new();
     session.set_config(cfg.clone());
@@ -930,7 +933,7 @@ fn stored_auth_never_falls_back_to_the_env_variable() {
     );
     // And a send refuses as absent, transmitting
     // nothing — the decoy never reaches the wire.
-    let cfg = host_cfg(&ai, &state_path);
+    let cfg = host_cfg(&ai, &state_path).unwrap();
     let mut session = Session::new();
     session.set_config(cfg.clone());
     session.attach_store(store);
@@ -1056,25 +1059,8 @@ fn removed_selected_provider_blocks_instead_of_substituting() {
         "removing the selected provider records its block"
     );
 
-    // Resolution stops at the block: the config
-    // names the removed provider and can send
-    // nothing — Keeper is NOT substituted.
-    let cfg = host_cfg(&ai, &state_path);
-    assert_eq!(cfg.provider_name, "Gone");
-    assert!(cfg.selection_block.is_some(), "the block rides the config");
-    assert!(cfg.base_url.is_empty(), "the blocked stand-in has no endpoint");
-    let mut session = Session::new();
-    session.set_config(cfg.clone());
-    let question = "What does keeper do?";
-    let outcome = session.send(
-        question,
-        pending(&session, &cfg, question),
-        &document_target(),
-    );
-    assert_eq!(
-        outcome,
-        SendOutcome::Refused(Refusal::SelectedProviderRejected)
-    );
+    let error = host_cfg(&ai, &state_path).expect_err("removed selected provider is a config error");
+    assert!(error.contains("Gone"), "{error}");
     assert!(stub.heads().is_empty(), "nothing reached Keeper's endpoint");
 
     // An explicit selection of another provider is
@@ -1090,14 +1076,14 @@ fn removed_selected_provider_blocks_instead_of_substituting() {
         matches!(outcome, SelectOutcome::Landed { lifted_block: false, .. }),
         "the selection lands, lifting nothing it does not name: {outcome:?}"
     );
-    let cfg = host_cfg(&ai, &state_path);
+    let cfg = host_cfg(&ai, &state_path).unwrap();
     assert_eq!(cfg.provider_name, "Keeper");
-    assert!(cfg.selection_block.is_none());
     // And the removed name, named as a selection
     // again, still refuses: the block record stood.
     let slice = aistate::load_from_path(&state_path);
     let merged = effective_set_with_slice(&ai, &slice);
-    let cfg = merged.resolve(Some("Gone"), None);
-    assert_eq!(cfg.provider_name, "Gone");
-    assert!(cfg.selection_block.is_some(), "Gone's block still stands");
+    let error = merged
+        .resolve(Some("Gone"), None)
+        .expect_err("Gone's block still stands");
+    assert!(error.contains("Gone"), "{error}");
 }

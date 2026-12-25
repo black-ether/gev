@@ -2,9 +2,10 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+use gev_ai::client::{shell_credential_names, AiProviders};
 use gev_ai::exec::{ExecScope, DETERMINISTIC_ENV_ADDITIONS};
 
-use super::{fresh_dispatch_snapshot, FreshnessError, PreparedAsk, Selection};
+use super::PreparedAsk;
 
 pub(crate) enum ShellPreparation {
     Disabled,
@@ -15,20 +16,38 @@ pub(crate) fn prepare(
     prepared: &PreparedAsk,
     ai_path: &Path,
     state_path: Option<&Path>,
-    selection: &Selection,
-) -> Result<ShellPreparation, FreshnessError> {
+) -> Result<ShellPreparation, String> {
     if !prepared.config.capabilities.shell {
         return Ok(ShellPreparation::Disabled);
     }
-    let names = match fresh_dispatch_snapshot(ai_path, state_path, &prepared.config, selection, true)? {
-        Ok(names) => names,
-        Err(reason) => {
-            return Err(FreshnessError {
-                detail: format!("{reason}; nothing was sent."),
-                safe: "provider definitions could not be checked. Nothing was sent.",
-            })
-        }
+    let state = match state_path {
+        Some(path) => gev_ai::aistate::read_document_checked(path).map_err(|reason| {
+            format!(
+                "the AI state file at {} could not be read reliably \
+                 ({reason}); refusing to ask over stale security state. \
+                 Fix or remove the file, or open gev-editor. Nothing \
+                 was sent.",
+                path.display()
+            )
+        })?,
+        None => None,
     };
+    let slice = state
+        .as_ref()
+        .map(gev_ai::aistate::parse_ai_value)
+        .unwrap_or_default();
+    let (_, file_names) = std::fs::read_to_string(ai_path)
+        .ok()
+        .and_then(|text| AiProviders::from_toml_str_with_credential_names(&text))
+        .map_or_else(
+            || (AiProviders::default(), None),
+            |(providers, names)| (providers, Some(names)),
+        );
+    let names = file_names
+        .and_then(|names| {
+            shell_credential_names(&names, state.as_ref(), &slice, &prepared.config)
+        })
+        .ok_or_else(|| "provider definitions could not be checked. Nothing was sent.".to_string())?;
     let scope = std::env::current_dir().ok().and_then(|cwd| {
         let source = std::env::vars_os().collect();
         pin(cwd, source, names, &prepared.config.api_key_env).ok()

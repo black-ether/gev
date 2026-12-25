@@ -1,4 +1,3 @@
-use std::ffi::OsString;
 use std::path::Path;
 
 use gev_ai::client::{AiConfig, AiProviders};
@@ -78,9 +77,6 @@ pub(super) fn refusal_text(refusal: Refusal) -> String {
         Refusal::NoModel => {
             "the selected provider has no model chosen — pick one in gev-editor"
                 .to_string()
-        }
-        Refusal::SelectedProviderRejected => {
-            "the selected provider is blocked and will not be sent to".to_string()
         }
     }
 }
@@ -196,9 +192,9 @@ pub(super) fn resolve_selection(
             ));
         }
         let model_override = sel.model.as_deref().or_else(|| slice.model_for(name));
-        merged.resolve(Some(name), model_override)
+        merged.resolve(Some(name), model_override)?
     } else {
-        let mut cfg = providers.resolve_for_use(slice);
+        let mut cfg = providers.resolve_for_use(slice)?;
         if let Some(model) = &sel.model {
             cfg.model = model.clone();
         }
@@ -283,14 +279,6 @@ pub(super) fn prepare_for_backend(
         }
     };
 
-    if let Some(block) = &cfg.selection_block {
-        eprintln!(
-            "gev: the selected provider '{}' is blocked: {}. Nothing was \
-             sent. Repair the provider or select another in gev-editor.",
-            block.provider_name, block.reason
-        );
-        return Err(1);
-    }
     // The installed credential store, when the
     // persisted gevcard policy selects one. A
     // policy that cannot be loaded is a named
@@ -397,216 +385,6 @@ pub(super) fn prepare_for_backend(
     })
 }
 
-/// The plain-words name of a freshness change
-/// (A8d), for the pre-dispatch refusal: what
-/// changed, in the terms the user can act on.
-pub(super) fn freshness_change_text(
-    change: gev_ai::client::FreshnessChange,
-    installed: &AiConfig,
-    fresh: &AiConfig,
-) -> String {
-    use gev_ai::client::FreshnessChange;
-    match change {
-        FreshnessChange::ProfileChanged => format!(
-            "the active profile changed (now '{}'); nothing was sent",
-            fresh.profile_name
-        ),
-        FreshnessChange::ProviderBlocked => format!(
-            "the selected provider '{}' was removed or is now blocked",
-            installed.provider_name
-        ),
-        FreshnessChange::ProviderChanged => format!(
-            "the selected provider changed from '{}' to '{}'",
-            installed.provider_name, fresh.provider_name
-        ),
-        FreshnessChange::EndpointChanged => format!(
-            "the endpoint for '{}' changed from {} to {}",
-            installed.provider_name, installed.base_url, fresh.base_url
-        ),
-        FreshnessChange::AuthChanged => format!(
-            "the authentication method for '{}' changed",
-            installed.provider_name
-        ),
-        FreshnessChange::CredentialChanged => format!(
-            "the credential reference for '{}' changed",
-            installed.provider_name
-        ),
-        FreshnessChange::ModelChanged => format!(
-            "the model for '{}' changed from {} to {}",
-            installed.provider_name, installed.model, fresh.model
-        ),
-        FreshnessChange::CapabilitiesChanged => format!(
-            "the capabilities for profile '{}' changed from shell {} to shell {}",
-            installed.profile_name,
-            installed.capabilities.shell,
-            fresh.capabilities.shell
-        ),
-    }
-}
-
-/// A8d (W2): the CLI's pre-dispatch freshness
-/// check. `prepare` resolved `installed` at the
-/// start of this invocation — but the interactive
-/// setup it may have run (key entry, model
-/// discovery and pick) can take minutes, and
-/// another process can change the configuration
-/// in that gap. Immediately before the turn is
-/// dispatched, this re-resolves from FRESH state
-/// (the checked slice load — fail closed on an
-/// unreliable read — a fresh `ai.toml` load, the
-/// one snapshot assembly through
-/// `resolve_for_use`) and compares the
-/// freshness fields and effective capabilities
-/// (`freshness_change`). Any
-/// difference refuses before dispatch: nothing is
-/// transmitted, the fresh values are never
-/// silently adopted for this turn, and the
-/// recovery is explicit — re-run, since each
-/// invocation resolves fresh anyway.
-pub(super) fn verify_fresh_before_dispatch(
-    ai_path: &Path,
-    state_path: Option<&Path>,
-    installed: &AiConfig,
-    sel: &Selection,
-    scope: Option<&gev_ai::exec::ExecScope>,
-) -> Result<(), i32> {
-    check_fresh_before_dispatch(ai_path, state_path, installed, sel, scope).map_err(|error| {
-        eprintln!("gev: {}", error.detail);
-        1
-    })
-}
-
-#[derive(Debug)]
-pub(super) struct FreshnessError {
-    detail: String,
-    pub(super) safe: &'static str,
-}
-
-pub(super) fn check_fresh_before_dispatch(
-    ai_path: &Path,
-    state_path: Option<&Path>,
-    installed: &AiConfig,
-    sel: &Selection,
-    scope: Option<&gev_ai::exec::ExecScope>,
-) -> Result<(), FreshnessError> {
-    let names = fresh_dispatch_snapshot(ai_path, state_path, installed, sel, scope.is_some())?;
-    if let Some(scope) = scope {
-        use gev_ai::exec::env_names_equal;
-        if !names.is_ok_and(|names| {
-            names.len() == scope.credential_vars.len()
-                && names.iter().all(|name| scope.credential_vars.iter().any(|n| env_names_equal(name, n)))
-        }) {
-            const REASON: &str = "shell credential exclusions changed or could not be verified; nothing was sent. Run gev again under the current configuration.";
-            return Err(FreshnessError { detail: REASON.to_owned(), safe: REASON });
-        }
-    }
-    Ok(())
-}
-
-/// The ordinary comparison and the optional exclusion coverage read the same
-/// provider text and state document. Ordinary dispatch still tolerates the
-/// provider reader's default and checks state and selection as before.
-fn fresh_dispatch_snapshot(
-    ai_path: &Path,
-    state_path: Option<&Path>,
-    installed: &AiConfig,
-    sel: &Selection,
-    check_names: bool,
-) -> Result<Result<Vec<OsString>, &'static str>, FreshnessError> {
-    let state = match state_path {
-        Some(path) => match gev_ai::aistate::read_document_checked(path) {
-            Ok(state) => state,
-            Err(reason) => {
-                return Err(FreshnessError {
-                    detail: format!(
-                        "the AI state file at {} could not be read reliably \
-                         ({reason}); refusing to ask over stale security state. \
-                         Fix or remove the file, or open gev-editor. Nothing \
-                         was sent.",
-                        path.display()
-                    ),
-                    safe: "the AI state file could not be read reliably. Nothing was sent. Fix or remove it, then run gev again.",
-                });
-            }
-        },
-        None => None,
-    };
-    let slice = state.as_ref().map(gev_ai::aistate::parse_ai_value).unwrap_or_default();
-    let (providers, file_names) = if check_names {
-        std::fs::read_to_string(ai_path).ok()
-            .and_then(|text| AiProviders::from_toml_str_with_credential_names(&text))
-            .map_or_else(
-                || (AiProviders::default(), None),
-                |(providers, names)| (providers, Some(names)),
-            )
-    } else {
-        (AiProviders::load_from(ai_path), None)
-    };
-    // The fresh resolution re-applies the
-    // invocation's own selection (A8f): the gate
-    // compares like with like, so an override is
-    // not itself flagged as a change — but an
-    // override target that has vanished or been
-    // blocked since `prepare` refuses here, as
-    // any freshness change does.
-    let profiles_dir = ai_path
-        .parent()
-        .map(|d| d.join("profiles"))
-        .unwrap_or_default();
-    let fresh = match resolve_selection(&providers, &slice, sel, &profiles_dir) {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            // E1 (§11.4): name the ACTUAL failure. The
-            // previous text discarded the error and
-            // blamed a provider that may never have
-            // been the problem — a profile deleted
-            // mid-invocation (or turned malformed) was
-            // reported as "the provider '' ... is no
-            // longer configured".
-            return Err(FreshnessError {
-                detail: format!(
-                    "the configuration selected for this invocation no \
-                     longer resolves: {e} — nothing was sent. Run gev \
-                     again to ask under the current configuration."
-                ),
-                safe: "the configuration selected for this invocation no longer resolves. Nothing was sent. Run gev again.",
-            });
-        }
-    };
-    if let Some(change) = gev_ai::client::freshness_change(installed, &fresh) {
-        use gev_ai::client::FreshnessChange::*;
-        let safe = match change {
-            ProfileChanged => "the active profile changed. Nothing was sent. Run gev again.",
-            ProviderBlocked => "the selected provider was removed or blocked. Nothing was sent. Run gev again.",
-            ProviderChanged => "the selected provider changed. Nothing was sent. Run gev again.",
-            EndpointChanged => "the provider endpoint changed. Nothing was sent. Run gev again.",
-            AuthChanged => "the provider authentication method changed. Nothing was sent. Run gev again.",
-            CredentialChanged => "the provider credential reference changed. Nothing was sent. Run gev again.",
-            ModelChanged => "the selected model changed. Nothing was sent. Run gev again.",
-            CapabilitiesChanged => "the effective capabilities changed. Nothing was sent. Run gev again.",
-        };
-        return Err(FreshnessError {
-            detail: format!(
-                "{} since this invocation resolved its configuration — \
-                 nothing was sent. Run gev again to ask under the current \
-                 configuration.",
-                freshness_change_text(change, installed, &fresh)
-            ),
-            safe,
-        });
-    }
-    if !check_names {
-        return Ok(Ok(Vec::new()));
-    }
-    let names = file_names
-        .ok_or("provider definitions could not be checked")
-        .and_then(|names| {
-            gev_ai::client::shell_credential_names(&names, state.as_ref(), &slice, &fresh)
-                .ok_or("state provider definitions could not be checked")
-        });
-    Ok(names)
-}
-
 /// The ordinary embedded ask reaches this boundary after provider setup and
 /// document construction. Only effective SHELL can request a process owner.
 pub(super) fn dispatch_after_prepare(
@@ -615,20 +393,18 @@ pub(super) fn dispatch_after_prepare(
     log: bool,
     ai_path: &Path,
     state_path: Option<&Path>,
-    sel: &Selection,
 ) -> i32 {
     use shell_scope::ShellPreparation;
 
-    let scope = match shell_scope::prepare(&prepared, ai_path, state_path, sel) {
+    let scope = match shell_scope::prepare(&prepared, ai_path, state_path) {
         Ok(ShellPreparation::Disabled) => {
             return deliver_plain(dispatch_plain_after_prepare(
-                turn, &prepared.config, prepared.store, prepared.log_dir.as_deref(),
-                log, ai_path, state_path, sel,
+                turn, &prepared.config, prepared.store, prepared.log_dir.as_deref(), log,
             ));
         }
         Ok(ShellPreparation::Enabled(scope)) => scope,
         Err(error) => {
-            Diagnostics::finish_note(Diagnostics::stderr(), format!("gev: {}\n", error.safe));
+            Diagnostics::finish_note(Diagnostics::stderr(), format!("gev: {error}\n"));
             return 1;
         }
     };
@@ -637,7 +413,6 @@ pub(super) fn dispatch_after_prepare(
         prepared.log_dir.as_deref(), &env_get,
     );
     let message = turn.first_message(prepared.config.context_policy);
-    let config = prepared.config.clone();
     run_one_shot(
         ShellAsk {
             config: prepared.config,
@@ -650,8 +425,6 @@ pub(super) fn dispatch_after_prepare(
         },
         scope,
         Diagnostics::stderr(),
-        |scope| check_fresh_before_dispatch(ai_path, state_path, &config, sel, scope)
-            .map_err(|error| error.safe),
         std::io::stdout(),
     )
 }
@@ -662,11 +435,7 @@ pub(super) fn dispatch_plain_after_prepare(
     store: Option<Store>,
     log_dir_cfg: Option<&str>,
     log: bool,
-    ai_path: &Path,
-    state_path: Option<&Path>,
-    sel: &Selection,
 ) -> Result<String, i32> {
-    verify_fresh_before_dispatch(ai_path, state_path, cfg, sel, None)?;
     let announce = format!("gev: asking {} ({})…", cfg.provider_name, cfg.model);
     run_turn(
         turn,
@@ -677,6 +446,5 @@ pub(super) fn dispatch_plain_after_prepare(
         &announce,
         CLI_SYSTEM_PROMPT,
         gev_ai::context::HostPromptKind::Cli,
-        || verify_fresh_before_dispatch(ai_path, state_path, cfg, sel, None),
     )
 }

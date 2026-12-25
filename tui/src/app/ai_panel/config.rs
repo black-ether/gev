@@ -140,89 +140,40 @@ impl Model {
         }
     }
 
-    pub(super) fn ai_reresolve(&mut self) -> (ai::AiConfig, Vec<String>, Option<String>) {
+    pub(super) fn ai_reresolve(
+        &mut self,
+    ) -> (Result<ai::AiConfig, String>, Vec<String>, Option<String>) {
         let parsed = ai::load_providers();
-        // C1: the editor's assigned profile is loaded
-        // first; under a named profile the behavioral
-        // layer (selection, prompt, policy) comes from
-        // it alone.
         self.ai_load_profile();
-        // A6f-3 (carried requirement 4) via A7e:
-        // the effective set is built from the
-        // complete state snapshot through the
-        // engine's one assembly — the snapshot's
-        // fallback definitions merged in and its
-        // removal blocks threaded as part of the
-        // input, so the resolution below enforces
-        // them through the same blocked stand-in as
-        // an auth rejection and no step of that
-        // threading is the panel's to remember (or
-        // forget). The blocks' lifecycle
-        // (set/cleared) remains the management
-        // layer's; the panel's own block-LIFT rule
-        // stays in `ai_apply_provider`.
         let merged = parsed.merged_with_state(&self.state_ai);
         self.ai.providers = merged.list.clone();
         self.ai.system_extra = merged.system_prompt_extra.clone();
         self.ai.context_policy = merged.context_policy;
         self.ai.log_dir_cfg = merged.log_dir.clone();
-        // The name the user explicitly selected, when
-        // either selection source names one: the
-        // remembered choice wins over the config's
-        // `provider` selector, matching resolution's
-        // own order.
         let requested = self
             .state_ai
             .provider
             .clone()
             .or_else(|| merged.preferred.clone());
-        // The active provider, by the engine's
-        // resolution rule: the remembered choice,
-        // else the config's `provider` selector, else
-        // the first entry — located in the merged
-        // list for the panel's index bookkeeping.
-        // When the selected provider was rejected for
-        // an invalid authentication definition the
-        // resolution is the blocked stand-in (A6d
-        // follow-up): its name is in no list, the
-        // index falls back to 0 as bookkeeping only,
-        // and the block is armed for
-        // `ai_apply_provider` to apply.
         let selected = if let Some(error) = self.ai.profile_error.clone() {
-            // D4: the bound profile cannot load — the
-            // blocked stand-in carries the refusal,
-            // naming the BOUND profile (the assignment
-            // may since have moved; the session has
-            // not); nothing falls back to legacy
-            // resolution.
-            let block = ai::SelectionBlock {
-                provider_name: self
-                    .ai
-                    .bound_profile
-                    .clone()
-                    .unwrap_or_else(|| "profile".to_string()),
-                reason: error,
-            };
             self.ai.system_extra = String::new();
-            ai::blocked_config(&block, "", self.ai.context_policy)
+            self.ai.config_error = Some(error.clone());
+            self.ai.resolved_cfg = None;
+            Err(error)
         } else if self.ai_named_profile() {
-            match gev_ai::profile::resolve_profile_config(&parsed, &self.state_ai, &self.ai.profile) {
+            match gev_ai::profile::resolve_profile_config(
+                &parsed,
+                &self.state_ai,
+                &self.ai.profile,
+            ) {
                 Ok(cfg) => {
                     self.ai.system_extra = cfg.system_prompt_extra.clone();
                     self.ai.context_policy = cfg.context_policy;
-                    cfg
+                    self.ai.config_error = None;
+                    self.ai.resolved_cfg = Some(cfg.clone());
+                    Ok(cfg)
                 }
                 Err(reason) => {
-                    // The resolver refused (e.g. the
-                    // profile names an undefined
-                    // provider): the stand-in carries
-                    // the PROFILE's own prompt layer
-                    // and policy, never the legacy
-                    // merged ones.
-                    let block = ai::SelectionBlock {
-                        provider_name: self.ai.profile.name.clone(),
-                        reason,
-                    };
                     let extra = self
                         .ai
                         .profile
@@ -230,120 +181,68 @@ impl Model {
                         .clone()
                         .unwrap_or_default();
                     let policy = self.ai.profile.context_policy.unwrap_or_default();
-                    self.ai.system_extra = extra.clone();
+                    self.ai.system_extra = extra;
                     self.ai.context_policy = policy;
-                    ai::blocked_config(&block, &extra, policy)
+                    self.ai.config_error = Some(reason.clone());
+                    self.ai.resolved_cfg = None;
+                    Err(reason)
                 }
             }
         } else {
-            merged.resolve(self.state_ai.provider.as_deref(), None)
+            match merged.resolve(self.state_ai.provider.as_deref(), None) {
+                Ok(cfg) => {
+                    self.ai.config_error = None;
+                    Ok(cfg)
+                }
+                Err(reason) => {
+                    self.ai.config_error = Some(reason.clone());
+                    Err(reason)
+                }
+            }
         };
-        if self.ai_profile_regime() {
-            self.ai.resolved_cfg = Some(selected.clone());
+        match &selected {
+            Ok(cfg) => {
+                self.ai.active_provider = self
+                    .ai
+                    .providers
+                    .iter()
+                    .position(|p| p.name == cfg.provider_name)
+                    .unwrap_or(0);
+            }
+            Err(_) => {
+                self.ai.active_provider = self
+                    .state_ai
+                    .provider
+                    .as_deref()
+                    .and_then(|name| self.ai.providers.iter().position(|p| p.name == name))
+                    .unwrap_or(0);
+            }
         }
-        self.ai.selection_block = selected.selection_block.clone();
-        self.ai.active_provider = self
-            .ai
-            .providers
-            .iter()
-            .position(|p| p.name == selected.provider_name)
-            .unwrap_or(0);
         self.ai_apply_provider();
-        let auth_errors = merged
-            .auth_errors
-            .iter()
-            .map(|e| e.to_string())
-            .collect();
+        let auth_errors = merged.auth_errors.iter().map(|e| e.to_string()).collect();
         (selected, auth_errors, requested)
     }
 
     /// Resolve the panel's effective config from the
     /// active provider plus the remembered per-provider
-    /// model override — through the engine's one
-    /// resolution implementation (`config_for`, the
-    /// assembly half of `AiProviders::resolve`), so
-    /// the panel and any other host resolve
-    /// identically, the trimmed-override rule
-    /// included (A6b).
-    ///
-    /// While a selection block is armed (A6d
-    /// follow-up), the blocked stand-in is applied
-    /// instead: no listed provider's config may take
-    /// the session over, or a send would reach the
-    /// substitute. The block lifts here only when
-    /// the remembered selection has explicitly moved
-    /// to another listed provider — a switch in the
-    /// dropdown, or a provider added and selected in
-    /// the form: both write the pick before applying,
-    /// so the pick naming a different listed provider
-    /// is exactly the superseding user action. A
-    /// model pick for the displayed provider writes
-    /// no pick and so never lifts it.
+    /// model override through the engine's resolution
+    /// implementation. Named profiles install the shared
+    /// resolver's config; resolution errors clear it.
     pub(super) fn ai_apply_provider(&mut self) {
-        // A7f.2 fail-closed (S3): the open-time
-        // reconcile could not read the fresh state,
-        // so no resolution from the stale slice may
-        // install a sendable config — the blocked
-        // stand-in is the only config, whatever the
-        // pick does, until a successful reconcile or
-        // reload clears the failure.
-        if let Some(reason) = self.ai.state_unreliable.clone() {
-            let name = self
-                .state_ai
-                .provider
-                .clone()
-                .or_else(|| {
-                    self.ai
-                        .providers
-                        .get(self.ai.active_provider)
-                        .map(|p| p.name.clone())
-                })
-                .unwrap_or_else(|| "provider".to_string());
-            let block = ai::SelectionBlock {
-                provider_name: name,
-                reason,
-            };
-            let cfg = ai::blocked_config(
-                &block,
-                &self.ai.system_extra,
-                self.ai.context_policy,
-            );
-            self.ai.session.set_config(cfg);
+        if self.ai.state_unreliable.is_some() || self.ai.config_error.is_some() {
+            self.ai.session.clear_config();
             return;
         }
-        // C1 profile regime (E1 rework): the shared
-        // resolver is authoritative. The panel
-        // installs exactly the config the last
-        // resolution produced — a real config or the
-        // blocked stand-in — and NEVER rebuilds one
-        // from its provider index, its state pick or
-        // the legacy merged layers: that rebuild was
-        // the substitution path behind B1 (a state
-        // pick "moving on" from a missing profile's
-        // block) and B2 (providers[0] standing in for
-        // an undefined profile provider). Panel
-        // gestures that change the desired selection
-        // write through the profile first and refresh
-        // the resolution (see `ai_refresh_resolved`),
-        // so this stays a pure install.
         if self.ai_profile_regime() {
             if let Some(cfg) = self.ai.resolved_cfg.clone() {
                 self.ai.session.set_config(cfg);
+            } else {
+                self.ai.session.clear_config();
             }
             return;
         }
-        if let Some(block) = self.ai.selection_block.clone() {
-            let moved_on = self.state_ai.provider.as_deref().is_some_and(|pick| {
-                pick != block.provider_name && self.ai.providers.iter().any(|p| p.name == pick)
-            });
-            if !moved_on {
-                let cfg = ai::blocked_config(&block, &self.ai.system_extra, self.ai.context_policy);
-                self.ai.session.set_config(cfg);
-                return;
-            }
-            self.ai.selection_block = None;
-        }
         let Some(provider) = self.ai.providers.get(self.ai.active_provider) else {
+            self.ai.session.clear_config();
             return;
         };
         let provider = provider.clone();
@@ -727,383 +626,43 @@ impl Model {
         .into_key()
     }
 
-    /// A8d (W2): the send-time freshness gate. The
-    /// panel's session config is a snapshot installed
-    /// at open / last re-resolution; another process
-    /// can since have removed the provider it names,
-    /// blocked it, re-pointed its endpoint, changed
-    /// its authentication or model — and the snapshot
-    /// would still send. This gate runs at the top
-    /// of EVERY `ai_send` — which is the panel's true
-    /// dispatch boundary: both the first Enter and
-    /// the cap-confirming second Enter pass through
-    /// it, so the check sits after the last user
-    /// confirmation and immediately before
-    /// `Session::send` dispatches.
-    ///
-    /// The gate re-resolves from FRESH state — the
-    /// checked slice read (A7f.2's reliability
-    /// definition), a fresh `ai.toml` load, the one
-    /// snapshot assembly (`merged_with_state`), and
-    /// the panel's own two-step resolution shape —
-    /// and compares the result against the installed
-    /// config on the freshness fields and effective
-    /// capabilities (`ai::freshness_change`). Any
-    /// difference refuses the turn BEFORE dispatch: nothing is
-    /// transmitted, the fresh values are never
-    /// silently adopted for this turn, and the
-    /// refusal names what changed. The panel then
-    /// lands the fresh truth through the ordinary
-    /// reconcile + re-resolve (the A7f.2 machinery),
-    /// so the NEXT send goes under the current
-    /// configuration. A state file that cannot be
-    /// read reliably fails the gate closed (S3's
-    /// rule, extended from open to send): the
-    /// blocked stand-in is installed and the send
-    /// refuses. A freshness refusal is not an absent
-    /// credential: it never opens the key prompt.
-    ///
-    /// Two residual windows are accepted and named
-    /// (docs/archive/checkpoints/A8D-RECOVERY.md): a change landing between this
-    /// check and the request reaching the wire, and
-    /// a change landing mid-turn (shell redispatches
-    /// reuse the turn-start-verified config; the next
-    /// turn catches it).
-    ///
-    /// Returns true when the send may proceed.
-    pub(super) fn ai_freshness_gate(&mut self) -> bool {
-        let Some(installed) = self.ai.session.config().cloned() else {
+    /// Resolve the current configuration at the send boundary and
+    /// adopt it for this turn. Successful resolution proceeds even
+    /// when the configuration changed since the last turn; errors are
+    /// ordinary configuration errors and install no config.
+    pub(super) fn ai_resolve_before_send(&mut self) -> bool {
+        if self.state_path.is_none() {
+            if let Some(error) = self.ai.config_error.clone() {
+                self.ai_notice(format!("cannot send — {error}"));
+                return false;
+            }
+            return self.ai.session.config().is_some();
+        }
+        self.ai_reconcile_state_at_open();
+        if self.ai.state_unreliable.is_some() {
+            self.ai_apply_provider();
             return false;
-        };
-        // An installed blocked stand-in sends
-        // nothing by construction — the engine's own
-        // refusal stands, and there is no endpoint
-        // for staleness to endanger. (This also
-        // covers the state-unreliable posture, whose
-        // only installed config is the stand-in.)
-        // Under a NAMED profile the gate does not
-        // take this shortcut: the fresh resolution
-        // below decides — a profile repaired or
-        // recreated since the stand-in was installed
-        // recovers at this boundary, exactly as a
-        // daemon session does (E1).
-        // E3: the shortcut applies only while a
-        // binding STANDS for the current
-        // conversation. After a genuine reset the
-        // binding is released and the installed
-        // config belongs to the DISCARDED
-        // conversation — checking it first pre-empts
-        // the bind path below, so a stand-in carried
-        // across the reset (its profile_name is
-        // `default`, as blocked_config writes) would
-        // govern a conversation it was never
-        // installed for. Conversation identity is
-        // the binding, not the previous
-        // configuration's validity.
-        if self.ai.bound_profile.is_some()
-            && installed.selection_block.is_some()
-            && installed.profile_name == gev_ai::profile::DEFAULT_PROFILE
-        {
-            return true;
         }
-        // No state attached: there is no fresh slice
-        // to read (the reconcile's own boundary), and
-        // the held config is this process's only
-        // truth.
-        let Some(path) = self.state_path.clone() else {
-            return true;
-        };
-        let fresh_slice = match Self::read_ai_slice_checked(&path) {
-            Ok(fresh) => fresh,
-            Err(detail) => {
-                let reason =
-                    format!("the state file could not be re-read reliably ({detail})");
-                self.ai.state_unreliable = Some(reason.clone());
-                self.ai_notice(format!(
-                    "{reason} — this send was refused and nothing was sent: \
-                     sending is blocked until the state file can be read, \
-                     rather than sending under state that may be stale"
-                ));
-                // The stand-in is the only config
-                // until a successful reconcile.
-                self.ai_apply_provider();
+        let (selected, _, _) = self.ai_reresolve();
+        let base = match selected {
+            Ok(cfg) => cfg,
+            Err(reason) => {
+                self.ai_notice(format!("cannot send — {reason}"));
                 return false;
             }
         };
-        // The panel's resolution shape over the
-        // fresh inputs. Under a named profile the
-        // fresh resolution re-reads THE SESSION'S
-        // BOUND profile (C1.5: the installed config's
-        // profile identity governs — a changed
-        // assignment neither switches nor refuses
-        // this session) through the closed regime;
-        // under the default profile it is the legacy
-        // shape below: build through the one
-        // assembly, resolve the pick, then apply the
-        // selected provider's remembered override —
-        // exactly what `ai_reresolve` +
-        // `ai_apply_provider` would install.
-        let parsed = ai::load_providers();
-        // E2/N1: no profile is BOUND — the previous
-        // conversation was reset (or none has resolved
-        // yet) and this send, in the still-open panel,
-        // starts a new conversation. The installed
-        // config belongs to the dead conversation and
-        // does not govern: bind and resolve the
-        // CURRENT assignment from the fresh slice and
-        // adopt it wholesale (a new conversation has
-        // no predecessor to freshness-compare
-        // against). A named assignment that cannot
-        // load refuses; a blocked resolution installs
-        // its stand-in and the engine's refusal
-        // stands, as at open.
-        if self.ai.bound_profile.is_none() {
-            let name = gev_ai::profile::active_profile_name(
-                &fresh_slice,
-                gev_ai::profile::Frontend::Editor,
-                None,
-            )
-            .unwrap_or_else(|_| gev_ai::profile::DEFAULT_PROFILE.to_string());
-            if name != gev_ai::profile::DEFAULT_PROFILE {
-                let loaded = Self::profiles_dir()
-                    .ok_or_else(|| "no configuration location could be resolved".to_string())
-                    .and_then(|dir| {
-                        gev_ai::profile::load_profile(&dir, &name).map_err(|e| e.to_string())
-                    });
-                let profile = match loaded {
-                    Ok(profile) => profile,
-                    Err(reason) => {
-                        self.ai_notice(format!(
-                            "profile '{name}' could not be loaded ({reason}) — this send was refused and nothing was sent"
-                        ));
-                        return false;
-                    }
-                };
-                let cfg = match gev_ai::profile::resolve_profile_config(
-                    &parsed,
-                    &fresh_slice,
-                    &profile,
-                ) {
-                    Ok(cfg) => cfg,
-                    Err(reason) => {
-                        let block = ai::SelectionBlock {
-                            provider_name: profile.name.clone(),
-                            reason,
-                        };
-                        ai::blocked_config(
-                            &block,
-                            &profile.system_prompt_extra.clone().unwrap_or_default(),
-                            profile.context_policy.unwrap_or_default(),
-                        )
-                    }
-                };
-                self.ai.bound_profile = Some(name);
-                self.ai.profile = profile;
-                self.ai.system_extra = cfg.system_prompt_extra.clone();
-                self.ai.context_policy = cfg.context_policy;
-                self.ai.resolved_cfg = Some(cfg.clone());
-                let merged = parsed.merged_with_state(&fresh_slice);
-                self.ai.providers = merged.list.clone();
-                if let Some(idx) = self
-                    .ai
-                    .providers
-                    .iter()
-                    .position(|p| p.name == cfg.provider_name)
-                {
-                    self.ai.active_provider = idx;
-                }
-                self.ai.session.set_config(cfg);
-                return true;
-            }
-            // A default assignment: adopt the legacy
-            // resolution computed from the fresh
-            // slice (the same shape the legacy branch
-            // below uses), bind the built-in, and let
-            // the turn proceed — the dead
-            // conversation's installed config takes no
-            // part in the comparison.
-            self.ai.bound_profile = Some(gev_ai::profile::DEFAULT_PROFILE.to_string());
-            self.ai_load_profile();
-            let merged = parsed.merged_with_state(&fresh_slice);
-            let selected = merged.resolve(fresh_slice.provider.as_deref(), None);
-            let cfg = if let Some(block) = &selected.selection_block {
-                ai::blocked_config(block, &merged.system_prompt_extra, merged.context_policy)
-            } else if let Some(provider) = merged.provider_named(&selected.provider_name) {
-                let mut cfg = ai::config_for(
-                    provider,
-                    fresh_slice.model_for(&provider.name),
-                    &merged.system_prompt_extra,
-                    merged.context_policy,
-                );
-                cfg.capabilities.shell = true;
-                cfg
-            } else {
-                let mut cfg = selected.clone();
-                cfg.capabilities.shell = true;
-                cfg
-            };
-            self.ai.providers = merged.list.clone();
-            self.ai.system_extra = merged.system_prompt_extra.clone();
-            self.ai.context_policy = merged.context_policy;
-            if let Some(idx) = self
-                .ai
-                .providers
-                .iter()
-                .position(|p| p.name == cfg.provider_name)
-            {
-                self.ai.active_provider = idx;
-            }
-            self.ai.session.set_config(cfg);
-            return true;
-        }
-        if installed.profile_name != gev_ai::profile::DEFAULT_PROFILE {
-            // E1/B3 — the named regime's turn boundary:
-            // re-resolve the session's BOUND profile
-            // and ADOPT its fresh behavioral
-            // configuration for this turn (provider,
-            // model, prompt layer, policy — D5's
-            // contents-at-the-boundary rule, the same
-            // adoption the daemon performs per ask).
-            // The security freshness contract is
-            // preserved where it belongs: a fresh
-            // resolution that errors refuses; a fresh
-            // BLOCK refuses (the stand-in installs and
-            // the engine's refusal stands); and a
-            // definition-level change to the SAME
-            // provider's endpoint, auth or credential
-            // reference — shared infrastructure edited
-            // outside this panel, not profile contents
-            // — refuses exactly as the legacy gate
-            // does. The assignment is never consulted:
-            // the installed config's profile identity
-            // governs (C1.5).
-            let loaded = Self::profiles_dir()
-                .ok_or_else(|| "no configuration location could be resolved".to_string())
-                .and_then(|dir| {
-                    gev_ai::profile::load_profile(&dir, &installed.profile_name)
-                        .map_err(|e| e.to_string())
-                })
-                .and_then(|profile| {
-                    gev_ai::profile::resolve_profile_config(&parsed, &fresh_slice, &profile)
-                        .map(|cfg| (profile, cfg))
-                });
-            let (fresh_profile, fresh_cfg) = match loaded {
-                Ok(pair) => pair,
-                Err(reason) => {
-                    self.ai_notice(format!(
-                        "profile '{}' could not be re-read ({reason}) — this send was refused and nothing was sent",
-                        installed.profile_name
-                    ));
-                    return false;
-                }
-            };
-            if fresh_cfg.selection_block.is_some() {
-                // The fresh truth is a refusal: install
-                // the stand-in and let the engine's own
-                // refusal stand for this send.
-                self.ai.profile = fresh_profile;
-                self.ai.resolved_cfg = Some(fresh_cfg.clone());
-                self.ai.session.set_config(fresh_cfg);
-                return true;
-            }
-            let security_change = match ai::freshness_change(&installed, &fresh_cfg) {
-                None => None,
-                Some(change) => match change {
-                    ai::FreshnessChange::EndpointChanged
-                    | ai::FreshnessChange::AuthChanged
-                    | ai::FreshnessChange::CredentialChanged
-                        if fresh_cfg.provider_name == installed.provider_name =>
-                    {
-                        Some(change)
-                    }
-                    ai::FreshnessChange::CapabilitiesChanged => Some(change),
-                    _ => None,
-                },
-            };
-            if let Some(change) = security_change {
-                let what = match change {
-                    ai::FreshnessChange::EndpointChanged => format!(
-                        "the endpoint for \"{}\" changed from {} to {}",
-                        installed.provider_name, installed.base_url, fresh_cfg.base_url
-                    ),
-                    ai::FreshnessChange::AuthChanged => format!(
-                        "the authentication method for \"{}\" changed",
-                        installed.provider_name
-                    ),
-                    ai::FreshnessChange::CredentialChanged => format!(
-                        "the credential reference for \"{}\" changed",
-                        installed.provider_name
-                    ),
-                    ai::FreshnessChange::CapabilitiesChanged => format!(
-                        "the capabilities for profile \"{}\" changed from shell {} to shell {}",
-                        installed.profile_name,
-                        installed.capabilities.shell,
-                        fresh_cfg.capabilities.shell
-                    ),
-                    _ => unreachable!("only security changes reach this diagnostic"),
-                };
-                self.ai_notice(format!(
-                    "sending refused — nothing was sent: {what} outside this panel \
-                     since its configuration was resolved. The panel now shows the \
-                     current configuration; press Enter to send under it."
-                ));
-                self.ai_reconcile_state_at_open();
-                self.ai_reresolve();
-                return false;
-            }
-            // Adopt the fresh behavioral configuration
-            // for this turn.
-            self.ai.profile = fresh_profile.clone();
-            self.ai.system_extra = fresh_cfg.system_prompt_extra.clone();
-            self.ai.context_policy = fresh_cfg.context_policy;
-            self.ai.resolved_cfg = Some(fresh_cfg.clone());
-            let merged = parsed.merged_with_state(&fresh_slice);
-            self.ai.providers = merged.list.clone();
-            if let Some(idx) = self
-                .ai
-                .providers
-                .iter()
-                .position(|p| p.name == fresh_cfg.provider_name)
-            {
-                self.ai.active_provider = idx;
-            }
-            self.ai.session.set_config(fresh_cfg.clone());
-            // A pending session-only pick applies to
-            // exactly this turn, over the adopted
-            // resolution, and is then consumed. E2:
-            // a pick that has since become invalid —
-            // its provider blocked or undefined in the
-            // fresh state — REFUSES the turn and is
-            // named in the notice; it is never
-            // silently dropped while the turn sends
-            // under the profile's provider instead
-            // (that dispatched a question the user
-            // believed was going elsewhere).
+        if self.ai_named_profile() {
             if let Some((pname, pmodel)) = self.ai.pending_override.take() {
+                let parsed = ai::load_providers();
                 match gev_ai::profile::apply_profile_overrides(
                     &parsed,
-                    &fresh_slice,
-                    &fresh_profile,
-                    &fresh_cfg,
+                    &self.state_ai,
+                    &self.ai.profile,
+                    &base,
                     Some(&pname),
                     pmodel.as_deref(),
                 ) {
-                    Ok(cfg) if cfg.selection_block.is_none() => {
-                        self.ai.session.set_config(cfg);
-                    }
-                    Ok(cfg) => {
-                        let reason = cfg
-                            .selection_block
-                            .map(|b| b.reason)
-                            .unwrap_or_else(|| "it is no longer selectable".to_string());
-                        self.ai_notice(format!(
-                            "the session-only pick of {pname} for this ask is no longer \
-                             valid ({reason}) — this send was refused and nothing was \
-                             sent; the pick is dropped, and the profile's own \
-                             selection stands for the next ask"
-                        ));
-                        return false;
-                    }
+                    Ok(cfg) => self.ai.session.set_config(cfg),
                     Err(reason) => {
                         self.ai_notice(format!(
                             "the session-only pick of {pname} for this ask is no longer \
@@ -1115,80 +674,7 @@ impl Model {
                     }
                 }
             }
-            return true;
         }
-        let fresh_cfg = {
-            let merged = parsed.merged_with_state(&fresh_slice);
-            let selected = merged.resolve(fresh_slice.provider.as_deref(), None);
-            if let Some(block) = &selected.selection_block {
-                ai::blocked_config(block, &merged.system_prompt_extra, merged.context_policy)
-            } else if let Some(provider) = merged.provider_named(&selected.provider_name) {
-                let mut cfg = ai::config_for(
-                    provider,
-                    fresh_slice.model_for(&provider.name),
-                    &merged.system_prompt_extra,
-                    merged.context_policy,
-                );
-                cfg.capabilities.shell = true;
-                cfg
-            } else {
-                let mut cfg = selected.clone();
-                cfg.capabilities.shell = true;
-                cfg
-            }
-        };
-        let Some(change) = ai::freshness_change(&installed, &fresh_cfg) else {
-            return true;
-        };
-        let what = match change {
-            ai::FreshnessChange::ProfileChanged => format!(
-                "The active profile changed (now '{}'). Nothing was sent; ask again to use the new profile.",
-                fresh_cfg.profile_name
-            ),
-            ai::FreshnessChange::ProviderBlocked => format!(
-                "the selected provider \"{}\" was removed or is now blocked",
-                installed.provider_name
-            ),
-            ai::FreshnessChange::ProviderChanged => format!(
-                "the selected provider changed from \"{}\" to \"{}\"",
-                installed.provider_name, fresh_cfg.provider_name
-            ),
-            ai::FreshnessChange::EndpointChanged => format!(
-                "the endpoint for \"{}\" changed from {} to {}",
-                installed.provider_name, installed.base_url, fresh_cfg.base_url
-            ),
-            ai::FreshnessChange::AuthChanged => format!(
-                "the authentication method for \"{}\" changed",
-                installed.provider_name
-            ),
-            ai::FreshnessChange::CredentialChanged => format!(
-                "the credential reference for \"{}\" changed",
-                installed.provider_name
-            ),
-            ai::FreshnessChange::ModelChanged => format!(
-                "the model for \"{}\" changed from {} to {}",
-                installed.provider_name, installed.model, fresh_cfg.model
-            ),
-            ai::FreshnessChange::CapabilitiesChanged => format!(
-                "the capabilities for profile \"{}\" changed from shell {} to shell {}",
-                installed.profile_name,
-                installed.capabilities.shell,
-                fresh_cfg.capabilities.shell
-            ),
-        };
-        self.ai_notice(format!(
-            "sending refused — nothing was sent: {what} outside this panel \
-             since its configuration was resolved. The panel now shows the \
-             current configuration; press Enter to send under it."
-        ));
-        // Land the fresh truth for the next send:
-        // reconcile the held slice (A7f.2) and
-        // re-resolve over it. This turn stays
-        // refused — the fresh values are adopted for
-        // the next turn only, never silently for
-        // this one.
-        self.ai_reconcile_state_at_open();
-        self.ai_reresolve();
-        false
+        true
     }
 }

@@ -230,20 +230,13 @@ fn show_profile(
         let providers = AiProviders::load_from(ai_path);
         match profile::resolve_profile_config(&providers, &slice, &loaded) {
             Ok(cfg) => {
-                if let Some(block) = &cfg.selection_block {
-                    println!(
-                        "  effective: provider '{}' is blocked: {}",
-                        block.provider_name, block.reason
-                    );
-                } else {
-                    println!(
-                        "  effective: {} / {} (context policy {}, SHELL {})",
-                        cfg.provider_name,
-                        if cfg.model.is_empty() { "(no model)" } else { &cfg.model },
-                        cfg.context_policy.as_str(),
-                        if cfg.capabilities.shell { "enabled" } else { "disabled" }
-                    );
-                }
+                println!(
+                    "  effective: {} / {} (context policy {}, SHELL {})",
+                    cfg.provider_name,
+                    if cfg.model.is_empty() { "(no model)" } else { &cfg.model },
+                    cfg.context_policy.as_str(),
+                    if cfg.capabilities.shell { "enabled" } else { "disabled" }
+                );
             }
             Err(e) => println!("  effective: {e}"),
         }
@@ -355,13 +348,6 @@ fn capture_effective(
             return 1;
         }
     };
-    if let Some(block) = &cfg.selection_block {
-        prompt.note(&format!(
-            "gev: the effective configuration is the blocked provider '{}' ({}), which has no provider/model to capture. Repair or select another provider first.",
-            block.provider_name, block.reason
-        ));
-        return 1;
-    }
     let source_is_default = cfg.profile_name == DEFAULT_PROFILE;
     // C1.2 disclosure: under the default profile the
     // CLI never applies system_prompt_extra to its
@@ -452,13 +438,6 @@ fn capture_from_profile(
             return 1;
         }
     };
-    if let Some(block) = &cfg.selection_block {
-        prompt.note(&format!(
-            "gev: profile '{source_name}' resolves to the blocked provider '{}' ({}), which has no provider/model to capture. Repair or select another provider first.",
-            block.provider_name, block.reason
-        ));
-        return 1;
-    }
     let captured = Profile {
         name: name.to_string(),
         provider: Some(cfg.provider_name.clone()),

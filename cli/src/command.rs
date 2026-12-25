@@ -1,11 +1,11 @@
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use gev_ai::client::AiConfig;
 
 use crate::ask::{run_turn, Turn};
 use crate::clipboard::copy_command_to_clipboard;
-use crate::prepare::{env_get, prepare, verify_fresh_before_dispatch, Selection};
+use crate::prepare::{env_get, prepare, Selection};
 use crate::prompt::{Prompt, TerminalPrompt};
 use crate::setup::Store;
 use crate::shell::{
@@ -404,9 +404,6 @@ fn command_with_prompt(spec: &CommandSpec, prompt: &mut dyn Prompt) -> i32 {
         store,
         log_dir_cfg.as_deref(),
         spec.log,
-        &ai_path,
-        state_path.as_deref(),
-        &spec.selection,
         spec.dialect,
         spec.basis,
     ) {
@@ -460,13 +457,9 @@ pub(super) fn dispatch_command_after_prepare(
     store: Option<Store>,
     log_dir_cfg: Option<&str>,
     log: bool,
-    ai_path: &Path,
-    state_path: Option<&Path>,
-    sel: &Selection,
     dialect: ShellDialect,
     basis: ShellBasis,
 ) -> Result<String, i32> {
-    verify_fresh_before_dispatch(ai_path, state_path, cfg, sel, None)?;
     let announce = match basis {
         ShellBasis::Fallback => {
             format!("gev: generating command ({}, fallback)…", dialect.prompt_name())
@@ -486,6 +479,5 @@ pub(super) fn dispatch_command_after_prepare(
         &announce,
         &command_system_prompt(dialect, basis),
         gev_ai::context::HostPromptKind::CliCommand,
-        || verify_fresh_before_dispatch(ai_path, state_path, cfg, sel, None),
     )
 }

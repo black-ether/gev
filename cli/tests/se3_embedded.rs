@@ -76,7 +76,7 @@ fn child() {
         embedded::cases::interrupt_restoration();
         return;
     }
-    if matches!(case.as_str(), "composed" | "freshness" | "retry-freshness") {
+    if case == "composed" {
         std::process::exit(embedded::cases::shell_ask(&case));
     }
     if matches!(
@@ -115,24 +115,19 @@ fn interrupt_guard_restores_the_previous_handler() {
 }
 
 #[test]
-fn one_shot_composition_executes_and_checks_freshness_after_recording() {
+fn one_shot_composition_executes_and_records() {
     let root = gev_ai::temp::TestDir::new("c2-composition");
-    for (case, code) in [("composed", 0), ("freshness", 1), ("retry-freshness", 1)] {
-        let dir = root.join(case);
-        std::fs::create_dir(&dir).unwrap();
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "child", "--nocapture"])
-            .current_dir(&dir)
-            .env("GEV_B3_CASE", case)
-            .env("GEV_D3_FIXTURE", &dir)
-            .env("NO_PROXY", "127.0.0.1")
-            .stdin(Stdio::null())
-            .output().unwrap();
-        assert_eq!(output.status.code(), Some(code), "{case}: {}", String::from_utf8_lossy(&output.stderr));
-        if code == 1 {
-            assert!(String::from_utf8_lossy(&output.stderr).contains("fixture freshness check refused"));
-        }
-    }
+    let dir = root.join("composed");
+    std::fs::create_dir(&dir).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child", "--nocapture"])
+        .current_dir(&dir)
+        .env("GEV_B3_CASE", "composed")
+        .env("GEV_D3_FIXTURE", &dir)
+        .env("NO_PROXY", "127.0.0.1")
+        .stdin(Stdio::null())
+        .output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
 fn check(case: &str, failed: bool, code: i32, answer: bool) -> String {
