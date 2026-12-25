@@ -423,6 +423,13 @@ fn request_body_from_messages(
     body
 }
 
+/// Verified provider replay exclusions. Groq's gpt-oss stream carries a
+/// response-only `channel` field, and Groq rejects `channel` on an assistant
+/// message during replay (live fixture, 2026-12-25).
+fn replay_excluded(cfg: &AiConfig, field: &str) -> bool {
+    field == "channel" && cfg.host().eq_ignore_ascii_case("api.groq.com")
+}
+
 /// Request body for the structured native message boundary. With
 /// `shell` present it carries the one SHELL function declaration;
 /// with `None` it is the unchanged tool-free request shape.
@@ -449,6 +456,7 @@ pub fn build_native_request_body(
                     .as_ref()
                     .map(|replay| replay.extras.clone())
                     .unwrap_or_default();
+                assistant.retain(|key, _| !replay_excluded(cfg, key));
                 assistant.insert("role".to_string(), serde_json::json!("assistant"));
                 assistant.insert(
                     "content".to_string(),

@@ -1527,6 +1527,7 @@ fn production_wire_preserves_aliases_cumulative_details_and_provider_fields() {
     let payloads = [
         choice_event(json!({
             "reasoning": "alias only",
+            "channel": "analysis",
             "reasoning_details": [detail],
             "provider_specific_fields": {"thought_signature": "assistant signature"},
         }), None),
@@ -1557,9 +1558,38 @@ fn production_wire_preserves_aliases_cumulative_details_and_provider_fields() {
     assert_eq!(assistant["reasoning"], "alias only alias tail");
     assert_eq!(assistant["reasoning_content"], "different canonical carrier");
     assert_eq!(assistant["reasoning_details"], json!([detail, second]));
+    assert_eq!(assistant["channel"], "analysis");
     assert_eq!(assistant["provider_specific_fields"]["thought_signature"], "assistant signature");
     assert_eq!(assistant["tool_calls"][0]["extra_content"]["google"]["thought_signature"], "call signature");
     stub.finish();
+}
+
+#[test]
+fn groq_replay_drops_response_only_channel_and_keeps_other_provider_fields() {
+    let replay = ReasoningReplay {
+        reasoning: Some("plan".into()),
+        extras: [
+            ("channel".to_string(), json!("analysis")),
+            ("provider_specific_fields".to_string(), json!({"thought_signature": "keep"})),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let messages = [Message::assistant(Some(String::new()), Some(replay), Vec::new())];
+
+    let groq = cfg("https://api.groq.com/openai/v1");
+    let wire = build_native_request_body(&groq, &messages, Some(("bash", "/work")));
+    let assistant = &wire["messages"][0];
+    assert!(assistant.get("channel").is_none());
+    assert_eq!(assistant["reasoning"], "plan");
+    assert_eq!(assistant["provider_specific_fields"]["thought_signature"], "keep");
+
+    let other = cfg("https://api.example.test/v1");
+    let wire = build_native_request_body(&other, &messages, Some(("bash", "/work")));
+    let assistant = &wire["messages"][0];
+    assert_eq!(assistant["channel"], "analysis");
+    assert_eq!(assistant["provider_specific_fields"]["thought_signature"], "keep");
 }
 
 #[test]
