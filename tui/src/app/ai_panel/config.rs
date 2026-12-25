@@ -347,12 +347,13 @@ impl Model {
             return;
         };
         let provider = provider.clone();
-        let cfg = ai::config_for(
+        let mut cfg = ai::config_for(
             &provider,
             self.state_ai.model_for(&provider.name),
             &self.ai.system_extra,
             self.ai.context_policy,
         );
+        cfg.capabilities.shell = true;
         self.ai.session.set_config(cfg);
     }
 
@@ -928,14 +929,18 @@ impl Model {
             let cfg = if let Some(block) = &selected.selection_block {
                 ai::blocked_config(block, &merged.system_prompt_extra, merged.context_policy)
             } else if let Some(provider) = merged.provider_named(&selected.provider_name) {
-                ai::config_for(
+                let mut cfg = ai::config_for(
                     provider,
                     fresh_slice.model_for(&provider.name),
                     &merged.system_prompt_extra,
                     merged.context_policy,
-                )
+                );
+                cfg.capabilities.shell = true;
+                cfg
             } else {
-                selected.clone()
+                let mut cfg = selected.clone();
+                cfg.capabilities.shell = true;
+                cfg
             };
             self.ai.providers = merged.list.clone();
             self.ai.system_extra = merged.system_prompt_extra.clone();
@@ -1118,14 +1123,18 @@ impl Model {
             if let Some(block) = &selected.selection_block {
                 ai::blocked_config(block, &merged.system_prompt_extra, merged.context_policy)
             } else if let Some(provider) = merged.provider_named(&selected.provider_name) {
-                ai::config_for(
+                let mut cfg = ai::config_for(
                     provider,
                     fresh_slice.model_for(&provider.name),
                     &merged.system_prompt_extra,
                     merged.context_policy,
-                )
+                );
+                cfg.capabilities.shell = true;
+                cfg
             } else {
-                selected.clone()
+                let mut cfg = selected.clone();
+                cfg.capabilities.shell = true;
+                cfg
             }
         };
         let Some(change) = ai::freshness_change(&installed, &fresh_cfg) else {

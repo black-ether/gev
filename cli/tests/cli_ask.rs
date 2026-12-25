@@ -331,7 +331,10 @@ fn production_command_mode_with_a_shell_profile_remains_generation_only() {
         .stdin(std::process::Stdio::null()).output().unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(stdout(&output), format!("{generated}\n"));
-    assert_eq!(stub.bodies().len(), 1);
+    let requests = stub.bodies();
+    assert_eq!(requests.len(), 1);
+    let request: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+    assert!(request.get("tools").is_none(), "direct command routing stays tool-free");
     assert_eq!(stub.dropped(), 0);
     assert!(!home.root.join("work/execution-marker").exists());
     assert!(!home.home.join(".gev/sessions").exists());
@@ -339,21 +342,17 @@ fn production_command_mode_with_a_shell_profile_remains_generation_only() {
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[test]
-fn production_shell_off_and_ineligible_routes_stay_executor_free() {
-    for (enabled, proposal) in [(false, false), (false, true), (true, false), (true, true)] {
+fn production_shell_off_routes_stay_tool_free() {
+    for proposal in [false, true] {
         let replies = if proposal { vec![shell_proposal()] } else { vec![sse_reply(REPLY)] };
         let stub = shell_stub(replies);
         let home = shell_home(&stub);
-        if enabled {
-            std::fs::write(home.state(), "[[ai_providers]]\nname = \"skipped\"\napi_key_env = 42\n").unwrap();
-        }
-        let selection = if enabled { ["--profile", "shell"] } else { ["--provider", "C2 Fixture"] };
-        let output = shell_command(&home, &[selection[0], selection[1], "question"], &[])
+        let output = shell_command(&home, &["--provider", "C2 Fixture", "question"], &[])
             .stdin(std::process::Stdio::null()).output().unwrap();
         assert_eq!(output.status.code(), Some(i32::from(proposal)), "{}", stderr(&output));
         assert_eq!(stdout(&output), if proposal { String::new() } else { format!("{REPLY}\n") });
         let err = stderr(&output);
-        assert_eq!(err.contains("SHELL is enabled but execution is unavailable"), enabled, "{err}");
+        assert!(!err.contains("SHELL is enabled but execution is unavailable"), "{err}");
         assert_eq!(err.contains("unsolicited tool call"), proposal, "{err}");
         assert!(err.len() <= 4096);
         assert!(!home.root.join("work/execution-marker").exists());
@@ -364,6 +363,75 @@ fn production_shell_off_and_ineligible_routes_stay_executor_free() {
         assert!(request.get("tools").is_none());
         assert_eq!(stub.dropped(), 0);
     }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn production_agent_flag_overrides_a_profile_disabling_shell() {
+    let stub = shell_stub(vec![shell_proposal(), sse_reply(REPLY)]);
+    let home = shell_home(&stub);
+    let profiles = home.ai().parent().unwrap().join("profiles");
+    std::fs::write(
+        profiles.join("quiet.toml"),
+        "provider = \"C2 Fixture\"\n[capabilities]\nshell = false\n",
+    )
+    .unwrap();
+    let output = shell_command(&home, &["--profile", "quiet", "-a", "task"], &[])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert_eq!(
+        std::fs::read_to_string(home.root.join("work/execution-marker"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["ran"],
+    );
+    let requests = stub.bodies();
+    assert_eq!(requests.len(), 2);
+    let request: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+    assert_eq!(request["tools"][0]["function"]["name"], "shell");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn production_shell_resolution_failure_surfaces_as_a_tool_error() {
+    let stub = shell_stub(vec![shell_proposal(), sse_reply(REPLY)]);
+    let home = shell_home(&stub);
+    let mut command = shell_command(&home, &["--profile", "shell", "question"], &[]);
+    for name in [
+        "PATH",
+        "Path",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "LOCALAPPDATA",
+    ] {
+        command.env_remove(name);
+    }
+    let output = command
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert!(!home.root.join("work/execution-marker").exists());
+    let requests = stub.bodies();
+    assert_eq!(requests.len(), 2);
+    let first: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+    assert_eq!(
+        first["tools"][0]["function"]["name"], "shell",
+        "SHELL is advertised even when shell resolution cannot succeed"
+    );
+    assert!(
+        requests[1].contains("no supported shell could be resolved"),
+        "resolution failure is returned as a tool result: {}",
+        requests[1]
+    );
+    assert_eq!(stub.dropped(), 0);
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

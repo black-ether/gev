@@ -484,7 +484,7 @@ pub(crate) fn shell_ask(case: &str) -> i32 {
             message: if case == "retry-freshness" { "x".repeat(100_000) } else { "question".into() },
             target: &TargetInfo { kind: "document", ranges: vec![], breadcrumb: String::new() },
         },
-        Ok(scope()),
+        Some(scope()),
         diagnostics::Diagnostics::stderr(),
         |scope| {
             assert!(scope.is_some());

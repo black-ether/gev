@@ -759,10 +759,11 @@ fn se1_logger_absence_changes_nothing_about_result_delivery() {
 }
 
 #[test]
-fn enabled_without_executor_rejects_unsolicited_native_call() {
+fn enabled_without_executor_advertises_and_reports_tool_error() {
     let tmp = TempDir::new("noexec");
     let stub = start_stub(vec![
         reply_shell(&shell_json("echo hi", None, None)),
+        reply_one("done"),
     ]);
     let cfg = config(&tmp, &stub.base_url, true);
     let logger = make_logger(&tmp);
@@ -775,17 +776,26 @@ fn enabled_without_executor_rejects_unsolicited_native_call() {
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
     let outcomes = wait_turn_end(&mut session);
     assert!(outcomes.iter().any(|outcome| matches!(outcome,
-        Outcome::Notice(reason) if reason.contains("unsolicited tool call")
+        Outcome::ExecutionRefused { reason, .. } if reason.contains("no shell executor attached")
     )));
     assert!(!outcomes.iter().any(|outcome| matches!(outcome,
-        Outcome::ExecutionRefused { .. } | Outcome::ExecutionCompleted { .. }
+        Outcome::ExecutionCompleted { .. }
     )));
     assert!(session.live_dispatch().is_none());
     let requests = lock_unpoisoned(&stub.bodies);
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 2);
     let body: serde_json::Value = serde_json::from_slice(&requests[0]).unwrap();
-    assert!(body.get("tools").is_none());
-    assert!(events_of(&events(&logger), "execution_attempt").is_empty());
+    assert_eq!(body["tools"][0]["function"]["name"], "shell");
+    let follow: serde_json::Value = serde_json::from_slice(&requests[1]).unwrap();
+    let messages = follow["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|message| {
+        message["role"] == "tool"
+            && message["content"].as_str().is_some_and(|text| text.contains("no shell executor attached"))
+    }));
+    let evs = events(&logger);
+    let attempts = events_of(&evs, "execution_attempt");
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0]["disposition"], "refused");
 }
 
 // ---- 3. Strict grammar through the Session ----
@@ -4400,30 +4410,32 @@ fn unresolved_cleanup_refuses_same_turn_without_replacing_custody() {
 }
 
 #[test]
-fn missing_scope_refuses_without_worker() {
+fn missing_scope_defaults_cwd_and_resolves_shell_at_first_use() {
     let tmp = TempDir::new("scope");
     let stub = start_stub(vec![
         reply_shell(&shell_json("echo test", None, None)),
+        reply_one("done"),
     ]);
     let cfg = config(&tmp, &stub.base_url, true);
     let mock = Arc::new(MockExecutor::new());
+    mock.script_outcome(ExecOutcome::Exited(0));
+    let start = std::env::current_dir().unwrap();
     let mut session = Session::new();
     session.set_config(cfg.clone());
     session.attach_executor(mock.clone()).unwrap();
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
     let outcomes = wait_turn_end(&mut session);
     assert!(outcomes.iter().any(|outcome| matches!(outcome,
-        Outcome::Notice(reason) if reason.contains("unsolicited tool call")
-    )));
-    assert!(!outcomes.iter().any(|outcome| matches!(outcome,
-        Outcome::ExecutionRefused { .. } | Outcome::ExecutionCompleted { .. }
-    )));
-    assert!(session.live_dispatch().is_none());
+        Outcome::ExecutionCompleted { .. }
+    )), "{outcomes:?}");
     let requests = lock_unpoisoned(&stub.bodies);
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 2);
     let body: serde_json::Value = serde_json::from_slice(&requests[0]).unwrap();
-    assert!(body.get("tools").is_none());
-    assert_eq!(mock.calls(), 0);
+    assert_eq!(body["tools"][0]["function"]["name"], "shell");
+    let calls = mock.requests();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].cwd, start);
+    assert!(calls[0].shell.executable.is_absolute());
 }
 
 #[test]

@@ -2,13 +2,13 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use gev_ai::client::{AiConfig, AiProviders};
-use gev_ai::gevcard::{installed_store_with_backend, StorageBackend};
+use gev_ai::gevcard::installed_store_with_backend;
 use gev_ai::session::Refusal;
 
 use crate::ask::{deliver_plain, run_turn, Turn, CLI_SYSTEM_PROMPT};
 use crate::diagnostics::Diagnostics;
 use crate::embedded::{run_one_shot, ShellAsk};
-use crate::prompt::{Prompt, SecretSetup};
+use crate::prompt::Prompt;
 use crate::recording::Setting;
 use crate::setup::{
     ensure_model, first_run, key_resolution_text, prompt_for_key, Store,
@@ -224,8 +224,6 @@ pub(super) struct PreparedAsk {
     pub(super) config: AiConfig,
     pub(super) store: Option<Store>,
     pub(super) log_dir: Option<String>,
-    secret_setup: SecretSetup,
-    keyring_touched: bool,
 }
 
 /// Embedded preparation: the invoking process resolves the
@@ -304,11 +302,6 @@ pub(super) fn prepare_for_backend(
             return Err(1);
         }
     };
-    let uses_keyring = |installed: &Option<(StorageBackend, Store)>| {
-        installed.as_ref().is_some_and(|(backend, _)| *backend == StorageBackend::Keyring)
-    };
-    let mut keyring_touched = uses_keyring(&installed);
-
     // The provider-driven key gate: only a genuinely
     // ABSENT stored credential prompts (the A6g
     // rule). Every other resolution class reports
@@ -359,7 +352,6 @@ pub(super) fn prepare_for_backend(
                     return Err(1);
                 }
             };
-            keyring_touched |= uses_keyring(&installed);
             let again = gev_ai::client::resolve_key_live(
                 &cfg, installed.as_ref().map(|(_, store)| &**store),
             );
@@ -402,8 +394,6 @@ pub(super) fn prepare_for_backend(
         config: cfg,
         store,
         log_dir: log_dir_cfg,
-        secret_setup: prompt.secret_setup(),
-        keyring_touched,
     })
 }
 
@@ -636,8 +626,7 @@ pub(super) fn dispatch_after_prepare(
                 log, ai_path, state_path, sel,
             ));
         }
-        Ok(ShellPreparation::Ineligible(reason)) => Err(reason),
-        Ok(ShellPreparation::Ready(scope)) => Ok(scope),
+        Ok(ShellPreparation::Enabled(scope)) => scope,
         Err(error) => {
             Diagnostics::finish_note(Diagnostics::stderr(), format!("gev: {}\n", error.safe));
             return 1;

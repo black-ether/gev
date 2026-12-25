@@ -439,7 +439,7 @@ fn ai_disconnect_resets_entry_indices_for_the_next_send() {
 }
 
 #[test]
-fn editor_shell_capability_without_executor_stays_tool_free() {
+fn editor_shell_capability_without_executor_advertises_shell() {
     let (url, bodies) = ai_stub_recording(vec![ai_sse(&["Plain editor answer."])]);
     let mut m = two_root_model();
     open_ai(&mut m, &url);
@@ -454,7 +454,10 @@ fn editor_shell_capability_without_executor_stays_tool_free() {
     let bodies = lock_unpoisoned(&bodies);
     assert_eq!(bodies.len(), 1);
     let body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
-    assert!(body.get("tools").is_none(), "editor advertises no shell tool");
+    assert_eq!(
+        body["tools"][0]["function"]["name"], "shell",
+        "editor advertises SHELL when the capability is enabled"
+    );
 }
 
 #[test]
@@ -473,7 +476,7 @@ fn editor_tool_free_turn_rejects_an_unsolicited_native_call() {
     let mut m = two_root_model();
     open_ai(&mut m, &url);
     let mut cfg = ai_test_config(&url);
-    cfg.capabilities.shell = true;
+    cfg.capabilities.shell = false;
     m.ai.session.set_config(cfg);
     m.ai.input = "What does a do?".to_string();
     m.ai.input_cursor = m.ai.input.chars().count();

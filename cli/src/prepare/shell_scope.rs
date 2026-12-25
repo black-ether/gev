@@ -5,12 +5,10 @@ use std::path::{Path, PathBuf};
 use gev_ai::exec::{ExecScope, DETERMINISTIC_ENV_ADDITIONS};
 
 use super::{fresh_dispatch_snapshot, FreshnessError, PreparedAsk, Selection};
-use crate::prompt::SecretSetup;
 
 pub(crate) enum ShellPreparation {
     Disabled,
-    Ineligible(&'static str),
-    Ready(ExecScope),
+    Enabled(Option<ExecScope>),
 }
 
 pub(crate) fn prepare(
@@ -22,34 +20,20 @@ pub(crate) fn prepare(
     if !prepared.config.capabilities.shell {
         return Ok(ShellPreparation::Disabled);
     }
-    let names = fresh_dispatch_snapshot(ai_path, state_path, &prepared.config, selection, true)?;
-    if let Err(reason) = launch_eligibility(prepared.secret_setup, prepared.keyring_touched) {
-        return Ok(ShellPreparation::Ineligible(reason));
-    }
-    let scope = names.and_then(|names| {
-        let cwd = std::env::current_dir().map_err(|_| "the invocation directory is unavailable")?;
+    let names = match fresh_dispatch_snapshot(ai_path, state_path, &prepared.config, selection, true)? {
+        Ok(names) => names,
+        Err(reason) => {
+            return Err(FreshnessError {
+                detail: format!("{reason}; nothing was sent."),
+                safe: "provider definitions could not be checked. Nothing was sent.",
+            })
+        }
+    };
+    let scope = std::env::current_dir().ok().and_then(|cwd| {
         let source = std::env::vars_os().collect();
-        pin(cwd, source, names, &prepared.config.api_key_env)
+        pin(cwd, source, names, &prepared.config.api_key_env).ok()
     });
-    Ok(match scope {
-        Ok(scope) => ShellPreparation::Ready(scope),
-        Err(reason) => ShellPreparation::Ineligible(reason),
-    })
-}
-
-pub(crate) fn launch_eligibility(secret: SecretSetup, keyring_touched: bool) -> Result<(), &'static str> {
-    if !cfg!(any(windows, target_os = "linux", target_os = "macos")) {
-        return Err("this platform has no embedded shell executor");
-    }
-    match secret {
-        SecretSetup::Unused => {}
-        SecretSetup::ReaderRetained => return Err("the setup terminal reader could not be released"),
-        SecretSetup::RestorationUncertain => return Err("setup terminal restoration could not be verified"),
-    }
-    if cfg!(target_os = "linux") && keyring_touched {
-        return Err("the Linux Secret Service launch and descriptor path is not isolated");
-    }
-    Ok(())
+    Ok(ShellPreparation::Enabled(scope))
 }
 
 // Windows hidden pseudo entries (`=C:`, Cygwin/MSYS `=::`, …) are not

@@ -50,9 +50,9 @@ pub(crate) struct ShellAsk<'a> {
 
 pub(crate) fn run_one_shot(
     ask: ShellAsk<'_>,
-    scope: Result<ExecScope, &'static str>,
+    scope: Option<ExecScope>,
     sink: Option<diagnostics::Diagnostics>,
-    mut fresh: impl FnMut(Option<&ExecScope>) -> Result<(), &'static str>,
+    fresh: impl FnMut(Option<&ExecScope>) -> Result<(), &'static str>,
     output: impl Write,
 ) -> i32 {
     let announce = format!(
@@ -68,51 +68,46 @@ pub(crate) fn run_one_shot(
     let guard = interrupt::Interrupt::install();
     let unset = AtomicBool::new(false);
     let interrupt = guard.as_ref().map_or(&unset, |guard| guard.latch());
-    let scope = scope.and_then(|scope| guard.as_ref().map(|_| scope).map_err(|reason| *reason));
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    let reason = match scope {
-        Ok(scope) => {
-            match EmbeddedOwner::run_one(ask, scope, interrupt, sink, fresh) {
-                Ok(completion) => return completion.deliver(output, interrupt),
-                Err((sink, reason)) => {
-                    diagnostics::Diagnostics::finish_note(sink, reason);
-                    return if interrupt.load(Ordering::SeqCst) { 130 } else { 1 };
-                }
+    {
+        match EmbeddedOwner::run_one(ask, scope, interrupt, sink, fresh) {
+            Ok(completion) => return completion.deliver(output, interrupt),
+            Err((sink, reason)) => {
+                diagnostics::Diagnostics::finish_note(sink, reason);
+                return if interrupt.load(Ordering::SeqCst) { 130 } else { 1 };
             }
         }
-        Err(reason) => reason,
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    let reason = scope.err().unwrap_or("this platform has no embedded shell executor");
-    if let Some(sink) = &sink {
-        sink.submit(&format!("gev: SHELL is enabled but execution is unavailable: {reason}\n"));
     }
-    let mut driver = Driver::new_embedded(
-        ask.config, ask.store, ask.prompt, gev_ai::context::HostPromptKind::Cli, ask.logging,
-    );
-    let mut turn = Turn::default();
-    let Turn { captured, failed, interrupted } = &mut turn;
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        driver.drive_shell(
-            ask.question,
-            ask.message,
-            ask.target,
-            sink.as_ref(),
-            |_| check_fresh(&mut fresh, None, sink.as_ref()),
-            || interrupt.load(Ordering::SeqCst),
-            |event| {
-                note_status(&event, failed, interrupted);
-                note_event(sink.as_ref(), &event)
-            },
-            |_| {},
-            |batch, session| captured.apply(batch, session, sink.as_ref()),
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = scope;
+        let mut driver = Driver::new_embedded(
+            ask.config, ask.store, ask.prompt, gev_ai::context::HostPromptKind::Cli, ask.logging,
         );
-    }));
-    let retired = catch_unwind(AssertUnwindSafe(|| driver.cancel()));
-    turn.failed |= result.is_err() || retired.is_err();
-    driver.finish_recording(sink, None, diagnostics::FlushWindow(Instant::now()));
-    deliver(turn.captured.answer.committed(), turn.failed, true, turn.interrupted, interrupt, output)
+        let mut turn = Turn::default();
+        let Turn { captured, failed, interrupted } = &mut turn;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            driver.drive_shell(
+                ask.question,
+                ask.message,
+                ask.target,
+                sink.as_ref(),
+                |_| check_fresh(&mut fresh, None, sink.as_ref()),
+                || interrupt.load(Ordering::SeqCst),
+                |event| {
+                    note_status(&event, failed, interrupted);
+                    note_event(sink.as_ref(), &event)
+                },
+                |_| {},
+                |batch, session| captured.apply(batch, session, sink.as_ref()),
+            );
+        }));
+        let retired = catch_unwind(AssertUnwindSafe(|| driver.cancel()));
+        turn.failed |= result.is_err() || retired.is_err();
+        driver.finish_recording(sink, None, diagnostics::FlushWindow(Instant::now()));
+        deliver(turn.captured.answer.committed(), turn.failed, true, turn.interrupted, interrupt, output)
+    }
 }
 
 fn check_fresh(
@@ -249,7 +244,7 @@ impl EmbeddedOwner {
 
     fn run_one(
         ask: ShellAsk<'_>,
-        scope: ExecScope,
+        scope: Option<ExecScope>,
         interrupt: &AtomicBool,
         sink: Option<diagnostics::Diagnostics>,
         mut fresh: impl FnMut(Option<&ExecScope>) -> Result<(), &'static str>,
@@ -261,11 +256,13 @@ impl EmbeddedOwner {
         };
         owner.report = true;
         Ok(owner.run_bound(interrupt, sink, |owner| {
-            owner.driver.attach_exec_scope(scope.clone())
-                .map_err(|_| "embedded shell scope attachment refused")?;
+            if let Some(scope) = &scope {
+                owner.driver.attach_exec_scope(scope.clone())
+                    .map_err(|_| "embedded shell scope attachment refused")?;
+            }
             owner.drive(
                 owner.generation, ask.question, ask.message, ask.target, interrupt,
-                |sink| check_fresh(&mut fresh, Some(&scope), sink), note_event, |_| {},
+                |sink| check_fresh(&mut fresh, scope.as_ref(), sink), note_event, |_| {},
             )
         }))
     }

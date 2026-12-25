@@ -2463,9 +2463,9 @@ fn se1_f_profile_home(tag: &str, stub: &FlowStub, profile_text: &str) -> (FlowHo
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn c1_scope(home: &FlowHome, prepared: &PreparedAsk, selection: &Selection) -> gev_ai::exec::ExecScope {
     match shell_scope::prepare(prepared, &home.ai(), Some(&home.state()), selection).unwrap() {
-        shell_scope::ShellPreparation::Ready(scope) => scope,
+        shell_scope::ShellPreparation::Enabled(Some(scope)) => scope,
         shell_scope::ShellPreparation::Disabled => panic!("fixture did not enable SHELL"),
-        shell_scope::ShellPreparation::Ineligible(reason) => panic!("{reason}"),
+        shell_scope::ShellPreparation::Enabled(None) => panic!("fixture could not pin a scope"),
     }
 }
 
@@ -2549,7 +2549,7 @@ fn se3_c1_checked_exclusions_include_skipped_and_shadowed_definitions() {
     assert!(verify(Some(&scope)).is_err());
     assert!(matches!(
         shell_scope::prepare(&prepared, &home.ai(), Some(&home.state()), &selection),
-        Ok(shell_scope::ShellPreparation::Ineligible("state provider definitions could not be checked"))
+        Err(error) if error.safe.contains("provider definitions could not be checked")
     ));
     // Make the selected definition resolve identically from state even when
     // the checked provider parse fails. The ordinary gate can still pass.
@@ -2563,7 +2563,7 @@ fn se3_c1_checked_exclusions_include_skipped_and_shadowed_definitions() {
     assert!(verify(Some(&scope)).is_err());
     assert!(matches!(
         shell_scope::prepare(&prepared, &home.ai(), Some(&home.state()), &selection),
-        Ok(shell_scope::ShellPreparation::Ineligible("provider definitions could not be checked"))
+        Err(error) if error.safe.contains("provider definitions could not be checked")
     ));
     assert!(stub.heads().is_empty());
 }
@@ -2824,22 +2824,9 @@ fn se3_c1_windows_rejects_malformed_ordinary_environment_entries() {
     }
 }
 
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-#[test]
-fn se3_c1_launch_audit_gates_setup_and_linux_keyring() {
-    for secret in [SecretSetup::ReaderRetained, SecretSetup::RestorationUncertain] {
-        assert!(shell_scope::launch_eligibility(secret, false).is_err());
-    }
-    assert!(shell_scope::launch_eligibility(SecretSetup::Unused, false).is_ok());
-    assert_eq!(
-        shell_scope::launch_eligibility(SecretSetup::Unused, true).is_ok(),
-        !cfg!(target_os = "linux")
-    );
-}
-
 #[cfg(target_os = "linux")]
 #[test]
-fn se3_c1_secret_service_launch_does_not_grant_scope() {
+fn se3_c1_secret_service_does_not_gate_shell() {
     const FIXTURE: &str = "GEV_C1_SECRET_SERVICE_MARKER";
     if let Some(marker) = std::env::var_os(FIXTURE) {
         let stub = start_flow_stub(true);
@@ -2855,7 +2842,7 @@ fn se3_c1_secret_service_launch_does_not_grant_scope() {
         assert!(prepared.store.is_some());
         assert!(matches!(
             shell_scope::prepare(&prepared, &home.ai(), Some(&home.state()), &Selection::NONE),
-            Ok(shell_scope::ShellPreparation::Ineligible("the Linux Secret Service launch and descriptor path is not isolated"))
+            Ok(shell_scope::ShellPreparation::Enabled(Some(_)))
         ));
         let answer = dispatch_plain_after_prepare(
             &Turn::bare("question"), &prepared.config, prepared.store, Some(""), false,
@@ -2908,7 +2895,6 @@ fn se3_c1_terminal_restoration_fixture() {
     assert!(secret.as_deref() == expected, "unexpected secret entry outcome");
     assert_eq!(mode(), before);
     assert_eq!(prompt.secret_setup(), SecretSetup::ReaderRetained);
-    assert!(shell_scope::launch_eligibility(prompt.secret_setup(), false).is_err());
 }
 
 #[test]

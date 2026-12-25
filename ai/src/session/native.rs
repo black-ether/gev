@@ -87,12 +87,14 @@ impl Session {
                 if calls.iter().any(|call| call.decoded_arguments.is_err()))
         });
         let shell = if advertised {
-            self.exec_scope.as_ref().map(|scope| {
-                (
-                    scope.shell.dialect.as_str(),
-                    self.secrets.redact(&scope.base_cwd.to_string_lossy()).0,
-                )
-            })
+            let scope = self.exec_scope.as_ref();
+            let dialect = scope
+                .map(|scope| scope.shell.dialect.as_str())
+                .unwrap_or(if cfg!(windows) { "powershell7" } else { "bash" });
+            let cwd = scope
+                .map(|scope| scope.base_cwd.clone())
+                .unwrap_or_else(|| self.start_cwd.clone());
+            Some((dialect.to_string(), self.secrets.redact(&cwd.to_string_lossy()).0))
         } else {
             if messages.iter().any(|message| match message {
                 Message::Assistant { calls, .. } => !calls.is_empty(),
@@ -108,7 +110,7 @@ impl Session {
             &messages,
             shell
                 .as_ref()
-                .map(|(dialect, cwd)| (*dialect, cwd.as_ref())),
+                .map(|(dialect, cwd)| (dialect.as_str(), cwd.as_str())),
         );
         let body = serde_json::to_vec(&typed).expect("request is representable as JSON");
         if body.len() > MAX_REQUEST_BYTES {
@@ -296,15 +298,16 @@ impl Session {
     }
 
     fn prepare_native_execution(
-        &self,
+        &mut self,
         execution_id: ExecutionId,
         args: ShellToolArguments,
     ) -> Result<(PreparedExecRequest, Arc<dyn ShellExecutor>), String> {
         let executor = self.executor.clone().ok_or("no shell executor attached")?;
-        let scope = self
-            .exec_scope
-            .as_ref()
-            .ok_or("no execution scope configured")?;
+        if self.exec_scope.is_none() {
+            let scope = self.resolve_default_scope()?;
+            self.exec_scope = Some(scope);
+        }
+        let scope = self.exec_scope.as_ref().expect("scope resolved above");
         let raw_cwd = Path::new(args.cwd.as_deref().unwrap_or_default());
         if matches!(raw_cwd.components().next(), Some(Component::Prefix(_)))
             && !raw_cwd.is_absolute()
@@ -349,6 +352,47 @@ impl Session {
             },
             executor,
         ))
+    }
+
+    fn resolve_default_scope(&self) -> Result<ExecScope, String> {
+        let cwd = self.start_cwd.clone();
+        if !cwd.is_absolute() || !cwd.is_dir() {
+            return Err("the invocation directory is unavailable".into());
+        }
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut source: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        #[cfg(windows)]
+        source.retain(|(name, _)| !is_windows_pseudo_name(name));
+        let names: Vec<OsString> = self
+            .turn_config
+            .as_ref()
+            .map(|cfg| cfg.api_key_env.trim())
+            .filter(|name| !name.is_empty())
+            .map(OsString::from)
+            .into_iter()
+            .collect();
+        #[cfg(any(windows, unix))]
+        let discovered = {
+            #[cfg(unix)]
+            use crate::exec::unix_shell::{prepare_shell_and_env, ShellSelection};
+            #[cfg(windows)]
+            use crate::exec::windows_shell::{prepare_shell_and_env, ShellSelection};
+            prepare_shell_and_env(
+                ShellSelection::Auto,
+                &source,
+                &names,
+                crate::exec::DETERMINISTIC_ENV_ADDITIONS,
+            )
+            .map_err(|_| "no supported shell could be resolved".to_string())?
+        };
+        #[cfg(not(any(windows, unix)))]
+        return Err("this platform has no shell executor".into());
+        #[cfg(any(windows, unix))]
+        {
+            let mut scope = ExecScope::new(cwd, discovered.shell, source);
+            scope.credential_vars = names;
+            Ok(scope)
+        }
     }
 
     pub(super) fn settle_live_slot(
@@ -544,6 +588,12 @@ impl Session {
         outcomes.push(Outcome::Notice(self.error_notice(reason)));
         PollEnd::Finished
     }
+}
+
+#[cfg(windows)]
+fn is_windows_pseudo_name(name: &std::ffi::OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    name.encode_wide().next() == Some(b'=' as u16)
 }
 
 fn bounded_result(text: String, secrets: &SecretSet, limits: OutputLimits) -> String {

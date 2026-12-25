@@ -6,7 +6,7 @@ mod native;
 use native::{PendingBatch, ReplayRoute};
 mod observation;
 pub use observation::*;
-#[cfg(test)]
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -681,10 +681,12 @@ pub struct Session {
     /// refuses explicitly, never falls back.
     executor: Option<Arc<dyn ShellExecutor>>,
     /// Host-supplied execution scope: base cwd, pinned
-    /// shell resolution and environment source. Session
-    /// never resolves a shell or reads the process
-    /// environment itself.
+    /// shell resolution and environment source. Optional: when
+    /// absent, Session defaults cwd to its start directory and
+    /// resolves the shell at first use.
     exec_scope: Option<ExecScope>,
+    /// Process invocation directory captured when the Session starts.
+    start_cwd: PathBuf,
     /// Optional host sink for execution progress
     /// (snapshots only; default drops them).
     exec_sink: Arc<dyn ExecutionSink>,
@@ -804,6 +806,7 @@ impl Session {
             log_turn_error: false,
             executor: None,
             exec_scope: None,
+            start_cwd: std::env::current_dir().unwrap_or_default(),
             exec_sink: Arc::new(NullSink),
             spool: exec::spool::SpoolManager::new(),
             secrets: SecretSet::new(),
@@ -1312,10 +1315,6 @@ impl Session {
 
     fn shell_available(&self, cfg: &AiConfig) -> bool {
         cfg.capabilities.shell
-            && self.executor.is_some()
-            && self.exec_scope.as_ref().is_some_and(|scope| {
-                scope.base_cwd.is_absolute() && scope.shell.executable.is_absolute()
-            })
             && !matches!(
                 self.system_prompt,
                 Some((_, crate::context::HostPromptKind::CliCommand))
@@ -1616,7 +1615,7 @@ impl Session {
                 response: Some((&self.cur_answer, &self.cur_reasoning, true)),
             });
         }
-        let answer_had_text = in_flight && !self.shell_advertised && !self.cur_answer.is_empty();
+        let answer_had_text = in_flight && self.pending_batch.is_none() && !self.cur_answer.is_empty();
         self.close_turn_cancelled();
         if answer_had_text {
             let text = std::mem::take(&mut self.cur_answer);

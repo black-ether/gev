@@ -3657,9 +3657,9 @@ fn daemon_refuses_a_version_3_request_frame_cleanly() {
 }
 
 #[test]
-fn daemon_shell_profile_remains_tool_free() {
+fn daemon_shell_profile_advertises_shell() {
     let stub = start_scripted_stub(&[REPLY]);
-    let home = daemon_fixture("daemon-tool-free", &stub, "auth = \"none\"");
+    let home = daemon_fixture("daemon-advertises-shell", &stub, "auth = \"none\"");
     write_profile(
         &home,
         "shell",
@@ -3672,7 +3672,7 @@ fn daemon_shell_profile_remains_tool_free() {
     let bodies = stub.bodies();
     assert_eq!(bodies.len(), 1);
     let body: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
-    assert!(body.get("tools").is_none(), "daemon advertises no shell tool: {body}");
+    assert_eq!(body["tools"][0]["function"]["name"], "shell", "daemon advertises SHELL: {body}");
     assert_eq!(stub.dropped(), 0);
 }
 

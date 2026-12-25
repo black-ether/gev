@@ -6,6 +6,25 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 #[test]
+fn editor_default_profile_advertises_shell() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let (url, bodies) = ai_stub_recording(vec![ai_sse(&["Editor answer."])]);
+    let (_home, mut m) = a6g_ops_home("editor-default-shell", &a8d_toml(&url));
+    let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
+    assert_eq!(
+        m.ai.session.config().map(|c| c.capabilities.shell),
+        Some(true),
+        "editor default profile starts with shell enabled"
+    );
+    a8d_send(&mut m);
+    ai_wait_idle(&mut m);
+    let bodies = lock_unpoisoned(&bodies);
+    assert_eq!(bodies.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+    assert_eq!(body["tools"][0]["function"]["name"], "shell");
+}
+
+#[test]
 fn a6d_fix_rejected_config_selector_blocks_the_send() {
     // Scenario B, flipped. The ai.toml `provider =`
     // selector names "Broken"; Broken's entry is
@@ -933,10 +952,14 @@ fn a6a_engine_config(
 ) -> ai::AiConfig {
     let merged = parsed.merged_with_state(state);
     let pick = merged.resolve(state.provider.as_deref(), None);
-    merged.resolve(
+    let mut cfg = merged.resolve(
         state.provider.as_deref(),
         state.model_for(&pick.provider_name),
-    )
+    );
+    // Editor sessions default to shell enabled under the built-in
+    // default profile; the engine's legacy resolve keeps its own default.
+    cfg.capabilities.shell = true;
+    cfg
 }
 
 /// Group 2 driver: open the panel on a fixture and

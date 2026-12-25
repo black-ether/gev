@@ -199,8 +199,7 @@ SHELL EXECUTION
     Use -a/--agent on an ordinary embedded ask to enable autonomous SHELL execution for that
     invocation without editing a profile; it inherits the effective provider, model, credentials
     and other configuration. SHELL remains off by default; profiles may also opt in.
-    -a cannot be combined with -c, --backend daemon, --session or --detach. Ineligible invocations
-    report why execution is unavailable.
+    -a cannot be combined with -c, --backend daemon, --session or --detach.
 
 EXIT CODES: 0 success · 1 failure · 2 usage error · 3 unconfirmed shell shutdown · 130 interrupted
 ";

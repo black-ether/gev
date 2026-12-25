@@ -592,7 +592,11 @@ impl Model {
                 // config from parts; the profile's
                 // capabilities ride along, as its
                 // name does — never a frontend switch.
-                cfg.capabilities = self.ai.profile.capabilities;
+                cfg.capabilities = if self.ai_named_profile() {
+                    self.ai.profile.capabilities
+                } else {
+                    ai::Capabilities { shell: true }
+                };
                 self.ai.session.set_config(cfg);
             }
             // The pick stands for the NEXT turn only:

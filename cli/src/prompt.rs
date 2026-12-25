@@ -52,6 +52,7 @@ pub(super) trait Prompt {
     /// `None` on cancel/end. The value is never
     /// echoed, logged or placed in argv.
     fn secret(&mut self, label: &str) -> Option<String>;
+    #[allow(dead_code)]
     fn secret_setup(&self) -> SecretSetup {
         SecretSetup::Unused
     }
