@@ -52,18 +52,17 @@ pub(crate) fn launch_eligibility(secret: SecretSetup, keyring_touched: bool) -> 
     Ok(())
 }
 
+// Windows hidden pseudo entries (`=C:`, Cygwin/MSYS `=::`, …) are not
+// ordinary environment variables; drop the whole class before the prepared
+// environment contract validates ordinary names.
 #[cfg(windows)]
-fn is_drive_pseudo_name(name: &OsStr) -> bool {
+fn is_pseudo_name(name: &OsStr) -> bool {
     use std::os::windows::ffi::OsStrExt;
-    let mut units = name.encode_wide();
-    matches!(
-        (units.next(), units.next(), units.next(), units.next()),
-        (Some(0x3d), Some(0x41..=0x5a | 0x61..=0x7a), Some(0x3a), None)
-    )
+    name.encode_wide().next() == Some(b'=' as u16)
 }
 
 #[cfg(not(windows))]
-fn is_drive_pseudo_name(_: &OsStr) -> bool {
+fn is_pseudo_name(_: &OsStr) -> bool {
     false
 }
 
@@ -82,7 +81,7 @@ pub(crate) fn pin(
     if !cwd.is_absolute() || !cwd.is_dir() {
         return Err("the invocation directory is unavailable");
     }
-    source.retain(|(name, _)| !is_drive_pseudo_name(name));
+    source.retain(|(name, _)| !is_pseudo_name(name));
     #[cfg(windows)]
     validate_prepared_env(&source).map_err(|_| "the inherited shell environment is invalid")?;
 

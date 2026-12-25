@@ -2758,6 +2758,9 @@ fn se3_c1_pins_invocation_directory_and_filters_discovery_environment() {
     source.extend([
         (OsString::from("=C:"), OsString::from("C:\\before")),
         (OsString::from("=z:"), OsString::from("Z:\\before")),
+        (OsString::from("=::"), OsString::from("::\\")),
+        (OsString::from("=1:"), OsString::from("1:\\")),
+        (OsString::from("=C:extra"), OsString::from("extra")),
         (OsString::from("c1_é_key"), OsString::from("host")),
     ]);
     let mut names = vec![OsString::from("GIT_PAGER"), OsString::from("C1_OTHER_KEY")];
@@ -2767,7 +2770,7 @@ fn se3_c1_pins_invocation_directory_and_filters_discovery_environment() {
     let scope = shell_scope::pin(cwd.clone(), source.clone(), names.clone(), "GIT_PAGER").unwrap();
     assert_eq!(scope.base_cwd, cwd);
     assert_eq!(scope.shell.executable, executable);
-    assert!(scope.env.iter().all(|(key, _)| key != "=C:" && key != "=z:"));
+    assert!(scope.env.iter().all(|(key, _)| !key.to_string_lossy().starts_with('=')));
     let child = scope.child_environment(Some("GIT_PAGER"));
     let get = |name| child.iter().find(|(k, _)| env_names_equal(k, OsStr::new(name))).map(|(_, v)| v);
     for name in ["VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONHOME", "TOOL_VAR"] {
@@ -2809,9 +2812,6 @@ fn se3_c1_windows_rejects_malformed_ordinary_environment_entries() {
 
     let cwd = std::env::current_dir().unwrap();
     for source in [
-        vec![("=::".into(), "kept".into())],
-        vec![("=1:".into(), "kept".into())],
-        vec![("=C:extra".into(), "kept".into())],
         vec![("bad=name".into(), "kept".into())],
         vec![("with_nul".into(), "bad\0value".into())],
         vec![("bad_utf16".into(), OsString::from_wide(&[0xd800]))],
