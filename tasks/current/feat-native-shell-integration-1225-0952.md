@@ -2,7 +2,7 @@
 
 ## Implementation handoff for Pi
 
-Implementation complete on `feat/agent-cli-usability`. Verification and Flowork closeout remain active. The baseline included the local Step 2 record close at `7960af2`; the Step 3 delivery includes that commit.
+Implementation revision `c374986301410b56f2b2ace5e0eb0a90d0a108ef` on `feat/agent-cli-usability`. Verification and Flowork closeout remain active. The Step 3 delivery also includes the Step 2 record close at `7960af2`.
 
 ### Implementation
 
@@ -79,6 +79,6 @@ Stop after the implementation handoff. Pi will take ownership of verification, n
 - [x] Integrate safety, custody, cancellation, freshness and secret protection
 - [x] Implement correlated native records in both sinks and bump the IPC version
 - [x] Compile affected packages and run focused integration fixtures
-- [ ] Push implementation and hand off to Pi
+- [x] Record the implementation revision, focused checks and remaining work for Pi
 - [ ] Restore non-NEED coverage lost during Step 2 and complete remaining verification
 - [ ] Close out under Flowork
