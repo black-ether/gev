@@ -451,12 +451,30 @@ fn native_cancellation_discards_the_batch_and_records_unstarted_siblings() {
     assert_eq!(starts[0]["invocation_id"], invocations[0]["invocation_id"]);
     assert_eq!(ends[0]["invocation_id"], invocations[0]["invocation_id"]);
     let pos = |kind: &str| events.iter().position(|event| event["kind"] == kind).unwrap();
-    assert!(pos("turn_end") < pos("execution_start"), "late execution rows follow the closed turn");
-    assert!(pos("execution_start") < pos("execution_end"));
+    let turn_end = pos("turn_end");
+    let execution_start = pos("execution_start");
+    let execution_end = pos("execution_end");
+    assert!(execution_start < execution_end);
+    assert_eq!(ends[0]["outcome"], "cancelled");
+    // Worker scheduling may put execution_start inside the turn or after
+    // turn_end. Both are valid; a late row must have its matching amendment,
+    // and an in-turn row must not add a spurious late-start amendment.
+    let late_start = execution_start > turn_end;
+    let late_end = execution_end > turn_end;
+    assert!(late_end, "custody settlement follows the cancelled turn");
     let amends: Vec<_> = events_of(&events, "turn_amend");
-    assert_eq!(amends.len(), 2);
-    assert_eq!(amends[0]["reason"], "late_execution_start");
-    assert_eq!(amends[1]["reason"], "late_execution_end");
+    let reasons: Vec<_> = amends
+        .iter()
+        .map(|amend| amend["reason"].as_str().unwrap())
+        .collect();
+    let expected: Vec<_> = [
+        late_start.then_some("late_execution_start"),
+        late_end.then_some("late_execution_end"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    assert_eq!(reasons, expected);
 }
 
 fn drive_until(
