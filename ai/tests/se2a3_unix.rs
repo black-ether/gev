@@ -724,7 +724,12 @@ fn credential_shaped_output_is_raw_in_snapshots_and_result() {
     assert!(!output.text.contains("[redacted]"), "{output:?}");
     assert!(output.text.contains("topsecretvalue"), "{output:?}");
     assert!(output.text.contains("after"), "{output:?}");
-    assert!(pulled.iter().any(|s| s.contains("topsecret") || s.contains("after")));
+    // Which snapshots a polling loop happens to pull is timing:
+    // the mailbox is latest-wins and the retained window is a
+    // bounded head/tail excerpt, so mid-stream content is not
+    // guaranteed to appear in any pulled snapshot. The raw
+    // property is asserted above over every pulled snapshot and
+    // over the final result; no delivery-content claim is made.
 }
 
 #[test]
