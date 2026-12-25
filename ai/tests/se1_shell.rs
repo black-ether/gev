@@ -2040,8 +2040,10 @@ fn se1_recording_start_before_execute_end_after_and_secret_scrubbed() {
     );
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
     let (_outs, _, view) = wait_dispatch(&mut session);
-    assert!(!view.command.text.contains(secret));
-    assert!(view.command.text.contains("[redacted]"));
+    // The live dispatch preview shows the command as given — raw,
+    // agreeing with what was executed. Only the persisted records
+    // below are scrubbed.
+    assert_eq!(view.command.text, format!("echo {secret}"));
     let _ = wait_turn_end(&mut session);
     let evs = events(&logger);
     let start = &events_of(&evs, "execution_start")[0];

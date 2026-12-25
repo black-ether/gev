@@ -1657,7 +1657,7 @@ impl Session {
         let id = request.execution_id;
         let producer = self.request_origin();
         let origin = (producer.turn, producer.request);
-        let description = DispatchDescription::new(producer, &request, &self.secrets.snapshot());
+        let description = DispatchDescription::new(producer, &request);
         let control = ExecControl::new();
         let (tx, rx) = mpsc::channel();
         let logger = self.log.clone();

@@ -45,15 +45,14 @@ impl DisplayField {
         }
     }
 
-    fn new(input: Option<&str>, secrets: &[String], limit: usize) -> Self {
+    fn new(input: Option<&str>, limit: usize) -> Self {
         let Some(input) = input else {
             return Self::withheld();
         };
-        let (clean, _) = redact_with(secrets, input);
         let mut text = String::new();
         let mut cut = 0;
         const MARKER: &str = "…";
-        for c in clean.chars() {
+        for c in input.chars() {
             if c.is_control()
                 || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
             {
@@ -101,18 +100,14 @@ pub enum ExecutionTransition {
 }
 
 impl DispatchDescription {
-    pub(super) fn new(
-        origin: RequestOrigin,
-        req: &PreparedExecRequest,
-        secrets: &[String],
-    ) -> Self {
+    pub(super) fn new(origin: RequestOrigin, req: &PreparedExecRequest) -> Self {
         Self {
             origin,
             execution_id: req.execution_id,
             dispatch_id: req.dispatch_id,
             dialect: req.shell.dialect,
-            command: DisplayField::new(Some(&req.command), secrets, 1024),
-            cwd: DisplayField::new(req.cwd.to_str(), secrets, 512),
+            command: DisplayField::new(Some(&req.command), 1024),
+            cwd: DisplayField::new(req.cwd.to_str(), 512),
         }
     }
 }
@@ -143,8 +138,12 @@ impl Session {
 
     /// Project host diagnostics against the currently registered secrets
     /// using the same display escaping as live dispatch descriptions.
+    /// Diagnostics keep the provider-key scrub that the live dispatch
+    /// preview no longer applies: this surface renders error and
+    /// authentication detail, not execution inputs.
     pub fn diagnostic_field(&self, input: &str, limit: usize) -> DisplayField {
-        DisplayField::new(Some(input), &self.secrets.snapshot(), limit)
+        let (clean, _) = redact_with(&self.secrets.snapshot(), input);
+        DisplayField::new(Some(&clean), limit)
     }
 
     pub fn execution_hold(&mut self) -> Option<ExecutionHold> {
@@ -244,19 +243,25 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
-    fn fields_redact_before_clipping_and_keep_escape_sequences_whole() {
-        let secrets = vec!["secret-canary".to_owned()];
+    fn fields_keep_input_verbatim_before_clipping_and_keep_escape_sequences_whole() {
+        // The live dispatch preview shows execution inputs as they
+        // are: a credential-shaped string survives verbatim, exactly
+        // as the recording holds it.
+        let field = DisplayField::new(Some("run secret-canary now"), 1024);
+        assert_eq!(field.text, "run secret-canary now");
+        assert!(!field.truncated && !field.withheld);
         let input = format!("{}secret-canary", "界".repeat(340));
-        let field = DisplayField::new(Some(&input), &secrets, 1024);
+        let field = DisplayField::new(Some(&input), 1024);
         assert!(field.truncated && field.text.len() <= 1024);
-        assert!(!field.text.contains("secr"));
+        assert!(field.text.starts_with(&"界".repeat(300)));
+        assert!(!field.text.contains("[redacted]"));
         let input = format!("{}\n\u{202e}next", "界".repeat(169));
-        let field = DisplayField::new(Some(&input), &[], 512);
+        let field = DisplayField::new(Some(&input), 512);
         assert_eq!(field.text, format!("{}…", "界".repeat(169)));
         assert!(field.truncated);
-        let field = DisplayField::new(Some("a\n\u{202e}\x1b"), &[], 1024);
+        let field = DisplayField::new(Some("a\n\u{202e}\x1b"), 1024);
         assert_eq!(field.text, r"a\u{a}\u{202e}\u{1b}");
-        assert!(DisplayField::new(None, &[], 512).withheld);
+        assert!(DisplayField::new(None, 512).withheld);
     }
 
     #[test]
