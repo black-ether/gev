@@ -216,8 +216,16 @@ mod tests {
     }
 
     fn fixture() -> (Staging, PathBuf) {
+        // Unique operation name per instance: parallel tests share
+        // the process id in Staging names and can share the nonce's
+        // clock tick (see the editor fixture).
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let operation = format!(
+            "staging-sweep-test-{}",
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let temp = std::env::temp_dir().canonicalize().unwrap();
-        let home = Staging::new(&temp, "staging-sweep-test").unwrap();
+        let home = Staging::new(&temp, &operation).unwrap();
         let root = home.path().join("root");
         fs::create_dir(&root).unwrap();
         (home, root)

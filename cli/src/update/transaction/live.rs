@@ -718,8 +718,16 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            // Unique operation name per instance: parallel tests
+            // share the process id in Staging names and can share
+            // the nonce's clock tick (see the editor fixture).
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let operation = format!(
+                "recovery-helper-test-{}",
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
             let temp = std::env::temp_dir().canonicalize().unwrap();
-            let home = Staging::new(&temp, "recovery-helper-test").unwrap();
+            let home = Staging::new(&temp, &operation).unwrap();
             let root = home.path().join("install");
             fs::create_dir(&root).unwrap();
             Self { _home: home, root }

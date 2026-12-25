@@ -391,8 +391,17 @@ mod tests {
     }
 
     fn fixture(retired_text: &str) -> (Staging, PathBuf, Journal) {
+        // Staging names carry the process id and a wall-clock nonce;
+        // parallel tests in one process can land in the same clock
+        // tick and collide (Windows ERROR_ALREADY_EXISTS), so each
+        // fixture instance takes a unique operation name.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let operation = format!(
+            "editor-retired-test-{}",
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let temp = std::env::temp_dir().canonicalize().unwrap();
-        let home = Staging::new(&temp, "editor-retired-test").unwrap();
+        let home = Staging::new(&temp, &operation).unwrap();
         let registry = home.path().join("extensions");
         fs::create_dir(&registry).unwrap();
         let target = Target::for_installation().unwrap();
