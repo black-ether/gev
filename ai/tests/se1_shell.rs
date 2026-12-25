@@ -2337,7 +2337,11 @@ fn se1_b2_credential_shaped_output_is_raw_across_session_surfaces() {
         );
         drop(bodies);
         let snaps = lock_unpoisoned(&received_snapshots).clone();
-        assert_eq!(snaps.len(), 2);
+        // The progress sink is a latest-wins mailbox: how many
+        // snapshots survive to the sink depends on poll timing, so
+        // the count is not asserted — at least one must survive,
+        // and what survives must be raw (asserted below).
+        assert!(!snaps.is_empty(), "raw progress snapshots: {snaps:?}");
         assert!(
             snaps.iter().any(|s| s.contains(canary)) && snaps.iter().all(|s| !s.contains("[redacted]")),
             "raw progress snapshots: {snaps:?}"
