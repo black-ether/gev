@@ -1807,17 +1807,6 @@ impl Session {
                 r.duration = started.elapsed();
                 r.timeout_clamped = timeout_clamped;
                 r
-            } else if !worker_request.cwd.is_dir() {
-                let mut r = ExecResult::new(
-                    execution_id,
-                    ExecOutcome::SpawnFailed(format!(
-                        "working directory does not exist: {}",
-                        worker_request.cwd.display()
-                    )),
-                );
-                r.duration = started.elapsed();
-                r.timeout_clamped = timeout_clamped;
-                r
             } else if !worker_request.shell.executable.is_file() {
                 let mut r = ExecResult::new(
                     execution_id,

@@ -332,8 +332,8 @@ pub struct PreparedExecRequest {
     pub cwd: PathBuf,
     pub env: Vec<(OsString, OsString)>,
     pub timeout: Duration,
-    /// Whether preparation clamped the requested timeout to the
-    /// 600 s ceiling; carried for the terminal result.
+    /// Legacy clamp metadata carried through recording/results; there is
+    /// no harness timeout ceiling, so preparation reports `false`.
     pub timeout_clamped: bool,
     pub output_limits: OutputLimits,
     /// Registered secrets the executor must apply through its
@@ -1145,30 +1145,70 @@ fn set_env(env: &mut Vec<(OsString, OsString)>, key: OsString, value: OsString) 
     }
 }
 
+fn env_entry_valid(name: &OsStr, value: &OsStr) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let name_units: Vec<u16> = name.encode_wide().collect();
+        let value_units: Vec<u16> = value.encode_wide().collect();
+        if name_units.is_empty()
+            || name_units.contains(&0)
+            || name_units.contains(&(b'=' as u16))
+            || value_units.contains(&0)
+        {
+            return false;
+        }
+        char::decode_utf16(name_units).all(|unit| unit.is_ok())
+            && char::decode_utf16(value_units).all(|unit| unit.is_ok())
+    }
+    #[cfg(not(windows))]
+    {
+        let name = name.as_encoded_bytes();
+        let value = value.as_encoded_bytes();
+        !name.is_empty()
+            && !name.contains(&b'=')
+            && !name.contains(&0)
+            && !value.contains(&0)
+    }
+}
+
+/// Drop invalid environment entries and duplicates (last write wins under
+/// the platform comparison), keeping the remaining entries in order.
+pub fn sanitize_environment(env: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
+    let mut sanitized: Vec<(OsString, OsString)> = Vec::new();
+    for (name, value) in env {
+        if env_entry_valid(name, value) {
+            set_env(&mut sanitized, name.clone(), value.clone());
+        }
+    }
+    sanitized
+}
+
 /// Build the complete child environment under the J-1 policy:
 /// start from the host's environment source, remove shell-init
 /// injection variables and supervisor internals, apply the
 /// deterministic additions, then apply the credential exclusions
 /// **last** so no addition can restore an excluded credential.
-/// The shell-init / supervisor-internal exclusion applies to the
-/// additions too (SE2a.2 correction B4): an addition naming one
-/// of those variables is dropped, never applied, so no addition
-/// can restore what the policy removed from the source.
+/// Invalid source entries are dropped before filtering so preparation
+/// continues with the rest. The shell-init / supervisor-internal
+/// exclusion applies to the additions too (SE2a.2 correction B4): an
+/// addition naming one of those variables is dropped, never applied, so
+/// no addition can restore what the policy removed from the source.
 pub fn build_child_environment(
     source: &[(OsString, OsString)],
     credential_vars: &[OsString],
     additions: &[(&str, &str)],
 ) -> Vec<(OsString, OsString)> {
     let mut env: Vec<(OsString, OsString)> = Vec::new();
-    for (k, v) in source {
-        if env_name_policy_excluded(k)
+    for (k, v) in sanitize_environment(source) {
+        if env_name_policy_excluded(&k)
             || SUPERVISOR_INTERNAL_ENV_VARS
                 .iter()
-                .any(|n| env_names_equal(k, OsStr::new(n)))
+                .any(|n| env_names_equal(&k, OsStr::new(n)))
         {
             continue;
         }
-        set_env(&mut env, k.clone(), v.clone());
+        set_env(&mut env, k, v);
     }
     for (k, v) in additions {
         // SE2a.2-C1 correction B4-R: this filter must use the
@@ -1200,13 +1240,8 @@ pub fn build_child_environment(
 }
 
 // -----------------------------------------------------
-/// Global source bound on `command` (A4): an absolute ceiling.
-pub const MAX_SHELL_COMMAND_BYTES: usize = 128 * 1024;
-
 /// Default model timeout when `timeout_s` is omitted.
-pub const DEFAULT_SHELL_TIMEOUT_S: u64 = 120;
-/// The 600 s per-command ceiling (A4/B5).
-pub const MAX_SHELL_TIMEOUT_S: u64 = 600;
+pub const DEFAULT_SHELL_TIMEOUT_S: u64 = 300;
 
 /// Reject duplicate JSON object keys during parsing, before any
 /// `serde_json::Value` map representation can erase them. Recurses

@@ -35,7 +35,9 @@
 //! (including terminator) and environment block (including terminators)
 //! before acquisition. Overlong requests are rejected naming the
 //! applicable limit, with no truncation, script-file fallback or retry.
-//! Existing console creation behaviour is intentionally unchanged.
+//! Invalid environment entries are dropped while preparation continues
+//! with the rest. Existing console creation behaviour is intentionally
+//! unchanged.
 
 mod resolution;
 mod encoding;
@@ -44,7 +46,7 @@ mod executor;
 pub use super::super::custody::{ResourceState, ResourceStatus};
 pub use resolution::{resolve_windows_shell, ShellSelection};
 pub use encoding::{
-    prepare_shell_and_env, validate_prepared_env, PreparedShellEnv, WINDOWS_COMMAND_LINE_MAX_UTF16,
+    prepare_shell_and_env, PreparedShellEnv, WINDOWS_COMMAND_LINE_MAX_UTF16,
     WINDOWS_ENV_BLOCK_MAX_UTF16,
 };
 pub use executor::{WindowsShellExecutor, SNAPSHOT_MIN_INTERVAL, SNAPSHOT_MIN_NEW_BYTES};
@@ -92,7 +94,7 @@ use std::time::Instant;
 #[cfg(test)]
 use super::super::{
     collector::BoundedCollector, DispatchId, ExecDialect, PreparedExecRequest, ResolvedShell,
-    ShellExecutor, MAX_SHELL_TIMEOUT_S,
+    ShellExecutor,
 };
 
 #[cfg(test)]

@@ -2481,20 +2481,43 @@ fn se3_c1_pins_invocation_directory_and_filters_discovery_environment() {
 
 #[cfg(windows)]
 #[test]
-fn se3_c1_windows_rejects_malformed_ordinary_environment_entries() {
+fn se3_c1_windows_drops_malformed_ordinary_environment_entries_and_continues() {
     use std::os::windows::ffi::OsStringExt;
 
-    let cwd = std::env::current_dir().unwrap();
-    for source in [
-        vec![("bad=name".into(), "kept".into())],
+    let dir = gev_ai::temp::TestDir::new("c1-drop-invalid-env");
+    let cwd = dir.path().to_path_buf();
+    let root = cwd.join("Git");
+    for name in ["bin/bash.exe", "usr/bin/bash.exe", "cmd/git.exe"] {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"MZ\x90\x00fixture").unwrap();
+    }
+    let bin = root.join("bin");
+    for extra in [
+        vec![("bad=name".into(), "drop".into())],
         vec![("with_nul".into(), "bad\0value".into())],
         vec![("bad_utf16".into(), OsString::from_wide(&[0xd800]))],
         vec![("Case".into(), "one".into()), ("cASE".into(), "two".into())],
     ] {
-        assert!(matches!(
-            shell_scope::pin(cwd.clone(), source, Vec::new(), ""),
-            Err("the inherited shell environment is invalid")
-        ));
+        let mut source = vec![
+            (OsString::from("PATH"), bin.clone().into_os_string()),
+            (OsString::from("KEEP"), OsString::from("kept")),
+        ];
+        source.extend(extra);
+        let scope = shell_scope::pin(cwd.clone(), source, Vec::new(), "").unwrap();
+        let child = scope.child_environment(None);
+        let get = |name: &str| {
+            child
+                .iter()
+                .find(|(k, _)| gev_ai::exec::env_names_equal(k, std::ffi::OsStr::new(name)))
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(get("KEEP").as_deref(), Some("kept"));
+        assert_eq!(get("PATH").as_deref(), Some(bin.to_string_lossy().as_ref()));
+        assert!(child.iter().all(|(k, _)| !k.to_string_lossy().starts_with('=')
+            && k != "bad=name"
+            && k != "with_nul"
+            && k != "bad_utf16"));
     }
 }
 

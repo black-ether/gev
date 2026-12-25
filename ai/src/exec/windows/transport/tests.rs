@@ -1,5 +1,18 @@
 use super::*;
+use crate::exec::sanitize_environment;
 use crate::exec::ExecutionId;
+
+fn block_entries(block: &[u16]) -> Vec<String> {
+    assert!(block.len() >= 2);
+    assert_eq!(&block[block.len() - 2..], &[0, 0]);
+    if block.len() == 2 {
+        return Vec::new();
+    }
+    block[..block.len() - 2]
+        .split(|&unit| unit == 0)
+        .map(|part| String::from_utf16(part).unwrap())
+        .collect()
+}
 
 #[link(name = "shell32")]
 extern "system" {
@@ -310,27 +323,63 @@ fn git_bash_runner_removes_private_variable_and_ends_with_eval() {
 }
 
 #[test]
-fn prepared_env_validation_rejects_malformed_and_duplicates_content_free() {
+fn prepared_env_sanitization_drops_malformed_and_duplicate_entries() {
     let cases: Vec<Vec<(OsString, OsString)>> = vec![
-        vec![(OsString::from(""), OsString::from("x"))],
-        vec![(OsString::from("A=B"), OsString::from("secret-value"))],
-        vec![(OsString::from("A\0B"), OsString::from("secret-value"))],
-        vec![(OsString::from("A"), OsString::from("secret\0value"))],
+        vec![
+            (OsString::from(""), OsString::from("x")),
+            (OsString::from("KEEP"), OsString::from("yes")),
+        ],
+        vec![
+            (OsString::from("A=B"), OsString::from("secret-value")),
+            (OsString::from("KEEP"), OsString::from("yes")),
+        ],
+        vec![
+            (OsString::from("A\0B"), OsString::from("secret-value")),
+            (OsString::from("KEEP"), OsString::from("yes")),
+        ],
+        vec![
+            (OsString::from("A"), OsString::from("secret\0value")),
+            (OsString::from("KEEP"), OsString::from("yes")),
+        ],
         vec![
             (OsString::from("Path"), OsString::from("one")),
             (OsString::from("PATH"), OsString::from("two")),
+            (OsString::from("KEEP"), OsString::from("yes")),
         ],
-        vec![(
-            OsString::from_wide(&[0xD800]),
-            OsString::from("secret-value"),
-        )],
-        vec![(OsString::from("A"), OsString::from_wide(&[0xD800]))],
+        vec![
+            (
+                OsString::from_wide(&[0xD800]),
+                OsString::from("secret-value"),
+            ),
+            (OsString::from("KEEP"), OsString::from("yes")),
+        ],
+        vec![
+            (OsString::from("A"), OsString::from_wide(&[0xD800])),
+            (OsString::from("KEEP"), OsString::from("yes")),
+        ],
     ];
     for env in cases {
-        let err = validate_prepared_env(&env).expect_err("malformed env must refuse");
-        assert!(!err.contains("secret-value"), "{err}");
-        assert!(!err.contains("PATH"), "{err}");
+        let sanitized = sanitize_environment(&env);
+        assert_eq!(
+            env_value(&sanitized, "KEEP"),
+            Some(OsStr::new("yes")),
+            "valid entries survive"
+        );
+        let block = build_windows_environment_block(&env).unwrap();
+        let entries = block_entries(&block);
+        assert!(entries.iter().any(|entry| entry == "KEEP=yes"));
+        assert!(entries
+            .iter()
+            .all(|entry| !entry.contains("secret-value") && !entry.contains("secret\0value")));
     }
+    let dup = vec![
+        (OsString::from("Path"), OsString::from("one")),
+        (OsString::from("PATH"), OsString::from("two")),
+    ];
+    assert_eq!(
+        env_value(&sanitize_environment(&dup), "PATH"),
+        Some(OsStr::new("two"))
+    );
 }
 
 #[test]
@@ -440,38 +489,36 @@ fn prepared_request_validation_and_transport_shaping() {
         .iter()
         .any(|entry| entry.contains("PATH=") && !entry.starts_with("PATH=")));
 
-    // Rejections are pre-acquisition and content-free.
-    let nul = make("printf secret\0value");
-    let err = spec_err(&nul);
-    assert!(err.contains("NUL") && !err.contains("secret"), "{err}");
-    let empty = make("");
-    assert!(spec_from_prepared(&empty).is_err());
+    // Empty command and cwd values are passed through; missing cwd fails
+    // at process creation rather than pre-judging it here.
+    assert!(spec_from_prepared(&make("")).is_ok());
     let zero = PreparedExecRequest {
         timeout: std::time::Duration::ZERO,
         ..make("true")
     };
     assert!(spec_from_prepared(&zero).is_err());
     let over_timeout = PreparedExecRequest {
-        timeout: std::time::Duration::from_secs(MAX_SHELL_TIMEOUT_S + 1),
+        timeout: std::time::Duration::from_secs(601),
         ..make("true")
     };
-    assert!(spec_from_prepared(&over_timeout).is_err());
-    let ceiling = PreparedExecRequest {
-        timeout: std::time::Duration::from_secs(MAX_SHELL_TIMEOUT_S),
-        timeout_clamped: true,
-        ..make("true")
-    };
-    assert!(spec_from_prepared(&ceiling).is_ok());
+    let spec = spec_from_prepared(&over_timeout).unwrap();
+    assert_eq!(spec.timeout, std::time::Duration::from_secs(601));
+    assert!(!spec.timeout_clamped);
     let missing_cwd = PreparedExecRequest {
         cwd: root_path.join("absent"),
         ..make("true")
     };
-    assert!(spec_from_prepared(&missing_cwd).is_err());
+    assert!(spec_from_prepared(&missing_cwd).is_ok());
     let relative_cwd = PreparedExecRequest {
         cwd: PathBuf::from("relative"),
         ..make("true")
     };
-    assert!(spec_from_prepared(&relative_cwd).is_err());
+    assert!(spec_from_prepared(&relative_cwd).is_ok());
+    // Git Bash transports the command through the environment block, so a
+    // NUL cannot be represented and fails content-free before acquisition.
+    let nul = make("printf secret\0value");
+    let err = spec_err(&nul);
+    assert!(err.contains("NUL") && !err.contains("secret"), "{err}");
 }
 
 #[test]

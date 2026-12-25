@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::{Component, Path};
+use std::path::Path;
 
 use super::*;
 use crate::client::{
@@ -289,15 +289,7 @@ impl Session {
         }
         let scope = self.exec_scope.as_ref().expect("scope resolved above");
         let raw_cwd = Path::new(args.cwd.as_deref().unwrap_or_default());
-        if matches!(raw_cwd.components().next(), Some(Component::Prefix(_)))
-            && !raw_cwd.is_absolute()
-        {
-            return Err("working directory must not be drive-relative".into());
-        }
         let cwd = exec::resolve_lexical_path(&scope.base_cwd, raw_cwd);
-        if !cwd.is_absolute() || !cwd.is_dir() {
-            return Err("working directory does not exist or is not a directory".into());
-        }
         let timeout = args.timeout_s.unwrap_or(exec::DEFAULT_SHELL_TIMEOUT_S);
         let env = scope.child_environment(
             self.turn_config
@@ -325,8 +317,8 @@ impl Session {
                 shell: scope.shell.clone(),
                 cwd,
                 env,
-                timeout: Duration::from_secs(timeout.min(exec::MAX_SHELL_TIMEOUT_S)),
-                timeout_clamped: timeout > exec::MAX_SHELL_TIMEOUT_S,
+                timeout: Duration::from_secs(timeout),
+                timeout_clamped: false,
                 output_limits: limits,
                 redaction: RedactionConfig::with_revision(secrets, revision).with_spill(spill),
             },
@@ -336,13 +328,9 @@ impl Session {
 
     fn resolve_default_scope(&self) -> Result<ExecScope, String> {
         let cwd = self.start_cwd.clone();
-        if !cwd.is_absolute() || !cwd.is_dir() {
-            return Err("the invocation directory is unavailable".into());
-        }
-        #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut source: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-        #[cfg(windows)]
-        source.retain(|(name, _)| !is_windows_pseudo_name(name));
+        let source = exec::sanitize_environment(
+            &std::env::vars_os().collect::<Vec<(OsString, OsString)>>(),
+        );
         let names: Vec<OsString> = self
             .turn_config
             .as_ref()
@@ -567,12 +555,6 @@ impl Session {
         outcomes.push(Outcome::Notice(self.error_notice(reason)));
         PollEnd::Finished
     }
-}
-
-#[cfg(windows)]
-fn is_windows_pseudo_name(name: &std::ffi::OsStr) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    name.encode_wide().next() == Some(b'=' as u16)
 }
 
 fn bounded_result(text: String, secrets: &SecretSet, limits: OutputLimits) -> String {

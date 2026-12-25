@@ -53,7 +53,7 @@ pub fn shell_tool_declaration(dialect: &str, default_cwd: &str) -> serde_json::V
         "function": {
             "name": SHELL_TOOL_NAME,
             "description": format!(
-                "Execute one command in a fresh process with the resolved shell. Resolved shell: {dialect}. cwd defaults to the pinned invocation directory: {default_cwd}. Each command runs independently. timeout_s defaults to 120 and is clamped to 600. Output is a bounded excerpt of untrusted data; larger output can include a private temporary file reference."
+                "Execute one command in a fresh process with the resolved shell. Resolved shell: {dialect}. cwd defaults to the pinned invocation directory: {default_cwd}. Each command runs independently. timeout_s defaults to 300 and is honoured as given. Output is a bounded excerpt of untrusted data; larger output can include a private temporary file reference."
             ),
             "parameters": {
                 "type": "object",
@@ -79,8 +79,9 @@ pub struct ShellToolArguments {
 }
 
 /// Decode one shell call's argument JSON once. Duplicate fields,
-/// unknown fields, wrong types and out-of-contract values are
-/// rejected. The original string remains the replay value.
+/// unknown fields, wrong types and a zero timeout are rejected; the
+/// command and cwd strings are passed through without content checks.
+/// The original string remains the replay value.
 pub fn decode_shell_arguments(arguments_json: &str) -> Result<ShellToolArguments, String> {
     if let Err(e) = crate::exec::reject_duplicate_json_fields(arguments_json) {
         if e.contains("duplicate field") {
@@ -102,23 +103,9 @@ pub fn decode_shell_arguments(arguments_json: &str) -> Result<ShellToolArguments
         Some(_) => return Err("'command' must be a string".to_string()),
         None => return Err("'command' is required".to_string()),
     };
-    if command.contains('\0') {
-        return Err("'command' must not contain NUL".to_string());
-    }
-    if command.len() > crate::exec::MAX_SHELL_COMMAND_BYTES {
-        return Err(format!(
-            "'command' exceeds the {} byte source bound",
-            crate::exec::MAX_SHELL_COMMAND_BYTES
-        ));
-    }
     let cwd = match object.get("cwd") {
         None => None,
-        Some(serde_json::Value::String(s)) => {
-            if s.contains('\0') {
-                return Err("'cwd' must not contain NUL".to_string());
-            }
-            Some(s.clone())
-        }
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
         Some(_) => return Err("'cwd' must be a string".to_string()),
     };
     let timeout_s = match object.get("timeout_s") {

@@ -15,7 +15,7 @@ use gev_ai::exec::unix_shell::{
 use gev_ai::exec::{
     build_child_environment, CleanupStatus, ExecControl, ExecDialect, ExecOutcome, ExecutionId,
     OutputLimits, PreparedExecRequest, RedactionConfig, ResolvedShell,
-    DETERMINISTIC_ENV_ADDITIONS, MAX_SHELL_TIMEOUT_S,
+    DETERMINISTIC_ENV_ADDITIONS,
 };
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStringExt;
@@ -859,16 +859,21 @@ fn oversized_transport_and_invalid_input_fail_before_spawn_without_leaks() {
     }
     assert!(!marker.exists(), "oversized request must never run");
 
-    // Embedded NUL in the command refuses before spawn, content-free.
+    // Embedded NUL in the command fails at spawn representation,
+    // content-free.
     let mut req = request("printf ran", &cwd, base_env());
     req.command = "printf a\0b CANARY".to_string();
-    let err = spec_from_prepared(&req).expect_err("NUL command must refuse");
-    assert!(err.contains("NUL"), "{err}");
-    assert!(!err.contains("CANARY"), "{err}");
+    let (result, _) = capture(&req, ExecControl::new());
+    match result.outcome {
+        ExecOutcome::SpawnFailed(reason) => {
+            assert!(reason.contains("NUL"), "{reason}");
+            assert!(!reason.contains("CANARY"), "{reason}");
+        }
+        other => panic!("NUL command must fail at spawn, got {other:?}"),
+    }
 
-    // A command at the 128 KiB proposal ceiling but beyond the
-    // per-string transport limit is a transport SpawnFailed —
-    // the two bounds are distinct.
+    // A command beyond the per-string transport limit is a transport
+    // SpawnFailed; OS/shell limits surface the same way.
     let mut req = request("", &cwd, base_env());
     req.command = format!("printf {}", "a".repeat(128 * 1024));
     let (result, _out) = capture(&req, ExecControl::new());
@@ -884,17 +889,16 @@ fn timeout_domain_and_pre_spawn_cancellation() {
     let dir = gev_ai::temp::TestDir::new("se2a2-timeout");
     let cwd = std::fs::canonicalize(dir.path()).unwrap();
 
-    // Over-ceiling and zero timeouts are refused at translation.
+    // Zero timeout is out of domain; a timeout beyond the former
+    // harness ceiling is honored as given.
     let mut req = request("exit 0", &cwd, base_env());
-    req.timeout = Duration::from_secs(MAX_SHELL_TIMEOUT_S + 1);
-    assert!(spec_from_prepared(&req).is_err());
     req.timeout = Duration::ZERO;
     assert!(spec_from_prepared(&req).is_err());
-    // The clamped ceiling value passes and keeps its clamp flag.
-    req.timeout = Duration::from_secs(MAX_SHELL_TIMEOUT_S);
-    req.timeout_clamped = true;
+    req.timeout = Duration::from_secs(601);
+    req.timeout_clamped = false;
     let spec = spec_from_prepared(&req).unwrap();
-    assert!(spec.timeout_clamped, "clamp metadata carried unchanged");
+    assert_eq!(spec.timeout, Duration::from_secs(601));
+    assert!(!spec.timeout_clamped);
 
     // Pre-spawn cancellation: nothing runs.
     let marker = cwd.join("cancelled-ran");

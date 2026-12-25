@@ -10,7 +10,7 @@ use gev_ai::exec::{
     resolve_lexical_path, write_execution_end, write_execution_start, CaptureStatus, CleanupStatus,
     ExecControl, ExecDialect, ExecOutcome, ExecResult, ExecScope, ExecutionId, ExecutionSink,
     OutputExcerpt, OutputLimits, OutputSnapshot, PreparedExecRequest, RedactionConfig,
-    ResolvedShell, ShellExecutor, MAX_SHELL_COMMAND_BYTES,
+    ResolvedShell, ShellExecutor,
 };
 use gev_ai::session::{
     AnswerDisposition, ExecResultSummary, LoggerAttachRefusal, Outcome, Refusal, SendOutcome,
@@ -387,8 +387,8 @@ fn native_batch_drains_in_order_before_one_follow_up() {
     let requests = mock.requests();
     assert_eq!(requests[0].command, format!("echo {secret}"));
     assert_eq!(requests[1].command, "echo third");
-    assert_eq!(requests[1].timeout, Duration::from_secs(600));
-    assert!(requests[1].timeout_clamped);
+    assert_eq!(requests[1].timeout, Duration::from_secs(u64::MAX));
+    assert!(!requests[1].timeout_clamped);
     let bodies = lock_unpoisoned(&stub.bodies);
     assert_eq!(bodies.len(), 2);
     let follow: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
@@ -809,8 +809,6 @@ fn se1_strict_grammar_malformed_attempts_run_nothing_and_record() {
         r#"{"command":"x","command":"y"}"#.to_string(),
         r#"{"command":"x","timeout_s":"5"}"#.to_string(),
         r#"{"command":"x","timeout_s":0}"#.to_string(),
-        r#"{"command":"a\u0000b"}"#.to_string(),
-        serde_json::json!({"command": "a".repeat(MAX_SHELL_COMMAND_BYTES + 1)}).to_string(),
     ];
     let mut script: Vec<String> = malformed.iter().map(|args| reply_shell(args)).collect();
     script.push(reply_one("done"));
@@ -992,8 +990,8 @@ fn se1_dispatch_prepares_exact_request_and_hides_environment() {
     assert_eq!(prepared.cwd, expected_cwd);
     assert_eq!(prepared.shell.dialect, ExecDialect::Bash);
     assert_eq!(prepared.shell.executable, shell_file(&tmp));
-    assert_eq!(prepared.timeout, Duration::from_secs(600));
-    assert!(prepared.timeout_clamped);
+    assert_eq!(prepared.timeout, Duration::from_secs(999));
+    assert!(!prepared.timeout_clamped);
     let get = |name: &str| {
         prepared
             .env
@@ -1017,7 +1015,7 @@ fn se1_dispatch_prepares_exact_request_and_hides_environment() {
                 && result.outcome == "exited"
                 && result.exit_code == Some(0)
                 && result.cleanup == "complete"
-                && result.timeout_clamped
+                && !result.timeout_clamped
     )));
     let evs = events(&logger);
     let starts = events_of(&evs, "execution_start");
@@ -1032,8 +1030,8 @@ fn se1_dispatch_prepares_exact_request_and_hides_environment() {
     assert_eq!(starts[0]["dialect"], "bash");
     assert_eq!(starts[0]["executable"].as_str().unwrap(), shell_file(&tmp).to_string_lossy());
     assert_eq!(starts[0]["cwd"].as_str().unwrap(), expected_cwd.to_string_lossy());
-    assert_eq!(starts[0]["timeout_s"], 600);
-    assert_eq!(starts[0]["timeout_clamped"], true);
+    assert_eq!(starts[0]["timeout_s"], 999);
+    assert_eq!(starts[0]["timeout_clamped"], false);
     assert_eq!(starts[0]["process_started"], false);
     assert_eq!(ends[0]["execution_id"], id.0);
     assert_eq!(ends[0]["outcome"], "exited");
@@ -1083,41 +1081,7 @@ fn stale_id_cannot_cancel_repeated_dispatch() {
 }
 
 #[test]
-fn se1_invalid_cwd_is_refused_and_missing_executable_spawn_fails() {
-    // Missing cwd: explicit refusal before dispatch, never an
-    // ancestor fallback.
-    {
-        let tmp = TempDir::new("badcwd");
-        let stub = start_stub(vec![
-            reply_shell(&shell_json("echo hi", Some("missing-dir"), None)),
-            reply_one("done"),
-        ]);
-        let cfg = config(&tmp, &stub.base_url, true);
-        let logger = make_logger(&tmp);
-        let mock = Arc::new(MockExecutor::new());
-        let mut session = shell_session(
-            &cfg,
-            scope(&tmp, shell_file(&tmp)),
-            Some(logger.clone()),
-            Some(mock.clone()),
-        );
-        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-        let outcomes = wait_turn_end(&mut session);
-        assert!(outcomes.iter().any(|o| matches!(
-            o,
-            Outcome::ExecutionRefused { reason, .. } if reason.contains("working directory")
-        )));
-        assert!(!outcomes
-            .iter()
-            .any(|o| matches!(o, Outcome::ExecutionCompleted { .. })));
-        assert_eq!(mock.calls(), 0);
-        let evs = events(&logger);
-        let attempts = events_of(&evs, "execution_attempt");
-        assert_eq!(attempts.len(), 1);
-        assert_eq!(attempts[0]["disposition"], "refused");
-        assert!(attempts[0]["reason"].as_str().unwrap().contains("working directory"));
-        assert!(events_of(&evs, "execution_start").is_empty());
-    }
+fn se1_missing_executable_spawn_fails() {
     // Missing executable at worker start: SpawnFailed, nothing
     // substituted, start/end pair still written (dispatched).
     {
@@ -4338,7 +4302,7 @@ fn logical_rounds_freeze_usage_and_transport_timing_before_redispatch() {
             )),
             "{batch:?}"
         );
-        assert_eq!(mock.requests()[0].timeout, Duration::from_secs(120));
+        assert_eq!(mock.requests()[0].timeout, Duration::from_secs(300));
         assert!(session.live_dispatch().is_none());
         assert_eq!(session.current_request().unwrap().origin.request, 2);
         for event in wait_turn_end(&mut session) {
@@ -4436,61 +4400,6 @@ fn missing_scope_defaults_cwd_and_resolves_shell_at_first_use() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].cwd, start);
     assert!(calls[0].shell.executable.is_absolute());
-}
-
-#[test]
-fn pinned_cwd_is_rechecked_and_refusal_details_never_echo_the_path() {
-    for logging in [false, true] {
-        let tmp = TempDir::new("cwd-recheck");
-        let secret = "secret-directory";
-        let cwd = tmp.0.join(secret);
-        std::fs::create_dir(&cwd).unwrap();
-        let command = reply_shell(&shell_json("echo test", Some(secret), None));
-        let stub = start_stub(vec![command.clone(), command, reply_one("done")]);
-        let cfg = config(&tmp, &stub.base_url, true);
-        let mock = Arc::new(MockExecutor::new());
-        let logger = logging.then(|| make_logger(&tmp));
-        let mut session = shell_session(
-            &cfg,
-            scope(&tmp, shell_file(&tmp)),
-            logger.clone(),
-            Some(mock.clone()),
-        );
-        session.add_secret(Some(secret));
-        let release = gate_worker(&mut session);
-        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-        let (_, _, view) = wait_dispatch(&mut session);
-        assert!(view.cwd.text.contains("[redacted]"));
-        assert!(!view.cwd.text.contains(secret));
-        std::fs::remove_dir(cwd).unwrap();
-        release.send(()).unwrap();
-        let outcomes = wait_turn_end(&mut session);
-        let mut seen = vec![];
-        for event in outcomes {
-            match event {
-                Outcome::ExecutionCompleted { result, .. } => {
-                    assert_eq!(result.outcome, "spawn_failed");
-                    assert!(!result.reason.unwrap().contains(secret));
-                    seen.push("worker");
-                }
-                Outcome::ExecutionRefused { reason, .. } => {
-                    assert!(!reason.contains(secret));
-                    assert!(reason.contains("working directory"));
-                    seen.push("refused");
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(seen, ["worker", "refused"]);
-        assert_eq!(mock.calls(), 0);
-        if let Some(logger) = logger {
-            let rows = events(&logger);
-            assert!(!format!("{rows:?}").contains(secret));
-            for kind in ["execution_start", "execution_end", "execution_attempt"] {
-                assert_eq!(events_of(&rows, kind).len(), 1);
-            }
-        }
-    }
 }
 
 #[path = "support/d2_replay.rs"]
@@ -5939,6 +5848,134 @@ fn nt1_step4_subsequent_native_shell_call_retrieves_advertised_omitted_output() 
         );
     }
     assert!(!tool_results[1].contains("line-001"));
+}
+
+#[test]
+fn default_timeout_is_300_seconds() {
+    let tmp = TempDir::new("default-timeout");
+    let stub = start_stub(vec![
+        reply_shell(&shell_json("echo hi", None, None)),
+        reply_one("done"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, true);
+    let mock = Arc::new(MockExecutor::new());
+    mock.script_outcome(ExecOutcome::Exited(0));
+    let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(mock.clone()));
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let _ = wait_turn_end(&mut session);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].timeout, Duration::from_secs(300));
+    assert!(!requests[0].timeout_clamped);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn shell_hands_model_inputs_to_the_os() {
+    let tmp = TempDir::new("r3-real-shell");
+    let outside = TempDir::new("r3-outside");
+    let marker = outside.0.path().join("outside-marker.txt");
+    if marker.exists() {
+        std::fs::remove_file(&marker).unwrap();
+    }
+    #[cfg(unix)]
+    let env_command = "printf '%s' \"$KEEP\"";
+    #[cfg(windows)]
+    let env_command = "Write-Output $env:KEEP";
+    let batch = tool_reply(
+        &[
+            native_call(0, "empty", &shell_json("", None, None)),
+            native_call(1, "missing", &shell_json("exit 0", Some("missing-cwd-dir"), None)),
+            native_call(
+                2,
+                "outside",
+                &shell_json(
+                    "echo outside > outside-marker.txt",
+                    Some(outside.0.path().to_str().unwrap()),
+                    None,
+                ),
+            ),
+            native_call(3, "env", &shell_json(env_command, None, None)),
+        ],
+        "",
+        (10, 2),
+    );
+    let stub = start_stub(vec![batch, reply_one("done")]);
+    let cfg = config(&tmp, &stub.base_url, true);
+    let mut env: Vec<(OsString, OsString)> = vec![
+        (OsString::from("KEEP"), OsString::from("kept")),
+        (OsString::from(""), OsString::from("dropped")),
+        (OsString::from("BAD=NAME"), OsString::from("dropped")),
+        (OsString::from("NUL_VALUE"), OsString::from("a\0b")),
+    ];
+    #[cfg(unix)]
+    let (shell, executor): (ResolvedShell, Arc<dyn ShellExecutor>) = {
+        use gev_ai::exec::unix_shell::{resolve_unix_shell, ShellSelection, UnixShellExecutor};
+        env.push((OsString::from("PATH"), OsString::from("/usr/bin:/bin")));
+        let shell = resolve_unix_shell(
+            ShellSelection::Auto,
+            &std::env::vars_os().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        (shell, Arc::new(UnixShellExecutor::new()))
+    };
+    #[cfg(windows)]
+    let (shell, executor): (ResolvedShell, Arc<dyn ShellExecutor>) = {
+        use gev_ai::exec::windows_shell::{resolve_windows_shell, ShellSelection};
+        use gev_ai::exec::WindowsShellExecutor;
+        env.push((
+            OsString::from("SystemRoot"),
+            std::env::var_os("SystemRoot").unwrap(),
+        ));
+        let shell = resolve_windows_shell(
+            ShellSelection::Explicit("pwsh"),
+            &std::env::vars_os().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        (shell, Arc::new(WindowsShellExecutor::new()))
+    };
+    let scope = ExecScope::new(tmp.0.path().to_path_buf(), shell, env);
+    let mut session = shell_session(&cfg, scope, None, Some(executor));
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    let results: Vec<_> = outcomes
+        .iter()
+        .filter_map(|outcome| match outcome {
+            Outcome::ExecutionCompleted { result, .. } => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 4, "all four calls reach the shell layer: {outcomes:?}");
+    assert!(!outcomes
+        .iter()
+        .any(|outcome| matches!(outcome, Outcome::ExecutionRefused { .. })));
+    assert_eq!(results[0].outcome, "exited");
+    assert_eq!(results[0].exit_code, Some(0));
+    assert_eq!(results[1].outcome, "spawn_failed");
+    assert_eq!(results[2].outcome, "exited");
+    assert_eq!(results[2].exit_code, Some(0));
+    assert_eq!(results[3].outcome, "exited");
+    assert_eq!(results[3].exit_code, Some(0));
+    assert!(marker.exists(), "cwd outside invocation directory executed");
+    let obs = observations(&session);
+    assert!(obs.iter().any(|text| text.contains("kept")), "{obs:?}");
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 2);
+    let follow: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+    let tools: Vec<&str> = follow["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .filter_map(|message| message["content"].as_str())
+        .collect();
+    assert_eq!(tools.len(), 4, "{tools:?}");
+    assert!(
+        tools[1].contains("spawn failed") && !tools[1].contains("execution refused"),
+        "nonexistent cwd is a spawn tool error: {}",
+        tools[1]
+    );
+    assert!(tools[3].contains("kept"), "{}", tools[3]);
 }
 
 #[test]

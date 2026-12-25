@@ -1,5 +1,5 @@
 //! Pre-bind preparation for the ordinary embedded ask.
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use gev_ai::client::{shell_credential_names, AiProviders};
@@ -55,20 +55,6 @@ pub(crate) fn prepare(
     Ok(ShellPreparation::Enabled(scope))
 }
 
-// Windows hidden pseudo entries (`=C:`, Cygwin/MSYS `=::`, …) are not
-// ordinary environment variables; drop the whole class before the prepared
-// environment contract validates ordinary names.
-#[cfg(windows)]
-fn is_pseudo_name(name: &OsStr) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    name.encode_wide().next() == Some(b'=' as u16)
-}
-
-#[cfg(not(windows))]
-fn is_pseudo_name(_: &OsStr) -> bool {
-    false
-}
-
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) fn pin(
     cwd: PathBuf,
@@ -79,15 +65,9 @@ pub(crate) fn pin(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use gev_ai::exec::unix_shell::{prepare_shell_and_env, ShellSelection};
     #[cfg(windows)]
-    use gev_ai::exec::windows_shell::{prepare_shell_and_env, validate_prepared_env, ShellSelection};
+    use gev_ai::exec::windows_shell::{prepare_shell_and_env, ShellSelection};
 
-    if !cwd.is_absolute() || !cwd.is_dir() {
-        return Err("the invocation directory is unavailable");
-    }
-    source.retain(|(name, _)| !is_pseudo_name(name));
-    #[cfg(windows)]
-    validate_prepared_env(&source).map_err(|_| "the inherited shell environment is invalid")?;
-
+    source = gev_ai::exec::sanitize_environment(&source);
     let discovered = prepare_shell_and_env(ShellSelection::Auto, &source, &names, DETERMINISTIC_ENV_ADDITIONS)
         .map_err(|_| "no supported shell could be resolved")?;
     let mut scope = ExecScope::new(cwd, discovered.shell, source);

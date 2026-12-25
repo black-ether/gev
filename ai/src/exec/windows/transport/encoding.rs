@@ -3,8 +3,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use super::super::super::{
-    build_child_environment, env_names_equal, ExecDialect, PreparedExecRequest, ResolvedShell,
-    MAX_SHELL_TIMEOUT_S,
+    build_child_environment, env_names_equal, sanitize_environment, ExecDialect,
+    PreparedExecRequest, ResolvedShell,
 };
 use super::super::WindowsProcessSpec;
 use super::resolution::{
@@ -35,17 +35,13 @@ pub const WINDOWS_COMMAND_LINE_MAX_UTF16: usize = 32_767;
 
 /// Documented Windows `CreateProcessW` environment-block ceiling, counted in
 /// UTF-16 code units including the final double NUL. This is a conservative
-/// transport capacity distinct from the 128 KiB proposal-source ceiling.
-/// Git Bash source must fit the space remaining after the prepared
-/// environment, private variable name, separator and terminators.
+/// transport capacity. Git Bash source must fit the space remaining after
+/// the prepared environment, private variable name, separator and
+/// terminators.
 pub const WINDOWS_ENV_BLOCK_MAX_UTF16: usize = 32_767;
 
 pub(super) fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().collect()
-}
-
-fn is_well_formed_utf16(units: &[u16]) -> bool {
-    char::decode_utf16(units.iter().copied()).all(|decoded| decoded.is_ok())
 }
 
 /// The complete child environment produced together with a resolved Windows
@@ -69,53 +65,13 @@ pub fn prepare_shell_and_env(
     Ok(PreparedShellEnv { shell, env })
 }
 
-/// Validate a prepared environment for Windows: nonempty names without `=`
-/// or NUL, values without NUL, well-formed representable UTF-16, and no
-/// case-insensitive duplicate names. Errors are content-free, naming only
-/// the entry index and defect class.
-pub fn validate_prepared_env(env: &[(OsString, OsString)]) -> Result<(), String> {
-    for (index, (name, value)) in env.iter().enumerate() {
-        let name_units = wide(name);
-        let value_units = wide(value);
-        if name_units.is_empty() {
-            return Err(format!(
-                "prepared environment entry {index} has an empty name; refusing before acquisition"
-            ));
-        }
-        if !is_well_formed_utf16(&name_units) || !is_well_formed_utf16(&value_units) {
-            return Err(format!(
-                "prepared environment entry {index} has unrepresentable UTF-16; refusing before acquisition"
-            ));
-        }
-        if name_units.contains(&0) || name_units.contains(&(b'=' as u16)) {
-            return Err(format!(
-                "prepared environment entry {index} has an unrepresentable name; refusing before acquisition"
-            ));
-        }
-        if value_units.contains(&0) {
-            return Err(format!(
-                "prepared environment entry {index} has an unrepresentable value; refusing before acquisition"
-            ));
-        }
-        for (later_index, (other, _)) in env.iter().enumerate().skip(index + 1) {
-            if env_names_equal(name, other) {
-                return Err(format!(
-                    "prepared environment entries {index} and {later_index} duplicate a name \
-                     under the Windows comparison; refusing before acquisition"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Build the sorted, case-insensitive Windows Unicode environment block
-/// (double-NUL terminated) from a validated prepared map. The block size is
-/// validated against the transport ceiling before return.
+/// (double-NUL terminated) after dropping invalid environment entries. The
+/// block size is validated against the transport ceiling before return.
 pub(crate) fn build_windows_environment_block(
     env: &[(OsString, OsString)],
 ) -> Result<Vec<u16>, String> {
-    validate_prepared_env(env)?;
+    let env = sanitize_environment(env);
     let mut entries: Vec<(String, String, &OsStr, &OsStr)> = env
         .iter()
         .map(|(name, value)| {
@@ -152,18 +108,20 @@ pub(super) fn sanitize_transport_env(
     env: &[(OsString, OsString)],
     injected_command: Option<&str>,
 ) -> Result<Vec<(OsString, OsString)>, String> {
-    let mut sanitized: Vec<(OsString, OsString)> = env
-        .iter()
-        .filter(|(name, _)| !env_names_equal(name, OsStr::new(GIT_BASH_COMMAND_ENV)))
-        .cloned()
-        .collect();
+    let mut sanitized = sanitize_environment(env);
+    sanitized.retain(|(name, _)| !env_names_equal(name, OsStr::new(GIT_BASH_COMMAND_ENV)));
     if let Some(command) = injected_command {
+        if command.encode_utf16().any(|unit| unit == 0) {
+            return Err(
+                "command contains NUL and cannot be represented in the Windows environment block"
+                    .to_string(),
+            );
+        }
         sanitized.push((
             OsString::from(GIT_BASH_COMMAND_ENV),
             OsString::from(command),
         ));
     }
-    validate_prepared_env(&sanitized)?;
     Ok(sanitized)
 }
 
@@ -287,41 +245,13 @@ fn powershell_invocation_args(command: &str) -> Vec<OsString> {
 }
 
 fn validate_common(req: &PreparedExecRequest) -> Result<(), String> {
-    if req.command.is_empty() {
-        return Err("command is empty; refusing".to_string());
-    }
-    if req.command.contains('\0') {
-        return Err("command contains NUL; refusing".to_string());
-    }
     if req.timeout.is_zero() {
         return Err("prepared timeout is zero; outside the effective request domain".to_string());
-    }
-    if req.timeout.as_secs() > MAX_SHELL_TIMEOUT_S
-        || (req.timeout.as_secs() == MAX_SHELL_TIMEOUT_S && req.timeout.subsec_nanos() > 0)
-    {
-        return Err(format!(
-            "prepared timeout {:?} exceeds the {} s ceiling; preparation must clamp and report, \
-             never pass an out-of-domain timeout to the executor",
-            req.timeout, MAX_SHELL_TIMEOUT_S
-        ));
-    }
-    if !req.cwd.is_absolute() {
-        return Err(
-            "pinned working directory is not absolute; refusing to fall back to an ancestor"
-                .to_string(),
-        );
-    }
-    if !req.cwd.is_dir() {
-        return Err("pinned working directory does not exist or is not a directory".to_string());
     }
     if req.shell.executable.as_os_str().is_empty() || !req.shell.executable.is_absolute() {
         return Err(
             "pinned shell executable is not absolute; refusing to re-resolve it".to_string(),
         );
-    }
-    if wide(req.shell.executable.as_os_str()).contains(&0) || wide(req.cwd.as_os_str()).contains(&0)
-    {
-        return Err("pinned shell executable or working directory contains NUL".to_string());
     }
     Ok(())
 }
@@ -384,7 +314,6 @@ fn recheck_pinned_executable(req: &PreparedExecRequest) -> Result<(), String> {
 /// environment content.
 pub(crate) fn spec_from_prepared(req: &PreparedExecRequest) -> Result<WindowsProcessSpec, String> {
     validate_common(req)?;
-    validate_prepared_env(&req.env)?;
     recheck_pinned_executable(req)?;
 
     let (args, sanitized_env) = match req.shell.dialect {

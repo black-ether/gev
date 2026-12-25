@@ -1618,9 +1618,7 @@ pub(crate) const TRANSPORT_OVERHEAD_RESERVE: usize = 32_768;
 /// `name=value`), without their terminators. Returns a
 /// content-free description of the violated limit (sizes only —
 /// never argument or environment content) or `None` when the
-/// representation fits. This capacity is a property of the
-/// transport, distinct from the 128 KiB proposal ceiling on the
-/// model-facing command source (`MAX_SHELL_COMMAND_BYTES`).
+/// representation fits. This capacity is a property of the transport.
 pub(crate) fn transport_size_error(argv: &[&[u8]], env: &[&[u8]]) -> Option<String> {
     for bytes in argv.iter().chain(env.iter()) {
         if bytes.len() + 1 > MAX_ARG_STRING_BYTES {

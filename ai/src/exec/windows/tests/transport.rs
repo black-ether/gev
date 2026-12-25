@@ -9,7 +9,7 @@ use super::*;
 use crate::exec::custody::ResourceState;
 use crate::exec::windows::transport::{
     build_windows_environment_block, execute_prepared, prepare_shell_and_env,
-    resolve_windows_shell, spec_from_prepared, validate_prepared_env, PreparedShellEnv,
+    resolve_windows_shell, spec_from_prepared, PreparedShellEnv,
     ShellSelection, GIT_BASH_COMMAND_ENV, WINDOWS_COMMAND_LINE_MAX_UTF16,
     WINDOWS_ENV_BLOCK_MAX_UTF16,
 };
@@ -609,15 +609,16 @@ fn transport_spec_rejects_wsl_and_unverified_pinned_shells() {
     };
     assert!(spec_from_prepared(&sh_req).is_err());
 
-    // Env block validation is pre-acquisition and content-free.
-    let bad_env = PreparedExecRequest {
-        env: vec![
-            (OsString::from("Path"), OsString::from("one")),
-            (OsString::from("PATH"), OsString::from("two")),
-        ],
-        ..base_req(dir.path().join("bash.exe"))
-    };
-    assert!(validate_prepared_env(&bad_env.env).is_err());
+    // Invalid/duplicate environment entries are dropped and preparation
+    // continues with the remaining entries.
+    let bad_env = vec![
+        (OsString::from("Path"), OsString::from("one")),
+        (OsString::from("PATH"), OsString::from("two")),
+        (OsString::from(""), OsString::from("drop")),
+    ];
+    let block = build_windows_environment_block(&bad_env).unwrap();
+    let env_entries = decode_env_block(&block);
+    assert_eq!(env_entries, vec!["PATH=two".to_string()]);
     // Removing the pinned executable or cwd after resolution refuses
     // without re-resolving or substituting another shell.
     let root = fake_git_root(dir.path(), "RemovedGit");
@@ -646,7 +647,7 @@ fn transport_spec_rejects_wsl_and_unverified_pinned_shells() {
     };
     assert!(spec_from_prepared(&pinned_cwd).is_ok());
     fs::remove_dir(&missing_work).unwrap();
-    assert!(spec_from_prepared(&pinned_cwd).is_err());
+    assert!(spec_from_prepared(&pinned_cwd).is_ok());
     let env_secret = PreparedExecRequest {
         env: vec![(OsString::from("X"), OsString::from("secret\0value"))],
         ..base_req(dir.path().join("bash.exe"))

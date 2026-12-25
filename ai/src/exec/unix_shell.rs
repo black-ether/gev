@@ -16,15 +16,15 @@
 //!   post-failure retry.
 //! - [`spec_from_prepared`] translates a [`PreparedExecRequest`]
 //!   into a [`UnixProcessSpec`] for [`execute_process`], carrying
-//!   the execution ID, executable, effective absolute cwd, child
-//!   environment, timeout and clamp metadata through unchanged.
-//!   The pinned executable and cwd are re-checked at execution;
-//!   nothing is re-resolved: no second PATH search, no retry on
-//!   another shell, no fallback to an ancestor directory. (An
-//!   existence/access re-check cannot prove file *identity* — a
-//!   path swapped between preparation and execution is the
-//!   documented A5 non-guarantee, not something this layer claims
-//!   to close.)
+//!   the execution ID, executable, cwd, child environment, timeout and
+//!   clamp metadata through unchanged.
+//!   The pinned executable is re-checked at execution; the cwd is
+//!   passed through and any OS failure surfaces at spawn. Nothing is
+//!   re-resolved: no second PATH search, no retry on another shell,
+//!   no fallback to an ancestor directory. (An existence/access
+//!   re-check cannot prove file *identity* — a path swapped between
+//!   preparation and execution is the documented A5 non-guarantee,
+//!   not something this layer claims to close.)
 //! - Invocation is non-login and non-interactive with no startup
 //!   profiles: Bash runs `--noprofile --norc -c -- <command>
 //!   gev-exec`, sh runs `-c -- <command> gev-exec`. The `--`
@@ -47,19 +47,15 @@
 //!   `transport_size_error` in the supervisor module): per-string
 //!   and aggregate argv/environment limits, with terminators,
 //!   pointer vectors and an invocation-overhead reserve accounted.
-//!   That capacity is distinct from the 128 KiB proposal ceiling
-//!   (`MAX_SHELL_COMMAND_BYTES`), which bounds the model-facing
-//!   source at parse time.
+//!   OS/shell limits surface as spawn failures.
 //!
-//! Timeout domain: preparation (Session) owns the 120 s default
-//! and the 600 s ceiling with clamp reporting. This layer
-//! validates the pinned domain — a prepared timeout must be
-//! non-zero and at most [`MAX_SHELL_TIMEOUT_S`] seconds — and
-//! rejects anything outside it as a proven pre-exec failure; the
-//! supervisor's own low-level short-timeout behaviour is
-//! unchanged. Time spent inside the output consumer callback is
-//! outside the supervisor's waits (documented on
-//! `execute_process`); bounded consumer enforcement is SE2a.3.
+//! Timeout domain: preparation defaults `timeout_s` to 300 s and
+//! honors the model's requested value as given. This layer only
+//! rejects a zero timeout as an out-of-domain prepared request; the
+//! supervisor's own low-level timeout behaviour is unchanged. Time
+//! spent inside the output consumer callback is outside the
+//! supervisor's waits (documented on `execute_process`); bounded
+//! consumer enforcement is SE2a.3.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -74,10 +70,10 @@ use super::unix::{
     DrainReport, DrainStop, UnixProcessSpec,
 };
 use super::{
-    build_child_environment, env_names_equal, CleanupStatus, CustodyId, CustodyReport, DispatchId,
-    ExecControl, ExecDialect, ExecOutcome, ExecResult, ExecutionSink, OutputExcerpt,
+    build_child_environment, sanitize_environment, CleanupStatus, CustodyId, CustodyReport,
+    DispatchId, ExecControl, ExecDialect, ExecOutcome, ExecResult, ExecutionSink, OutputExcerpt,
     OutputSnapshot, PreparedExecRequest, ResolvedShell, ResourceStatus, ShellExecutor,
-    ShutdownOutcome, StreamCaptureReport, StreamStop, MAX_SHELL_TIMEOUT_S,
+    ShutdownOutcome, StreamCaptureReport, StreamStop,
 };
 
 /// How the shell was selected for resolution.
@@ -278,9 +274,8 @@ pub fn invocation_args(dialect: ExecDialect, command: &str) -> Vec<OsString> {
     args
 }
 
-/// Recheck the pinned executable (exists, is a file, executable)
-/// and cwd (absolute, exists, is a directory). Existence/access
-/// only — this cannot and does not prove file identity.
+/// Recheck the pinned executable (exists, is a file, executable).
+/// Existence/access only — this cannot and does not prove file identity.
 fn recheck_pinned(req: &PreparedExecRequest) -> Result<(), String> {
     let executable = &req.shell.executable;
     if !executable.is_absolute() {
@@ -295,66 +290,15 @@ fn recheck_pinned(req: &PreparedExecRequest) -> Result<(), String> {
             executable.display()
         ));
     }
-    if !req.cwd.is_absolute() {
-        return Err(format!(
-            "pinned working directory '{}' is not absolute; refusing to fall back to an ancestor",
-            req.cwd.display()
-        ));
-    }
-    if !req.cwd.is_dir() {
-        return Err(format!(
-            "pinned working directory '{}' does not exist or is not a directory",
-            req.cwd.display()
-        ));
-    }
-    Ok(())
-}
-
-/// Validate a directly constructed prepared environment
-/// (SE2a.3 spec §5): every name must be nonempty and free of
-/// `=` and NUL, every value free of NUL, and no two names may
-/// collide under the platform's comparison
-/// ([`env_names_equal`] — case-insensitive on Windows, exact on
-/// Unix). Session preparation canonicalises its environments,
-/// so a violation here means the request was constructed
-/// outside preparation. Failures are content-free: they name
-/// the entry index and the defect class, never a name or value.
-pub fn validate_prepared_env(env: &[(OsString, OsString)]) -> Result<(), String> {
-    for (i, (name, value)) in env.iter().enumerate() {
-        let name_bytes = name.as_os_str().as_bytes();
-        if name_bytes.is_empty() {
-            return Err(format!(
-                "prepared environment entry {i} has an empty name; refusing before spawn"
-            ));
-        }
-        if name_bytes.contains(&b'=') || name_bytes.contains(&0) {
-            return Err(format!(
-                "prepared environment entry {i} has an unrepresentable name; refusing before spawn"
-            ));
-        }
-        if value.as_os_str().as_bytes().contains(&0) {
-            return Err(format!(
-                "prepared environment entry {i} has an unrepresentable value; refusing before spawn"
-            ));
-        }
-        for (j, (other, _)) in env.iter().enumerate().skip(i + 1) {
-            if env_names_equal(name, other) {
-                return Err(format!(
-                    "prepared environment entries {i} and {j} duplicate a name under the \
-                     platform comparison; refusing before spawn"
-                ));
-            }
-        }
-    }
     Ok(())
 }
 
 /// Translate a prepared request into the supervisor's spec.
-/// Every pinned field is carried through unchanged; translation
-/// failures are proven pre-exec failures (the caller maps them to
-/// `ExecOutcome::SpawnFailed`, the only safely retryable outcome).
+/// Every pinned field is carried through unchanged after dropping invalid
+/// environment entries; errors are pre-exec failures (the caller maps them
+/// to `ExecOutcome::SpawnFailed`).
 pub fn spec_from_prepared(req: &PreparedExecRequest) -> Result<UnixProcessSpec, String> {
-    validate_prepared_env(&req.env)?;
+    let env = sanitize_environment(&req.env);
     match req.shell.dialect {
         ExecDialect::Bash | ExecDialect::Sh => {}
         ExecDialect::PowerShell7 => {
@@ -365,23 +309,8 @@ pub fn spec_from_prepared(req: &PreparedExecRequest) -> Result<UnixProcessSpec, 
             );
         }
     }
-    if req.command.is_empty() {
-        return Err("command is empty; refusing".to_string());
-    }
-    if req.command.contains('\0') {
-        return Err("command contains NUL; refusing".to_string());
-    }
     if req.timeout.is_zero() {
         return Err("prepared timeout is zero; outside the effective request domain".to_string());
-    }
-    if req.timeout.as_secs() > MAX_SHELL_TIMEOUT_S
-        || (req.timeout.as_secs() == MAX_SHELL_TIMEOUT_S && req.timeout.subsec_nanos() > 0)
-    {
-        return Err(format!(
-            "prepared timeout {:?} exceeds the {} s ceiling; preparation must clamp and report, \
-             never pass an out-of-domain timeout to the executor",
-            req.timeout, MAX_SHELL_TIMEOUT_S
-        ));
     }
     recheck_pinned(req)?;
     let args = invocation_args(req.shell.dialect, &req.command);
@@ -391,8 +320,7 @@ pub fn spec_from_prepared(req: &PreparedExecRequest) -> Result<UnixProcessSpec, 
         let mut argv: Vec<&[u8]> = Vec::with_capacity(args.len() + 1);
         argv.push(req.shell.executable.as_os_str().as_bytes());
         argv.extend(args.iter().map(|a| a.as_bytes()));
-        let env_joined: Vec<Vec<u8>> = req
-            .env
+        let env_joined: Vec<Vec<u8>> = env
             .iter()
             .map(|(k, v)| {
                 let mut joined = Vec::with_capacity(k.len() + 1 + v.len());
@@ -412,7 +340,7 @@ pub fn spec_from_prepared(req: &PreparedExecRequest) -> Result<UnixProcessSpec, 
         executable: req.shell.executable.clone(),
         args,
         cwd: req.cwd.clone(),
-        env: req.env.clone(),
+        env,
         timeout: req.timeout,
         timeout_clamped: req.timeout_clamped,
     })
@@ -785,7 +713,7 @@ mod tests {
             },
             cwd: PathBuf::from("/tmp"),
             env: env_with_path("/usr/bin:/bin"),
-            timeout: std::time::Duration::from_secs(120),
+            timeout: std::time::Duration::from_secs(300),
             timeout_clamped: false,
             output_limits: OutputLimits::default(),
             redaction: RedactionConfig::default(),
@@ -912,7 +840,7 @@ mod tests {
     }
 
     #[test]
-    fn translation_rejects_out_of_domain_and_unpinned_requests() {
+    fn translation_carries_requests_and_checks_only_the_pinned_executable() {
         // PowerShell dialect refuses on the Unix transport.
         let pwsh = PreparedExecRequest {
             shell: ResolvedShell {
@@ -923,7 +851,7 @@ mod tests {
         };
         assert!(spec_from_prepared(&pwsh).unwrap_err().contains("SE2b"));
 
-        // Missing executable / missing cwd / relative pins refuse.
+        // Missing executable refuses; cwd is not pre-judged.
         let missing_exe = PreparedExecRequest {
             shell: ResolvedShell {
                 dialect: ExecDialect::Bash,
@@ -936,44 +864,60 @@ mod tests {
             cwd: PathBuf::from("/definitely/not/here"),
             ..prepared("true")
         };
-        assert!(spec_from_prepared(&missing_cwd).is_err());
+        assert!(spec_from_prepared(&missing_cwd).is_ok());
         let relative_cwd = PreparedExecRequest {
             cwd: PathBuf::from("relative/dir"),
             ..prepared("true")
         };
-        assert!(spec_from_prepared(&relative_cwd).is_err());
+        assert!(spec_from_prepared(&relative_cwd).is_ok());
 
-        // Timeout domain: zero and over-ceiling refuse; the clamped
-        // ceiling itself is in domain.
+        // Timeout: zero is out of domain; large requested values are
+        // honored as given with no harness ceiling.
         let zero = PreparedExecRequest {
             timeout: std::time::Duration::ZERO,
             ..prepared("true")
         };
         assert!(spec_from_prepared(&zero).is_err());
         let over = PreparedExecRequest {
-            timeout: std::time::Duration::from_secs(MAX_SHELL_TIMEOUT_S + 1),
+            timeout: std::time::Duration::from_secs(601),
             ..prepared("true")
         };
-        assert!(spec_from_prepared(&over).is_err());
-        let at_ceiling = PreparedExecRequest {
-            timeout: std::time::Duration::from_secs(MAX_SHELL_TIMEOUT_S),
-            timeout_clamped: true,
-            ..prepared("true")
-        };
-        assert!(spec_from_prepared(&at_ceiling).is_ok());
+        let spec = spec_from_prepared(&over).unwrap();
+        assert_eq!(spec.timeout, std::time::Duration::from_secs(601));
+        assert!(!spec.timeout_clamped);
 
-        // NUL in the command refuses without echoing content.
+        // Empty command and NUL command pass translation; NUL fails at
+        // spawn representation without leaking content.
+        assert!(spec_from_prepared(&prepared("")).is_ok());
         let nul = prepared("echo a\0SECRET");
-        let err = spec_from_prepared(&nul).unwrap_err();
-        assert!(err.contains("NUL"), "{err}");
-        assert!(!err.contains("SECRET"), "error must not leak content: {err}");
+        assert!(spec_from_prepared(&nul).is_ok());
+        let result = execute_prepared(&nul, ExecControl::new(), |_| {});
+        match result.outcome {
+            ExecOutcome::SpawnFailed(reason) => {
+                assert!(reason.contains("NUL"), "{reason}");
+                assert!(!reason.contains("SECRET"), "error must not leak content: {reason}");
+            }
+            other => panic!("NUL command must fail at spawn, got {other:?}"),
+        }
+
+        // Invalid environment entries are dropped while valid entries stay.
+        let mixed = PreparedExecRequest {
+            env: vec![
+                (OsString::from("KEEP"), OsString::from("yes")),
+                (OsString::from(""), OsString::from("drop")),
+                (OsString::from("BAD=NAME"), OsString::from("drop")),
+                (OsString::from("NUL"), OsString::from("drop\0value")),
+            ],
+            ..prepared("true")
+        };
+        let spec = spec_from_prepared(&mixed).unwrap();
+        assert_eq!(spec.env, vec![(OsString::from("KEEP"), OsString::from("yes"))]);
     }
 
     #[test]
     fn transport_size_boundaries_are_enforced_before_spawn() {
         // Per-string: a single string at the limit fits; one byte
-        // over refuses. (The command source ceiling of 128 KiB is
-        // a separate parse-time bound; this is transport capacity.)
+        // over refuses. This is OS transport capacity, not a source bound.
         let at_limit = "a".repeat(super::super::unix::MAX_ARG_STRING_BYTES - 1);
         let argv: Vec<&[u8]> = vec![at_limit.as_bytes()];
         assert!(transport_size_error(&argv, &[]).is_none());

@@ -406,6 +406,10 @@ fn shell_declaration_and_structured_message_encoding_preserve_tool_free_shape() 
     assert!(description.contains("bash"));
     assert!(description.contains("/pinned/work"));
     assert!(description.contains("cwd defaults to the pinned invocation directory"));
+    assert!(description.contains("timeout_s defaults to 300"));
+    assert!(description.contains("honoured as given"));
+    assert!(!description.contains("clamped to 600"));
+    assert!(!description.contains("defaults to 120"));
     assert!(!description.contains("executable"));
     assert!(!description.contains("environment"));
     let schema = &declaration["function"]["parameters"];
@@ -555,19 +559,16 @@ fn shell_argument_decoding_is_strict() {
         r#"{"command":"x","timeout_s":null}"#,
         r#"{"command":"x","unknown":true}"#,
         r#"{"command":"a","command":"b"}"#,
-        r#"{"command":"a\u0000b"}"#,
-        r#"{"command":"x","cwd":"a\u0000b"}"#,
     ] {
         assert!(
             decode_shell_arguments(bad).is_err(),
             "arguments should be rejected: {bad}"
         );
     }
-    let too_long =
-        json!({"command": "x".repeat(gev_ai::exec::MAX_SHELL_COMMAND_BYTES + 1)}).to_string();
-    assert!(decode_shell_arguments(&too_long)
-        .unwrap_err()
-        .contains("source bound"));
+    // Command size and embedded NUL are not argument-decoding checks.
+    let huge = json!({"command": "x".repeat(200 * 1024)}).to_string();
+    assert!(decode_shell_arguments(&huge).is_ok());
+    assert!(decode_shell_arguments(r#"{"command":"a\u0000b","cwd":"c\u0000d"}"#).is_ok());
     let duplicate = decode_shell_arguments(r#"{"command":"a","command":"b"}"#).unwrap_err();
     assert!(duplicate.contains("duplicate JSON field"));
 }

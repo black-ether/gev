@@ -36,7 +36,6 @@ use gev_ai::exec::{
 };
 use gev_ai::session::LoggerAttachRefusal;
 use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -852,40 +851,42 @@ fn decision6_exclusions_have_observable_shell_effects() {
 }
 
 #[test]
-fn invalid_direct_prepared_env_is_rejected_before_fork() {
+fn invalid_direct_prepared_env_entries_are_dropped_and_execution_continues() {
     let _g = serial();
     let dir = gev_ai::temp::TestDir::new("se2a3-invalid-env");
     let cwd = std::fs::canonicalize(dir.path()).unwrap();
     let executor = UnixShellExecutor::new();
-    let marker = dir.path().join("must-not-run");
-    let command = format!("touch {}", marker.display());
 
     let cases: Vec<Vec<(OsString, OsString)>> = vec![
-        // Duplicate name.
-        vec![(s("PATH"), s("/usr/bin:/bin")), (s("PATH"), s("/bin"))],
+        // Duplicate name: last write wins, execution continues.
+        vec![
+            (s("PATH"), s("/usr/bin:/bin")),
+            (s("PATH"), s("/bin")),
+            (s("KEEP"), s("kept")),
+        ],
         // Name containing '='.
-        vec![(s("BAD=NAME"), s("x"))],
+        vec![(s("BAD=NAME"), s("x")), (s("KEEP"), s("kept"))],
         // Empty name.
-        vec![(s(""), s("x"))],
+        vec![(s(""), s("x")), (s("KEEP"), s("kept"))],
         // Value containing NUL.
-        vec![(s("OK"), OsString::from_vec(vec![b'a', 0, b'b']))],
+        vec![(s("OK"), s("a\0b")), (s("KEEP"), s("kept"))],
     ];
     for (i, env) in cases.into_iter().enumerate() {
         let result = run(
             &executor,
-            &request(50 + i as u64, &command, &cwd, env),
+            &request(50 + i as u64, "exec /usr/bin/env", &cwd, env),
         );
-        match &result.outcome {
-            ExecOutcome::SpawnFailed(message) => {
-                assert!(
-                    message.contains("prepared environment"),
-                    "content-free rejection: {message}"
-                );
-            }
-            other => panic!("case {i}: expected SpawnFailed, got {other:?}"),
-        }
+        assert!(
+            matches!(result.outcome, ExecOutcome::Exited(0)),
+            "case {i}: invalid entries must be dropped, got {:?}",
+            result.outcome
+        );
+        let text = &result.output.text;
+        assert!(text.lines().any(|line| line == "KEEP=kept"), "case {i}: {text}");
+        assert!(!text.contains("BAD=NAME"), "case {i}: {text}");
+        assert!(!text.lines().any(|line| line == "=x"), "case {i}: {text}");
+        assert!(!text.lines().any(|line| line == "OK=a"), "case {i}: {text}");
     }
-    assert!(!marker.exists(), "invalid env must never fork");
 }
 
 #[test]

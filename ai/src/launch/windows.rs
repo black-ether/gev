@@ -539,22 +539,27 @@ mod tests {
                 build_windows_environment_block(&env).unwrap()
             );
         }
-        let invalid_cases = vec![
+        for env in [
             vec![(OsString::from(""), OsString::from("x"))],
             vec![(OsString::from("A=B"), OsString::from("x"))],
-            vec![
-                (OsString::from("Path"), OsString::from("one")),
-                (OsString::from("PATH"), OsString::from("two")),
-            ],
-        ];
-        for env in invalid_cases {
+        ] {
             assert!(encode_environment_block(&env).is_err());
-            assert!(build_windows_environment_block(&env).is_err());
+            assert_eq!(build_windows_environment_block(&env).unwrap(), [0, 0]);
         }
+        let duplicate = vec![
+            (OsString::from("Path"), OsString::from("one")),
+            (OsString::from("PATH"), OsString::from("two")),
+        ];
+        assert!(encode_environment_block(&duplicate).is_err());
+        assert_eq!(
+            decode_environment_block(&build_windows_environment_block(&duplicate).unwrap()),
+            vec!["PATH=two".to_string()]
+        );
 
         // The restricted launcher preserves Windows hidden special entries,
-        // including inherited drive-current-directory entries; the separate
-        // prepared shell-environment contract stays stricter.
+        // including inherited drive-current-directory entries; the prepared
+        // shell-environment contract drops '=' names and continues with the
+        // rest.
         let special = vec![
             (OsString::from("=C:"), OsString::from(r"C:\work")),
             (OsString::from("=D:"), OsString::from(r"D:\other")),
@@ -569,9 +574,13 @@ mod tests {
                 r"Path=C:\Windows"
             ]
         );
-        let prepared_error = build_windows_environment_block(&special)
-            .expect_err("prepared shell contract rejects '=' names");
-        assert!(prepared_error.contains("unrepresentable name"), "{prepared_error}");
+        let prepared = build_windows_environment_block(&special).unwrap();
+        assert_eq!(
+            decode_environment_block(&prepared),
+            vec![
+                r"Path=C:\Windows"
+            ]
+        );
 
         for malformed in [
             vec![(OsString::from("="), OsString::from("x"))],

@@ -66,14 +66,13 @@ fn run(executor: &WindowsShellExecutor, req: PreparedExecRequest) -> ExecResult 
 #[test]
 fn pinned_validation_and_cancel_do_not_reserve_or_leak_input() {
     let executor = WindowsShellExecutor::default();
-    for case in 0..5 {
+    for case in 0..4 {
         let mut req = request("'private-data'");
         let control = ExecControl::new();
         match case {
             0 => control.cancel(),
             1 => req.cwd.push("missing-private-data"),
-            2 => req.env.push(("bad=name".into(), "private-data".into())),
-            3 => req
+            2 => req
                 .command
                 .push_str(&"x".repeat(WINDOWS_COMMAND_LINE_MAX_UTF16)),
             _ => req.shell.executable = req.cwd.join("absent-private-data/pwsh.exe"),
@@ -84,11 +83,26 @@ fn pinned_validation_and_cancel_do_not_reserve_or_leak_input() {
             assert_eq!(r.outcome, ExecOutcome::Cancelled);
         } else {
             assert!(matches!(&r.outcome, ExecOutcome::SpawnFailed(s)
-                if !s.contains("private-data") && (case != 3 || s.contains("32767"))));
+                if !s.contains("private-data") && (case != 2 || s.contains("32767"))));
         }
         assert!(r.stream.is_none() && r.custody_id.is_none());
         assert!(executor.custody_status_for_dispatch(dispatch).is_none());
     }
+}
+
+#[test]
+fn invalid_environment_entries_are_dropped_and_execution_continues() {
+    let executor = WindowsShellExecutor::new();
+    let mut req = request("$env:KEEP");
+    req.env.extend([
+        ("".into(), "drop".into()),
+        ("BAD=NAME".into(), "drop".into()),
+        ("NUL_VALUE".into(), "a\0b".into()),
+        ("KEEP".into(), "kept".into()),
+    ]);
+    let r = run(&executor, req);
+    assert_eq!(r.outcome, ExecOutcome::Exited(0), "{r:?}");
+    assert_eq!(r.output.text.trim(), "kept");
 }
 
 #[test]
