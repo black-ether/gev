@@ -641,9 +641,10 @@ impl ShellExecutor for UnixShellExecutor {
             Ok(reservation) => reservation,
             Err(reason) => return failed(reason),
         };
-        let collector = Arc::new(Mutex::new(BoundedCollector::with_redaction(
+        let collector = Arc::new(Mutex::new(BoundedCollector::with_redaction_and_spill(
             req.output_limits,
             req.redaction.secrets(),
+            req.redaction.spill(),
         )));
         let mailbox: Arc<Mutex<Option<OutputSnapshot>>> = Arc::new(Mutex::new(None));
         self.mailboxes

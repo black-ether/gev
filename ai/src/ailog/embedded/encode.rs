@@ -313,6 +313,10 @@ fn schema_key(s: &str) -> bool {
             | "turn_id" | "request_id" | "origin_turn" | "origin_request"
             | "ordinal" | "provider_index" | "provider_call_id" | "invocation_id"
             | "execution_id" | "status" | "slot_count" | "error_kind" | "raw_omitted"
+            | "artifact_status" | "artifact" | "path" | "persisted_bytes"
+            | "persisted_lines" | "available_start_line" | "available_end_line"
+            | "last_line_partial" | "omitted_start_line" | "omitted_end_line"
+            | "omitted_bytes" | "omitted_lines" | "total_bytes" | "total_lines"
     )
 }
 
@@ -563,7 +567,14 @@ impl Encoder<'_> {
             | "malformed" | "denied" | "lines" | "section" | "find" | "timeout" | "success"
             | "failed" | "bash" | "pwsh" | "complete" | "omitted" | "none" | "ok" | "exited"
             | "signalled" | "timed_out" | "spawn_failed" | "uncertain" | "truncated"
-            | "survivors_possible" | "powershell" | "zsh" | "sh" => self.field(k, v),
+            | "survivors_possible" | "powershell" | "zsh" | "sh" | "available"
+            | "partial_cap" | "partial_quota" | "partial_queue" | "partial_write"
+            | "omitted_storage_unavailable" | "omitted_storage_failure"
+            | "omitted_quota_exhausted" | "omitted_file_limit"
+            | "omitted_write_deadline" | "omitted_cancelled"
+            | "omitted_redaction_unavailable" | "omitted_reference_unfit" => {
+                self.field(k, v)
+            }
             _ => self.text(k, v),
         }
     }

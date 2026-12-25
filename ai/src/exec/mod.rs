@@ -20,8 +20,12 @@ use super::ailog::{
 
 pub mod collector;
 pub(crate) mod custody;
+pub mod spool;
 pub(crate) mod terminal;
 pub use custody::{ResourceState, ResourceStatus};
+pub use spool::{ArtifactReference, ArtifactStatus};
+#[cfg(any(test, feature = "test-support"))]
+pub use spool::SpoolFault;
 #[cfg(feature = "test-support")]
 pub use custody::shutdown_probe;
 #[cfg(any(test, feature = "test-support"))]
@@ -119,8 +123,14 @@ pub struct ResolvedShell {
     pub executable: PathBuf,
 }
 
-/// Model-facing output bounds: 2,000 lines or 50 KiB, whichever
-/// first; 25% head / 75% tail (B5).
+/// Model-facing output bounds: 2,000 lines or 50 KiB by default,
+/// whichever first; 25% head / 75% tail (B5). A profile may change
+/// the inline bounds only within the independent hard safety limits.
+pub const DEFAULT_OUTPUT_MAX_BYTES: usize = 50 * 1024;
+pub const DEFAULT_OUTPUT_MAX_LINES: usize = 2_000;
+pub const HARD_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+pub const HARD_MAX_OUTPUT_LINES: usize = 100_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutputLimits {
     pub max_lines: usize,
@@ -130,13 +140,22 @@ pub struct OutputLimits {
 impl Default for OutputLimits {
     fn default() -> Self {
         OutputLimits {
-            max_lines: 2_000,
-            max_bytes: 50 * 1024,
+            max_lines: DEFAULT_OUTPUT_MAX_LINES,
+            max_bytes: DEFAULT_OUTPUT_MAX_BYTES,
         }
     }
 }
 
 impl OutputLimits {
+    /// Resolve configured inline bounds while preserving the independent
+    /// hard memory/retention ceiling even for manually constructed configs.
+    pub fn configured(max_bytes: usize, max_lines: usize) -> OutputLimits {
+        OutputLimits {
+            max_bytes: max_bytes.clamp(1, HARD_MAX_OUTPUT_BYTES),
+            max_lines: max_lines.clamp(1, HARD_MAX_OUTPUT_LINES),
+        }
+    }
+
     /// Head share of the retention budget: 25%.
     pub fn head_bytes(&self) -> usize {
         self.max_bytes / 4
@@ -244,6 +263,8 @@ pub struct RedactionConfig {
     secrets: Vec<String>,
     /// Revision of the secret set when `secrets` was snapshotted.
     revision: u64,
+    /// Optional per-execution overflow spool attached by the Session.
+    spill: Option<spool::SpillHandle>,
 }
 
 impl RedactionConfig {
@@ -251,13 +272,27 @@ impl RedactionConfig {
         RedactionConfig {
             secrets,
             revision: 0,
+            spill: None,
         }
     }
 
     /// A config carrying the secret set's revision alongside the
     /// secrets taken in the same snapshot.
     pub fn with_revision(secrets: Vec<String>, revision: u64) -> RedactionConfig {
-        RedactionConfig { secrets, revision }
+        RedactionConfig {
+            secrets,
+            revision,
+            spill: None,
+        }
+    }
+
+    pub(crate) fn with_spill(mut self, spill: Option<spool::SpillHandle>) -> RedactionConfig {
+        self.spill = spill;
+        self
+    }
+
+    pub(crate) fn spill(&self) -> Option<spool::SpillHandle> {
+        self.spill.clone()
     }
 
     pub fn revision(&self) -> u64 {
@@ -1328,10 +1363,10 @@ pub fn write_execution_attempt(
 
 pub fn write_execution_end(logger: Option<&AiLogger>, turn_id: u64, result: &ExecResult) {
     let Some(logger) = logger else { return };
-    logger.execution_end(end_record(turn_id, result));
+    logger.execution_end(end_record(turn_id, result, "none"));
 }
 
-fn end_record(turn_id: u64, result: &ExecResult) -> ExecutionEndRecord {
+fn end_record(turn_id: u64, result: &ExecResult, artifact_status: &str) -> ExecutionEndRecord {
     ExecutionEndRecord {
         turn_id,
         execution_id: result.execution_id.0,
@@ -1348,7 +1383,7 @@ fn end_record(turn_id: u64, result: &ExecResult) -> ExecutionEndRecord {
         redactions: result.redactions,
         cleanup: result.cleanup.as_str().to_string(),
         capture_status: result.output.capture.as_str().to_string(),
-        artifact_status: "none".to_string(),
+        artifact_status: artifact_status.to_string(),
     }
 }
 
@@ -1500,6 +1535,24 @@ pub fn resolve_lexical_path(base: &Path, path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Test-support helper: drive the exact collector/spool pipeline for a
+/// prepared request over scripted byte chunks.
+#[cfg(any(test, feature = "test-support"))]
+pub fn collect_for_request(
+    req: &PreparedExecRequest,
+    chunks: &[&[u8]],
+) -> (OutputExcerpt, usize) {
+    let mut collector = collector::BoundedCollector::with_redaction_and_spill(
+        req.output_limits,
+        req.redaction.secrets(),
+        req.redaction.spill(),
+    );
+    for chunk in chunks {
+        collector.push(chunk);
+    }
+    collector.finish_with_redactions()
 }
 
 #[cfg(test)]

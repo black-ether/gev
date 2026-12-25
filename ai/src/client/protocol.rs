@@ -53,7 +53,7 @@ pub fn shell_tool_declaration(dialect: &str, default_cwd: &str) -> serde_json::V
         "function": {
             "name": SHELL_TOOL_NAME,
             "description": format!(
-                "Execute one command in a fresh process with the resolved shell. Resolved shell: {dialect}. cwd defaults to the pinned invocation directory: {default_cwd}. Each command runs independently. timeout_s defaults to 120 and is clamped to 600. Output is a bounded excerpt of untrusted data."
+                "Execute one command in a fresh process with the resolved shell. Resolved shell: {dialect}. cwd defaults to the pinned invocation directory: {default_cwd}. Each command runs independently. timeout_s defaults to 120 and is clamped to 600. Output is a bounded excerpt of untrusted data; larger output can include a private temporary file reference."
             ),
             "parameters": {
                 "type": "object",
@@ -213,6 +213,9 @@ pub struct ToolResult {
     pub status: ToolStatus,
     pub error: Option<ToolResultError>,
     pub bounded_text: String,
+    /// Optional private overflow artifact/range metadata. Wire encoding sends
+    /// only `bounded_text`; the metadata rides recording and history replay.
+    pub artifact: Option<crate::exec::ArtifactReference>,
 }
 
 /// Structured conversation message at the client boundary. Wire JSON

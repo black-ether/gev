@@ -4595,7 +4595,7 @@ fn d2_mixed_turn_links_only_the_inserted_message() {
         assert_eq!(row["dispatch_id"], starts[i]["dispatch_id"]);
         assert_eq!(row["origin_request"], starts[i]["origin_request"]);
         assert_eq!(row["exit_code"], 7);
-        assert_eq!(row["artifact_status"], "omitted_redaction_unavailable");
+        assert_eq!(row["artifact_status"], "none");
         let body: serde_json::Value = serde_json::from_slice(&bodies[i + 2]).unwrap();
         assert_eq!(
             row["observation"],
@@ -4983,5 +4983,1063 @@ fn native_recordings_scrub_provider_ids_and_arguments_while_linking_invocations(
             assert_eq!(call["arguments"], "[redacted]");
             assert!(call["provider_call_id"].as_str().unwrap().contains("[redacted]"));
         }
+    }
+}
+
+// ---- NT1 Step 4: private overflow storage and configurable inline limits ----
+
+struct OutputScript {
+    outcome: ExecOutcome,
+    chunks: Vec<Vec<u8>>,
+    cleanup: CleanupStatus,
+}
+
+struct CollectorExecutor {
+    scripts: Mutex<Vec<OutputScript>>,
+    calls: AtomicUsize,
+    cancel_gate: bool,
+    entered: AtomicBool,
+    finished: AtomicBool,
+}
+
+impl CollectorExecutor {
+    fn new(script: OutputScript) -> Arc<Self> {
+        Arc::new(Self {
+            scripts: Mutex::new(vec![script]),
+            calls: AtomicUsize::new(0),
+            cancel_gate: false,
+            entered: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+        })
+    }
+
+    fn new_many(scripts: Vec<OutputScript>) -> Arc<Self> {
+        Arc::new(Self {
+            scripts: Mutex::new(scripts),
+            calls: AtomicUsize::new(0),
+            cancel_gate: false,
+            entered: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+        })
+    }
+}
+
+impl ShellExecutor for CollectorExecutor {
+    fn custody_status(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
+    fn outstanding_custody(&self) -> Vec<gev_ai::exec::CustodyReport> {
+        Vec::new()
+    }
+
+    fn shutdown(&self, _deadline: Duration) -> gev_ai::exec::ShutdownOutcome {
+        gev_ai::exec::ShutdownOutcome::Drained
+    }
+
+    fn abandon_custody(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
+    fn execute(
+        &self,
+        req: PreparedExecRequest,
+        control: ExecControl,
+        _sink: Arc<dyn ExecutionSink>,
+    ) -> ExecResult {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let script = lock_unpoisoned(&self.scripts).remove(0);
+        let refs: Vec<&[u8]> = script.chunks.iter().map(|chunk| chunk.as_slice()).collect();
+        let (output, redactions) = gev_ai::exec::collect_for_request(&req, &refs);
+        self.entered.store(true, Ordering::SeqCst);
+        if self.cancel_gate {
+            while !control.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        self.finished.store(true, Ordering::SeqCst);
+        let outcome = if control.is_cancelled() {
+            ExecOutcome::Cancelled
+        } else {
+            script.outcome
+        };
+        let mut result = ExecResult::new(req.execution_id, outcome);
+        result.output = output;
+        result.redactions = redactions;
+        result.cleanup = script.cleanup;
+        result
+    }
+}
+
+fn output_script(outcome: ExecOutcome, chunks: &[&str]) -> OutputScript {
+    OutputScript {
+        outcome,
+        chunks: chunks.iter().map(|s| s.as_bytes().to_vec()).collect(),
+        cleanup: CleanupStatus::Complete,
+    }
+}
+
+fn file_lines(count: usize) -> String {
+    (1..=count)
+        .map(|n| format!("line-{n:03}\n"))
+        .collect::<String>()
+}
+
+fn artifact_path_from(observation: &str) -> Option<PathBuf> {
+    let start = observation.find("[output artifact: ")? + "[output artifact: ".len();
+    let end = observation[start..].find(';')? + start;
+    Some(PathBuf::from(&observation[start..end]))
+}
+
+#[test]
+fn nt1_step4_overflow_spools_and_reports_exact_ranges() {
+    let tmp = TempDir::new("step4-basic");
+    let stub = start_stub(vec![reply_shell(&shell_json("echo big", None, None)), reply_one("done")]);
+    let mut cfg = config(&tmp, &stub.base_url, true);
+    cfg.max_inline_output_bytes = 4096;
+    cfg.max_inline_output_lines = 6;
+    let logger = make_logger(&tmp);
+    let text = file_lines(30);
+    let exec = CollectorExecutor::new(output_script(ExecOutcome::Exited(0), &[&text]));
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        Some(logger.clone()),
+        Some(exec),
+    );
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let _ = wait_turn_end(&mut session);
+    let obs = observations(&session);
+    assert_eq!(obs.len(), 1, "{obs:?}");
+    let path = artifact_path_from(obs[0]).expect("artifact path in inline result");
+    assert!(path.is_absolute());
+    assert!(path.exists(), "{path:?}");
+    assert!(std::fs::read_to_string(&path).unwrap() == text);
+    assert!(obs[0].contains("available lines: 1-30"), "{}", obs[0]);
+    assert!(obs[0].contains("omitted lines: none"), "{}", obs[0]);
+    assert!(obs[0].len() <= cfg.max_inline_output_bytes);
+    assert!(obs[0].lines().count() <= cfg.max_inline_output_lines);
+    let results = session
+        .history()
+        .iter()
+        .find_map(|m| match m {
+            gev_ai::client::Message::ToolResults(results) => Some(results),
+            _ => None,
+        })
+        .unwrap();
+    let artifact = results[0].artifact.as_ref().expect("tool result artifact metadata");
+    assert_eq!(artifact.path, path);
+    assert_eq!(artifact.available_start_line, 1);
+    assert_eq!(artifact.available_end_line, 30);
+    assert_eq!(artifact.omitted_lines, 0);
+    let rows = events(&logger);
+    let native = &events_of(&rows, "native_result")[0];
+    assert_eq!(native["artifact_status"], "available");
+    assert_eq!(native["artifact"]["path"], path.to_string_lossy().as_ref());
+    let end = &events_of(&rows, "execution_end")[0];
+    assert_eq!(end["artifact_status"], "available");
+    assert_eq!(end["artifact"]["persisted_bytes"], text.len());
+    let saved = path.clone();
+    session.reset();
+    assert!(!saved.exists(), "reset reclaims session artifacts");
+    assert_eq!(session.test_spool_counts(), (0, 0, 0));
+}
+
+#[test]
+fn nt1_step4_profile_limits_and_redaction_apply_to_spool() {
+    let tmp = TempDir::new("step4-redact");
+    let stub = start_stub(vec![reply_shell(&shell_json("echo big", None, None)), reply_one("done")]);
+    let mut cfg = config(&tmp, &stub.base_url, true);
+    cfg.max_inline_output_bytes = 4096;
+    cfg.max_inline_output_lines = 10;
+    let secret = "SPOOL_SECRET_CANARY_42";
+    let mut text = String::new();
+    for i in 0..20 {
+        if i == 7 {
+            text.push_str(secret);
+        } else {
+            text.push_str(&format!("value-{i:02}"));
+        }
+        text.push('\n');
+    }
+    // The raw secret spans chunks and the inline truncation seam.
+    let pieces: Vec<&str> = text.as_bytes().chunks(17).map(|c| {
+        // These cuts are not all UTF-8 boundaries; use ASCII input only here.
+        std::str::from_utf8(c).unwrap()
+    }).collect();
+    let exec = CollectorExecutor::new(output_script(ExecOutcome::Exited(0), &pieces));
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        None,
+        Some(exec),
+    );
+    session.add_secret(Some(secret));
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let _ = wait_turn_end(&mut session);
+    let obs = observations(&session);
+    assert_eq!(obs.len(), 1, "{obs:?}");
+    assert!(!obs[0].contains(secret), "{}", obs[0]);
+    let path = artifact_path_from(obs[0]).expect("artifact path");
+    let persisted = std::fs::read_to_string(&path).unwrap();
+    assert!(!persisted.contains(secret), "secret persisted in artifact");
+    assert!(persisted.contains("[redacted]"));
+    assert!(persisted.contains("value-00\n") && persisted.contains("value-19\n"));
+    let artifact = session
+        .history()
+        .iter()
+        .find_map(|m| match m {
+            gev_ai::client::Message::ToolResults(r) => Some(r),
+            _ => None,
+        })
+        .unwrap()[0]
+        .artifact
+        .clone()
+        .unwrap();
+    assert_eq!(artifact.status, gev_ai::exec::ArtifactStatus::Available);
+    assert_eq!(artifact.available_end_line, 20);
+}
+
+#[test]
+fn nt1_step4_storage_failure_and_write_error_preserve_usable_inline() {
+    for (fault, expect_status) in [
+        (
+            gev_ai::exec::SpoolFault { create_failure: true, ..Default::default() },
+            "omitted_storage_unavailable",
+        ),
+        (
+            gev_ai::exec::SpoolFault { write_fail_after: Some(0), ..Default::default() },
+            "omitted_storage_failure",
+        ),
+    ] {
+        let tmp = TempDir::new("step4-fail");
+        let stub = start_stub(vec![reply_shell(&shell_json("echo big", None, None)), reply_one("done")]);
+        let mut cfg = config(&tmp, &stub.base_url, true);
+        cfg.max_inline_output_bytes = 4096;
+        cfg.max_inline_output_lines = 12;
+        let logger = make_logger(&tmp);
+        let text = file_lines(30);
+        let exec = CollectorExecutor::new(output_script(ExecOutcome::Exited(0), &[&text]));
+        let mut session = shell_session(
+            &cfg,
+            scope(&tmp, shell_file(&tmp)),
+            Some(logger.clone()),
+            Some(exec),
+        );
+        session.test_set_spool_fault(fault);
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let _ = wait_turn_end(&mut session);
+        let obs = observations(&session);
+        assert_eq!(obs.len(), 1, "{obs:?}");
+        assert!(artifact_path_from(obs[0]).is_none());
+        assert!(obs[0].contains("output truncated"), "{}", obs[0]);
+        assert!(obs[0].contains("line-001"), "{}", obs[0]);
+        assert!(obs[0].contains(expect_status), "{}", obs[0]);
+        assert!(obs[0].len() <= cfg.max_inline_output_bytes);
+        let rows = events(&logger);
+        assert_eq!(events_of(&rows, "execution_end")[0]["artifact_status"], expect_status);
+        assert_eq!(session.test_spool_counts(), (0, 0, 0));
+    }
+}
+
+#[test]
+fn nt1_step4_partial_write_and_long_line_ranges_match_persisted_bytes() {
+    let tmp = TempDir::new("step4-partial");
+    let stub = start_stub(vec![reply_shell(&shell_json("echo long", None, None)), reply_one("done")]);
+    let mut cfg = config(&tmp, &stub.base_url, true);
+    cfg.max_inline_output_bytes = 1024;
+    cfg.max_inline_output_lines = 6;
+    let text = format!("{}tail\nsecond\n", "界".repeat(600));
+    let exec = CollectorExecutor::new(output_script(ExecOutcome::Exited(0), &[&text]));
+    let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(exec));
+    // Fail after a byte count that cuts inside the first UTF-8 long line.
+    session.test_set_spool_fault(gev_ai::exec::SpoolFault {
+        write_fail_after: Some(31),
+        ..Default::default()
+    });
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let _ = wait_turn_end(&mut session);
+    let obs = observations(&session);
+    assert_eq!(obs.len(), 1, "{obs:?}");
+    let path = artifact_path_from(obs[0]).expect("partial artifact path");
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.len() <= 31, "persisted bytes {}", bytes.len());
+    let persisted = std::str::from_utf8(&bytes).expect("persisted prefix is valid UTF-8");
+    assert!(text.starts_with(persisted));
+    assert!(obs[0].contains("line 1 partial"), "{}", obs[0]);
+    assert!(obs[0].contains("partial_write"), "{}", obs[0]);
+    let results = session
+        .history()
+        .iter()
+        .find_map(|m| match m {
+            gev_ai::client::Message::ToolResults(r) => Some(r),
+            _ => None,
+        })
+        .unwrap();
+    let artifact = results[0].artifact.as_ref().unwrap();
+    assert_eq!(artifact.status, gev_ai::exec::ArtifactStatus::PartialWrite);
+    assert_eq!(artifact.persisted_bytes, bytes.len());
+    assert_eq!(artifact.available_end_line, 1);
+    assert!(artifact.last_line_partial);
+    assert_eq!(artifact.omitted_start_line, Some(1));
+    assert_eq!(artifact.omitted_end_line, Some(2));
+}
+
+#[test]
+fn nt1_step4_quota_file_limit_deadline_and_cleanup() {
+    let tmp = TempDir::new("step4-limits");
+    let request = shell_json("echo big", None, None);
+    let stub = start_stub(vec![
+        reply_shell(&request),
+        reply_shell(&request),
+        reply_shell(&request),
+        reply_shell(&request),
+        reply_one("done"),
+    ]);
+    let mut cfg = config(&tmp, &stub.base_url, true);
+    cfg.max_inline_output_bytes = 4096;
+    cfg.max_inline_output_lines = 6;
+    let logger = make_logger(&tmp);
+    let text = file_lines(40);
+    let exec = CollectorExecutor::new_many(vec![
+        output_script(ExecOutcome::Exited(0), &[&text]),
+        output_script(ExecOutcome::Exited(0), &[&text]),
+        output_script(ExecOutcome::Exited(0), &[&text]),
+        output_script(ExecOutcome::Exited(0), &[&text]),
+    ]);
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        Some(logger.clone()),
+        Some(exec),
+    );
+    session.test_set_spool_limits(200, 260, 4, Duration::from_millis(100));
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let (outs, _, _) = wait_dispatch(&mut session);
+    assert!(outs.iter().any(|o| matches!(o, Outcome::AnswerCompleted { disposition: AnswerDisposition::ToolBatch, .. })));
+    let _ = drive_until(&mut session, |batch| {
+        batch.iter().any(|o| matches!(o, Outcome::AnswerCompleted { disposition: AnswerDisposition::Final, .. }))
+    });
+    let obs = observations(&session);
+    assert_eq!(obs.len(), 4, "{obs:?}");
+    let p1 = artifact_path_from(obs[0]).expect("first partial cap");
+    let p2 = artifact_path_from(obs[1]).expect("second partial quota");
+    assert!(artifact_path_from(obs[2]).is_none(), "quota exhausted: {}", obs[2]);
+    assert!(obs[2].contains("omitted_quota_exhausted"), "{}", obs[2]);
+    assert_eq!(std::fs::metadata(&p1).unwrap().len(), 200);
+    assert_eq!(std::fs::metadata(&p2).unwrap().len(), 60);
+    assert!(obs[0].contains("partial_cap"), "{}", obs[0]);
+    assert!(obs[1].contains("partial_quota"), "{}", obs[1]);
+    let saved: Vec<PathBuf> = vec![p1, p2];
+    session.reset();
+    for path in &saved {
+        assert!(!path.exists(), "reset removes {path:?}");
+    }
+    assert_eq!(session.test_spool_counts(), (0, 0, 0));
+
+    // Slow storage: writer deadline degrades to inline-only, and the turn
+    // does not wait for the full delayed write.
+    let tmp2 = TempDir::new("step4-slow");
+    let stub2 = start_stub(vec![reply_shell(&request), reply_one("done")]);
+    let mut cfg2 = config(&tmp2, &stub2.base_url, true);
+    cfg2.max_inline_output_bytes = 4096;
+    cfg2.max_inline_output_lines = 6;
+    let exec2 = CollectorExecutor::new(output_script(ExecOutcome::Exited(0), &[&text]));
+    let mut session2 = shell_session(&cfg2, scope(&tmp2, shell_file(&tmp2)), None, Some(exec2));
+    session2.test_set_spool_limits(
+        gev_ai::exec::spool::MAX_ARTIFACT_BYTES,
+        gev_ai::exec::spool::MAX_SESSION_ARTIFACT_BYTES,
+        gev_ai::exec::spool::MAX_SESSION_ARTIFACTS,
+        Duration::from_millis(100),
+    );
+    session2.test_set_spool_fault(gev_ai::exec::SpoolFault {
+        write_delay: Some(Duration::from_secs(2)),
+        ..Default::default()
+    });
+    let started = Instant::now();
+    assert_eq!(send(&mut session2, &cfg2, "go"), SendOutcome::Dispatched);
+    let _ = wait_turn_end(&mut session2);
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "slow storage blocked turn for {elapsed:?}");
+    let obs2 = observations(&session2);
+    assert_eq!(obs2.len(), 1);
+    assert!(artifact_path_from(obs2[0]).is_none());
+    assert!(obs2[0].contains("omitted_write_deadline"), "{}", obs2[0]);
+    wait_until("cancelled slow writer settles", Duration::from_secs(3), || {
+        session2.test_spool_counts() == (0, 0, 0)
+    });
+}
+
+struct PausedCollectorExecutor {
+    script: Mutex<Option<OutputScript>>,
+    entered: Arc<AtomicBool>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl ShellExecutor for PausedCollectorExecutor {
+    fn custody_status(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
+    fn outstanding_custody(&self) -> Vec<gev_ai::exec::CustodyReport> {
+        Vec::new()
+    }
+
+    fn shutdown(&self, _deadline: Duration) -> gev_ai::exec::ShutdownOutcome {
+        gev_ai::exec::ShutdownOutcome::Drained
+    }
+
+    fn abandon_custody(&self, _id: gev_ai::exec::CustodyId) -> Option<gev_ai::exec::CustodyReport> {
+        None
+    }
+
+    fn execute(
+        &self,
+        req: PreparedExecRequest,
+        _control: ExecControl,
+        _sink: Arc<dyn ExecutionSink>,
+    ) -> ExecResult {
+        let script = lock_unpoisoned(&self.script).take().expect("one script");
+        let refs: Vec<&[u8]> = script.chunks.iter().map(|chunk| chunk.as_slice()).collect();
+        let (output, redactions) = gev_ai::exec::collect_for_request(&req, &refs);
+        self.entered.store(true, Ordering::SeqCst);
+        if let Some(rx) = lock_unpoisoned(&self.release).take() {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+        let mut result = ExecResult::new(req.execution_id, script.outcome);
+        result.output = output;
+        result.redactions = redactions;
+        result.cleanup = script.cleanup;
+        result
+    }
+}
+
+#[test]
+fn nt1_step4_changed_redaction_revision_withholds_inline_and_discards_artifact() {
+    let canary = "LATE_SPOOL_CANARY_77";
+    let tmp = TempDir::new("step4-late-secret");
+    let stub = start_stub(vec![reply_shell(&shell_json("echo big", None, None)), reply_one("done")]);
+    let mut cfg = config(&tmp, &stub.base_url, true);
+    cfg.max_inline_output_bytes = 4096;
+    cfg.max_inline_output_lines = 8;
+    let logger = make_logger(&tmp);
+    let text = format!(
+        "first\n{}middle\nlast\n",
+        format!("{canary}\n").repeat(30)
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let exec = Arc::new(PausedCollectorExecutor {
+        script: Mutex::new(Some(output_script(ExecOutcome::Exited(0), &[&text]))),
+        entered: Arc::new(AtomicBool::new(false)),
+        release: Mutex::new(Some(rx)),
+    });
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        Some(logger.clone()),
+        Some(exec.clone()),
+    );
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let _ = wait_dispatch(&mut session);
+    wait_until("collector executor entered", Duration::from_secs(5), || {
+        exec.entered.load(Ordering::SeqCst)
+    });
+    session.add_secret(Some(canary));
+    tx.send(()).unwrap();
+    let _ = wait_turn_end(&mut session);
+    let obs = observations(&session);
+    assert_eq!(obs.len(), 1, "{obs:?}");
+    assert!(!obs[0].contains(canary), "{}", obs[0]);
+    assert!(obs[0].contains("output omitted"), "{}", obs[0]);
+    assert!(artifact_path_from(obs[0]).is_none(), "{}", obs[0]);
+    assert_eq!(session.test_spool_counts(), (0, 0, 0));
+    let rows = events(&logger);
+    assert_eq!(
+        events_of(&rows, "execution_end")[0]["artifact_status"],
+        "omitted_redaction_unavailable"
+    );
+}
+
+#[test]
+fn nt1_step4_utf8_cap_newline_ranges_and_partial_writes_are_exact() {
+    // Cap exactly on a newline: 90 bytes = 10 complete lines.
+    {
+        let tmp = TempDir::new("step4-range-newline");
+        let stub = start_stub(vec![reply_shell(&shell_json("echo big", None, None)), reply_one("done")]);
+        let mut cfg = config(&tmp, &stub.base_url, true);
+        cfg.max_inline_output_bytes = 4096;
+        cfg.max_inline_output_lines = 5;
+        let text = file_lines(30);
+        let exec = CollectorExecutor::new(output_script(ExecOutcome::Exited(0), &[&text]));
+        let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(exec));
+        session.test_set_spool_limits(90, 1024 * 1024, 4, Duration::from_secs(1));
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let _ = wait_turn_end(&mut session);
+        let obs = observations(&session);
+        let path = artifact_path_from(obs[0]).expect("artifact");
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), 90);
+        assert_eq!(bytes, text.as_bytes()[..90]);
+        let artifact = session.history().iter().find_map(|m| match m {
+            gev_ai::client::Message::ToolResults(r) => Some(r),
+            _ => None,
+        }).unwrap()[0].artifact.clone().unwrap();
+        assert_eq!(artifact.status, gev_ai::exec::ArtifactStatus::PartialCap);
+        assert_eq!(artifact.available_end_line, 10);
+        assert!(!artifact.last_line_partial);
+        assert_eq!(artifact.omitted_start_line, Some(11));
+        assert_eq!(artifact.omitted_end_line, Some(30));
+        assert!(obs[0].contains("available lines: 1-10"), "{}", obs[0]);
+        assert!(obs[0].contains("omitted lines: 11-30"), "{}", obs[0]);
+    }
+    // Cap inside a line: 95 bytes = 10 lines plus a partial 11th.
+    {
+        let tmp = TempDir::new("step4-range-partial");
+        let stub = start_stub(vec![reply_shell(&shell_json("echo big", None, None)), reply_one("done")]);
+        let mut cfg = config(&tmp, &stub.base_url, true);
+        cfg.max_inline_output_bytes = 4096;
+        cfg.max_inline_output_lines = 5;
+        let text = file_lines(30);
+        let exec = CollectorExecutor::new(output_script(ExecOutcome::Exited(0), &[&text]));
+        let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(exec));
+        session.test_set_spool_limits(95, 1024 * 1024, 4, Duration::from_secs(1));
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let _ = wait_turn_end(&mut session);
+        let obs = observations(&session);
+        let path = artifact_path_from(obs[0]).expect("artifact");
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), 95);
+        assert_eq!(bytes, text.as_bytes()[..95]);
+        assert!(obs[0].contains("available lines: 1-11 (line 11 partial)"), "{}", obs[0]);
+        assert!(obs[0].contains("omitted lines: 11-30"), "{}", obs[0]);
+        let artifact = session.history().iter().find_map(|m| match m {
+            gev_ai::client::Message::ToolResults(r) => Some(r),
+            _ => None,
+        }).unwrap()[0].artifact.clone().unwrap();
+        assert!(artifact.last_line_partial);
+        assert_eq!(artifact.available_end_line, 11);
+        assert_eq!(artifact.omitted_start_line, Some(11));
+    }
+    // UTF-8 cap never splits a code point; the discarded tail of the cut
+    // character is not reported as persisted bytes.
+    {
+        let tmp = TempDir::new("step4-range-utf8");
+        let stub = start_stub(vec![reply_shell(&shell_json("echo big", None, None)), reply_one("done")]);
+        let mut cfg = config(&tmp, &stub.base_url, true);
+        cfg.max_inline_output_bytes = 1024;
+        cfg.max_inline_output_lines = 8;
+        let text = "界".repeat(1000);
+        let exec = CollectorExecutor::new(output_script(ExecOutcome::Exited(0), &[&text]));
+        let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(exec));
+        session.test_set_spool_limits(10, 1024 * 1024, 4, Duration::from_secs(1));
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let _ = wait_turn_end(&mut session);
+        let obs = observations(&session);
+        let path = artifact_path_from(obs[0]).expect("artifact");
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), 9, "cap floors to a UTF-8 boundary");
+        assert_eq!(std::str::from_utf8(&bytes).unwrap(), "界界界");
+        let artifact = session.history().iter().find_map(|m| match m {
+            gev_ai::client::Message::ToolResults(r) => Some(r),
+            _ => None,
+        }).unwrap()[0].artifact.clone().unwrap();
+        assert_eq!(artifact.status, gev_ai::exec::ArtifactStatus::PartialCap);
+        assert_eq!(artifact.available_end_line, 1);
+        assert!(artifact.last_line_partial);
+        assert_eq!(artifact.persisted_bytes, 9);
+        assert_eq!(artifact.omitted_bytes, 3000 - 9);
+    }
+    // Short OS-style writes are looped until the complete artifact is persisted.
+    {
+        let tmp = TempDir::new("step4-short-writes");
+        let stub = start_stub(vec![reply_shell(&shell_json("echo big", None, None)), reply_one("done")]);
+        let mut cfg = config(&tmp, &stub.base_url, true);
+        cfg.max_inline_output_bytes = 4096;
+        cfg.max_inline_output_lines = 5;
+        let text = file_lines(40);
+        let exec = CollectorExecutor::new(output_script(ExecOutcome::Exited(0), &[&text]));
+        let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(exec));
+        session.test_set_spool_fault(gev_ai::exec::SpoolFault {
+            write_chunk_limit: Some(7),
+            ..Default::default()
+        });
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let _ = wait_turn_end(&mut session);
+        let obs = observations(&session);
+        let path = artifact_path_from(obs[0]).expect("artifact");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(obs[0].contains("available lines: 1-40"), "{}", obs[0]);
+    }
+}
+
+#[test]
+fn nt1_step4_file_limit_cancel_and_drop_lifecycle() {
+    // File-count limit, quota/file release on reset, and allocation after reset.
+    {
+        let tmp = TempDir::new("step4-file-limit");
+        let req = shell_json("echo big", None, None);
+        let two = tool_reply(
+            &[
+                native_call(0, "call_a", &req),
+                native_call(1, "call_b", &req),
+            ],
+            "",
+            (10, 2),
+        );
+        let stub = start_stub(vec![
+            two,
+            reply_one("done"),
+            reply_shell(&req),
+            reply_one("done again"),
+        ]);
+        let mut cfg = config(&tmp, &stub.base_url, true);
+        cfg.max_inline_output_bytes = 4096;
+        cfg.max_inline_output_lines = 5;
+        let text = file_lines(30);
+        let exec = CollectorExecutor::new_many(vec![
+            output_script(ExecOutcome::Exited(0), &[&text]),
+            output_script(ExecOutcome::Exited(0), &[&text]),
+            output_script(ExecOutcome::Exited(0), &[&text]),
+        ]);
+        let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(exec));
+        session.test_set_spool_limits(1024, 1024 * 1024, 1, Duration::from_secs(1));
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let (_, _, _) = wait_dispatch(&mut session);
+        let _ = wait_turn_end(&mut session);
+        let obs = observations(&session);
+        assert_eq!(obs.len(), 2, "{obs:?}");
+        let p1 = artifact_path_from(obs[0]).expect("first artifact");
+        assert!(artifact_path_from(obs[1]).is_none(), "{}", obs[1]);
+        assert!(obs[1].contains("omitted_file_limit"), "{}", obs[1]);
+        session.reset();
+        assert!(!p1.exists());
+        assert_eq!(session.test_spool_counts(), (0, 0, 0));
+        assert_eq!(send(&mut session, &cfg, "again"), SendOutcome::Dispatched);
+        let _ = wait_turn_end(&mut session);
+        let obs2 = observations(&session);
+        assert_eq!(obs2.len(), 1, "{obs2:?}");
+        let p2 = artifact_path_from(obs2[0]).expect("artifact after reset");
+        assert!(p2.exists());
+        drop(session);
+        assert!(!p2.exists(), "drop reclaims retained artifact");
+    }
+    // Cancellation while the writer is delayed discards the artifact and
+    // records the cancelled status without blocking the turn.
+    {
+        let tmp = TempDir::new("step4-cancel");
+        let stub = start_stub(vec![reply_shell(&shell_json("echo big", None, None))]);
+        let mut cfg = config(&tmp, &stub.base_url, true);
+        cfg.max_inline_output_bytes = 4096;
+        cfg.max_inline_output_lines = 5;
+        let logger = make_logger(&tmp);
+        let text = file_lines(100);
+        let exec = Arc::new(CollectorExecutor {
+            scripts: Mutex::new(vec![output_script(ExecOutcome::Exited(0), &[&text])]),
+            calls: AtomicUsize::new(0),
+            cancel_gate: true,
+            entered: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+        });
+        let mut session = shell_session(
+            &cfg,
+            scope(&tmp, shell_file(&tmp)),
+            Some(logger.clone()),
+            Some(exec.clone()),
+        );
+        session.test_set_spool_limits(
+            gev_ai::exec::spool::MAX_ARTIFACT_BYTES,
+            gev_ai::exec::spool::MAX_SESSION_ARTIFACT_BYTES,
+            gev_ai::exec::spool::MAX_SESSION_ARTIFACTS,
+            Duration::from_secs(2),
+        );
+        session.test_set_spool_fault(gev_ai::exec::SpoolFault {
+            write_delay: Some(Duration::from_secs(2)),
+            ..Default::default()
+        });
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let _ = wait_dispatch(&mut session);
+        wait_until("executor fed collector", Duration::from_secs(5), || {
+            exec.entered.load(Ordering::SeqCst)
+        });
+        session.cancel();
+        wait_until("cancel reached executor", Duration::from_secs(5), || {
+            exec.finished.load(Ordering::SeqCst)
+        });
+        wait_until("cancelled spool releases", Duration::from_secs(5), || {
+            session.test_spool_counts() == (0, 0, 0)
+        });
+        let _ = session.poll();
+        let rows = events(&logger);
+        let ends = events_of(&rows, "execution_end");
+        if let Some(end) = ends.first() {
+            assert_eq!(end["outcome"], "cancelled");
+            assert_eq!(end["artifact_status"], "omitted_cancelled");
+        }
+        assert!(observations(&session).is_empty());
+    }
+}
+
+#[test]
+fn nt1_step4_embedded_recording_carries_artifact_metadata() {
+    let _bootstrap_lock = lock_unpoisoned(&EMBEDDED_BOOTSTRAP_TEST_LOCK);
+    use gev_ai::ailog::{bootstrap_embedded_logger, RecordingStatus};
+    let tmp = TempDir::new("step4-embedded");
+    let stub = start_stub(vec![reply_shell(&shell_json("echo big", None, None)), reply_one("done")]);
+    let mut cfg = config(&tmp, &stub.base_url, true);
+    cfg.max_inline_output_bytes = 4096;
+    cfg.max_inline_output_lines = 6;
+    let text = file_lines(30);
+    let exec = CollectorExecutor::new(output_script(ExecOutcome::Exited(0), &[&text]));
+    let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(exec));
+    #[cfg(windows)]
+    let base = tmp.0.join("logs");
+    #[cfg(unix)]
+    let base = tmp.0.canonicalize().unwrap().join("logs");
+    let (logger, close) = bootstrap_embedded_logger(&base, session.id(), || {
+        Some((
+            vec![Some("z".into())],
+            serde_json::json!({"capabilities": {"shell": true}}),
+        ))
+    })
+    .unwrap();
+    session.attach_logger(logger.clone()).unwrap();
+    session.add_secret(Some("z"));
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let _ = wait_turn_end(&mut session);
+    assert_eq!(
+        close.close(Instant::now() + Duration::from_secs(1)),
+        RecordingStatus::Complete
+    );
+    let rows = events(&logger);
+    let ends = events_of(&rows, "execution_end");
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0]["artifact_status"], "available");
+    assert_eq!(ends[0]["artifact"]["available_end_line"], 30);
+    assert!(ends[0]["artifact"]["path"].as_str().is_some());
+    let results = events_of(&rows, "native_result");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["artifact_status"], "available");
+    assert_eq!(results[0]["artifact"]["total_lines"], 30);
+    let all = std::fs::read_to_string(logger.session_dir().join("events.jsonl")).unwrap();
+    let _ = all;
+}
+
+fn start_handler_stub(
+    expected: usize,
+    handler: impl Fn(usize, &[u8]) -> String + Send + 'static,
+) -> Stub {
+    scrub_proxy_env();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let seen = bodies.clone();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let failures = dropped.clone();
+    std::thread::spawn(move || {
+        for index in 0..expected {
+            let (mut stream, _) = listener.accept().expect("handler stub accept");
+            let body = (|| -> std::io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut body_at = None;
+                while body_at.is_none() {
+                    let n = stream.read(&mut chunk)?;
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = find(&buf, b"\r\n\r\n") {
+                        body_at = Some(pos + 4);
+                    }
+                }
+                let body_at = body_at.ok_or(std::io::ErrorKind::UnexpectedEof)?;
+                let head = String::from_utf8_lossy(&buf[..body_at]).to_string();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                while buf.len() < body_at + len {
+                    let n = stream.read(&mut chunk)?;
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                if buf.len() < body_at + len {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                Ok(buf[body_at..body_at + len].to_vec())
+            })();
+            let body = match body {
+                Ok(body) => body,
+                Err(_) => {
+                    failures.fetch_add(1, Ordering::SeqCst);
+                    continue;
+                }
+            };
+            lock_unpoisoned(&seen).push(body.clone());
+            let response = handler(index, &body);
+            if stream.write_all(response.as_bytes()).is_err() || stream.flush().is_err() {
+                failures.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    Stub {
+        base_url: format!("http://{addr}/v1"),
+        bodies,
+        dropped,
+    }
+}
+
+#[cfg(unix)]
+fn shell_quote_single(path: &Path) -> String {
+    let text = path.to_str().expect("UTF-8 runtime path");
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn nt1_step4_subsequent_native_shell_call_retrieves_advertised_omitted_output() {
+    let retrieve_lines = (20usize, 25usize);
+    let stub = start_handler_stub(3, move |index, body| match index {
+        0 => {
+            #[cfg(unix)]
+            let command = "i=1; while [ \"$i\" -le 60 ]; do printf 'line-%03d\\n' \"$i\"; i=$((i + 1)); done";
+            #[cfg(windows)]
+            let command = "1..60 | ForEach-Object { 'line-{0:D3}' -f $_ }";
+            reply_shell(&shell_json(command, None, None))
+        }
+        1 => {
+            let request: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let tool = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "tool")
+                .expect("first tool result");
+            let content = tool["content"].as_str().unwrap();
+            assert!(content.contains("[output artifact: "), "{content}");
+            assert!(content.contains("available lines: 1-60"), "{content}");
+            assert!(!content.contains("line-020"), "inline omitted middle: {content}");
+            let path_text = content
+                .split("[output artifact: ")
+                .nth(1)
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap();
+            let path = PathBuf::from(path_text);
+            assert!(path.is_absolute() && path.exists(), "{path:?}");
+            #[cfg(unix)]
+            let command = format!(
+                "sed -n '{},{}p' {}",
+                retrieve_lines.0,
+                retrieve_lines.1,
+                shell_quote_single(&path)
+            );
+            #[cfg(windows)]
+            let command = {
+                let text = path.to_str().unwrap().replace('\'', "''");
+                format!(
+                    "Get-Content -LiteralPath '{}' | Select-Object -Skip {} -First {}",
+                    text,
+                    retrieve_lines.0 - 1,
+                    retrieve_lines.1 - retrieve_lines.0 + 1
+                )
+            };
+            reply_shell(&shell_json(&command, None, None))
+        }
+        _ => reply_one("retrieved and done"),
+    });
+    let tmp = TempDir::new("step4-retrieve");
+    let mut cfg = config(&tmp, &stub.base_url, true);
+    cfg.max_inline_output_bytes = 4096;
+    cfg.max_inline_output_lines = 12;
+    #[cfg(unix)]
+    let (scope, executor): (ExecScope, Arc<dyn ShellExecutor>) = {
+        use gev_ai::exec::{ExecDialect, ResolvedShell};
+        use gev_ai::exec::unix_shell::UnixShellExecutor;
+        let scope = ExecScope::new(
+            std::env::current_dir().unwrap(),
+            ResolvedShell {
+                dialect: ExecDialect::Sh,
+                executable: PathBuf::from("/bin/sh"),
+            },
+            vec![(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))],
+        );
+        (scope, Arc::new(UnixShellExecutor::new()))
+    };
+    #[cfg(windows)]
+    let (scope, executor): (ExecScope, Arc<dyn ShellExecutor>) = {
+        use gev_ai::exec::windows_shell::{resolve_windows_shell, ShellSelection};
+        use gev_ai::exec::WindowsShellExecutor;
+        let shell = resolve_windows_shell(
+            ShellSelection::Explicit("pwsh"),
+            &std::env::vars_os().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let scope = ExecScope::new(
+            tmp.0.path().to_path_buf(),
+            shell,
+            vec![(
+                OsString::from("SystemRoot"),
+                std::env::var_os("SystemRoot").unwrap(),
+            )],
+        );
+        (scope, Arc::new(WindowsShellExecutor::new()))
+    };
+    let mut session = shell_session(&cfg, scope, None, Some(executor));
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    assert!(
+        outcomes.iter().any(|o| matches!(
+            o,
+            Outcome::AnswerCompleted { disposition: AnswerDisposition::Final, .. }
+        )),
+        "{outcomes:?}"
+    );
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 3);
+    let follow_body: serde_json::Value = serde_json::from_slice(&bodies[2]).unwrap();
+    let tool_results: Vec<&str> = follow_body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert_eq!(tool_results.len(), 2);
+    assert!(tool_results[0].contains("[output artifact: "), "{}", tool_results[0]);
+    for line in retrieve_lines.0..=retrieve_lines.1 {
+        let needle = format!("line-{line:03}");
+        assert!(
+            tool_results[1].contains(&needle),
+            "retrieved tool result missing {needle}: {}",
+            tool_results[1]
+        );
+    }
+    assert!(!tool_results[1].contains("line-001"));
+}
+
+#[test]
+fn nt1_step4_default_limits_trigger_overflow_and_escaped_secret_redacts_in_file() {
+    // Default limits: 2,000 lines / 50 KiB. A 2,100-line output spills and
+    // the inline result stays within the default bounds.
+    {
+        let tmp = TempDir::new("step4-default-lines");
+        let stub = start_stub(vec![reply_shell(&shell_json("echo big", None, None)), reply_one("done")]);
+        let cfg = config(&tmp, &stub.base_url, true);
+        assert_eq!(cfg.max_inline_output_bytes, 51_200);
+        assert_eq!(cfg.max_inline_output_lines, 2_000);
+        let text = (1..=2_100).map(|n| format!("row-{n}\n")).collect::<String>();
+        let exec = CollectorExecutor::new(output_script(ExecOutcome::Exited(0), &[&text]));
+        let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(exec));
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let _ = wait_turn_end(&mut session);
+        let obs = observations(&session);
+        assert_eq!(obs.len(), 1, "{obs:?}");
+        assert!(obs[0].len() <= 51_200, "inline bytes {}", obs[0].len());
+        assert!(obs[0].lines().count() <= 2_000, "inline lines {}", obs[0].lines().count());
+        let path = artifact_path_from(obs[0]).expect("artifact from default line overflow");
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(persisted, text);
+        assert!(obs[0].contains("available lines: 1-2100"), "{}", obs[0]);
+    }
+    // Escaped credential spelling is redacted across chunks and persisted bytes.
+    {
+        let tmp = TempDir::new("step4-escaped-secret");
+        let stub = start_stub(vec![reply_shell(&shell_json("echo big", None, None)), reply_one("done")]);
+        let mut cfg = config(&tmp, &stub.base_url, true);
+        cfg.max_inline_output_bytes = 4096;
+        cfg.max_inline_output_lines = 6;
+        let secret = "raw\nsecret-line";
+        let escaped = "raw\\nsecret-line";
+        let mut text = String::new();
+        for i in 0..30 {
+            text.push_str(if i == 12 { escaped } else { "ordinary-line" });
+            text.push('\n');
+        }
+        // Feed narrow chunks so the native and escaped spellings span chunks.
+        let chunks: Vec<&str> = (0..text.len())
+            .step_by(3)
+            .map(|at| &text[at..(at + 3).min(text.len())])
+            .collect();
+        let exec = CollectorExecutor::new(output_script(ExecOutcome::Exited(0), &chunks));
+        let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(exec));
+        session.add_secret(Some(secret));
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let _ = wait_turn_end(&mut session);
+        let obs = observations(&session);
+        assert_eq!(obs.len(), 1, "{obs:?}");
+        let path = artifact_path_from(obs[0]).expect("artifact");
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        assert!(!persisted.contains(escaped), "escaped secret persisted");
+        assert!(!persisted.contains("secret-line"), "secret fragment persisted");
+        assert!(persisted.contains("[redacted]"));
+        assert!(!obs[0].contains("secret-line"));
+    }
+}
+
+#[test]
+fn nt1_step4_small_inline_budget_keeps_artifact_reference_and_short_secret_withholds_file() {
+    {
+        let tmp = TempDir::new("step4-small-budget");
+        let stub = start_stub(vec![reply_shell(&shell_json("echo big", None, None)), reply_one("done")]);
+        let mut cfg = config(&tmp, &stub.base_url, true);
+        cfg.max_inline_output_bytes = 350;
+        cfg.max_inline_output_lines = 1;
+        let text = file_lines(30);
+        let exec = CollectorExecutor::new(output_script(ExecOutcome::Exited(0), &[&text]));
+        let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(exec));
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let _ = wait_turn_end(&mut session);
+        let content = session
+            .history()
+            .iter()
+            .find_map(|m| match m {
+                gev_ai::client::Message::ToolResults(results) => {
+                    Some(results[0].bounded_text.clone())
+                }
+                _ => None,
+            })
+            .expect("tool result");
+        assert!(content.len() <= 350, "{} bytes: {}", content.len(), content);
+        assert_eq!(content.lines().count(), 1, "{}", content);
+        let path = artifact_path_from(&content).expect("compact artifact reference");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(content.contains("available lines: 1-30"), "{}", content);
+    }
+    {
+        let tmp = TempDir::new("step4-short-secret");
+        let stub = start_stub(vec![reply_shell(&shell_json("echo big", None, None)), reply_one("done")]);
+        let mut cfg = config(&tmp, &stub.base_url, true);
+        cfg.max_inline_output_bytes = 4096;
+        cfg.max_inline_output_lines = 6;
+        let logger = make_logger(&tmp);
+        let text = file_lines(30);
+        let exec = CollectorExecutor::new(output_script(ExecOutcome::Exited(0), &[&text]));
+        let mut session = shell_session(
+            &cfg,
+            scope(&tmp, shell_file(&tmp)),
+            Some(logger.clone()),
+            Some(exec),
+        );
+        session.add_secret(Some("a"));
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let _ = wait_turn_end(&mut session);
+        let obs = observations(&session);
+        assert_eq!(obs.len(), 1, "{obs:?}");
+        assert!(artifact_path_from(obs[0]).is_none(), "{}", obs[0]);
+        assert!(!obs[0].contains('a'), "{}", obs[0]);
+        assert_eq!(session.test_spool_counts(), (0, 0, 0));
+        let rows = events(&logger);
+        let end = events_of(&rows, "execution_end")[0];
+        assert!(end.get("artifact").is_none());
+        assert_ne!(end["artifact_status"], "available");
     }
 }

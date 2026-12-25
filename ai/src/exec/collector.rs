@@ -18,6 +18,7 @@
 //! excerpt is identical.
 
 use super::{CaptureStatus, OutputExcerpt, OutputLimits};
+use super::spool::SpillHandle;
 use crate::ailog::StreamingRedactor;
 
 /// Fixed decode window: the collector never materialises more
@@ -279,6 +280,8 @@ pub struct BoundedCollector {
     redact_scratch: String,
     redactor: Option<StreamingRedactor>,
     boundary_safe_redaction: bool,
+    spill: Option<SpillHandle>,
+    spill_active: bool,
     sanitizer: Sanitizer,
     // Raw capture accounting.
     raw_bytes_observed: usize,
@@ -310,6 +313,8 @@ impl BoundedCollector {
             redact_scratch: String::new(),
             redactor: None,
             boundary_safe_redaction: false,
+            spill: None,
+            spill_active: false,
             sanitizer: Sanitizer::new(),
             raw_bytes_observed: 0,
             sanitised_bytes_produced: 0,
@@ -333,9 +338,21 @@ impl BoundedCollector {
     /// boundaries before retention, and the excerpt carries the
     /// boundary-safe attestation.
     pub fn with_redaction(limits: OutputLimits, secrets: &[String]) -> BoundedCollector {
+        Self::with_redaction_and_spill(limits, secrets, None)
+    }
+
+    /// Collector with boundary-safe redaction and an optional asynchronous
+    /// overflow spool. The spool receives exactly the sanitized, redacted
+    /// stream and only becomes active when an inline limit is crossed.
+    pub(crate) fn with_redaction_and_spill(
+        limits: OutputLimits,
+        secrets: &[String],
+        spill: Option<SpillHandle>,
+    ) -> BoundedCollector {
         let mut c = BoundedCollector::new(limits);
         c.redactor = Some(StreamingRedactor::new(secrets));
         c.boundary_safe_redaction = true;
+        c.spill = spill;
         c
     }
 
@@ -504,8 +521,17 @@ impl BoundedCollector {
                 return;
             }
             let full = std::mem::take(&mut self.full);
+            if let Some(spill) = &self.spill {
+                spill.start(full.as_bytes());
+                self.spill_active = true;
+            }
             self.begin_truncated(full);
             return;
+        }
+        if self.spill_active {
+            if let Some(spill) = &self.spill {
+                spill.push(s.as_bytes());
+            }
         }
         self.append_tail(s);
     }
@@ -644,6 +670,13 @@ impl BoundedCollector {
         } else {
             (self.full, CaptureStatus::Complete)
         };
+        if let Some(spill) = &self.spill {
+            if self.spill_active {
+                spill.finish_input();
+            } else {
+                spill.finish_empty();
+            }
+        }
         let retained_bytes = text.len();
         let retained_lines = count_lines(&text);
         let omitted_bytes = self.sanitised_bytes_produced.saturating_sub(retained_bytes);

@@ -10,6 +10,7 @@ pub(crate) struct Context {
     pub dialect: ExecDialect,
     pub cwd: PathBuf,
     pub secrets: SecretSet,
+    pub spill: Option<spool::SpillHandle>,
 }
 
 pub(crate) struct Observation {
@@ -17,6 +18,14 @@ pub(crate) struct Observation {
     pub withheld: bool,
     pub clipped: bool,
     pub revision: u64,
+    pub artifact: Option<ArtifactReference>,
+    pub artifact_status: ArtifactStatus,
+}
+
+pub(crate) struct Finished {
+    pub text: String,
+    pub artifact: Option<ArtifactReference>,
+    pub artifact_status: ArtifactStatus,
 }
 
 pub(crate) struct Evidence<'a> {
@@ -27,17 +36,42 @@ pub(crate) struct Evidence<'a> {
     pub observation: &'a Observation,
 }
 
-fn fits(s: &str) -> bool {
-    let limits = OutputLimits::default();
+fn fits_with(s: &str, limits: OutputLimits) -> bool {
     s.len() <= limits.max_bytes && count_lines(s) <= limits.max_lines
 }
 
-pub(crate) fn bounded_result(s: String) -> String {
-    if fits(&s) {
+#[cfg(test)]
+fn fits(s: &str) -> bool {
+    fits_with(s, OutputLimits::default())
+}
+
+pub(crate) fn bounded_result(s: String, limits: OutputLimits) -> String {
+    if fits_with(&s, limits) {
         s
     } else {
         String::new()
     }
+}
+
+/// Normalize registered secrets plus their JSON-escaped spellings for
+/// boundary-safe redaction in both the collector/spool and presentation.
+pub(crate) fn expanded_secret_keys(secrets: &[String], max_bytes: usize) -> Vec<String> {
+    let mut keys = secrets.to_vec();
+    let original = keys.len();
+    for i in 0..original {
+        let key = &keys[i];
+        if key.len() <= max_bytes {
+            let quoted = serde_json::to_string(key).expect("string");
+            if quoted.len() != key.len() + 2 {
+                let escaped = quoted[1..quoted.len() - 1].to_owned();
+                if !keys.iter().any(|existing| existing == &escaped) {
+                    keys.push(escaped);
+                }
+            }
+        }
+    }
+    keys.sort_unstable_by_key(|k| std::cmp::Reverse(k.len()));
+    keys
 }
 
 fn scrub(s: &str, keys: &[String], hits: &mut usize) -> String {
@@ -81,24 +115,182 @@ fn withhold(result: &mut ExecResult) {
     o.omitted_lines = o.sanitised_lines_produced;
 }
 
+fn resolve_artifact(
+    result: &ExecResult,
+    context: &Context,
+    keys: &[String],
+    revision: u64,
+    collected: u64,
+    withheld: bool,
+) -> (Option<ArtifactReference>, ArtifactStatus) {
+    let Some(spill) = &context.spill else {
+        return (None, ArtifactStatus::None);
+    };
+    if matches!(result.outcome, ExecOutcome::Cancelled) {
+        spill.discard();
+        return (None, ArtifactStatus::OmittedCancelled);
+    }
+    let redaction_unsafe = withheld
+        || (!keys.is_empty()
+            && (revision != collected
+                || (result.output.truncated() && !result.output.boundary_safe_redaction)));
+    if redaction_unsafe {
+        spill.discard();
+        return (None, ArtifactStatus::OmittedRedactionUnavailable);
+    }
+    let settled = spill.settle(spill.deadline());
+    let Some(path) = settled.path else {
+        return (None, settled.status);
+    };
+    // A registered key that also occurs inside the replacement token cannot
+    // be proven redacted in the persisted bytes (the presentation boundary
+    // uses a different marker); withhold the artifact rather than leak it.
+    if keys
+        .iter()
+        .any(|key| !key.is_empty() && "[redacted]".contains(key))
+    {
+        spill.discard();
+        return (None, ArtifactStatus::OmittedRedactionUnavailable);
+    }
+    let total_bytes = result.output.sanitised_bytes_produced;
+    let total_lines = result.output.sanitised_lines_produced;
+    let path_str = path.to_str();
+    if path_str.is_some_and(|p| keys.iter().any(|key| p.contains(key))) {
+        spill.discard();
+        return (None, ArtifactStatus::OmittedRedactionUnavailable);
+    }
+    let valid_path = path.is_absolute()
+        && path_str.is_some_and(|p| !p.is_empty() && !p.chars().any(char::is_control));
+    let valid_file = valid_path
+        && std::fs::metadata(&path).is_ok_and(|meta| {
+            meta.is_file() && meta.len() == settled.persisted_bytes as u64
+        });
+    if !valid_file
+        || settled.persisted_bytes == 0
+        || settled.persisted_bytes > total_bytes
+    {
+        spill.discard();
+        return (None, ArtifactStatus::OmittedReferenceUnfit);
+    }
+    let artifact = ArtifactReference::from_persisted(
+        path,
+        settled.status,
+        settled.persisted_bytes,
+        settled.newline_count,
+        settled.ends_newline,
+        total_bytes,
+        total_lines,
+    );
+    let status = artifact.status;
+    (Some(artifact), status)
+}
+
+fn artifact_line(
+    artifact: Option<&ArtifactReference>,
+    status: ArtifactStatus,
+) -> Option<String> {
+    if let Some(artifact) = artifact {
+        return Some(artifact.inline_notice());
+    }
+    match status {
+        ArtifactStatus::None
+        | ArtifactStatus::Available
+        | ArtifactStatus::OmittedReferenceUnfit
+        | ArtifactStatus::OmittedRedactionUnavailable => None,
+        other => Some(format!("[output artifact unavailable: {}]", other.as_str())),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compact_observation(
+    artifact: Option<&ArtifactReference>,
+    status: ArtifactStatus,
+    truncated: bool,
+    truncated_stats: Option<(usize, usize, usize, usize, usize, usize)>,
+    output: &str,
+    keys: &[String],
+    hits: &mut usize,
+    limits: OutputLimits,
+) -> Option<String> {
+    let mut line = if let Some(artifact) = artifact {
+        let full = scrub(&artifact.inline_notice(), keys, hits);
+        if !full.is_empty() && fits_with(&full, limits) {
+            full
+        } else {
+            scrub(&artifact.compact_notice(), keys, hits)
+        }
+    } else if let Some(line) = artifact_line(None, status) {
+        scrub(&line, keys, hits)
+    } else if truncated {
+        let (produced, retained, omitted, lines, retained_lines, omitted_lines) =
+            truncated_stats.unwrap_or((0, 0, 0, 0, 0, 0));
+        scrub(
+            &format!(
+                "[output truncated: {} bytes produced ({} retained, {} omitted); {} lines produced ({} retained, {} omitted)]",
+                produced, retained, omitted, lines, retained_lines, omitted_lines,
+            ),
+            keys,
+            hits,
+        )
+    } else {
+        scrub("[output unavailable]", keys, hits)
+    };
+    if line.is_empty() || !fits_with(&line, limits) {
+        if artifact.is_some() {
+            return None;
+        }
+        let fallback = scrub(
+            if truncated {
+                "[truncated]"
+            } else {
+                "[unavailable]"
+            },
+            keys,
+            hits,
+        );
+        if fallback.is_empty() || !fits_with(&fallback, limits) {
+            return None;
+        }
+        line = fallback;
+    }
+    let remaining_bytes = limits.max_bytes.saturating_sub(line.len() + 1);
+    let remaining_lines = limits.max_lines.saturating_sub(count_lines(&line));
+    if !output.is_empty() && remaining_bytes > 0 && remaining_lines > 0 {
+        if fits_with(
+            output,
+            OutputLimits {
+                max_bytes: remaining_bytes,
+                max_lines: remaining_lines,
+            },
+        ) {
+            line.push('\n');
+            line.push_str(output);
+        } else if remaining_lines >= 3 && remaining_bytes > 16 {
+            let kept = collector::presentation(
+                output,
+                OutputLimits {
+                    max_bytes: remaining_bytes,
+                    max_lines: remaining_lines,
+                },
+            );
+            let candidate = format!("{line}\n{kept}");
+            if fits_with(&candidate, limits) {
+                line = candidate;
+            }
+        }
+    }
+    fits_with(&line, limits).then_some(line)
+}
+
 fn normalize(
     result: &mut ExecResult,
     context: &Context,
     limits: OutputLimits,
     collected: u64,
 ) -> Observation {
-    let (mut keys, revision) = context.secrets.snapshot_with_revision();
+    let (snapshot, revision) = context.secrets.snapshot_with_revision();
     // A replacement executor can return JSON-escaped text as plain output.
-    for i in 0..keys.len() {
-        let key = &keys[i];
-        if key.len() <= OutputLimits::default().max_bytes {
-            let quoted = serde_json::to_string(key).expect("string");
-            if quoted.len() != key.len() + 2 {
-                keys.push(quoted[1..quoted.len() - 1].to_owned());
-            }
-        }
-    }
-    keys.sort_unstable_by_key(|k| std::cmp::Reverse(k.len()));
+    let keys = expanded_secret_keys(&snapshot, limits.max_bytes);
     let hits = &mut result.redactions;
     if let ExecOutcome::SpawnFailed(reason) | ExecOutcome::Uncertain(reason) = &mut result.outcome {
         *reason = detail(reason, &keys, hits);
@@ -136,36 +328,85 @@ fn normalize(
             normalize_excerpt(o, limits);
         }
     }
-    let (prefix, suffix) = format_execution_observation(context.dialect, &cwd, result, withheld);
-    let hits = &mut result.redactions;
-    let output = scrub(&result.output.text, &keys, hits);
-    let sep = if output.is_empty() { "" } else { "\n" };
-    let mut text = scrub(&format!("{prefix}{sep}{output}{suffix}"), &keys, hits);
-    let clipped = text.is_empty() || !fits(&text);
-    if clipped {
-        let notice = if output.contains("[redacted]") {
-            "\n[observation truncated to presentation limits, includes [redacted] replacements]"
-        } else {
-            "\n[observation truncated to presentation limits]"
-        };
-        let frame = format!("{prefix}{notice}{suffix}");
-        let limits = OutputLimits::default();
-        let available = OutputLimits {
-            max_bytes: limits.max_bytes.saturating_sub(frame.len() + 8),
-            max_lines: limits.max_lines.saturating_sub(count_lines(&frame) + 3),
-        };
-        let kept = collector::presentation(&output, available);
-        text = scrub(&format!("{prefix}\n{kept}{notice}{suffix}"), &keys, hits);
-        if text.is_empty() || !fits(&text) {
-            withheld = true;
-            text = bounded_result(scrub(&frame, &keys, hits));
+    let (mut artifact, mut artifact_status) =
+        resolve_artifact(result, context, &keys, revision, collected, withheld);
+    let mut final_withheld = withheld;
+    let clipped;
+    let final_text;
+    loop {
+        let line = artifact_line(artifact.as_ref(), artifact_status);
+        let (prefix, suffix) =
+            format_execution_observation(context.dialect, &cwd, result, final_withheld, line.as_deref());
+        let truncated = result.output.truncated();
+        let truncated_stats = Some((
+            result.output.sanitised_bytes_produced,
+            result.output.retained_bytes,
+            result.output.omitted_bytes,
+            result.output.sanitised_lines_produced,
+            result.output.retained_lines,
+            result.output.omitted_lines,
+        ));
+        let hits = &mut result.redactions;
+        let output = scrub(&result.output.text, &keys, hits);
+        let sep = if output.is_empty() { "" } else { "\n" };
+        let mut text = scrub(&format!("{prefix}{sep}{output}{suffix}"), &keys, hits);
+        let clipped_now = text.is_empty() || !fits_with(&text, limits);
+        let mut attempt_withheld = final_withheld;
+        if clipped_now {
+            let notice = if output.contains("[redacted]") {
+                "\n[observation truncated to presentation limits, includes [redacted] replacements]"
+            } else {
+                "\n[observation truncated to presentation limits]"
+            };
+            let frame = format!("{prefix}{notice}{suffix}");
+            let available = OutputLimits {
+                max_bytes: limits.max_bytes.saturating_sub(frame.len() + 8),
+                max_lines: limits.max_lines.saturating_sub(count_lines(&frame) + 3),
+            };
+            let kept = collector::presentation(&output, available);
+            text = scrub(&format!("{prefix}\n{kept}{notice}{suffix}"), &keys, hits);
+            if text.is_empty() || !fits_with(&text, limits) {
+                attempt_withheld = true;
+                let mut fallback = bounded_result(scrub(&frame, &keys, hits), limits);
+                if fallback.is_empty() {
+                    if let Some(compact) = compact_observation(
+                        artifact.as_ref(),
+                        artifact_status,
+                        truncated,
+                        truncated_stats,
+                        &output,
+                        &keys,
+                        hits,
+                        limits,
+                    ) {
+                        fallback = compact;
+                    } else if artifact.is_some() {
+                        if let Some(spill) = &context.spill {
+                            spill.discard();
+                        }
+                        artifact = None;
+                        artifact_status = ArtifactStatus::OmittedReferenceUnfit;
+                        continue;
+                    }
+                }
+                text = fallback;
+            }
         }
+        final_text = text;
+        clipped = clipped_now;
+        final_withheld = attempt_withheld;
+        break;
+    }
+    if let Some(reference) = &artifact {
+        artifact_status = reference.status;
     }
     Observation {
-        text,
+        text: final_text,
         clipped,
-        withheld,
+        withheld: final_withheld,
         revision,
+        artifact,
+        artifact_status,
     }
 }
 
@@ -182,7 +423,7 @@ pub(crate) fn finish(
     collected: u64,
     logger: Option<&AiLogger>,
     turn: u64,
-) -> String {
+) -> Finished {
     result.execution_id = id;
     result.timeout_clamped = clamped;
     let Some(context) = context else {
@@ -196,13 +437,20 @@ pub(crate) fn finish(
                 log.terminal_loss();
             }
         }
-        return String::new();
+        return Finished {
+            text: String::new(),
+            artifact: None,
+            artifact_status: ArtifactStatus::None,
+        };
     };
     let projected = catch_unwind(AssertUnwindSafe(|| {
         normalize(result, context, limits, collected)
     }));
     let Ok(observation) = projected else {
         withhold(result);
+        if let Some(spill) = &context.spill {
+            spill.discard();
+        }
         if let ExecOutcome::SpawnFailed(s) | ExecOutcome::Uncertain(s) = &mut result.outcome {
             s.clear();
         }
@@ -212,12 +460,16 @@ pub(crate) fn finish(
         if let Some(log) = logger {
             log.terminal_loss();
         }
-        return String::new();
+        return Finished {
+            text: String::new(),
+            artifact: None,
+            artifact_status: ArtifactStatus::None,
+        };
     };
     if let Some(log) = logger {
         if catch_unwind(AssertUnwindSafe(|| {
             log.terminal(
-                end_record(turn, result),
+                end_record(turn, result, observation.artifact_status.as_str()),
                 Evidence {
                     dispatch: dispatch.0,
                     request: context.request,
@@ -232,7 +484,11 @@ pub(crate) fn finish(
             log.terminal_loss();
         }
     }
-    observation.text
+    Finished {
+        text: observation.text,
+        artifact: observation.artifact,
+        artifact_status: observation.artifact_status,
+    }
 }
 
 fn format_execution_observation(
@@ -240,6 +496,7 @@ fn format_execution_observation(
     cwd: &str,
     result: &ExecResult,
     output_omitted_for_redaction: bool,
+    artifact_notice: Option<&str>,
 ) -> (String, String) {
     let mut summary = match &result.outcome {
         ExecOutcome::Exited(code) => format!("exited {code}"),
@@ -263,11 +520,6 @@ fn format_execution_observation(
         summary,
         result.duration.as_millis()
     );
-    // SE2a.3 stream accounting: an incomplete stream capture
-    // is stated next to the result, never folded into the
-    // retention-truncation line below (the two are different
-    // facts). Byte counts are drain-observed lower bounds
-    // when unobserved output may remain.
     if let Some(stream) = &result.stream {
         if !stream.complete || stream.unobserved_remaining_possible {
             out.push_str(&format!(
@@ -323,6 +575,10 @@ fn format_execution_observation(
                 ));
         }
     }
+    if let Some(notice) = artifact_notice {
+        out.push('\n');
+        out.push_str(notice);
+    }
     (prefix, out)
 }
 
@@ -338,6 +594,7 @@ mod tests {
             request: 1,
             invocation: None,
             secrets: SecretSet::new(),
+            spill: None,
         };
         context.secrets.add(Some("key"));
         for complete in [true, false] {
@@ -403,6 +660,7 @@ mod tests {
             request: 1,
             invocation: None,
             secrets: SecretSet::new(),
+            spill: None,
         };
         context.secrets.add(Some("key-canary"));
         for (bytes, lines, n) in [(1, 0, 0), (0, 1, 0), (0, 0, 51200)] {

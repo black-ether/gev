@@ -314,6 +314,15 @@ pub struct SelectionBlock {
     pub reason: String,
 }
 
+/// Default and hard safety bounds for the inline SHELL tool result.
+/// Profiles may lower or raise the inline limits within the hard
+/// bounds; no profile setting may disable the independent memory,
+/// queue, artifact or Session disk limits.
+pub const DEFAULT_MAX_INLINE_OUTPUT_BYTES: usize = 50 * 1024;
+pub const DEFAULT_MAX_INLINE_OUTPUT_LINES: usize = 2_000;
+pub const HARD_MAX_INLINE_OUTPUT_BYTES: usize = 1024 * 1024;
+pub const HARD_MAX_INLINE_OUTPUT_LINES: usize = 100_000;
+
 /// The typed capability configuration (C2/SE1): the
 /// behavioral toggles a named profile controls,
 /// shared through gev-ai so every host enforces the
@@ -372,6 +381,12 @@ pub struct AiConfig {
     /// The initial-context policy (see `ContextPolicy`):
     /// resolved from `ai.toml`'s `context_policy` key.
     pub context_policy: ContextPolicy,
+    /// Maximum inline SHELL tool-result bytes (resolved profile
+    /// limit, clamped to the independent hard safety bound at use).
+    pub max_inline_output_bytes: usize,
+    /// Maximum inline SHELL tool-result lines (resolved profile
+    /// limit, clamped to the independent hard safety bound at use).
+    pub max_inline_output_lines: usize,
     /// The profile this config was resolved under
     /// (C1): `default` for the built-in legacy regime,
     /// or the named profile's name. Carried for session
@@ -406,6 +421,8 @@ impl Default for AiConfig {
             credential: DEFAULT_CREDENTIAL.to_string(),
             system_prompt_extra: String::new(),
             context_policy: ContextPolicy::default(),
+            max_inline_output_bytes: DEFAULT_MAX_INLINE_OUTPUT_BYTES,
+            max_inline_output_lines: DEFAULT_MAX_INLINE_OUTPUT_LINES,
             profile_name: "default".to_string(),
             capabilities: Capabilities::default(),
             selection_block: None,
@@ -1083,6 +1100,8 @@ pub fn config_for(
         credential: provider.credential.clone(),
         system_prompt_extra: system_prompt_extra.to_string(),
         context_policy,
+        max_inline_output_bytes: DEFAULT_MAX_INLINE_OUTPUT_BYTES,
+        max_inline_output_lines: DEFAULT_MAX_INLINE_OUTPUT_LINES,
         profile_name: "default".to_string(),
         capabilities: Capabilities::default(),
         selection_block: None,
@@ -1112,6 +1131,8 @@ pub fn blocked_config(
         credential: String::new(),
         system_prompt_extra: system_prompt_extra.to_string(),
         context_policy,
+        max_inline_output_bytes: DEFAULT_MAX_INLINE_OUTPUT_BYTES,
+        max_inline_output_lines: DEFAULT_MAX_INLINE_OUTPUT_LINES,
         profile_name: "default".to_string(),
         capabilities: Capabilities::default(),
         selection_block: Some(block.clone()),

@@ -20,10 +20,11 @@ use super::client::{
 };
 use super::context::{est_messages_tokens, system_content};
 use super::exec::{
-    self, CleanupFailure, CleanupStatus, CustodyId, CustodyPhase, CustodyReport, CustodyWatch,
-    DispatchId, ExecControl, ExecDialect, ExecHandle, ExecOutcome, ExecResult, ExecScope,
-    ExecutionId, ExecutionSink, NullSink, OutputLimits, OutputSnapshot, PreparedExecRequest,
-    RedactionConfig, ShellExecutor, ShutdownOutcome, StreamCaptureReport,
+    self, ArtifactReference, ArtifactStatus, CleanupFailure, CleanupStatus, CustodyId,
+    CustodyPhase, CustodyReport, CustodyWatch, DispatchId, ExecControl, ExecDialect, ExecHandle,
+    ExecOutcome, ExecResult, ExecScope, ExecutionId, ExecutionSink, NullSink, OutputLimits,
+    OutputSnapshot, PreparedExecRequest, RedactionConfig, ShellExecutor, ShutdownOutcome,
+    StreamCaptureReport,
 };
 
 /// The whole-request soft cap, in estimated tokens: a
@@ -687,6 +688,8 @@ pub struct Session {
     /// Optional host sink for execution progress
     /// (snapshots only; default drops them).
     exec_sink: Arc<dyn ExecutionSink>,
+    /// Session-owned private overflow artifact manager (NT1 Step 4).
+    spool: exec::spool::SpoolManager,
     /// Registered secrets shared with the logger when one is
     /// attached; owned by Session otherwise, so redaction works
     /// independently of persistent logging.
@@ -802,6 +805,7 @@ impl Session {
             executor: None,
             exec_scope: None,
             exec_sink: Arc::new(NullSink),
+            spool: exec::spool::SpoolManager::new(),
             secrets: SecretSet::new(),
             last_request: None,
             live_description: None,
@@ -1499,6 +1503,7 @@ impl Session {
         self.disconnect_provider(RequestEndKind::Reset);
         self.transfer_execution_to_custody();
         self.close_turn_cancelled();
+        self.spool.reset();
         self.history.clear();
         self.replay_route = None;
         self.replay_blocked = false;
@@ -1664,6 +1669,28 @@ impl Session {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_spool_counts(&self) -> (usize, usize, usize) {
+        self.spool.counts()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_set_spool_fault(&mut self, fault: exec::SpoolFault) {
+        self.spool.set_fault(fault);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_set_spool_limits(
+        &mut self,
+        artifact_bytes: usize,
+        session_bytes: usize,
+        session_files: usize,
+        writer_deadline: Duration,
+    ) {
+        self.spool
+            .set_limits(artifact_bytes, session_bytes, session_files, writer_deadline);
+    }
+
     #[cfg(feature = "test-support")]
     pub fn gate_next_worker(&mut self, gate: Receiver<()>) {
         self.worker_gate = Some(gate);
@@ -1729,6 +1756,7 @@ impl Session {
             dialect: request.shell.dialect,
             cwd: request.cwd.clone(),
             secrets: self.secrets.clone(),
+            spill: request.redaction.spill(),
         };
         let invocation = context.invocation;
         let worker_request = request;
@@ -1866,6 +1894,7 @@ impl Session {
         if let Some(LiveWorker { handle, .. }) = &self.exec_handle {
             if handle.execution_id == id {
                 handle.control.cancel();
+                self.spool.cancel_execution(id);
                 return true;
             }
         }
@@ -2115,7 +2144,7 @@ impl Session {
                 }
             }
         }
-        let observation = exec::terminal::finish(
+        let finished = exec::terminal::finish(
             &mut result,
             context.as_ref(),
             exec_id,
@@ -2135,7 +2164,14 @@ impl Session {
             ExecOutcome::Exited(0) if result.cleanup == CleanupStatus::Complete => ToolStatus::Succeeded,
             _ => ToolStatus::Failed,
         };
-        self.settle_live_slot(exec_id, status, observation, outcomes);
+        self.settle_live_slot(
+            exec_id,
+            status,
+            finished.text,
+            finished.artifact,
+            finished.artifact_status,
+            outcomes,
+        );
         if self.pending_batch.as_ref().is_some_and(PendingBatch::drained)
             && self.advance_native_batch(outcomes) == PollEnd::Finished
         {
@@ -2361,6 +2397,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.signal_and_disconnect();
         self.transfer_execution_to_custody();
+        self.spool.close();
         if !self.token_backed {
             if let (Some((executor, _)), Some((_, id, dispatch))) = (&self.exec_custody, &self.hold_key) {
                 exec::retain_unconfirmed(*id, *dispatch, Some(executor.clone()), "missing registry token", self.terminal.clone());

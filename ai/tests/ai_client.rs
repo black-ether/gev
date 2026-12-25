@@ -153,6 +153,8 @@ fn cfg(base_url: &str) -> AiConfig {
         credential: String::new(),
         system_prompt_extra: String::new(),
         context_policy: gev_ai::client::ContextPolicy::Full,
+        max_inline_output_bytes: gev_ai::client::DEFAULT_MAX_INLINE_OUTPUT_BYTES,
+        max_inline_output_lines: gev_ai::client::DEFAULT_MAX_INLINE_OUTPUT_LINES,
         profile_name: "default".to_string(),
         capabilities: gev_ai::client::Capabilities::default(),
         selection_block: None,

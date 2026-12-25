@@ -229,6 +229,230 @@ impl Drop for TestDir {
     }
 }
 
+fn process_is_alive(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return true;
+        }
+        // SAFETY: kill(pid, 0) performs no signal delivery; it only probes
+        // existence/permission for this PID. ESRCH is the sole dead verdict.
+        let rc = unsafe { libc::kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: query-only handle; every successful handle is closed.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            let code = unsafe { GetLastError() };
+            return code != ERROR_INVALID_PARAMETER;
+        }
+        let mut code = 0u32;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut code) } != 0;
+        unsafe { CloseHandle(handle) };
+        !ok || code == 259
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Best-effort crash cleanup: remove stale `spool-` directories directly under
+/// the runtime purpose whose owning process is gone. Symlinks and names that
+/// do not carry a parseable PID are never touched; live PIDs are always kept.
+fn sweep_stale_runtime_dirs(root: &Path, tag: &str) {
+    let prefix = format!("{}-", sanitize_tag(tag));
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some(pid_text) = rest.split('-').next() else {
+            continue;
+        };
+        let Ok(pid) = pid_text.parse::<u32>() else {
+            continue;
+        };
+        if process_is_alive(pid) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let _ = fs::remove_dir_all(&path);
+    }
+}
+
+/// A short-lived private runtime directory under the gev-owned
+/// runtime purpose, removed recursively when the guard drops.
+/// Unix directories are born 0700; Windows directories are born
+/// with the protected current-user DACL and verified. Files inside
+/// are created exclusively and privately by [`RuntimeDir::create_file`].
+pub(crate) struct RuntimeDir {
+    path: PathBuf,
+}
+
+impl RuntimeDir {
+    pub(crate) fn create(tag: &str) -> io::Result<Self> {
+        let root = runtime_root().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "cannot allocate a gev runtime directory: no usable home directory and GEV_TMP_DIR is unset (no shared-temp fallback)",
+            )
+        })?;
+        create_dir_all_private(&root)?;
+        sweep_stale_runtime_dirs(&root, tag);
+        let stem = sanitize_tag(tag);
+        loop {
+            let path = root.join(format!("{stem}-{}", unique_suffix()));
+            match create_private_runtime_dir(&path) {
+                Ok(()) => {
+                    verify_private_runtime_dir(&path)?;
+                    return Ok(Self { path });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub(crate) fn create_file(
+        &self,
+        stem: &str,
+        extension: Option<&str>,
+    ) -> io::Result<(PathBuf, fs::File)> {
+        let stem = sanitize_tag(stem);
+        loop {
+            let mut name = format!("{stem}-{}", unique_suffix());
+            if let Some(ext) = extension {
+                name.push('.');
+                name.push_str(ext);
+            }
+            let path = self.path.join(name);
+            match create_private_runtime_file(&path) {
+                Ok(file) => return Ok((path, file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for RuntimeDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn create_private_runtime_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        create_dir_private(path)
+    }
+    #[cfg(windows)]
+    {
+        crate::gevcard::winacl::create_protected_directory(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::create_dir(path)
+    }
+}
+
+fn verify_private_runtime_dir(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        let _ = fs::remove_dir_all(path);
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "runtime directory is not a private directory",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            let _ = fs::remove_dir_all(path);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "runtime directory permissions are not owner-only",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        match crate::gevcard::winacl::assess_directory(path) {
+            Ok(crate::gevcard::winacl::AclVerdict::Ok) => {}
+            _ => {
+                let _ = fs::remove_dir_all(path);
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "runtime directory ACL is not private",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn create_private_runtime_file(path: &Path) -> io::Result<fs::File> {
+    #[cfg(windows)]
+    {
+        let file = crate::gevcard::winacl::create_protected_temp(path)?;
+        if !crate::gevcard::winacl::verify_landed(path) {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "runtime file ACL is not private",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        let file = private_file_mode(&mut options).open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(path)?.permissions().mode() & 0o077;
+            if mode != 0 {
+                drop(file);
+                let _ = fs::remove_file(path);
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "runtime file permissions are not owner-only",
+                ));
+            }
+        }
+        Ok(file)
+    }
+}
+
 /// A short-lived runtime artifact under the gev-owned runtime
 /// purpose, removed when the guard drops.
 pub struct RuntimeFile {
@@ -457,4 +681,40 @@ mod tests {
         assert_eq!(file_mode, 0o600, "runtime artifact file mode");
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn stale_spool_directory_from_dead_process_is_swept_but_live_is_kept() {
+        let root = runtime_root().expect("runtime root resolves in tests");
+        create_dir_all_private(&root).unwrap();
+        let mut child = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/C", "exit", "0"])
+                .spawn()
+        } else {
+            std::process::Command::new("sh")
+                .args(["-c", "exit 0"])
+                .spawn()
+        }
+        .unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        drop(child);
+        let stale = root.join(format!("spool-{dead}-0-0"));
+        let live = root.join(format!(
+            "spool-{}-424242-0",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&stale);
+        let _ = fs::remove_dir_all(&live);
+        fs::create_dir(&stale).unwrap();
+        fs::write(stale.join("output.txt"), b"stale").unwrap();
+        fs::create_dir(&live).unwrap();
+        fs::write(live.join("output.txt"), b"live").unwrap();
+        let fresh = RuntimeDir::create("spool").unwrap();
+        assert!(!stale.exists(), "dead process spool directory is swept");
+        assert!(live.exists(), "live process spool directory is kept");
+        drop(fresh);
+        let _ = fs::remove_dir_all(&live);
+    }
+
 }

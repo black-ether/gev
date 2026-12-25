@@ -882,7 +882,11 @@ impl Producer {
                 } else {
                     e.field("stream", ())?;
                 }
-                e.field("artifact_status", "omitted_redaction_unavailable")
+                if let Some(artifact) = &o.artifact {
+                    let value = serde_json::json!(artifact);
+                    e.value("artifact", &value)?;
+                }
+                e.tag("artifact_status", &r.artifact_status)
             },
         )
     }

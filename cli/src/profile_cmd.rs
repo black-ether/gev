@@ -205,6 +205,20 @@ fn show_profile(
             "  capabilities.shell: {}",
             if loaded.capabilities.shell { "enabled" } else { "disabled" }
         );
+        println!(
+            "  max_inline_output_bytes: {}",
+            loaded
+                .max_inline_output_bytes
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "51200 (profile default)".to_string())
+        );
+        println!(
+            "  max_inline_output_lines: {}",
+            loaded
+                .max_inline_output_lines
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "2000 (profile default)".to_string())
+        );
     }
     // The effective resolution, when a configuration
     // exists to resolve against.
@@ -378,6 +392,8 @@ fn capture_effective(
         },
         system_prompt_extra: Some(cfg.system_prompt_extra.clone()),
         context_policy: Some(cfg.context_policy),
+        max_inline_output_bytes: Some(cfg.max_inline_output_bytes),
+        max_inline_output_lines: Some(cfg.max_inline_output_lines),
         capabilities: cfg.capabilities,
     };
     let contents = profile::render_capture(&captured, disclosure.as_deref());
@@ -453,6 +469,8 @@ fn capture_from_profile(
         },
         system_prompt_extra: Some(cfg.system_prompt_extra.clone()),
         context_policy: Some(cfg.context_policy),
+        max_inline_output_bytes: Some(cfg.max_inline_output_bytes),
+        max_inline_output_lines: Some(cfg.max_inline_output_lines),
         capabilities: cfg.capabilities,
     };
     let note = format!(

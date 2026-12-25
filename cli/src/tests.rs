@@ -4788,3 +4788,49 @@ fn shell_driver_captures_and_retires_a_redispatch_when_time_or_interrupt_wins() 
         assert_eq!(stub.dropped(), 0);
     }
 }
+
+
+#[test]
+fn nt1_step4_cli_profile_resolves_inline_output_limits() {
+    let providers = AiProviders::from_toml_str(TWO_PROVIDERS);
+    let slice = gev_ai::aistate::AiSlice::default();
+    let dir = gev_ai::temp::TestDir::new("gev-step4-profile-limits");
+    std::fs::write(
+        dir.join("research.toml"),
+        "provider = \"Alpha\"\nmax_inline_output_bytes = 2048\nmax_inline_output_lines = 17\n",
+    )
+    .unwrap();
+    let sel = Selection {
+        profile: Some("research".to_string()),
+        ..Selection::NONE
+    };
+    let cfg = resolve_selection(&providers, &slice, &sel, &dir).unwrap();
+    assert_eq!(cfg.max_inline_output_bytes, 2048);
+    assert_eq!(cfg.max_inline_output_lines, 17);
+
+    std::fs::write(dir.join("research.toml"), "provider = \"Alpha\"\n").unwrap();
+    let cfg = resolve_selection(&providers, &slice, &sel, &dir).unwrap();
+    assert_eq!(
+        cfg.max_inline_output_bytes,
+        gev_ai::client::DEFAULT_MAX_INLINE_OUTPUT_BYTES
+    );
+    assert_eq!(
+        cfg.max_inline_output_lines,
+        gev_ai::client::DEFAULT_MAX_INLINE_OUTPUT_LINES
+    );
+
+    for invalid in [
+        "provider = \"Alpha\"\nmax_inline_output_bytes = 0\n",
+        "provider = \"Alpha\"\nmax_inline_output_lines = -3\n",
+        "provider = \"Alpha\"\nmax_inline_output_bytes = \"51200\"\n",
+        "provider = \"Alpha\"\nmax_inline_output_lines = 100001\n",
+    ] {
+        std::fs::write(dir.join("research.toml"), invalid).unwrap();
+        let err = resolve_selection(&providers, &slice, &sel, &dir).unwrap_err();
+        assert!(
+            err.contains("max_inline_output_"),
+            "invalid profile value is rejected explicitly: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

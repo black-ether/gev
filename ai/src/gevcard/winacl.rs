@@ -155,7 +155,8 @@ use windows_sys::Win32::Security::{
     TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, CREATE_NEW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE,
+    CreateDirectoryW, CreateFileW, CREATE_NEW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
+    FILE_GENERIC_WRITE,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -856,6 +857,26 @@ pub fn repair_file(path: &Path) -> io::Result<()> {
 /// post-landing verification for writes).
 pub fn verify_landed(path: &Path) -> bool {
     matches!(assess_file(path), Ok(AclVerdict::Ok))
+}
+
+/// Create a private directory at `path` with the intended protected
+/// descriptor applied at creation (exclusive: `CreateDirectoryW` fails
+/// if the path already exists). Used by the runtime spool and other
+/// gev-owned short-lived directories.
+pub fn create_protected_directory(path: &Path) -> io::Result<()> {
+    let principals = Principals::new()?;
+    let intended = intended_descriptor(&principals)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: intended.as_ptr() as *mut c_void,
+        bInheritHandle: 0,
+    };
+    let wide = wide_path(path);
+    let ok = unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Create the transaction temp at `path` with

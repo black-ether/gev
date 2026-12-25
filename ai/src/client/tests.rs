@@ -1647,6 +1647,8 @@ fn a8d_freshness_change_classifies_each_security_field() {
         credential: "alpha-main".to_string(),
         system_prompt_extra: String::new(),
         context_policy: ContextPolicy::Full,
+        max_inline_output_bytes: crate::client::DEFAULT_MAX_INLINE_OUTPUT_BYTES,
+        max_inline_output_lines: crate::client::DEFAULT_MAX_INLINE_OUTPUT_LINES,
         profile_name: "default".to_string(),
         capabilities: Capabilities::default(),
         selection_block: None,

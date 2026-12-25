@@ -3766,4 +3766,58 @@ mod tests {
         assert!(!map.contains_key("sess-old"));
         assert!(map.contains_key("sess-fresh"));
     }
+
+    #[test]
+    fn nt1_step4_daemon_resolves_profile_inline_output_limits() {
+        let root = gev_ai::temp::TestDir::new("gev-daemon-step4-limits");
+        std::fs::create_dir_all(root.join("profiles")).unwrap();
+        std::fs::write(
+            root.join("ai.toml"),
+            "[[providers]]\nname = \"Fixture\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"model-a\"\nauth = \"none\"\n",
+        )
+        .unwrap();
+        let mut request = request_from_turn(
+            &Turn::bare("q"),
+            &Selection::NONE,
+            "",
+            LogSetting::Off,
+            None,
+            false,
+        );
+        request.selection.profile = Some("work".to_string());
+        let profile = root.join("profiles").join("work.toml");
+        std::fs::write(
+            &profile,
+            "provider = \"Fixture\"\nmax_inline_output_bytes = 3000\nmax_inline_output_lines = 23\n",
+        )
+        .unwrap();
+        let cfg = resolve(&root, &request).expect("custom limits resolve");
+        assert_eq!(cfg.max_inline_output_bytes, 3000);
+        assert_eq!(cfg.max_inline_output_lines, 23);
+
+        std::fs::write(&profile, "provider = \"Fixture\"\n").unwrap();
+        let cfg = resolve(&root, &request).expect("omitted limits resolve");
+        assert_eq!(
+            cfg.max_inline_output_bytes,
+            gev_ai::client::DEFAULT_MAX_INLINE_OUTPUT_BYTES
+        );
+        assert_eq!(
+            cfg.max_inline_output_lines,
+            gev_ai::client::DEFAULT_MAX_INLINE_OUTPUT_LINES
+        );
+
+        for invalid in [
+            "provider = \"Fixture\"\nmax_inline_output_bytes = 0\n",
+            "provider = \"Fixture\"\nmax_inline_output_lines = true\n",
+            "provider = \"Fixture\"\nmax_inline_output_bytes = 1048577\n",
+        ] {
+            std::fs::write(&profile, invalid).unwrap();
+            let error = resolve(&root, &request).expect_err("invalid value rejects");
+            assert!(
+                error.contains("max_inline_output_"),
+                "daemon rejects invalid limits explicitly: {error}"
+            );
+        }
+    }
+
 }

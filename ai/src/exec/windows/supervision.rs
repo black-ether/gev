@@ -271,6 +271,7 @@ pub(crate) fn execute_process(
         control,
         OutputLimits::default(),
         &[],
+        None,
         &mut |_| {},
     )
 }
@@ -295,6 +296,7 @@ pub(crate) fn execute_with_output(
         control,
         limits,
         secrets,
+        None,
         progress,
     )
 }
@@ -310,6 +312,7 @@ pub(super) fn execute_with_output_using_policy(
     control: ExecControl,
     limits: OutputLimits,
     secrets: &[String],
+    spill: Option<crate::exec::spool::SpillHandle>,
     progress: &mut dyn FnMut(&BoundedCollector),
 ) -> WindowsProcessRun {
     let started = Instant::now();
@@ -469,7 +472,7 @@ pub(super) fn execute_with_output_using_policy(
             &mut setup, execution_id, timeout_clamped, started, ExecOutcome::SpawnFailed(reason),
         );
     }
-    let mut capture = Capture::new(limits, secrets, progress);
+    let mut capture = Capture::new_with_spill(limits, secrets, spill, progress);
     if let Err(reason) = setup.prepare_stdio() {
         return finish_prelaunch_run(
             &mut setup, execution_id, timeout_clamped, started, ExecOutcome::SpawnFailed(reason),

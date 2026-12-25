@@ -65,12 +65,19 @@ impl Session {
         advertised: bool,
         tail: impl IntoIterator<Item = &'a Message>,
     ) -> Result<Outbound, Refusal> {
+        let limits = OutputLimits::configured(
+            cfg.max_inline_output_bytes,
+            cfg.max_inline_output_lines,
+        );
         let mut messages = vec![Message::system(self.turn_system(cfg))];
         messages.extend(self.history.iter().chain(tail).cloned().map(|mut message| {
             if let Message::ToolResults(results) = &mut message {
                 for result in results {
-                    result.bounded_text =
-                        bounded_result(std::mem::take(&mut result.bounded_text), &self.secrets);
+                    result.bounded_text = bounded_result(
+                        std::mem::take(&mut result.bounded_text),
+                        &self.secrets,
+                        limits,
+                    );
                 }
             }
             message
@@ -276,7 +283,14 @@ impl Session {
                 execution_id: execution,
                 reason,
             });
-            self.record_slot(ToolStatus::Refused, Some(error), text, Some(outcomes));
+            self.record_slot(
+                ToolStatus::Refused,
+                Some(error),
+                text,
+                None,
+                ArtifactStatus::None,
+                Some(outcomes),
+            );
         }
         PollEnd::Finished
     }
@@ -307,7 +321,19 @@ impl Session {
                 .as_ref()
                 .map(|cfg| cfg.api_key_env.as_str()),
         );
-        let (secrets, revision) = self.secrets.snapshot_with_revision();
+        let (snapshot, revision) = self.secrets.snapshot_with_revision();
+        let limits = OutputLimits::configured(
+            self.turn_config
+                .as_ref()
+                .map(|cfg| cfg.max_inline_output_bytes)
+                .unwrap_or(crate::client::DEFAULT_MAX_INLINE_OUTPUT_BYTES),
+            self.turn_config
+                .as_ref()
+                .map(|cfg| cfg.max_inline_output_lines)
+                .unwrap_or(crate::client::DEFAULT_MAX_INLINE_OUTPUT_LINES),
+        );
+        let spill = self.spool.handle_for(execution_id);
+        let secrets = exec::terminal::expanded_secret_keys(&snapshot, limits.max_bytes);
         Ok((
             PreparedExecRequest {
                 execution_id,
@@ -318,8 +344,8 @@ impl Session {
                 env,
                 timeout: Duration::from_secs(timeout.min(exec::MAX_SHELL_TIMEOUT_S)),
                 timeout_clamped: timeout > exec::MAX_SHELL_TIMEOUT_S,
-                output_limits: OutputLimits::default(),
-                redaction: RedactionConfig::with_revision(secrets, revision),
+                output_limits: limits,
+                redaction: RedactionConfig::with_revision(secrets, revision).with_spill(spill),
             },
             executor,
         ))
@@ -330,6 +356,8 @@ impl Session {
         execution: ExecutionId,
         status: ToolStatus,
         text: String,
+        artifact: Option<ArtifactReference>,
+        artifact_status: ArtifactStatus,
         outcomes: &mut Vec<Outcome>,
     ) {
         let custody_blocked = self.execution_active();
@@ -342,7 +370,14 @@ impl Session {
         batch.live = false;
         batch.custody_blocked |= custody_blocked;
         let error = (status == ToolStatus::Failed).then_some(ToolResultError::Execution);
-        self.record_slot(status, error, text, Some(outcomes));
+        self.record_slot(
+            status,
+            error,
+            text,
+            artifact,
+            artifact_status,
+            Some(outcomes),
+        );
     }
 
     fn record_slot(
@@ -350,9 +385,16 @@ impl Session {
         status: ToolStatus,
         error: Option<ToolResultError>,
         text: String,
+        artifact: Option<ArtifactReference>,
+        artifact_status: ArtifactStatus,
         outcomes: Option<&mut Vec<Outcome>>,
     ) {
-        let text = bounded_result(text, &self.secrets);
+        let limits = self
+            .turn_config
+            .as_ref()
+            .map(|cfg| OutputLimits::configured(cfg.max_inline_output_bytes, cfg.max_inline_output_lines))
+            .unwrap_or_default();
+        let text = bounded_result(text, &self.secrets, limits);
         let batch = self.pending_batch.as_mut().expect("active batch");
         let next = batch.results.len();
         let slot = &batch.slots[next];
@@ -363,23 +405,25 @@ impl Session {
             status,
             bounded_text: text,
             error,
+            artifact,
         };
         if let Some(log) = &self.log {
-            log.native_activity(
-                batch.origin.turn,
-                "native_result",
-                &serde_json::json!({
-                    "turn_id": batch.origin.turn,
-                    "request_id": batch.origin.request,
-                    "ordinal": call.ordinal,
-                    "provider_index": call.provider_index,
-                    "provider_call_id": result.provider_call_id,
-                    "invocation_id": result.invocation_id,
-                    "execution_id": slot.execution.0,
-                    "status": status,
-                    "error_kind": error,
-                }),
-            );
+            let mut payload = serde_json::json!({
+                "turn_id": batch.origin.turn,
+                "request_id": batch.origin.request,
+                "ordinal": call.ordinal,
+                "provider_index": call.provider_index,
+                "provider_call_id": result.provider_call_id,
+                "invocation_id": result.invocation_id,
+                "execution_id": slot.execution.0,
+                "status": status,
+                "error_kind": error,
+                "artifact_status": artifact_status.as_str(),
+            });
+            if let Some(artifact) = &result.artifact {
+                payload["artifact"] = serde_json::json!(artifact);
+            }
+            log.native_activity(batch.origin.turn, "native_result", &payload);
         }
         if let Some(outcomes) = outcomes {
             outcomes.push(Outcome::NativeToolSettled {
@@ -397,6 +441,11 @@ impl Session {
         };
         let live = batch.live;
         let remaining = batch.slots.len() - batch.results.len();
+        let executions: Vec<ExecutionId> =
+            batch.slots.iter().map(|slot| slot.execution).collect();
+        for execution_id in executions {
+            self.spool.cancel_execution(execution_id);
+        }
         for index in 0..remaining {
             let (status, detail) = if index == 0 && live {
                 (ToolStatus::Cancelled, "[gev shell: invocation cancelled]")
@@ -406,7 +455,14 @@ impl Session {
                     "[gev shell: invocation skipped after cancellation]",
                 )
             };
-            self.record_slot(status, None, detail.into(), None);
+            self.record_slot(
+                status,
+                None,
+                detail.into(),
+                None,
+                ArtifactStatus::OmittedCancelled,
+                None,
+            );
         }
         let batch = self.pending_batch.take().unwrap();
         self.record_batch(&batch.origin, batch.slots.len(), "cancelled");
@@ -490,9 +546,9 @@ impl Session {
     }
 }
 
-fn bounded_result(text: String, secrets: &SecretSet) -> String {
+fn bounded_result(text: String, secrets: &SecretSet, limits: OutputLimits) -> String {
     let (text, _) = secrets.redact(&text);
-    let text = exec::terminal::bounded_result(text);
+    let text = exec::terminal::bounded_result(text, limits);
     let keys = secrets.snapshot();
     if !text.is_empty() && !keys.iter().any(|key| text.contains(key)) {
         return text;

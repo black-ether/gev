@@ -936,9 +936,13 @@ impl AiLogger {
         if let Storage::Embedded(p) = &self.storage {
             p.end(&rec, Some(evidence));
         } else {
-            self.execution_end_linked(rec, evidence.invocation.map(|invocation| {
-                (invocation, evidence.dispatch, evidence.request)
-            }));
+            self.execution_end_linked(
+                rec,
+                evidence.invocation.map(|invocation| {
+                    (invocation, evidence.dispatch, evidence.request)
+                }),
+                Some(&evidence.observation.artifact),
+            );
         }
     }
 
@@ -1714,13 +1718,14 @@ impl AiLogger {
         if let Storage::Embedded(p) = &self.storage {
             return p.end(&rec, None);
         }
-        self.execution_end_linked(rec, None)
+        self.execution_end_linked(rec, None, None)
     }
 
     fn execution_end_linked(
         &self,
         rec: ExecutionEndRecord,
         link: Option<(crate::client::InvocationId, u64, u64)>,
+        artifact: Option<&Option<crate::exec::ArtifactReference>>,
     ) -> bool {
         let mut inner = self.synchronous().lock().unwrap();
         if !inner.ended_executions.insert(rec.execution_id) {
@@ -1751,6 +1756,9 @@ impl AiLogger {
             "capture_status": rec.capture_status,
             "artifact_status": rec.artifact_status,
         });
+        if let Some(Some(artifact)) = artifact {
+            fields["artifact"] = serde_json::json!(artifact);
+        }
         if let Some((invocation, dispatch, request)) = link {
             fields["invocation_id"] = serde_json::json!(invocation);
             fields["dispatch_id"] = dispatch.into();

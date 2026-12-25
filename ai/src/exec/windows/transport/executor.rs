@@ -226,6 +226,7 @@ fn run_prepared(
         control,
         req.output_limits,
         req.redaction.secrets(),
+        req.redaction.spill(),
         &mut |collector| mailbox.publish(collector),
     )
     .result

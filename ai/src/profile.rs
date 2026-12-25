@@ -54,7 +54,11 @@
 use std::path::{Path, PathBuf};
 
 use crate::aistate::AiSlice;
-use crate::client::{config_for, AiConfig, AiProviders, Capabilities, ContextPolicy};
+use crate::client::{
+    config_for, AiConfig, AiProviders, Capabilities, ContextPolicy,
+    DEFAULT_MAX_INLINE_OUTPUT_BYTES, DEFAULT_MAX_INLINE_OUTPUT_LINES,
+    HARD_MAX_INLINE_OUTPUT_BYTES, HARD_MAX_INLINE_OUTPUT_LINES,
+};
 use crate::persist::{self, TransactOpts};
 
 /// The built-in profile's name. Reserved: no file in
@@ -103,6 +107,12 @@ pub struct Profile {
     pub model: Option<String>,
     pub system_prompt_extra: Option<String>,
     pub context_policy: Option<ContextPolicy>,
+    /// Maximum inline SHELL tool-result bytes; omitted means the
+    /// intrinsic 50 KiB default.
+    pub max_inline_output_bytes: Option<usize>,
+    /// Maximum inline SHELL tool-result lines; omitted means the
+    /// intrinsic 2,000-line default.
+    pub max_inline_output_lines: Option<usize>,
     /// The `[capabilities]` section, typed. The
     /// default (an omitted section or omitted `shell`)
     /// leaves shell disabled. The retired `need` key is
@@ -363,17 +373,19 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     let table = value
         .as_table()
         .ok_or_else(|| malformed("the file does not hold a TOML table".to_string()))?;
-    const KEYS: [&str; 5] = [
+    const KEYS: [&str; 7] = [
         "provider",
         "model",
         "system_prompt_extra",
         "context_policy",
+        "max_inline_output_bytes",
+        "max_inline_output_lines",
         "capabilities",
     ];
     for key in table.keys() {
         if !KEYS.contains(&key.as_str()) {
             return Err(malformed(format!(
-                "unknown key '{key}' — a profile may only set provider, model, system_prompt_extra, context_policy and [capabilities] (credentials and endpoints belong to provider definitions, never to a profile)"
+                "unknown key '{key}' — a profile may only set provider, model, system_prompt_extra, context_policy, max_inline_output_bytes, max_inline_output_lines and [capabilities] (credentials and endpoints belong to provider definitions, never to a profile)"
             )));
         }
     }
@@ -444,12 +456,42 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
             }
         },
     };
+    let positive_limit = |key: &str, hard: usize| -> Result<Option<usize>, ProfileError> {
+        let Some(value) = table.get(key) else {
+            return Ok(None);
+        };
+        let number = value.as_integer().ok_or_else(|| {
+            malformed(format!("'{key}' must be a positive integer"))
+        })?;
+        if number <= 0 {
+            return Err(malformed(format!("'{key}' must be greater than 0")));
+        }
+        let number = usize::try_from(number).map_err(|_| {
+            malformed(format!("'{key}' is outside the supported integer range"))
+        })?;
+        if number > hard {
+            return Err(malformed(format!(
+                "'{key}' must not exceed the hard safety limit of {hard}"
+            )));
+        }
+        Ok(Some(number))
+    };
+    let max_inline_output_bytes = positive_limit(
+        "max_inline_output_bytes",
+        HARD_MAX_INLINE_OUTPUT_BYTES,
+    )?;
+    let max_inline_output_lines = positive_limit(
+        "max_inline_output_lines",
+        HARD_MAX_INLINE_OUTPUT_LINES,
+    )?;
     Ok(Profile {
         name: name.to_string(),
         provider,
         model,
         system_prompt_extra: string_field("system_prompt_extra")?,
         context_policy,
+        max_inline_output_bytes,
+        max_inline_output_lines,
         capabilities,
     })
 }
@@ -623,6 +665,22 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
             )
         ));
     }
+    if explicit || profile.max_inline_output_bytes.is_some() {
+        text.push_str(&format!(
+            "max_inline_output_bytes = {}\n",
+            profile
+                .max_inline_output_bytes
+                .unwrap_or(DEFAULT_MAX_INLINE_OUTPUT_BYTES)
+        ));
+    }
+    if explicit || profile.max_inline_output_lines.is_some() {
+        text.push_str(&format!(
+            "max_inline_output_lines = {}\n",
+            profile
+                .max_inline_output_lines
+                .unwrap_or(DEFAULT_MAX_INLINE_OUTPUT_LINES)
+        ));
+    }
     // The capabilities section (SE1): a capture writes `shell`
     // explicitly at its resolved value; a plain render writes it
     // only when it departs from the intrinsic default (false), so
@@ -653,6 +711,8 @@ pub fn profile_template(name: &str) -> String {
          # model = \"\"\n\
          # system_prompt_extra = \"\"\n\
          # context_policy = \"view\"\n\
+         # max_inline_output_bytes = 51200\n\
+         # max_inline_output_lines = 2000\n\
          \n\
          # [capabilities]\n\
          # shell = false\n"
@@ -746,6 +806,12 @@ pub struct ProfileChanges {
     pub model: Option<Option<String>>,
     pub system_prompt_extra: Option<Option<String>>,
     pub context_policy: Option<Option<ContextPolicy>>,
+    /// `Some(Some(n))` sets the inline output byte bound;
+    /// `Some(None)` clears it back to the intrinsic default.
+    pub max_inline_output_bytes: Option<Option<usize>>,
+    /// `Some(Some(n))` sets the inline output line bound;
+    /// `Some(None)` clears it back to the intrinsic default.
+    pub max_inline_output_lines: Option<Option<usize>>,
     /// The `[capabilities] shell` setting (SE1):
     /// `Some(Some(b))` sets it, `Some(None)` clears
     /// it (back to the intrinsic default, disabled).
@@ -835,6 +901,20 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
         .context_policy
         .map(|v| v.map(|p| p.as_str().to_string()));
     apply("context_policy", &policy_change, &mut out);
+    if let Some(limit) = &changes.max_inline_output_bytes {
+        set_scalar_span(
+            &mut out,
+            "max_inline_output_bytes",
+            limit.as_ref().map(|n| n.to_string()),
+        );
+    }
+    if let Some(limit) = &changes.max_inline_output_lines {
+        set_scalar_span(
+            &mut out,
+            "max_inline_output_lines",
+            limit.as_ref().map(|n| n.to_string()),
+        );
+    }
     if let Some(shell) = &changes.shell {
         set_capability_span(&mut out, "shell", *shell);
     }
@@ -2065,6 +2145,15 @@ pub fn active_profile_name(
     Ok(DEFAULT_PROFILE.to_string())
 }
 
+fn apply_profile_limits(cfg: &mut AiConfig, profile: &Profile) {
+    cfg.max_inline_output_bytes = profile
+        .max_inline_output_bytes
+        .unwrap_or(DEFAULT_MAX_INLINE_OUTPUT_BYTES);
+    cfg.max_inline_output_lines = profile
+        .max_inline_output_lines
+        .unwrap_or(DEFAULT_MAX_INLINE_OUTPUT_LINES);
+}
+
 /// Resolve the effective configuration under a
 /// profile — the ONE profile-aware resolution entry
 /// every host uses.
@@ -2085,6 +2174,7 @@ pub fn resolve_profile_config(
     if profile.is_default() {
         let mut cfg = providers.resolve_for_use(slice);
         cfg.profile_name = DEFAULT_PROFILE.to_string();
+        apply_profile_limits(&mut cfg, profile);
         return Ok(cfg);
     }
     let merged = providers.merged_with_state(slice);
@@ -2106,6 +2196,7 @@ pub fn resolve_profile_config(
         let mut cfg = crate::client::blocked_config(block, extra, policy);
         cfg.profile_name = profile.name.clone();
         cfg.capabilities = profile.capabilities;
+        apply_profile_limits(&mut cfg, profile);
         return Ok(cfg);
     }
     let Some(provider) = merged.provider_named(&name) else {
@@ -2117,6 +2208,7 @@ pub fn resolve_profile_config(
             let mut cfg = crate::client::blocked_config(&block, extra, policy);
             cfg.profile_name = profile.name.clone();
             cfg.capabilities = profile.capabilities;
+            apply_profile_limits(&mut cfg, profile);
             return Ok(cfg);
         }
         return Err(format!(
@@ -2137,6 +2229,7 @@ pub fn resolve_profile_config(
     let mut cfg = config_for(provider, model_override, extra, policy);
     cfg.profile_name = profile.name.clone();
     cfg.capabilities = profile.capabilities;
+    apply_profile_limits(&mut cfg, profile);
     Ok(cfg)
 }
 
@@ -2184,6 +2277,7 @@ pub fn apply_profile_overrides(
         let mut cfg = crate::client::blocked_config(block, extra, policy);
         cfg.profile_name = profile.name.clone();
         cfg.capabilities = profile.capabilities;
+        apply_profile_limits(&mut cfg, profile);
         return Ok(cfg);
     }
     let Some(provider) = merged.provider_named(name) else {
@@ -2195,6 +2289,7 @@ pub fn apply_profile_overrides(
             let mut cfg = crate::client::blocked_config(&block, extra, policy);
             cfg.profile_name = profile.name.clone();
             cfg.capabilities = profile.capabilities;
+            apply_profile_limits(&mut cfg, profile);
             return Ok(cfg);
         }
         return Err(format!(
@@ -2207,6 +2302,7 @@ pub fn apply_profile_overrides(
     let mut cfg = config_for(provider, sel_model, extra, policy);
     cfg.profile_name = profile.name.clone();
     cfg.capabilities = profile.capabilities;
+    apply_profile_limits(&mut cfg, profile);
     Ok(cfg)
 }
 
@@ -3200,5 +3296,167 @@ mod tests {
             Err(ProfileError::ReservedName)
         ));
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod nt1_step4_profile_tests {
+    use super::*;
+
+    fn providers() -> AiProviders {
+        AiProviders::from_toml_str(
+            "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://a/v1\"\nmodel = \"a-1\"\nauth = \"none\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"http://b/v1\"\nmodel = \"b-1\"\nauth = \"none\"\n",
+        )
+    }
+
+    #[test]
+    fn inline_output_defaults_apply_to_builtin_and_omitted_named_profiles() {
+        let slice = AiSlice::default();
+        let providers = providers();
+        let builtin = resolve_profile_config(&providers, &slice, &Profile::builtin_default())
+            .unwrap();
+        assert_eq!(
+            builtin.max_inline_output_bytes,
+            DEFAULT_MAX_INLINE_OUTPUT_BYTES
+        );
+        assert_eq!(
+            builtin.max_inline_output_lines,
+            DEFAULT_MAX_INLINE_OUTPUT_LINES
+        );
+        for text in ["", "provider = \"Alpha\"\n", "context_policy = \"full\"\n"] {
+            let profile = parse_profile("r", text).unwrap();
+            assert_eq!(profile.max_inline_output_bytes, None);
+            assert_eq!(profile.max_inline_output_lines, None);
+            let cfg = resolve_profile_config(&providers, &slice, &profile).unwrap();
+            assert_eq!(
+                cfg.max_inline_output_bytes,
+                DEFAULT_MAX_INLINE_OUTPUT_BYTES
+            );
+            assert_eq!(
+                cfg.max_inline_output_lines,
+                DEFAULT_MAX_INLINE_OUTPUT_LINES
+            );
+        }
+        assert_eq!(DEFAULT_MAX_INLINE_OUTPUT_BYTES, 50 * 1024);
+        assert_eq!(DEFAULT_MAX_INLINE_OUTPUT_LINES, 2_000);
+    }
+
+    #[test]
+    fn inline_output_custom_values_resolve_render_capture_and_edit() {
+        let slice = AiSlice::default();
+        let providers = providers();
+        let profile = parse_profile(
+            "r",
+            "provider = \"Alpha\"\nmax_inline_output_bytes = 1234\nmax_inline_output_lines = 17\n",
+        )
+        .unwrap();
+        assert_eq!(profile.max_inline_output_bytes, Some(1234));
+        assert_eq!(profile.max_inline_output_lines, Some(17));
+        let cfg = resolve_profile_config(&providers, &slice, &profile).unwrap();
+        assert_eq!(cfg.max_inline_output_bytes, 1234);
+        assert_eq!(cfg.max_inline_output_lines, 17);
+        let switched =
+            apply_profile_overrides(&providers, &slice, &profile, &cfg, Some("Beta"), None)
+                .unwrap();
+        assert_eq!(switched.max_inline_output_bytes, 1234);
+        assert_eq!(switched.max_inline_output_lines, 17);
+        let blocked_profile = parse_profile(
+            "r",
+            "provider = \"Ghost\"\nmax_inline_output_bytes = 777\nmax_inline_output_lines = 9\n",
+        )
+        .unwrap();
+        assert!(resolve_profile_config(&providers, &slice, &blocked_profile).is_err());
+
+        let rendered = render_profile(&profile, None);
+        assert!(rendered.contains("max_inline_output_bytes = 1234"), "{rendered}");
+        assert!(rendered.contains("max_inline_output_lines = 17"), "{rendered}");
+        assert_eq!(parse_profile("r", &rendered).unwrap(), profile);
+        let capture = render_capture(&profile, None);
+        assert!(capture.contains("max_inline_output_bytes = 1234"), "{capture}");
+        assert!(capture.contains("max_inline_output_lines = 17"), "{capture}");
+        let default_capture = render_capture(&Profile::builtin_default(), None);
+        assert!(
+            default_capture.contains("max_inline_output_bytes = 51200"),
+            "{default_capture}"
+        );
+        assert!(
+            default_capture.contains("max_inline_output_lines = 2000"),
+            "{default_capture}"
+        );
+        let template = profile_template("r");
+        assert!(template.contains("# max_inline_output_bytes = 51200"), "{template}");
+        assert!(template.contains("# max_inline_output_lines = 2000"), "{template}");
+        assert!(parse_profile("r", &template).is_ok());
+
+        let text = "# keep\nprovider = \"Alpha\" # note\nmax_inline_output_bytes = 51200 # bytes\n";
+        let edited = edit_profile_text(
+            text,
+            &ProfileChanges {
+                max_inline_output_bytes: Some(Some(640)),
+                max_inline_output_lines: Some(Some(12)),
+                ..ProfileChanges::default()
+            },
+        );
+        assert!(edited.contains("# keep"), "{edited}");
+        assert!(edited.contains("max_inline_output_bytes = 640 # bytes"), "{edited}");
+        let parsed = parse_profile("x", &edited).unwrap();
+        assert_eq!(parsed.max_inline_output_bytes, Some(640));
+        assert_eq!(parsed.max_inline_output_lines, Some(12));
+        let cleared = edit_profile_text(
+            &edited,
+            &ProfileChanges {
+                max_inline_output_bytes: Some(None),
+                max_inline_output_lines: Some(None),
+                ..ProfileChanges::default()
+            },
+        );
+        let parsed = parse_profile("x", &cleared).unwrap();
+        assert_eq!(parsed.max_inline_output_bytes, None);
+        assert_eq!(parsed.max_inline_output_lines, None);
+        assert!(!cleared.contains("max_inline_output_bytes ="), "{cleared}");
+
+        // Hard safety bounds themselves are accepted; one past is rejected.
+        assert!(parse_profile(
+            "x",
+            &format!(
+                "max_inline_output_bytes = {HARD_MAX_INLINE_OUTPUT_BYTES}\nmax_inline_output_lines = {HARD_MAX_INLINE_OUTPUT_LINES}\n"
+            )
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn inline_output_invalid_values_reject_explicitly() {
+        let invalid = [
+            ("max_inline_output_bytes", "0"),
+            ("max_inline_output_bytes", "-1"),
+            ("max_inline_output_bytes", "\"51200\""),
+            ("max_inline_output_bytes", "51200.5"),
+            ("max_inline_output_bytes", "true"),
+            (
+                "max_inline_output_bytes",
+                &(HARD_MAX_INLINE_OUTPUT_BYTES + 1).to_string(),
+            ),
+            ("max_inline_output_lines", "0"),
+            ("max_inline_output_lines", "-1"),
+            ("max_inline_output_lines", "\"2000\""),
+            ("max_inline_output_lines", "1.5"),
+            ("max_inline_output_lines", "false"),
+            (
+                "max_inline_output_lines",
+                &(HARD_MAX_INLINE_OUTPUT_LINES + 1).to_string(),
+            ),
+        ];
+        for (key, value) in invalid {
+            let err = parse_profile("x", &format!("{key} = {value}\n")).unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains(key), "{key} = {value}: {text}");
+            assert!(
+                text.contains("malformed") && text.contains("positive integer")
+                    || text.contains("greater than 0")
+                    || text.contains("hard safety limit"),
+                "{key} = {value}: {text}"
+            );
+        }
     }
 }

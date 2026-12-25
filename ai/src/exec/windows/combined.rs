@@ -15,8 +15,17 @@ impl<'a> Capture<'a> {
         secrets: &[String],
         progress: &'a mut dyn FnMut(&BoundedCollector),
     ) -> Self {
+        Self::new_with_spill(limits, secrets, None, progress)
+    }
+
+    pub(super) fn new_with_spill(
+        limits: OutputLimits,
+        secrets: &[String],
+        spill: Option<crate::exec::spool::SpillHandle>,
+        progress: &'a mut dyn FnMut(&BoundedCollector),
+    ) -> Self {
         Self {
-            collector: BoundedCollector::with_redaction(limits, secrets),
+            collector: BoundedCollector::with_redaction_and_spill(limits, secrets, spill),
             progress,
         }
     }
