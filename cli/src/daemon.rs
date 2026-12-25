@@ -406,7 +406,7 @@ use crate::{Selection, Turn};
 /// what the stop output counts, and by design they
 /// do not survive a restart. Stop the old daemon,
 /// then the new binary starts its own.
-const VERSION: u16 = 9;
+const VERSION: u16 = 10;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSY: &str = "the AI daemon is busy with another session";
@@ -3389,7 +3389,7 @@ mod tests {
         let replay = [
             Event::Engine(Outcome::AnswerCompleted {
                 usage: None,
-                disposition: AnswerDisposition::DiscardedShell,
+                disposition: AnswerDisposition::ToolBatch,
             }),
             Event::Engine(Outcome::ExecutionRefused {
                 execution_id: gev_ai::exec::ExecutionId(1),
@@ -3419,7 +3419,7 @@ mod tests {
             replayed.as_slice(),
             [
                 Event::Engine(Outcome::AnswerCompleted {
-                    disposition: AnswerDisposition::DiscardedShell,
+                    disposition: AnswerDisposition::ToolBatch,
                     ..
                 }),
                 Event::Engine(Outcome::ExecutionRefused { .. }),

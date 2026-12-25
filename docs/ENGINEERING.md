@@ -352,8 +352,8 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
   file: the old plain-text `NEED:` protocol is not parsed or
   dispatched, and a reply containing NEED-shaped text is ordinary
   answer content. Context is assembled from the turn's initial
-  snapshot (or conversation history for follow-ups). Textual SHELL
-  remains the active tool protocol until native SHELL replaces it.
+  snapshot (or conversation history for follow-ups). Legacy SHELL
+  delimiters are ordinary text in answers, reasoning and command output.
 - **Why:** NT1 removes the dedicated NEED machinery before native
   tool calling lands; keeping no parser or fetch adapter prevents
   retired syntax from claiming answer material or reopening local
@@ -363,6 +363,24 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
   fetch promises), and the inert-NEED regression tests in
   `ai/tests/ai_session.rs`, `ai/tests/se1_shell.rs`,
   `cli/tests/cli_pipes.rs` and `tui/src/app/tests/ai_chat.rs`.
+
+### Native SHELL batches commit as complete exchanges
+
+- An eligible embedded ask advertises one `shell` function on the committed
+  provider route. Session admits calls only after the response passes native
+  SSE validation. An unsolicited tool call on a tool-free request fails the
+  request.
+- Session stages calls by provider index and admits one execution at a time.
+  Each slot settles independently. The custody fence blocks further execution
+  when ownership is unresolved. Session commits one assistant message followed
+  by its correlated tool results and issues one follow-up for the drained batch.
+  Turn cancellation retires active custody and discards the staged exchange.
+- Per-process limits and the input warning remain in force. A hard request-size
+  bound protects provider context across complete exchanges. Native history
+  requires the original endpoint and model with SHELL enabled.
+- Both recording paths identify the native protocol, originating request,
+  provider call, local invocation, terminal slot outcome and follow-up message
+  position. The request sidecar captures earlier exchanges as replay context.
 
 ### The CLI ask system prompt is dedicated and blank; the editor's never leaks into it
 

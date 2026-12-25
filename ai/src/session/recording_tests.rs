@@ -125,13 +125,11 @@ fn d2_recording_cannot_change_join_publication() {
                         };
                         assert_eq!(result.exit_code, Some(9));
                         assert!(result.timeout_clamped);
-                        let text = &s.history[0].content;
-                        assert!(text.contains("[redacted]") && !text.contains("key-canary-123"));
-                        s.finish_turn_log();
+                        s.finish_turn(&mut out);
                     }
                     exit.recv_timeout(LIMIT).unwrap();
                     assert_eq!(counts(), if transfer { (1, 1) } else { (0, 0) });
-                    assert_eq!(s.history.len(), usize::from(!transfer));
+                    assert!(s.history.is_empty());
                     assert_eq!(s.retirement_summary(), Some(summary));
                     let hold = s.execution_hold().map(|h| (h.stage, h.token));
                     assert_eq!(hold.is_some(), unresolved);
@@ -167,7 +165,8 @@ fn d2_recording_cannot_change_join_publication() {
                                 );
                                 assert!(rows.iter().all(|r| r["kind"] != "request_start"));
                             } else {
-                                assert_eq!(end["observation"], s.history[0].content);
+                                let text = end["observation"].as_str().unwrap();
+                                assert!(text.contains("[redacted]") && !text.contains("key-canary-123"));
                             }
                         }
                     }

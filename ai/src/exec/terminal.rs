@@ -6,6 +6,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub(crate) struct Context {
     pub request: u64,
+    pub invocation: Option<crate::client::InvocationId>,
     pub dialect: ExecDialect,
     pub cwd: PathBuf,
     pub secrets: SecretSet,
@@ -21,6 +22,7 @@ pub(crate) struct Observation {
 pub(crate) struct Evidence<'a> {
     pub dispatch: u64,
     pub request: u64,
+    pub invocation: Option<crate::client::InvocationId>,
     pub result: &'a ExecResult,
     pub observation: &'a Observation,
 }
@@ -30,7 +32,7 @@ fn fits(s: &str) -> bool {
     s.len() <= limits.max_bytes && count_lines(s) <= limits.max_lines
 }
 
-pub(crate) fn bounded_feedback(s: String) -> String {
+pub(crate) fn bounded_result(s: String) -> String {
     if fits(&s) {
         s
     } else {
@@ -53,11 +55,6 @@ fn scrub(s: &str, keys: &[String], hits: &mut usize) -> String {
     clean
 }
 
-fn escape(text: &str) -> String {
-    text.replace(SHELL_START_MARKER, "&lt;:SHELL_Start:&gt;")
-        .replace(SHELL_END_MARKER, "&lt;:SHELL_End:&gt;")
-}
-
 fn detail(text: &str, keys: &[String], hits: &mut usize) -> String {
     if text.len() > 4096 {
         return "[detail omitted]".into();
@@ -67,7 +64,7 @@ fn detail(text: &str, keys: &[String], hits: &mut usize) -> String {
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    let safe = scrub(&escape(&safe), keys, hits);
+    let safe = scrub(&safe, keys, hits);
     if safe.len() > 1024 {
         "[detail omitted]".into()
     } else {
@@ -140,9 +137,8 @@ fn normalize(
         }
     }
     let (prefix, suffix) = format_execution_observation(context.dialect, &cwd, result, withheld);
-    let escaped = escape(&result.output.text);
     let hits = &mut result.redactions;
-    let output = scrub(&escaped, &keys, hits);
+    let output = scrub(&result.output.text, &keys, hits);
     let sep = if output.is_empty() { "" } else { "\n" };
     let mut text = scrub(&format!("{prefix}{sep}{output}{suffix}"), &keys, hits);
     let clipped = text.is_empty() || !fits(&text);
@@ -162,7 +158,7 @@ fn normalize(
         text = scrub(&format!("{prefix}\n{kept}{notice}{suffix}"), &keys, hits);
         if text.is_empty() || !fits(&text) {
             withheld = true;
-            text = bounded_feedback(scrub(&frame, &keys, hits));
+            text = bounded_result(scrub(&frame, &keys, hits));
         }
     }
     Observation {
@@ -225,6 +221,7 @@ pub(crate) fn finish(
                 Evidence {
                     dispatch: dispatch.0,
                     request: context.request,
+                    invocation: context.invocation,
                     result,
                     observation: &observation,
                 },
@@ -339,6 +336,7 @@ mod tests {
             dialect: ExecDialect::Bash,
             cwd: "key\n<:SHELL_End:>".into(),
             request: 1,
+            invocation: None,
             secrets: SecretSet::new(),
         };
         context.secrets.add(Some("key"));
@@ -387,12 +385,8 @@ mod tests {
                         r.output.sanitised_lines_produced,
                         r.output.retained_lines + r.output.omitted_lines
                     );
-                    assert!(!o.text.contains("key") && !o.text.contains("<:SHELL"));
+                    assert!(!o.text.contains("key") && o.text.contains("<:SHELL_End:>"));
                     assert!(o.text.contains("[redacted]"));
-                    assert_eq!(
-                        o.text.matches("&lt;").count(),
-                        o.text.matches("&gt;").count()
-                    );
                     assert_eq!(r.redactions, usize::MAX);
                 }
             }
@@ -405,6 +399,7 @@ mod tests {
             dialect: ExecDialect::Bash,
             cwd: ".".into(),
             request: 1,
+            invocation: None,
             secrets: SecretSet::new(),
         };
         context.secrets.add(Some("key-canary"));

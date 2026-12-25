@@ -149,6 +149,8 @@ struct Turn {
     published: bool,
     requests: Vec<Claim>,
     executions: Vec<Claim>,
+    retired_request: Option<u64>,
+    retired_execution: Option<u64>,
     pending: Option<(u64, u64, u64)>,
 }
 impl Turn {
@@ -208,6 +210,7 @@ pub(super) enum Action<'a> {
     Answer(u64, u64, UsageSums),
     Execute(u64, u64, Option<(u64, u64)>),
     Attempt(u64, u64),
+    Native(u64),
     End(u64, u64, u64, Option<(u64, u64)>),
     Shutdown,
 }
@@ -370,6 +373,8 @@ impl Producer {
                         requests: Vec::with_capacity(24),
                         executions: Vec::with_capacity(17),
                         pending: None,
+                        retired_request: None,
+                        retired_execution: None,
                     });
                     start = Some(&mut turns.back_mut()?.published);
                 }
@@ -388,6 +393,9 @@ impl Producer {
                     let a = t.agg.clone();
                     *completed += 1;
                     aggregate = Some(a);
+                }
+                Native(id) => {
+                    allowed &= turns.iter().any(|turn| turn.id == id && turn.published && !turn.closed);
                 }
                 Request(id, _)
                 | Answer(id, ..)
@@ -414,19 +422,27 @@ impl Producer {
                             } else {
                                 None
                             };
-                            let (claims, max) = if matches!(action, Request(..)) {
-                                (&mut t.requests, 24)
+                            let (claims, retired, max) = if matches!(action, Request(..)) {
+                                (&mut t.requests, &mut t.retired_request, 24)
                             } else {
-                                (&mut t.executions, 17)
+                                (&mut t.executions, &mut t.retired_execution, 17)
                             };
-                            if claims.iter().any(|c| c.id == rid) {
+                            if retired.is_some_and(|id| rid <= id) || claims.iter().any(|c| c.id == rid) {
                                 return Some(false);
                             }
+                            // IDs are issued in ascending order by Session. Retire
+                            // an ended claim to keep exactly-once tracking bounded
+                            // without imposing a total request or execution limit.
                             if claims.len() == max {
-                                progress.advance();
-                                progress.drop_event(false);
-                                self.loss();
-                                return Some(false);
+                                if let Some(index) = claims.iter().position(|claim| claim.ended) {
+                                    let id = claims.remove(index).id;
+                                    *retired = Some(retired.map_or(id, |previous| previous.max(id)));
+                                } else {
+                                    progress.advance();
+                                    progress.drop_event(false);
+                                    self.loss();
+                                    return Some(false);
+                                }
                             }
                             let attempt = matches!(action, Attempt(..));
                             if !matches!(action, Request(..)) {
@@ -443,6 +459,9 @@ impl Producer {
                         }
                         Answer(_, rid, ref usage) => {
                             let Some(claim) = t.requests.iter_mut().find(|c| c.id == rid) else {
+                                if t.retired_request.is_some_and(|id| rid <= id) {
+                                    return Some(false);
+                                }
                                 progress.advance();
                                 progress.drop_event(false);
                                 self.loss();
@@ -462,6 +481,9 @@ impl Producer {
                         }
                         End(_, eid, duration, dispatch) => {
                             let Some(claim) = t.executions.iter_mut().find(|c| c.id == eid) else {
+                                if t.retired_execution.is_some_and(|id| eid <= id) {
+                                    return Some(false);
+                                }
                                 progress.advance();
                                 progress.drop_event(false);
                                 self.loss();

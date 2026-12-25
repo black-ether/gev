@@ -128,7 +128,9 @@ src/detect.rs    language detection (+ rules.rs, lines.rs)
   `gev-ai` owns `ShellExecutor` and the shared custody model;
   Session may hold at most one `ShellExecutor`, and platform
   backends sit behind that boundary. The embedded CLI attaches an
-  executor for eligible asks with explicit effective SHELL enabled.
+  executor for eligible asks with explicit effective SHELL enabled. Session
+  advertises the native function on that route and drains provider-ordered
+  batches through the single execution fence.
   See [shell-execution invariants](docs/ENGINEERING.md#shell-execution-invariants)
   for detail.
 - **gev ↔ gev-editor is a registry dispatch, not a sibling

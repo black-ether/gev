@@ -1073,8 +1073,15 @@ fn sse_reply(text: &str) -> String {
 }
 
 fn shell_reply(command: &str) -> String {
-    let inner = serde_json::to_string(&serde_json::json!({"command": command})).unwrap();
-    sse_reply(&format!("<:SHELL_Start:>\n{inner}\n<:SHELL_End:>"))
+    let event = serde_json::json!({"choices": [{
+        "delta": {"tool_calls": [{
+            "index": 0, "id": "call_fixture", "type": "function",
+            "function": {"name": "shell", "arguments": serde_json::json!({"command": command}).to_string()},
+        }]},
+        "finish_reason": "tool_calls",
+    }]});
+    let body = format!("data: {event}\n\ndata: [DONE]\n\n");
+    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
 }
 
 fn stub_config(dir: &gev_ai::temp::TestDir, base_url: &str) -> AiConfig {
@@ -1132,7 +1139,7 @@ fn drive_until(
 
 fn send_question(session: &mut Session, cfg: &AiConfig, question: &str) -> SendOutcome {
     let mut messages = vec![ChatMessage::system(system_content(cfg))];
-    messages.extend(session.history().iter().cloned());
+    messages.extend(session.history().iter().filter_map(|message| message.as_chat_message()));
     messages.push(ChatMessage::user(question.to_string()));
     let target = TargetInfo {
         kind: "document",
@@ -2251,8 +2258,11 @@ fn host_summary_carries_stream_completeness_and_lower_bound_wording() {
     let obs: Vec<String> = session
         .history()
         .iter()
-        .filter(|m| m.content.starts_with("[gev executed:"))
-        .map(|m| m.content.clone())
+        .filter_map(|message| match message {
+            gev_ai::client::Message::ToolResults(results) => Some(results.as_slice()),
+            _ => None,
+        }).flatten()
+        .map(|result| result.bounded_text.clone())
         .collect();
     assert_eq!(obs.len(), 1, "{obs:?}");
     assert!(

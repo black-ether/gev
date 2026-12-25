@@ -335,7 +335,7 @@ fn run_native_with(stub: &Stub, messages: &[Message], shell: Option<(&str, &str)
     let cfg = cfg(&stub.base_url);
     let body = native_request_body_bytes(&cfg, messages, shell);
     let (tx, rx) = mpsc::channel();
-    let handle = spawn_native_request(cfg, None, body, tx, Arc::new(AtomicBool::new(false)));
+    let handle = spawn_native_request(cfg, None, body, tx, Arc::new(AtomicBool::new(false)), shell.is_some(), None, None);
     let events = collect_events(&rx, Duration::from_secs(15));
     handle.join().unwrap();
     events
@@ -446,20 +446,27 @@ fn shell_declaration_and_structured_message_encoding_preserve_tool_free_shape() 
         name: "shell".into(),
         arguments_json: r#"{"command":"echo alpha"}"#.into(),
         ordinal: 0,
-        decoded_arguments: decode_shell_arguments(r#"{"command":"echo alpha"}"#),
+        provider_index: 4,
+        extras: Default::default(),
+        function_extras: Default::default(),
+        decoded_arguments: decode_shell_arguments(r#"{"command":"echo alpha"}"#).map_err(gev_ai::client::CallArgumentError::InvalidArguments),
     };
     let call_b = NativeCall {
         provider_call_id: "call_b".into(),
         name: "shell".into(),
         arguments_json: r#"{"command":"echo beta"}"#.into(),
         ordinal: 1,
-        decoded_arguments: decode_shell_arguments(r#"{"command":"echo beta"}"#),
+        provider_index: 9,
+        extras: Default::default(),
+        function_extras: Default::default(),
+        decoded_arguments: decode_shell_arguments(r#"{"command":"echo beta"}"#).map_err(gev_ai::client::CallArgumentError::InvalidArguments),
     };
     let replay = ReasoningReplay {
         reasoning_content: Some("think".into()),
         reasoning_details: Some(vec![
             json!({"type":"reasoning.text","text":"think","index":0}),
         ]),
+        ..Default::default()
     };
     let messages = vec![
         Message::system("sys"),
@@ -472,14 +479,16 @@ fn shell_declaration_and_structured_message_encoding_preserve_tool_free_shape() 
         Message::tool_results(vec![
             ToolResult {
                 provider_call_id: "call_a".into(),
-                invocation_id: 1,
-                status: "completed".into(),
+                invocation_id: gev_ai::client::InvocationId(1),
+                status: gev_ai::client::ToolStatus::Succeeded,
+                error: None,
                 bounded_text: "[gev executed: exit 0]\nalpha".into(),
             },
             ToolResult {
                 provider_call_id: "call_b".into(),
-                invocation_id: 2,
-                status: "completed".into(),
+                invocation_id: gev_ai::client::InvocationId(2),
+                status: gev_ai::client::ToolStatus::Succeeded,
+                error: None,
                 bounded_text: "[gev executed: exit 0]\nbeta".into(),
             },
         ]),
@@ -837,23 +846,23 @@ fn malformed_arguments_and_unknown_calls_are_correlated_slot_errors() {
     assert!(response.calls[1]
         .decoded_arguments
         .as_ref()
-        .unwrap_err()
+        .unwrap_err().to_string()
         .contains("invalid JSON"));
     assert_eq!(response.calls[1].arguments_json, r#"{"command":"#);
     assert!(response.calls[2]
         .decoded_arguments
         .as_ref()
-        .unwrap_err()
+        .unwrap_err().to_string()
         .contains("unknown tool 'other'"));
     assert!(response.calls[3]
         .decoded_arguments
         .as_ref()
-        .unwrap_err()
+        .unwrap_err().to_string()
         .contains("unknown field 'unknown'"));
     assert!(response.calls[4]
         .decoded_arguments
         .as_ref()
-        .unwrap_err()
+        .unwrap_err().to_string()
         .contains("duplicate JSON field"));
     stub.finish();
 }
@@ -1162,7 +1171,7 @@ fn cancellation_returns_without_completed_event_and_closes_the_socket() {
     );
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
-    let handle = spawn_native_request(cfg, None, body, tx, cancel.clone());
+    let handle = spawn_native_request(cfg, None, body, tx, cancel.clone(), true, None, None);
     let first = rx
         .recv_timeout(Duration::from_secs(10))
         .expect("provisional event arrives");
@@ -1472,4 +1481,109 @@ fn nonzero_choice_index_blocks_the_batch_and_zero_index_is_accepted() {
     assert_eq!(response.text, "ok");
     assert_eq!(response.finish_reason.as_deref(), Some("stop"));
     stub.finish();
+}
+
+#[test]
+fn production_wire_rejects_empty_and_non_sse_tool_turns_and_unsolicited_calls() {
+    for body in [
+        "",
+        "<html>upstream unavailable</html>",
+        r#"{"choices":[{"message":{"content":"not streamed"},"finish_reason":"stop"}]}"#,
+        "data: [DONE]\n\n",
+    ] {
+        let response = http_response(200, "OK", "text/plain", body.len(), body.as_bytes());
+        let (events, stub) = run_response(response);
+        assert!(events.iter().any(|event| matches!(event, AiEvent::Error(_))));
+        assert!(!events.iter().any(|event| matches!(event, AiEvent::Completed(_))));
+        stub.finish();
+    }
+    let response = sse_response(
+        &[choice_event(
+            call_delta(0, Some("id"), Some("function"), Some("shell"), Some("{}")),
+            Some("tool_calls"),
+        )],
+        true,
+    );
+    let stub = start_stub(StubScript::close(response));
+    let events = run_native_with(&stub, &[Message::user("tool-free")], None);
+    assert_batch_error(&events, "unsolicited tool call");
+    stub.finish();
+
+    let response = sse_response(&[choice_event(json!({}), Some("stop"))], true);
+    let (events, stub) = run_response(response);
+    assert!(completed(&events).text.is_empty());
+    assert_eq!(completed(&events).finish_reason.as_deref(), Some("stop"));
+    stub.finish();
+}
+
+#[test]
+fn production_wire_preserves_aliases_cumulative_details_and_provider_fields() {
+    let detail = json!({"type": "reasoning.encrypted", "data": "opaque", "index": 0});
+    let second = json!({"type": "reasoning.text", "text": "tail", "index": 1});
+    let payloads = [
+        choice_event(json!({
+            "reasoning": "alias only",
+            "reasoning_details": [detail],
+            "provider_specific_fields": {"thought_signature": "assistant signature"},
+        }), None),
+        choice_event(json!({
+            "reasoning": " alias tail", "reasoning_content": "different canonical carrier",
+            "reasoning_details": [detail, second],
+            "tool_calls": [{
+                "index": 7, "id": "call_signed", "type": "function",
+                "extra_content": {"google": {"thought_signature": "call signature"}},
+                "function": {"name": "shell", "arguments": "{\"command\":\"echo ok\"}"},
+            }],
+        }), Some("tool_calls")),
+        event(json!({"choices": [], "usage": {
+            "prompt_tokens": 17,
+            "padding": "x".repeat(gev_ai::client::MAX_USAGE_RAW_BYTES),
+        }})),
+    ];
+    let (events, stub) = run_response(sse_response(&payloads, true));
+    let response = completed(&events);
+    assert_eq!(response.reasoning, "alias onlydifferent canonical carrier");
+    assert_eq!(response.calls[0].provider_index, 7);
+    assert_eq!(response.usage.as_ref().unwrap().prompt_tokens, Some(17));
+    assert!(response.usage.as_ref().unwrap().raw.is_none());
+    let wire = build_native_request_body(&cfg(&stub.base_url), &[Message::assistant(
+        Some(response.text.clone()), response.reasoning_replay.clone(), response.calls.clone()
+    )], Some(("sh", "/tmp")));
+    let assistant = &wire["messages"][0];
+    assert_eq!(assistant["reasoning"], "alias only alias tail");
+    assert_eq!(assistant["reasoning_content"], "different canonical carrier");
+    assert_eq!(assistant["reasoning_details"], json!([detail, second]));
+    assert_eq!(assistant["provider_specific_fields"]["thought_signature"], "assistant signature");
+    assert_eq!(assistant["tool_calls"][0]["extra_content"]["google"]["thought_signature"], "call signature");
+    stub.finish();
+}
+
+#[test]
+fn production_wire_bounds_chunked_error_bodies_and_cross_fragment_allocations() {
+    let part = "x".repeat(MAX_NATIVE_ERROR_BODY_BYTES / 2);
+    let chunk = format!("{:x}\r\n{part}\r\n", part.len());
+    let mut wire = b"HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+    for _ in 0..3 {
+        wire.extend_from_slice(chunk.as_bytes());
+    }
+    wire.extend_from_slice(b"0\r\n\r\n");
+    assert_failure_response(wire, "error body exceeds");
+
+    let fragment = "x".repeat(MAX_NATIVE_ARGUMENTS_BYTES / 2 + 1);
+    let payloads = [
+        choice_event(call_delta(0, Some("id"), Some("function"), Some("shell"), Some(&fragment)), None),
+        choice_event(call_delta(0, None, None, None, Some(&fragment)), Some("tool_calls")),
+    ];
+    assert_failure_response(sse_response(&payloads, true), "tool arguments exceed");
+
+    for (id, name, message) in [
+        ("i".repeat(gev_ai::client::MAX_NATIVE_ID_BYTES + 1), "shell".into(), "id is empty or exceeds"),
+        ("id".into(), "n".repeat(gev_ai::client::MAX_NATIVE_NAME_BYTES + 1), "function name is empty or exceeds"),
+    ] {
+        let response = sse_response(&[choice_event(
+            call_delta(0, Some(&id), Some("function"), Some(&name), Some("{}")),
+            Some("tool_calls"),
+        )], true);
+        assert_failure_response(response, message);
+    }
 }

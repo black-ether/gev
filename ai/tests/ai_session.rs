@@ -198,7 +198,7 @@ fn load_stub_config(dir: &TempDir, base_url: &str) -> gev_ai::client::AiConfig {
 /// the one `send` commits to history).
 fn pending(session: &Session, cfg: &gev_ai::client::AiConfig, question: &str) -> Vec<ChatMessage> {
     let mut messages = vec![ChatMessage::system(gev_ai::context::system_content(cfg))];
-    messages.extend(session.history().iter().cloned());
+    messages.extend(session.history().iter().filter_map(|message| message.as_chat_message()));
     messages.push(ChatMessage::user(question.to_string()));
     messages
 }
@@ -278,6 +278,7 @@ fn tags(outcomes: &[Outcome]) -> Vec<String> {
             Outcome::TurnEnded => "turn-ended".to_string(),
             Outcome::ExecutionRefused { .. } => "execution-refused".to_string(),
             Outcome::ExecutionCompleted { .. } => "execution-completed".to_string(),
+            Outcome::NativeToolSettled { .. } => "tool-settled".to_string(),
         })
         .collect()
 }
@@ -286,7 +287,11 @@ fn history_pairs(session: &Session) -> Vec<(&'static str, &str)> {
     session
         .history()
         .iter()
-        .map(|m| (m.role, m.content.as_str()))
+        .filter_map(|m| match m {
+            gev_ai::client::Message::User(text) => Some(("user", text.as_str())),
+            gev_ai::client::Message::Assistant { text: Some(text), .. } => Some(("assistant", text.as_str())),
+            _ => None,
+        })
         .collect()
 }
 
@@ -358,7 +363,7 @@ fn session_follow_up_turns_build_on_its_own_history() {
             ["answer", "completed:Final", "turn-ended"],
             "turn for {q:?}"
         );
-        let last = session.history().last().expect("the answer is recorded");
+        let last = session.history().last().and_then(|m| m.as_chat_message()).expect("the answer is recorded");
         assert_eq!((last.role, last.content.as_str()), ("assistant", a));
     }
     assert_eq!(host.stdout, "Four.Six.Ten.");

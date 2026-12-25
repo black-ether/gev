@@ -323,6 +323,15 @@ impl Model {
                         .to_string(),
                 );
             }
+            ai::SendOutcome::Refused(ai::Refusal::TurnActive) => {
+                self.ai_notice("a provider request is already active".into());
+            }
+            ai::SendOutcome::Refused(ai::Refusal::ReplayRequiresReset) => {
+                self.ai_notice("start a new conversation to change the provider, model or SHELL capability".into());
+            }
+            ai::SendOutcome::Refused(ai::Refusal::ContextTooLarge) => {
+                self.ai_notice("the request exceeds the conversation context bound".into());
+            }
             ai::SendOutcome::Refused(ai::Refusal::NoModel) => {
                 self.ai_notice(format!(
                     "no model chosen for {} — press Ctrl+P and pick one",
@@ -338,8 +347,7 @@ impl Model {
     /// Drain the in-flight request's events (called on
     /// every event-loop iteration and poll timeout).
     /// The drain itself — event consumption, stream
-    /// accumulation, the finish logic, the shell cap
-    /// redispatch, history and logging — is the
+    /// accumulation, batch admission, history and logging — is the
     /// session's; the panel applies the returned
     /// outcomes to the transcript, in order.
     pub fn poll_ai_events(&mut self) {
@@ -454,7 +462,8 @@ impl Model {
             // SE1 execution lifecycle outcomes: hosts that do not
             // wire shell execution yet ignore them (no execution
             // wiring in SE1).
-            ai::Outcome::ExecutionRefused { .. }
+            ai::Outcome::NativeToolSettled { .. }
+            | ai::Outcome::ExecutionRefused { .. }
             | ai::Outcome::ExecutionCompleted { .. } => {}
         }
     }

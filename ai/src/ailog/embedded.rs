@@ -540,6 +540,7 @@ pub(super) struct Start<'a> {
     pub execution: u64,
     pub origin: (u64, u64),
     pub dispatch: Option<u64>,
+    pub invocation: Option<crate::client::InvocationId>,
     pub command: &'a str,
     pub dialect: &'a str,
     pub executable: Option<&'a str>,
@@ -669,7 +670,7 @@ impl Producer {
         provider: &str,
         model: &str,
         url: &str,
-        link: Option<&Consumption>,
+        consumes: &[ToolConsumption],
     ) {
         let name = format!("t{t}-r{r}-request.json");
         let payload = body.map_or(Payload::Wire(wire), |v| Payload::Request(v, wire));
@@ -682,8 +683,11 @@ impl Producer {
                 e.field("turn_id", t)?;
                 e.field("request_id", r)?;
                 e.field("bytes", wire.len())?;
-                if let Some(link) = link {
-                    e.field("consumes", link)?;
+                if body.is_some_and(|body| body.get("tools").is_some()) {
+                    e.field("protocol", crate::client::NATIVE_SHELL_PROTOCOL)?;
+                }
+                if !consumes.is_empty() {
+                    e.value("consumes", &serde_json::json!(consumes))?;
                 }
                 if reduced {
                     return e.field("details_omitted", true);
@@ -694,7 +698,11 @@ impl Producer {
             },
         );
     }
-    pub(super) fn answer(&self, end: &BorrowedEnd) -> bool {
+    pub(super) fn native_activity(&self, turn: u64, kind: &'static str, fields: &Value) {
+        self.submit(kind, Lifecycle, Action::Native(turn), None, |e, _| e.members(fields, 0));
+    }
+
+    pub(super) fn answer(&self, end: &BorrowedEnd, native: Option<&NativeResponseRecord>) -> bool {
         let t = end.turn_id;
         let r = end.request_id;
         let name = format!("t{t}-r{r}-response.json");
@@ -705,7 +713,7 @@ impl Producer {
         let side = end.response.map(|(content, reasoning, partial)| {
             (
                 name.as_str(),
-                Payload::Response(content, reasoning, partial),
+                Payload::Response(content, reasoning, partial, native.map(|n| &n.payload)),
             )
         });
         self.submit(
@@ -723,6 +731,11 @@ impl Producer {
                     e.field("duration_source", "host")?;
                 }
                 e.field("time_to_first_token_ms", end.time_to_first_token_ms)?;
+                if let Some(native) = native {
+                    e.field("protocol", crate::client::NATIVE_SHELL_PROTOCOL)?;
+                    e.optional("finish_reason", native.finish_reason.as_deref())?;
+                    e.value("tool_calls", &native.calls)?;
+                }
                 if end.response.is_none() {
                     e.field("response", ())?
                 }
@@ -753,6 +766,9 @@ impl Producer {
                 if let Some(dispatch) = r.dispatch {
                     e.field("dispatch_id", dispatch)?;
                 }
+                if let Some(invocation) = r.invocation {
+                    e.field("invocation_id", invocation)?;
+                }
                 e.text("command", r.command)?;
                 e.tag("dialect", r.dialect)?;
                 e.text("executable", r.executable.ok_or(DENIED)?)?;
@@ -763,7 +779,11 @@ impl Producer {
             },
         );
     }
-    pub(super) fn attempt(&self, r: &ExecutionAttemptRecord, request: Option<u64>) -> bool {
+    pub(super) fn attempt(
+        &self,
+        r: &ExecutionAttemptRecord,
+        link: Option<(u64, crate::client::InvocationId)>,
+    ) -> bool {
         self.submit(
             "execution_attempt",
             Lifecycle,
@@ -773,9 +793,10 @@ impl Producer {
                 e.field("turn_id", r.turn_id)?;
                 e.field("execution_id", r.execution_id)?;
                 e.field("executed", false)?;
-                if let Some(request) = request {
+                if let Some((request, invocation)) = link {
                     e.field("origin_turn", r.turn_id)?;
                     e.field("origin_request", request)?;
+                    e.field("invocation_id", invocation)?;
                 }
                 e.tag("disposition", &r.disposition)?;
                 e.text("reason", &r.reason)
@@ -821,6 +842,9 @@ impl Producer {
                 e.field("dispatch_id", x.dispatch)?;
                 e.field("origin_turn", r.turn_id)?;
                 e.field("origin_request", x.request)?;
+                if let Some(invocation) = x.invocation {
+                    e.field("invocation_id", invocation)?;
+                }
                 e.field("timeout_clamped", x.result.timeout_clamped)?;
                 e.field("signal", x.result.outcome.signal())?;
                 e.optional("detail", x.result.outcome.detail())?;

@@ -1165,12 +1165,6 @@ pub fn build_child_environment(
 }
 
 // -----------------------------------------------------
-// Strict SHELL request grammar (B4)
-// -----------------------------------------------------
-
-pub const SHELL_START_MARKER: &str = "<:SHELL_Start:>";
-pub const SHELL_END_MARKER: &str = "<:SHELL_End:>";
-
 /// Global source bound on `command` (A4): an absolute ceiling.
 pub const MAX_SHELL_COMMAND_BYTES: usize = 128 * 1024;
 
@@ -1178,21 +1172,6 @@ pub const MAX_SHELL_COMMAND_BYTES: usize = 128 * 1024;
 pub const DEFAULT_SHELL_TIMEOUT_S: u64 = 120;
 /// The 600 s per-command ceiling (A4/B5).
 pub const MAX_SHELL_TIMEOUT_S: u64 = 600;
-
-/// A strictly parsed SHELL request (before preparation).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedShellRequest {
-    pub command: String,
-    pub cwd: Option<String>,
-    pub timeout_s: Option<u64>,
-}
-
-/// Detects and arbitrates textual SHELL markers: any occurrence
-/// makes the reply a SHELL attempt (malformed unless it is exactly
-/// one well-formed request).
-pub fn contains_shell_markers(text: &str) -> bool {
-    text.contains(SHELL_START_MARKER) || text.contains(SHELL_END_MARKER)
-}
 
 /// Reject duplicate JSON object keys during parsing, before any
 /// `serde_json::Value` map representation can erase them. Recurses
@@ -1290,88 +1269,7 @@ pub fn reject_duplicate_json_fields(json: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Strict whole-reply parse (B4/A4). The caller has already
-/// established that shell is enabled and markers are present.
-pub fn parse_shell_request(text: &str) -> Result<ParsedShellRequest, String> {
-    let trimmed = text.trim();
-    let Some(inner) = trimmed
-        .strip_prefix(SHELL_START_MARKER)
-        .and_then(|rest| rest.strip_suffix(SHELL_END_MARKER))
-    else {
-        return Err("the reply must be exactly <:SHELL_Start:> ... <:SHELL_End:> with no other text".to_string());
-    };
-    if inner.contains(SHELL_START_MARKER) || inner.contains(SHELL_END_MARKER) {
-        return Err("multiple SHELL requests or stray delimiters are not allowed".to_string());
-    }
-    let json = inner.trim();
-    if json.is_empty() {
-        return Err("the SHELL request body is missing".to_string());
-    }
-    if let Err(e) = reject_duplicate_json_fields(json) {
-        if e.contains("duplicate field") {
-            return Err(format!("duplicate JSON field: {e}"));
-        }
-    }
-    let value: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| format!("invalid JSON: {e}"))?;
-    let Some(object) = value.as_object() else {
-        return Err("the SHELL request body must be a JSON object".to_string());
-    };
-    for key in object.keys() {
-        if !matches!(key.as_str(), "command" | "cwd" | "timeout_s") {
-            return Err(format!("unknown field '{key}'"));
-        }
-    }
-    let command = match object.get("command") {
-        Some(serde_json::Value::String(s)) => s.clone(),
-        Some(_) => return Err("'command' must be a string".to_string()),
-        None => return Err("'command' is required".to_string()),
-    };
-    if command.is_empty() {
-        return Err("'command' must not be empty".to_string());
-    }
-    if command.contains('\0') {
-        return Err("'command' must not contain NUL".to_string());
-    }
-    if command.len() > MAX_SHELL_COMMAND_BYTES {
-        return Err(format!(
-            "'command' exceeds the {} byte source bound",
-            MAX_SHELL_COMMAND_BYTES
-        ));
-    }
-    let cwd = match object.get("cwd") {
-        None => None,
-        Some(serde_json::Value::String(s)) => {
-            if s.is_empty() {
-                return Err("'cwd' must not be empty".to_string());
-            }
-            if s.contains('\0') {
-                return Err("'cwd' must not contain NUL".to_string());
-            }
-            Some(s.clone())
-        }
-        Some(_) => return Err("'cwd' must be a string".to_string()),
-    };
-    let timeout_s = match object.get("timeout_s") {
-        None => None,
-        Some(v) => {
-            let n = v
-                .as_u64()
-                .ok_or_else(|| "'timeout_s' must be a positive integer".to_string())?;
-            if n == 0 {
-                return Err("'timeout_s' must be greater than 0".to_string());
-            }
-            Some(n)
-        }
-    };
-    Ok(ParsedShellRequest {
-        command,
-        cwd,
-        timeout_s,
-    })
-}
-
-// -----------------------------------------------------
+/// Strict whole-reply parse (B4/A4). The caller has already// -----------------------------------------------------
 // Recording helpers (A8/B6 schema through ailog)
 // -----------------------------------------------------
 
@@ -1381,11 +1279,21 @@ pub fn write_execution_start(
     origin: (u64, u64),
     req: &PreparedExecRequest,
 ) {
+    write_native_execution_start(logger, turn_id, origin, req, None);
+}
+
+pub(crate) fn write_native_execution_start(
+    logger: Option<&AiLogger>,
+    turn_id: u64,
+    origin: (u64, u64),
+    req: &PreparedExecRequest,
+    invocation: Option<crate::client::InvocationId>,
+) {
     let Some(logger) = logger else { return };
     if logger.is_embedded() {
-        return logger.dispatch_start(origin, req);
+        return logger.dispatch_start(origin, req, invocation);
     }
-    logger.execution_start(ExecutionStartRecord {
+    logger.execution_start_linked(ExecutionStartRecord {
         turn_id,
         execution_id: req.execution_id.0,
         origin_turn: origin.0,
@@ -1399,7 +1307,7 @@ pub fn write_execution_start(
         // Committed execution dispatch, not confirmation that the
         // OS process started.
         process_started: false,
-    });
+    }, invocation.map(|id| (id, req.dispatch_id.0)));
 }
 
 pub fn write_execution_attempt(

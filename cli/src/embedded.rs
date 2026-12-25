@@ -499,7 +499,7 @@ pub(crate) mod tests {
                             !matches!(
                                 event,
                                 Event::Engine(Outcome::AnswerCompleted {
-                                    disposition: AnswerDisposition::DiscardedShell,
+                                    disposition: AnswerDisposition::ToolBatch,
                                     ..
                                 })
                             )

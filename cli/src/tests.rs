@@ -1797,7 +1797,7 @@ fn flow_serve(
     models_ok: bool,
     heads: &Mutex<Vec<String>>,
     bodies: &Mutex<Vec<String>>,
-    replies: &mut impl Iterator<Item = &'static str>,
+    replies: &mut impl Iterator<Item = FlowReply>,
 ) -> bool {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -1853,10 +1853,16 @@ fn flow_serve(
             )
         }
     } else {
-        let body = format!(
-            "data: {{\"choices\": [{{\"delta\": {{\"content\": {}}}}}]}}\n\n",
-            serde_json::to_string(replies.next().unwrap_or(FLOW_REPLY)).unwrap()
-        ) + "data: {\"choices\": [], \"usage\": {\"prompt_tokens\": 42, \"completion_tokens\": 6}}\n\ndata: [DONE]\n\n";
+        let choice = match replies.next().unwrap_or(FlowReply::Text(FLOW_REPLY)) {
+            FlowReply::Text(text) => serde_json::json!({"delta": {"content": text}, "finish_reason": "stop"}),
+            FlowReply::Shell(command) => serde_json::json!({"delta": {"tool_calls": [{
+                "index": 0, "id": "call_fixture", "type": "function",
+                "function": {"name": "shell", "arguments": serde_json::json!({"command": command}).to_string()},
+            }]}, "finish_reason": "tool_calls"}),
+        };
+        let event = serde_json::json!({"choices": [choice]});
+        let body = format!("data: {event}\n\n")
+            + "data: {\"choices\": [], \"usage\": {\"prompt_tokens\": 42, \"completion_tokens\": 6}}\n\ndata: [DONE]\n\n";
         format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
@@ -1870,7 +1876,12 @@ fn start_flow_stub(models_ok: bool) -> FlowStub {
     start_flow_replies(models_ok, vec![])
 }
 
-fn start_flow_replies(models_ok: bool, script: Vec<&'static str>) -> FlowStub {
+enum FlowReply {
+    Text(&'static str),
+    Shell(&'static str),
+}
+
+fn start_flow_replies(models_ok: bool, script: Vec<FlowReply>) -> FlowStub {
     let mut replies = script.into_iter();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2568,8 +2579,7 @@ fn se3_c1_committed_dispatch_uses_pinned_scope_after_profile_edit() {
     if !c1_windows_scope_child() {
         return;
     }
-    const PROPOSAL: &str = "<:SHELL_Start:>\n{\"command\":\"echo fixture\"}\n<:SHELL_End:>";
-    let stub = start_flow_replies(true, vec![PROPOSAL, FLOW_REPLY]);
+    let stub = start_flow_replies(true, vec![FlowReply::Shell("echo fixture"), FlowReply::Text(FLOW_REPLY)]);
     let (home, profile) = se1_f_profile_home(
         "c1-committed", &stub, "provider = \"Flow Alpha\"\n[capabilities]\nshell = true\n",
     );
@@ -4597,8 +4607,7 @@ fn embedded_owner_binds_views_are_clean_on_idle_driver() {
 #[test]
 fn replacement_waits_for_worker_before_reserve_and_reuses_only_same_executor() {
     if !isolated_owner_test() { return; }
-    const SHELL: &str = "<:SHELL_Start:>\n{\"command\":\"echo fixture\"}\n<:SHELL_End:>";
-    let stub = start_flow_replies(true, vec![SHELL, SHELL]);
+    let stub = start_flow_replies(true, vec![FlowReply::Shell("echo fixture"), FlowReply::Shell("echo fixture")]);
     let (home, _) = se1_f_profile_home("embedded-retirement", &stub, "provider = \"Flow Alpha\"\n[capabilities]\nshell = true\n");
     let (cfg, store, _) = prepare(&mut ScriptedPrompt::new(), &home.ai(), Some(&home.state()), &Selection::NONE).unwrap();
     crate::embedded::tests::replacement(cfg, store, &Turn::bare("question").target);
@@ -4614,8 +4623,8 @@ fn driver_observes_shell_and_redispatch_before_forwarding_the_batch() {
     let stub = start_flow_replies(
         true,
         vec![
-            "<:SHELL_Start:>\n{\"command\":\"cargo test --lib\"}\n<:SHELL_End:>",
-            FLOW_REPLY,
+            FlowReply::Shell("cargo test --lib"),
+            FlowReply::Text(FLOW_REPLY),
         ],
     );
     let (home, _) = se1_f_profile_home(
@@ -4659,7 +4668,7 @@ fn driver_observes_shell_and_redispatch_before_forwarding_the_batch() {
             match &event {
                 Event::Dispatched => assert_eq!(phase.get(), 1),
                 Event::Engine(Outcome::AnswerCompleted {
-                    disposition: AnswerDisposition::DiscardedShell,
+                    disposition: AnswerDisposition::ToolBatch,
                     ..
                 }) => assert_eq!(phase.get(), 2),
                 Event::Engine(Outcome::ExecutionCompleted { result, .. }) => {
@@ -4709,8 +4718,8 @@ fn shell_driver_captures_and_retires_a_redispatch_when_time_or_interrupt_wins() 
         let stub = start_flow_replies(
             true,
             vec![
-                "<:SHELL_Start:>\n{\"command\":\"exit 9\"}\n<:SHELL_End:>",
-                FLOW_REPLY,
+                FlowReply::Shell("exit 9"),
+                FlowReply::Text(FLOW_REPLY),
             ],
         );
         let (home, _) = se1_f_profile_home(

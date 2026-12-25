@@ -420,7 +420,7 @@ const REPLY: &str = "Alpha answers from the CLI.";
 /// Fixtures that deliberately speak a STALE version
 /// (3, 5) keep their literals — they pin the refusal
 /// of old protocols, not the current one.
-const PROTOCOL_VERSION: u64 = 9;
+const PROTOCOL_VERSION: u64 = 10;
 
 /// A home whose one Stored provider points at the
 /// stub, credential stored under the file backend.

@@ -7,7 +7,13 @@ import time
 
 
 def proposal(command):
-    return f"<:SHELL_Start:>\n{json.dumps({'command': command})}\n<:SHELL_End:>"
+    return {
+        "delta": {"tool_calls": [{
+            "index": 0, "id": "call_fixture", "type": "function",
+            "function": {"name": "shell", "arguments": json.dumps({"command": command})},
+        }]},
+        "finish_reason": "tool_calls",
+    }
 
 
 def serve(mode, port):
@@ -28,12 +34,12 @@ def serve(mode, port):
             if (mode == "hold" and ordinal == 1) or (mode == "follow-up" and ordinal == 2):
                 time.sleep(30)
             if ordinal == 1 and mode in ("run", "follow-up"):
-                text = proposal("echo ran >> execution-marker; echo c2-native-output; exit 7")
+                choice = proposal("echo ran >> execution-marker; echo c2-native-output; exit 7")
             elif ordinal == 1 and mode == "retire":
-                text = proposal("echo started >> execution-marker; sleep 30; echo escaped >> execution-marker")
+                choice = proposal("echo started >> execution-marker; sleep 30; echo escaped >> execution-marker")
             else:
-                text = "C2 fixture final answer."
-            event = json.dumps({"choices": [{"delta": {"content": text}}]})
+                choice = {"delta": {"content": "C2 fixture final answer."}, "finish_reason": "stop"}
+            event = json.dumps({"choices": [choice]})
             payload = f"data: {event}\n\ndata: [DONE]\n\n".encode()
             try:
                 self.send_response(200)

@@ -60,7 +60,7 @@ fn config(case: &str) -> AiConfig {
                 let _ = input.read(&mut [0]);
                 return;
             }
-            let content = if native && n == 0 {
+            let event = if native && n == 0 {
                 let command = if fixture.is_some() {
                     #[cfg(unix)]
                     { "printf 'ran\\n' >> execution-marker; exit 7" }
@@ -69,11 +69,16 @@ fn config(case: &str) -> AiConfig {
                 } else {
                     "exit 7"
                 };
-                format!("<:SHELL_Start:>\n{}\n<:SHELL_End:>", serde_json::json!({"command": command}))
+                serde_json::json!({"choices": [{
+                    "delta": {"tool_calls": [{
+                        "index": 0, "id": "call_fixture", "type": "function",
+                        "function": {"name": "shell", "arguments": serde_json::json!({"command": command}).to_string()},
+                    }]},
+                    "finish_reason": "tool_calls",
+                }]})
             } else {
-                "answer".to_owned()
+                serde_json::json!({"choices":[{"delta":{"content":"answer"}, "finish_reason": "stop"}]})
             };
-            let event = serde_json::json!({"choices":[{"delta":{"content":content}}]});
             let body = format!("data: {event}\n\ndata: [DONE]\n\n");
             let status = if error { "400 Bad Request" } else { "200 OK" };
             let _ = write!(stream,"HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -316,7 +321,7 @@ pub(crate) fn child(case: &str, outstanding: bool) -> i32 {
                         stop.store(true, Ordering::SeqCst);
                     }
                     Event::Engine(Outcome::AnswerCompleted {
-                        disposition: AnswerDisposition::DiscardedShell,
+                        disposition: AnswerDisposition::ToolBatch,
                         ..
                     }) if matches!(case, "before" | "queued") => {
                         if let Some(rx) = sent.take() {
@@ -326,7 +331,7 @@ pub(crate) fn child(case: &str, outstanding: bool) -> i32 {
                         return false;
                     }
                     Event::Engine(Outcome::AnswerCompleted {
-                        disposition: AnswerDisposition::DiscardedShell,
+                        disposition: AnswerDisposition::ToolBatch,
                         ..
                     }) if native_start.is_some() => {
                         let root = root.as_ref().unwrap();

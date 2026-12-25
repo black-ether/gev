@@ -22,7 +22,7 @@ fn need_shaped_reply_is_an_ordinary_final_answer() {
         ai_notices(&m)
     );
     assert_eq!(m.ai.session.history().len(), 2);
-    assert_eq!(m.ai.session.history()[1].content, "NEED: lines 1-2");
+    assert_eq!(m.ai.session.history()[1].content(), "NEED: lines 1-2");
 }
 
 #[test]

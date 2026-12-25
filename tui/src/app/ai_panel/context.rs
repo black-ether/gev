@@ -658,7 +658,7 @@ impl Model {
             return Vec::new();
         };
         let mut messages = vec![ai::ChatMessage::system(ai::system_content(cfg))];
-        messages.extend(self.ai.session.history().iter().cloned());
+        messages.extend(self.ai.session.history().iter().filter_map(|message| message.as_chat_message()));
         if self.ai.session.history_is_empty() {
             if let Some(t) = &self.ai.target {
                 let mut first = match cfg.context_policy {

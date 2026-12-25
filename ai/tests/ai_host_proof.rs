@@ -431,7 +431,7 @@ fn provider_named(set: &AiProviders, name: &str) -> Provider {
 
 fn pending(session: &Session, cfg: &gev_ai::client::AiConfig, question: &str) -> Vec<ChatMessage> {
     let mut messages = vec![ChatMessage::system(gev_ai::context::system_content(cfg))];
-    messages.extend(session.history().iter().cloned());
+    messages.extend(session.history().iter().filter_map(|message| message.as_chat_message()));
     messages.push(ChatMessage::user(question.to_string()));
     messages
 }

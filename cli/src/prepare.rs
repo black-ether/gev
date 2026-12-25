@@ -35,6 +35,11 @@ pub(super) fn env_get(name: &str) -> Option<std::ffi::OsString> {
 
 pub(super) fn refusal_text(refusal: Refusal) -> String {
     match refusal {
+        Refusal::TurnActive => "a provider request is already active".into(),
+        Refusal::ReplayRequiresReset => {
+            "start a new conversation to change the provider, model or SHELL capability".into()
+        }
+        Refusal::ContextTooLarge => "the request exceeds the conversation context bound".into(),
         Refusal::NoConfig => "no provider configuration resolved".to_string(),
         Refusal::NoKey => {
             "the selected provider's API key is not available (its environment \

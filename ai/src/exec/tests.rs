@@ -7,77 +7,6 @@ fn env_get<'a>(env: &'a [(OsString, OsString)], name: &str) -> Option<&'a OsStr>
 }
 
 #[test]
-fn grammar_accepts_the_exact_form_and_rejects_every_malformed_shape() {
-    let good = "<:SHELL_Start:>\n{\"command\":\"cargo test\",\"cwd\":\"ai\",\"timeout_s\":300}\n<:SHELL_End:>";
-    let parsed = parse_shell_request(good).unwrap();
-    assert_eq!(parsed.command, "cargo test");
-    assert_eq!(parsed.cwd.as_deref(), Some("ai"));
-    assert_eq!(parsed.timeout_s, Some(300));
-    assert!(parse_shell_request(&format!("  \n{good}\n  ")).is_ok());
-
-    let cases = [
-        ("code fence", format!("```\n{good}\n```")),
-        ("explanation", format!("here you go:\n{good}")),
-        (
-            "two requests",
-            format!("{good}\n{good}"),
-        ),
-        (
-            "unknown field",
-            "<:SHELL_Start:>\n{\"command\":\"x\",\"env\":{}}\n<:SHELL_End:>".to_string(),
-        ),
-        (
-            "empty command",
-            "<:SHELL_Start:>\n{\"command\":\"\"}\n<:SHELL_End:>".to_string(),
-        ),
-        (
-            "nul command",
-            "<:SHELL_Start:>\n{\"command\":\"a\\u0000b\"}\n<:SHELL_End:>".to_string(),
-        ),
-        (
-            "zero timeout",
-            "<:SHELL_Start:>\n{\"command\":\"x\",\"timeout_s\":0}\n<:SHELL_End:>".to_string(),
-        ),
-        (
-            "wrong-typed timeout",
-            "<:SHELL_Start:>\n{\"command\":\"x\",\"timeout_s\":\"1\"}\n<:SHELL_End:>".to_string(),
-        ),
-        (
-            "fractional timeout",
-            "<:SHELL_Start:>\n{\"command\":\"x\",\"timeout_s\":1.5}\n<:SHELL_End:>".to_string(),
-        ),
-        (
-            "duplicate field",
-            "<:SHELL_Start:>\n{\"command\":\"x\",\"command\":\"y\"}\n<:SHELL_End:>".to_string(),
-        ),
-        (
-            "nested duplicate field",
-            "<:SHELL_Start:>\n{\"command\":\"x\",\"cwd\":{\"a\":1,\"a\":2}}\n<:SHELL_End:>".to_string(),
-        ),
-        (
-            "start marker without end",
-            "<:SHELL_Start:>\n{\"command\":\"x\"}".to_string(),
-        ),
-    ];
-    for (name, text) in cases {
-        assert!(
-            parse_shell_request(&text).is_err(),
-            "{name} must be malformed: {text}"
-        );
-    }
-    let too_long = format!(
-        "<:SHELL_Start:>\n{{\"command\":\"{}\"}}\n<:SHELL_End:>",
-        "a".repeat(MAX_SHELL_COMMAND_BYTES + 1)
-    );
-    assert!(parse_shell_request(&too_long).is_err());
-    let at_bound = format!(
-        "<:SHELL_Start:>\n{{\"command\":\"{}\"}}\n<:SHELL_End:>",
-        "a".repeat(MAX_SHELL_COMMAND_BYTES)
-    );
-    assert!(parse_shell_request(&at_bound).is_ok(), "the ceiling is inclusive per A4");
-}
-
-#[test]
 fn duplicate_json_field_is_rejected_before_map_erasure() {
     let err = reject_duplicate_json_fields("{\"a\":1,\"a\":2}").unwrap_err();
     assert!(err.contains("duplicate"), "{err}");
@@ -130,13 +59,6 @@ fn custody_watch_outstanding_is_idempotent_after_confirmed_settlement() {
         mock.custody_acknowledged(id),
         "confirmed settlement acknowledged the releasing report"
     );
-}
-
-#[test]
-fn contains_shell_markers_detects_either_delimiter() {
-    assert!(contains_shell_markers("x <:SHELL_Start:> y"));
-    assert!(contains_shell_markers("x <:SHELL_End:> y"));
-    assert!(!contains_shell_markers("NEED: lines 1-2"));
 }
 
 #[test]

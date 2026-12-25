@@ -1,42 +1,11 @@
-//! The AI conversation session (A5b, A5c): the
-//! engine-owned half of the ask lifecycle — the
-//! resolved provider configuration snapshot, the
-//! conversation history (the wire record), the
-//! in-flight request and its stream accumulation,
-//! the shell attempt/observation loop and its
-//! must-answer redispatch, the soft-cap gate, and the
-//! research-logging state group. The host (today: the
-//! viewer's ask panel) owns everything rendered, typed
-//! or clicked, and everything host-shaped: it resolves
-//! the configuration and hands it in (`set_config`),
-//! creates the research logger and attaches it
-//! (`attach_logger`), assembles each send's message
-//! list with its own context gatherers, and — since
-//! A5c — drives the conversation by calling `poll`
-//! with its current document and applying the returned
-//! [`Outcome`]s to its transcript.
-//!
-//! This is relocation, not redesign: `send`,
-//! `dispatch`, `poll` and their finish/redispatch halves
-//! are the panel's `ai_send` / `ai_dispatch` /
-//! `poll_ai_events` / `ai_finish_done`
-//! bodies with the state references re-homed and the
-//! presentation effects returned as outcomes instead
-//! of performed. A5d completes the move: `cancel`
-//! (the panel's `ai_cancel` engine half — the log
-//! claim built from the stream accumulators, the
-//! turn's cancelled close, the request stop, the
-//! history rules) and `reset` (the conversation
-//! clear) are session-owned too, and the host's
-//! session surface is the permanent interface below
-//! plus a `#[cfg(test)]` seam. The host keeps only
-//! the presentation effects of a cancel (entry
-//! marking, the "cancelled" notice), driven by the
-//! returned [`CancelReport`].
+//! Shared conversation history, provider requests and native SHELL execution.
+//! Hosts supply configuration, context and an optional execution owner, then
+//! drive the lifecycle through `poll` and consume its presentation outcomes.
 
+mod native;
+use native::{PendingBatch, ReplayRoute};
 mod observation;
 pub use observation::*;
-use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,10 +15,10 @@ use std::time::{Duration, Instant};
 
 use super::ailog::{self, redact_with, AiLogger, RequestTrace, SecretSet, TargetInfo};
 use super::client::{
-    build_request_body, resolve_key_live, spawn_request_traced_with_facts, AiConfig, AiEvent,
-    AuthMethod, Capabilities, ChatMessage, CredentialStore, KeyResolution, RequestFacts, Usage,
+    resolve_key_live, spawn_native_request, AiConfig, AiEvent, ChatMessage, CredentialStore,
+    InvocationId, KeyResolution, Message, ReasoningReplay, RequestFacts, ToolStatus, Usage,
 };
-use super::context::{append_shell_layer, est_messages_tokens, system_content_configured};
+use super::context::{est_messages_tokens, system_content};
 use super::exec::{
     self, CleanupFailure, CleanupStatus, CustodyId, CustodyPhase, CustodyReport, CustodyWatch,
     DispatchId, ExecControl, ExecDialect, ExecHandle, ExecOutcome, ExecResult, ExecScope,
@@ -61,27 +30,17 @@ use super::exec::{
 /// first Enter over the cap only warns; a second sends.
 pub const SOFT_CAP_TOKENS: usize = 8_000;
 
-/// Shell attempts allowed per turn (SE1 localised policy):
-/// counts every SHELL attempt — executed, malformed,
-/// refused (no executor) and failed.
-pub const MAX_SHELL_ATTEMPTS: usize = 16;
-
-/// Cumulative formatted shell observation budget per turn, in
-/// bytes, framing included (SE1 localised policy). Exhaustion
-/// uses the existing must-answer path.
-pub const MAX_SHELL_OBSERVATION_BYTES: usize = 256 * 1024;
-
-/// The must-answer instruction used by the textual
-/// SHELL cap/observation exhaustion paths (retained until
-/// Step 3 removes the must-answer path with textual SHELL).
-const MUST_ANSWER_TEXT: &str = "You have reached the SHELL limit for this question. \
-     Answer with what you have, and say what you could not verify.";
-
 /// Why a send refused, as `SendOutcome::Refused`
 /// reports it: the host renders the notice (the texts
 /// are host-side, as they always were).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
+    /// The previous provider request is still active.
+    TurnActive,
+    /// Native history requires its original endpoint and model with SHELL enabled.
+    ReplayRequiresReset,
+    /// The JSON request exceeds the hard context bound.
+    ContextTooLarge,
     /// No configuration resolved. The current host
     /// guards this before calling `send`, so the arm
     /// is defensive only.
@@ -240,12 +199,8 @@ pub enum AnswerDisposition {
     /// the host shows its empty-answer notice (the
     /// `Notice` outcome that follows).
     Empty,
-    /// A SHELL reply (request, malformed attempt or
-    /// refused attempt): protocol output, never the
-    /// turn's answer, so its transcript entry is
-    /// discarded. The refusal/completion
-    /// outcomes follow.
-    DiscardedShell,
+    /// The provider accepted a native batch. Its provisional commentary is discarded.
+    ToolBatch,
 }
 
 /// The display-safe summary of a terminal shell result
@@ -313,11 +268,17 @@ impl ExecResultSummary {
 /// One presentation effect of a `Session::poll`
 /// drain, in stream order: the host applies them
 /// verbatim to its transcript and makes no lifecycle
-/// decision of its own — shell arbitration, the caps
+/// decision of its own — native tool admission
 /// and every history and logging mutation have already
 /// happened inside the session.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Outcome {
+    /// One native slot settled. Execution and custody evidence use the execution ID.
+    NativeToolSettled {
+        invocation_id: InvocationId,
+        execution_id: ExecutionId,
+        status: ToolStatus,
+    },
     /// Provisional output: a chunk of the in-flight
     /// request's reasoning, appended to the thinking
     /// entry. Not history, not an answer.
@@ -437,6 +398,7 @@ impl AnswerSink {
 /// How a poll drain ended for the request it was
 /// draining (session-internal flow; the successor of
 /// the panel's old `AiFlow`).
+#[derive(PartialEq, Eq)]
 enum PollEnd {
     /// Still streaming: the receiver goes back.
     Streaming,
@@ -444,7 +406,7 @@ enum PollEnd {
     /// or disconnect): the log turn closes.
     Finished,
     /// A follow-up request was dispatched inside the
-    /// drain (the shell cap redispatch): the turn
+    /// drain (after draining a native batch): the turn
     /// continues on the new receiver.
     Redispatched,
     /// Provider finished, turn remains open on the execution worker.
@@ -637,7 +599,7 @@ pub struct Session {
     /// The API history (user/assistant messages; the
     /// system message is rebuilt per send). The first
     /// user message carries the context block.
-    history: Vec<ChatMessage>,
+    history: Vec<Message>,
     /// The in-flight request's event receiver and
     /// cancel flag, while one runs.
     rx: Option<Receiver<AiEvent>>,
@@ -660,19 +622,13 @@ pub struct Session {
     /// into the next, across redispatch alike.
     cur_reasoning: String,
     cur_answer: String,
-    /// The active turn's capability snapshot (C2):
-    /// taken from the resolved config at `send`'s
-    /// commit and consulted by every shell decision
-    /// and redispatch of that turn. A profile edit —
-    /// or even a `set_config` — landing mid-turn
-    /// cannot alter it; the next turn re-snapshots.
-    /// `None` between turns.
-    turn_capabilities: Option<Capabilities>,
-    /// The model has exhausted a shell cap and been
-    /// told to answer with what it has: the next
-    /// completed reply is final even if it contains
-    /// SHELL markers.
-    must_answer: bool,
+    /// The committed turn's provider and capability authority.
+    turn_config: Option<AiConfig>,
+    shell_advertised: bool,
+    pending_batch: Option<PendingBatch>,
+    replay_route: Option<ReplayRoute>,
+    replay_blocked: bool,
+    sent_invalid_arguments: bool,
     /// The current input already drew the over-cap
     /// warning; a second send goes through. Any input
     /// edit clears it (the host calls
@@ -717,9 +673,8 @@ pub struct Session {
     log_req_started: Option<Instant>,
     log_first_event: Option<Instant>,
     /// The active turn saw a request error / hit the
-    /// must-answer cap: `turn_end` outcome inputs.
+    /// Request failure state for the turn-end record.
     log_turn_error: bool,
-    log_turn_cap: bool,
     /// The replaceable shell executor (SE1): absent by
     /// default; an enabled capability with no executor
     /// refuses explicitly, never falls back.
@@ -788,10 +743,7 @@ pub struct Session {
     shell_exec_seq: u64,
     /// Per-turn provider request sequence, independent of logging.
     turn_request_seq: u64,
-    /// Per-turn shell attempt counter and observation
-    /// accumulator (SE1 localised budgets).
-    shell_attempts: usize,
-    shell_observation_bytes: usize,
+    invocation_seq: u64,
 }
 
 impl Default for Session {
@@ -833,8 +785,12 @@ impl Session {
             request_facts: None,
             cur_reasoning: String::new(),
             cur_answer: String::new(),
-            turn_capabilities: None,
-            must_answer: false,
+            turn_config: None,
+            shell_advertised: false,
+            pending_batch: None,
+            replay_route: None,
+            replay_blocked: false,
+            sent_invalid_arguments: false,
             cap_warned: false,
             store: None,
             log: None,
@@ -843,7 +799,6 @@ impl Session {
             log_req_started: None,
             log_first_event: None,
             log_turn_error: false,
-            log_turn_cap: false,
             executor: None,
             exec_scope: None,
             exec_sink: Arc::new(NullSink),
@@ -873,8 +828,7 @@ impl Session {
             exec_progress: None,
             shell_exec_seq: 0,
             turn_request_seq: 0,
-            shell_attempts: 0,
-            shell_observation_bytes: 0,
+            invocation_seq: 0,
         }
     }
 
@@ -1101,7 +1055,7 @@ impl Session {
 
     /// Attach the replaceable shell executor (SE1): the
     /// `attach_logger`/`attach_store` pattern. An enabled
-    /// shell capability with no executor refuses explicitly.
+    /// A scope authorizes advertisement only with an attached executor.
     /// Refuses while an execution is live or its custody is
     /// unresolved (SE2a.3-C1).
     pub fn attach_executor(
@@ -1189,7 +1143,7 @@ impl Session {
     /// read-only: the host's message assembly and
     /// preview build on it; only session methods
     /// mutate it.
-    pub fn history(&self) -> &[ChatMessage] {
+    pub fn history(&self) -> &[Message] {
         &self.history
     }
 
@@ -1233,8 +1187,11 @@ impl Session {
         // execution remains active, without mutating the active
         // turn's history, identity, budgets, provider receiver or
         // execution ownership.
-        if self.execution_active() {
+        if self.execution_active() || self.pending_batch.is_some() {
             return SendOutcome::Refused(Refusal::ExecutionActive);
+        }
+        if self.active_turn.is_some() || self.rx.is_some() {
+            return SendOutcome::Refused(Refusal::TurnActive);
         }
         // The selection block is checked before
         // everything else: a blocked config has no
@@ -1277,6 +1234,17 @@ impl Session {
             self.cap_warned = true;
             return SendOutcome::CapWarning { est_tokens: est };
         }
+        let shell_advertised = self.shell_available(&cfg);
+        if self.replay_blocked || self.replay_route.as_ref().is_some_and(|route| {
+            !shell_advertised || !route.matches(&cfg)
+        }) {
+            return SendOutcome::Refused(Refusal::ReplayRequiresReset);
+        }
+        let user = messages.into_iter().last().map(|last| Message::user(last.content));
+        let outbound = match self.build_outbound(&cfg, shell_advertised, user.iter()) {
+            Ok(outbound) => outbound,
+            Err(refusal) => return SendOutcome::Refused(refusal),
+        };
         self.cap_warned = false;
         // The send is committed: the turn starts here,
         // before the first request goes out. The turn
@@ -1307,7 +1275,6 @@ impl Session {
             let tid = committed;
             self.log_turn = Some(tid);
             self.log_turn_error = false;
-            self.log_turn_cap = false;
             // C1 (§9.6): every turn records the
             // effective resolution it commits under —
             // the config in force at THIS turn commit,
@@ -1323,26 +1290,11 @@ impl Session {
                 self.layer1_applied(&cfg),
             );
         }
-        if let Some(last) = messages.into_iter().last() {
-            self.history.push(last);
-        }
-        // The turn's capability snapshot (C2): from
-        // this commit on, the turn executes under
-        // exactly these capabilities, whatever edits
-        // land while it runs.
-        let mut capabilities = cfg.capabilities;
-        if matches!(
-            &self.system_prompt,
-            Some((_, crate::context::HostPromptKind::CliCommand))
-        ) {
-            capabilities.shell = false;
-        }
-        self.turn_capabilities = Some(capabilities);
-        self.must_answer = false;
+        self.history.extend(user);
+        self.turn_config = Some(cfg);
+        self.shell_advertised = shell_advertised;
         self.turn_request_seq = 0;
-        self.shell_attempts = 0;
-        self.shell_observation_bytes = 0;
-        self.dispatch_with(dispatch_key, None);
+        self.dispatch_with(dispatch_key, outbound, &[]);
         SendOutcome::Dispatched
     }
 
@@ -1354,18 +1306,30 @@ impl Session {
         format!("error — {}", self.diagnostic_field(detail, LIMIT).text)
     }
 
-    /// The active turn's shell capability, from its snapshot
-    /// (SE1): disabled when no turn snapshot stands. The CLI
-    /// command-generation host prompt (`gev -c`) stays
-    /// generation-only irrespective of the shell capability
-    /// (policy ruling 3).
-    fn turn_shell_enabled(&self) -> bool {
-        let enabled = self.turn_capabilities.map(|c| c.shell).unwrap_or(false);
-        enabled
+    fn shell_available(&self, cfg: &AiConfig) -> bool {
+        cfg.capabilities.shell
+            && self.executor.is_some()
+            && self.exec_scope.as_ref().is_some_and(|scope| {
+                scope.base_cwd.is_absolute() && scope.shell.executable.is_absolute()
+            })
             && !matches!(
-                &self.system_prompt,
+                self.system_prompt,
                 Some((_, crate::context::HostPromptKind::CliCommand))
             )
+    }
+
+    fn turn_system(&self, cfg: &AiConfig) -> String {
+        match &self.system_prompt {
+            Some((content, kind)) => {
+                let named = cfg.profile_name != crate::profile::DEFAULT_PROFILE;
+                if named && *kind != crate::context::HostPromptKind::CliCommand {
+                    crate::context::compose_layers(&cfg.system_prompt_extra, content)
+                } else {
+                    content.clone()
+                }
+            }
+            None => system_content(cfg),
+        }
     }
 
     /// SE2a.3: refresh the registry custody hold from the
@@ -1469,105 +1433,23 @@ impl Session {
                 .unwrap_or(false)
     }
 
-    /// Redispatch within a turn (the shell must-answer
-    /// retry or a shell follow-up): resolves the
-    /// request's key once, exactly as `send` does for
-    /// the first request, registers it with the
-    /// logger, and dispatches with that value. A
-    /// stored provider whose resolution refuses
-    /// returns the refusal — the caller ends the
-    /// turn with it — rather than sending keyless;
-    /// for `env`/`none` the pre-E4 behavior is
-    /// unchanged (a resolution miss dispatches
-    /// without a key). Session-internal since A5c:
-    /// shell redispatches are the only callers of the
-    /// dispatch pair.
-    fn dispatch(&mut self, source: ailog::Feedback) -> Result<(), Refusal> {
-        let Some(cfg) = self.config.clone() else {
-            return Ok(());
-        };
-        let key = match self.resolve_request_key(&cfg) {
-            KeyResolution::Key(value) => {
-                self.secrets.add(Some(&value));
-                Some(value)
-            }
-            KeyResolution::NoKey => None,
-            outcome if cfg.auth == AuthMethod::Stored => {
-                return Err(refusal_for(&outcome));
-            }
-            _ => None,
-        };
-        // Stack-local, so a refused send cannot leak provenance into a later turn.
-        // Each follow-up appended one user message. System prefix shifts it by one.
-        let link = (self.turn_shell_enabled() && self.log.is_some()).then(|| {
-            let origin = self.request_origin();
-            ailog::Consumption {
-                origin_turn: origin.turn,
-                origin_request: origin.request,
-                message_index: self.history.len(),
-                source,
-            }
-        });
-        self.dispatch_with(key, link.as_ref());
-        Ok(())
-    }
-
-    /// Dispatch the request for the current history
-    /// on a worker thread (see `super::client::
-    /// spawn_request_traced`), with the key the
-    /// caller resolved for this request (A6e-E4:
-    /// resolution happens exactly once per request,
-    /// in `send` or `dispatch` — never again in
-    /// here).
-    fn dispatch_with(&mut self, key: Option<String>, link: Option<&ailog::Consumption>) {
-        let Some(cfg) = self.config.clone() else {
-            return;
-        };
-        // Per-turn request sequence (independent of logging):
-        // the completed provider response's sequence is the
-        // SHELL request origin's request component (A10).
+    /// Start a validated request. The logger and worker receive the same bytes.
+    fn dispatch_with(
+        &mut self,
+        key: Option<String>,
+        outbound: native::Outbound,
+        consumes: &[ailog::ToolConsumption],
+    ) {
+        let cfg = self.turn_config.clone().expect("committed turn");
         self.turn_request_seq += 1;
-        // The C1 composition contract (§9.4): layer 1
-        // (the config's user instructions) joins a
-        // host prompt ONLY under a named profile, and
-        // never joins the command-generation prompt
-        // (D6). Under the default profile a host
-        // prompt stands alone exactly as it did before
-        // C1 — the CLI's legacy pin, preserved
-        // deliberately. With no host prompt the
-        // composition is `system_content`, unchanged.
-        let shell_enabled = self.turn_shell_enabled();
-        let shell_dialect = self.exec_scope.as_ref().map(|s| s.shell.dialect);
-        let system = match &self.system_prompt {
-            Some((content, kind)) => {
-                let named = cfg.profile_name != crate::profile::DEFAULT_PROFILE;
-                let base = if named && *kind != crate::context::HostPromptKind::CliCommand {
-                    crate::context::compose_layers(&cfg.system_prompt_extra, content)
-                } else {
-                    content.clone()
-                };
-                if shell_enabled {
-                    append_shell_layer(&base, shell_dialect)
-                } else {
-                    base
-                }
-            }
-            None => system_content_configured(&cfg, shell_enabled, shell_dialect),
-        };
-        let mut messages = vec![ChatMessage::system(system)];
-        messages.extend(self.history.iter().cloned());
-        // The body is built once, here: the research
-        // logger records these exact bytes and the
-        // worker sends them verbatim, so the record
-        // and the wire cannot drift apart.
-        let typed = build_request_body(&cfg, &messages);
-        let body = serde_json::to_vec(&typed).unwrap_or_default();
+        self.sent_invalid_arguments = outbound.invalid_arguments;
+        let body = outbound.body;
         let trace = match (self.log.clone(), self.log_turn) {
             (Some(log), Some(_)) => {
                 let origin = self.request_origin();
                 let (tid, rid) = (origin.turn, origin.request);
                 self.secrets.add(key.as_deref());
-                log.typed_request(tid, rid, &body, &typed, &cfg, link);
+                log.typed_request(tid, rid, &body, &outbound.typed, &cfg, consumes);
                 Some(RequestTrace {
                     logger: log,
                     turn_id: tid,
@@ -1578,20 +1460,18 @@ impl Session {
         };
         self.log_req_started = Some(Instant::now());
         self.log_first_event = None;
-        // A new request starts with clean accumulation:
-        // nothing of the previous request's reasoning
-        // or answer text carries over its boundary.
         self.cur_reasoning.clear();
         self.cur_answer.clear();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let facts = RequestFacts::new();
-        self.worker = Some(spawn_request_traced_with_facts(
+        self.worker = Some(spawn_native_request(
             cfg,
             key,
             body,
             tx,
             cancel.clone(),
+            self.shell_advertised,
             trace,
             Some(facts.clone()),
         ));
@@ -1620,14 +1500,12 @@ impl Session {
         self.transfer_execution_to_custody();
         self.close_turn_cancelled();
         self.history.clear();
+        self.replay_route = None;
+        self.replay_blocked = false;
         self.cur_reasoning.clear();
         self.cur_answer.clear();
-        self.turn_capabilities = None;
-        self.must_answer = false;
         self.cap_warned = false;
         self.turn_request_seq = 0;
-        self.shell_attempts = 0;
-        self.shell_observation_bytes = 0;
         // The title belongs to the conversation, so it
         // clears with the history; the session id, turn
         // sequence, config and logger survive. The clear
@@ -1686,8 +1564,10 @@ impl Session {
     }
 
     fn close_turn_cancelled(&mut self) {
+        self.cancel_native_batch();
         self.active_turn = None;
-        self.turn_capabilities = None;
+        self.turn_config = None;
+        self.shell_advertised = false;
         if let (Some(log), Some(tid)) = (self.log.clone(), self.log_turn.take()) {
             log.turn_end(tid, "cancelled");
         }
@@ -1714,6 +1594,9 @@ impl Session {
                 .log_req_started
                 .zip(self.log_first_event)
                 .map(|(a, b)| b.duration_since(a).as_millis() as u64);
+            let usage = self.last_request.as_ref()
+                .and_then(|r| r.usage.as_ref())
+                .map(Usage::recording_value);
             log.record_end(ailog::BorrowedEnd {
                 host_timing: true,
                 turn_id: tid,
@@ -1722,22 +1605,21 @@ impl Session {
                 status: self.last_request.as_ref().and_then(|r| r.status),
                 duration_ms,
                 time_to_first_token_ms: ttft_ms,
-                usage: self
-                    .last_request
-                    .as_ref()
-                    .and_then(|r| r.usage.as_ref()?.raw.as_ref()),
+                usage: usage.as_deref(),
                 error: None,
+                native: self.shell_advertised.then_some(None),
                 response: Some((&self.cur_answer, &self.cur_reasoning, true)),
             });
         }
+        let answer_had_text = in_flight && !self.shell_advertised && !self.cur_answer.is_empty();
         self.close_turn_cancelled();
-        let answer_had_text = !self.cur_answer.is_empty();
         if answer_had_text {
             let text = std::mem::take(&mut self.cur_answer);
-            self.history.push(ChatMessage::assistant(text));
-        } else if in_flight && matches!(self.history.last(), Some(m) if m.role == "user") {
+            self.history.push(Message::assistant(Some(text), None, Vec::new()));
+        } else if matches!(self.history.last(), Some(Message::User(_))) {
             self.history.pop();
         }
+        self.cur_answer.clear();
         self.cur_reasoning.clear();
         CancelReport { answer_had_text }
     }
@@ -1767,76 +1649,6 @@ impl Session {
         ExecutionId(self.shell_exec_seq)
     }
 
-    fn record_refusal(&self, id: ExecutionId, disposition: &str, reason: &str) {
-        if let Some(log) = &self.log {
-            let origin = self.request_origin();
-            log.refusal(
-                ailog::ExecutionAttemptRecord {
-                    turn_id: origin.turn,
-                    execution_id: id.0,
-                    disposition: disposition.into(),
-                    reason: reason.into(),
-                },
-                origin.request,
-            );
-        }
-    }
-
-    fn escape_observation_text(text: &str) -> String {
-        text.replace(exec::SHELL_START_MARKER, "&lt;:SHELL_Start:&gt;")
-            .replace(exec::SHELL_END_MARKER, "&lt;:SHELL_End:&gt;")
-    }
-
-    /// Enforce the cumulative observation budget BEFORE inserting an
-    /// observation into history (A4/B5). Returns false when the
-    /// observation would exceed the turn's budget. Registered
-    /// secrets are scrubbed from every observation here as the final
-    /// model-facing gate, independently of persistent logging.
-    fn insert_shell_observation(&mut self, observation: String) -> bool {
-        let observation = if self.secrets.is_empty() {
-            observation
-        } else {
-            self.secrets.redact(&observation).0
-        };
-        let observation = exec::terminal::bounded_feedback(observation);
-        if self
-            .shell_observation_bytes
-            .saturating_add(observation.len())
-            > MAX_SHELL_OBSERVATION_BYTES
-        {
-            return false;
-        }
-        self.shell_observation_bytes += observation.len();
-        self.history.push(ChatMessage::user(observation));
-        true
-    }
-
-    fn trigger_must_answer(&mut self) {
-        self.must_answer = true;
-        self.log_turn_cap = true;
-        self.history
-            .push(ChatMessage::user(MUST_ANSWER_TEXT.to_string()));
-    }
-
-    /// Dispatch the follow-up provider request after a shell attempt.
-    fn redispatch_after_shell(&mut self, id: ExecutionId, outcomes: &mut Vec<Outcome>) -> PollEnd {
-        let source = if self.must_answer {
-            ailog::Feedback::MustAnswer {
-                execution_id: Some(id.0),
-            }
-        } else {
-            ailog::Feedback::Refusal { execution_id: id.0 }
-        };
-        match self.dispatch(source) {
-            Ok(()) => PollEnd::Redispatched,
-            Err(r) => {
-                self.log_turn_error = true;
-                outcomes.push(Outcome::Notice(self.error_notice(&mid_turn_refusal_text(r))));
-                PollEnd::Finished
-            }
-        }
-    }
-
     /// Hand a live execution to the custody joiner (A9.3): set its
     /// cancel flag, then move the handle to the exec module's joiner,
     /// which joins the worker and writes `execution_end`. Works with
@@ -1850,144 +1662,6 @@ impl Session {
             self.custody = Some(ticket.offer(handle, Some(rx)));
             self.exec_progress = None;
         }
-    }
-
-    fn refuse_shell_attempt(
-        &mut self,
-        usage: Option<Usage>,
-        execution_id: ExecutionId,
-        reason: &str,
-        outcomes: &mut Vec<Outcome>,
-    ) -> PollEnd {
-        let (reason, _) = self.secrets.redact(reason);
-        let reason = reason.as_str();
-        self.record_refusal(execution_id, "refused", reason);
-        outcomes.push(Outcome::AnswerCompleted {
-            usage,
-            disposition: AnswerDisposition::DiscardedShell,
-        });
-        outcomes.push(Outcome::ExecutionRefused {
-            execution_id,
-            reason: reason.to_string(),
-        });
-        let observation = format!(
-            "[gev shell: execution refused — {}; nothing ran]",
-            Self::escape_observation_text(reason)
-        );
-        if !self.insert_shell_observation(observation) {
-            self.trigger_must_answer();
-        }
-        self.redispatch_after_shell(execution_id, outcomes)
-    }
-
-    /// The SHELL branch of `finish_done`: strict grammar, preparation,
-    /// direct dispatch, explicit refusals (no executor / no
-    /// scope / invalid cwd / budget exhaustion) or the malformed path.
-    fn finish_shell_request(
-        &mut self,
-        usage: Option<Usage>,
-        text: &str,
-        outcomes: &mut Vec<Outcome>,
-    ) -> PollEnd {
-        let execution_id = self.next_execution_id();
-        // Attempt cap: the next SHELL reply after MAX_SHELL_ATTEMPTS
-        // triggers the existing must-answer path (B8 test 9).
-        if self.shell_attempts >= MAX_SHELL_ATTEMPTS {
-            let (reason, _) = self.secrets.redact("shell attempt budget exhausted");
-            self.record_refusal(execution_id, "refused", &reason);
-            outcomes.push(Outcome::AnswerCompleted {
-                usage,
-                disposition: AnswerDisposition::DiscardedShell,
-            });
-            outcomes.push(Outcome::ExecutionRefused {
-                execution_id,
-                reason,
-            });
-            self.trigger_must_answer();
-            return self.redispatch_after_shell(execution_id, outcomes);
-        }
-        self.shell_attempts += 1;
-        let parsed = match exec::parse_shell_request(text) {
-            Ok(parsed) => parsed,
-            Err(_) => {
-                let (reason, _) = self.secrets.redact("invalid SHELL request");
-                outcomes.push(Outcome::AnswerCompleted {
-                    usage,
-                    disposition: AnswerDisposition::DiscardedShell,
-                });
-                outcomes.push(Outcome::ExecutionRefused {
-                    execution_id,
-                    reason: reason.clone(),
-                });
-                self.record_refusal(execution_id, "malformed", &reason);
-                let observation = format!(
-                    "[gev shell: malformed request — {}; nothing ran]",
-                    Self::escape_observation_text(&reason)
-                );
-                if !self.insert_shell_observation(observation) {
-                    self.trigger_must_answer();
-                }
-                return self.redispatch_after_shell(execution_id, outcomes);
-            }
-        };
-        // Absent executor with an enabled capability is an explicit
-        // refusal, never a fallback to plain text.
-        let Some(executor) = self.executor.clone() else {
-            return self.refuse_shell_attempt(
-                usage,
-                execution_id,
-                "no shell executor attached",
-                outcomes,
-            );
-        };
-        let Some(scope) = self.exec_scope.clone() else {
-            return self.refuse_shell_attempt(
-                usage,
-                execution_id,
-                "no execution scope configured",
-                outcomes,
-            );
-        };
-        let cwd = match &parsed.cwd {
-            Some(raw) => exec::resolve_lexical_path(&scope.base_cwd, Path::new(raw)),
-            None => exec::resolve_lexical_path(&scope.base_cwd, Path::new("")),
-        };
-        if !cwd.is_absolute() || !cwd.is_dir() {
-            let reason = "working directory does not exist or is not a directory";
-            return self.refuse_shell_attempt(usage, execution_id, reason, outcomes);
-        }
-        let (timeout_s, timeout_clamped) = match parsed.timeout_s {
-            Some(s) if s > exec::MAX_SHELL_TIMEOUT_S => {
-                (exec::MAX_SHELL_TIMEOUT_S, true)
-            }
-            Some(s) => (s, false),
-            None => (exec::DEFAULT_SHELL_TIMEOUT_S, false),
-        };
-        // Complete child environment under J-1: shell-init and
-        // supervisor internals removed, deterministic additions, then
-        // credential exclusions LAST.
-        let env = scope.child_environment(self.config.as_ref().map(|cfg| cfg.api_key_env.as_str()));
-        let (secret_snapshot, secret_revision) = self.secrets.snapshot_with_revision();
-        let request = PreparedExecRequest {
-            execution_id,
-            dispatch_id: DispatchId::mint(),
-            command: parsed.command,
-            shell: scope.shell.clone(),
-            cwd,
-            env,
-            timeout: Duration::from_secs(timeout_s),
-            timeout_clamped,
-            output_limits: OutputLimits::default(),
-            redaction: RedactionConfig::with_revision(secret_snapshot, secret_revision),
-        };
-        if let Err(reason) = self.start_execution(request, executor) {
-            return self.refuse_shell_attempt(usage, execution_id, reason, outcomes);
-        }
-        outcomes.push(Outcome::AnswerCompleted {
-            usage,
-            disposition: AnswerDisposition::DiscardedShell,
-        });
-        PollEnd::Running
     }
 
     #[cfg(feature = "test-support")]
@@ -2051,10 +1725,12 @@ impl Session {
         };
         let context = exec::terminal::Context {
             request: description.origin.request,
+            invocation: self.pending_batch.as_ref().and_then(PendingBatch::live_invocation),
             dialect: request.shell.dialect,
             cwd: request.cwd.clone(),
             secrets: self.secrets.clone(),
         };
+        let invocation = context.invocation;
         let worker_request = request;
         #[cfg(feature = "test-support")]
         let gate = self.worker_gate.take();
@@ -2085,11 +1761,12 @@ impl Session {
             }
             // Committed execution dispatch: written at worker start,
             // before the executor is called; process_started is false.
-            exec::write_execution_start(
+            exec::write_native_execution_start(
                 worker_logger.as_deref(),
                 origin.0,
                 origin,
                 &worker_request,
+                invocation,
             );
             #[cfg(feature = "test-support")]
             if let Some(gate) = gate {
@@ -2453,25 +2130,16 @@ impl Session {
             execution_id: exec_id,
             result: ExecResultSummary::from_result(&result),
         });
-        if !self.insert_shell_observation(observation) {
-            self.trigger_must_answer();
-        }
-        let source = if self.must_answer {
-            ailog::Feedback::MustAnswer {
-                execution_id: Some(exec_id.0),
-            }
-        } else {
-            ailog::Feedback::Output {
-                execution_id: exec_id.0,
-            }
+        let status = match &result.outcome {
+            ExecOutcome::Cancelled => ToolStatus::Cancelled,
+            ExecOutcome::Exited(0) if result.cleanup == CleanupStatus::Complete => ToolStatus::Succeeded,
+            _ => ToolStatus::Failed,
         };
-        if let Err(r) = self.dispatch(source) {
-            self.log_turn_error = true;
-            outcomes.push(Outcome::Notice(self.error_notice(&mid_turn_refusal_text(r))));
-            self.cancel = None;
-            self.turn_capabilities = None;
-            self.finish_turn_log();
-            outcomes.push(Outcome::TurnEnded);
+        self.settle_live_slot(exec_id, status, observation, outcomes);
+        if self.pending_batch.as_ref().is_some_and(PendingBatch::drained)
+            && self.advance_native_batch(outcomes) == PollEnd::Finished
+        {
+            self.finish_turn(outcomes);
         }
     }
 
@@ -2486,7 +2154,7 @@ impl Session {
     /// Drain the in-flight request once (non-blocking):
     /// consume every event the worker has delivered so
     /// far, run the finish logic on a completion —
-    /// including the shell cap-exhaustion redispatch,
+    /// including a completed native batch's redispatch,
     /// performed inside this call — and return the
     /// presentation outcomes in the order they occurred. One call resolves at
     /// most one request: a redispatched follow-up's
@@ -2529,6 +2197,12 @@ impl Session {
         if !outcomes.is_empty() {
             return outcomes;
         }
+        if self.pending_batch.is_some() && self.exec_handle.is_none() {
+            if self.advance_native_batch(&mut outcomes) == PollEnd::Finished {
+                self.finish_turn(&mut outcomes);
+            }
+            return outcomes;
+        }
         let Some(rx) = self.rx.take() else {
             return outcomes;
         };
@@ -2547,6 +2221,7 @@ impl Session {
                 }
                 Ok(AiEvent::Error(msg)) => {
                     self.end_request(RequestEndKind::Error, None);
+                    self.replay_blocked |= self.sent_invalid_arguments;
                     self.log_turn_error = true;
                     outcomes.push(Outcome::Notice(self.error_notice(&msg)));
                     end = PollEnd::Finished;
@@ -2554,16 +2229,12 @@ impl Session {
                 }
                 Ok(AiEvent::Done { usage }) => {
                     self.end_request(RequestEndKind::Done, usage.clone());
-                    end = self.finish_done(usage, &mut outcomes);
+                    end = self.finish_done(usage, None, &mut outcomes);
                     break;
                 }
-                Ok(AiEvent::Completed(_)) => {
-                    self.end_request(RequestEndKind::Error, None);
-                    self.log_turn_error = true;
-                    outcomes.push(Outcome::Notice(
-                        self.error_notice("unexpected native completion event"),
-                    ));
-                    end = PollEnd::Finished;
+                Ok(AiEvent::Completed(response)) => {
+                    self.end_request(RequestEndKind::Done, response.usage.clone());
+                    end = self.accept_native_response(response, &mut outcomes);
                     break;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -2580,12 +2251,7 @@ impl Session {
         }
         match end {
             PollEnd::Streaming => self.rx = Some(rx),
-            PollEnd::Finished => {
-                self.cancel = None;
-                self.turn_capabilities = None;
-                self.finish_turn_log();
-                outcomes.push(Outcome::TurnEnded);
-            }
+            PollEnd::Finished => self.finish_turn(&mut outcomes),
             // A follow-up request was dispatched during
             // the drain; its receiver is already in
             // place and the taken one is spent.
@@ -2605,37 +2271,24 @@ impl Session {
         }
     }
 
-    /// Close out the active log turn (a request flow
-    /// reached its end): the outcome is the turn's
-    /// error when one was seen, else `cap_stopped`
-    /// when the SHELL cap forced the final answer,
-    /// else `answered`.
-    fn finish_turn_log(&mut self) {
+    fn finish_turn(&mut self, outcomes: &mut Vec<Outcome>) {
+        self.cancel = None;
+        self.turn_config = None;
+        self.shell_advertised = false;
         self.active_turn = None;
-        let (Some(log), Some(tid)) = (self.log.clone(), self.log_turn.take()) else {
-            return;
-        };
-        let outcome = if self.log_turn_error {
-            "error"
-        } else if self.log_turn_cap {
-            "cap_stopped"
-        } else {
-            "answered"
-        };
+        self.cur_answer.clear();
+        self.cur_reasoning.clear();
+        if let (Some(log), Some(tid)) = (&self.log, self.log_turn.take()) {
+            log.turn_end(tid, if self.log_turn_error { "error" } else { "answered" });
+        }
         self.log_turn_error = false;
-        self.log_turn_cap = false;
-        log.turn_end(tid, outcome);
+        outcomes.push(Outcome::TurnEnded);
     }
 
-    /// A completed reply: record it in history and run
-    /// the textual SHELL arbitration (unless the model
-    /// has been told to answer with what it has). The
-    /// reply's text is the answer accumulator (taken,
-    /// so the next request starts clean); the usage
-    /// travels with the completion outcome.
     fn finish_done(
         &mut self,
         usage: Option<Usage>,
+        replay: Option<ReasoningReplay>,
         outcomes: &mut Vec<Outcome>,
     ) -> PollEnd {
         let text = std::mem::take(&mut self.cur_answer);
@@ -2646,20 +2299,13 @@ impl Session {
                 usage,
                 disposition: AnswerDisposition::Empty,
             });
-            outcomes.push(Outcome::Notice(
-                "the model returned an empty answer".to_string(),
-            ));
+            outcomes.push(Outcome::Notice("the model returned an empty answer".into()));
             return PollEnd::Finished;
         }
-        self.history.push(ChatMessage::assistant(text.clone()));
-        // SE1 arbitration (A4, fail-closed): when shell is enabled
-        // and any SHELL delimiter is present, the reply is a SHELL
-        // attempt — parse strictly or count malformed. With shell
-        // disabled SHELL-shaped text is ordinary final text.
-        if self.turn_shell_enabled() && !self.must_answer && exec::contains_shell_markers(&text) {
-            return self.finish_shell_request(usage, &text, outcomes);
+        if replay.is_some() {
+            self.pin_replay_route();
         }
-        self.must_answer = false;
+        self.history.push(Message::assistant(Some(text), replay, Vec::new()));
         outcomes.push(Outcome::AnswerCompleted {
             usage,
             disposition: AnswerDisposition::Final,
@@ -2703,7 +2349,11 @@ impl Session {
     /// `test-support` gate as `install_request` (A7c).
     #[cfg(any(test, feature = "test-support"))]
     pub fn seed_history(&mut self, message: ChatMessage) {
-        self.history.push(message);
+        self.history.push(match message.role {
+            "assistant" => Message::assistant(Some(message.content), None, Vec::new()),
+            "system" => Message::system(message.content),
+            _ => Message::user(message.content),
+        });
     }
 }
 
@@ -2750,7 +2400,7 @@ mod sink_tests {
     fn non_final_completions_drop_the_pending_text() {
         for disposition in [
             AnswerDisposition::Empty,
-            AnswerDisposition::DiscardedShell,
+            AnswerDisposition::ToolBatch,
         ] {
             let mut sink = AnswerSink::new();
             sink.apply(&Outcome::AnswerDelta("shell request".to_string()));
@@ -2989,8 +2639,8 @@ mod b1_guard_tests {
     #[test]
     fn receiver_only_cancel_retires_once_and_drop_signals_without_joining() {
         let mut s = Session::new();
-        s.history.push(ChatMessage::user("prior observation".into()));
-        s.history.push(ChatMessage::user("pending question".into()));
+        s.history.push(Message::user("prior question"));
+        s.history.push(Message::user("pending question"));
         let (tx, rx) = mpsc::channel();
         s.rx = Some(rx);
         s.cancel();

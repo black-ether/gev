@@ -272,6 +272,30 @@ impl StreamingRedactor {
 /// booleans are never touched, so scrubbing cannot corrupt
 /// JSON structure or record envelope fields. Returns the
 /// number of replacements.
+fn withhold_arguments(text: &str, secrets: &[String]) -> bool {
+    if secrets.is_empty() {
+        return false;
+    }
+    fn contains_secret(value: &serde_json::Value, secret: &str) -> bool {
+        match value {
+            serde_json::Value::String(text) => text.contains(secret),
+            serde_json::Value::Array(items) => items.iter().any(|item| contains_secret(item, secret)),
+            serde_json::Value::Object(fields) => fields.iter().any(|(key, value)| {
+                key.contains(secret) || contains_secret(value, secret)
+            }),
+            _ => false,
+        }
+    }
+    // Duplicate keys can hide an earlier argument from a Value-based walk.
+    if crate::exec::reject_duplicate_json_fields(text).is_err() {
+        return true;
+    }
+    match serde_json::from_str(text) {
+        Ok(value) => secrets.iter().any(|key| text.contains(key) || contains_secret(&value, key)),
+        Err(_) => true,
+    }
+}
+
 fn scrub_json_values(value: &mut serde_json::Value, secrets: &[String]) -> usize {
     if secrets.is_empty() {
         return 0;
@@ -289,8 +313,15 @@ fn scrub_json_values(value: &mut serde_json::Value, secrets: &[String]) -> usize
             .map(|v| scrub_json_values(v, secrets))
             .sum(),
         serde_json::Value::Object(map) => map
-            .values_mut()
-            .map(|v| scrub_json_values(v, secrets))
+            .iter_mut()
+            .map(|(key, value)| {
+                if key == "arguments" && value.as_str().is_some_and(|text| withhold_arguments(text, secrets)) {
+                    *value = "[redacted]".into();
+                    1
+                } else {
+                    scrub_json_values(value, secrets)
+                }
+            })
             .sum(),
         _ => 0,
     }
@@ -833,30 +864,46 @@ enum Storage {
     Embedded(Box<embedded::Producer>),
 }
 
-/// Never serialized into a provider message.
+/// A freshly consumed tool result. Later history appearances are replay.
 #[derive(serde::Serialize)]
-pub(crate) struct Consumption {
+pub(crate) struct ToolConsumption {
     pub origin_turn: u64,
     pub origin_request: u64,
+    pub invocation_id: crate::client::InvocationId,
+    pub provider_call_id: String,
     /// Zero-based in messages, including the system message.
     pub message_index: usize,
-    #[serde(flatten)]
-    pub source: Feedback,
 }
 
-#[derive(serde::Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum Feedback {
-    Output {
-        execution_id: u64,
-    },
-    Refusal {
-        execution_id: u64,
-    },
-    MustAnswer {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        execution_id: Option<u64>,
-    },
+struct NativeResponseRecord {
+    finish_reason: Option<String>,
+    calls: serde_json::Value,
+    payload: serde_json::Value,
+}
+
+impl NativeResponseRecord {
+    fn new(response: Option<&crate::client::CompletedResponse>) -> Self {
+        let finish_reason = response.and_then(|r| r.finish_reason.clone());
+        let mut payload_calls = Vec::new();
+        let calls: Vec<_> = response.into_iter().flat_map(|r| &r.calls).map(|call| {
+            let metadata = serde_json::json!({
+                "ordinal": call.ordinal,
+                "provider_index": call.provider_index,
+                "provider_call_id": call.provider_call_id,
+                "name": call.name,
+            });
+            let mut payload = metadata.clone();
+            payload["arguments"] = call.arguments_json.as_str().into();
+            payload_calls.push(payload);
+            metadata
+        }).collect();
+        let payload = serde_json::json!({
+            "protocol": crate::client::NATIVE_SHELL_PROTOCOL,
+            "finish_reason": finish_reason,
+            "tool_calls": payload_calls,
+        });
+        Self { finish_reason, calls: calls.into(), payload }
+    }
 }
 
 pub(crate) struct BorrowedEnd<'a> {
@@ -870,6 +917,8 @@ pub(crate) struct BorrowedEnd<'a> {
     pub usage: Option<&'a serde_json::Value>,
     pub error: Option<&'a str>,
     pub response: Option<(&'a str, &'a str, bool)>,
+    /// An advertised-tool request, with a completion only if the batch validated.
+    pub native: Option<Option<&'a crate::client::CompletedResponse>>,
 }
 
 impl AiLogger {
@@ -887,7 +936,9 @@ impl AiLogger {
         if let Storage::Embedded(p) = &self.storage {
             p.end(&rec, Some(evidence));
         } else {
-            self.execution_end(rec);
+            self.execution_end_linked(rec, evidence.invocation.map(|invocation| {
+                (invocation, evidence.dispatch, evidence.request)
+            }));
         }
     }
 
@@ -901,6 +952,7 @@ impl AiLogger {
         &self,
         origin: (u64, u64),
         req: &crate::exec::PreparedExecRequest,
+        invocation: Option<crate::client::InvocationId>,
     ) {
         if let Storage::Embedded(p) = &self.storage {
             p.execute(embedded::Start {
@@ -908,6 +960,7 @@ impl AiLogger {
                 execution: req.execution_id.0,
                 origin,
                 dispatch: Some(req.dispatch_id.0),
+                invocation,
                 command: &req.command,
                 dialect: req.shell.dialect.as_str(),
                 executable: req.shell.executable.to_str(),
@@ -919,12 +972,13 @@ impl AiLogger {
         }
     }
 
-    pub(crate) fn refusal(&self, rec: ExecutionAttemptRecord, request: u64) {
-        if let Storage::Embedded(p) = &self.storage {
-            p.attempt(&rec, Some(request));
-        } else {
-            self.execution_attempt(rec);
-        }
+    pub(crate) fn refusal(
+        &self,
+        rec: ExecutionAttemptRecord,
+        request: u64,
+        invocation: crate::client::InvocationId,
+    ) {
+        self.execution_attempt_linked(rec, Some((request, invocation)));
     }
 
     pub(crate) fn is_embedded(&self) -> bool {
@@ -932,10 +986,11 @@ impl AiLogger {
     }
 
     pub(crate) fn record_end(&self, end: BorrowedEnd<'_>) -> bool {
+        let native = end.native.map(NativeResponseRecord::new);
         if let Storage::Embedded(p) = &self.storage {
-            return p.answer(&end);
+            return p.answer(&end, native.as_ref());
         }
-        self.request_end(RequestEnd {
+        self.request_end_linked(RequestEnd {
             turn_id: end.turn_id,
             request_id: end.request_id,
             outcome: end.outcome,
@@ -951,7 +1006,7 @@ impl AiLogger {
                     reasoning: reasoning.into(),
                     partial,
                 }),
-        })
+        }, native.as_ref())
     }
 
     pub(crate) fn configured_turn(
@@ -976,7 +1031,7 @@ impl AiLogger {
         wire: &[u8],
         body: &serde_json::Value,
         cfg: &crate::client::AiConfig,
-        link: Option<&Consumption>,
+        consumes: &[ToolConsumption],
     ) {
         if let Storage::Embedded(p) = &self.storage {
             return p.request(
@@ -987,10 +1042,23 @@ impl AiLogger {
                 &cfg.provider_name,
                 &cfg.model,
                 &cfg.base_url,
-                link,
+                consumes,
             );
         }
-        self.request_start(t, r, wire, &cfg.provider_name, &cfg.model, &cfg.base_url)
+        self.request_start_linked(
+            t, r, wire, &cfg.provider_name, &cfg.model, &cfg.base_url,
+            body.get("tools").is_some(), consumes,
+        )
+    }
+
+    pub(crate) fn native_activity(&self, turn: u64, kind: &'static str, fields: &serde_json::Value) {
+        match &self.storage {
+            Storage::Embedded(p) => p.native_activity(turn, kind, fields),
+            Storage::Sync(inner) => {
+                let mut inner = inner.lock().unwrap();
+                Self::write_event(&mut inner, &self.session_id, kind, fields.clone());
+            }
+        }
     }
 
     fn synchronous(&self) -> &Mutex<Inner> {
@@ -1377,9 +1445,24 @@ impl AiLogger {
                 provider,
                 model,
                 base_url,
-                None,
+                &[],
             );
         }
+        self.request_start_linked(turn_id, request_id, body, provider, model, base_url, false, &[]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_start_linked(
+        &self,
+        turn_id: u64,
+        request_id: u64,
+        body: &[u8],
+        provider: &str,
+        model: &str,
+        base_url: &str,
+        native: bool,
+        consumes: &[ToolConsumption],
+    ) {
         let name = format!("t{turn_id}-r{request_id}-request.json");
         let sha = sha256_hex(body);
         let mut inner = self.synchronous().lock().unwrap();
@@ -1394,6 +1477,12 @@ impl AiLogger {
             "bytes": body.len(),
             "sha256": sha,
         });
+        if native {
+            fields["protocol"] = crate::client::NATIVE_SHELL_PROTOCOL.into();
+        }
+        if !consumes.is_empty() {
+            fields["consumes"] = serde_json::json!(consumes);
+        }
         if written.written && written.redacted {
             fields["redacted"] = true.into();
         }
@@ -1417,6 +1506,7 @@ impl AiLogger {
                 time_to_first_token_ms: end.time_to_first_token_ms,
                 usage: end.usage.as_ref(),
                 error: end.error.as_deref(),
+                native: None,
                 response: end.response.as_ref().map(|v| {
                     (
                         v.content.as_str(),
@@ -1424,8 +1514,12 @@ impl AiLogger {
                         v.partial,
                     )
                 }),
-            });
+            }, None);
         }
+        self.request_end_linked(end, None)
+    }
+
+    fn request_end_linked(&self, end: RequestEnd, native: Option<&NativeResponseRecord>) -> bool {
         let mut inner = self.synchronous().lock().unwrap();
         if !inner.ended_requests.insert((end.turn_id, end.request_id)) {
             return false;
@@ -1434,12 +1528,15 @@ impl AiLogger {
         let mut response_redacted = false;
         if let Some(resp) = &end.response {
             let name = format!("t{}-r{}-response.json", end.turn_id, end.request_id);
-            let body = serde_json::json!({
+            let mut body = serde_json::json!({
                 "content": resp.content,
                 "reasoning": resp.reasoning,
                 "partial": resp.partial,
-            })
-            .to_string();
+            });
+            if let Some(native) = native {
+                body["native"] = native.payload.clone();
+            }
+            let body = body.to_string();
             let written = Self::write_payload(
                 &mut inner,
                 &self.dir,
@@ -1487,6 +1584,11 @@ impl AiLogger {
             "error": end.error,
             "response": response_ref,
         });
+        if let Some(native) = native {
+            fields["protocol"] = crate::client::NATIVE_SHELL_PROTOCOL.into();
+            fields["finish_reason"] = serde_json::json!(native.finish_reason);
+            fields["tool_calls"] = native.calls.clone();
+        }
         if response_redacted {
             fields["redacted"] = true.into();
         }
@@ -1502,12 +1604,21 @@ impl AiLogger {
     /// executor is called; `process_started` is false because
     /// this marks dispatch, not confirmed OS process start.
     pub fn execution_start(&self, rec: ExecutionStartRecord) {
+        self.execution_start_linked(rec, None);
+    }
+
+    pub(crate) fn execution_start_linked(
+        &self,
+        rec: ExecutionStartRecord,
+        link: Option<(crate::client::InvocationId, u64)>,
+    ) {
         if let Storage::Embedded(p) = &self.storage {
             return p.execute(embedded::Start {
                 turn: rec.turn_id,
                 execution: rec.execution_id,
                 origin: (rec.origin_turn, rec.origin_request),
-                dispatch: None,
+                dispatch: link.map(|(_, dispatch)| dispatch),
+                invocation: link.map(|(id, _)| id),
                 command: &rec.command,
                 dialect: &rec.dialect,
                 executable: Some(&rec.executable),
@@ -1527,7 +1638,7 @@ impl AiLogger {
             agg.shell_executions += 1;
             amend = Some(Self::amend_fields(rec.turn_id, "late_execution_start", agg));
         }
-        let fields = serde_json::json!({
+        let mut fields = serde_json::json!({
             "turn_id": rec.turn_id,
             "execution_id": rec.execution_id,
             "origin_turn": rec.origin_turn,
@@ -1540,6 +1651,10 @@ impl AiLogger {
             "timeout_clamped": rec.timeout_clamped,
             "process_started": rec.process_started,
         });
+        if let Some((invocation, dispatch)) = link {
+            fields["invocation_id"] = serde_json::json!(invocation);
+            fields["dispatch_id"] = dispatch.into();
+        }
         Self::write_event(&mut inner, &self.session_id, "execution_start", fields);
         if let Some(fields) = amend {
             Self::write_event(&mut inner, &self.session_id, "turn_amend", fields);
@@ -1551,8 +1666,16 @@ impl AiLogger {
     /// disposition (`refused` / `malformed`, historically also `denied`) and reason.
     /// Never accompanied by start/end records.
     pub fn execution_attempt(&self, rec: ExecutionAttemptRecord) -> bool {
+        self.execution_attempt_linked(rec, None)
+    }
+
+    fn execution_attempt_linked(
+        &self,
+        rec: ExecutionAttemptRecord,
+        link: Option<(u64, crate::client::InvocationId)>,
+    ) -> bool {
         if let Storage::Embedded(p) = &self.storage {
-            return p.attempt(&rec, None);
+            return p.attempt(&rec, link);
         }
         let mut inner = self.synchronous().lock().unwrap();
         if !inner.attempted_executions.insert(rec.execution_id) {
@@ -1565,13 +1688,18 @@ impl AiLogger {
             agg.shell_attempts += 1;
             amend = Some(Self::amend_fields(rec.turn_id, "late_execution_attempt", agg));
         }
-        let fields = serde_json::json!({
+        let mut fields = serde_json::json!({
             "turn_id": rec.turn_id,
             "execution_id": rec.execution_id,
             "executed": false,
             "disposition": rec.disposition,
             "reason": rec.reason,
         });
+        if let Some((request, invocation)) = link {
+            fields["invocation_id"] = serde_json::json!(invocation);
+            fields["origin_turn"] = rec.turn_id.into();
+            fields["origin_request"] = request.into();
+        }
         Self::write_event(&mut inner, &self.session_id, "execution_attempt", fields);
         if let Some(fields) = amend {
             Self::write_event(&mut inner, &self.session_id, "turn_amend", fields);
@@ -1586,6 +1714,14 @@ impl AiLogger {
         if let Storage::Embedded(p) = &self.storage {
             return p.end(&rec, None);
         }
+        self.execution_end_linked(rec, None)
+    }
+
+    fn execution_end_linked(
+        &self,
+        rec: ExecutionEndRecord,
+        link: Option<(crate::client::InvocationId, u64, u64)>,
+    ) -> bool {
         let mut inner = self.synchronous().lock().unwrap();
         if !inner.ended_executions.insert(rec.execution_id) {
             return false;
@@ -1597,7 +1733,7 @@ impl AiLogger {
             agg.shell_duration_ms += rec.duration_ms;
             amend = Some(Self::amend_fields(rec.turn_id, "late_execution_end", agg));
         }
-        let fields = serde_json::json!({
+        let mut fields = serde_json::json!({
             "turn_id": rec.turn_id,
             "execution_id": rec.execution_id,
             "outcome": rec.outcome,
@@ -1615,6 +1751,12 @@ impl AiLogger {
             "capture_status": rec.capture_status,
             "artifact_status": rec.artifact_status,
         });
+        if let Some((invocation, dispatch, request)) = link {
+            fields["invocation_id"] = serde_json::json!(invocation);
+            fields["dispatch_id"] = dispatch.into();
+            fields["origin_turn"] = rec.turn_id.into();
+            fields["origin_request"] = request.into();
+        }
         Self::write_event(&mut inner, &self.session_id, "execution_end", fields);
         if let Some(fields) = amend {
             Self::write_event(&mut inner, &self.session_id, "turn_amend", fields);

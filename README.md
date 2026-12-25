@@ -40,6 +40,9 @@ model, credentials and other configuration.
 `gev -a --provider DeepSeek "task"` combines it with a one-off
 provider choice. SHELL remains disabled by default; profiles may still
 enable it permanently with `shell = true` under `[capabilities]`.
+Execution requires an OpenAI-compatible Chat Completions model with native
+function calling. Gev runs calls in provider order and returns bounded inline
+results together before asking for the final answer.
 `-a` applies only to ordinary embedded asks — it is rejected with
 `-c`, `--backend daemon`, `--session` and `--detach`. When an enabled
 invocation cannot attach the executor, gev reports why and continues

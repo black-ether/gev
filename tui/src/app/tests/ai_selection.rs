@@ -381,7 +381,7 @@ fn a_with_a_selection_asks_about_it_and_the_snapshot_survives_clearing() {
     // question.
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let first = &m.ai.session.history()[0].content;
+    let first = m.ai.session.history()[0].content();
     assert!(
         first.contains("Target: selection, lines 2-3 (in fn a() {)"),
         "{first}"
@@ -569,7 +569,7 @@ fn panel_target_follows_a_new_selection_made_while_open() {
     );
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let first = &m.ai.session.history()[0].content;
+    let first = m.ai.session.history()[0].content();
     assert!(
         first.contains("Target: selection, lines 5-7 (in fn b() {)"),
         "{first}"
@@ -800,7 +800,7 @@ fn title_double_click_retargets_an_open_panel_and_the_send_follows() {
     );
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let first = &m.ai.session.history()[0].content;
+    let first = m.ai.session.history()[0].content();
     assert!(
         first.contains("Target: selection, lines 5-7 (in fn b() {)"),
         "{first}"
@@ -858,7 +858,7 @@ fn selection_reopen_with_a_different_selection_starts_fresh() {
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
     assert_eq!(m.ai.session.history().len(), 2);
-    let first = &m.ai.session.history()[0].content;
+    let first = m.ai.session.history()[0].content();
     assert!(
         first.contains("Target: selection, lines 5-7 (in fn b() {)"),
         "{first}"
@@ -961,7 +961,7 @@ fn selection_reopen_against_a_section_conversation_starts_fresh() {
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
     assert_eq!(m.ai.session.history().len(), 2);
-    let first = &m.ai.session.history()[0].content;
+    let first = m.ai.session.history()[0].content();
     assert!(
         first.contains("Target: selection, lines 1-3"),
         "{first}"
@@ -1027,7 +1027,7 @@ fn folded_collapsed_sections_send_headers_only() {
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
     assert_eq!(ai_answers(&m), vec!["Folded answer.".to_string()]);
-    let first = &m.ai.session.history()[0].content;
+    let first = m.ai.session.history()[0].content();
     // The view text: the header row and both
     // sections' header lines — and no hidden body
     // lines anywhere.
@@ -1063,7 +1063,7 @@ fn folded_collapsed_sections_send_headers_only() {
     let bodies = lock_unpoisoned(&bodies);
     assert_eq!(bodies.len(), 1, "one request went out");
     let body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
-    assert_eq!(body["messages"][1]["content"], first.as_str());
+    assert_eq!(body["messages"][1]["content"], first);
     let system = body["messages"][0]["content"].as_str().unwrap();
     assert!(system.contains("current folded view of the file"), "{system}");
     assert!(
@@ -1082,7 +1082,7 @@ fn folded_expanded_section_shows_its_lines_in_the_view() {
     open_ai_folded(&mut m, &url);
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let first = &m.ai.session.history()[0].content;
+    let first = m.ai.session.history()[0].content();
     // Alpha's body lines ride along as numbered
     // view rows; beta stays collapsed and hidden.
     assert!(first.contains("    2        alpha_body();"), "{first}");
@@ -1109,7 +1109,7 @@ fn folded_cursor_on_a_collapsed_section_is_reference_only() {
     open_ai_folded(&mut m, &url);
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let first = &m.ai.session.history()[0].content;
+    let first = m.ai.session.history()[0].content();
     // Alpha is expanded: its body is in the view.
     // Beta is the collapsed cursor target: only its
     // header line is present, its body is not, and
@@ -1151,7 +1151,7 @@ fn folded_selection_of_visible_lines_attaches_nothing() {
     );
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let first = &m.ai.session.history()[0].content;
+    let first = m.ai.session.history()[0].content();
     assert!(
         first.contains(
             "Target: selection, lines 2-3 (in fn alpha() {) — every selected line is visible in the view above; no source is attached"
@@ -1190,7 +1190,7 @@ fn folded_selection_of_a_folded_header_attaches_its_hidden_lines() {
     );
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let first = &m.ai.session.history()[0].content;
+    let first = m.ai.session.history()[0].content();
     assert!(
         first.contains(
             "Target: selection, lines 5-7 (in fn beta() {) — 2 of 3 selected lines are attached below; the rest are visible in the view above"
@@ -1224,7 +1224,7 @@ fn folded_file_header_cursor_targets_the_file() {
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
     assert_eq!(ai_answers(&m), vec!["File answer.".to_string()]);
-    let first = &m.ai.session.history()[0].content;
+    let first = m.ai.session.history()[0].content();
     assert!(
         first.contains(
             "Target: fold.rs (the whole file, 7 lines) — reference only: no source is attached"
@@ -1247,7 +1247,7 @@ fn folded_gap_cursor_is_a_visible_reference() {
     open_ai_folded(&mut m, &url);
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let first = &m.ai.session.history()[0].content;
+    let first = m.ai.session.history()[0].content();
     assert!(
         first.contains(
             "Target: lines 4-4 (code outside any section) — reference only: its source is not attached. It is visible in the view above"
@@ -1270,7 +1270,7 @@ fn folded_comments_view_sends_the_comment_rows() {
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
     assert_eq!(ai_answers(&m), vec!["Comment answer.".to_string()]);
-    let first = &m.ai.session.history()[0].content;
+    let first = m.ai.session.history()[0].content();
     assert!(first.contains("View:\n"), "{first}");
     assert!(first.contains("2-3  Alpha section"), "{first}");
     assert!(
@@ -1310,7 +1310,7 @@ fn folded_logging_records_the_policy_in_session_start() {
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
     assert_eq!(ai_answers(&m), vec!["Logged answer.".to_string()]);
-    let first = &m.ai.session.history()[0].content;
+    let first = m.ai.session.history()[0].content();
     assert!(first.contains("View:\n"), "the folded assembly went out: {first}");
     drop(m);
     let session = only_session_dir(&log_dir);
@@ -1353,9 +1353,9 @@ fn view_no_selection_sends_view_and_question_only() {
     // The whole first message, byte for byte: the
     // view block and the document-level default
     // question — no Target line, no fence.
-    let first = &m.ai.session.history()[0].content;
+    let first = m.ai.session.history()[0].content();
     assert_eq!(
-        first.as_str(),
+        first,
         "File: fold.rs (rust)\n\nView:\nfold.rs\n    1-3  fn alpha() {\n    4  \n    5-7  fn beta() {\n\nQuestion: Explain this file."
     );
     assert!(!first.contains("alpha_body"), "collapsed body stays out: {first}");
@@ -1365,7 +1365,7 @@ fn view_no_selection_sends_view_and_question_only() {
     let bodies = lock_unpoisoned(&bodies);
     assert_eq!(bodies.len(), 1, "one request went out");
     let body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
-    assert_eq!(body["messages"][1]["content"], first.as_str());
+    assert_eq!(body["messages"][1]["content"], first);
     let system = body["messages"][0]["content"].as_str().unwrap();
     assert!(system.contains("current folded view of the whole file"), "{system}");
     assert!(system.contains("No target is marked"), "{system}");
@@ -1390,7 +1390,7 @@ fn view_cursor_position_does_not_change_the_payload() {
         m.ai.input_cursor = m.ai.input.chars().count();
         press(m, KeyCode::Enter);
         ai_wait_idle(m);
-        m.ai.session.history()[0].content.clone()
+        m.ai.session.history()[0].content().to_owned()
     };
     // Cursor on alpha's header.
     let mut m1 = folded_model();
@@ -1446,7 +1446,7 @@ fn view_expanded_section_shows_its_lines_in_the_view() {
     open_ai_view(&mut m, &url);
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let first = &m.ai.session.history()[0].content;
+    let first = m.ai.session.history()[0].content();
     // Alpha's body lines ride along as numbered
     // view rows; beta stays collapsed and hidden;
     // and there is no target line of any kind.
@@ -1481,7 +1481,7 @@ fn view_selection_of_visible_lines_attaches_nothing() {
     );
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let first = &m.ai.session.history()[0].content;
+    let first = m.ai.session.history()[0].content();
     assert!(
         first.contains(
             "Target: selection, lines 2-3 (in fn alpha() {) — every selected line is visible in the view above; no source is attached"
@@ -1517,7 +1517,7 @@ fn view_selection_of_a_folded_header_attaches_its_hidden_lines() {
     );
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    let first = &m.ai.session.history()[0].content;
+    let first = m.ai.session.history()[0].content();
     assert!(
         first.contains(
             "Target: selection, lines 5-7 (in fn beta() {) — 2 of 3 selected lines are attached below; the rest are visible in the view above"

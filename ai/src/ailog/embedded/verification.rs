@@ -69,7 +69,7 @@ fn stored_bytes_and_late_totals_in_both_capability_modes() {
         for (r, text) in [(1, "clean"), (2, "key-canary-123")] {
             let body = build_request_body(&cfg, &[ChatMessage::user(text.into())]);
             let wire = serde_json::to_vec(&body).unwrap();
-            log.typed_request(1, r, &wire, &body, &cfg, None);
+            log.typed_request(1, r, &wire, &body, &cfg, &[]);
             originals.push(wire);
             if r == 2 {
                 log.turn_end(1, "completed")
@@ -284,7 +284,7 @@ fn bounded_projection_omission_and_failed_start_claims() {
     log.add_secret(Some("~"));
     let cfg = AiConfig::default();
     let body = build_request_body(&cfg, &[ChatMessage::user("a".repeat(3 * MIB))]);
-    log.typed_request(1, 1, &serde_json::to_vec(&body).unwrap(), &body, &cfg, None);
+    log.typed_request(1, 1, &serde_json::to_vec(&body).unwrap(), &body, &cfg, &[]);
     let mut answer = end(1);
     answer.usage = Some(json!({"prompt_tokens":5,"detail":"a".repeat(4*MIB+1)}));
     assert!(log.request_end(answer));

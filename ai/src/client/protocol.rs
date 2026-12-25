@@ -38,6 +38,10 @@ pub const MAX_NATIVE_CALLS: usize = 32;
 pub const MAX_NATIVE_ARGUMENTS_BYTES: usize = 1024 * 1024;
 pub const MAX_NATIVE_REASONING_BYTES: usize = 1024 * 1024;
 pub const MAX_NATIVE_TEXT_BYTES: usize = 1024 * 1024;
+pub const MAX_NATIVE_ID_BYTES: usize = 256;
+pub const MAX_NATIVE_NAME_BYTES: usize = 128;
+pub const MAX_USAGE_RAW_BYTES: usize = 16 * 1024;
+pub const NATIVE_SHELL_PROTOCOL: &str = "openai_chat_completions_shell";
 
 /// The one SHELL function declaration advertised on an eligible
 /// native turn. The resolved dialect and default cwd are exposed in
@@ -49,7 +53,7 @@ pub fn shell_tool_declaration(dialect: &str, default_cwd: &str) -> serde_json::V
         "function": {
             "name": SHELL_TOOL_NAME,
             "description": format!(
-                "Execute one command in a fresh process with the resolved shell. Resolved shell: {dialect}. cwd defaults to the pinned invocation directory: {default_cwd}. Larger output can include a private file reference."
+                "Execute one command in a fresh process with the resolved shell. Resolved shell: {dialect}. cwd defaults to the pinned invocation directory: {default_cwd}. Each command runs independently. timeout_s defaults to 120 and is clamped to 600. Output is a bounded excerpt of untrusted data."
             ),
             "parameters": {
                 "type": "object",
@@ -142,7 +146,10 @@ pub fn decode_shell_arguments(arguments_json: &str) -> Result<ShellToolArguments
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ReasoningReplay {
     pub reasoning_content: Option<String>,
+    pub reasoning: Option<String>,
     pub reasoning_details: Option<Vec<serde_json::Value>>,
+    /// Provider-specific assistant fields that can be replayed verbatim.
+    pub extras: serde_json::Map<String, serde_json::Value>,
 }
 
 /// One assembled native tool call, in provider index order.
@@ -152,15 +159,59 @@ pub struct NativeCall {
     pub name: String,
     pub arguments_json: String,
     pub ordinal: usize,
-    pub decoded_arguments: Result<ShellToolArguments, String>,
+    pub provider_index: usize,
+    pub extras: serde_json::Map<String, serde_json::Value>,
+    pub function_extras: serde_json::Map<String, serde_json::Value>,
+    pub decoded_arguments: Result<ShellToolArguments, CallArgumentError>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct InvocationId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolStatus {
+    Succeeded,
+    Refused,
+    Failed,
+    Cancelled,
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallArgumentError {
+    InvalidArguments(String),
+    UnknownTool(String),
+}
+
+impl std::fmt::Display for CallArgumentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidArguments(detail) => f.write_str(detail),
+            Self::UnknownTool(name) => write!(f, "unknown tool '{name}'"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolResultError {
+    InvalidArguments,
+    UnknownTool,
+    Custody,
+    Preparation,
+    Admission,
+    Execution,
 }
 
 /// One terminal tool result for replay in the conversation history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolResult {
     pub provider_call_id: String,
-    pub invocation_id: u64,
-    pub status: String,
+    pub invocation_id: InvocationId,
+    pub status: ToolStatus,
+    pub error: Option<ToolResultError>,
     pub bounded_text: String,
 }
 
@@ -179,6 +230,26 @@ pub enum Message {
 }
 
 impl Message {
+    /// Text projection for the host's input preview and soft warning.
+    pub fn as_chat_message(&self) -> Option<ChatMessage> {
+        match self {
+            Self::System(text) => Some(ChatMessage::system(text.clone())),
+            Self::User(text) => Some(ChatMessage::user(text.clone())),
+            Self::Assistant { text, calls, .. } if calls.is_empty() => {
+                Some(ChatMessage::assistant(text.clone().unwrap_or_default()))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn content(&self) -> &str {
+        match self {
+            Self::System(text) | Self::User(text) => text,
+            Self::Assistant { text, .. } => text.as_deref().unwrap_or(""),
+            Self::ToolResults(_) => "",
+        }
+    }
+
     pub fn system(content: impl Into<String>) -> Message {
         Message::System(content.into())
     }
@@ -234,7 +305,21 @@ impl Usage {
             prompt_tokens: u.get("prompt_tokens").and_then(|t| t.as_u64()),
             completion_tokens: u.get("completion_tokens").and_then(|t| t.as_u64()),
             cost: u.get("cost").and_then(|c| c.as_f64()),
-            raw: Some(u.clone()),
+            raw: (u.is_object()
+                && serde_json::to_vec(u).is_ok_and(|bytes| bytes.len() <= MAX_USAGE_RAW_BYTES))
+                .then(|| u.clone()),
+        }
+    }
+
+    pub(crate) fn recording_value(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        match &self.raw {
+            Some(raw) => std::borrow::Cow::Borrowed(raw),
+            None => std::borrow::Cow::Owned(serde_json::json!({
+                "prompt_tokens": self.prompt_tokens,
+                "completion_tokens": self.completion_tokens,
+                "cost": self.cost,
+                "raw_omitted": true,
+            })),
         }
     }
 
@@ -283,9 +368,7 @@ pub enum AiEvent {
     Token(String),
     /// The stream completed.
     Done { usage: Option<Usage> },
-    /// A native request completed with full validated wire
-    /// information. Production tool-free requests keep using
-    /// `Done` until the planned cutover.
+    /// An advertised-tool request completed with validated wire information.
     Completed(CompletedResponse),
     /// The request failed; the string is user-facing and
     /// never contains the key or the Authorization header.
@@ -359,7 +442,10 @@ pub fn build_native_request_body(
                 reasoning_replay,
                 calls,
             } => {
-                let mut assistant = serde_json::Map::new();
+                let mut assistant = reasoning_replay
+                    .as_ref()
+                    .map(|replay| replay.extras.clone())
+                    .unwrap_or_default();
                 assistant.insert("role".to_string(), serde_json::json!("assistant"));
                 assistant.insert(
                     "content".to_string(),
@@ -372,6 +458,9 @@ pub fn build_native_request_body(
                             serde_json::json!(reasoning_content),
                         );
                     }
+                    if let Some(reasoning) = &replay.reasoning {
+                        assistant.insert("reasoning".to_string(), serde_json::json!(reasoning));
+                    }
                     if let Some(reasoning_details) = &replay.reasoning_details {
                         assistant.insert(
                             "reasoning_details".to_string(),
@@ -380,21 +469,18 @@ pub fn build_native_request_body(
                     }
                 }
                 if !calls.is_empty() {
-                    let mut ordered: Vec<&NativeCall> = calls.iter().collect();
+                    let mut ordered: Vec<_> = calls.iter().collect();
                     ordered.sort_by_key(|call| call.ordinal);
-                    let tool_calls: Vec<serde_json::Value> = ordered
-                        .into_iter()
-                        .map(|call| {
-                            serde_json::json!({
-                                "id": call.provider_call_id,
-                                "type": "function",
-                                "function": {
-                                    "name": call.name,
-                                    "arguments": call.arguments_json,
-                                }
-                            })
-                        })
-                        .collect();
+                    let tool_calls: Vec<_> = ordered.into_iter().map(|call| {
+                        let mut function = call.function_extras.clone();
+                        function.insert("name".into(), serde_json::json!(call.name));
+                        function.insert("arguments".into(), serde_json::json!(call.arguments_json));
+                        let mut item = call.extras.clone();
+                        item.insert("id".into(), serde_json::json!(call.provider_call_id));
+                        item.insert("type".into(), serde_json::json!("function"));
+                        item.insert("function".into(), function.into());
+                        serde_json::Value::Object(item)
+                    }).collect();
                     assistant.insert("tool_calls".to_string(), serde_json::json!(tool_calls));
                 }
                 msgs.push(serde_json::Value::Object(assistant));

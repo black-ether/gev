@@ -171,7 +171,7 @@ fn start_stub_with_response(
 fn shell_stub(replies: Vec<String>) -> Stub {
     let mut replies = replies.into_iter();
     start_stub_with_response(
-        move || sse_reply(&replies.next().unwrap_or_else(|| "unexpected extra request".into())),
+        move || replies.next().unwrap_or_else(|| sse_reply("unexpected extra request")),
         || {},
     )
 }
@@ -228,11 +228,26 @@ fn shell_command(home: &TempHome, args: &[&str], extra_env: &[(&str, &std::path:
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn shell_call(index: usize, id: &str, arguments: &str) -> serde_json::Value {
+    serde_json::json!({
+        "index": index, "id": id, "type": "function",
+        "function": {"name": "shell", "arguments": arguments},
+    })
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn native_shell_reply(calls: &[serde_json::Value]) -> String {
+    sse_raw_response(&[serde_json::json!({"choices": [{
+        "delta": {"tool_calls": calls, "content": "provisional tool commentary"},
+        "finish_reason": "tool_calls",
+    }]}).to_string()])
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn shell_proposal() -> String {
-    format!(
-        "<:SHELL_Start:>\n{}\n<:SHELL_End:>",
-        serde_json::json!({"command": "echo ran >> execution-marker; echo c2-shell-output; exit 7"})
-    )
+    native_shell_reply(&[shell_call(0, "call_fixture",
+        r#"{"command":"echo ran >> execution-marker; echo c2-shell-output; exit 7"}"#,
+    )])
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -240,8 +255,13 @@ fn shell_proposal() -> String {
 fn production_embedded_shell_runs_repeat_commands_and_feeds_results_back() {
     use std::process::Stdio;
 
-    let mixed = format!("NEED: lines 1-1\n{}", shell_proposal());
-    let stub = shell_stub(vec![shell_proposal(), shell_proposal(), mixed, REPLY.into()]);
+    let command = r#"{"command":"echo ran >> execution-marker; echo c2-shell-output; exit 7"}"#;
+    let batch = native_shell_reply(&[
+        shell_call(9, "call_second", command),
+        shell_call(2, "call_first", command),
+        shell_call(6, "call_refused", r#"{"command":42}"#),
+    ]);
+    let stub = shell_stub(vec![batch, sse_reply(REPLY)]);
     let home = shell_home(&stub);
     let logs = home.root.join("capture");
     let mut child = shell_command(
@@ -258,11 +278,24 @@ fn production_embedded_shell_runs_repeat_commands_and_feeds_results_back() {
         ["ran", "ran"],
     );
     let requests = stub.bodies();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 2);
+    let initial: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
     assert!(requests[0].contains("piped-document-canary"));
-    assert!(requests[1].contains("c2-shell-output") && requests[1].contains("exit 7"));
-    assert!(requests[2].matches("exit 7").count() >= 2);
-    assert!(requests[3].contains("invalid SHELL request"), "{}", requests[3]);
+    assert_eq!(initial["messages"][0]["content"], "");
+    assert_eq!(initial["tools"][0]["function"]["name"], "shell");
+    let follow: serde_json::Value = serde_json::from_str(&requests[1]).unwrap();
+    let messages = follow["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 6);
+    assert_eq!(messages[2]["tool_calls"][0]["id"], "call_first");
+    assert_eq!(messages[2]["tool_calls"][1]["id"], "call_refused");
+    assert_eq!(messages[2]["tool_calls"][2]["id"], "call_second");
+    for (result, id) in messages[3..].iter().zip(["call_first", "call_refused", "call_second"]) {
+        assert_eq!(result["role"], "tool");
+        assert_eq!(result["tool_call_id"], id);
+    }
+    assert!(messages[3]["content"].as_str().unwrap().contains("c2-shell-output"));
+    assert!(messages[4]["content"].as_str().unwrap().contains("execution refused"));
+    assert!(messages[5]["content"].as_str().unwrap().contains("c2-shell-output"));
     assert_eq!(stub.dropped(), 0);
     let rows: Vec<serde_json::Value> = std::fs::read_to_string(session_dirs(&logs)[0].join("events.jsonl"))
         .unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
@@ -271,6 +304,20 @@ fn production_embedded_shell_runs_repeat_commands_and_feeds_results_back() {
     assert_ne!(ends[0]["dispatch_id"], ends[1]["dispatch_id"]);
     assert_eq!(ends[0]["exit_code"], 7);
     assert_eq!(ends[1]["exit_code"], 7);
+    let invokes: Vec<_> = rows.iter().filter(|row| row["kind"] == "native_invocation").collect();
+    let results: Vec<_> = rows.iter().filter(|row| row["kind"] == "native_result").collect();
+    let follow = rows.iter().find(|row| row["kind"] == "request_start" && row["request_id"] == 2).unwrap();
+    assert_eq!(invokes.len(), 3);
+    assert_eq!(results.len(), 3);
+    for index in 0..3 {
+        let link = &follow["consumes"][index];
+        assert_eq!(link["message_index"], index + 3);
+        assert_eq!(link["origin_request"], 1);
+        assert_eq!(link["invocation_id"], invokes[index]["invocation_id"]);
+        assert_eq!(link["invocation_id"], results[index]["invocation_id"]);
+        assert_eq!(link["provider_call_id"], invokes[index]["provider_call_id"]);
+    }
+    assert_eq!(results[1]["status"], "refused");
     assert_eq!(rows.last().unwrap()["kind"], "session_end");
 }
 
@@ -278,7 +325,7 @@ fn production_embedded_shell_runs_repeat_commands_and_feeds_results_back() {
 #[test]
 fn production_command_mode_with_a_shell_profile_remains_generation_only() {
     let generated = "echo generated >> execution-marker";
-    let stub = shell_stub(vec![format!("```sh\n{generated}\n```")]);
+    let stub = shell_stub(vec![sse_reply(&format!("```sh\n{generated}\n```"))]);
     let home = shell_home(&stub);
     let output = shell_command(&home, &["--profile", "shell", "-c", "instruction"], &[])
         .stdin(std::process::Stdio::null()).output().unwrap();
@@ -294,7 +341,7 @@ fn production_command_mode_with_a_shell_profile_remains_generation_only() {
 #[test]
 fn production_shell_off_and_ineligible_routes_stay_executor_free() {
     for (enabled, proposal) in [(false, false), (false, true), (true, false), (true, true)] {
-        let replies = if proposal { vec![shell_proposal(), REPLY.into()] } else { vec![REPLY.into()] };
+        let replies = if proposal { vec![shell_proposal()] } else { vec![sse_reply(REPLY)] };
         let stub = shell_stub(replies);
         let home = shell_home(&stub);
         if enabled {
@@ -303,21 +350,18 @@ fn production_shell_off_and_ineligible_routes_stay_executor_free() {
         let selection = if enabled { ["--profile", "shell"] } else { ["--provider", "C2 Fixture"] };
         let output = shell_command(&home, &[selection[0], selection[1], "question"], &[])
             .stdin(std::process::Stdio::null()).output().unwrap();
-        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-        let answer = if !enabled && proposal { shell_proposal() } else { REPLY.into() };
-        assert_eq!(stdout(&output), format!("{answer}\n"));
+        assert_eq!(output.status.code(), Some(i32::from(proposal)), "{}", stderr(&output));
+        assert_eq!(stdout(&output), if proposal { String::new() } else { format!("{REPLY}\n") });
         let err = stderr(&output);
         assert_eq!(err.contains("SHELL is enabled but execution is unavailable"), enabled, "{err}");
-        assert_eq!(err.contains("shell execution 1 refused: no shell executor attached"), enabled && proposal, "{err}");
+        assert_eq!(err.contains("unsolicited tool call"), proposal, "{err}");
         assert!(err.len() <= 4096);
-        assert!(!err.contains("skipped"));
         assert!(!home.root.join("work/execution-marker").exists());
         assert!(!home.home.join(".gev/sessions").exists());
         let requests = stub.bodies();
-        assert_eq!(requests.len(), if enabled && proposal { 2 } else { 1 });
-        if enabled && proposal {
-            assert!(requests[1].contains("no shell executor attached"), "{}", requests[1]);
-        }
+        assert_eq!(requests.len(), 1);
+        let request: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+        assert!(request.get("tools").is_none());
         assert_eq!(stub.dropped(), 0);
     }
 }
@@ -325,7 +369,7 @@ fn production_shell_off_and_ineligible_routes_stay_executor_free() {
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[test]
 fn production_agent_flag_runs_autonomously_without_a_profile_and_records_by_default() {
-    let stub = shell_stub(vec![shell_proposal(), REPLY.into()]);
+    let stub = shell_stub(vec![shell_proposal(), sse_reply(REPLY)]);
     let home = agent_home("agent-default", &stub);
     let logs = home.root.join("logs");
     let ai_before = std::fs::read(home.ai()).unwrap();
@@ -380,7 +424,7 @@ fn production_agent_flag_runs_autonomously_without_a_profile_and_records_by_defa
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[test]
 fn production_agent_records_by_default_even_without_a_command() {
-    let stub = shell_stub(vec![REPLY.into()]);
+    let stub = shell_stub(vec![sse_reply(REPLY)]);
     let home = agent_home("agent-record-nocommand", &stub);
     let logs = home.root.join("logs");
     let output = shell_command(
@@ -410,11 +454,10 @@ fn production_agent_records_by_default_even_without_a_command() {
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[test]
 fn production_agent_combines_with_provider_override_and_clean_success_output() {
-    let proposal = format!(
-        "<:SHELL_Start:>\n{}\n<:SHELL_End:>",
-        serde_json::json!({"command": "echo ran >> execution-marker"})
-    );
-    let stub = shell_stub(vec![proposal, REPLY.into()]);
+    let proposal = native_shell_reply(&[shell_call(0, "call_fixture",
+        r#"{"command":"echo ran >> execution-marker"}"#,
+    )]);
+    let stub = shell_stub(vec![proposal, sse_reply(REPLY)]);
     let home = TempHome::new("agent-provider");
     std::fs::write(
         home.ai(),
@@ -581,7 +624,7 @@ fn production_empty_and_reasoning_only_responses_fail_without_execution() {
         serde_json::json!({"command": "echo from-reasoning > reasoning-marker"})
     );
     let reasoning = sse_raw_response(&[
-        serde_json::json!({"choices": [{"delta": {"reasoning": reasoning_proposal}}]}).to_string(),
+        serde_json::json!({"choices": [{"delta": {"reasoning": reasoning_proposal}, "finish_reason": "stop"}]}).to_string(),
     ]);
     let responses = vec![empty.clone(), whitespace, reasoning, empty];
     let mut responses = responses.into_iter();

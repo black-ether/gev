@@ -315,13 +315,14 @@ fn reply_one(text: &str) -> String {
     sse_response(&events)
 }
 
-fn shell_text(body: &str) -> String {
-    format!("<:SHELL_Start:>\n{body}\n<:SHELL_End:>")
-}
-
-fn shell_json(command: &str) -> String {
-    let obj = serde_json::json!({ "command": command });
-    shell_text(&serde_json::to_string(&obj).unwrap())
+fn shell_reply(command: &str) -> String {
+    sse_response(&[serde_json::json!({"choices": [{
+        "delta": {"tool_calls": [{
+            "index": 0, "id": "call_fixture", "type": "function",
+            "function": {"name": "shell", "arguments": serde_json::json!({"command": command}).to_string()},
+        }]},
+        "finish_reason": "tool_calls",
+    }]})])
 }
 
 fn load_config(dir: &Path, name: &str, base_url: &str) -> AiConfig {
@@ -348,7 +349,7 @@ fn document_target() -> TargetInfo {
 
 fn send(session: &mut Session, cfg: &AiConfig, question: &str) -> SendOutcome {
     let mut messages = vec![ChatMessage::system(system_content(cfg))];
-    messages.extend(session.history().iter().cloned());
+    messages.extend(session.history().iter().filter_map(|message| message.as_chat_message()));
     messages.push(ChatMessage::user(question.to_string()));
     session.send(question, messages, &document_target())
 }
@@ -545,11 +546,11 @@ fn helper_two_sessions() {
     let second_command = native::marker_command(&second_marker);
 
     let stub1 = start_stub(vec![
-        reply_one(&shell_json(&first_command)),
+        shell_reply(&first_command),
         reply_one("done1"),
     ]);
     let stub2 = start_stub(vec![
-        reply_one(&shell_json(&second_command)),
+        shell_reply(&second_command),
         reply_one("done2"),
     ]);
     let cfg1 = load_config(cwd.as_path(), "ai1.toml", &stub1.base_url);

@@ -174,9 +174,15 @@ impl<'a> Encoder<'a> {
             if self.request
                 && depth == 4
                 && key == "role"
-                && matches!(value.as_str(), Some("system" | "user" | "assistant"))
+                && matches!(value.as_str(), Some("system" | "user" | "assistant" | "tool"))
             {
                 serde_json::to_writer(&mut self.out, value)?;
+            } else if key == "arguments" && value.as_str().is_some_and(|text| {
+                withhold_arguments(text, &self.secrets.patterns)
+            }) {
+                self.consume(value.as_str().unwrap().len())?;
+                self.hits = self.hits.saturating_add(1);
+                self.raw(br#""[redacted]""#)?;
             } else {
                 self.json(value, depth + 1)?;
             }
@@ -298,6 +304,15 @@ fn schema_key(s: &str) -> bool {
             | "temperature"
             | "max_tokens"
             | "top_p"
+            | "tools" | "tool_calls" | "tool_call_id" | "tool_choice"
+            | "function" | "type" | "id" | "name" | "arguments" | "description"
+            | "parameters" | "properties" | "command" | "cwd" | "timeout_s"
+            | "minimum" | "required" | "additionalProperties"
+            | "native" | "protocol" | "finish_reason" | "reasoning" | "reasoning_content"
+            | "reasoning_details" | "partial" | "message_index"
+            | "turn_id" | "request_id" | "origin_turn" | "origin_request"
+            | "ordinal" | "provider_index" | "provider_call_id" | "invocation_id"
+            | "execution_id" | "status" | "slot_count" | "error_kind" | "raw_omitted"
     )
 }
 
@@ -325,7 +340,7 @@ fn fragment(mut out: &mut dyn Write, s: &str, json: bool) -> Result {
 
 pub(super) enum Payload<'a> {
     Request(&'a Value, &'a [u8]),
-    Response(&'a str, &'a str, bool),
+    Response(&'a str, &'a str, bool, Option<&'a Value>),
     Wire(&'a [u8]),
 }
 
@@ -339,11 +354,14 @@ impl Payload<'_> {
                 }
                 e.json(v, 0)
             }
-            Self::Response(content, reasoning, partial) => {
+            Self::Response(content, reasoning, partial, native) => {
                 e.raw(b"{\"content\":")?;
                 e.string(content, true)?;
                 e.text("reasoning", reasoning)?;
                 e.field("partial", partial)?;
+                if let Some(native) = native {
+                    e.value("native", native)?;
+                }
                 e.raw(b"}")
             }
             // Byte-only compatibility API. Limit both bytes and container
@@ -541,7 +559,7 @@ impl Encoder<'_> {
     }
     pub fn tag(&mut self, k: &str, v: &str) -> Result {
         match v {
-            "answered" | "cap_stopped" | "completed" | "error" | "cancelled" | "refused"
+            "answered" | "completed" | "error" | "cancelled" | "refused"
             | "malformed" | "denied" | "lines" | "section" | "find" | "timeout" | "success"
             | "failed" | "bash" | "pwsh" | "complete" | "omitted" | "none" | "ok" | "exited"
             | "signalled" | "timed_out" | "spawn_failed" | "uncertain" | "truncated"

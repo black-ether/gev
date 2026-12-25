@@ -177,7 +177,7 @@ pub(super) fn presentation(text: &str, limits: OutputLimits) -> String {
     let mut tail = char_boundary_ceil(text, text.len().saturating_sub(limits.tail_bytes()));
     let excess = count_lines(text).saturating_sub(limits.tail_lines());
     tail = tail.max(line_prefix_end(text, excess)).max(head);
-    for token in ["&lt;:SHELL_Start:&gt;", "&lt;:SHELL_End:&gt;", "[redacted]"] {
+    for token in ["[redacted]"] {
         for (start, _) in text.match_indices(token) {
             let end = start + token.len();
             if start < head && head < end {
