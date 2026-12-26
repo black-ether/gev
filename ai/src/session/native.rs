@@ -18,11 +18,23 @@ pub(super) struct TrimSummary {
     removed_results: usize,
     dropped_exchanges: usize,
     shortened_results: usize,
+    trimmed_bytes: usize,
 }
 
 impl TrimSummary {
     pub(super) fn is_empty(&self) -> bool {
         self.removed_results == 0 && self.dropped_exchanges == 0 && self.shortened_results == 0
+    }
+
+    pub(super) fn turn_stats(&self) -> (u64, u64) {
+        let actions = self
+            .removed_results
+            .saturating_add(self.dropped_exchanges)
+            .saturating_add(self.shortened_results);
+        (
+            u64::try_from(actions).unwrap_or(u64::MAX),
+            u64::try_from(self.trimmed_bytes).unwrap_or(u64::MAX),
+        )
     }
 
     pub(super) fn notice(&self) -> String {
@@ -224,7 +236,8 @@ fn apply_output_replacements(
     eligible: &[(usize, usize)],
     originals: &[String],
     count: usize,
-) {
+) -> usize {
+    let mut dropped_bytes = 0usize;
     for (ordinal, &(message_index, result_index)) in eligible.iter().enumerate() {
         let Some(Message::ToolResults(results)) = messages.get_mut(message_index) else {
             continue;
@@ -232,11 +245,37 @@ fn apply_output_replacements(
         let Some(result) = results.get_mut(result_index) else {
             continue;
         };
-        result.bounded_text = if ordinal < count {
+        let replacement = if ordinal < count {
             removed_output_text(result.artifact.as_ref())
         } else {
             originals[ordinal].clone()
         };
+        if result.bounded_text != replacement {
+            dropped_bytes = dropped_bytes
+                .saturating_add(result.bounded_text.len().saturating_sub(replacement.len()));
+            result.bounded_text = replacement;
+        }
+    }
+    dropped_bytes
+}
+
+fn message_content_bytes(message: &Message) -> usize {
+    match message {
+        Message::System(text) | Message::User(text) => text.len(),
+        Message::Assistant { text, calls, .. } => text
+            .as_deref()
+            .unwrap_or_default()
+            .len()
+            .saturating_add(
+                calls
+                    .iter()
+                    .map(|call| call.arguments_json.len())
+                    .sum::<usize>(),
+            ),
+        Message::ToolResults(results) => results
+            .iter()
+            .map(|result| result.bounded_text.len())
+            .sum(),
     }
 }
 
@@ -301,7 +340,8 @@ fn trim_to_fit(
                 results[result_index].bounded_text.clone()
             })
             .collect();
-        apply_output_replacements(&mut messages, &eligible, &originals, eligible.len());
+        let all_removed_bytes =
+            apply_output_replacements(&mut messages, &eligible, &originals, eligible.len());
         if request_fits(cfg, &messages, shell) {
             let mut low = 0usize;
             let mut high = eligible.len();
@@ -314,11 +354,14 @@ fn trim_to_fit(
                     low = middle + 1;
                 }
             }
-            apply_output_replacements(&mut messages, &eligible, &originals, low);
+            let removed_bytes =
+                apply_output_replacements(&mut messages, &eligible, &originals, low);
             summary.removed_results = low;
+            summary.trimmed_bytes = summary.trimmed_bytes.saturating_add(removed_bytes);
             return Ok((messages, summary));
         }
         summary.removed_results = eligible.len();
+        summary.trimmed_bytes = summary.trimmed_bytes.saturating_add(all_removed_bytes);
         // `messages` already has all eligible results replaced.
     }
 
@@ -329,8 +372,13 @@ fn trim_to_fit(
         let Some(&(start, end)) = ranges.first() else {
             break;
         };
+        let dropped_bytes: usize = messages[start..end]
+            .iter()
+            .map(message_content_bytes)
+            .sum();
         messages.drain(start..end);
         summary.dropped_exchanges += 1;
+        summary.trimmed_bytes = summary.trimmed_bytes.saturating_add(dropped_bytes);
     }
     if request_fits(cfg, &messages, shell) {
         return Ok((messages, summary));
@@ -379,11 +427,21 @@ fn trim_to_fit(
     let Message::ToolResults(shortened_results) = &messages[results_index] else {
         unreachable!()
     };
-    summary.shortened_results = original_results
-        .iter()
-        .zip(shortened_results.iter())
-        .filter(|(original, shortened)| original.bounded_text != shortened.bounded_text)
-        .count();
+    let mut changed_results = 0usize;
+    let mut dropped_bytes = 0usize;
+    for (original, shortened) in original_results.iter().zip(shortened_results.iter()) {
+        if original.bounded_text != shortened.bounded_text {
+            changed_results += 1;
+            dropped_bytes = dropped_bytes.saturating_add(
+                original
+                    .bounded_text
+                    .len()
+                    .saturating_sub(shortened.bounded_text.len()),
+            );
+        }
+    }
+    summary.shortened_results = changed_results;
+    summary.trimmed_bytes = summary.trimmed_bytes.saturating_add(dropped_bytes);
     if !request_fits(cfg, &messages, shell) {
         return Err(Refusal::ContextTooLarge);
     }
@@ -889,10 +947,23 @@ impl Session {
             .unwrap_or_default();
         let text = bounded_result(text, limits);
         let log = self.log.clone();
-        let batch = self.pending_batch.as_mut().expect("active batch");
-        if batch.results[index].is_some() {
+        if self
+            .pending_batch
+            .as_ref()
+            .expect("active batch")
+            .results[index]
+            .is_some()
+        {
             return false;
         }
+        if self.turn_summary_active {
+            self.turn_summary.tool_calls = self.turn_summary.tool_calls.saturating_add(1);
+            if status != ToolStatus::Succeeded {
+                self.turn_summary.tool_failures =
+                    self.turn_summary.tool_failures.saturating_add(1);
+            }
+        }
+        let batch = self.pending_batch.as_mut().expect("active batch");
         let invocation = batch.slots[index].invocation;
         let execution = batch.slots[index].execution;
         let provider_call_id = batch.calls()[index].provider_call_id.clone();
@@ -1012,6 +1083,7 @@ impl Session {
                 return self.native_error(&reason, outcomes);
             }
         };
+        self.record_trim(&outbound.trim);
         if !outbound.trim.is_empty() {
             outcomes.push(Outcome::Notice(outbound.trim.notice()));
         }

@@ -6,6 +6,7 @@ mod native;
 use native::PendingBatch;
 mod file_tracking;
 pub use file_tracking::{FileChange, FileChangeClassification, FileChangeKind};
+pub use crate::usage::UsageSums;
 mod observation;
 pub use observation::*;
 use std::ffi::OsString;
@@ -256,6 +257,32 @@ impl ExecResultSummary {
     }
 }
 
+/// Plain-data aggregate of one completed turn's usage, work and timing.
+/// Fresh input is derived at display as `input - cache_read - cache_write`
+/// and is deliberately not stored.
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TurnSummary {
+    /// Provider usage summed from the turn's rounds; a component is present
+    /// only when at least one round reported it.
+    pub usage: UsageSums,
+    /// Provider request rounds dispatched in the turn.
+    pub requests: u64,
+    /// Tool calls settled in the turn.
+    pub tool_calls: u64,
+    /// Settled tool calls whose status was not success (including refusals
+    /// and cancellations).
+    pub tool_failures: u64,
+    /// Largest single round's input token count; zero when none was reported.
+    pub peak_prompt_tokens: u64,
+    /// Outbound trimming actions (stubs, dropped exchanges or shortened
+    /// results) during the turn.
+    pub trim_count: u64,
+    /// Total content bytes dropped by those trimming actions.
+    pub trim_bytes: u64,
+    /// Wall-clock time from the turn's first request to its completion.
+    pub duration_ms: u64,
+}
+
 /// One presentation effect of a `Session::poll`
 /// drain, in stream order: the host applies them
 /// verbatim to its transcript and makes no lifecycle
@@ -326,6 +353,8 @@ pub enum Outcome {
         request_id: u64,
         files: Vec<FileChange>,
     },
+    /// Statistics for a completed turn, emitted once after its final answer.
+    TurnSummary(TurnSummary),
     /// A malformed or refused request. No worker ran.
     ExecutionRefused {
         execution_id: ExecutionId,
@@ -746,6 +775,10 @@ pub struct Session {
     /// Per-turn provider request sequence, independent of logging.
     turn_request_seq: u64,
     invocation_seq: u64,
+    /// Per-turn statistics accumulator, independent of recording.
+    turn_summary: TurnSummary,
+    turn_summary_started: Option<Instant>,
+    turn_summary_active: bool,
 }
 
 impl Default for Session {
@@ -836,6 +869,9 @@ impl Session {
             native_batch_seq: 0,
             turn_request_seq: 0,
             invocation_seq: 0,
+            turn_summary: TurnSummary::default(),
+            turn_summary_started: None,
+            turn_summary_active: false,
         }
     }
 
@@ -1269,6 +1305,7 @@ impl Session {
         };
         self.turn_seq = committed;
         self.active_turn = Some(self.turn_seq);
+        self.begin_turn_summary();
         // The title is established once, from the first
         // accepted question (not a refused or cap-warned
         // submission, which returned above). It is logged
@@ -1313,8 +1350,46 @@ impl Session {
         self.turn_config = Some(cfg);
         self.shell_advertised = shell_advertised;
         self.turn_request_seq = 0;
+        self.record_trim(&outbound.trim);
         self.dispatch_with(dispatch_key, outbound, &[]);
         SendOutcome::Dispatched
+    }
+
+    fn begin_turn_summary(&mut self) {
+        self.turn_summary = TurnSummary::default();
+        self.turn_summary_started = None;
+        self.turn_summary_active = true;
+    }
+
+    fn reset_turn_summary(&mut self) {
+        self.turn_summary = TurnSummary::default();
+        self.turn_summary_started = None;
+        self.turn_summary_active = false;
+    }
+
+    fn record_trim(&mut self, trim: &native::TrimSummary) {
+        if !self.turn_summary_active {
+            return;
+        }
+        let (count, bytes) = trim.turn_stats();
+        self.turn_summary.trim_count = self.turn_summary.trim_count.saturating_add(count);
+        self.turn_summary.trim_bytes = self.turn_summary.trim_bytes.saturating_add(bytes);
+    }
+
+    fn record_round_usage(&mut self, usage: Option<&Usage>) {
+        if !self.turn_summary_active {
+            return;
+        }
+        let Some(usage) = usage else {
+            return;
+        };
+        let raw = usage.recording_value();
+        let round = UsageSums::from_value(raw.as_ref());
+        if let Some(input) = round.input {
+            self.turn_summary.peak_prompt_tokens =
+                self.turn_summary.peak_prompt_tokens.max(input);
+        }
+        self.turn_summary.usage.absorb(&round);
     }
 
     fn queue_pending_notice(&mut self, text: String) {
@@ -1473,6 +1548,12 @@ impl Session {
     ) {
         let cfg = self.turn_config.clone().expect("committed turn");
         self.turn_request_seq += 1;
+        if self.turn_summary_active {
+            self.turn_summary.requests = self.turn_summary.requests.saturating_add(1);
+            if self.turn_summary_started.is_none() {
+                self.turn_summary_started = Some(Instant::now());
+            }
+        }
         self.sent_invalid_arguments = outbound.invalid_arguments;
         let body = outbound.body;
         let trace = match (self.log.clone(), self.log_turn) {
@@ -1604,6 +1685,7 @@ impl Session {
         if let (Some(log), Some(tid)) = (self.log.clone(), self.log_turn.take()) {
             log.turn_end(tid, "cancelled");
         }
+        self.reset_turn_summary();
     }
 
     /// Retire active work once. Signal the provider and invalidate its
@@ -2442,11 +2524,13 @@ impl Session {
                     break;
                 }
                 Ok(AiEvent::Done { usage }) => {
+                    self.record_round_usage(usage.as_ref());
                     self.end_request(RequestEndKind::Done, usage.clone());
                     end = self.finish_done(usage, None, &mut outcomes);
                     break;
                 }
                 Ok(AiEvent::Completed(response)) => {
+                    self.record_round_usage(response.usage.as_ref());
                     self.end_request(RequestEndKind::Done, response.usage.clone());
                     end = self.accept_native_response(response, &mut outcomes);
                     break;
@@ -2496,6 +2580,7 @@ impl Session {
             log.turn_end(tid, if self.log_turn_error { "error" } else { "answered" });
         }
         self.log_turn_error = false;
+        self.reset_turn_summary();
         outcomes.push(Outcome::TurnEnded);
     }
 
@@ -2521,6 +2606,14 @@ impl Session {
             usage,
             disposition: AnswerDisposition::Final,
         });
+        if self.turn_summary_active {
+            let mut summary = self.turn_summary.clone();
+            summary.duration_ms = self
+                .turn_summary_started
+                .map(|started| started.elapsed().as_millis().min(u64::MAX as u128) as u64)
+                .unwrap_or(0);
+            outcomes.push(Outcome::TurnSummary(summary));
+        }
         PollEnd::Finished
     }
 

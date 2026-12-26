@@ -474,10 +474,10 @@ impl Producer {
                             allowed &= claim.published;
                             a.requests += 1;
                             totals.requests += 1;
-                            let old = totals.usage.incomplete;
+                            let old = totals.usage.is_incomplete();
                             a.usage.absorb(usage);
                             totals.usage.absorb(usage);
-                            overflow = !old && totals.usage.incomplete;
+                            overflow = !old && totals.usage.is_incomplete();
                         }
                         End(_, eid, duration, dispatch) => {
                             let Some(claim) = t.executions.iter_mut().find(|c| c.id == eid) else {

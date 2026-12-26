@@ -137,6 +137,7 @@
 
 pub mod ailog;
 pub mod aistate;
+pub mod usage;
 pub mod manage;
 pub mod statefile;
 pub mod client;

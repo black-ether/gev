@@ -62,6 +62,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::usage::UsageSums;
+
 // -----------------------------------------------------
 // Registered secrets and redaction
 // -----------------------------------------------------
@@ -452,126 +454,6 @@ pub fn new_session_id() -> String {
         ^ (std::process::id() as u64).rotate_left(23)
         ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     format!("{mixed:016x}")
-}
-
-// -----------------------------------------------------
-// Usage aggregation: the components the turn/session
-// totals sum, pulled from a provider usage object
-// wherever that provider puts them.
-// -----------------------------------------------------
-
-#[derive(Debug, Default, Clone)]
-struct UsageSums {
-    incomplete: bool,
-    input: Option<u64>,
-    output: Option<u64>,
-    cache_read: Option<u64>,
-    cache_write: Option<u64>,
-    reasoning: Option<u64>,
-    cost: Option<f64>,
-}
-
-fn u64_at(u: &serde_json::Value, paths: &[&str]) -> Option<u64> {
-    paths.iter().find_map(|p| u.pointer(p).and_then(|v| v.as_u64()))
-}
-
-impl UsageSums {
-    fn add(&mut self, u: &serde_json::Value) {
-        fn acc(slot: &mut Option<u64>, v: Option<u64>) {
-            if let Some(v) = v {
-                *slot = Some(slot.unwrap_or(0).saturating_add(v));
-            }
-        }
-        acc(&mut self.input, u64_at(u, &["/prompt_tokens", "/input_tokens"]));
-        acc(
-            &mut self.output,
-            u64_at(u, &["/completion_tokens", "/output_tokens"]),
-        );
-        acc(
-            &mut self.cache_read,
-            u64_at(
-                u,
-                &[
-                    "/prompt_tokens_details/cached_tokens",
-                    "/cache_read_input_tokens",
-                    "/cached_tokens",
-                ],
-            ),
-        );
-        acc(
-            &mut self.cache_write,
-            u64_at(
-                u,
-                &[
-                    "/cache_creation_input_tokens",
-                    "/prompt_tokens_details/cache_creation_tokens",
-                    "/cache_write_tokens",
-                ],
-            ),
-        );
-        acc(
-            &mut self.reasoning,
-            u64_at(
-                u,
-                &["/completion_tokens_details/reasoning_tokens", "/reasoning_tokens"],
-            ),
-        );
-        if let Some(c) = u.get("cost").and_then(|c| c.as_f64()) {
-            self.cost = Some(self.cost.unwrap_or(0.0) + c);
-        }
-    }
-
-    fn absorb(&mut self, other: &UsageSums) {
-        if self.incomplete {
-            return;
-        }
-        let mut failed = other.incomplete;
-        let mut acc = |slot: &mut Option<u64>, v: Option<u64>| {
-            if let Some(v) = v {
-                *slot = slot.unwrap_or(0).checked_add(v);
-                failed |= slot.is_none();
-            }
-        };
-        acc(&mut self.input, other.input);
-        acc(&mut self.output, other.output);
-        acc(&mut self.cache_read, other.cache_read);
-        acc(&mut self.cache_write, other.cache_write);
-        acc(&mut self.reasoning, other.reasoning);
-        if let Some(c) = other.cost {
-            let sum = self.cost.unwrap_or(0.0) + c;
-            failed |= !sum.is_finite();
-            self.cost = Some(sum);
-        }
-        self.incomplete = failed;
-    }
-
-    /// The sums as a JSON object; a component appears
-    /// only when at least one usage object reported it.
-    fn to_json(&self) -> serde_json::Value {
-        if self.incomplete {
-            return serde_json::Value::Null;
-        }
-        let mut o = serde_json::Map::new();
-        if let Some(v) = self.input {
-            o.insert("input_tokens".into(), v.into());
-        }
-        if let Some(v) = self.output {
-            o.insert("output_tokens".into(), v.into());
-        }
-        if let Some(v) = self.cache_read {
-            o.insert("cache_read_tokens".into(), v.into());
-        }
-        if let Some(v) = self.cache_write {
-            o.insert("cache_write_tokens".into(), v.into());
-        }
-        if let Some(v) = self.reasoning {
-            o.insert("reasoning_tokens".into(), v.into());
-        }
-        if let Some(v) = self.cost {
-            o.insert("cost".into(), serde_json::json!(v));
-        }
-        serde_json::Value::Object(o)
-    }
 }
 
 #[derive(Default, Clone)]

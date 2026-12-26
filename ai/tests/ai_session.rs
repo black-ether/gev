@@ -278,6 +278,7 @@ fn tags(outcomes: &[Outcome]) -> Vec<String> {
             Outcome::TurnEnded => "turn-ended".to_string(),
             Outcome::ExecutionStarted { .. } => "execution-started".to_string(),
             Outcome::FileChanges { .. } => "file-changes".to_string(),
+            Outcome::TurnSummary(_) => "turn-summary".to_string(),
             Outcome::ExecutionRefused { .. } => "execution-refused".to_string(),
             Outcome::ExecutionCompleted { .. } => "execution-completed".to_string(),
             Outcome::ExecutionOutput { .. } => "execution-output".to_string(),
@@ -323,7 +324,7 @@ fn session_answers_a_general_question_with_an_empty_document() {
 
     assert_eq!(
         tags(&outcomes),
-        ["reasoning", "answer", "answer", "completed:Final", "turn-ended"]
+        ["reasoning", "answer", "answer", "completed:Final", "turn-summary", "turn-ended"]
     );
     assert_eq!(host.stdout, "Paris.");
     assert_eq!(
@@ -363,7 +364,7 @@ fn session_follow_up_turns_build_on_its_own_history() {
         host.apply(&outcomes);
         assert_eq!(
             tags(&outcomes),
-            ["answer", "completed:Final", "turn-ended"],
+            ["answer", "completed:Final", "turn-summary", "turn-ended"],
             "turn for {q:?}"
         );
         let last = session.history().last().and_then(|m| m.as_chat_message()).expect("the answer is recorded");
@@ -859,7 +860,7 @@ fn retired_need_syntax_is_inert_and_logged_without_live_need_data() {
         let outcome = session.send(question, pending(&session, &cfg, question), &document_target());
         assert_eq!(outcome, SendOutcome::Dispatched);
         let outcomes = drive(&mut session);
-        assert_eq!(tags(&outcomes), ["answer", "completed:Final", "turn-ended"]);
+        assert_eq!(tags(&outcomes), ["answer", "completed:Final", "turn-summary", "turn-ended"]);
         assert_eq!(
             history_pairs(&session),
             [("user", question), ("assistant", "NEED: lines 1-2")]
