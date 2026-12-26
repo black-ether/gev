@@ -390,6 +390,9 @@ pub struct AiPanel {
     /// when the logger is created). The logger itself,
     /// once created, is attached to the session.
     log_dir_cfg: Option<String>,
+    /// Global `segment_retention` from the most recent `ai.toml` load,
+    /// carried into every config the panel installs.
+    pub(super) segment_retention: gev_ai::client::SegmentRetention,
 }
 
 impl AiPanel {

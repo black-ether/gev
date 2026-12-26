@@ -20,7 +20,8 @@ use std::time::{Duration, Instant, SystemTime};
 use super::ailog::{self, AiLogger, RequestTrace, SecretSet, TargetInfo};
 use super::client::{
     resolve_key_live, spawn_native_request, AiConfig, AiEvent, ChatMessage, CredentialStore,
-    InvocationId, KeyResolution, Message, ReasoningReplay, RequestFacts, ToolStatus, Usage,
+    InvocationId, KeyResolution, Message, ReasoningReplay, RequestFacts, SegmentRetention,
+    ToolStatus, Usage,
 };
 use super::context::{est_messages_tokens, system_content};
 use super::exec::{
@@ -620,6 +621,11 @@ pub struct Session {
     started_at: SystemTime,
     /// Segment cadence, checkpoint boundaries and closed-segment metadata.
     segments: segments::Tracker,
+    /// Global segment-file retention in force for this session.
+    segment_retention: SegmentRetention,
+    /// Configured global `log_dir` carried in the resolved config, for the
+    /// shared retention setup's sessions-root resolution.
+    log_dir_cfg: Option<String>,
     /// The conversation title: derived deterministically
     /// from the first meaningful non-empty line of the
     /// first user question accepted into the
@@ -839,10 +845,13 @@ impl Session {
         // revoke it.
         fn assert_send<T: Send>() {}
         assert_send::<Session>();
+        segments::register_live_session(&id);
         Session {
             id,
             started_at: SystemTime::now(),
             segments: segments::Tracker::new(),
+            segment_retention: SegmentRetention::Keep,
+            log_dir_cfg: None,
             title: None,
             turn_seq: 0,
             turn_high_water: 0,
@@ -996,6 +1005,9 @@ impl Session {
     /// panel assigned its config field: panel open and
     /// every provider / model switch.
     pub fn set_config(&mut self, cfg: AiConfig) {
+        self.segment_retention = cfg.segment_retention;
+        self.log_dir_cfg = cfg.log_dir.clone();
+        segments::setup_segment_retention(self.segment_retention, self.log_dir_cfg.as_deref());
         self.config = Some(cfg);
     }
 
@@ -1457,6 +1469,14 @@ impl Session {
             .or_else(|| self.config.as_ref().and_then(|cfg| cfg.context_window))
     }
 
+    fn segment_policy(&self) -> segments::SegmentPolicy {
+        self.turn_config
+            .as_ref()
+            .or(self.config.as_ref())
+            .map(segments::SegmentPolicy::from_config)
+            .unwrap_or_default()
+    }
+
     fn segment_dir(&self) -> Result<PathBuf, String> {
         let base = if let Some(log) = &self.log {
             log.session_dir().to_path_buf()
@@ -1767,6 +1787,8 @@ impl Session {
         retry: bool,
     ) {
         let cfg = self.turn_config.clone().expect("committed turn");
+        self.segments
+            .set_policy(segments::SegmentPolicy::from_config(&cfg));
         if !retry {
             self.segments.begin_dispatch();
             self.round_recovery_attempted = false;
@@ -2894,6 +2916,8 @@ impl Session {
         self.cur_reasoning.clear();
         let observed = response_text.as_deref().unwrap_or(&text);
         let prompt_tokens = Self::prompt_tokens(usage.as_ref());
+        let policy = self.segment_policy();
+        self.segments.set_policy(policy);
         self.segments
             .observe_usage(prompt_tokens, self.request_projected_bytes);
         let close = self.segments.on_response(
@@ -2979,6 +3003,11 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if self.segment_retention == SegmentRetention::WithSession {
+            if let Ok(dir) = self.segment_dir() {
+                segments::remove_segment_files_in(&dir);
+            }
+        }
         self.signal_and_disconnect();
         self.transfer_execution_to_custody();
         self.spool.close();
@@ -3021,6 +3050,7 @@ impl Drop for Session {
                 summary,
             );
         }
+        segments::unregister_live_session(&self.id);
     }
 }
 

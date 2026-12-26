@@ -328,6 +328,75 @@ pub const HARD_MAX_INLINE_OUTPUT_LINES: usize = 100_000;
 pub const DEFAULT_MAX_PARALLEL_SHELL_CALLS: usize = 10;
 pub const HARD_MAX_PARALLEL_SHELL_CALLS: usize = 32;
 
+/// Default context-management thresholds and cadence. The Part 1/2
+/// constants in `session::segments` define these defaults; the profile
+/// settings and resolved `AiConfig` values govern behavior.
+pub const DEFAULT_CHECKPOINT_ACTIVATION_PERCENT: u64 =
+    crate::session::segments::EARLY_TRIGGER_PERCENT;
+pub const DEFAULT_CHECKPOINT_INTERVAL_ROUNDS: u64 =
+    crate::session::segments::SEGMENT_ROUNDS;
+pub const DEFAULT_COLLAPSE_TRIGGER_PERCENT: u64 =
+    crate::session::segments::COLLAPSE_TRIGGER_PERCENT;
+pub const DEFAULT_COLLAPSE_TARGET_PERCENT: u64 =
+    crate::session::segments::COLLAPSE_TARGET_PERCENT;
+
+/// Retention policy for segment files, parsed from the global
+/// `segment_retention` setting in `ai.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SegmentRetention {
+    /// Segment files are never auto-cleaned (the default).
+    #[default]
+    Keep,
+    /// A startup sweep removes segment files from session directories
+    /// whose last-modified time is older than this many days.
+    Days(u64),
+    /// A session's segment files are deleted when that session ends.
+    WithSession,
+}
+
+impl SegmentRetention {
+    /// Parse the strict `ai.toml` spelling: `keep`, `with-session`, or
+    /// `days:N` with a positive integer N. Every error names
+    /// `segment_retention`.
+    pub fn parse(value: &str) -> Result<SegmentRetention, String> {
+        let value = value.trim();
+        match value {
+            "keep" => Ok(SegmentRetention::Keep),
+            "with-session" => Ok(SegmentRetention::WithSession),
+            other => {
+                if let Some(raw) = other.strip_prefix("days:") {
+                    if !raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_digit()) {
+                        if let Ok(days) = raw.parse::<u64>() {
+                            if days > 0 {
+                                return Ok(SegmentRetention::Days(days));
+                            }
+                        }
+                    }
+                    return Err(format!(
+                        "'segment_retention' value '{other}' must be \"days:N\" where N is a positive integer"
+                    ));
+                }
+                Err(format!(
+                    "'segment_retention' value '{other}' is not recognized — use \"keep\", \"with-session\", or \"days:N\" where N is a positive integer"
+                ))
+            }
+        }
+    }
+}
+
+fn parse_segment_retention_value(value: Option<&toml::Value>) -> Result<SegmentRetention, String> {
+    let Some(value) = value else {
+        return Ok(SegmentRetention::Keep);
+    };
+    let Some(text) = value.as_str() else {
+        return Err(
+            "'segment_retention' must be a string: \"keep\", \"with-session\", or \"days:N\" where N is a positive integer"
+                .to_string(),
+        );
+    };
+    SegmentRetention::parse(text)
+}
+
 /// The typed capability configuration (C2/SE1): the
 /// behavioral toggles a named profile controls,
 /// shared through gev-ai so every host enforces the
@@ -401,6 +470,24 @@ pub struct AiConfig {
     /// Maximum concurrent native SHELL executions admitted from one
     /// batch (resolved profile limit, 1..=32).
     pub max_parallel_shell_calls: usize,
+    /// Prompt-usage percent of the declared window at which checkpointing
+    /// activates (resolved profile setting, 1..=99).
+    pub checkpoint_activation_percent: u64,
+    /// Rounds between checkpoints once checkpointing is activated
+    /// (resolved profile setting, positive).
+    pub checkpoint_interval_rounds: u64,
+    /// Reported prompt-usage percent triggering proactive collapse
+    /// (resolved profile setting, 1..=99).
+    pub collapse_trigger_percent: u64,
+    /// Collapse target percent of the declared window (resolved profile
+    /// setting, 1..=99, always less than `collapse_trigger_percent`).
+    pub collapse_target_percent: u64,
+    /// Global `ai.toml` `segment_retention` setting carried with the
+    /// resolved configuration so the shared Session setup can apply it.
+    pub segment_retention: SegmentRetention,
+    /// Global `ai.toml` `log_dir` setting carried with the resolved
+    /// configuration for session-root resolution (sweeps and recording).
+    pub log_dir: Option<String>,
     /// The profile this config was resolved under
     /// (C1): `default` for the built-in legacy regime,
     /// or the named profile's name. Carried for session
@@ -433,6 +520,12 @@ impl Default for AiConfig {
             max_inline_output_bytes: DEFAULT_MAX_INLINE_OUTPUT_BYTES,
             max_inline_output_lines: DEFAULT_MAX_INLINE_OUTPUT_LINES,
             max_parallel_shell_calls: DEFAULT_MAX_PARALLEL_SHELL_CALLS,
+            checkpoint_activation_percent: DEFAULT_CHECKPOINT_ACTIVATION_PERCENT,
+            checkpoint_interval_rounds: DEFAULT_CHECKPOINT_INTERVAL_ROUNDS,
+            collapse_trigger_percent: DEFAULT_COLLAPSE_TRIGGER_PERCENT,
+            collapse_target_percent: DEFAULT_COLLAPSE_TARGET_PERCENT,
+            segment_retention: SegmentRetention::Keep,
+            log_dir: None,
             profile_name: "default".to_string(),
             capabilities: Capabilities::default(),
         }
@@ -462,6 +555,9 @@ struct AiFile {
     /// `crate::ailog`); the `GEV_AI_LOG_DIR` env var
     /// beats it when both are set.
     log_dir: Option<String>,
+    /// Segment-file retention policy; kept as raw TOML so the strict
+    /// loader reports malformed values and unknown spellings clearly.
+    segment_retention: Option<toml::Value>,
 }
 
 /// One `[[providers]]` entry as written in `ai.toml`.
@@ -608,6 +704,8 @@ pub struct AiProviders {
     /// The `log_dir` from `ai.toml` (research logging,
     /// see `crate::ailog`), when configured.
     pub log_dir: Option<String>,
+    /// The global `segment_retention` policy from `ai.toml`.
+    pub segment_retention: SegmentRetention,
     /// The initial-context policy from `ai.toml`'s
     /// `context_policy` key (see `ContextPolicy`);
     /// `Folded` when the key is absent or invalid.
@@ -666,6 +764,7 @@ impl Default for AiProviders {
             preferred: None,
             system_prompt_extra: String::new(),
             log_dir: None,
+            segment_retention: SegmentRetention::Keep,
             context_policy: ContextPolicy::default(),
             models: Vec::new(),
             model_errors: Vec::new(),
@@ -797,9 +896,11 @@ impl AiProviders {
         let file = toml::from_str::<AiFile>(text)
             .map_err(|error| format!("ai.toml is not valid TOML: {error}"))?;
         let models = parse_model_metadata(file.models.as_ref())?;
+        let retention = parse_segment_retention_value(file.segment_retention.as_ref())?;
         let mut out = Self::from_file(file);
         out.models = models;
         out.model_errors.clear();
+        out.segment_retention = retention;
         Ok(out)
     }
 
@@ -823,6 +924,9 @@ impl AiProviders {
             Ok(models) => (models, Vec::new()),
             Err(error) => (Vec::new(), vec![error]),
         };
+        let segment_retention =
+            parse_segment_retention_value(file.segment_retention.as_ref())
+                .unwrap_or(SegmentRetention::Keep);
         let mut out = AiProviders {
             list: Vec::new(),
             preferred: file
@@ -842,6 +946,7 @@ impl AiProviders {
             // canonical default session root applies only when
             // no custom destination and no disable were set).
             log_dir: file.log_dir.as_deref().map(|s| s.trim().to_string()),
+            segment_retention,
             context_policy: file
                 .context_policy
                 .as_deref()
@@ -1200,6 +1305,8 @@ impl AiProviders {
                 );
                 cfg.context_window =
                     self.context_window_for(&cfg.provider_name, &cfg.model);
+                cfg.segment_retention = self.segment_retention;
+                cfg.log_dir = self.log_dir.clone();
                 return Ok(cfg);
             }
             if let Some(rejection) = self.auth_rejections.iter().find(|r| r.name == name) {
@@ -1241,6 +1348,8 @@ impl AiProviders {
             self.context_policy,
         );
         cfg.context_window = self.context_window_for(&cfg.provider_name, &cfg.model);
+        cfg.segment_retention = self.segment_retention;
+        cfg.log_dir = self.log_dir.clone();
         Ok(cfg)
     }
 }
@@ -1279,6 +1388,12 @@ pub fn config_for(
         max_inline_output_bytes: DEFAULT_MAX_INLINE_OUTPUT_BYTES,
         max_inline_output_lines: DEFAULT_MAX_INLINE_OUTPUT_LINES,
         max_parallel_shell_calls: DEFAULT_MAX_PARALLEL_SHELL_CALLS,
+        checkpoint_activation_percent: DEFAULT_CHECKPOINT_ACTIVATION_PERCENT,
+        checkpoint_interval_rounds: DEFAULT_CHECKPOINT_INTERVAL_ROUNDS,
+        collapse_trigger_percent: DEFAULT_COLLAPSE_TRIGGER_PERCENT,
+        collapse_target_percent: DEFAULT_COLLAPSE_TARGET_PERCENT,
+        segment_retention: SegmentRetention::Keep,
+        log_dir: None,
         profile_name: "default".to_string(),
         capabilities: Capabilities::default(),
     }
@@ -1520,4 +1635,10 @@ model = "google/gemma-4-31b-it:free"
 # and fall through. The editor requires a configured destination.
 # API keys are scrubbed.
 # log_dir = ""
+#
+# Segment-file retention: "keep" (the default) never auto-cleans
+# segment files; "days:N" sweeps segment files at startup from session
+# directories inactive for more than N days (leaving logs untouched);
+# "with-session" deletes a session's segment files when that session ends.
+# segment_retention = "keep"
 "##;

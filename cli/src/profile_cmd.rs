@@ -226,6 +226,34 @@ fn show_profile(
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "10 (profile default)".to_string())
         );
+        println!(
+            "  checkpoint_activation_percent: {}",
+            loaded
+                .checkpoint_activation_percent
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "7 (profile default)".to_string())
+        );
+        println!(
+            "  checkpoint_interval_rounds: {}",
+            loaded
+                .checkpoint_interval_rounds
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "5 (profile default)".to_string())
+        );
+        println!(
+            "  collapse_trigger_percent: {}",
+            loaded
+                .collapse_trigger_percent
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "50 (profile default)".to_string())
+        );
+        println!(
+            "  collapse_target_percent: {}",
+            loaded
+                .collapse_target_percent
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "40 (profile default)".to_string())
+        );
     }
     // The effective resolution, when a configuration
     // exists to resolve against.
@@ -388,6 +416,10 @@ fn capture_effective(
         max_inline_output_bytes: Some(cfg.max_inline_output_bytes),
         max_inline_output_lines: Some(cfg.max_inline_output_lines),
         max_parallel_shell_calls: Some(cfg.max_parallel_shell_calls),
+        checkpoint_activation_percent: Some(cfg.checkpoint_activation_percent),
+        checkpoint_interval_rounds: Some(cfg.checkpoint_interval_rounds),
+        collapse_trigger_percent: Some(cfg.collapse_trigger_percent),
+        collapse_target_percent: Some(cfg.collapse_target_percent),
         capabilities: cfg.capabilities,
     };
     let contents = profile::render_capture(&captured, disclosure.as_deref());
@@ -459,6 +491,10 @@ fn capture_from_profile(
         max_inline_output_bytes: Some(cfg.max_inline_output_bytes),
         max_inline_output_lines: Some(cfg.max_inline_output_lines),
         max_parallel_shell_calls: Some(cfg.max_parallel_shell_calls),
+        checkpoint_activation_percent: Some(cfg.checkpoint_activation_percent),
+        checkpoint_interval_rounds: Some(cfg.checkpoint_interval_rounds),
+        collapse_trigger_percent: Some(cfg.collapse_trigger_percent),
+        collapse_target_percent: Some(cfg.collapse_target_percent),
         capabilities: cfg.capabilities,
     };
     let note = format!(

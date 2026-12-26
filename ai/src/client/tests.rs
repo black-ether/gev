@@ -4860,3 +4860,50 @@ fn models_table_resolution_follows_model_override() {
         None
     );
 }
+
+
+#[test]
+fn segment_retention_ai_toml_parsing_is_strict_and_resolves_into_config() {
+    const PROVIDER: &str = "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://a/v1\"\nmodel = \"a-1\"\nauth = \"none\"\n";
+    let absent = AiProviders::from_toml_str_checked(PROVIDER).unwrap();
+    assert_eq!(absent.segment_retention, SegmentRetention::Keep);
+    assert_eq!(
+        absent.resolve(None, None).unwrap().segment_retention,
+        SegmentRetention::Keep
+    );
+    for (value, expected) in [
+        ("keep", SegmentRetention::Keep),
+        ("with-session", SegmentRetention::WithSession),
+        ("days:1", SegmentRetention::Days(1)),
+        ("days:30", SegmentRetention::Days(30)),
+    ] {
+        let text = format!("segment_retention = \"{value}\"\n{PROVIDER}");
+        let providers = AiProviders::from_toml_str_checked(&text).unwrap();
+        assert_eq!(providers.segment_retention, expected, "{value}");
+        assert_eq!(
+            providers.resolve(None, None).unwrap().segment_retention,
+            expected,
+            "{value}"
+        );
+        assert_eq!(
+            AiConfig::from_toml_str_checked(&text).unwrap().segment_retention,
+            expected
+        );
+    }
+    for invalid in [
+        "segment_retention = \"forever\"\n",
+        "segment_retention = \"days:0\"\n",
+        "segment_retention = \"days:-1\"\n",
+        "segment_retention = \"days:abc\"\n",
+        "segment_retention = \"days:\"\n",
+        "segment_retention = 7\n",
+        "segment_retention = true\n",
+    ] {
+        let text = format!("{invalid}{PROVIDER}");
+        let error = AiProviders::from_toml_str_checked(&text).unwrap_err();
+        assert!(error.contains("segment_retention"), "{invalid}: {error}");
+        let error = AiConfig::from_toml_str_checked(&text).unwrap_err();
+        assert!(error.contains("segment_retention"), "{invalid}: {error}");
+    }
+    assert!(AI_TEMPLATE.contains("segment_retention = \"keep\""));
+}

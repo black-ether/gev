@@ -649,6 +649,8 @@ impl Session {
         mode: ProjectionMode,
     ) -> Result<Outbound, Refusal> {
         let tail: Vec<Message> = tail.into_iter().cloned().collect();
+        self.segments
+            .set_policy(segments::SegmentPolicy::from_config(cfg));
         let armed = self.segments.next_request_armed();
         let system = self.turn_system(cfg);
         let shell = if advertised {
@@ -834,6 +836,8 @@ impl Session {
         }
         let response_text = response.text.clone();
         let prompt_tokens = Self::prompt_tokens(response.usage.as_ref());
+        let policy = self.segment_policy();
+        self.segments.set_policy(policy);
         self.segments
             .observe_usage(prompt_tokens, self.request_projected_bytes);
         let segment_close = self.segments.on_response(

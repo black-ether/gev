@@ -2,7 +2,7 @@
 //! outbound note/strip behavior and recording-off directory resolution.
 
 use gev_ai::ailog::{AiLogger, TargetInfo};
-use gev_ai::client::{AiConfig, AiProviders, Capabilities, ChatMessage};
+use gev_ai::client::{AiConfig, AiProviders, Capabilities, ChatMessage, SegmentRetention};
 use gev_ai::context::system_content;
 use gev_ai::exec::mock::MockExecutor;
 use gev_ai::exec::{
@@ -17,7 +17,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn scrub_proxy_env() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2058,4 +2058,345 @@ fn fileless_overflow_warning_falls_through_to_the_emergency_ladder() {
         .filter(|row| row["kind"] == "collapsed")
         .collect();
     assert!(collapsed_events.is_empty());
+}
+
+
+#[cfg(unix)]
+fn set_directory_modified(path: &std::path::Path, time: SystemTime) {
+    let file = std::fs::File::open(path).unwrap();
+    file.set_modified(time).unwrap();
+}
+
+#[cfg(windows)]
+fn set_directory_modified(path: &std::path::Path, time: SystemTime) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, SetFileTime, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
+    };
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(handle, INVALID_HANDLE_VALUE, "open directory for mtime");
+    let seconds = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let ticks = seconds.saturating_add(11_644_473_600).saturating_mul(10_000_000);
+    let filetime = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let ok = unsafe { SetFileTime(handle, std::ptr::null(), std::ptr::null(), &filetime) };
+    assert_ne!(ok, 0, "SetFileTime failed");
+    unsafe {
+        CloseHandle(handle);
+    }
+}
+
+#[test]
+fn profile_settings_change_activation_percent_and_interval_cadence() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    // Lower activation percent: 6% (60/1000) activates at 5% but not at
+    // the default 7%; round 2 is therefore armed and closes rounds 1-2.
+    let tmp = TempDir::new("knob-activation");
+    let stub = start_stub(vec![
+        reply_one_usage("answer one", 60),
+        reply_one_usage("early checkpoint\ncheckpoint\nEarlier activation. Next.", 10),
+    ]);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
+    cfg.checkpoint_activation_percent = 5;
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+    assert_eq!(send(&mut session, &cfg, "q1"), SendOutcome::Dispatched);
+    assert_eq!(checkpoint_of(&wait_turn_end(&mut session)), None);
+    assert_eq!(send(&mut session, &cfg, "q2"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    assert_eq!(
+        checkpoint_of(&outcomes),
+        Some((1, 2, Some("Earlier activation. Next.".to_string())))
+    );
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 2);
+    let first: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+    let second: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+    assert_eq!(note_count(&first), 0);
+    assert_eq!(note_count(&second), 1);
+    drop(bodies);
+
+    // Different interval: with interval 2, segment 2 closes after rounds 3-4
+    // instead of waiting for the fifth round after the first close.
+    let tmp = TempDir::new("knob-interval");
+    let stub = start_stub(vec![
+        reply_one_usage("answer one", 70),
+        reply_one_usage("first\ncheckpoint\nFirst interval segment. Next.", 10),
+        reply_one_usage("answer three", 10),
+        reply_one_usage("second\ncheckpoint\nSecond interval segment. Next.", 10),
+    ]);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
+    cfg.checkpoint_interval_rounds = 2;
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+    let mut checkpoints = Vec::new();
+    for round in 1..=4 {
+        assert_eq!(send(&mut session, &cfg, &format!("interval q{round}")), SendOutcome::Dispatched);
+        let outcomes = wait_turn_end(&mut session);
+        if let Some(cp) = checkpoint_of(&outcomes) {
+            checkpoints.push(cp);
+        }
+    }
+    assert_eq!(
+        checkpoints,
+        vec![
+            (1, 2, Some("First interval segment. Next.".to_string())),
+            (3, 4, Some("Second interval segment. Next.".to_string())),
+        ]
+    );
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 4);
+    for (index, body) in bodies.iter().enumerate() {
+        let request: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(
+            note_count(&request),
+            usize::from(index == 1 || index == 3),
+            "request {}",
+            index + 1
+        );
+    }
+}
+
+#[test]
+fn profile_settings_move_collapse_trigger_and_target_stop() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("knob-collapse");
+    let mut script = Vec::new();
+    for round in 1..=11 {
+        let reply = match round {
+            5 => format!(
+                "segment-one-KNOB {} boundary one\ncheckpoint\nKnob segment one. Next.",
+                "a".repeat(1200)
+            ),
+            10 => format!(
+                "segment-two-KNOB {} boundary two\ncheckpoint\nKnob segment two. Next.",
+                "b".repeat(1200)
+            ),
+            11 => format!("current-KNOB {}", "c".repeat(1200)),
+            _ => format!("answer-{round}-{}", "d".repeat(1200)),
+        };
+        let usage = match round {
+            4 => 70,
+            10 => 300,
+            _ => 10,
+        };
+        script.push(reply_one_usage(&reply, usage));
+    }
+    let stub = start_stub(script);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
+    cfg.collapse_trigger_percent = 20;
+    cfg.collapse_target_percent = 10;
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+    let mut round11_collapses = Vec::new();
+    for round in 1..=11 {
+        assert_eq!(
+            send(&mut session, &cfg, &format!("knob collapse q{round}")),
+            SendOutcome::Dispatched
+        );
+        let outcomes = wait_turn_end(&mut session);
+        if round == 11 {
+            round11_collapses = collapses_of(&outcomes);
+        }
+    }
+    // 300/1000 is 30%: below the default 50% trigger but at/above the
+    // configured 20% trigger; at target 10% both closed segments collapse.
+    assert_eq!(
+        round11_collapses
+            .iter()
+            .map(|(first, last, _)| (*first, *last))
+            .collect::<Vec<_>>(),
+        vec![(1, 5), (6, 10)]
+    );
+    let collapsed_events: Vec<serde_json::Value> = events(&logger)
+        .into_iter()
+        .filter(|row| row["kind"] == "collapsed")
+        .collect();
+    assert_eq!(collapsed_events.len(), 2, "{collapsed_events:?}");
+    let bodies = lock_unpoisoned(&stub.bodies);
+    let body10_len = bodies[9].len() as u128;
+    let first_removed = collapsed_events[0]["removed_bytes"].as_u64().unwrap() as u128;
+    let after_first = body10_len.saturating_sub(first_removed);
+    // After collapsing one segment the estimate is still above the
+    // configured 10% target, while it would already be below default 40%.
+    assert!(300u128 * after_first * 100 > 1000u128 * 10 * body10_len);
+    assert!(300u128 * after_first * 100 <= 1000u128 * 40 * body10_len);
+}
+
+#[test]
+fn segment_retention_days_sweeps_old_segments_keeps_logs_recent_and_live() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("retention-days");
+    let root = tmp.0.join("sessions");
+    std::fs::create_dir_all(&root).unwrap();
+    let old_dir = root.join("20260101-010101-oldoldoldoldoldold");
+    let recent_dir = root.join("20260101-020202-recentrecentrecent");
+    let live_id = "0123456789abcdef";
+    let live_dir = root.join(format!("20260101-030303-{live_id}"));
+    for (dir, file) in [
+        (&old_dir, "old.md"),
+        (&recent_dir, "recent.md"),
+        (&live_dir, "live.md"),
+    ] {
+        std::fs::create_dir_all(dir.join("segments")).unwrap();
+        std::fs::write(dir.join("segments").join(file), b"segment body").unwrap();
+        std::fs::write(dir.join("events.jsonl"), b"{}\n").unwrap();
+    }
+    std::fs::create_dir_all(old_dir.join("payloads")).unwrap();
+    std::fs::write(old_dir.join("payloads").join("payload.bin"), b"log payload").unwrap();
+    let now = SystemTime::now();
+    let old_time = now - Duration::from_secs(10 * 24 * 60 * 60);
+    set_directory_modified(&old_dir, old_time);
+    set_directory_modified(&live_dir, old_time);
+    set_directory_modified(&recent_dir, now);
+
+    let live_session = Session::with_id(live_id.to_string());
+    let mut cfg = config(&tmp, "http://127.0.0.1:1/v1");
+    cfg.log_dir = Some(root.display().to_string());
+    cfg.segment_retention = SegmentRetention::Days(7);
+    live_session_for_set_config(live_session, &cfg);
+    assert!(!old_dir.join("segments").join("old.md").exists());
+    assert!(old_dir.join("events.jsonl").exists());
+    assert!(old_dir.join("payloads").join("payload.bin").exists());
+    assert!(recent_dir.join("segments").join("recent.md").exists());
+    assert!(live_dir.join("segments").join("live.md").exists());
+
+    // keep: an old session directory is left untouched.
+    let keep_dir = root.join("20260101-040404-keepkeepkeepkeep");
+    std::fs::create_dir_all(keep_dir.join("segments")).unwrap();
+    std::fs::write(keep_dir.join("segments").join("keep.md"), b"keep").unwrap();
+    std::fs::write(keep_dir.join("events.jsonl"), b"{}\n").unwrap();
+    set_directory_modified(&keep_dir, old_time);
+    let mut keep_cfg = cfg.clone();
+    keep_cfg.segment_retention = SegmentRetention::Keep;
+    let mut keep_session = Session::new();
+    keep_session.set_config(keep_cfg);
+    drop(keep_session);
+    assert!(keep_dir.join("segments").join("keep.md").exists());
+}
+
+fn live_session_for_set_config(mut session: Session, cfg: &AiConfig) {
+    session.set_config(cfg.clone());
+}
+
+#[test]
+fn segment_retention_with_session_deletes_only_after_drop_and_keep_never_deletes() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("retention-with-session");
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut cfg = config(&tmp, "http://127.0.0.1:1/v1");
+    cfg.segment_retention = SegmentRetention::WithSession;
+    let mut session = Session::new();
+    session.set_config(cfg);
+    session.attach_logger(logger.clone()).unwrap();
+    let segments = logger.session_dir().join("segments");
+    std::fs::create_dir_all(&segments).unwrap();
+    let segment_file = segments.join("live.md");
+    std::fs::write(&segment_file, b"segment").unwrap();
+    assert!(segment_file.exists(), "live session keeps its segment files");
+    drop(session);
+    assert!(!segment_file.exists(), "with-session removes after session end");
+    assert!(logger.session_dir().join("events.jsonl").exists());
+
+    let tmp = TempDir::new("retention-keep-drop");
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let cfg = config(&tmp, "http://127.0.0.1:1/v1");
+    let mut session = Session::new();
+    session.set_config(cfg);
+    session.attach_logger(logger.clone()).unwrap();
+    let segments = logger.session_dir().join("segments");
+    std::fs::create_dir_all(&segments).unwrap();
+    let segment_file = segments.join("kept.md");
+    std::fs::write(&segment_file, b"segment").unwrap();
+    drop(session);
+    assert!(segment_file.exists(), "keep never removes segment files");
+}
+
+#[test]
+fn changed_config_mid_session_governs_the_next_turn_cadence() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("knob-switch");
+    let mut script = Vec::new();
+    for round in 1..=7 {
+        let reply = match round {
+            5 => "first profile\ncheckpoint\nFirst profile segment. Next.".to_string(),
+            7 => "second profile\ncheckpoint\nSecond profile segment. Next.".to_string(),
+            _ => format!("answer {round}"),
+        };
+        script.push(reply_one_usage(&reply, if round == 4 { 70 } else { 10 }));
+    }
+    let stub = start_stub(script);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
+    cfg.checkpoint_interval_rounds = 5;
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+    for round in 1..=5 {
+        assert_eq!(send(&mut session, &cfg, &format!("switch q{round}")), SendOutcome::Dispatched);
+        let outcomes = wait_turn_end(&mut session);
+        if round == 5 {
+            assert_eq!(
+                checkpoint_of(&outcomes),
+                Some((1, 5, Some("First profile segment. Next.".to_string())))
+            );
+        }
+    }
+    // A mid-session profile switch installs a new resolved config; the
+    // next turn uses its interval (2) instead of the previous 5.
+    let mut switched = cfg.clone();
+    switched.checkpoint_interval_rounds = 2;
+    switched.profile_name = "switched".to_string();
+    session.set_config(switched.clone());
+    assert_eq!(send(&mut session, &switched, "switch q6"), SendOutcome::Dispatched);
+    assert_eq!(checkpoint_of(&wait_turn_end(&mut session)), None);
+    assert_eq!(send(&mut session, &switched, "switch q7"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    assert_eq!(
+        checkpoint_of(&outcomes),
+        Some((6, 7, Some("Second profile segment. Next.".to_string())))
+    );
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 7);
+    for (index, body) in bodies.iter().enumerate() {
+        let request: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(
+            note_count(&request),
+            usize::from(index == 4 || index == 6),
+            "request {}",
+            index + 1
+        );
+    }
 }

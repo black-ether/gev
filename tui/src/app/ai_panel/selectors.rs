@@ -597,6 +597,8 @@ impl Model {
                 } else {
                     ai::Capabilities { shell: true }
                 };
+                cfg.segment_retention = self.ai.segment_retention;
+                cfg.log_dir = self.ai.log_dir_cfg.clone();
                 if self.ai.config_error.is_none() {
                     self.ai.session.set_config(cfg);
                     self.ai.pending_override = Some((name.to_string(), Some(id.to_string())));

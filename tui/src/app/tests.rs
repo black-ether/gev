@@ -487,6 +487,12 @@ fn ai_test_config(base_url: &str) -> ai::AiConfig {
         max_inline_output_bytes: gev_ai::client::DEFAULT_MAX_INLINE_OUTPUT_BYTES,
         max_inline_output_lines: gev_ai::client::DEFAULT_MAX_INLINE_OUTPUT_LINES,
         max_parallel_shell_calls: gev_ai::client::DEFAULT_MAX_PARALLEL_SHELL_CALLS,
+        checkpoint_activation_percent: gev_ai::client::DEFAULT_CHECKPOINT_ACTIVATION_PERCENT,
+        checkpoint_interval_rounds: gev_ai::client::DEFAULT_CHECKPOINT_INTERVAL_ROUNDS,
+        collapse_trigger_percent: gev_ai::client::DEFAULT_COLLAPSE_TRIGGER_PERCENT,
+        collapse_target_percent: gev_ai::client::DEFAULT_COLLAPSE_TARGET_PERCENT,
+        segment_retention: gev_ai::client::SegmentRetention::Keep,
+        log_dir: None,
         profile_name: "default".to_string(),
         capabilities: ai::Capabilities::default(),
     }

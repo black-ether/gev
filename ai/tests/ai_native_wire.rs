@@ -58,6 +58,12 @@ fn cfg(base_url: &str) -> AiConfig {
         max_inline_output_bytes: ai::DEFAULT_MAX_INLINE_OUTPUT_BYTES,
         max_inline_output_lines: ai::DEFAULT_MAX_INLINE_OUTPUT_LINES,
         max_parallel_shell_calls: ai::DEFAULT_MAX_PARALLEL_SHELL_CALLS,
+        checkpoint_activation_percent: ai::DEFAULT_CHECKPOINT_ACTIVATION_PERCENT,
+        checkpoint_interval_rounds: ai::DEFAULT_CHECKPOINT_INTERVAL_ROUNDS,
+        collapse_trigger_percent: ai::DEFAULT_COLLAPSE_TRIGGER_PERCENT,
+        collapse_target_percent: ai::DEFAULT_COLLAPSE_TARGET_PERCENT,
+        segment_retention: ai::SegmentRetention::Keep,
+        log_dir: None,
         profile_name: "default".to_string(),
         capabilities: ai::Capabilities::default(),
     }

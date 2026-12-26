@@ -7,11 +7,12 @@
 //! pressure. Collapse only changes the outbound projection; canonical
 //! history is never modified.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration as StdDuration, SystemTime};
 #[cfg(unix)]
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -32,6 +33,38 @@ pub const COLLAPSE_TRIGGER_PERCENT: u64 = 50;
 /// Proactive collapse spends closed segments until the estimated context
 /// size lands at or below this percentage of the declared window.
 pub const COLLAPSE_TARGET_PERCENT: u64 = 40;
+
+/// The resolved context-management settings for one turn. The constants
+/// above define only the defaults; behavior reads these resolved values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SegmentPolicy {
+    pub activation_percent: u64,
+    pub interval_rounds: u64,
+    pub collapse_trigger_percent: u64,
+    pub collapse_target_percent: u64,
+}
+
+impl Default for SegmentPolicy {
+    fn default() -> Self {
+        Self {
+            activation_percent: EARLY_TRIGGER_PERCENT,
+            interval_rounds: SEGMENT_ROUNDS,
+            collapse_trigger_percent: COLLAPSE_TRIGGER_PERCENT,
+            collapse_target_percent: COLLAPSE_TARGET_PERCENT,
+        }
+    }
+}
+
+impl SegmentPolicy {
+    pub(crate) fn from_config(cfg: &AiConfig) -> Self {
+        Self {
+            activation_percent: cfg.checkpoint_activation_percent,
+            interval_rounds: cfg.checkpoint_interval_rounds.max(1),
+            collapse_trigger_percent: cfg.collapse_trigger_percent,
+            collapse_target_percent: cfg.collapse_target_percent,
+        }
+    }
+}
 
 /// The solicitation note, appended verbatim as its own trailing user
 /// message in the outbound projection of an armed request.
@@ -97,6 +130,7 @@ struct InFlight {
 
 /// Session-global cadence and segment metadata.
 pub(crate) struct Tracker {
+    policy: SegmentPolicy,
     next_round: u64,
     segment_start_round: u64,
     segments_closed: u64,
@@ -116,6 +150,7 @@ pub(crate) struct Tracker {
 impl Tracker {
     pub(crate) fn new() -> Self {
         Self {
+            policy: SegmentPolicy::default(),
             next_round: 1,
             segment_start_round: 1,
             segments_closed: 0,
@@ -137,6 +172,10 @@ impl Tracker {
         *self = Self::new();
     }
 
+    pub(crate) fn set_policy(&mut self, policy: SegmentPolicy) {
+        self.policy = policy;
+    }
+
     pub(crate) fn is_strip_boundary(&self, index: usize) -> bool {
         self.strip_boundaries.contains(&index)
     }
@@ -148,7 +187,7 @@ impl Tracker {
     fn cadence_round_armed(&self, round: u64) -> bool {
         self.segments_closed > 0
             && round >= self.segment_start_round
-            && round - self.segment_start_round + 1 == SEGMENT_ROUNDS
+            && round - self.segment_start_round + 1 == self.policy.interval_rounds
     }
 
     /// Whether the next request to be dispatched carries the note.
@@ -221,7 +260,7 @@ impl Tracker {
             if let (Some(tokens), Some(window)) = (prompt_tokens, context_window) {
                 if window > 0
                     && u128::from(tokens) * 100
-                        >= u128::from(window) * u128::from(EARLY_TRIGGER_PERCENT)
+                        >= u128::from(window) * u128::from(self.policy.activation_percent)
                 {
                     self.activation_pending = true;
                 }
@@ -299,7 +338,7 @@ impl Tracker {
             return false;
         };
         u128::from(anchor.prompt_tokens) * 100
-            >= u128::from(window) * u128::from(COLLAPSE_TRIGGER_PERCENT)
+            >= u128::from(window) * u128::from(self.policy.collapse_trigger_percent)
     }
 
     /// Whether the current usage anchor, reduced by `removed_bytes` at the
@@ -316,7 +355,7 @@ impl Tracker {
             .saturating_mul(remaining_bytes)
             .saturating_mul(100);
         let right = u128::from(window)
-            .saturating_mul(u128::from(COLLAPSE_TARGET_PERCENT))
+            .saturating_mul(u128::from(self.policy.collapse_target_percent))
             .saturating_mul(anchor.request_bytes as u128);
         left <= right
     }
@@ -350,6 +389,125 @@ impl Tracker {
             .first()
             .map(|segment| segment.history_end.min(history_len))
             .unwrap_or(0)
+    }
+}
+
+/// Session directory names currently live in this process. A sweep never
+/// removes segment files belonging to any of them (exemption by session id
+/// suffix, matching both logger and recording-off session directories).
+fn live_session_ids() -> &'static Mutex<HashMap<String, usize>> {
+    static LIVE: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn register_live_session(id: &str) {
+    let mut guard = live_session_ids()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    *guard.entry(id.to_string()).or_insert(0) += 1;
+}
+
+pub(crate) fn unregister_live_session(id: &str) {
+    let mut guard = live_session_ids()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(count) = guard.get_mut(id) {
+        if *count <= 1 {
+            guard.remove(id);
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
+fn session_directory_is_live(name: &str) -> bool {
+    let guard = live_session_ids()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    guard
+        .keys()
+        .any(|id| name == id || name.ends_with(&format!("-{id}")))
+}
+
+/// Resolve the sessions root for retention: `GEV_AI_LOG_DIR` beats the
+/// configured `log_dir`; an explicitly empty `log_dir` falls through to
+/// the canonical sessions root, as recording resolution does.
+pub fn sessions_root_for_log_dir(log_dir: Option<&str>) -> Option<PathBuf> {
+    let get = |name: &str| std::env::var_os(name);
+    match ailog::configured_log_dir_with(log_dir, &get) {
+        ailog::ConfiguredLogDir::Override(path) => Some(path),
+        ailog::ConfiguredLogDir::Disabled | ailog::ConfiguredLogDir::Unspecified => {
+            crate::paths::sessions_dir_with(&get)
+        }
+    }
+}
+
+/// Remove only regular segment files directly inside one `segments/`
+/// directory; logs, payloads, directories and symlinks are untouched.
+pub(crate) fn remove_segment_files_in(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_file() && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Remove segment files from session directories under `root` whose own
+/// last-modified time is older than `days` relative to `now`, exempting
+/// live sessions in this process. Only segment files are deleted.
+pub fn sweep_old_segment_files(root: &Path, days: u64, now: SystemTime) -> usize {
+    let limit = days
+        .checked_mul(24 * 60 * 60)
+        .map(StdDuration::from_secs)
+        .unwrap_or(StdDuration::MAX);
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if session_directory_is_live(name) {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let Ok(inactive) = now.duration_since(modified) else {
+            continue;
+        };
+        if inactive > limit {
+            removed = removed.saturating_add(remove_segment_files_in(&path.join("segments")));
+        }
+    }
+    removed
+}
+
+/// Shared session-setup entry point: runs the startup sweep only for
+/// `days:N`; `keep` and `with-session` perform no startup sweep.
+pub fn setup_segment_retention(retention: crate::client::SegmentRetention, log_dir: Option<&str>) {
+    if let crate::client::SegmentRetention::Days(days) = retention {
+        if let Some(root) = sessions_root_for_log_dir(log_dir) {
+            let _ = sweep_old_segment_files(&root, days, SystemTime::now());
+        }
     }
 }
 

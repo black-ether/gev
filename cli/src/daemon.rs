@@ -2197,6 +2197,12 @@ pub(crate) fn serve() -> io::Result<()> {
     let path = gev_ai::paths::config_file_path_with(&crate::env_get, "ai.toml")
         .ok_or_else(|| invalid("no AI configuration root"))?;
     let root = config_root(&path)?;
+    if let Ok(providers) = AiProviders::load_from_checked(&root.join("ai.toml")) {
+        gev_ai::session::segments::setup_segment_retention(
+            providers.segment_retention,
+            providers.log_dir.as_deref(),
+        );
+    }
     let mut listener = local::Listener::bind(&endpoint_key(&root))?;
     let root = Arc::new(root);
     let lifecycle = Arc::new(Lifecycle::new());

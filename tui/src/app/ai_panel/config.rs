@@ -150,6 +150,7 @@ impl Model {
         self.ai.system_extra = merged.system_prompt_extra.clone();
         self.ai.context_policy = merged.context_policy;
         self.ai.log_dir_cfg = merged.log_dir.clone();
+        self.ai.segment_retention = merged.segment_retention;
         let requested = self
             .state_ai
             .provider
@@ -253,6 +254,8 @@ impl Model {
             self.ai.context_policy,
         );
         cfg.capabilities.shell = true;
+        cfg.segment_retention = self.ai.segment_retention;
+        cfg.log_dir = self.ai.log_dir_cfg.clone();
         self.ai.session.set_config(cfg);
     }
 
