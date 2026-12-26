@@ -1,6 +1,6 @@
 Agent: Pi
 Start time: 2026-12-26 08:16:38 +0800
-End time: 2026-12-26 08:30:02 +0800
+End time: 2026-12-26 08:34:41 +0800
 
 - Outcome: Replaced the context-limit replay block with outbound trimming on every send and after every drained native batch; refuse only irreducible requests without blocking later sends.
 
@@ -38,6 +38,7 @@ End time: 2026-12-26 08:30:02 +0800
 - `cargo check --manifest-path cli/Cargo.toml --tests` passed.
 - `cargo check --manifest-path tui/Cargo.toml --tests` passed.
 - `git diff --check` passed.
+- CI: pushed `feat/gev-reshape` and dispatched full `scope=full` run [51871585207](https://github.com/black-ether/gev/actions/runs/51871585207) at `7c036a8a66f7cc5abd379ace10b49cdda4a2f9be` — queued at submission, not polled; outcome unverified.
 
 ## Left over
 
