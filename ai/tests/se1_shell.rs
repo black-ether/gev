@@ -3904,64 +3904,263 @@ fn missing_scope_defaults_cwd_and_resolves_shell_at_first_use() {
 // ---- Step 3 verification additions ----
 
 #[test]
-fn native_hard_context_bound_refuses_and_blocks_replay_after_drained_batch() {
-    let tmp = TempDir::new("native-context");
+fn native_context_bound_shortens_newest_batch_and_keeps_later_sends_available() {
+    let tmp = TempDir::new("native-context-newest");
+    let req = shell_json("echo big", None, None);
+    let two = tool_reply(
+        &[
+            native_call(0, "call_one", &req),
+            native_call(1, "call_two", &req),
+        ],
+        "",
+        (10, 2),
+    );
     let stub = start_stub(vec![
-        reply_shell(&shell_json("echo big", None, None)),
-        reply_one("after reset"),
+        two,
+        reply_one("after trim"),
+        reply_one("later send ok"),
     ]);
     let cfg = config(&tmp, &stub.base_url, true);
+    let logger = make_logger(&tmp);
     let mock = Arc::new(MockExecutor::new());
-    mock.script_result_with(
-        ExecOutcome::Exited(0),
-        big_excerpt(),
-        CleanupStatus::Complete,
-        0,
+    for _ in 0..2 {
+        mock.script_result_with(
+            ExecOutcome::Exited(0),
+            big_excerpt(),
+            CleanupStatus::Complete,
+            0,
+        );
+    }
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        Some(logger.clone()),
+        Some(mock.clone()),
     );
-
-    // An initial request already over the hard bound refuses before dispatch.
-    let mut over = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(mock.clone()));
-    let huge = "q".repeat(8 * 1024 * 1024 + 1);
-    assert!(matches!(send(&mut over, &cfg, &huge), SendOutcome::CapWarning { .. }));
-    assert_eq!(send(&mut over, &cfg, &huge), SendOutcome::Refused(Refusal::ContextTooLarge));
-    assert!(lock_unpoisoned(&stub.bodies).is_empty());
-
-    // A request that fits initially can push over the bound once the complete
-    // native exchange (assistant calls + tool results) joins the follow-up.
     let question = "q".repeat(8 * 1024 * 1024 - 20 * 1024);
-    let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(mock.clone()));
     assert!(matches!(send(&mut session, &cfg, &question), SendOutcome::CapWarning { .. }));
     assert_eq!(send(&mut session, &cfg, &question), SendOutcome::Dispatched);
-    wait_dispatch(&mut session);
     let outcomes = wait_turn_end(&mut session);
     assert!(
         outcomes.iter().any(|outcome| matches!(outcome,
-            Outcome::Notice(text) if text.contains("exceeds the request context bound")
+            Outcome::Notice(text) if text.contains("context trimmed")
+                && text.contains("shortened 2 newest-batch results")
         )),
         "{outcomes:?}"
     );
-    assert_eq!(mock.calls(), 1);
+    assert_eq!(mock.calls(), 2);
     let requests = lock_unpoisoned(&stub.bodies);
-    assert_eq!(requests.len(), 1, "no follow-up over the bound was dispatched");
+    assert_eq!(requests.len(), 2, "the trimmed follow-up is dispatched");
     assert!(requests[0].len() <= 8 * 1024 * 1024);
-    assert_eq!(session.history().len(), 1);
-    assert_eq!(session.history()[0].content(), question);
+    assert!(requests[1].len() <= 8 * 1024 * 1024);
+    let follow: serde_json::Value = serde_json::from_slice(&requests[1]).unwrap();
+    let tools: Vec<&str> = follow["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .filter_map(|message| message["content"].as_str())
+        .collect();
+    assert_eq!(tools.len(), 2, "one result remains for every call");
+    assert!(tools.iter().all(|text| text.ends_with("[output shortened]")), "{tools:?}");
+    for text in &tools {
+        assert!(text.len() < 50 * 1024, "newest results shortened: {}", text.len());
+    }
     drop(requests);
 
-    // The retained oversized history warns once more before the replay block.
+    // The complete untrimmed exchange stays in canonical history and the log.
+    let history_results: Vec<_> = session
+        .history()
+        .iter()
+        .filter_map(|message| match message {
+            gev_ai::client::Message::ToolResults(results) => Some(results),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(history_results.len(), 1);
+    assert_eq!(history_results[0].len(), 2);
+    assert!(history_results[0]
+        .iter()
+        .all(|result| result.bounded_text.len() > 32 * 1024));
+    let evs = events(&logger);
+    assert_eq!(events_of(&evs, "native_result").len(), 2);
+    assert_eq!(events_of(&evs, "request_start").len(), 2);
+    assert!(!all_logger_text(&logger).is_empty());
+
+    // Later sends trim again instead of hitting a reset block.
     assert!(matches!(send(&mut session, &cfg, "small again"), SendOutcome::CapWarning { .. }));
-    assert_eq!(
-        send(&mut session, &cfg, "small again"),
-        SendOutcome::Refused(Refusal::ReplayRequiresReset)
+    assert_eq!(send(&mut session, &cfg, "small again"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    assert!(outcomes.iter().any(|outcome| matches!(outcome,
+        Outcome::AnswerCompleted { disposition: AnswerDisposition::Final, .. }
+    )));
+    let requests = lock_unpoisoned(&stub.bodies);
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].len() <= 8 * 1024 * 1024);
+}
+
+#[test]
+fn native_context_bound_replaces_old_tool_results_with_saved_path() {
+    let tmp = TempDir::new("native-context-old-result");
+    let first_args = shell_json("echo first", None, None);
+    let second_args = shell_json("echo second", None, None);
+    let stub = start_stub(vec![
+        tool_reply(&[native_call(0, "call_first", &first_args)], "", (10, 2)),
+        tool_reply(&[native_call(0, "call_second", &second_args)], "", (10, 2)),
+        reply_one("done"),
+        reply_one("turn two done"),
+    ]);
+    let mut cfg = config(&tmp, &stub.base_url, true);
+    cfg.max_inline_output_bytes = 64 * 1024;
+    cfg.max_inline_output_lines = 10000;
+    let logger = make_logger(&tmp);
+    let text = file_lines(8000);
+    let exec = CollectorExecutor::new_many(vec![
+        output_script(ExecOutcome::Exited(0), &[&text]),
+        output_script(ExecOutcome::Exited(0), &["ok"]),
+    ]);
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        Some(logger.clone()),
+        Some(exec),
     );
-    session.reset();
-    assert_eq!(send(&mut session, &cfg, "after reset"), SendOutcome::Dispatched);
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let _ = wait_turn_end(&mut session);
+    let result_messages: Vec<_> = session
+        .history()
+        .iter()
+        .filter_map(|message| match message {
+            gev_ai::client::Message::ToolResults(results) => Some(results.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(result_messages.len(), 2);
+    let first = &result_messages[0][0];
+    let first_path = first
+        .artifact
+        .as_ref()
+        .expect("first result artifact reference")
+        .path
+        .clone();
+    assert!(first_path.exists(), "saved artifact exists before trimming");
+    let original_first_text = first.bounded_text.clone();
+    assert!(original_first_text.len() > 2048, "{}", original_first_text.len());
+    let second_call_id = result_messages[1][0].provider_call_id.clone();
+    let second_text = result_messages[1][0].bounded_text.clone();
+
+    let question = "q".repeat(8 * 1024 * 1024 - original_first_text.len());
+    assert!(matches!(send(&mut session, &cfg, &question), SendOutcome::CapWarning { .. }));
+    assert_eq!(send(&mut session, &cfg, &question), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    assert!(
+        outcomes.iter().any(|outcome| matches!(outcome,
+            Outcome::Notice(text) if text.contains("context trimmed")
+                && text.contains("replaced 1 oldest tool result with output removed")
+        )),
+        "{outcomes:?}"
+    );
+    let requests = lock_unpoisoned(&stub.bodies);
+    assert_eq!(requests.len(), 4);
+    assert!(requests[3].len() <= 8 * 1024 * 1024);
+    let body: serde_json::Value = serde_json::from_slice(&requests[3]).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    let first_tool = messages
+        .iter()
+        .find(|message| {
+            message["role"] == "tool"
+                && message["tool_call_id"] == first.provider_call_id.as_str()
+        })
+        .expect("old first tool result remains");
+    let first_content = first_tool["content"].as_str().unwrap();
+    assert!(first_content.contains("output removed"), "{first_content}");
+    assert!(
+        first_content.contains(&first_path.to_string_lossy().to_string()),
+        "{first_content}"
+    );
+    let second_tool = messages
+        .iter()
+        .find(|message| {
+            message["role"] == "tool" && message["tool_call_id"] == second_call_id.as_str()
+        })
+        .expect("newest batch tool result remains");
+    assert_eq!(second_tool["content"].as_str().unwrap(), second_text);
+    drop(requests);
+
+    // Trimming is outbound-only: canonical history and the research log retain
+    // the untrimmed result.
+    let after: Vec<_> = session
+        .history()
+        .iter()
+        .filter_map(|message| match message {
+            gev_ai::client::Message::ToolResults(results) => Some(results.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(after[0][0].bounded_text, original_first_text);
+    assert!(!after[0][0].bounded_text.contains("output removed"));
+    let evs = events(&logger);
+    assert_eq!(events_of(&evs, "native_result").len(), 2);
+    assert_eq!(events_of(&evs, "request_start").len(), 4);
+}
+
+#[test]
+fn native_context_bound_drops_oldest_complete_exchanges_on_send() {
+    let tmp = TempDir::new("native-context-drop");
+    let stub = start_stub(vec![
+        reply_one("answer one"),
+        reply_one("answer two"),
+        reply_one("answer three"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, true);
+    let mock = Arc::new(MockExecutor::new());
+    let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(mock));
+    let q1 = format!("Q1-MARKER{}", "a".repeat(3 * 1024 * 1024));
+    let q2 = format!("Q2-MARKER{}", "b".repeat(3 * 1024 * 1024));
+    let q3 = format!("Q3-MARKER{}", "c".repeat(3 * 1024 * 1024));
+    for question in [&q1, &q2, &q3] {
+        assert!(matches!(send(&mut session, &cfg, question), SendOutcome::CapWarning { .. }));
+        assert_eq!(send(&mut session, &cfg, question), SendOutcome::Dispatched);
+        let outcomes = wait_turn_end(&mut session);
+        if question == &q3 {
+            assert!(
+                outcomes.iter().any(|outcome| matches!(outcome,
+                    Outcome::Notice(text) if text.contains("context trimmed")
+                        && text.contains("dropped 1 oldest complete exchange")
+                )),
+                "{outcomes:?}"
+            );
+        }
+    }
+    let requests = lock_unpoisoned(&stub.bodies);
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].len() <= 8 * 1024 * 1024);
+    let body = String::from_utf8_lossy(&requests[2]);
+    assert!(!body.contains("Q1-MARKER"), "oldest exchange dropped");
+    assert!(body.contains("Q2-MARKER") && body.contains("Q3-MARKER"));
+    assert_eq!(session.history().len(), 6, "canonical history remains intact");
+    assert!(session.history()[0].content().starts_with("Q1-MARKER"));
+}
+
+#[test]
+fn native_context_bound_refusal_does_not_block_later_sends() {
+    let tmp = TempDir::new("native-context-refusal");
+    let stub = start_stub(vec![reply_one("old answer"), reply_one("later answer")]);
+    let cfg = config(&tmp, &stub.base_url, true);
+    let mock = Arc::new(MockExecutor::new());
+    let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(mock));
+    assert_eq!(send(&mut session, &cfg, "old question"), SendOutcome::Dispatched);
+    let _ = wait_turn_end(&mut session);
+    let huge = "H".repeat(8 * 1024 * 1024 + 1);
+    assert!(matches!(send(&mut session, &cfg, &huge), SendOutcome::CapWarning { .. }));
+    assert_eq!(send(&mut session, &cfg, &huge), SendOutcome::Refused(Refusal::ContextTooLarge));
+    assert_eq!(session.history().len(), 2, "refused send leaves history unchanged");
+    assert_eq!(send(&mut session, &cfg, "later question"), SendOutcome::Dispatched);
     let outcomes = wait_turn_end(&mut session);
     assert!(outcomes.iter().any(|outcome| matches!(outcome,
         Outcome::AnswerCompleted { disposition: AnswerDisposition::Final, .. }
     )));
     assert_eq!(lock_unpoisoned(&stub.bodies).len(), 2);
-    assert_eq!(mock.calls(), 1);
 }
 
 #[test]

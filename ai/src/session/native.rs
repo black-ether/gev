@@ -9,11 +9,64 @@ use crate::client::{
 
 /// Bound the provider context independently of invocation counts and the input warning.
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+const REMOVED_OUTPUT: &str = "output removed";
+const SHORTENED_OUTPUT: &str = "[output shortened]";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct TrimSummary {
+    removed_results: usize,
+    dropped_exchanges: usize,
+    shortened_results: usize,
+}
+
+impl TrimSummary {
+    pub(super) fn is_empty(&self) -> bool {
+        self.removed_results == 0 && self.dropped_exchanges == 0 && self.shortened_results == 0
+    }
+
+    pub(super) fn notice(&self) -> String {
+        let mut parts = Vec::new();
+        if self.removed_results > 0 {
+            parts.push(format!(
+                "replaced {} oldest tool result{} with output removed",
+                self.removed_results,
+                if self.removed_results == 1 { "" } else { "s" }
+            ));
+        }
+        if self.dropped_exchanges > 0 {
+            parts.push(format!(
+                "dropped {} oldest complete exchange{}",
+                self.dropped_exchanges,
+                if self.dropped_exchanges == 1 { "" } else { "s" }
+            ));
+        }
+        if self.shortened_results > 0 {
+            parts.push(format!(
+                "shortened {} newest-batch result{}",
+                self.shortened_results,
+                if self.shortened_results == 1 { "" } else { "s" }
+            ));
+        }
+        format!("context trimmed — {}", parts.join("; "))
+    }
+}
 
 pub(super) struct Outbound {
     pub(super) typed: serde_json::Value,
     pub(super) body: Vec<u8>,
     pub(super) invalid_arguments: bool,
+    pub(super) trim: TrimSummary,
+    result_positions: Vec<(InvocationId, usize)>,
+}
+
+impl Outbound {
+    pub(super) fn result_message_index(&self, invocation: InvocationId) -> Option<usize> {
+        self.result_positions
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == invocation)
+            .map(|(_, index)| *index)
+    }
 }
 
 struct Slot {
@@ -47,6 +100,283 @@ impl PendingBatch {
     }
 }
 
+fn serialize_request(
+    cfg: &AiConfig,
+    messages: &[Message],
+    shell: &Option<(String, String)>,
+) -> (serde_json::Value, Vec<u8>) {
+    let typed = build_native_request_body(
+        cfg,
+        messages,
+        shell
+            .as_ref()
+            .map(|(dialect, cwd)| (dialect.as_str(), cwd.as_str())),
+    );
+    let body = serde_json::to_vec(&typed).expect("request is representable as JSON");
+    (typed, body)
+}
+
+fn request_fits(cfg: &AiConfig, messages: &[Message], shell: &Option<(String, String)>) -> bool {
+    serialize_request(cfg, messages, shell).1.len() <= MAX_REQUEST_BYTES
+}
+
+fn tool_result_positions(messages: &[Message]) -> Vec<(InvocationId, usize)> {
+    let mut positions = Vec::new();
+    let mut wire_index = 0usize;
+    for message in messages {
+        match message {
+            Message::ToolResults(results) => {
+                for (index, result) in results.iter().enumerate() {
+                    positions.push((result.invocation_id, wire_index + index));
+                }
+                wire_index += results.len();
+            }
+            _ => wire_index += 1,
+        }
+    }
+    positions
+}
+
+fn batch_pair_at(messages: &[Message], index: usize) -> bool {
+    matches!(messages.get(index), Some(Message::Assistant { calls, .. }) if !calls.is_empty())
+        && matches!(messages.get(index + 1), Some(Message::ToolResults(_)))
+}
+
+fn newest_batch_pair(messages: &[Message]) -> Option<(usize, usize)> {
+    (1..messages.len())
+        .filter(|&index| batch_pair_at(messages, index))
+        .last()
+        .map(|index| (index, index + 1))
+}
+
+/// Ranges of complete history exchanges in oldest-first order, excluding the
+/// newest tool batch (which is handled by shortening its results instead).
+fn complete_exchange_ranges(
+    messages: &[Message],
+    newest_batch: Option<(usize, usize)>,
+) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let last = messages.len().saturating_sub(1);
+    let mut index = 1usize;
+    while index < messages.len() {
+        if batch_pair_at(messages, index) {
+            if newest_batch != Some((index, index + 1)) {
+                ranges.push((index, index + 2));
+            }
+            index += 2;
+            continue;
+        }
+        match &messages[index] {
+            Message::User(_) => {
+                if matches!(
+                    messages.get(index + 1),
+                    Some(Message::Assistant { calls, .. }) if calls.is_empty()
+                ) {
+                    ranges.push((index, index + 2));
+                    index += 2;
+                    continue;
+                }
+                if batch_pair_at(messages, index + 1) {
+                    if newest_batch != Some((index + 1, index + 2)) {
+                        ranges.push((index, index + 3));
+                        index += 3;
+                        continue;
+                    }
+                } else if index != last && index + 1 < messages.len() {
+                    ranges.push((index, index + 1));
+                }
+                index += 1;
+            }
+            Message::Assistant { calls, .. } if calls.is_empty() => {
+                ranges.push((index, index + 1));
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    ranges
+}
+
+fn removed_output_text(artifact: Option<&ArtifactReference>) -> String {
+    match artifact {
+        Some(artifact) if artifact.path.exists() => {
+            format!("{REMOVED_OUTPUT} (saved file: {})", artifact.path.display())
+        }
+        _ => REMOVED_OUTPUT.to_string(),
+    }
+}
+
+fn apply_output_replacements(
+    messages: &mut [Message],
+    eligible: &[(usize, usize)],
+    originals: &[String],
+    count: usize,
+) {
+    for (ordinal, &(message_index, result_index)) in eligible.iter().enumerate() {
+        let Some(Message::ToolResults(results)) = messages.get_mut(message_index) else {
+            continue;
+        };
+        let Some(result) = results.get_mut(result_index) else {
+            continue;
+        };
+        result.bounded_text = if ordinal < count {
+            removed_output_text(result.artifact.as_ref())
+        } else {
+            originals[ordinal].clone()
+        };
+    }
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
+fn shortened_text(original: &str, cap: usize) -> String {
+    if original.len() <= cap {
+        return original.to_string();
+    }
+    if cap >= SHORTENED_OUTPUT.len() {
+        let prefix = truncate_utf8(original, cap - SHORTENED_OUTPUT.len());
+        format!("{prefix}{SHORTENED_OUTPUT}")
+    } else {
+        truncate_utf8(original, cap).to_string()
+    }
+}
+
+fn shorten_result(original: &ToolResult, cap: usize) -> ToolResult {
+    let mut shortened = original.clone();
+    shortened.bounded_text = shortened_text(&original.bounded_text, cap);
+    shortened
+}
+
+fn trim_to_fit(
+    cfg: &AiConfig,
+    shell: &Option<(String, String)>,
+    mut messages: Vec<Message>,
+) -> Result<(Vec<Message>, TrimSummary), Refusal> {
+    let mut summary = TrimSummary::default();
+    if request_fits(cfg, &messages, shell) {
+        return Ok((messages, summary));
+    }
+
+    // 1. Replace the oldest historical tool results (never the newest batch)
+    // with a short removed-output notice that retains an existing saved path.
+    let newest_results = newest_batch_pair(&messages).map(|(_, results)| results);
+    let mut eligible = Vec::new();
+    for (message_index, message) in messages.iter().enumerate() {
+        if Some(message_index) == newest_results {
+            continue;
+        }
+        if let Message::ToolResults(results) = message {
+            eligible.extend((0..results.len()).map(|index| (message_index, index)));
+        }
+    }
+    if !eligible.is_empty() {
+        let originals: Vec<String> = eligible
+            .iter()
+            .map(|&(message_index, result_index)| {
+                let Message::ToolResults(results) = &messages[message_index] else {
+                    unreachable!()
+                };
+                results[result_index].bounded_text.clone()
+            })
+            .collect();
+        apply_output_replacements(&mut messages, &eligible, &originals, eligible.len());
+        if request_fits(cfg, &messages, shell) {
+            let mut low = 0usize;
+            let mut high = eligible.len();
+            while low < high {
+                let middle = low + (high - low) / 2;
+                apply_output_replacements(&mut messages, &eligible, &originals, middle);
+                if request_fits(cfg, &messages, shell) {
+                    high = middle;
+                } else {
+                    low = middle + 1;
+                }
+            }
+            apply_output_replacements(&mut messages, &eligible, &originals, low);
+            summary.removed_results = low;
+            return Ok((messages, summary));
+        }
+        summary.removed_results = eligible.len();
+        // `messages` already has all eligible results replaced.
+    }
+
+    // 2. Drop the oldest complete exchanges until the request fits.
+    while !request_fits(cfg, &messages, shell) {
+        let newest_batch = newest_batch_pair(&messages);
+        let ranges = complete_exchange_ranges(&messages, newest_batch);
+        let Some(&(start, end)) = ranges.first() else {
+            break;
+        };
+        messages.drain(start..end);
+        summary.dropped_exchanges += 1;
+    }
+    if request_fits(cfg, &messages, shell) {
+        return Ok((messages, summary));
+    }
+
+    // 3. If the newest tool batch alone is still too large, shorten its
+    // results while keeping one result entry per call.
+    let Some((_, results_index)) = newest_batch_pair(&messages) else {
+        return Err(Refusal::ContextTooLarge);
+    };
+    let Message::ToolResults(original_results) = &messages[results_index] else {
+        unreachable!()
+    };
+    let original_results = original_results.clone();
+    if original_results.is_empty() {
+        return Err(Refusal::ContextTooLarge);
+    }
+    let apply_cap = |messages: &mut [Message], cap: usize| {
+        let results = original_results
+            .iter()
+            .map(|result| shorten_result(result, cap))
+            .collect();
+        messages[results_index] = Message::tool_results(results);
+    };
+    apply_cap(&mut messages, 0);
+    if !request_fits(cfg, &messages, shell) {
+        return Err(Refusal::ContextTooLarge);
+    }
+    let max_len = original_results
+        .iter()
+        .map(|result| result.bounded_text.len())
+        .max()
+        .unwrap_or(0);
+    let mut low = 0usize;
+    let mut high = max_len;
+    while low < high {
+        let middle = low + (high - low + 1) / 2;
+        apply_cap(&mut messages, middle);
+        if request_fits(cfg, &messages, shell) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    apply_cap(&mut messages, low);
+    let Message::ToolResults(shortened_results) = &messages[results_index] else {
+        unreachable!()
+    };
+    summary.shortened_results = original_results
+        .iter()
+        .zip(shortened_results.iter())
+        .filter(|(original, shortened)| original.bounded_text != shortened.bounded_text)
+        .count();
+    if !request_fits(cfg, &messages, shell) {
+        return Err(Refusal::ContextTooLarge);
+    }
+    Ok((messages, summary))
+}
+
 impl Session {
     pub(super) fn build_outbound<'a>(
         &'a self,
@@ -56,10 +386,6 @@ impl Session {
     ) -> Result<Outbound, Refusal> {
         let mut messages = vec![Message::system(self.turn_system(cfg))];
         messages.extend(self.history.iter().chain(tail).cloned());
-        let invalid_arguments = messages.iter().any(|message| {
-            matches!(message, Message::Assistant { calls, .. }
-                if calls.iter().any(|call| call.decoded_arguments.is_err()))
-        });
         let shell = if advertised {
             let scope = self.exec_scope.as_ref();
             let dialect = scope
@@ -79,21 +405,19 @@ impl Session {
             }
             None
         };
-        let typed = build_native_request_body(
-            cfg,
-            &messages,
-            shell
-                .as_ref()
-                .map(|(dialect, cwd)| (dialect.as_str(), cwd.as_str())),
-        );
-        let body = serde_json::to_vec(&typed).expect("request is representable as JSON");
-        if body.len() > MAX_REQUEST_BYTES {
-            return Err(Refusal::ContextTooLarge);
-        }
+        let (messages, trim) = trim_to_fit(cfg, &shell, messages)?;
+        let invalid_arguments = messages.iter().any(|message| {
+            matches!(message, Message::Assistant { calls, .. }
+                if calls.iter().any(|call| call.decoded_arguments.is_err()))
+        });
+        let (typed, body) = serialize_request(cfg, &messages, &shell);
+        let result_positions = tool_result_positions(&messages);
         Ok(Outbound {
             typed,
             body,
             invalid_arguments,
+            trim,
+            result_positions,
         })
     }
 
@@ -467,17 +791,13 @@ impl Session {
 
     fn commit_native_batch(&mut self, outcomes: &mut Vec<Outcome>) -> PollEnd {
         let batch = self.pending_batch.take().expect("drained batch");
+        let result_links: Vec<(InvocationId, String)> = batch
+            .results
+            .iter()
+            .map(|result| (result.invocation_id, result.provider_call_id.clone()))
+            .collect();
         let results = Message::tool_results(batch.results);
         let cfg = self.turn_config.as_ref().expect("committed turn");
-        let first_result = self
-            .history
-            .iter()
-            .map(|message| match message {
-                Message::ToolResults(results) => results.len(),
-                _ => 1,
-            })
-            .sum::<usize>()
-            + 2; // System prefix and this batch's assistant message.
         let key = match self.resolve_request_key(cfg) {
             KeyResolution::Key(value) => {
                 self.secrets.add(Some(&value));
@@ -486,31 +806,39 @@ impl Session {
             KeyResolution::NoKey => Ok(None),
             outcome => Err(refusal_for(&outcome)),
         };
-        let outbound = self.build_outbound(cfg, true, [&batch.assistant, &results]);
-        let Ok(outbound) = outbound else {
-            self.replay_blocked = true;
-            self.record_batch(&batch.origin, batch.slots.len(), "context_limit");
-            return self.native_error(
-                "native tool exchange exceeds the request context bound",
-                outcomes,
-            );
-        };
+        // Commit the complete exchange before building the follow-up so
+        // trimming only changes the outbound projection, never the
+        // canonical history/session record.
         self.record_batch(&batch.origin, batch.slots.len(), "committed");
-        let Message::ToolResults(results_slice) = &results else {
-            unreachable!()
+        self.history.extend([batch.assistant, results]);
+        let cfg = self.turn_config.as_ref().expect("committed turn");
+        let outbound = match self.build_outbound(cfg, true, []) {
+            Ok(outbound) => outbound,
+            Err(refusal) => {
+                let reason = match refusal {
+                    Refusal::ContextTooLarge => {
+                        "request exceeds the conversation context bound after trimming".to_string()
+                    }
+                    other => mid_turn_refusal_text(other),
+                };
+                return self.native_error(&reason, outcomes);
+            }
         };
-        let consumes: Vec<_> = results_slice
-            .iter()
-            .enumerate()
-            .map(|(index, result)| ailog::ToolConsumption {
+        if !outbound.trim.is_empty() {
+            outcomes.push(Outcome::Notice(outbound.trim.notice()));
+        }
+        let consumes: Vec<_> = result_links
+            .into_iter()
+            .map(|(invocation_id, provider_call_id)| ailog::ToolConsumption {
                 origin_turn: batch.origin.turn,
                 origin_request: batch.origin.request,
-                invocation_id: result.invocation_id,
-                provider_call_id: result.provider_call_id.clone(),
-                message_index: first_result + index,
+                invocation_id,
+                provider_call_id,
+                message_index: outbound
+                    .result_message_index(invocation_id)
+                    .expect("newest batch result remains in the outbound request"),
             })
             .collect();
-        self.history.extend([batch.assistant, results]);
         match key {
             Ok(key) => {
                 self.dispatch_with(key, outbound, &consumes);

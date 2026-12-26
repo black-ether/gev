@@ -1177,6 +1177,7 @@ impl Session {
             Ok(outbound) => outbound,
             Err(refusal) => return SendOutcome::Refused(refusal),
         };
+        let trim_notice = (!outbound.trim.is_empty()).then(|| outbound.trim.notice());
         self.cap_warned = false;
         // The send is committed: the turn starts here,
         // before the first request goes out. The turn
@@ -1233,12 +1234,25 @@ impl Session {
             }
         }
         self.last_turn_provider = Some(cfg.provider_name.clone());
+        if let Some(text) = trim_notice {
+            self.queue_pending_notice(text);
+        }
         self.history.extend(user);
         self.turn_config = Some(cfg);
         self.shell_advertised = shell_advertised;
         self.turn_request_seq = 0;
         self.dispatch_with(dispatch_key, outbound, &[]);
         SendOutcome::Dispatched
+    }
+
+    fn queue_pending_notice(&mut self, text: String) {
+        match &mut self.pending_notice {
+            Some(existing) => {
+                existing.push('\n');
+                existing.push_str(&text);
+            }
+            None => self.pending_notice = Some(text),
+        }
     }
 
     /// Render one actionable error notice through the shared
