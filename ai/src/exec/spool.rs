@@ -258,6 +258,7 @@ pub struct SpoolFault {
 #[derive(Clone)]
 pub(crate) struct SpoolManager {
     inner: Arc<Mutex<ManagerState>>,
+    dir_create: Arc<Mutex<()>>,
 }
 
 struct ManagerState {
@@ -265,7 +266,7 @@ struct ManagerState {
     closed: bool,
     retained: HashMap<ExecutionId, RetainedArtifact>,
     retained_bytes: usize,
-    reserved_bytes: usize,
+    charged_bytes: usize,
     reserved_files: usize,
     active: HashMap<ExecutionId, ActiveRecord>,
     dir: Option<RuntimeDir>,
@@ -284,13 +285,12 @@ struct RetainedArtifact {
     bytes: usize,
 }
 
-struct Reservation {
-    cap: usize,
-    quota_limited: bool,
+struct FileReservation {
+    artifact_cap: usize,
 }
 
 struct ReserveOutcome {
-    reservation: Reservation,
+    reservation: FileReservation,
     path: PathBuf,
     file: File,
 }
@@ -298,8 +298,12 @@ struct ReserveOutcome {
 enum ReserveError {
     Cancelled,
     FileLimit,
-    QuotaExhausted,
     StorageUnavailable,
+}
+
+enum WriteReserveError {
+    Cancelled,
+    QuotaExhausted,
 }
 
 #[derive(Clone)]
@@ -321,6 +325,8 @@ struct SpillState {
     chunks: VecDeque<Vec<u8>>,
     queued_bytes: usize,
     queue_cap: usize,
+    settle_deadline: Option<Instant>,
+    deadline_expired: bool,
     outcome: Option<WriterOutcome>,
 }
 
@@ -404,6 +410,8 @@ impl SpillHandle {
                 chunks: VecDeque::new(),
                 queued_bytes: 0,
                 queue_cap: limits.queue_bytes,
+                settle_deadline: None,
+                deadline_expired: false,
                 outcome: None,
             }),
             feed_cv: Condvar::new(),
@@ -472,60 +480,106 @@ impl SpillHandle {
     }
 
     /// Wait for the writer to settle, bounded by the writer deadline.
+    /// This is used off the Session poll path (for example by the custody
+    /// joiner on cancellation).
     pub(crate) fn settle(&self, deadline: Duration) -> SettledSpill {
         let shared = self.shared();
         let until = Instant::now() + deadline;
-        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.started && !st.input_closed {
-            st.input_closed = true;
-            shared.feed_cv.notify_all();
-        }
-        while !st.writer_done {
-            let Some(remaining) = until.checked_duration_since(Instant::now()) else {
-                st.cancelled = true;
+        let mut expired = false;
+        {
+            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.started && !st.input_closed {
+                st.input_closed = true;
                 shared.feed_cv.notify_all();
-                drop(st);
-                shared.manager.cancel_execution(shared.execution_id);
-                return SettledSpill {
-                    status: ArtifactStatus::OmittedWriteDeadline,
-                    path: None,
-                    persisted_bytes: 0,
-                    newline_count: 0,
-                    ends_newline: false,
-                };
-            };
-            let (next, timeout) = shared
-                .done_cv
-                .wait_timeout(st, remaining)
-                .unwrap_or_else(|e| e.into_inner());
-            st = next;
-            if timeout.timed_out() && !st.writer_done {
-                st.cancelled = true;
-                shared.feed_cv.notify_all();
-                drop(st);
-                shared.manager.cancel_execution(shared.execution_id);
-                return SettledSpill {
-                    status: ArtifactStatus::OmittedWriteDeadline,
-                    path: None,
-                    persisted_bytes: 0,
-                    newline_count: 0,
-                    ends_newline: false,
-                };
             }
-        }
-        let outcome = st.outcome.clone();
-        drop(st);
-        let outcome = match outcome {
-            Some(outcome) => outcome,
-            None => {
-                return SettledSpill {
-                    status: ArtifactStatus::None,
-                    path: None,
-                    persisted_bytes: 0,
-                    newline_count: 0,
-                    ends_newline: false,
+            let deadline_at = *st.settle_deadline.get_or_insert(until);
+            loop {
+                if st.deadline_expired {
+                    expired = true;
+                    break;
+                }
+                if st.writer_done {
+                    break;
+                }
+                let Some(remaining) = deadline_at.checked_duration_since(Instant::now()) else {
+                    st.deadline_expired = true;
+                    st.cancelled = true;
+                    shared.feed_cv.notify_all();
+                    expired = true;
+                    break;
+                };
+                let (next, timeout) = shared
+                    .done_cv
+                    .wait_timeout(st, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                st = next;
+                if timeout.timed_out()
+                    && !st.writer_done
+                    && !st.deadline_expired
+                {
+                    st.deadline_expired = true;
+                    st.cancelled = true;
+                    shared.feed_cv.notify_all();
+                    expired = true;
+                    break;
                 }
             }
+        }
+        if expired {
+            shared.manager.cancel_execution(shared.execution_id);
+            return deadline_settled();
+        }
+        self.settled_outcome()
+    }
+
+    /// Non-blocking settle check for the Session poll path. Returns `None`
+    /// while the writer is still within its deadline; once the writer is
+    /// done or the deadline expires, returns the final result without
+    /// waiting.
+    pub(crate) fn poll_settle(&self, deadline: Duration) -> Option<SettledSpill> {
+        let shared = self.shared();
+        let mut expired = false;
+        {
+            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.started && !st.input_closed {
+                st.input_closed = true;
+                shared.feed_cv.notify_all();
+            }
+            if st.deadline_expired {
+                expired = true;
+            } else if !st.writer_done {
+                let deadline_at = *st.settle_deadline.get_or_insert(Instant::now() + deadline);
+                if Instant::now() >= deadline_at {
+                    st.deadline_expired = true;
+                    st.cancelled = true;
+                    shared.feed_cv.notify_all();
+                    expired = true;
+                } else {
+                    return None;
+                }
+            }
+        }
+        if expired {
+            shared.manager.cancel_execution(shared.execution_id);
+            return Some(deadline_settled());
+        }
+        Some(self.settled_outcome())
+    }
+
+    fn settled_outcome(&self) -> SettledSpill {
+        let shared = self.shared();
+        let outcome = {
+            let st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.outcome.clone()
+        };
+        let Some(outcome) = outcome else {
+            return SettledSpill {
+                status: ArtifactStatus::None,
+                path: None,
+                persisted_bytes: 0,
+                newline_count: 0,
+                ends_newline: false,
+            };
         };
         let path = outcome.path.as_ref().and_then(|path| {
             shared
@@ -543,11 +597,7 @@ impl SpillHandle {
             };
         }
         SettledSpill {
-            status: if path.is_some() {
-                outcome.status
-            } else {
-                outcome.status
-            },
+            status: outcome.status,
             path,
             persisted_bytes: outcome.persisted_bytes,
             newline_count: outcome.newline_count,
@@ -616,13 +666,14 @@ impl SpoolManager {
                 closed: false,
                 retained: HashMap::new(),
                 retained_bytes: 0,
-                reserved_bytes: 0,
+                charged_bytes: 0,
                 reserved_files: 0,
                 active: HashMap::new(),
                 dir: None,
                 #[cfg(any(test, feature = "test-support"))]
                 fault: SpoolFault::default(),
             })),
+            dir_create: Arc::new(Mutex::new(())),
         }
     }
 
@@ -653,144 +704,245 @@ impl SpoolManager {
         true
     }
 
-    fn reserve_artifact(&self, execution_id: ExecutionId) -> Result<ReserveOutcome, ReserveError> {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closed {
-            return Err(ReserveError::Cancelled);
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        if st.fault.create_failure {
-            return Err(ReserveError::StorageUnavailable);
-        }
-        if st.retained.len().saturating_add(st.reserved_files) >= st.limits.session_files {
-            return Err(ReserveError::FileLimit);
-        }
-        let used = st.retained_bytes.saturating_add(st.reserved_bytes);
-        if used >= st.limits.session_bytes {
-            return Err(ReserveError::QuotaExhausted);
-        }
-        let remaining = st.limits.session_bytes - used;
-        let cap = st.limits.artifact_bytes.min(remaining);
-        if cap == 0 {
-            return Err(ReserveError::QuotaExhausted);
-        }
-        let quota_limited = cap < st.limits.artifact_bytes;
-        if st.dir.is_none() {
-            match RuntimeDir::create("spool") {
-                Ok(dir) => st.dir = Some(dir),
-                Err(_) => return Err(ReserveError::StorageUnavailable),
+    fn release_file_slot(&self) {
+        let cleanup = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.reserved_files = st.reserved_files.saturating_sub(1);
+            maybe_cleanup_dir(&mut st)
+        };
+        drop(cleanup);
+    }
+
+    fn ensure_dir(&self) -> Result<Option<PathBuf>, ()> {
+        let _guard = self.dir_create.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                return Ok(None);
+            }
+            if let Some(dir) = &st.dir {
+                return Ok(Some(dir.path().to_path_buf()));
             }
         }
-        let (path, file) = match st
-            .dir
-            .as_ref()
-            .expect("created above")
-            .create_file("output", Some("txt"))
+        let created = RuntimeDir::create("spool").map_err(|_| ())?;
+        let path = created.path().to_path_buf();
+        let mut discard = None;
         {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                discard = Some(created);
+            } else if st.dir.is_none() {
+                st.dir = Some(created);
+            } else {
+                discard = Some(created);
+            }
+        }
+        drop(discard);
+        if self.inner.lock().unwrap_or_else(|e| e.into_inner()).closed {
+            return Ok(None);
+        }
+        Ok(Some(path))
+    }
+
+    fn reserve_artifact(&self, execution_id: ExecutionId) -> Result<ReserveOutcome, ReserveError> {
+        let (mut dir_path, artifact_cap) = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                return Err(ReserveError::Cancelled);
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            if st.fault.create_failure {
+                return Err(ReserveError::StorageUnavailable);
+            }
+            if st.retained.len().saturating_add(st.reserved_files) >= st.limits.session_files {
+                return Err(ReserveError::FileLimit);
+            }
+            st.reserved_files += 1;
+            (
+                st.dir.as_ref().map(|dir| dir.path().to_path_buf()),
+                st.limits.artifact_bytes,
+            )
+        };
+        if dir_path.is_none() {
+            match self.ensure_dir() {
+                Ok(Some(path)) => dir_path = Some(path),
+                Ok(None) => {
+                    self.release_file_slot();
+                    return Err(ReserveError::Cancelled);
+                }
+                Err(()) => {
+                    self.release_file_slot();
+                    return Err(ReserveError::StorageUnavailable);
+                }
+            }
+        }
+        let root = dir_path.expect("directory ensured above");
+        let (path, file) = match RuntimeDir::create_file_in(&root, "output", Some("txt")) {
             Ok(result) => result,
             Err(_) => {
-                if st.retained.is_empty() && st.active.len() <= 1 {
-                    st.dir.take();
-                }
+                self.release_file_slot();
                 return Err(ReserveError::StorageUnavailable);
             }
         };
-        st.reserved_bytes += cap;
-        st.reserved_files += 1;
-        if let Some(entry) = st.active.get_mut(&execution_id) {
-            entry.path = Some(path.clone());
+        let rejected = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let cancelled = st.closed
+                || st
+                    .active
+                    .get(&execution_id)
+                    .map_or(true, |entry| entry.cancelled);
+            if cancelled {
+                st.reserved_files = st.reserved_files.saturating_sub(1);
+                Some(ReserveError::Cancelled)
+            } else if let Some(entry) = st.active.get_mut(&execution_id) {
+                entry.path = Some(path.clone());
+                None
+            } else {
+                st.reserved_files = st.reserved_files.saturating_sub(1);
+                Some(ReserveError::Cancelled)
+            }
+        };
+        if let Some(err) = rejected {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(err);
         }
         Ok(ReserveOutcome {
-            reservation: Reservation {
-                cap,
-                quota_limited,
-            },
+            reservation: FileReservation { artifact_cap },
             path,
             file,
         })
     }
 
+    fn reserve_write_bytes(
+        &self,
+        execution_id: ExecutionId,
+        wanted: usize,
+    ) -> Result<usize, WriteReserveError> {
+        if wanted == 0 {
+            return Ok(0);
+        }
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed {
+            return Err(WriteReserveError::Cancelled);
+        }
+        let cancelled = st
+            .active
+            .get(&execution_id)
+            .map_or(true, |entry| entry.cancelled);
+        if cancelled {
+            return Err(WriteReserveError::Cancelled);
+        }
+        let remaining = st.limits.session_bytes.saturating_sub(st.charged_bytes);
+        let grant = wanted.min(remaining);
+        if grant == 0 {
+            return Err(WriteReserveError::QuotaExhausted);
+        }
+        st.charged_bytes = st.charged_bytes.saturating_add(grant);
+        Ok(grant)
+    }
+
+    fn release_write_bytes(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.charged_bytes = st.charged_bytes.saturating_sub(bytes);
+    }
+
     fn settle_writer(
         &self,
         execution_id: ExecutionId,
-        reservation: Option<Reservation>,
+        reservation: Option<FileReservation>,
         path: Option<PathBuf>,
         persisted_bytes: usize,
         status_hint: ArtifactStatus,
         force_discard: bool,
-    ) -> (ArtifactStatus, Option<PathBuf>, Option<RuntimeDir>) {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(res) = reservation {
-            st.reserved_bytes = st.reserved_bytes.saturating_sub(res.cap);
-            st.reserved_files = st.reserved_files.saturating_sub(1);
-        }
-        let mut cancelled = force_discard || st.closed;
-        let active_cancelled = st
-            .active
-            .get(&execution_id)
-            .map(|entry| entry.cancelled)
-            .unwrap_or(true);
-        cancelled |= active_cancelled;
-        let mut retained_path = None;
-        let mut final_status = status_hint;
-        let had_path = path.is_some();
-        if !cancelled && persisted_bytes > 0 {
-            if let Some(path) = path {
-                st.retained.insert(
-                    execution_id,
-                    RetainedArtifact {
-                        path: path.clone(),
-                        bytes: persisted_bytes,
-                    },
-                );
-                st.retained_bytes = st.retained_bytes.saturating_add(persisted_bytes);
-                retained_path = Some(path);
+    ) -> (ArtifactStatus, Option<PathBuf>) {
+        let (final_status, retained_path, removed, cleanup) = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if reservation.is_some() {
+                st.reserved_files = st.reserved_files.saturating_sub(1);
             }
-        } else {
-            if had_path {
-                final_status = if cancelled {
-                    ArtifactStatus::OmittedCancelled
-                } else {
-                    status_hint
-                };
+            let mut cancelled = force_discard || st.closed;
+            let active_cancelled = st
+                .active
+                .get(&execution_id)
+                .map(|entry| entry.cancelled)
+                .unwrap_or(true);
+            cancelled |= active_cancelled;
+            let mut retained_path = None;
+            let mut final_status = status_hint;
+            let mut removed = Vec::new();
+            let had_path = path.is_some();
+            if !cancelled && persisted_bytes > 0 {
+                if let Some(path) = path {
+                    st.retained.insert(
+                        execution_id,
+                        RetainedArtifact {
+                            path: path.clone(),
+                            bytes: persisted_bytes,
+                        },
+                    );
+                    st.retained_bytes = st.retained_bytes.saturating_add(persisted_bytes);
+                    retained_path = Some(path);
+                }
+            } else {
+                if had_path {
+                    final_status = if cancelled {
+                        ArtifactStatus::OmittedCancelled
+                    } else {
+                        status_hint
+                    };
+                    if let Some(path) = path {
+                        removed.push(path);
+                    }
+                }
+                st.charged_bytes = st.charged_bytes.saturating_sub(persisted_bytes);
             }
-            if let Some(path) = path {
-                let _ = fs::remove_file(path);
-            }
-        }
-        if let Some(entry) = st.active.get(&execution_id) {
-            if let Some(active_path) = &entry.path {
-                if !had_path {
-                    let _ = fs::remove_file(active_path);
+            if let Some(entry) = st.active.get(&execution_id) {
+                if let Some(active_path) = &entry.path {
+                    if !had_path {
+                        removed.push(active_path.clone());
+                    }
                 }
             }
+            st.active.remove(&execution_id);
+            let cleanup = maybe_cleanup_dir(&mut st);
+            (final_status, retained_path, removed, cleanup)
+        };
+        for path in removed {
+            let _ = fs::remove_file(path);
         }
-        st.active.remove(&execution_id);
-        let cleanup = maybe_cleanup_dir(&mut st);
-        drop(st);
-        let _ = cleanup;
-        (final_status, retained_path, None)
+        drop(cleanup);
+        (final_status, retained_path)
     }
 
     fn unregister_active(&self, execution_id: ExecutionId, path: Option<PathBuf>) {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let known = st
-            .active
-            .remove(&execution_id)
-            .and_then(|entry| entry.path);
-        if let Some(p) = path.or(known) {
-            // Only remove a file that was never handed to the retained map.
-            if !st
-                .retained
-                .values()
-                .any(|artifact| artifact.path == p)
-            {
-                let _ = fs::remove_file(p);
+        let (removed, cleanup) = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let known = st
+                .active
+                .remove(&execution_id)
+                .and_then(|entry| entry.path);
+            let mut removed = Vec::new();
+            if let Some(p) = path.or(known) {
+                // Only remove a file that was never handed to the retained map.
+                if !st
+                    .retained
+                    .values()
+                    .any(|artifact| artifact.path == p)
+                {
+                    removed.push(p);
+                }
             }
+            let cleanup = maybe_cleanup_dir(&mut st);
+            (removed, cleanup)
+        };
+        for p in removed {
+            let _ = fs::remove_file(p);
         }
-        let cleanup = maybe_cleanup_dir(&mut st);
-        drop(st);
-        let _ = cleanup;
+        drop(cleanup);
     }
 
     fn artifact_matches(&self, execution_id: ExecutionId, path: &Path, bytes: usize) -> bool {
@@ -806,6 +958,7 @@ impl SpoolManager {
             let mut removed = Vec::new();
             if let Some(artifact) = st.retained.remove(&execution_id) {
                 st.retained_bytes = st.retained_bytes.saturating_sub(artifact.bytes);
+                st.charged_bytes = st.charged_bytes.saturating_sub(artifact.bytes);
                 removed.push(artifact.path);
             }
             let mut weak = None;
@@ -850,12 +1003,14 @@ impl SpoolManager {
             if close {
                 st.closed = true;
             }
-            let removed: Vec<PathBuf> = st
-                .retained
-                .drain()
-                .map(|(_, artifact)| artifact.path)
-                .collect();
+            let mut removed = Vec::new();
+            let mut removed_bytes = 0usize;
+            for (_, artifact) in st.retained.drain() {
+                removed_bytes = removed_bytes.saturating_add(artifact.bytes);
+                removed.push(artifact.path);
+            }
             st.retained_bytes = 0;
+            st.charged_bytes = st.charged_bytes.saturating_sub(removed_bytes);
             let mut active = Vec::new();
             for entry in st.active.values_mut() {
                 entry.cancelled = true;
@@ -946,6 +1101,16 @@ struct FaultSnapshot {
     write_delay: Option<Duration>,
 }
 
+fn deadline_settled() -> SettledSpill {
+    SettledSpill {
+        status: ArtifactStatus::OmittedWriteDeadline,
+        path: None,
+        persisted_bytes: 0,
+        newline_count: 0,
+        ends_newline: false,
+    }
+}
+
 fn maybe_cleanup_dir(st: &mut ManagerState) -> Option<RuntimeDir> {
     if st.active.is_empty() && st.retained.is_empty() && st.reserved_files == 0 {
         st.dir.take()
@@ -955,7 +1120,7 @@ fn maybe_cleanup_dir(st: &mut ManagerState) -> Option<RuntimeDir> {
 }
 
 fn run_writer(shared: Arc<SpillShared>) {
-    let mut reservation: Option<Reservation> = None;
+    let mut reservation: Option<FileReservation> = None;
     let mut path: Option<PathBuf> = None;
     let mut file: Option<File> = None;
     let mut persisted = 0usize;
@@ -977,6 +1142,7 @@ fn run_writer(shared: Arc<SpillShared>) {
                         reservation.take(),
                         path.take(),
                         file.take(),
+                        persisted,
                         ArtifactStatus::OmittedCancelled,
                     );
                     return;
@@ -1028,9 +1194,6 @@ fn run_writer(shared: Arc<SpillShared>) {
         if reservation.is_none() {
             match shared.manager.reserve_artifact(shared.execution_id) {
                 Ok(outcome) => {
-                    if outcome.path != path.as_deref().unwrap_or(Path::new("")) && path.is_some() {
-                        // defensive; path is set only here
-                    }
                     reservation = Some(outcome.reservation);
                     path = Some(outcome.path);
                     file = Some(outcome.file);
@@ -1040,7 +1203,6 @@ fn run_writer(shared: Arc<SpillShared>) {
                     let status = match err {
                         ReserveError::Cancelled => ArtifactStatus::OmittedCancelled,
                         ReserveError::FileLimit => ArtifactStatus::OmittedFileLimit,
-                        ReserveError::QuotaExhausted => ArtifactStatus::OmittedQuotaExhausted,
                         ReserveError::StorageUnavailable => {
                             ArtifactStatus::OmittedStorageUnavailable
                         }
@@ -1050,13 +1212,9 @@ fn run_writer(shared: Arc<SpillShared>) {
                 }
             }
         }
-        let res = reservation.as_ref().expect("reserved above");
-        if persisted >= res.cap {
-            partial = Some(if res.quota_limited {
-                ArtifactStatus::PartialQuota
-            } else {
-                ArtifactStatus::PartialCap
-            });
+        let cap = reservation.as_ref().expect("reserved above").artifact_cap;
+        if persisted >= cap {
+            partial = Some(ArtifactStatus::PartialCap);
             break;
         }
         // A cancellation observed between chunks removes the artifact.
@@ -1069,20 +1227,17 @@ fn run_writer(shared: Arc<SpillShared>) {
                     reservation.take(),
                     path.take(),
                     file.take(),
+                    persisted,
                     ArtifactStatus::OmittedCancelled,
                 );
                 return;
             }
         }
         let mut slice: &[u8] = &chunk;
-        let remaining = res.cap - persisted;
+        let remaining = cap - persisted;
         if slice.len() > remaining {
             slice = &slice[..remaining];
-            partial = Some(if res.quota_limited {
-                ArtifactStatus::PartialQuota
-            } else {
-                ArtifactStatus::PartialCap
-            });
+            partial = Some(ArtifactStatus::PartialCap);
         }
         let valid_len = utf8_floor(slice, slice.len());
         slice = &slice[..valid_len];
@@ -1110,6 +1265,7 @@ fn run_writer(shared: Arc<SpillShared>) {
                         reservation.take(),
                         path.take(),
                         file.take(),
+                        persisted,
                         ArtifactStatus::OmittedCancelled,
                     );
                     return;
@@ -1121,6 +1277,44 @@ fn run_writer(shared: Arc<SpillShared>) {
                 break;
             }
             continue;
+        }
+        let wanted = slice.len();
+        let grant = match shared
+            .manager
+            .reserve_write_bytes(shared.execution_id, wanted)
+        {
+            Ok(grant) => grant,
+            Err(WriteReserveError::Cancelled) => {
+                discard_writer(
+                    &shared,
+                    reservation.take(),
+                    path.take(),
+                    file.take(),
+                    persisted,
+                    ArtifactStatus::OmittedCancelled,
+                );
+                return;
+            }
+            Err(WriteReserveError::QuotaExhausted) => {
+                partial = Some(ArtifactStatus::PartialQuota);
+                break;
+            }
+        };
+        let quota_truncated = grant < wanted;
+        let slice = if quota_truncated {
+            let valid = utf8_floor(slice, grant);
+            if valid == 0 {
+                shared.manager.release_write_bytes(grant);
+                partial = Some(ArtifactStatus::PartialQuota);
+                break;
+            }
+            shared.manager.release_write_bytes(grant - valid);
+            &slice[..valid]
+        } else {
+            slice
+        };
+        if quota_truncated && !matches!(partial, Some(ArtifactStatus::PartialWrite)) {
+            partial = Some(ArtifactStatus::PartialQuota);
         }
         let f = file.as_mut().expect("file reserved");
         let (written_now, err) = write_slice(
@@ -1137,22 +1331,28 @@ fn run_writer(shared: Arc<SpillShared>) {
             let target = persisted + valid;
             if f.set_len(target as u64).is_err() {
                 drop(file.take());
+                shared.manager.release_write_bytes(slice.len());
                 discard_writer(
                     &shared,
                     reservation.take(),
                     path.take(),
                     None,
+                    persisted,
                     ArtifactStatus::OmittedStorageFailure,
                 );
                 return;
             }
             add_stats(&slice[..valid], &mut newlines, &mut last_ends_newline);
             persisted = target;
+            shared.manager.release_write_bytes(slice.len() - valid);
             partial = Some(ArtifactStatus::PartialWrite);
             break;
         }
         add_stats(slice, &mut newlines, &mut last_ends_newline);
         persisted += slice.len();
+        if quota_truncated {
+            break;
+        }
         if let Some(fail_after) = fault.write_fail_after {
             if persisted >= fail_after {
                 partial = Some(ArtifactStatus::PartialWrite);
@@ -1175,20 +1375,17 @@ fn run_writer(shared: Arc<SpillShared>) {
     if persisted == 0 {
         let status = match partial {
             Some(ArtifactStatus::PartialWrite) | None => ArtifactStatus::OmittedStorageFailure,
+            Some(ArtifactStatus::PartialQuota) => ArtifactStatus::OmittedQuotaExhausted,
             Some(status) => status,
         };
-        if let Some(p) = path {
-            let _ = fs::remove_file(p);
-        }
-        let (status, _, _) = shared.manager.settle_writer(
+        let (status, _) = shared.manager.settle_writer(
             shared.execution_id,
             reservation,
-            None,
+            path,
             0,
             status,
             false,
         );
-        // Release reservation/active and record the failure outcome.
         {
             let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.chunks.clear();
@@ -1206,7 +1403,7 @@ fn run_writer(shared: Arc<SpillShared>) {
         return;
     }
     let status_hint = partial.unwrap_or(ArtifactStatus::Available);
-    let (status, retained, _) = shared.manager.settle_writer(
+    let (status, retained) = shared.manager.settle_writer(
         shared.execution_id,
         reservation,
         path,
@@ -1250,18 +1447,21 @@ fn finish_without_artifact(shared: &SpillShared, status: ArtifactStatus) {
 
 fn discard_writer(
     shared: &SpillShared,
-    reservation: Option<Reservation>,
+    reservation: Option<FileReservation>,
     path: Option<PathBuf>,
     file: Option<File>,
+    persisted: usize,
     status: ArtifactStatus,
 ) {
     drop(file);
-    if let Some(p) = &path {
-        let _ = fs::remove_file(p);
-    }
-    shared
-        .manager
-        .settle_writer(shared.execution_id, reservation, None, 0, status, true);
+    let (status, _) = shared.manager.settle_writer(
+        shared.execution_id,
+        reservation,
+        path,
+        persisted,
+        status,
+        true,
+    );
     let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
     st.chunks.clear();
     st.queued_bytes = 0;

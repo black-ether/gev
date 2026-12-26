@@ -337,8 +337,12 @@ impl RuntimeDir {
         }
     }
 
-    pub(crate) fn create_file(
-        &self,
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn create_file_in(
+        root: &Path,
         stem: &str,
         extension: Option<&str>,
     ) -> io::Result<(PathBuf, fs::File)> {
@@ -349,7 +353,7 @@ impl RuntimeDir {
                 name.push('.');
                 name.push_str(ext);
             }
-            let path = self.path.join(name);
+            let path = root.join(name);
             match create_private_runtime_file(&path) {
                 Ok(file) => return Ok((path, file)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,

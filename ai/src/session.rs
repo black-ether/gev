@@ -2201,6 +2201,22 @@ impl Session {
                 // worker teardown before recording any later completion.
                 break;
             }
+            let spool_pending = self.exec_live[index]
+                .handle
+                .context
+                .as_ref()
+                .and_then(|context| context.spill.as_ref())
+                .is_some_and(|spill| {
+                    spill
+                        .poll_settle(spill.deadline())
+                        .is_none()
+                });
+            if spool_pending {
+                // Writer settlement is checked without blocking the poll
+                // path; finish this worker once it settles or its deadline
+                // expires.
+                break;
+            }
             let worker = self.exec_live.remove(index);
             self.finish_live_worker(worker, outcomes);
         }
