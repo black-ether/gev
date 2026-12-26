@@ -168,29 +168,25 @@ impl Tracker {
         let Some(in_flight) = self.in_flight.take() else {
             return None;
         };
+        // An arm stays set until begin_close so a close decision parked in
+        // an uncommitted native batch leaves the arm intact if it is dropped.
         if let Some(phase) = in_flight.armed {
             return match extract_checkpoint(text) {
-                Some(model) => {
-                    self.arm = None;
-                    Some(SegmentClose {
-                        first_round: self.segment_start_round,
-                        last_round: in_flight.round,
-                        text: Some(model),
-                    })
-                }
+                Some(model) => Some(SegmentClose {
+                    first_round: self.segment_start_round,
+                    last_round: in_flight.round,
+                    text: Some(model),
+                }),
                 None => match phase {
                     ArmPhase::First => {
                         self.arm = Some(ArmPhase::Reask);
                         None
                     }
-                    ArmPhase::Reask => {
-                        self.arm = None;
-                        Some(SegmentClose {
-                            first_round: self.segment_start_round,
-                            last_round: in_flight.round,
-                            text: None,
-                        })
-                    }
+                    ArmPhase::Reask => Some(SegmentClose {
+                        first_round: self.segment_start_round,
+                        last_round: in_flight.round,
+                        text: None,
+                    }),
                 },
             };
         }
@@ -549,6 +545,7 @@ pub(crate) fn local_hhmm(time: SystemTime) -> String {
         if !unsafe { libc::localtime_r(&seconds, &mut tm) }.is_null() {
             return format!("{:02}{:02}", tm.tm_hour, tm.tm_min);
         }
+        return "0000".to_string();
     }
     #[cfg(windows)]
     {

@@ -2,10 +2,12 @@
 //! outbound note/strip behavior and recording-off directory resolution.
 
 use gev_ai::ailog::{AiLogger, TargetInfo};
-use gev_ai::client::{AiConfig, AiProviders, ChatMessage};
+use gev_ai::client::{AiConfig, AiProviders, Capabilities, ChatMessage};
 use gev_ai::context::system_content;
+use gev_ai::exec::mock::MockExecutor;
+use gev_ai::exec::{ExecDialect, ExecScope, ResolvedShell};
 use gev_ai::session::segments::SOLICITATION_NOTE;
-use gev_ai::session::{Outcome, SendOutcome, Session};
+use gev_ai::session::{AnswerDisposition, Outcome, SendOutcome, Session};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -73,6 +75,23 @@ fn reply_one(text: &str) -> String {
     sse_response(&[
         serde_json::json!({"choices": [{"delta": {"content": text}}]}),
         serde_json::json!({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}),
+    ])
+}
+
+fn native_call(index: usize, id: &str, arguments: &str) -> serde_json::Value {
+    serde_json::json!({
+        "index": index, "id": id, "type": "function",
+        "function": {"name": "shell", "arguments": arguments},
+    })
+}
+
+fn tool_reply(calls: &[serde_json::Value], commentary: &str, usage: (u64, u64)) -> String {
+    sse_response(&[
+        serde_json::json!({"choices": [{
+            "delta": {"content": commentary, "tool_calls": calls},
+            "finish_reason": "tool_calls",
+        }]}),
+        serde_json::json!({"choices": [], "usage": {"prompt_tokens": usage.0, "completion_tokens": usage.1}}),
     ])
 }
 
@@ -173,6 +192,23 @@ fn target() -> TargetInfo {
 fn send(session: &mut Session, cfg: &AiConfig, question: &str) -> SendOutcome {
     let messages = pending(session, cfg, question);
     session.send(question, messages, &target())
+}
+
+fn wait_until(what: &str, timeout: Duration, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cond() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
+
+fn gate_worker(session: &mut Session) -> std::sync::mpsc::Sender<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    session.gate_next_worker(rx);
+    tx
 }
 
 fn wait_turn_end(session: &mut Session) -> Vec<Outcome> {
@@ -463,6 +499,145 @@ fn recording_off_uses_the_same_session_directory_stamp_scheme() {
         .contains("_Off-session-done.md"));
     let text = std::fs::read_to_string(&files[0]).unwrap();
     assert!(text.starts_with("[rounds 1–5 · saved at "));
+}
+
+#[test]
+fn cancelled_armed_batch_restores_arm_and_later_round_closes() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("cancelled-armed");
+    let mut script: Vec<String> = (1..=4)
+        .map(|round| reply_one(&format!("answer {round}")))
+        .collect();
+    script.push(tool_reply(
+        &[native_call(0, "cancel_me", r#"{"command":"echo pending"}"#)],
+        "discarded boundary\ncheckpoint\nDiscarded boundary. Next.",
+        (10, 2),
+    ));
+    script.push(reply_one("after cancel no marker"));
+    script.push(reply_one(
+        "recovered\ncheckpoint\nRecovered after cancel. Next step.",
+    ));
+    let stub = start_stub(script);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.capabilities = Capabilities { shell: true };
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let exe = tmp.0.path().join("shellbin");
+    std::fs::write(&exe, b"dummy-shell-executable-fixture").unwrap();
+    let scope = ExecScope::new(
+        tmp.0.path().to_path_buf(),
+        ResolvedShell {
+            dialect: ExecDialect::Bash,
+            executable: exe,
+        },
+        Vec::new(),
+    );
+    let mock = Arc::new(MockExecutor::new());
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+    session.attach_exec_scope(scope).unwrap();
+    session.attach_executor(mock.clone()).unwrap();
+
+    for round in 1..=4 {
+        let question = format!("question {round}");
+        assert_eq!(send(&mut session, &cfg, &question), SendOutcome::Dispatched);
+        let outcomes = wait_turn_end(&mut session);
+        assert_eq!(checkpoint_of(&outcomes), None);
+    }
+
+    let release = gate_worker(&mut session);
+    assert_eq!(send(&mut session, &cfg, "question 5"), SendOutcome::Dispatched);
+    let mut initial = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let batch = session.poll();
+        let dispatched = batch.iter().any(|outcome| {
+            matches!(
+                outcome,
+                Outcome::AnswerCompleted {
+                    disposition: AnswerDisposition::ToolBatch,
+                    ..
+                }
+            )
+        });
+        initial.extend(batch);
+        if dispatched {
+            break;
+        }
+        assert!(Instant::now() < deadline, "armed batch did not arrive: {initial:?}");
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!(
+        checkpoint_of(&initial),
+        None,
+        "close is not finalized before the batch commits"
+    );
+    assert!(!session.cancel().answer_had_text);
+    release.send(()).unwrap();
+    wait_until("custody settlement", Duration::from_secs(5), || {
+        session.execution_hold().is_none()
+    });
+
+    assert_eq!(send(&mut session, &cfg, "question 6"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    assert_eq!(
+        checkpoint_of(&outcomes),
+        None,
+        "restored first arm misses once and arms the re-ask"
+    );
+
+    assert_eq!(send(&mut session, &cfg, "question 7"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    assert_eq!(
+        checkpoint_of(&outcomes),
+        Some((
+            1,
+            7,
+            Some("Recovered after cancel. Next step.".to_string())
+        ))
+    );
+
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 7);
+    for (index, body) in bodies.iter().enumerate() {
+        let request: serde_json::Value = serde_json::from_slice(body).unwrap();
+        let messages = request["messages"].as_array().unwrap();
+        let last = messages.last().unwrap();
+        if index >= 4 {
+            assert_eq!(last["role"], "user", "request {}", index + 1);
+            assert_eq!(last["content"], SOLICITATION_NOTE, "request {}", index + 1);
+        } else {
+            assert_ne!(last["content"], SOLICITATION_NOTE, "request {}", index + 1);
+        }
+    }
+    drop(bodies);
+
+    let segments_dir = logger.session_dir().join("segments");
+    let files: Vec<PathBuf> = std::fs::read_dir(&segments_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let text = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(text.starts_with(&format!(
+        "[rounds 1–7 · saved at {}]\nRecovered after cancel. Next step.\n",
+        files[0].display()
+    )));
+    assert!(text.contains("question 6"));
+    assert!(text.contains("Recovered after cancel. Next step."));
+    assert!(!text.contains("Discarded boundary"));
+
+    let rows = events(&logger);
+    let checkpoints: Vec<_> = rows
+        .iter()
+        .filter(|row| row["kind"] == "checkpoint")
+        .collect();
+    assert_eq!(checkpoints.len(), 1, "{rows:?}");
+    assert_eq!(checkpoints[0]["segment"], 1);
+    assert_eq!(checkpoints[0]["first_round"], 1);
+    assert_eq!(checkpoints[0]["last_round"], 7);
+    assert_eq!(checkpoints[0]["text"], "Recovered after cancel. Next step.");
 }
 
 #[test]
