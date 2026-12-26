@@ -33,9 +33,11 @@ impl Setting {
         }
         let path = match ailog::configured_log_dir_with(configured, get) {
             ConfiguredLogDir::Override(path) => Some(path),
-            ConfiguredLogDir::Disabled if !explicit => return Self::Off,
-            ConfiguredLogDir::Disabled => None,
-            ConfiguredLogDir::Unspecified => gev_ai::paths::sessions_dir_with(get),
+            // An empty configuration value counts as unset for the CLI's
+            // requested recording and falls through to the sessions root.
+            ConfiguredLogDir::Disabled | ConfiguredLogDir::Unspecified => {
+                gev_ai::paths::sessions_dir_with(get)
+            }
         };
         match path {
             Some(path) => Self::Directory { path, explicit },
@@ -257,14 +259,10 @@ mod tests {
                                         }
                                     } else {
                                         match configured {
-                                            None => Setting::Directory {
+                                            None | Some(" ") => Setting::Directory {
                                                 path: default.clone(),
                                                 explicit,
                                             },
-                                            Some(" ") if explicit => {
-                                                Setting::MissingDirectory { explicit }
-                                            }
-                                            Some(" ") => Setting::Off,
                                             Some(_) => Setting::Directory {
                                                 path: toml.clone(),
                                                 explicit,
@@ -300,6 +298,68 @@ mod tests {
                 &|_| None
             ),
             Setting::MissingDirectory { explicit: true },
+        );
+    }
+
+    #[test]
+    fn shell_enabled_cli_ask_ignores_empty_config_and_env_and_falls_through() {
+        let home = PathBuf::from("fixture-home");
+        let sessions = home.join(".gev").join("sessions");
+        let mut cfg = AiConfig::default();
+        cfg.capabilities.shell = true;
+        let get = |name: &str| match name {
+            "HOME" | "USERPROFILE" => Some(home.as_os_str().into()),
+            "GEV_AI_LOG_DIR" => Some(OsString::from("  ")),
+            _ => None,
+        };
+        assert_eq!(
+            Setting::resolve(&cfg, HostPromptKind::Cli, false, Some(""), &get),
+            Setting::Directory {
+                path: sessions.clone(),
+                explicit: false,
+            },
+        );
+        assert_eq!(
+            Setting::resolve(&cfg, HostPromptKind::Cli, false, Some("  "), &get),
+            Setting::Directory {
+                path: sessions.clone(),
+                explicit: false,
+            },
+        );
+        // An explicit --log request falls through the same way.
+        assert_eq!(
+            Setting::resolve(&cfg, HostPromptKind::Cli, true, Some(""), &get),
+            Setting::Directory {
+                path: sessions.clone(),
+                explicit: true,
+            },
+        );
+        // Non-empty config and environment destinations still win.
+        let config = PathBuf::from("toml");
+        assert_eq!(
+            Setting::resolve(&cfg, HostPromptKind::Cli, false, Some(" toml "), &get),
+            Setting::Directory {
+                path: config,
+                explicit: false,
+            },
+        );
+        let env = PathBuf::from("environment");
+        let env_get = |name: &str| match name {
+            "HOME" | "USERPROFILE" => Some(home.as_os_str().into()),
+            "GEV_AI_LOG_DIR" => Some(OsString::from(" environment ")),
+            _ => None,
+        };
+        assert_eq!(
+            Setting::resolve(&cfg, HostPromptKind::Cli, false, Some(" toml "), &env_get),
+            Setting::Directory {
+                path: env,
+                explicit: false,
+            },
+        );
+        // With no home directory, the default path warns instead of turning Off.
+        assert_eq!(
+            Setting::resolve(&cfg, HostPromptKind::Cli, false, Some(""), &|_| None),
+            Setting::MissingDirectory { explicit: false },
         );
     }
 }

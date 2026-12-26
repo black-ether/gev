@@ -568,7 +568,14 @@ fn production_agent_combines_with_provider_override_and_clean_success_output() {
     assert_eq!(std::fs::read(home.ai()).unwrap(), ai_before);
     assert_eq!(std::fs::read(home.state()).unwrap(), state_before);
     assert!(!home.ai().parent().unwrap().join("profiles").exists());
-    assert!(!home.home.join(".gev").exists(), "explicit blank log_dir stays off");
+    let sessions = home.home.join(".gev").join("sessions");
+    let files = walk_files(&sessions);
+    let events: Vec<_> = files.iter().filter(|p| p.ends_with("events.jsonl")).collect();
+    assert_eq!(events.len(), 1, "empty log_dir falls through to ~/.gev/sessions: {files:?}");
+    let text = std::fs::read_to_string(sessions.join(&events[0])).unwrap();
+    assert!(text.contains("\"session_start\""));
+    assert!(text.contains("\"session_end\""));
+    assert!(!err.contains("no log directory could be resolved"), "{err}");
     assert_eq!(stub.dropped(), 0);
 }
 
@@ -1256,7 +1263,7 @@ fn the_log_flag_without_override_uses_the_persistent_session_root() {
 }
 
 #[test]
-fn log_destination_overrides_and_explicit_disable_are_preserved() {
+fn log_destination_overrides_and_empty_config_falls_through() {
     let stub = start_stub(REPLY);
     let home = stored_home("overrides", &stub);
     let config_logs = home.root.join("config-logs");
@@ -1285,19 +1292,20 @@ fn log_destination_overrides_and_explicit_disable_are_preserved() {
     );
     assert_eq!(stub.bodies().len(), 2);
 
-    // An explicitly empty log_dir disables recording even with --log.
-    let empty = stored_home("disabled", &stub);
+    // An explicitly empty log_dir counts as unset and falls through
+    // to the default sessions root, even with --log.
+    let empty = stored_home("empty-config", &stub);
     empty.set_top_level("log_dir = \"\"");
     let output = empty.run(&["--log", "What does alpha do?"]);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    let empty_default = empty.home.join(".gev").join("sessions");
+    let files = walk_files(&empty_default);
+    let events: Vec<_> = files.iter().filter(|p| p.ends_with("events.jsonl")).collect();
+    assert_eq!(events.len(), 1, "empty log_dir falls through: {files:?}");
     assert!(
-        !empty.home.join(".gev").exists(),
-        "explicit disable creates no default session root"
-    );
-    assert!(
-        stderr(&output).contains("no log directory could be resolved"),
-        "disable warning on stderr: {}",
+        !stderr(&output).contains("no log directory could be resolved"),
+        "no unresolved-directory warning: {}",
         stderr(&output)
     );
     assert_eq!(stub.bodies().len(), 3);

@@ -92,8 +92,8 @@ leading `--log` to record an invocation. Logs retain prompts, document
 context, requests, responses, usage and internal execution details
 (dispatch IDs, capture completeness and cleanup status) under
 `~/.gev/sessions` by default. A nonblank `GEV_AI_LOG_DIR` takes
-precedence over `log_dir` in `ai.toml`. Set `log_dir = ""` to disable
-recording when there is no environment override.
+precedence over `log_dir` in `ai.toml`. Empty values for either count as
+unset and fall through to `~/.gev/sessions`.
 
 **Editor.** `gev open <path>` and `gev new <path>` run the registered
 `gev-editor` extension and propagate its exit code. You can also

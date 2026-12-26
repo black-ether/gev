@@ -1532,6 +1532,8 @@ fn help_is_terse_and_does_not_advertise_the_delimiter() {
         "the usage block stays terse: {HELP}"
     );
     assert!(HELP.contains("only with effective SHELL"));
+    assert!(HELP.contains("Empty GEV_AI_LOG_DIR or log_dir values count as unset"));
+    assert!(!HELP.contains("disable recording"));
     assert!(!HELP.contains("NEED"));
 }
 // ---- A8b setup-flow tests ---------------------

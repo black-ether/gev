@@ -191,7 +191,7 @@ RESEARCH LOGS
     Embedded asks record by default only with effective SHELL; -c defaults to off.
     A leading --log records prompts, document context, requests, responses and usage.
     GEV_AI_LOG_DIR overrides ai.toml log_dir. The default destination is ~/.gev/sessions.
-    Set log_dir = \"\" to disable recording when GEV_AI_LOG_DIR is unset or blank.
+    Empty GEV_AI_LOG_DIR or log_dir values count as unset and fall through to that default.
 
 SHELL EXECUTION
     Use -a/--agent on an ordinary embedded ask to enable autonomous SHELL execution for that

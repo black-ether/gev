@@ -1340,8 +1340,8 @@ model = "google/gemma-4-31b-it:free"
 # with effective SHELL only; gev -c defaults to off. A leading --log
 # requests recording for one CLI invocation. A nonblank GEV_AI_LOG_DIR
 # overrides log_dir. With neither set, a requested recording uses
-# ~/.gev/sessions. Set log_dir = "" to disable recording if there is no
-# environment override. The editor requires a configured destination.
+# ~/.gev/sessions. Empty GEV_AI_LOG_DIR or log_dir values count as unset
+# and fall through. The editor requires a configured destination.
 # API keys are scrubbed.
 # log_dir = ""
 "##;
