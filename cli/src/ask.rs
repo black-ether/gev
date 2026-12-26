@@ -225,6 +225,15 @@ pub(super) fn run_turn(
     let sink = (setting != Setting::Off).then(Diagnostics::stderr).flatten();
     let mut driver = session_driver::Driver::new_embedded(cfg.clone(), store, system_prompt, kind, setting);
     let mut output = session_driver::Output::default();
+    let display = std::rc::Rc::new(std::cell::RefCell::new(
+        crate::embedded::live::PlainDisplay::new(
+            &cfg.provider_name,
+            &cfg.model,
+            cfg.context_window,
+        ),
+    ));
+    let emit_display = display.clone();
+    let capture_display = display;
     let driven = catch_unwind(AssertUnwindSafe(|| {
         driver.drive_embedded(
             &turn.question,
@@ -233,11 +242,19 @@ pub(super) fn run_turn(
             sink.as_ref(),
             || false,
             |event| {
+                if let session_driver::Event::Engine(outcome) = &event {
+                    let lines = emit_display.borrow_mut().observe_outcome(outcome);
+                    for line in lines {
+                        eprintln!("{line}");
+                    }
+                }
                 output.apply(event);
                 true
             },
             |_| {},
-            |_, _| {},
+            |_, session| {
+                capture_display.borrow_mut().set_log_path_from_session(session);
+            },
         );
     }));
     let retired = catch_unwind(AssertUnwindSafe(|| driver.cancel()));

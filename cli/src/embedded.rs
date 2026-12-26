@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 #[path = "embedded/interrupt.rs"]
 mod interrupt;
 #[path = "embedded/live.rs"]
-mod live;
+pub(crate) mod live;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[path = "embedded/finish.rs"]
@@ -130,7 +130,7 @@ pub(crate) fn run_one_shot(
                     note_event(sink.as_ref(), &event)
                 },
                 |_| {},
-                |batch, session| captured.apply(batch, session, sink.as_ref(), None),
+                |batch, session| captured.apply(batch, session, sink.as_ref(), None, None),
             );
         }));
         let retired = catch_unwind(AssertUnwindSafe(|| driver.cancel()));
@@ -181,6 +181,7 @@ impl Captured {
         session: &Session,
         sink: Option<&diagnostics::Diagnostics>,
         live: Option<&live::Live>,
+        mut plain: Option<&mut live::PlainDisplay>,
     ) {
         for outcome in batch {
             self.answer.apply(outcome);
@@ -192,6 +193,22 @@ impl Captured {
         }
         if let Some(live) = live {
             live.apply_batch(batch, session);
+        } else if let Some(plain) = plain.as_deref_mut() {
+            plain.set_log_path_from_session(session);
+            let mut text = String::new();
+            for outcome in batch {
+                for line in plain.observe_outcome(outcome) {
+                    text.push_str(&line);
+                    text.push('\n');
+                }
+            }
+            if !text.is_empty() {
+                if let Some(sink) = sink {
+                    sink.submit(&text);
+                } else {
+                    eprint!("{text}");
+                }
+            }
         }
         if let Some(sink) = sink {
             sink.shell_batch(batch, session, live.is_some());
@@ -233,6 +250,7 @@ pub(crate) struct EmbeddedOwner {
     retiring: bool,
     diagnostics: Option<diagnostics::Diagnostics>,
     live: Option<live::Live>,
+    plain: live::PlainDisplay,
     report: bool,
 }
 
@@ -246,6 +264,11 @@ impl EmbeddedOwner {
         prompt: &str,
         logging: Setting,
     ) -> Result<Self, String> {
+        let plain = live::PlainDisplay::new(
+            &config.provider_name,
+            &config.model,
+            config.context_window,
+        );
         let driver = Driver::new_embedded(config, store, prompt, gev_ai::context::HostPromptKind::Cli, logging);
         // Unix registries are instance-local. A second factory invocation
         // would silently reopen admission after process shutdown.
@@ -266,6 +289,7 @@ impl EmbeddedOwner {
             retiring: false,
             diagnostics: None,
             live: None,
+            plain,
             report: false,
         })
     }
@@ -431,6 +455,7 @@ impl EmbeddedOwner {
         let sink = self.diagnostics.as_ref();
         let report = sink.filter(|_| self.report);
         let live = self.live.as_ref();
+        let mut plain = (self.report && live.is_none()).then_some(&mut self.plain);
         self.driver.drive_shell(
             question,
             message,
@@ -457,7 +482,7 @@ impl EmbeddedOwner {
                 delivered
             },
             observe,
-            |batch, session| captured.apply(batch, session, report, live),
+            |batch, session| captured.apply(batch, session, report, live, plain.as_deref_mut()),
         );
         if self.retiring {
             self.driver.cancel();

@@ -6,13 +6,16 @@
 
 use std::fs::File;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use gev_ai::client::Usage;
 use gev_ai::exec::ExecutionId;
-use gev_ai::session::{Outcome, Session};
+use gev_ai::session::{
+    FileChange, FileChangeClassification, Outcome, Session, TurnSummary, UsageSums,
+};
 
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
@@ -23,6 +26,310 @@ const YELLOW: &str = "\x1b[33m";
 const THINKING_WORDS: [&str; 3] = ["thinking", "cooking", "let me cook"];
 const TICK: Duration = Duration::from_millis(100);
 const FALLBACK_WIDTH: usize = 80;
+const SUMMARY_RULE: &str = "─ turn summary ─────────────────────────────";
+const SUMMARY_FILE_LIMIT: usize = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Style {
+    Ansi,
+    Plain,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TurnFiles {
+    created: u64,
+    modified: u64,
+    deleted: u64,
+    added: u64,
+    removed: u64,
+}
+
+impl TurnFiles {
+    fn accumulate(&mut self, files: &[FileChange]) {
+        for file in files {
+            match file.classification {
+                FileChangeClassification::Created => self.created = self.created.saturating_add(1),
+                FileChangeClassification::Modified => {
+                    self.modified = self.modified.saturating_add(1)
+                }
+                FileChangeClassification::Deleted => self.deleted = self.deleted.saturating_add(1),
+            }
+            self.added = self.added.saturating_add(file.added_lines);
+            self.removed = self.removed.saturating_add(file.removed_lines);
+        }
+    }
+
+    fn changed(&self) -> bool {
+        self.created + self.modified + self.deleted > 0
+    }
+
+    fn line(&self) -> Option<String> {
+        if !self.changed() {
+            return None;
+        }
+        let mut kinds = Vec::new();
+        if self.created > 0 {
+            kinds.push(format!("{} created", self.created));
+        }
+        if self.modified > 0 {
+            kinds.push(format!("{} modified", self.modified));
+        }
+        if self.deleted > 0 {
+            kinds.push(format!("{} deleted", self.deleted));
+        }
+        Some(format!(
+            "files {} · +{} −{}",
+            kinds.join(" · "),
+            self.added,
+            self.removed
+        ))
+    }
+}
+
+fn plural(count: u64, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
+}
+
+fn paint(style: Style, body: String) -> String {
+    match style {
+        Style::Ansi => format!("{GRAY}{body}{RESET}"),
+        Style::Plain => body,
+    }
+}
+
+fn file_row_body(file: &FileChange) -> String {
+    let kind = match file.classification {
+        FileChangeClassification::Created => "created",
+        FileChangeClassification::Modified => "modified",
+        FileChangeClassification::Deleted => "deleted",
+    };
+    let detail = if file.binary {
+        "binary".to_string()
+    } else {
+        match file.classification {
+            FileChangeClassification::Created => format!("+{}", file.added_lines),
+            FileChangeClassification::Modified => {
+                format!("+{} −{}", file.added_lines, file.removed_lines)
+            }
+            FileChangeClassification::Deleted => format!("−{}", file.removed_lines),
+        }
+    };
+    format!("  {kind} {} · {detail}", file.path)
+}
+
+fn file_rows(files: &[FileChange], style: Style) -> Vec<String> {
+    let shown = files.len().min(SUMMARY_FILE_LIMIT);
+    let mut lines: Vec<String> = files[..shown]
+        .iter()
+        .map(|file| paint(style, file_row_body(file)))
+        .collect();
+    if files.len() > SUMMARY_FILE_LIMIT {
+        let remaining = files.len() - SUMMARY_FILE_LIMIT;
+        lines.push(paint(
+            style,
+            format!(
+                "  … and {} more {}",
+                remaining,
+                if remaining == 1 { "file" } else { "files" }
+            ),
+        ));
+    }
+    lines
+}
+
+fn compact_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value >= MB {
+        let text = format!("{:.1}", value / MB);
+        format!("{} MB", text.strip_suffix(".0").unwrap_or(&text))
+    } else if value >= KB {
+        let text = format!("{:.1}", value / KB);
+        format!("{} KB", text.strip_suffix(".0").unwrap_or(&text))
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_cost(cost: f64) -> String {
+    if cost < 1.0 {
+        format!("${cost:.4}")
+    } else {
+        format!("${cost:.2}")
+    }
+}
+
+fn hit_percent(cache_read: u64, input: u64) -> u64 {
+    if input == 0 {
+        0
+    } else {
+        ((cache_read as f64 / input as f64) * 100.0).round() as u64
+    }
+}
+
+struct TurnDisplay {
+    provider: String,
+    model: String,
+    context_window: Option<u64>,
+    log_path: Option<PathBuf>,
+    files: TurnFiles,
+}
+
+impl TurnDisplay {
+    fn new(provider: &str, model: &str, context_window: Option<u64>) -> Self {
+        Self {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            context_window,
+            log_path: None,
+            files: TurnFiles::default(),
+        }
+    }
+
+    fn reset(&mut self, provider: &str, model: &str, context_window: Option<u64>) {
+        self.provider.clear();
+        self.provider.push_str(provider);
+        self.model.clear();
+        self.model.push_str(model);
+        self.context_window = context_window;
+        self.log_path = None;
+        self.files = TurnFiles::default();
+    }
+
+    fn set_context_window(&mut self, context_window: Option<u64>) {
+        self.context_window = context_window;
+    }
+
+    fn set_log_path(&mut self, path: Option<PathBuf>) {
+        self.log_path = path;
+    }
+
+    fn set_log_path_from_session(&mut self, session: &Session) {
+        self.log_path = session
+            .logger()
+            .map(|log| log.session_dir().join("events.jsonl"));
+    }
+
+    fn file_rows(&mut self, files: &[FileChange], style: Style) -> Vec<String> {
+        self.files.accumulate(files);
+        file_rows(files, style)
+    }
+
+    fn summary_lines(&self, summary: &TurnSummary, style: Style) -> Vec<String> {
+        let mut lines = Vec::new();
+        lines.push(paint(style, SUMMARY_RULE.to_string()));
+
+        let mut header = vec![
+            format!("{} | {}", self.provider, self.model),
+            format!("{:.1}s", summary.duration_ms as f64 / 1000.0),
+            plural(summary.requests, "round", "rounds"),
+            plural(summary.tool_calls, "tool call", "tool calls"),
+        ];
+        if summary.tool_failures > 0 {
+            header.push(format!("{} failed", summary.tool_failures));
+        }
+        lines.push(paint(style, header.join(" · ")));
+
+        let usage: &UsageSums = &summary.usage;
+        let mut usage_parts = Vec::new();
+        if let Some(input) = usage.input {
+            usage_parts.push(format!("input {}", compact_tokens(input)));
+        }
+        let cache_present = usage.cache_read.is_some() || usage.cache_write.is_some();
+        if cache_present {
+            if let Some(input) = usage.input {
+                let read = usage.cache_read.unwrap_or(0);
+                let write = usage.cache_write.unwrap_or(0);
+                let fresh = input.saturating_sub(read.saturating_add(write));
+                usage_parts.push(format!("fresh {}", compact_tokens(fresh)));
+            }
+        }
+        if let Some(read) = usage.cache_read {
+            let segment = match usage.input {
+                Some(input) => format!(
+                    "cache read {} ({}% hit)",
+                    compact_tokens(read),
+                    hit_percent(read, input)
+                ),
+                None => format!("cache read {}", compact_tokens(read)),
+            };
+            usage_parts.push(segment);
+        }
+        if let Some(output) = usage.output {
+            let mut segment = format!("output {}", compact_tokens(output));
+            if let Some(reasoning) = usage.reasoning {
+                segment.push_str(&format!(" (reasoning {})", compact_tokens(reasoning)));
+            }
+            usage_parts.push(segment);
+        } else if let Some(reasoning) = usage.reasoning {
+            usage_parts.push(format!("reasoning {}", compact_tokens(reasoning)));
+        }
+        if let Some(cost) = usage.cost {
+            usage_parts.push(format_cost(cost));
+        }
+        if !usage_parts.is_empty() {
+            lines.push(paint(style, usage_parts.join(" · ")));
+        }
+
+        let mut context_parts = Vec::new();
+        if let Some(window) = self.context_window.filter(|&window| window > 0) {
+            let percentage = (summary.peak_prompt_tokens as f64 / window as f64) * 100.0;
+            context_parts.push(format!(
+                "context peak {} / {} ({:.1}%)",
+                compact_window(summary.peak_prompt_tokens),
+                compact_window(window),
+                percentage
+            ));
+        }
+        if summary.trim_count > 0 {
+            context_parts.push(format!(
+                "trimmed {} · {} dropped",
+                plural(summary.trim_count, "output", "outputs"),
+                compact_bytes(summary.trim_bytes)
+            ));
+        }
+        if !context_parts.is_empty() {
+            lines.push(paint(style, context_parts.join(" · ")));
+        }
+
+        if let Some(files) = self.files.line() {
+            lines.push(paint(style, files));
+        }
+        if let Some(path) = &self.log_path {
+            lines.push(paint(style, format!("log {}", path.display())));
+        }
+        lines
+    }
+}
+
+pub(crate) struct PlainDisplay {
+    display: TurnDisplay,
+}
+
+impl PlainDisplay {
+    pub(crate) fn new(provider: &str, model: &str, context_window: Option<u64>) -> Self {
+        Self {
+            display: TurnDisplay::new(provider, model, context_window),
+        }
+    }
+
+    pub(crate) fn set_log_path_from_session(&mut self, session: &Session) {
+        self.display.set_log_path_from_session(session);
+    }
+
+    pub(crate) fn observe_outcome(&mut self, outcome: &Outcome) -> Vec<String> {
+        match outcome {
+            Outcome::FileChanges { files, .. } => self.display.file_rows(files, Style::Plain),
+            Outcome::TurnSummary(summary) => self.display.summary_lines(summary, Style::Plain),
+            Outcome::TurnEnded => {
+                self.display.files = TurnFiles::default();
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Frame {
@@ -81,6 +388,7 @@ pub(crate) struct LiveRenderer {
     context_window: Option<u64>,
     pending_stats: Option<String>,
     finished: bool,
+    display: TurnDisplay,
 }
 
 impl LiveRenderer {
@@ -95,6 +403,23 @@ impl LiveRenderer {
             context_window: None,
             pending_stats: None,
             finished: false,
+            display: TurnDisplay::new("", "", None),
+        }
+    }
+
+    fn set_log_path(&mut self, path: Option<PathBuf>) {
+        self.display.set_log_path(path);
+    }
+
+    fn commit_executions(&mut self, now: Instant) {
+        if !self.executions.is_empty() {
+            let lines: Vec<String> = self
+                .executions
+                .iter()
+                .map(|execution| execution_line(execution, now))
+                .collect();
+            self.committed.extend(lines);
+            self.executions.clear();
         }
     }
 
@@ -115,6 +440,7 @@ impl LiveRenderer {
         now: Instant,
     ) {
         self.turn = turn;
+        self.display.reset(provider, model, context_window);
         self.begin_round(1, context_window, now);
         self.committed
             .push(format!("{GRAY}{provider} | {model}{RESET}"));
@@ -131,6 +457,7 @@ impl LiveRenderer {
         }
         self.round = round;
         self.context_window = context_window;
+        self.display.set_context_window(context_window);
         self.committed.push(format!(
             "{BOLD}TURN {} · ROUND {}{RESET}",
             self.turn, self.round
@@ -175,6 +502,16 @@ impl LiveRenderer {
                         duration_ms: result.duration_ms,
                     };
                 }
+            }
+            Outcome::FileChanges { files, .. } => {
+                self.commit_executions(now);
+                let rows = self.display.file_rows(files, Style::Ansi);
+                self.committed.extend(rows);
+            }
+            Outcome::TurnSummary(summary) => {
+                self.close_round(now);
+                let lines = self.display.summary_lines(summary, Style::Ansi);
+                self.committed.extend(lines);
             }
             Outcome::Notice(_) | Outcome::Disconnected => self.finish_thinking(),
             Outcome::TurnEnded => self.close_round(now),
@@ -239,15 +576,7 @@ impl LiveRenderer {
 
     fn close_round(&mut self, now: Instant) {
         self.finish_thinking();
-        if !self.executions.is_empty() {
-            let lines: Vec<String> = self
-                .executions
-                .iter()
-                .map(|execution| execution_line(execution, now))
-                .collect();
-            self.committed.extend(lines);
-            self.executions.clear();
-        }
+        self.commit_executions(now);
         if let Some(stats) = self.pending_stats.take() {
             self.committed.push(stats);
         }
@@ -734,6 +1063,9 @@ impl Live {
         if !shared.active {
             return;
         }
+        shared
+            .renderer
+            .set_log_path(session.logger().map(|log| log.session_dir().join("events.jsonl")));
         for outcome in batch {
             shared.renderer.apply_outcome(outcome, now);
         }
@@ -1146,5 +1478,295 @@ mod tests {
         let frame = renderer.frame(start, None);
         assert!(frame.committed.iter().all(|line| !line.contains('↓')));
         assert!(frame.committed.iter().all(|line| !line.contains('↑')));
+    }
+
+    fn file(
+        path: &str,
+        classification: FileChangeClassification,
+        added_lines: u64,
+        removed_lines: u64,
+        binary: bool,
+    ) -> FileChange {
+        FileChange {
+            path: path.to_string(),
+            classification,
+            added_lines,
+            removed_lines,
+            binary,
+        }
+    }
+
+    fn stats_summary() -> TurnSummary {
+        TurnSummary {
+            usage: UsageSums::from_value(&serde_json::json!({
+                "prompt_tokens": 159_000,
+                "completion_tokens": 2_900,
+                "prompt_tokens_details": {"cached_tokens": 128_000},
+                "completion_tokens_details": {"reasoning_tokens": 1_100},
+                "cost": 0.0123
+            })),
+            requests: 4,
+            tool_calls: 3,
+            tool_failures: 0,
+            peak_prompt_tokens: 96_000,
+            trim_count: 0,
+            trim_bytes: 0,
+            duration_ms: 52_300,
+        }
+    }
+
+    #[test]
+    fn file_rows_format_each_classification_binary_and_the_ten_row_collapse() {
+        let files = vec![
+            file("src/new.rs", FileChangeClassification::Created, 12, 0, false),
+            file("src/lib.rs", FileChangeClassification::Modified, 7, 3, false),
+            file("old.txt", FileChangeClassification::Deleted, 0, 5, false),
+            file("assets/logo.png", FileChangeClassification::Modified, 0, 0, true),
+        ];
+        assert_eq!(
+            file_rows(&files, Style::Plain),
+            vec![
+                "  created src/new.rs · +12",
+                "  modified src/lib.rs · +7 −3",
+                "  deleted old.txt · −5",
+                "  modified assets/logo.png · binary",
+            ]
+        );
+        assert_eq!(
+            file_rows(&files, Style::Ansi)[1],
+            format!("{GRAY}  modified src/lib.rs · +7 −3{RESET}")
+        );
+
+        let many: Vec<FileChange> = (0..12)
+            .map(|index| {
+                file(
+                    &format!("notes/{index}.txt"),
+                    FileChangeClassification::Created,
+                    1,
+                    0,
+                    false,
+                )
+            })
+            .collect();
+        let collapsed = file_rows(&many, Style::Plain);
+        assert_eq!(collapsed.len(), 11);
+        assert_eq!(collapsed[9], "  created notes/9.txt · +1");
+        assert_eq!(collapsed[10], "  … and 2 more files");
+        assert!(collapsed.iter().all(|line| !line.contains('\x1b')));
+    }
+
+    #[test]
+    fn summary_composes_every_optional_segment_and_compacts_duration_tokens_cost_and_bytes() {
+        let mut files = TurnFiles::default();
+        files.accumulate(&[file(
+            "src/lib.rs",
+            FileChangeClassification::Modified,
+            12,
+            3,
+            false,
+        )]);
+        let mut summary = stats_summary();
+        summary.tool_failures = 1;
+        summary.trim_count = 2;
+        summary.trim_bytes = 412 * 1024;
+        let display = TurnDisplay {
+            provider: "DeepSeek".into(),
+            model: "DeepSeek-V4.1-Flash-1214".into(),
+            context_window: Some(1_000_000),
+            log_path: Some(PathBuf::from(
+                r"C:\Users\ncode\.gev\sessions\2026-12-26_1531_gev-cli_a1b2c3\events.jsonl",
+            )),
+            files,
+        };
+        assert_eq!(
+            display.summary_lines(&summary, Style::Plain),
+            vec![
+                "─ turn summary ─────────────────────────────",
+                "DeepSeek | DeepSeek-V4.1-Flash-1214 · 52.3s · 4 rounds · 3 tool calls · 1 failed",
+                "input 159k · fresh 31k · cache read 128k (81% hit) · output 2.9k (reasoning 1.1k) · $0.0123",
+                "context peak 96k / 1.0M (9.6%) · trimmed 2 outputs · 412 KB dropped",
+                "files 1 modified · +12 −3",
+                r"log C:\Users\ncode\.gev\sessions\2026-12-26_1531_gev-cli_a1b2c3\events.jsonl",
+            ]
+        );
+    }
+
+    #[test]
+    fn summary_omits_optional_segments_when_their_data_is_absent() {
+        let summary = TurnSummary {
+            usage: UsageSums::from_value(&serde_json::json!({
+                "prompt_tokens": 8_000,
+                "completion_tokens": 400
+            })),
+            requests: 1,
+            tool_calls: 0,
+            tool_failures: 0,
+            peak_prompt_tokens: 8_000,
+            trim_count: 0,
+            trim_bytes: 0,
+            duration_ms: 1_250,
+        };
+        let display = TurnDisplay::new("Provider", "model", None);
+        let lines = display.summary_lines(&summary, Style::Plain);
+        assert_eq!(
+            lines,
+            vec![
+                "─ turn summary ─────────────────────────────",
+                "Provider | model · 1.2s · 1 round · 0 tool calls",
+                "input 8k · output 400",
+            ]
+        );
+        assert!(lines.iter().all(|line| !line.contains("fresh")));
+        assert!(lines.iter().all(|line| !line.contains("cache")));
+        assert!(lines.iter().all(|line| !line.contains("reasoning")));
+        assert!(lines.iter().all(|line| !line.contains('$')));
+        assert!(lines.iter().all(|line| !line.contains("context peak")));
+        assert!(lines.iter().all(|line| !line.contains("trimmed")));
+        assert!(lines.iter().all(|line| !line.contains("files ")));
+        assert!(lines.iter().all(|line| !line.starts_with("log ")));
+
+        // Context and trim are independent on the same metadata line.
+        let mut context_only = display;
+        context_only.context_window = Some(128_000);
+        let with_peak = context_only.summary_lines(&summary, Style::Plain);
+        assert!(with_peak.iter().any(|line| line == "context peak 8k / 128k (6.2%)"));
+        assert!(with_peak.iter().all(|line| !line.contains("trimmed")));
+
+        let mut trim_only = TurnDisplay::new("Provider", "model", None);
+        trim_only.files.accumulate(&[file(
+            "new.txt",
+            FileChangeClassification::Created,
+            4,
+            0,
+            false,
+        )]);
+        let mut trimmed = summary.clone();
+        trimmed.trim_count = 1;
+        trimmed.trim_bytes = 2048;
+        let lines = trim_only.summary_lines(&trimmed, Style::Plain);
+        assert!(lines
+            .iter()
+            .any(|line| line == "trimmed 1 output · 2 KB dropped"));
+        assert!(lines.iter().all(|line| !line.contains("context peak")));
+        assert!(lines.iter().any(|line| line == "files 1 created · +4 −0"));
+    }
+
+    #[test]
+    fn fresh_input_and_hit_rate_arithmetic_subtract_cache_read_and_write() {
+        assert_eq!(hit_percent(128_000, 159_000), 81);
+        let summary = TurnSummary {
+            usage: UsageSums::from_value(&serde_json::json!({
+                "input_tokens": 100_000,
+                "output_tokens": 2_000,
+                "cache_read_input_tokens": 60_000,
+                "cache_creation_input_tokens": 15_000,
+                "cost": 2.5
+            })),
+            requests: 2,
+            tool_calls: 1,
+            tool_failures: 0,
+            peak_prompt_tokens: 100_000,
+            trim_count: 0,
+            trim_bytes: 0,
+            duration_ms: 4_000,
+        };
+        let lines = TurnDisplay::new("Provider", "model", None)
+            .summary_lines(&summary, Style::Plain);
+        assert_eq!(
+            lines[2],
+            "input 100k · fresh 25k · cache read 60k (60% hit) · output 2k · $2.50"
+        );
+    }
+
+    #[test]
+    fn plain_rendering_is_identical_text_without_escape_codes() {
+        let mut display = PlainDisplay::new("Provider", "model", Some(128_000));
+        display.display.set_log_path(Some(PathBuf::from("session/events.jsonl")));
+        let rows = display.observe_outcome(&Outcome::FileChanges {
+            batch_id: 1,
+            turn_id: 1,
+            request_id: 1,
+            files: vec![file(
+                "src/new.rs",
+                FileChangeClassification::Created,
+                5,
+                0,
+                false,
+            )],
+        });
+        let mut summary = stats_summary();
+        summary.peak_prompt_tokens = 12_800;
+        summary.trim_count = 1;
+        summary.trim_bytes = 4096;
+        let plain = display.observe_outcome(&Outcome::TurnSummary(summary.clone()));
+        assert_eq!(rows, vec!["  created src/new.rs · +5"]);
+        assert!(rows.iter().chain(&plain).all(|line| !line.contains('\x1b')));
+        assert!(plain.iter().any(|line| line == "files 1 created · +5 −0"));
+        assert!(plain.iter().any(|line| line == "log session/events.jsonl"));
+
+        let styled = display.display.summary_lines(&summary, Style::Ansi);
+        let stripped: Vec<String> = styled
+            .iter()
+            .map(|line| {
+                line.strip_prefix(GRAY)
+                    .and_then(|line| line.strip_suffix(RESET))
+                    .expect("gray summary line")
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(stripped, plain);
+    }
+
+    #[test]
+    fn live_renderer_places_file_rows_under_settled_commands_and_summary_after_answer() {
+        let mut renderer = LiveRenderer::new();
+        let start = Instant::now();
+        renderer.start_ask(1, "DeepSeek", "DeepSeek-V4.1-Flash-1214", Some(1_000_000), start);
+        renderer.apply_outcome(&started(1, "cargo test --lib"), start);
+        renderer.apply_outcome(&completed(1, "exited", Some(0), 1200), start);
+        renderer.apply_outcome(
+            &Outcome::FileChanges {
+                batch_id: 1,
+                turn_id: 1,
+                request_id: 1,
+                files: vec![file(
+                    "src/new.rs",
+                    FileChangeClassification::Created,
+                    5,
+                    0,
+                    false,
+                )],
+            },
+            start,
+        );
+        renderer.display.set_log_path(Some(PathBuf::from("session/events.jsonl")));
+        renderer.apply_outcome(
+            &Outcome::AnswerCompleted {
+                usage: None,
+                disposition: AnswerDisposition::Final,
+            },
+            start,
+        );
+        renderer.apply_outcome(&Outcome::TurnSummary(stats_summary()), start);
+        let frame = renderer.frame(start, None);
+        let command = frame
+            .committed
+            .iter()
+            .position(|line| line.contains("$ cargo test --lib"))
+            .expect("settled command line");
+        assert_eq!(
+            frame.committed[command + 1],
+            format!("{GRAY}  created src/new.rs · +5{RESET}")
+        );
+        let rule = frame
+            .committed
+            .iter()
+            .position(|line| line.contains("turn summary"))
+            .expect("summary block");
+        assert!(rule > command + 1);
+        assert!(frame.committed[rule + 2].contains("fresh 31k"));
+        assert!(frame.committed[rule + 3].contains("context peak"));
+        assert!(frame.committed[rule + 4].contains("files 1 created · +5 −0"));
+        assert!(frame.committed[rule + 5].contains("log session/events.jsonl"));
     }
 }
