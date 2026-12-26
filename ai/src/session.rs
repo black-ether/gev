@@ -306,6 +306,12 @@ pub enum Outcome {
     /// is already written). Informational: the host
     /// has nothing to apply.
     TurnEnded,
+    /// Provisional live output for one execution. Snapshots are complete
+    /// display snapshots (never concatenated) and are coalesced per poll.
+    ExecutionOutput {
+        execution_id: ExecutionId,
+        snapshot: OutputSnapshot,
+    },
     /// A malformed or refused request. No worker ran.
     ExecutionRefused {
         execution_id: ExecutionId,
@@ -2371,6 +2377,10 @@ impl Session {
             });
             if let Some(snapshot) = snapshot {
                 progress.sink.progress(&snapshot);
+                outcomes.push(Outcome::ExecutionOutput {
+                    execution_id: worker.handle.execution_id,
+                    snapshot,
+                });
             }
         }
         // SE2a.3 custody barrier refresh: if the registry now

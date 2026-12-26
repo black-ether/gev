@@ -317,6 +317,32 @@ impl Driver {
         self.drive_inner(question, first_message, target, None, sink, true, cancelled, emit, observe, capture);
     }
 
+    /// Daemon shell turns keep the connection's legacy research-logging
+    /// setting while using the shell-aware non-execution time budget.
+    pub(crate) fn drive_daemon_shell(
+        &mut self,
+        question: &str,
+        first_message: String,
+        target: &TargetInfo,
+        logging: &LogSetting,
+        cancelled: impl FnMut() -> bool,
+        emit: impl FnMut(Event) -> bool,
+        observe: impl FnMut(Boundary),
+    ) {
+        self.drive_inner(
+            question,
+            first_message,
+            target,
+            Some(logging),
+            None,
+            true,
+            cancelled,
+            emit,
+            observe,
+            |_, _| {},
+        );
+    }
+
     fn drive_inner(
         &mut self,
         question: &str,

@@ -240,11 +240,18 @@ impl Session {
         self.executor.as_ref().is_some_and(exec::executor_failed)
     }
 
-    pub fn live_dispatch(&self) -> Option<DispatchDescription> {
+    /// Every live or transferred execution's bounded description, in
+    /// admission order, for the host's live dispatch preview.
+    pub fn live_dispatches(&self) -> Vec<DispatchDescription> {
         self.exec_live
-            .first()
+            .iter()
             .map(|worker| worker.description.clone())
-            .or_else(|| self.transferred.first().map(|item| item.description.clone()))
+            .chain(self.transferred.iter().map(|item| item.description.clone()))
+            .collect()
+    }
+
+    pub fn live_dispatch(&self) -> Option<DispatchDescription> {
+        self.live_dispatches().into_iter().next()
     }
 
     pub fn request_ordinal(&self) -> u64 {

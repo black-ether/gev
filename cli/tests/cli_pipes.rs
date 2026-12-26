@@ -5304,3 +5304,582 @@ fn daemon_incompatible_endpoint_is_not_reported_stopped() {
     );
     let _ = server.join();
 }
+
+// ---- NT6 Part 3: daemon shell batch route ----
+
+#[cfg(windows)]
+mod raw_daemon_windows {
+    use std::ffi::c_void;
+    use std::io::{self, Read, Write};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ptr::{null, null_mut};
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{
+        LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_BUSY, HANDLE,
+        INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenLogonSid, TOKEN_GROUPS, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_READ_DATA, FILE_WRITE_DATA,
+        OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE,
+    };
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+    use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::IO::{
+        CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED,
+    };
+
+    fn take_handle(handle: HANDLE) -> io::Result<OwnedHandle> {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            Err(io::Error::last_os_error())
+        } else {
+            // SAFETY: the handle was newly opened by this helper.
+            Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+        }
+    }
+
+    struct Local(*mut c_void);
+
+    impl Drop for Local {
+        fn drop(&mut self) {
+            // SAFETY: LocalAlloc storage returned by the security conversion.
+            unsafe { LocalFree(self.0) };
+        }
+    }
+
+    fn logon_sid(process: HANDLE) -> io::Result<String> {
+        let mut token = null_mut();
+        // SAFETY: process is the current-process pseudo-handle and token is writable.
+        let token = unsafe {
+            if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            take_handle(token)?
+        };
+        let token = token.as_raw_handle();
+        let mut size = 0;
+        // SAFETY: first call sizes the buffer; second fills aligned storage.
+        unsafe { GetTokenInformation(token, TokenLogonSid, null_mut(), 0, &mut size) };
+        if (size as usize) < std::mem::size_of::<TOKEN_GROUPS>() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buffer = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
+        let mut wide = null_mut();
+        unsafe {
+            if GetTokenInformation(
+                token,
+                TokenLogonSid,
+                buffer.as_mut_ptr().cast(),
+                size,
+                &mut size,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let groups = &*buffer.as_ptr().cast::<TOKEN_GROUPS>();
+            if groups.GroupCount != 1
+                || ConvertSidToStringSidW(groups.Groups[0].Sid, &mut wide) == 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "cannot resolve process logon SID",
+                ));
+            }
+            let _guard = Local(wide.cast());
+            let len = (0..).take_while(|index| *wide.add(*index) != 0).count();
+            Ok(String::from_utf16_lossy(std::slice::from_raw_parts(wide, len)))
+        }
+    }
+
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain([0]).collect()
+    }
+
+    fn endpoint(key: &str) -> io::Result<Vec<u16>> {
+        // SAFETY: current-process pseudo-handle needs no cleanup.
+        let sid = logon_sid(unsafe { GetCurrentProcess() })?;
+        Ok(wide(&format!(r"\\.\pipe\gev-ai-{sid}-{key}")))
+    }
+
+    pub(super) struct Stream {
+        pipe: OwnedHandle,
+        read_ms: u32,
+        write_ms: u32,
+    }
+
+    impl Stream {
+        pub(super) fn set_read_timeout(&mut self, value: Option<Duration>) -> io::Result<()> {
+            self.read_ms = value.map_or(u32::MAX, |duration| {
+                duration.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32
+            });
+            Ok(())
+        }
+    }
+
+    pub(super) fn connect(key: &str) -> io::Result<Stream> {
+        let name = endpoint(key)?;
+        let open = || {
+            // SAFETY: name is terminated; flags match the daemon endpoint.
+            take_handle(unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                    0,
+                    null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                    null_mut(),
+                )
+            })
+        };
+        let pipe = match open() {
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                // SAFETY: name is terminated and retained.
+                if unsafe { WaitNamedPipeW(name.as_ptr(), 1000) } == 0 {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "AI daemon is busy"));
+                }
+                open()?
+            }
+            other => other?,
+        };
+        Ok(Stream { pipe, read_ms: u32::MAX, write_ms: u32::MAX })
+    }
+
+    fn overlapped(
+        handle: HANDLE,
+        timeout: u32,
+        start: impl FnOnce(*mut OVERLAPPED, *mut u32) -> i32,
+    ) -> io::Result<usize> {
+        // SAFETY: unnamed manual-reset event owned for the operation.
+        let event = take_handle(unsafe { CreateEventW(null(), 1, 0, null()) })?;
+        let mut operation = OVERLAPPED {
+            hEvent: event.as_raw_handle(),
+            ..OVERLAPPED::default()
+        };
+        let mut count = 0;
+        if start(&mut operation, &mut count) != 0 {
+            return Ok(count as usize);
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+            return Err(error);
+        }
+        // SAFETY: buffers and overlapped state stay live until completion/cancel.
+        unsafe {
+            if GetOverlappedResultEx(handle, &operation, &mut count, timeout, 0) != 0 {
+                return Ok(count as usize);
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(WAIT_TIMEOUT as i32) {
+                CancelIoEx(handle, &operation);
+                if GetOverlappedResult(handle, &operation, &mut count, 1) != 0 {
+                    return Ok(count as usize);
+                }
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Err(error)
+        }
+    }
+
+    impl Read for Stream {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let handle = self.pipe.as_raw_handle();
+            // SAFETY: overlapped wait completes before the borrowed buffer is released.
+            let result = overlapped(handle, self.read_ms, |operation, count| unsafe {
+                ReadFile(
+                    handle,
+                    buffer.as_mut_ptr(),
+                    buffer.len().min(u32::MAX as usize) as u32,
+                    count,
+                    operation,
+                )
+            });
+            match result {
+                Err(error) if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => Ok(0),
+                other => other,
+            }
+        }
+    }
+
+    impl Write for Stream {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            let handle = self.pipe.as_raw_handle();
+            // SAFETY: overlapped wait completes before the borrowed buffer is released.
+            overlapped(handle, self.write_ms, |operation, count| unsafe {
+                WriteFile(
+                    handle,
+                    buffer.as_ptr(),
+                    buffer.len().min(u32::MAX as usize) as u32,
+                    count,
+                    operation,
+                )
+            })
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(unix)]
+type RawDaemonStream = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+type RawDaemonStream = raw_daemon_windows::Stream;
+
+#[cfg(unix)]
+fn raw_daemon_connect(home: &TempHome) -> std::io::Result<RawDaemonStream> {
+    std::os::unix::net::UnixStream::connect(daemon_socket_path(home))
+}
+
+#[cfg(windows)]
+fn raw_daemon_connect(home: &TempHome) -> std::io::Result<RawDaemonStream> {
+    let root = home.ai().parent().unwrap().canonicalize().unwrap();
+    let key = gev_ai::ailog::sha256_hex(root.as_os_str().as_encoded_bytes())[..24].to_string();
+    raw_daemon_windows::connect(&key)
+}
+
+fn raw_write_frame(stream: &mut impl Write, value: &serde_json::Value) {
+    let bytes = serde_json::to_vec(value).unwrap();
+    stream.write_all(&(bytes.len() as u32).to_be_bytes()).unwrap();
+    stream.write_all(&bytes).unwrap();
+    stream.flush().unwrap();
+}
+
+fn raw_read_frame(stream: &mut impl Read) -> std::io::Result<serde_json::Value> {
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header)?;
+    let len = u32::from_be_bytes(header) as usize;
+    assert!(len > 0 && len <= 64 * 1024 * 1024);
+    let mut bytes = vec![0u8; len];
+    stream.read_exact(&mut bytes)?;
+    Ok(serde_json::from_slice(&bytes).unwrap())
+}
+
+#[cfg(unix)]
+fn raw_env_hex(value: &std::ffi::OsStr) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+#[cfg(windows)]
+fn raw_env_hex(value: &std::ffi::OsStr) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    let mut out = String::new();
+    for unit in value.encode_wide() {
+        for byte in unit.to_le_bytes() {
+            out.push_str(&format!("{byte:02x}"));
+        }
+    }
+    out
+}
+
+fn raw_client_environment(extra: &[(&str, &str)]) -> serde_json::Value {
+    let mut entries = Vec::new();
+    for (name, value) in std::env::vars_os() {
+        if extra.iter().any(|(key, _)| {
+            name.to_string_lossy().to_ascii_uppercase() == key.to_ascii_uppercase()
+        }) {
+            continue;
+        }
+        entries.push(serde_json::json!({
+            "name": raw_env_hex(&name),
+            "value": raw_env_hex(&value),
+        }));
+    }
+    for (name, value) in extra {
+        entries.push(serde_json::json!({
+            "name": raw_env_hex(std::ffi::OsStr::new(name)),
+            "value": raw_env_hex(std::ffi::OsStr::new(value)),
+        }));
+    }
+    serde_json::json!({ "entries": entries })
+}
+
+fn raw_daemon_request(
+    home: &TempHome,
+    detach: bool,
+    environment: serde_json::Value,
+    question: &str,
+) -> serde_json::Value {
+    let _ = home;
+    serde_json::json!({
+        "version": PROTOCOL_VERSION,
+        "selection": {"provider": null, "model": null, "profile": "shell"},
+        "system_prompt": "",
+        "question": question,
+        "ranges": [],
+        "breadcrumb": "",
+        "document": {"lines": []},
+        "assembly": null,
+        "logging": "Off",
+        "session": {"create": true, "id": null},
+        "detach": detach,
+        "environment": environment,
+    })
+}
+
+fn raw_shell_tool_batch(commands: &[String]) -> String {
+    let calls: Vec<_> = commands
+        .iter()
+        .enumerate()
+        .map(|(index, command)| {
+            serde_json::json!({
+                "index": index,
+                "id": format!("call_{index}"),
+                "type": "function",
+                "function": {
+                    "name": "shell",
+                    "arguments": serde_json::json!({"command": command}).to_string(),
+                },
+            })
+        })
+        .collect();
+    let event = serde_json::json!({"choices": [{
+        "delta": {"content": "", "tool_calls": calls},
+        "finish_reason": "tool_calls",
+    }]});
+    sse_response(&format!("data: {event}\n\ndata: [DONE]\n\n"))
+}
+
+fn raw_batch_commands(cancel: bool) -> Vec<String> {
+    // The commands are launched from a script whose environment came from the
+    // forwarded snapshot. On Windows the shell may be Git Bash or PowerShell 7;
+    // invoking pwsh explicitly keeps the command text valid under both.
+    #[cfg(unix)]
+    {
+        (0..2usize)
+            .map(|index| {
+                let other = 1 - index;
+                let tail = if cancel {
+                    format!(
+                        "sleep 2; touch \"$GEV_NT6_DIR/finished{index}\""
+                    )
+                } else {
+                    format!(
+                        "touch \"$GEV_NT6_DIR/gate{index}\"; sleep 2; if [ -f \"$GEV_NT6_DIR/gate{other}\" ]; then echo peer=yes; else echo peer=no; fi; touch \"$GEV_NT6_DIR/done{index}\""
+                    )
+                };
+                format!(
+                    "printf 'tag{index}-xxxxxxxxxx\\n%.0s' $(seq 1 450); printf 'scope=%s\\n' \"$GEV_NT6_SCOPE\"; {tail}"
+                )
+            })
+            .collect()
+    }
+    #[cfg(windows)]
+    {
+        (0..2usize)
+            .map(|index| {
+                let other = 1 - index;
+                let tail = if cancel {
+                    format!(
+                        "Start-Sleep -Seconds 2; New-Item -ItemType File -Force -Path (Join-Path $env:GEV_NT6_DIR \"finished{index}\") | Out-Null"
+                    )
+                } else {
+                    format!(
+                        "New-Item -ItemType File -Force -Path (Join-Path $env:GEV_NT6_DIR \"gate{index}\") | Out-Null; Start-Sleep -Seconds 2; if (Test-Path (Join-Path $env:GEV_NT6_DIR \"gate{other}\")) {{ Write-Output \"peer=yes\" }} else {{ Write-Output \"peer=no\" }}; New-Item -ItemType File -Force -Path (Join-Path $env:GEV_NT6_DIR \"done{index}\") | Out-Null"
+                    )
+                };
+                format!(
+                    "pwsh -NoProfile -Command 'Write-Output (\"tag{index}-\" + (\"x\" * 6000)); Write-Output (\"scope=\" + $env:GEV_NT6_SCOPE); {tail}'"
+                )
+            })
+            .collect()
+    }
+}
+
+fn raw_engine_outcomes(events: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    events
+        .iter()
+        .filter_map(|event| event.get("Engine").cloned())
+        .collect()
+}
+
+fn raw_event_turn_id(frame: &serde_json::Value) -> String {
+    frame["turn_id"].as_str().unwrap_or_default().to_string()
+}
+
+fn run_raw_daemon_batch(tag: &str, detach: bool, cancel: bool) {
+    let commands = raw_batch_commands(cancel);
+    let responses = if cancel {
+        vec![raw_shell_tool_batch(&commands)]
+    } else {
+        vec![raw_shell_tool_batch(&commands), sse_reply("batch done")]
+    };
+    let stub = start_response_stub(responses, |_, stream, response| {
+        stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
+    });
+    let home = daemon_fixture(tag, &stub, "auth = \"none\"");
+    write_profile(
+        &home,
+        "shell",
+        "provider = \"Fixture\"\n[capabilities]\nshell = true\n",
+    );
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let dir = home.root.join("batch-dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let scope_marker = format!("scope-{tag}");
+    let environment = raw_client_environment(&[
+        ("GEV_NT6_SCOPE", &scope_marker),
+        ("GEV_NT6_DIR", dir.to_str().unwrap()),
+    ]);
+    let mut stream = raw_daemon_connect(&home).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let admission = raw_read_frame(&mut stream).unwrap();
+    assert_eq!(
+        admission,
+        serde_json::json!({"Ready": {"version": PROTOCOL_VERSION}})
+    );
+    let started = std::time::Instant::now();
+    raw_write_frame(
+        &mut stream,
+        &raw_daemon_request(&home, detach, environment, "run two commands"),
+    );
+    let mut events = Vec::new();
+    let mut turn_id = String::new();
+    let mut seen_output_ids = std::collections::HashSet::new();
+    let mut cancel_issued = false;
+    loop {
+        let frame = raw_read_frame(&mut stream).unwrap();
+        if turn_id.is_empty() {
+            turn_id = raw_event_turn_id(&frame);
+        }
+        let event = frame["event"].clone();
+        if let Some(output) = event
+            .get("Engine")
+            .and_then(|engine| engine.get("ExecutionOutput"))
+        {
+            let id = output["execution_id"].as_u64().expect("execution id");
+            let text = output["snapshot"]["text"].as_str().unwrap_or_default();
+            if text.contains("tag0-") || text.contains("tag1-") {
+                seen_output_ids.insert(id);
+            }
+        }
+        let released = event == serde_json::json!("Released");
+        events.push(event);
+        if cancel && !cancel_issued && seen_output_ids.len() == 2 {
+            cancel_issued = true;
+            if detach {
+                let cancelled = home.run(&["--cancel-turn", &turn_id]);
+                assert_eq!(
+                    cancelled.status.code(),
+                    Some(0),
+                    "cancel-turn: {}",
+                    stderr(&cancelled)
+                );
+                assert!(
+                    stderr(&cancelled).contains("cancel requested"),
+                    "{}",
+                    stderr(&cancelled)
+                );
+            } else {
+                stream.write_all(&[0x03]).unwrap();
+                stream.flush().unwrap();
+            }
+        }
+        if released {
+            break;
+        }
+    }
+    let elapsed = started.elapsed();
+    let outcomes = raw_engine_outcomes(&events);
+    let output_ids: std::collections::HashSet<u64> = outcomes
+        .iter()
+        .filter_map(|outcome| {
+            let output = outcome.get("ExecutionOutput")?;
+            let id = output["execution_id"].as_u64()?;
+            let text = output["snapshot"]["text"].as_str().unwrap_or_default();
+            (text.contains("tag0-") || text.contains("tag1-")).then_some(id)
+        })
+        .collect();
+    assert_eq!(
+        output_ids.len(),
+        2,
+        "{tag}: both commands stream output events: {events:?}"
+    );
+    let all_output_text: String = outcomes
+        .iter()
+        .filter_map(|outcome| outcome.get("ExecutionOutput"))
+        .filter_map(|output| output["snapshot"]["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all_output_text.contains("tag0-"), "{tag}: command 0 output streamed");
+    assert!(all_output_text.contains("tag1-"), "{tag}: command 1 output streamed");
+    assert!(
+        events.iter().any(|event| event == &serde_json::json!("Cancelled")) == cancel,
+        "{tag}: cancellation outcome matches mode: {events:?}"
+    );
+    if cancel {
+        let finished_at = events
+            .iter()
+            .position(|event| event == &serde_json::json!("Finished"))
+            .expect("Finished present");
+        let released_at = events
+            .iter()
+            .position(|event| event == &serde_json::json!("Released"))
+            .expect("Released present");
+        assert!(finished_at < released_at, "{tag}: Finished before Released");
+        assert_eq!(stub.bodies().len(), 1, "{tag}: cancelled batch did not redispatch");
+        std::thread::sleep(Duration::from_millis(2600));
+        for index in 0..2 {
+            assert!(
+                !dir.join(format!("finished{index}")).exists(),
+                "{tag}: cancelled command {index} must not complete"
+            );
+        }
+        return;
+    }
+    let _ = elapsed;
+    let completed: std::collections::HashSet<u64> = outcomes
+        .iter()
+        .filter_map(|outcome| {
+            outcome
+                .get("ExecutionCompleted")
+                .and_then(|done| done["execution_id"].as_u64())
+        })
+        .collect();
+    assert_eq!(completed.len(), 2, "{tag}: each execution has a terminal event");
+    for index in 0..2 {
+        assert!(dir.join(format!("gate{index}")).exists(), "{tag}: both shells started");
+        assert!(dir.join(format!("done{index}")).exists(), "{tag}: both shells finished");
+    }
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2, "{tag}: one batch redispatch");
+    let follow_up = &bodies[1];
+    for index in 0..2 {
+        assert!(
+            follow_up.contains(&format!("tag{index}-")),
+            "{tag}: follow-up carries command {index} output"
+        );
+        assert!(
+            follow_up.contains(&format!("scope={scope_marker}")),
+            "{tag}: command {index} saw the forwarded environment snapshot"
+        );
+        assert!(
+            follow_up.matches("peer=yes").count() >= 2,
+            "{tag}: both concurrent commands observed their sibling"
+        );
+    }
+    drop(stream);
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn nt6_part3_daemon_batch_streams_per_command_output_attached_and_detached() {
+    run_raw_daemon_batch("nt6-p3-attached", false, false);
+    run_raw_daemon_batch("nt6-p3-detached", true, false);
+}
+
+#[test]
+fn nt6_part3_daemon_batch_cancels_whole_batch_attached_and_detached() {
+    run_raw_daemon_batch("nt6-p3-cancel-attached", false, true);
+    run_raw_daemon_batch("nt6-p3-cancel-detached", true, true);
+}

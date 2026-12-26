@@ -713,6 +713,11 @@ impl Model {
         if self.ai.streaming() {
             return "asking…".to_string();
         }
+        let running = self.ai.session.live_dispatches();
+        if !running.is_empty() {
+            let commands: Vec<&str> = running.iter().map(|d| d.command.text.as_str()).collect();
+            return format!("running · {}", commands.join(" · "));
+        }
         // A8i: a pending proposal owns the line —
         // the next Enter does not send, it lands
         // the draft, and the line says so before

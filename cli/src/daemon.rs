@@ -2969,7 +2969,7 @@ fn serve_detached(
                 );
             }
             let mut timed_out = false;
-            driver.drive(
+            driver.drive_daemon_shell(
                 &request.question,
                 initial_message,
                 &target,
@@ -2982,6 +2982,7 @@ fn serve_detached(
                     }
                     true
                 },
+                |_| {},
             );
             if timed_out {
                 driver.cancel();
@@ -3366,7 +3367,7 @@ fn serve_client(
         }
         if send_error.is_none() {
             drove = true;
-            driver.drive(
+            driver.drive_daemon_shell(
                 &request.question,
                 initial_message,
                 &target,
@@ -3377,6 +3378,7 @@ fn serve_client(
                     send_error = events.write(&mut stream, event).err();
                     send_error.is_none()
                 },
+                |_| {},
             );
             if timed_out {
                 driver.cancel();

@@ -278,6 +278,7 @@ fn tags(outcomes: &[Outcome]) -> Vec<String> {
             Outcome::TurnEnded => "turn-ended".to_string(),
             Outcome::ExecutionRefused { .. } => "execution-refused".to_string(),
             Outcome::ExecutionCompleted { .. } => "execution-completed".to_string(),
+            Outcome::ExecutionOutput { .. } => "execution-output".to_string(),
             Outcome::NativeToolSettled { .. } => "tool-settled".to_string(),
         })
         .collect()
