@@ -500,18 +500,6 @@ impl Drop for AdvanceStart<'_> {
     }
 }
 
-struct CompletionFinalizer {
-    order: Arc<AtomicU64>,
-    counter: Arc<AtomicU64>,
-}
-
-impl Drop for CompletionFinalizer {
-    fn drop(&mut self) {
-        let next = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
-        self.order.store(next, Ordering::SeqCst);
-    }
-}
-
 /// A live handle transferred to the custody joiner on reset/cancel/drop.
 struct TransferredExecution {
     watch: CustodyWatch,
@@ -1848,10 +1836,6 @@ impl Session {
         let entry_gate = self.entry_gate.take();
         let worker_completion_order = completion_order.clone();
         let run = move || {
-            let _completion = CompletionFinalizer {
-                order: worker_completion_order,
-                counter: completion_counter,
-            };
             #[cfg(test)]
             if let Some(gate) = entry_gate {
                 gate.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1911,6 +1895,12 @@ impl Session {
                     }
                 }
             };
+            // Stamp at the point the executor hands back its result,
+            // before any post-completion bookkeeping or test return gate,
+            // so execution_end ordering follows completion, not worker
+            // teardown timing.
+            let next = completion_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            worker_completion_order.store(next, Ordering::SeqCst);
             // Session owns execution identity and timeout-clamp
             // metadata: never trust arbitrary executor-returned values.
             result.execution_id = execution_id;
@@ -2193,16 +2183,24 @@ impl Session {
     /// in completion order, non-blocking.
     fn poll_execution_result(&mut self, outcomes: &mut Vec<Outcome>) {
         loop {
-            let Some(index) = self
+            let Some((index, finished)) = self
                 .exec_live
                 .iter()
                 .enumerate()
-                .filter(|(_, w)| w.handle.worker.is_finished())
+                .filter(|(_, w)| {
+                    w.completion_order.load(Ordering::SeqCst) != 0
+                        || w.handle.worker.is_finished()
+                })
                 .min_by_key(|(index, w)| (w.completion_order.load(Ordering::SeqCst), *index))
-                .map(|(index, _)| index)
+                .map(|(index, w)| (index, w.handle.worker.is_finished()))
             else {
                 break;
             };
+            if !finished {
+                // Wait for the earliest completed execution to finish
+                // worker teardown before recording any later completion.
+                break;
+            }
             let worker = self.exec_live.remove(index);
             self.finish_live_worker(worker, outcomes);
         }
