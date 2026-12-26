@@ -1,6 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 
+use super::file_tracking::Snapshot;
 use super::*;
 use crate::client::{
     build_native_request_body, CallArgumentError, CompletedResponse, NativeCall,
@@ -84,14 +85,22 @@ enum SlotState {
     Done,
 }
 
+enum BatchFileTracking {
+    Pending,
+    Active(Snapshot),
+    Off,
+}
+
 pub(super) struct PendingBatch {
     origin: RequestOrigin,
+    batch_id: u64,
     assistant: Message,
     slots: Vec<Slot>,
     states: Vec<SlotState>,
     results: Vec<Option<ToolResult>>,
     queue: VecDeque<usize>,
     prepared: bool,
+    file_tracking: BatchFileTracking,
 }
 
 impl PendingBatch {
@@ -494,8 +503,11 @@ impl Session {
             })
             .collect();
         let slot_count = slots.len();
+        self.native_batch_seq = self.native_batch_seq.saturating_add(1);
+        let batch_id = self.native_batch_seq;
         self.pending_batch = Some(PendingBatch {
             origin,
+            batch_id,
             assistant: Message::assistant(
                 Some(response.text),
                 response.reasoning_replay,
@@ -506,6 +518,7 @@ impl Session {
             results: (0..slot_count).map(|_| None).collect(),
             queue: VecDeque::new(),
             prepared: false,
+            file_tracking: BatchFileTracking::Pending,
         });
         outcomes.push(Outcome::AnswerCompleted {
             usage: response.usage,
@@ -599,17 +612,40 @@ impl Session {
                         }
                     };
                     let invocation = self.pending_batch.as_ref().unwrap().slots[index].invocation;
+                    let captured = if self.pending_batch.as_ref().is_some_and(|batch| {
+                        matches!(batch.file_tracking, BatchFileTracking::Pending)
+                    }) {
+                        let snapshot = Snapshot::capture(&self.worktree_dir());
+                        if let Some(batch) = self.pending_batch.as_mut() {
+                            batch.file_tracking = match snapshot.clone() {
+                                Some(snapshot) => BatchFileTracking::Active(snapshot),
+                                None => BatchFileTracking::Off,
+                            };
+                        }
+                        snapshot.is_some()
+                    } else {
+                        false
+                    };
                     match self.start_execution(request, executor, Some(invocation)) {
                         Ok(description) => outcomes.push(Outcome::ExecutionStarted {
                             execution_id: description.execution_id,
                             command: description.command.text,
                         }),
-                        Err(reason) => self.refuse_slot(
-                            index,
-                            ToolResultError::Admission,
-                            reason.to_string(),
-                            outcomes,
-                        ),
+                        Err(reason) => {
+                            if captured {
+                                if let Some(batch) = self.pending_batch.as_mut() {
+                                    if matches!(batch.file_tracking, BatchFileTracking::Active(_)) {
+                                        batch.file_tracking = BatchFileTracking::Pending;
+                                    }
+                                }
+                            }
+                            self.refuse_slot(
+                                index,
+                                ToolResultError::Admission,
+                                reason.to_string(),
+                                outcomes,
+                            );
+                        }
                     }
                 }
                 crate::exec::AdmissionStatus::CapacityFull => {
@@ -936,6 +972,8 @@ impl Session {
 
     fn commit_native_batch(&mut self, outcomes: &mut Vec<Outcome>) -> PollEnd {
         let batch = self.pending_batch.take().expect("drained batch");
+        let batch_id = batch.batch_id;
+        let file_tracking = batch.file_tracking;
         let results: Vec<ToolResult> = batch
             .results
             .into_iter()
@@ -960,6 +998,7 @@ impl Session {
         // canonical history/session record.
         self.record_batch(&batch.origin, batch.slots.len(), "committed");
         self.history.extend([batch.assistant, results]);
+        self.emit_file_changes(&batch.origin, batch_id, file_tracking, outcomes);
         let cfg = self.turn_config.as_ref().expect("committed turn");
         let outbound = match self.build_outbound(cfg, true, []) {
             Ok(outbound) => outbound,
@@ -995,6 +1034,40 @@ impl Session {
             }
             Err(refusal) => self.native_error(&mid_turn_refusal_text(refusal), outcomes),
         }
+    }
+
+    fn emit_file_changes(
+        &self,
+        origin: &RequestOrigin,
+        batch_id: u64,
+        tracking: BatchFileTracking,
+        outcomes: &mut Vec<Outcome>,
+    ) {
+        let BatchFileTracking::Active(before) = tracking else {
+            return;
+        };
+        let Some(after) = Snapshot::capture(&self.worktree_dir()) else {
+            return;
+        };
+        let files = after.changes_since(&before);
+        if files.is_empty() {
+            return;
+        }
+        if let Some(log) = &self.log {
+            let payload = serde_json::json!({
+                "batch_id": batch_id,
+                "turn_id": origin.turn,
+                "request_id": origin.request,
+                "files": &files,
+            });
+            log.native_activity(origin.turn, "file_changes", &payload);
+        }
+        outcomes.push(Outcome::FileChanges {
+            batch_id,
+            turn_id: origin.turn,
+            request_id: origin.request,
+            files,
+        });
     }
 
     fn record_batch(&self, origin: &RequestOrigin, slots: usize, status: &str) {

@@ -443,6 +443,7 @@ impl Model {
             ai::Outcome::NativeToolSettled { .. }
             | ai::Outcome::ExecutionOutput { .. }
             | ai::Outcome::ExecutionStarted { .. }
+            | ai::Outcome::FileChanges { .. }
             | ai::Outcome::ExecutionRefused { .. }
             | ai::Outcome::ExecutionCompleted { .. } => {}
         }

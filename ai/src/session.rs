@@ -4,6 +4,8 @@
 
 mod native;
 use native::PendingBatch;
+mod file_tracking;
+pub use file_tracking::{FileChange, FileChangeClassification, FileChangeKind};
 mod observation;
 pub use observation::*;
 use std::ffi::OsString;
@@ -316,6 +318,13 @@ pub enum Outcome {
     ExecutionStarted {
         execution_id: ExecutionId,
         command: String,
+    },
+    /// Worktree file changes caused by one drained native shell batch.
+    FileChanges {
+        batch_id: u64,
+        turn_id: u64,
+        request_id: u64,
+        files: Vec<FileChange>,
     },
     /// A malformed or refused request. No worker ran.
     ExecutionRefused {
@@ -732,6 +741,8 @@ pub struct Session {
     shell_completion_counter: Arc<AtomicU64>,
     /// Per-session execution identity sequence (never reset).
     shell_exec_seq: u64,
+    /// Per-session native shell batch identity sequence.
+    native_batch_seq: u64,
     /// Per-turn provider request sequence, independent of logging.
     turn_request_seq: u64,
     invocation_seq: u64,
@@ -822,6 +833,7 @@ impl Session {
             shell_start_order: Arc::new(ShellStartOrder::new()),
             shell_completion_counter: Arc::new(AtomicU64::new(0)),
             shell_exec_seq: 0,
+            native_batch_seq: 0,
             turn_request_seq: 0,
             invocation_seq: 0,
         }

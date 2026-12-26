@@ -302,6 +302,8 @@ fn schema_key(s: &str) -> bool {
             | "turn_id" | "request_id" | "origin_turn" | "origin_request"
             | "ordinal" | "provider_index" | "provider_call_id" | "invocation_id"
             | "execution_id" | "status" | "slot_count" | "error_kind" | "raw_omitted"
+            | "batch_id" | "files" | "classification" | "added_lines"
+            | "removed_lines" | "binary"
             | "artifact_status" | "artifact" | "path" | "persisted_bytes"
             | "persisted_lines" | "available_start_line" | "available_end_line"
             | "last_line_partial" | "omitted_start_line" | "omitted_end_line"

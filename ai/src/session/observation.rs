@@ -258,6 +258,13 @@ impl Session {
         self.turn_request_seq
     }
 
+    pub(super) fn worktree_dir(&self) -> PathBuf {
+        self.exec_scope
+            .as_ref()
+            .map(|scope| scope.base_cwd.clone())
+            .unwrap_or_else(|| self.start_cwd.clone())
+    }
+
     pub(super) fn request_origin(&self) -> RequestOrigin {
         RequestOrigin {
             session_id: self.id.clone(),
