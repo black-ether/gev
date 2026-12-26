@@ -77,6 +77,7 @@ pub(crate) struct LiveRenderer {
     thinking: Option<Thinking>,
     executions: Vec<Execution>,
     previous_usage: Option<TokenCounts>,
+    context_window: Option<u64>,
     pending_stats: Option<String>,
     finished: bool,
 }
@@ -90,6 +91,7 @@ impl LiveRenderer {
             thinking: None,
             executions: Vec::new(),
             previous_usage: None,
+            context_window: None,
             pending_stats: None,
             finished: false,
         }
@@ -108,19 +110,26 @@ impl LiveRenderer {
         turn: u64,
         provider: &str,
         model: &str,
+        context_window: Option<u64>,
         now: Instant,
     ) {
         self.turn = turn;
-        self.begin_round(1, now);
+        self.begin_round(1, context_window, now);
         self.committed
             .push(format!("{GRAY}gev: asking {provider} ({model})…{RESET}"));
     }
 
-    pub(crate) fn begin_round(&mut self, round: u64, now: Instant) {
+    pub(crate) fn begin_round(
+        &mut self,
+        round: u64,
+        context_window: Option<u64>,
+        now: Instant,
+    ) {
         if self.round > 0 {
             self.close_round(now);
         }
         self.round = round;
+        self.context_window = context_window;
         self.committed.push(format!(
             "{BOLD}TURN {} · ROUND {}{RESET}",
             self.turn, self.round
@@ -215,7 +224,12 @@ impl LiveRenderer {
     fn record_usage(&mut self, usage: Option<&Usage>) {
         let current = usage.and_then(TokenCounts::from_usage);
         self.pending_stats = current.and_then(|current| {
-            let line = stats_line(self.round, self.previous_usage, current);
+            let line = stats_line(
+                self.round,
+                self.previous_usage,
+                current,
+                self.context_window,
+            );
             self.previous_usage = Some(current);
             line
         });
@@ -288,6 +302,22 @@ fn percent_change(round: u64, previous: Option<u64>, current: Option<u64>) -> Op
     )
 }
 
+fn compact_window(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        let value = tokens as f64 / 1_000.0;
+        let text = format!("{value:.1}");
+        format!("{}k", text.strip_suffix(".0").unwrap_or(&text))
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn percentage_color(percentage: f64) -> &'static str {
+    if percentage >= 10.0 { YELLOW } else { GREEN }
+}
+
 fn stats_part(
     arrow: &str,
     current: Option<u64>,
@@ -298,17 +328,31 @@ fn stats_part(
     let bump = percent_change(round, previous, current);
     match bump {
         Some(value) => {
-            let color = if value >= 10 { YELLOW } else { GREEN };
+            let color = percentage_color(value as f64);
             format!("[{arrow}{tokens}|{color}{value}%{GRAY}]")
         }
         None => format!("[{arrow}{tokens}]"),
     }
 }
 
+fn context_part(prompt: u64, window: u64) -> Option<String> {
+    if window == 0 {
+        return None;
+    }
+    let percentage = (prompt as f64 / window as f64) * 100.0;
+    let shown = (percentage * 10.0).round() / 10.0;
+    let color = percentage_color(shown);
+    Some(format!(
+        " · [{color}{shown:.1}%{GRAY}/{}]",
+        compact_window(window)
+    ))
+}
+
 fn stats_line(
     round: u64,
     previous: Option<TokenCounts>,
     current: TokenCounts,
+    context_window: Option<u64>,
 ) -> Option<String> {
     if !current.present() {
         return None;
@@ -316,21 +360,29 @@ fn stats_line(
     let (previous_prompt, previous_completion) = previous
         .map(|counts| (counts.prompt, counts.completion))
         .unwrap_or((None, None));
-    if round <= 1 {
-        return Some(format!(
-            "{GRAY}[↓{}]·[↑{}]{RESET}",
+    let mut line = if round <= 1 {
+        format!(
+            "{GRAY}[↓{}]·[↑{}]",
             current.prompt.map(compact_tokens).unwrap_or_else(|| "?".to_string()),
             current
                 .completion
                 .map(compact_tokens)
                 .unwrap_or_else(|| "?".to_string())
-        ));
+        )
+    } else {
+        format!(
+            "{GRAY}{}·{}",
+            stats_part("↓", current.prompt, previous_prompt, round),
+            stats_part("↑", current.completion, previous_completion, round)
+        )
+    };
+    if let (Some(prompt), Some(window)) = (current.prompt, context_window) {
+        if let Some(part) = context_part(prompt, window) {
+            line.push_str(&part);
+        }
     }
-    Some(format!(
-        "{GRAY}{}·{}{RESET}",
-        stats_part("↓", current.prompt, previous_prompt, round),
-        stats_part("↑", current.completion, previous_completion, round)
-    ))
+    line.push_str(RESET);
+    Some(line)
 }
 
 // ---- Thin terminal writer ------------------------------------------------
@@ -519,10 +571,18 @@ impl Live {
         self.shared.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    pub(crate) fn ask_started(&self, turn: u64, provider: &str, model: &str) {
+    pub(crate) fn ask_started(
+        &self,
+        turn: u64,
+        provider: &str,
+        model: &str,
+        context_window: Option<u64>,
+    ) {
         let now = Instant::now();
         let mut shared = self.lock();
-        shared.renderer.start_ask(turn, provider, model, now);
+        shared
+            .renderer
+            .start_ask(turn, provider, model, context_window, now);
         shared.redraw(now);
     }
 
@@ -538,7 +598,8 @@ impl Live {
         let ordinal = session.request_ordinal();
         while shared.renderer.turn() > 0 && ordinal > shared.renderer.round() {
             let next = shared.renderer.round() + 1;
-            shared.renderer.begin_round(next, now);
+            let context_window = session.config().and_then(|cfg| cfg.context_window);
+            shared.renderer.begin_round(next, context_window, now);
         }
         shared.redraw(now);
     }
@@ -630,7 +691,7 @@ mod tests {
     fn started_execution_produces_a_ticking_line() {
         let mut renderer = LiveRenderer::new();
         let start = Instant::now();
-        renderer.start_ask(1, "Provider", "model", start);
+        renderer.start_ask(1, "Provider", "model", None, start);
         renderer.apply_outcome(&started(7, "cargo test --lib"), start);
         let early = renderer.frame(start + Duration::from_millis(200));
         assert_eq!(
@@ -648,7 +709,7 @@ mod tests {
     fn parallel_batch_lines_flip_independently_as_completions_arrive_out_of_order() {
         let mut renderer = LiveRenderer::new();
         let start = Instant::now();
-        renderer.start_ask(1, "Provider", "model", start);
+        renderer.start_ask(1, "Provider", "model", None, start);
         renderer.apply_outcome(&started(1, "first command"), start);
         renderer.apply_outcome(&started(2, "second command"), start);
 
@@ -685,7 +746,7 @@ mod tests {
     fn settled_line_carries_outcome_measured_duration_not_local_clock() {
         let mut renderer = LiveRenderer::new();
         let start = Instant::now();
-        renderer.start_ask(1, "Provider", "model", start);
+        renderer.start_ask(1, "Provider", "model", None, start);
         renderer.apply_outcome(&started(1, "slow measured"), start);
         renderer.apply_outcome(
             &completed(1, "exited", Some(0), 4200),
@@ -702,7 +763,7 @@ mod tests {
     fn stats_line_compacts_tokens_and_round_one_has_no_percentage() {
         let mut renderer = LiveRenderer::new();
         let start = Instant::now();
-        renderer.start_ask(1, "Provider", "model", start);
+        renderer.start_ask(1, "Provider", "model", None, start);
         renderer.apply_outcome(&answered(Some(usage(17_000, 6_200))), start);
         renderer.apply_outcome(&Outcome::TurnEnded, start);
         let frame = renderer.frame(start);
@@ -727,7 +788,7 @@ mod tests {
             prompt: Some(11_000),
             completion: Some(5_450),
         };
-        let line = stats_line(2, Some(previous), current).expect("stats");
+        let line = stats_line(2, Some(previous), current, None).expect("stats");
         assert_eq!(
             line,
             format!(
@@ -737,9 +798,9 @@ mod tests {
 
         let mut renderer = LiveRenderer::new();
         let start = Instant::now();
-        renderer.start_ask(1, "Provider", "model", start);
+        renderer.start_ask(1, "Provider", "model", None, start);
         renderer.apply_outcome(&answered(Some(usage(10_000, 5_000))), start);
-        renderer.begin_round(2, start);
+        renderer.begin_round(2, None, start);
         renderer.apply_outcome(&answered(Some(usage(11_000, 5_450))), start);
         renderer.apply_outcome(&Outcome::TurnEnded, start);
         let frame = renderer.frame(start);
@@ -755,10 +816,102 @@ mod tests {
     }
 
     #[test]
+    fn stats_line_shows_context_usage_when_window_is_known() {
+        let mut renderer = LiveRenderer::new();
+        let start = Instant::now();
+        renderer.start_ask(1, "Provider", "model", Some(1_000_000), start);
+        renderer.apply_outcome(&answered(Some(usage(72_000, 6_200))), start);
+        renderer.apply_outcome(&Outcome::TurnEnded, start);
+        let frame = renderer.frame(start);
+        let stats = frame
+            .committed
+            .iter()
+            .find(|line| line.contains('↓'))
+            .expect("stats line");
+        assert_eq!(
+            stats,
+            &format!(
+                "{GRAY}[↓72k]·[↑6.2k] · [{GREEN}7.2%{GRAY}/1.0M]{RESET}"
+            )
+        );
+        assert_eq!(compact_window(1_000_000), "1.0M");
+        assert_eq!(compact_window(128_000), "128k");
+
+        let at_threshold = stats_line(
+            1,
+            None,
+            TokenCounts {
+                prompt: Some(12_800),
+                completion: Some(1),
+            },
+            Some(128_000),
+        )
+        .expect("threshold stats");
+        assert_eq!(
+            at_threshold,
+            format!(
+                "{GRAY}[↓12.8k]·[↑1] · [{YELLOW}10.0%{GRAY}/128k]{RESET}"
+            )
+        );
+    }
+
+    #[test]
+    fn stats_line_omits_context_when_window_is_unknown() {
+        let mut renderer = LiveRenderer::new();
+        let start = Instant::now();
+        renderer.start_ask(1, "Provider", "model", None, start);
+        renderer.apply_outcome(&answered(Some(usage(17_000, 6_200))), start);
+        renderer.apply_outcome(&Outcome::TurnEnded, start);
+        let frame = renderer.frame(start);
+        let stats = frame
+            .committed
+            .iter()
+            .find(|line| line.contains('↓'))
+            .expect("stats line");
+        assert_eq!(stats, &format!("{GRAY}[↓17k]·[↑6.2k]{RESET}"));
+        assert!(!stats.contains(" · ["));
+    }
+
+    #[test]
+    fn stats_line_uses_the_window_in_effect_for_each_round() {
+        let mut renderer = LiveRenderer::new();
+        let start = Instant::now();
+        renderer.start_ask(1, "Provider", "model-a", Some(128_000), start);
+        renderer.apply_outcome(&answered(Some(usage(9_216, 1_000))), start);
+        renderer.apply_outcome(&Outcome::TurnEnded, start);
+        renderer.begin_round(2, Some(64_000), start);
+        renderer.apply_outcome(&answered(Some(usage(9_216, 1_000))), start);
+        renderer.apply_outcome(&Outcome::TurnEnded, start);
+        let frame = renderer.frame(start);
+        let round_one = frame
+            .committed
+            .iter()
+            .find(|line| line.contains("[↓9.2k]"))
+            .expect("round-one stats");
+        assert_eq!(
+            round_one,
+            &format!(
+                "{GRAY}[↓9.2k]·[↑1k] · [{GREEN}7.2%{GRAY}/128k]{RESET}"
+            )
+        );
+        let round_two = frame
+            .committed
+            .iter()
+            .find(|line| line.contains("[↓9.2k|"))
+            .expect("round-two stats");
+        assert_eq!(
+            round_two,
+            &format!(
+                "{GRAY}[↓9.2k|{GREEN}0%{GRAY}]·[↑1k|{GREEN}0%{GRAY}] · [{YELLOW}14.4%{GRAY}/64k]{RESET}"
+            )
+        );
+    }
+
+    #[test]
     fn no_usage_round_prints_no_stats_line() {
         let mut renderer = LiveRenderer::new();
         let start = Instant::now();
-        renderer.start_ask(1, "Provider", "model", start);
+        renderer.start_ask(1, "Provider", "model", None, start);
         renderer.apply_outcome(&answered(None), start);
         renderer.apply_outcome(&Outcome::TurnEnded, start);
         let frame = renderer.frame(start);

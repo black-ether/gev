@@ -81,7 +81,12 @@ pub(crate) fn run_one_shot(
         ask.config.provider_name, ask.config.model
     );
     if let Some(live) = &live {
-        live.ask_started(1, &ask.config.provider_name, &ask.config.model);
+        live.ask_started(
+            1,
+            &ask.config.provider_name,
+            &ask.config.model,
+            ask.config.context_window,
+        );
     } else if let Some(sink) = &sink {
         sink.submit(&announce);
     } else {
