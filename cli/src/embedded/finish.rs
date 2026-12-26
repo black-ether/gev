@@ -131,13 +131,16 @@ impl EmbeddedOwner {
                 .iter()
                 .any(|r| r.dispatch_id == last.dispatch_id)
             {
-                if self.report {
+                if self.report && self.live.is_none() {
                     if let Some(sink) = &self.diagnostics {
                         sink.shell_result(&last);
                     }
                 }
                 self.turn.captured.commands.push(last);
             }
+        }
+        if let Some(live) = self.live.take() {
+            live.finish();
         }
         let retirement = clock.elapsed().saturating_sub(registry);
         let summary = health.warning();

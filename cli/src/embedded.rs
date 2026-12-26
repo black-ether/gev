@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 
 #[path = "embedded/interrupt.rs"]
 mod interrupt;
+#[path = "embedded/live.rs"]
+mod live;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[path = "embedded/finish.rs"]
@@ -69,11 +71,18 @@ pub(crate) fn run_one_shot(
     sink: Option<diagnostics::Diagnostics>,
     output: impl Write,
 ) -> i32 {
+    let live = live::Live::start();
+    let sink = match &live {
+        Some(live) => diagnostics::Diagnostics::start(live.writer()).ok(),
+        None => sink,
+    };
     let announce = format!(
         "gev: asking {} ({})…\n",
         ask.config.provider_name, ask.config.model
     );
-    if let Some(sink) = &sink {
+    if let Some(live) = &live {
+        live.ask_started(1, &ask.config.provider_name, &ask.config.model);
+    } else if let Some(sink) = &sink {
         sink.submit(&announce);
     } else {
         eprint!("{announce}");
@@ -85,9 +94,12 @@ pub(crate) fn run_one_shot(
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
-        match EmbeddedOwner::run_one(ask, scope, interrupt, sink) {
+        match EmbeddedOwner::run_one(ask, scope, interrupt, sink, live) {
             Ok(completion) => return completion.deliver(output, interrupt),
-            Err((sink, reason)) => {
+            Err((sink, live, reason)) => {
+                if let Some(live) = live {
+                    live.finish();
+                }
                 diagnostics::Diagnostics::finish_note(sink, reason);
                 return if interrupt.load(Ordering::SeqCst) { 130 } else { 1 };
             }
@@ -113,11 +125,14 @@ pub(crate) fn run_one_shot(
                     note_event(sink.as_ref(), &event)
                 },
                 |_| {},
-                |batch, session| captured.apply(batch, session, sink.as_ref()),
+                |batch, session| captured.apply(batch, session, sink.as_ref(), None),
             );
         }));
         let retired = catch_unwind(AssertUnwindSafe(|| driver.cancel()));
         turn.failed |= result.is_err() || retired.is_err();
+        if let Some(live) = live {
+            live.finish();
+        }
         driver.finish_recording(sink, None, diagnostics::FlushWindow(Instant::now()));
         deliver(turn.captured.answer.committed(), turn.failed, true, turn.interrupted, interrupt, output)
     }
@@ -155,7 +170,13 @@ struct Captured {
 }
 
 impl Captured {
-    fn apply(&mut self, batch: &[Outcome], session: &Session, sink: Option<&diagnostics::Diagnostics>) {
+    fn apply(
+        &mut self,
+        batch: &[Outcome],
+        session: &Session,
+        sink: Option<&diagnostics::Diagnostics>,
+        live: Option<&live::Live>,
+    ) {
         for outcome in batch {
             self.answer.apply(outcome);
             if let Outcome::ExecutionCompleted { execution_id, .. } = outcome {
@@ -164,8 +185,11 @@ impl Captured {
                 }
             }
         }
+        if let Some(live) = live {
+            live.apply_batch(batch, session);
+        }
         if let Some(sink) = sink {
-            sink.shell_batch(batch, session);
+            sink.shell_batch(batch, session, live.is_some());
         }
     }
 }
@@ -203,6 +227,7 @@ pub(crate) struct EmbeddedOwner {
     generation: u64,
     retiring: bool,
     diagnostics: Option<diagnostics::Diagnostics>,
+    live: Option<live::Live>,
     report: bool,
 }
 
@@ -235,6 +260,7 @@ impl EmbeddedOwner {
             generation: 0,
             retiring: false,
             diagnostics: None,
+            live: None,
             report: false,
         })
     }
@@ -244,12 +270,14 @@ impl EmbeddedOwner {
         scope: Option<ExecScope>,
         interrupt: &AtomicBool,
         sink: Option<diagnostics::Diagnostics>,
-    ) -> Result<Completion, (Option<diagnostics::Diagnostics>, String)> {
+        live: Option<live::Live>,
+    ) -> Result<Completion, (Option<diagnostics::Diagnostics>, Option<live::Live>, String)> {
         let mut owner = match Self::bind(ask.config, ask.store, ask.prompt, ask.logging) {
             Ok(owner) => owner,
             // The platform factories return fixed registry failure labels.
-            Err(reason) => return Err((sink, format!("gev: could not bind the embedded shell owner: {reason}\n"))),
+            Err(reason) => return Err((sink, live, format!("gev: could not bind the embedded shell owner: {reason}\n"))),
         };
+        owner.live = live;
         owner.report = true;
         Ok(owner.run_bound(interrupt, sink, |owner| {
             if let Some(scope) = &scope {
@@ -397,6 +425,7 @@ impl EmbeddedOwner {
         let Turn { captured, failed, interrupted } = &mut self.turn;
         let sink = self.diagnostics.as_ref();
         let report = sink.filter(|_| self.report);
+        let live = self.live.as_ref();
         self.driver.drive_shell(
             question,
             message,
@@ -423,7 +452,7 @@ impl EmbeddedOwner {
                 delivered
             },
             observe,
-            |batch, session| captured.apply(batch, session, report),
+            |batch, session| captured.apply(batch, session, report, live),
         );
         if self.retiring {
             self.driver.cancel();

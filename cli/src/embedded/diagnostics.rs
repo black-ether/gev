@@ -13,7 +13,7 @@ pub(crate) const MAX_BYTES: usize = 4096;
 const FLUSH: Duration = Duration::from_millis(100);
 const NOTES: usize = 8;
 
-fn duplicate() -> io::Result<File> {
+pub(crate) fn duplicate() -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::fd::AsFd;
@@ -39,7 +39,7 @@ impl Diagnostics {
         Self::start(duplicate().ok()?).ok()
     }
 
-    fn start(mut output: impl Write + Send + 'static) -> io::Result<Self> {
+    pub(crate) fn start(mut output: impl Write + Send + 'static) -> io::Result<Self> {
         let (normal, notes) = mpsc::sync_channel::<String>(NOTES);
         let (urgent, final_note) = mpsc::sync_channel::<String>(1);
         let (done, ack) = mpsc::channel();
@@ -91,14 +91,19 @@ impl Diagnostics {
         PanicHook(Some(previous))
     }
 
-    pub(crate) fn shell_batch(&self, batch: &[Outcome], session: &Session) {
+    pub(crate) fn shell_batch(
+        &self,
+        batch: &[Outcome],
+        session: &Session,
+        live: bool,
+    ) {
         for item in batch {
             match item {
                 Outcome::ExecutionRefused { execution_id, reason } => {
                     let reason = session.diagnostic_field(reason, 512);
                     self.submit(&format!("gev: shell execution {} refused: {}\n", execution_id.0, reason.text));
                 }
-                Outcome::ExecutionCompleted { execution_id, .. } => {
+                Outcome::ExecutionCompleted { execution_id, .. } if !live => {
                     if let Some(result) = session.retirement_summary_for(*execution_id) {
                         self.shell_result(&result);
                     }
