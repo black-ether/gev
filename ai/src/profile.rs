@@ -55,12 +55,13 @@ use std::path::{Path, PathBuf};
 
 use crate::aistate::AiSlice;
 use crate::client::{
-    config_for, AiConfig, AiProviders, Capabilities, ContextPolicy,
+    config_for, AiConfig, AiProviders, Capabilities, ContextManagement, ContextPolicy,
     DEFAULT_CHECKPOINT_ACTIVATION_PERCENT, DEFAULT_CHECKPOINT_INTERVAL_ROUNDS,
     DEFAULT_COLLAPSE_TARGET_PERCENT, DEFAULT_COLLAPSE_TRIGGER_PERCENT,
-    DEFAULT_MAX_INLINE_OUTPUT_BYTES, DEFAULT_MAX_INLINE_OUTPUT_LINES,
-    DEFAULT_MAX_PARALLEL_SHELL_CALLS, HARD_MAX_INLINE_OUTPUT_BYTES,
-    HARD_MAX_INLINE_OUTPUT_LINES, HARD_MAX_PARALLEL_SHELL_CALLS,
+    DEFAULT_CONTEXT_MANAGEMENT, DEFAULT_MAX_INLINE_OUTPUT_BYTES,
+    DEFAULT_MAX_INLINE_OUTPUT_LINES, DEFAULT_MAX_PARALLEL_SHELL_CALLS,
+    HARD_MAX_INLINE_OUTPUT_BYTES, HARD_MAX_INLINE_OUTPUT_LINES,
+    HARD_MAX_PARALLEL_SHELL_CALLS,
 };
 use crate::persist::{self, TransactOpts};
 
@@ -131,6 +132,8 @@ pub struct Profile {
     /// Collapse target percent; omitted means 40. Accepted range is
     /// 1..=99 and must be less than `collapse_trigger_percent`.
     pub collapse_target_percent: Option<u64>,
+    /// Context-management mode (`"checkpoint"` default, or `"off"`).
+    pub context_management: Option<ContextManagement>,
     /// The `[capabilities]` section, typed. The
     /// default (an omitted section or omitted `shell`)
     /// leaves shell disabled. The retired `need` key is
@@ -391,7 +394,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     let table = value
         .as_table()
         .ok_or_else(|| malformed("the file does not hold a TOML table".to_string()))?;
-    const KEYS: [&str; 12] = [
+    const KEYS: [&str; 13] = [
         "provider",
         "model",
         "system_prompt_extra",
@@ -403,12 +406,13 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         "checkpoint_interval_rounds",
         "collapse_trigger_percent",
         "collapse_target_percent",
+        "context_management",
         "capabilities",
     ];
     for key in table.keys() {
         if !KEYS.contains(&key.as_str()) {
             return Err(malformed(format!(
-                "unknown key '{key}' — a profile may only set provider, model, system_prompt_extra, context_policy, max_inline_output_bytes, max_inline_output_lines, max_parallel_shell_calls, checkpoint_activation_percent, checkpoint_interval_rounds, collapse_trigger_percent, collapse_target_percent and [capabilities] (credentials and endpoints belong to provider definitions, never to a profile)"
+                "unknown key '{key}' — a profile may only set provider, model, system_prompt_extra, context_policy, max_inline_output_bytes, max_inline_output_lines, max_parallel_shell_calls, checkpoint_activation_percent, checkpoint_interval_rounds, collapse_trigger_percent, collapse_target_percent, context_management and [capabilities] (credentials and endpoints belong to provider definitions, never to a profile)"
             )));
         }
     }
@@ -543,6 +547,17 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     let checkpoint_interval_rounds = positive_rounds("checkpoint_interval_rounds")?;
     let collapse_trigger_percent = percent_field("collapse_trigger_percent")?;
     let collapse_target_percent = percent_field("collapse_target_percent")?;
+    let context_management = match table.get("context_management") {
+        None => None,
+        Some(value) => {
+            let raw = value.as_str().ok_or_else(|| {
+                malformed(
+                    "'context_management' must be a string: \"checkpoint\" or \"off\"".to_string(),
+                )
+            })?;
+            Some(ContextManagement::parse(raw).map_err(|reason| malformed(reason))?)
+        }
+    };
     let effective_trigger =
         collapse_trigger_percent.unwrap_or(DEFAULT_COLLAPSE_TRIGGER_PERCENT);
     let effective_target =
@@ -565,6 +580,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         checkpoint_interval_rounds,
         collapse_trigger_percent,
         collapse_target_percent,
+        context_management,
         capabilities,
     })
 }
@@ -794,6 +810,17 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
                 .unwrap_or(DEFAULT_COLLAPSE_TARGET_PERCENT)
         ));
     }
+    if explicit || profile.context_management.is_some() {
+        text.push_str(&format!(
+            "context_management = {}\n",
+            basic(
+                profile
+                    .context_management
+                    .unwrap_or(DEFAULT_CONTEXT_MANAGEMENT)
+                    .as_str()
+            )
+        ));
+    }
     // The capabilities section (SE1): a capture writes `shell`
     // explicitly at its resolved value; a plain render writes it
     // only when it departs from the intrinsic default (false), so
@@ -831,6 +858,7 @@ pub fn profile_template(name: &str) -> String {
          # checkpoint_interval_rounds = 5\n\
          # collapse_trigger_percent = 50\n\
          # collapse_target_percent = 40\n\
+         # context_management = \"checkpoint\"\n\
          \n\
          # [capabilities]\n\
          # shell = false\n"
@@ -937,6 +965,9 @@ pub struct ProfileChanges {
     pub checkpoint_interval_rounds: Option<Option<u64>>,
     pub collapse_trigger_percent: Option<Option<u64>>,
     pub collapse_target_percent: Option<Option<u64>>,
+    /// `Some(Some(mode))` sets the context-management mode; `Some(None)`
+    /// clears it back to the intrinsic `"checkpoint"` default.
+    pub context_management: Option<Option<ContextManagement>>,
     /// The `[capabilities] shell` setting (SE1):
     /// `Some(Some(b))` sets it, `Some(None)` clears
     /// it (back to the intrinsic default, disabled).
@@ -1056,6 +1087,13 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
         if let Some(value) = change {
             set_scalar_span(&mut out, key, value.as_ref().map(|n| n.to_string()));
         }
+    }
+    if let Some(mode) = &changes.context_management {
+        set_scalar_span(
+            &mut out,
+            "context_management",
+            mode.as_ref().map(|mode| basic(mode.as_str())),
+        );
     }
     if let Some(shell) = &changes.shell {
         set_capability_span(&mut out, "shell", *shell);
@@ -2309,6 +2347,9 @@ fn apply_profile_limits(cfg: &mut AiConfig, profile: &Profile) {
     cfg.collapse_target_percent = profile
         .collapse_target_percent
         .unwrap_or(DEFAULT_COLLAPSE_TARGET_PERCENT);
+    cfg.context_management = profile
+        .context_management
+        .unwrap_or(DEFAULT_CONTEXT_MANAGEMENT);
 }
 
 /// Resolve the effective configuration under a
@@ -3851,6 +3892,85 @@ mod nt1_step4_profile_tests {
             assert!(err.contains(target), "{text}: {err}");
             assert!(err.contains(trigger), "{text}: {err}");
         }
+    }
+
+    #[test]
+    fn context_management_profile_setting_validates_resolves_renders_and_edits() {
+        let slice = AiSlice::default();
+        let providers = providers();
+        let builtin = resolve_profile_config(&providers, &slice, &Profile::builtin_default())
+            .unwrap();
+        assert_eq!(builtin.context_management, ContextManagement::Checkpoint);
+        let omitted = parse_profile("r", "provider = \"Alpha\"\n").unwrap();
+        assert_eq!(omitted.context_management, None);
+        let resolved = resolve_profile_config(&providers, &slice, &omitted).unwrap();
+        assert_eq!(resolved.context_management, ContextManagement::Checkpoint);
+
+        let text = "provider = \"Alpha\"\ncontext_management = \"off\"\n";
+        let profile = parse_profile("r", text).unwrap();
+        assert_eq!(profile.context_management, Some(ContextManagement::Off));
+        let cfg = resolve_profile_config(&providers, &slice, &profile).unwrap();
+        assert_eq!(cfg.context_management, ContextManagement::Off);
+        let switched =
+            apply_profile_overrides(&providers, &slice, &profile, &cfg, Some("Beta"), None)
+                .unwrap();
+        assert_eq!(switched.context_management, ContextManagement::Off);
+        let rendered = render_profile(&profile, None);
+        assert!(
+            rendered.contains("context_management = \"off\""),
+            "{rendered}"
+        );
+        assert_eq!(parse_profile("r", &rendered).unwrap(), profile);
+        let capture = render_capture(&Profile::builtin_default(), None);
+        assert!(
+            capture.contains("context_management = \"checkpoint\""),
+            "{capture}"
+        );
+        let template = profile_template("r");
+        assert!(
+            template.contains("# context_management = \"checkpoint\""),
+            "{template}"
+        );
+        assert!(parse_profile("r", &template).is_ok());
+
+        for invalid in [
+            "context_management = \"on\"\n",
+            "context_management = \"disabled\"\n",
+            "context_management = \"CHECKPOINT\"\n",
+            "context_management = \"checkpoint \"\n",
+            "context_management = \"\"\n",
+            "context_management = 7\n",
+            "context_management = true\n",
+        ] {
+            let err = parse_profile("x", invalid).unwrap_err().to_string();
+            assert!(err.contains("context_management"), "{invalid}: {err}");
+        }
+
+        let edited = edit_profile_text(
+            "provider = \"Alpha\" # keep\n",
+            &ProfileChanges {
+                context_management: Some(Some(ContextManagement::Off)),
+                ..ProfileChanges::default()
+            },
+        );
+        assert!(edited.contains("# keep"), "{edited}");
+        let parsed = parse_profile("r", &edited).unwrap();
+        assert_eq!(parsed.context_management, Some(ContextManagement::Off));
+        let cleared = edit_profile_text(
+            &edited,
+            &ProfileChanges {
+                context_management: Some(None),
+                ..ProfileChanges::default()
+            },
+        );
+        let parsed = parse_profile("r", &cleared).unwrap();
+        assert_eq!(parsed.context_management, None);
+        assert_eq!(
+            resolve_profile_config(&providers, &slice, &parsed)
+                .unwrap()
+                .context_management,
+            ContextManagement::Checkpoint
+        );
     }
 
 }

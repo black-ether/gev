@@ -18,6 +18,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use super::file_tracking::FileChange;
 use super::*;
+use crate::client::ContextManagement;
 
 /// Once activated, a segment closes every five provider rounds.
 pub const SEGMENT_ROUNDS: u64 = 5;
@@ -38,6 +39,7 @@ pub const COLLAPSE_TARGET_PERCENT: u64 = 40;
 /// above define only the defaults; behavior reads these resolved values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SegmentPolicy {
+    pub management: ContextManagement,
     pub activation_percent: u64,
     pub interval_rounds: u64,
     pub collapse_trigger_percent: u64,
@@ -47,6 +49,7 @@ pub(crate) struct SegmentPolicy {
 impl Default for SegmentPolicy {
     fn default() -> Self {
         Self {
+            management: ContextManagement::Checkpoint,
             activation_percent: EARLY_TRIGGER_PERCENT,
             interval_rounds: SEGMENT_ROUNDS,
             collapse_trigger_percent: COLLAPSE_TRIGGER_PERCENT,
@@ -58,11 +61,17 @@ impl Default for SegmentPolicy {
 impl SegmentPolicy {
     pub(crate) fn from_config(cfg: &AiConfig) -> Self {
         Self {
+            management: cfg.context_management,
             activation_percent: cfg.checkpoint_activation_percent,
             interval_rounds: cfg.checkpoint_interval_rounds.max(1),
             collapse_trigger_percent: cfg.collapse_trigger_percent,
             collapse_target_percent: cfg.collapse_target_percent,
         }
+    }
+
+    /// Whether context management runs for a turn under this policy.
+    pub(crate) fn enabled(&self) -> bool {
+        self.management.is_enabled()
     }
 }
 
@@ -192,9 +201,10 @@ impl Tracker {
 
     /// Whether the next request to be dispatched carries the note.
     pub(crate) fn next_request_armed(&self) -> bool {
-        self.arm.is_some()
-            || (self.segments_closed == 0 && self.activation_pending)
-            || self.cadence_round_armed(self.next_round)
+        self.policy.enabled()
+            && (self.arm.is_some()
+                || (self.segments_closed == 0 && self.activation_pending)
+                || self.cadence_round_armed(self.next_round))
     }
 
     /// Mark a request as actually dispatched. The returned round is its
@@ -202,6 +212,13 @@ impl Tracker {
     /// if the dispatch later fails, so the failed dispatch cannot consume
     /// the arm or a pending re-ask.
     pub(crate) fn begin_dispatch(&mut self) -> u64 {
+        if !self.policy.enabled() {
+            // Off turns are not context-management rounds: freeze cadence and
+            // leave every arm, re-ask and activation bit untouched so a later
+            // flip back on resumes the prior segment state exactly.
+            self.in_flight = None;
+            return self.next_round;
+        }
         let round = self.next_round;
         self.next_round = self.next_round.saturating_add(1);
         let armed = if let Some(phase) = self.arm {
@@ -231,6 +248,10 @@ impl Tracker {
         prompt_tokens: Option<u64>,
         context_window: Option<u64>,
     ) -> Option<SegmentClose> {
+        if !self.policy.enabled() {
+            self.in_flight = None;
+            return None;
+        }
         let Some(in_flight) = self.in_flight.take() else {
             return None;
         };
@@ -270,11 +291,13 @@ impl Tracker {
     }
 
     pub(crate) fn record_command(&mut self, command: String) {
-        self.commands.push(command);
+        if self.policy.enabled() {
+            self.commands.push(command);
+        }
     }
 
     pub(crate) fn record_file_changes(&mut self, files: Vec<FileChange>) {
-        if !files.is_empty() {
+        if self.policy.enabled() && !files.is_empty() {
             self.file_batches.push(files);
         }
     }
@@ -318,7 +341,9 @@ impl Tracker {
 
     /// Record the last provider-reported usage together with the projected
     /// byte size of the request that produced it. The ratio between the two
-    /// is the session's own token-per-byte estimate.
+    /// is the session's own token-per-byte estimate. Usage observation stays
+    /// live while the mode is off so flipping back on resumes with the
+    /// current pressure estimate without acting on it while off.
     pub(crate) fn observe_usage(&mut self, prompt_tokens: Option<u64>, request_bytes: Option<usize>) {
         if let (Some(prompt_tokens), Some(request_bytes)) = (prompt_tokens, request_bytes) {
             if request_bytes > 0 {
@@ -331,6 +356,9 @@ impl Tracker {
     }
 
     pub(crate) fn collapse_triggered(&self, window: Option<u64>) -> bool {
+        if !self.policy.enabled() {
+            return false;
+        }
         let Some(window) = window.filter(|&window| window > 0) else {
             return false;
         };
@@ -344,6 +372,9 @@ impl Tracker {
     /// Whether the current usage anchor, reduced by `removed_bytes` at the
     /// anchor's own ratio, lands at or below the collapse target.
     pub(crate) fn collapse_target_met(&self, window: Option<u64>, removed_bytes: usize) -> bool {
+        if !self.policy.enabled() {
+            return true;
+        }
         let Some(window) = window.filter(|&window| window > 0) else {
             return true;
         };

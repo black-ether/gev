@@ -4907,3 +4907,25 @@ fn segment_retention_ai_toml_parsing_is_strict_and_resolves_into_config() {
     }
     assert!(AI_TEMPLATE.contains("segment_retention = \"keep\""));
 }
+
+#[test]
+fn context_management_mode_parse_is_strict_and_names_context_management() {
+    assert_eq!(ContextManagement::default(), ContextManagement::Checkpoint);
+    assert_eq!(
+        ContextManagement::parse("checkpoint").unwrap(),
+        ContextManagement::Checkpoint
+    );
+    assert_eq!(ContextManagement::parse("off").unwrap(), ContextManagement::Off);
+    assert_eq!(ContextManagement::Checkpoint.as_str(), "checkpoint");
+    assert_eq!(ContextManagement::Off.as_str(), "off");
+    assert!(ContextManagement::Checkpoint.is_enabled());
+    assert!(!ContextManagement::Off.is_enabled());
+    for invalid in ["on", "disabled", "Checkpoint", "OFF", "", " checkpoint"] {
+        let err = ContextManagement::parse(invalid).unwrap_err();
+        assert!(err.contains("context_management"), "{invalid}: {err}");
+    }
+    assert_eq!(
+        AiConfig::default().context_management,
+        ContextManagement::Checkpoint
+    );
+}

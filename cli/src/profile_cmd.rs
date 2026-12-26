@@ -254,6 +254,13 @@ fn show_profile(
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "40 (profile default)".to_string())
         );
+        println!(
+            "  context_management: {}",
+            loaded
+                .context_management
+                .map(|mode| mode.as_str())
+                .unwrap_or("checkpoint (profile default)")
+        );
     }
     // The effective resolution, when a configuration
     // exists to resolve against.
@@ -420,6 +427,7 @@ fn capture_effective(
         checkpoint_interval_rounds: Some(cfg.checkpoint_interval_rounds),
         collapse_trigger_percent: Some(cfg.collapse_trigger_percent),
         collapse_target_percent: Some(cfg.collapse_target_percent),
+        context_management: Some(cfg.context_management),
         capabilities: cfg.capabilities,
     };
     let contents = profile::render_capture(&captured, disclosure.as_deref());
@@ -495,6 +503,7 @@ fn capture_from_profile(
         checkpoint_interval_rounds: Some(cfg.checkpoint_interval_rounds),
         collapse_trigger_percent: Some(cfg.collapse_trigger_percent),
         collapse_target_percent: Some(cfg.collapse_target_percent),
+        context_management: Some(cfg.context_management),
         capabilities: cfg.capabilities,
     };
     let note = format!(
@@ -837,4 +846,36 @@ mod tests {
         assert_eq!(loaded.model.as_deref(), Some("a-1"));
         std::fs::remove_dir_all(&home.root).ok();
     }
+    #[test]
+    fn capture_and_show_carry_context_management_mode() {
+        let home = Home::new("context-management");
+        std::fs::write(
+            home.paths().2.join("quiet.toml"),
+            "provider = \"Alpha\"\ncontext_management = \"off\"\n",
+        )
+        .unwrap();
+        assert_eq!(home.run(&["show", "quiet"]).0, 0);
+        assert_eq!(home.run(&["create", "snap", "--from", "quiet"]).0, 0);
+        let loaded = profile::load_profile(&home.paths().2, "snap").unwrap();
+        assert_eq!(
+            loaded.context_management,
+            Some(gev_ai::client::ContextManagement::Off)
+        );
+        let text = std::fs::read_to_string(home.paths().2.join("snap.toml")).unwrap();
+        assert!(text.contains("context_management = \"off\""), "{text}");
+
+        assert_eq!(home.run(&["create", "eff", "--from-effective"]).0, 0);
+        let loaded = profile::load_profile(&home.paths().2, "eff").unwrap();
+        assert_eq!(
+            loaded.context_management,
+            Some(gev_ai::client::ContextManagement::Checkpoint)
+        );
+        let text = std::fs::read_to_string(home.paths().2.join("eff.toml")).unwrap();
+        assert!(
+            text.contains("context_management = \"checkpoint\""),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&home.root).ok();
+    }
+
 }

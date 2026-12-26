@@ -2776,6 +2776,7 @@ impl Session {
                     self.end_request(RequestEndKind::Error, None);
                     if segments::is_length_rejection(&msg)
                         && !self.round_recovery_attempted
+                        && self.segment_policy().enabled()
                         && self.attempt_length_recovery(&msg, &mut outcomes)
                     {
                         end = PollEnd::Redispatched;
@@ -2841,10 +2842,13 @@ impl Session {
     /// redispatch the same round. Returns true only when the retry is
     /// dispatched; the caller runs the ordinary error path otherwise.
     fn attempt_length_recovery(&mut self, error: &str, outcomes: &mut Vec<Outcome>) -> bool {
-        self.round_recovery_attempted = true;
         let Some(cfg) = self.turn_config.clone() else {
             return false;
         };
+        if !cfg.context_management.is_enabled() {
+            return false;
+        }
+        self.round_recovery_attempted = true;
         let key = match self.resolve_request_key(&cfg) {
             KeyResolution::Key(value) => {
                 self.secrets.add(Some(&value));

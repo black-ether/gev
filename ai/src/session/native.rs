@@ -573,6 +573,7 @@ impl Session {
         tail: &[Message],
         armed: bool,
         collapsed: &HashSet<u64>,
+        management_enabled: bool,
     ) -> Projection {
         let history = &self.history;
         let closed = self.segments.closed_segments();
@@ -585,7 +586,7 @@ impl Session {
                 .iter()
                 .find(|segment| segment.history_start == index && segment.history_end <= history.len())
             {
-                if collapsed.contains(&segment.segment_number) {
+                if management_enabled && collapsed.contains(&segment.segment_number) {
                     if let Some(entry) = segment.index_entry.as_ref() {
                         messages.push(Message::user(entry.clone()));
                         pinned.push(true);
@@ -607,7 +608,7 @@ impl Session {
                     }
                 }
             }
-            let projected = if self.segments.is_strip_boundary(index) {
+            let projected = if management_enabled && self.segments.is_strip_boundary(index) {
                 match &history[index] {
                     Message::Assistant {
                         text: Some(text),
@@ -649,9 +650,10 @@ impl Session {
         mode: ProjectionMode,
     ) -> Result<Outbound, Refusal> {
         let tail: Vec<Message> = tail.into_iter().cloned().collect();
-        self.segments
-            .set_policy(segments::SegmentPolicy::from_config(cfg));
-        let armed = self.segments.next_request_armed();
+        let policy = segments::SegmentPolicy::from_config(cfg);
+        let management_enabled = policy.enabled();
+        self.segments.set_policy(policy);
+        let armed = management_enabled && self.segments.next_request_armed();
         let system = self.turn_system(cfg);
         let shell = if advertised {
             let scope = self.exec_scope.as_ref();
@@ -666,51 +668,22 @@ impl Session {
             None
         };
         let window = cfg.context_window;
-        let mut collapsed: HashSet<u64> = self.segments.collapsed_segments().clone();
-        let mut current = self.project_messages(&system, &tail, armed, &collapsed);
+        let mut collapsed: HashSet<u64> = if management_enabled {
+            self.segments.collapsed_segments().clone()
+        } else {
+            HashSet::new()
+        };
+        let mut current =
+            self.project_messages(&system, &tail, armed, &collapsed, management_enabled);
         let mut current_len = serialize_request(cfg, &current.messages, &shell).1.len();
         let mut new_collapsed: Vec<u64> = Vec::new();
         let mut collapse_reports: Vec<CollapseReport> = Vec::new();
         let mut warnings: Vec<FilelessWarning> = Vec::new();
         let mut warned_local: HashSet<u64> = HashSet::new();
 
-        if mode == ProjectionMode::Recovery {
-            let closed = self.segments.closed_segments().to_vec();
-            for segment in closed {
-                if collapsed.contains(&segment.segment_number) {
-                    continue;
-                }
-                if let (Some(path), Some(_)) = (segment.file.as_ref(), segment.index_entry.as_ref())
-                {
-                    let mut next_set = collapsed.clone();
-                    next_set.insert(segment.segment_number);
-                    let next = self.project_messages(&system, &tail, armed, &next_set);
-                    let next_len = serialize_request(cfg, &next.messages, &shell).1.len();
-                    collapse_reports.push(CollapseReport {
-                        segment_number: segment.segment_number,
-                        first_round: segment.first_round,
-                        last_round: segment.last_round,
-                        path: path.clone(),
-                        removed_bytes: current_len.saturating_sub(next_len),
-                    });
-                    new_collapsed.push(segment.segment_number);
-                    collapsed = next_set;
-                    current = next;
-                    current_len = next_len;
-                } else if !self.segments.fileless_warned(segment.segment_number)
-                    && warned_local.insert(segment.segment_number)
-                {
-                    warnings.push(FilelessWarning {
-                        segment_number: segment.segment_number,
-                        first_round: segment.first_round,
-                        last_round: segment.last_round,
-                    });
-                }
-            }
-        } else if self.segments.collapse_triggered(window) {
-            let closed = self.segments.closed_segments().to_vec();
-            let mut removed_from_anchor = 0usize;
-            if !self.segments.collapse_target_met(window, 0) {
+        if management_enabled {
+            if mode == ProjectionMode::Recovery {
+                let closed = self.segments.closed_segments().to_vec();
                 for segment in closed {
                     if collapsed.contains(&segment.segment_number) {
                         continue;
@@ -720,24 +693,25 @@ impl Session {
                     {
                         let mut next_set = collapsed.clone();
                         next_set.insert(segment.segment_number);
-                        let next = self.project_messages(&system, &tail, armed, &next_set);
+                        let next = self.project_messages(
+                            &system,
+                            &tail,
+                            armed,
+                            &next_set,
+                            management_enabled,
+                        );
                         let next_len = serialize_request(cfg, &next.messages, &shell).1.len();
-                        let removed = current_len.saturating_sub(next_len);
                         collapse_reports.push(CollapseReport {
                             segment_number: segment.segment_number,
                             first_round: segment.first_round,
                             last_round: segment.last_round,
                             path: path.clone(),
-                            removed_bytes: removed,
+                            removed_bytes: current_len.saturating_sub(next_len),
                         });
                         new_collapsed.push(segment.segment_number);
-                        removed_from_anchor = removed_from_anchor.saturating_add(removed);
                         collapsed = next_set;
                         current = next;
                         current_len = next_len;
-                        if self.segments.collapse_target_met(window, removed_from_anchor) {
-                            break;
-                        }
                     } else if !self.segments.fileless_warned(segment.segment_number)
                         && warned_local.insert(segment.segment_number)
                     {
@@ -748,17 +722,64 @@ impl Session {
                         });
                     }
                 }
+            } else if self.segments.collapse_triggered(window) {
+                let closed = self.segments.closed_segments().to_vec();
+                let mut removed_from_anchor = 0usize;
+                if !self.segments.collapse_target_met(window, 0) {
+                    for segment in closed {
+                        if collapsed.contains(&segment.segment_number) {
+                            continue;
+                        }
+                        if let (Some(path), Some(_)) =
+                            (segment.file.as_ref(), segment.index_entry.as_ref())
+                        {
+                            let mut next_set = collapsed.clone();
+                            next_set.insert(segment.segment_number);
+                            let next = self.project_messages(
+                                &system,
+                                &tail,
+                                armed,
+                                &next_set,
+                                management_enabled,
+                            );
+                            let next_len = serialize_request(cfg, &next.messages, &shell).1.len();
+                            let removed = current_len.saturating_sub(next_len);
+                            collapse_reports.push(CollapseReport {
+                                segment_number: segment.segment_number,
+                                first_round: segment.first_round,
+                                last_round: segment.last_round,
+                                path: path.clone(),
+                                removed_bytes: removed,
+                            });
+                            new_collapsed.push(segment.segment_number);
+                            removed_from_anchor = removed_from_anchor.saturating_add(removed);
+                            collapsed = next_set;
+                            current = next;
+                            current_len = next_len;
+                            if self.segments.collapse_target_met(window, removed_from_anchor) {
+                                break;
+                            }
+                        } else if !self.segments.fileless_warned(segment.segment_number)
+                            && warned_local.insert(segment.segment_number)
+                        {
+                            warnings.push(FilelessWarning {
+                                segment_number: segment.segment_number,
+                                first_round: segment.first_round,
+                                last_round: segment.last_round,
+                            });
+                        }
+                    }
+                }
             }
         }
 
-        let (projection, trim) = match mode {
-            ProjectionMode::Normal => trim_to_fit(cfg, &shell, current)?,
-            ProjectionMode::Recovery => {
-                let (projected, mut forced_summary) = forced_recovery_shorten(current);
-                let (projected, extra) = trim_to_fit(cfg, &shell, projected)?;
-                forced_summary.merge(&extra);
-                (projected, forced_summary)
-            }
+        let (projection, trim) = if mode == ProjectionMode::Recovery && management_enabled {
+            let (projected, mut forced_summary) = forced_recovery_shorten(current);
+            let (projected, extra) = trim_to_fit(cfg, &shell, projected)?;
+            forced_summary.merge(&extra);
+            (projected, forced_summary)
+        } else {
+            trim_to_fit(cfg, &shell, current)?
         };
         if !advertised
             && projection.messages.iter().any(|message| match message {

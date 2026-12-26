@@ -328,6 +328,49 @@ pub const HARD_MAX_INLINE_OUTPUT_LINES: usize = 100_000;
 pub const DEFAULT_MAX_PARALLEL_SHELL_CALLS: usize = 10;
 pub const HARD_MAX_PARALLEL_SHELL_CALLS: usize = 32;
 
+/// Context-management mode selected by a profile's `context_management`
+/// setting. `Checkpoint` (the default) enables Parts 1–3 behavior; `Off`
+/// stops the whole feature for the turn without clearing prior segment
+/// state. New modes can be added here without changing hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContextManagement {
+    /// Checkpointing, proactive collapse and reactive recovery are active.
+    #[default]
+    Checkpoint,
+    /// Context management is disabled for the turn.
+    Off,
+}
+
+impl ContextManagement {
+    /// Parse the strict profile spelling: only `"checkpoint"` and `"off"`.
+    /// Every error names `context_management`.
+    pub fn parse(value: &str) -> Result<ContextManagement, String> {
+        match value {
+            "checkpoint" => Ok(ContextManagement::Checkpoint),
+            "off" => Ok(ContextManagement::Off),
+            other => Err(format!(
+                "'context_management' value '{other}' is not recognized — use \"checkpoint\" or \"off\""
+            )),
+        }
+    }
+
+    /// The profile spelling for this mode.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ContextManagement::Checkpoint => "checkpoint",
+            ContextManagement::Off => "off",
+        }
+    }
+
+    /// Whether context management runs for a turn in this mode.
+    pub fn is_enabled(self) -> bool {
+        matches!(self, ContextManagement::Checkpoint)
+    }
+}
+
+/// The default context-management mode (checkpointing enabled).
+pub const DEFAULT_CONTEXT_MANAGEMENT: ContextManagement = ContextManagement::Checkpoint;
+
 /// Default context-management thresholds and cadence. The Part 1/2
 /// constants in `session::segments` define these defaults; the profile
 /// settings and resolved `AiConfig` values govern behavior.
@@ -482,6 +525,9 @@ pub struct AiConfig {
     /// Collapse target percent of the declared window (resolved profile
     /// setting, 1..=99, always less than `collapse_trigger_percent`).
     pub collapse_target_percent: u64,
+    /// Context-management mode (resolved profile setting; `checkpoint`
+    /// default, or `off` to stop the feature for the turn).
+    pub context_management: ContextManagement,
     /// Global `ai.toml` `segment_retention` setting carried with the
     /// resolved configuration so the shared Session setup can apply it.
     pub segment_retention: SegmentRetention,
@@ -524,6 +570,7 @@ impl Default for AiConfig {
             checkpoint_interval_rounds: DEFAULT_CHECKPOINT_INTERVAL_ROUNDS,
             collapse_trigger_percent: DEFAULT_COLLAPSE_TRIGGER_PERCENT,
             collapse_target_percent: DEFAULT_COLLAPSE_TARGET_PERCENT,
+            context_management: DEFAULT_CONTEXT_MANAGEMENT,
             segment_retention: SegmentRetention::Keep,
             log_dir: None,
             profile_name: "default".to_string(),
@@ -1392,6 +1439,7 @@ pub fn config_for(
         checkpoint_interval_rounds: DEFAULT_CHECKPOINT_INTERVAL_ROUNDS,
         collapse_trigger_percent: DEFAULT_COLLAPSE_TRIGGER_PERCENT,
         collapse_target_percent: DEFAULT_COLLAPSE_TARGET_PERCENT,
+        context_management: DEFAULT_CONTEXT_MANAGEMENT,
         segment_retention: SegmentRetention::Keep,
         log_dir: None,
         profile_name: "default".to_string(),

@@ -491,6 +491,7 @@ fn ai_test_config(base_url: &str) -> ai::AiConfig {
         checkpoint_interval_rounds: gev_ai::client::DEFAULT_CHECKPOINT_INTERVAL_ROUNDS,
         collapse_trigger_percent: gev_ai::client::DEFAULT_COLLAPSE_TRIGGER_PERCENT,
         collapse_target_percent: gev_ai::client::DEFAULT_COLLAPSE_TARGET_PERCENT,
+        context_management: gev_ai::client::DEFAULT_CONTEXT_MANAGEMENT,
         segment_retention: gev_ai::client::SegmentRetention::Keep,
         log_dir: None,
         profile_name: "default".to_string(),

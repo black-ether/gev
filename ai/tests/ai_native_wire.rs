@@ -62,6 +62,7 @@ fn cfg(base_url: &str) -> AiConfig {
         checkpoint_interval_rounds: ai::DEFAULT_CHECKPOINT_INTERVAL_ROUNDS,
         collapse_trigger_percent: ai::DEFAULT_COLLAPSE_TRIGGER_PERCENT,
         collapse_target_percent: ai::DEFAULT_COLLAPSE_TARGET_PERCENT,
+        context_management: ai::DEFAULT_CONTEXT_MANAGEMENT,
         segment_retention: ai::SegmentRetention::Keep,
         log_dir: None,
         profile_name: "default".to_string(),

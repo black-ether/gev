@@ -2,7 +2,9 @@
 //! outbound note/strip behavior and recording-off directory resolution.
 
 use gev_ai::ailog::{AiLogger, TargetInfo};
-use gev_ai::client::{AiConfig, AiProviders, Capabilities, ChatMessage, SegmentRetention};
+use gev_ai::client::{
+    AiConfig, AiProviders, Capabilities, ChatMessage, ContextManagement, SegmentRetention,
+};
 use gev_ai::context::system_content;
 use gev_ai::exec::mock::MockExecutor;
 use gev_ai::exec::{
@@ -2399,4 +2401,379 @@ fn changed_config_mid_session_governs_the_next_turn_cadence() {
             index + 1
         );
     }
+}
+
+#[test]
+fn context_management_off_is_silent_across_activation_and_collapse_pressure() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("mode-off-silent");
+    let mut script = Vec::new();
+    for round in 1..=14 {
+        let reply = match round {
+            5 => "off boundary one\ncheckpoint\nThis marker must be ignored. Next.".to_string(),
+            10 => "off boundary two\ncheckpoint\nThis marker must be ignored too.".to_string(),
+            _ => format!("off answer {round}"),
+        };
+        let usage = match round {
+            4 => 70,
+            11 => 900,
+            _ => 10,
+        };
+        script.push(reply_one_usage(&reply, usage));
+    }
+    let stub = start_stub(script);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
+    cfg.context_management = ContextManagement::Off;
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+
+    for round in 1..=14 {
+        assert_eq!(
+            send(&mut session, &cfg, &format!("off question {round}")),
+            SendOutcome::Dispatched
+        );
+        let outcomes = wait_turn_end(&mut session);
+        assert_eq!(checkpoint_of(&outcomes), None, "round {round}");
+        assert!(collapses_of(&outcomes).is_empty(), "round {round}");
+        assert!(!outcomes.iter().any(|outcome| matches!(
+            outcome,
+            Outcome::Checkpoint { .. } | Outcome::Collapse { .. }
+        )));
+    }
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_no_checkpoint_activity(&logger, &bodies, 14);
+    for (index, body) in bodies.iter().enumerate() {
+        let request: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(note_count(&request), 0, "request {}", index + 1);
+    }
+    let final_text = outbound_text(&bodies[13]);
+    assert!(final_text.contains("off question 1"));
+    assert!(final_text.contains("off question 14"));
+    assert!(!final_text.contains("[rounds "));
+    drop(bodies);
+    let rows = events(&logger);
+    assert!(
+        rows.iter().all(|row| !matches!(
+            row["kind"].as_str(),
+            Some("checkpoint" | "collapsed" | "context_recovery")
+        )),
+        "{rows:?}"
+    );
+    assert_eq!(session.history().len(), 28);
+}
+
+#[test]
+fn context_management_off_length_rejection_has_no_retry_and_later_ask_works() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("mode-off-recovery");
+    let stub = start_stub(vec![
+        openai_length_reply(),
+        reply_one_usage("later answer after off error", 10),
+    ]);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
+    cfg.context_management = ContextManagement::Off;
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+
+    assert_eq!(send(&mut session, &cfg, "off long question"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    assert!(!outcomes.iter().any(|outcome| matches!(
+        outcome,
+        Outcome::AnswerCompleted { .. }
+    )));
+    let notices = notices_of(&outcomes);
+    assert!(
+        notices
+            .iter()
+            .any(|text| text.contains("error —") && text.contains("context_length_exceeded")),
+        "{notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .all(|text| !text.contains("rejected the request as too long")
+                && !text.contains("compacted")
+                && !text.contains("retried")),
+        "{notices:?}"
+    );
+    assert_eq!(lock_unpoisoned(&stub.bodies).len(), 1, "no retry while off");
+    assert!(collapses_of(&outcomes).is_empty());
+    assert_eq!(checkpoint_of(&outcomes), None);
+    let rows = events(&logger);
+    assert!(
+        rows.iter().all(|row| !matches!(
+            row["kind"].as_str(),
+            Some("context_recovery" | "collapsed" | "checkpoint")
+        )),
+        "{rows:?}"
+    );
+    assert!(!logger.session_dir().join("segments").exists());
+
+    assert_eq!(send(&mut session, &cfg, "later off question"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    assert!(outcomes.iter().any(|outcome| matches!(
+        outcome,
+        Outcome::AnswerCompleted {
+            disposition: AnswerDisposition::Final,
+            ..
+        }
+    )), "{outcomes:?}");
+    assert_eq!(lock_unpoisoned(&stub.bodies).len(), 2);
+}
+
+#[test]
+fn context_management_off_emergency_ladder_trims_overbound_request_keeping_users() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("mode-off-overflow");
+    let script = vec![
+        large_reply_usage("OFF-BIG-ASSISTANT-1:", 10),
+        large_reply_usage("OFF-BIG-ASSISTANT-2:", 10),
+        reply_one_usage("off overflow answer three", 10),
+    ];
+    let stub = start_stub(script);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
+    cfg.context_management = ContextManagement::Off;
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+
+    let huge = format!("Q-OFF-BIG-MARKER{}", "q".repeat(7 * 1024 * 1024 + 512 * 1024));
+    let mut all_notices = Vec::new();
+    for round in 1..=3 {
+        let question = if round == 1 {
+            huge.clone()
+        } else {
+            format!("off overflow q{round}")
+        };
+        send_maybe_cap(&mut session, &cfg, &question);
+        let outcomes = wait_turn_end(&mut session);
+        assert!(
+            outcomes.iter().any(|outcome| matches!(
+                outcome,
+                Outcome::AnswerCompleted {
+                    disposition: AnswerDisposition::Final,
+                    ..
+                }
+            )),
+            "round {round} answered: {outcomes:?}"
+        );
+        assert_eq!(checkpoint_of(&outcomes), None, "round {round}");
+        assert!(collapses_of(&outcomes).is_empty(), "round {round}");
+        all_notices.extend(notices_of(&outcomes));
+    }
+    assert!(
+        all_notices
+            .iter()
+            .any(|text| text.contains("context trimmed") && text.contains("dropped ")),
+        "emergency ladder trimmed the overbound request: {all_notices:?}"
+    );
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_no_checkpoint_activity(&logger, &bodies, 3);
+    for (index, body) in bodies.iter().enumerate() {
+        assert!(
+            body.len() <= 8 * 1024 * 1024,
+            "request {} exceeds the 8 MiB bound: {}",
+            index + 1,
+            body.len()
+        );
+        let request: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(note_count(&request), 0, "request {}", index + 1);
+    }
+    let final_text = outbound_text(&bodies[2]);
+    assert!(final_text.contains("Q-OFF-BIG-MARKER"));
+    for round in 2..=3 {
+        assert!(final_text.contains(&format!("off overflow q{round}")));
+    }
+    drop(bodies);
+    assert_eq!(session.history().len(), 6);
+    let rows = events(&logger);
+    assert!(
+        rows.iter().all(|row| !matches!(
+            row["kind"].as_str(),
+            Some("checkpoint" | "collapsed" | "context_recovery")
+        )),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn context_management_flip_on_off_on_preserves_state_and_resumes_collapse_and_checkpoints() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("mode-flip");
+    let mut script = Vec::new();
+    for round in 1..=5 {
+        let reply = if round == 5 {
+            "on-boundary-UNIQUE\ncheckpoint\nFirst on segment. Next.".to_string()
+        } else {
+            format!("on answer {round}")
+        };
+        let usage = if round == 4 { 70 } else { 10 };
+        script.push(reply_one_usage(&reply, usage));
+    }
+    for round in 6..=8 {
+        script.push(reply_one_usage(
+            &format!("off-answer-{round}-UNIQUE\ncheckpoint\nOff ignored. Next."),
+            900,
+        ));
+    }
+    for resume in 1..=5 {
+        let reply = if resume == 5 {
+            "resumed-boundary-UNIQUE\ncheckpoint\nSecond on segment. Next.".to_string()
+        } else {
+            format!("resumed answer {resume}")
+        };
+        script.push(reply_one_usage(&reply, 10));
+    }
+    let stub = start_stub(script);
+    let mut on_cfg = config(&tmp, &stub.base_url);
+    on_cfg.context_window = Some(1000);
+    on_cfg.context_management = ContextManagement::Checkpoint;
+    let mut off_cfg = on_cfg.clone();
+    off_cfg.context_management = ContextManagement::Off;
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(on_cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+
+    for round in 1..=5 {
+        assert_eq!(
+            send(&mut session, &on_cfg, &format!("on question {round}")),
+            SendOutcome::Dispatched
+        );
+        let outcomes = wait_turn_end(&mut session);
+        if round == 5 {
+            assert_eq!(
+                checkpoint_of(&outcomes),
+                Some((1, 5, Some("First on segment. Next.".to_string())))
+            );
+        } else {
+            assert_eq!(checkpoint_of(&outcomes), None, "on round {round}");
+        }
+    }
+    let segments_dir = logger.session_dir().join("segments");
+    let first_files: Vec<PathBuf> = std::fs::read_dir(&segments_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(first_files.len(), 1, "{first_files:?}");
+    let first_path = first_files[0].clone();
+    let first_header = std::fs::read_to_string(&first_path)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    let count_kinds = |logger: &AiLogger| {
+        let rows = events(logger);
+        let count = |kind: &str| rows.iter().filter(|row| row["kind"] == kind).count();
+        (count("checkpoint"), count("collapsed"), count("context_recovery"))
+    };
+    assert_eq!(count_kinds(&logger), (1, 0, 0));
+
+    // Flip off: pressure crosses activation/collapse thresholds but the mode
+    // is silent, does not collapse the earlier segment, and preserves state.
+    session.set_config(off_cfg.clone());
+    for off_round in 1..=3 {
+        assert_eq!(
+            send(&mut session, &off_cfg, &format!("off question {off_round}")),
+            SendOutcome::Dispatched
+        );
+        let outcomes = wait_turn_end(&mut session);
+        assert_eq!(checkpoint_of(&outcomes), None, "off round {off_round}");
+        assert!(collapses_of(&outcomes).is_empty(), "off round {off_round}");
+        assert!(!outcomes.iter().any(|outcome| matches!(
+            outcome,
+            Outcome::Checkpoint { .. } | Outcome::Collapse { .. }
+        )));
+    }
+    let off_files: Vec<PathBuf> = std::fs::read_dir(&segments_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(off_files, first_files, "off writes no new segment files");
+    assert_eq!(count_kinds(&logger), (1, 0, 0), "off records no CM events");
+    {
+        let bodies = lock_unpoisoned(&stub.bodies);
+        assert_eq!(bodies.len(), 8);
+        for (offset, body) in bodies[5..8].iter().enumerate() {
+            let request: serde_json::Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(note_count(&request), 0, "off request {}", offset + 1);
+            let text = outbound_text(body);
+            assert!(text.contains("on-boundary-UNIQUE"), "closed segment stays intact");
+            assert!(!text.contains(&first_header), "off does not collapse segment one");
+            assert!(!text.contains("[rounds "));
+        }
+    }
+
+    // Flip back on: the first resumed request collapses the still-eligible
+    // earlier segment and the cadence resumes for rounds 6-10.
+    session.set_config(on_cfg.clone());
+    let mut resumed_collapses = None;
+    for resume in 1..=5 {
+        assert_eq!(
+            send(&mut session, &on_cfg, &format!("resume question {resume}")),
+            SendOutcome::Dispatched
+        );
+        let outcomes = wait_turn_end(&mut session);
+        if resume == 1 {
+            let collapses = collapses_of(&outcomes);
+            assert_eq!(
+                collapses
+                    .iter()
+                    .map(|(first, last, path)| (*first, *last, path.clone()))
+                    .collect::<Vec<_>>(),
+                vec![(1, 5, first_path.clone())],
+                "earlier segment remains collapsible after off"
+            );
+            resumed_collapses = Some(collapses);
+        } else {
+            assert!(collapses_of(&outcomes).is_empty(), "resume round {resume}");
+        }
+        if resume == 5 {
+            assert_eq!(
+                checkpoint_of(&outcomes),
+                Some((6, 10, Some("Second on segment. Next.".to_string())))
+            );
+        } else {
+            assert_eq!(checkpoint_of(&outcomes), None, "resume round {resume}");
+        }
+    }
+    assert!(resumed_collapses.is_some());
+    assert_eq!(count_kinds(&logger), (2, 1, 0));
+    let final_files: Vec<PathBuf> = std::fs::read_dir(&segments_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(final_files.len(), 2, "{final_files:?}");
+
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 13);
+    for (index, body) in bodies.iter().enumerate() {
+        let request: serde_json::Value = serde_json::from_slice(body).unwrap();
+        let expected_note = index == 4 || index == 12;
+        assert_eq!(
+            note_count(&request),
+            usize::from(expected_note),
+            "request {} note",
+            index + 1
+        );
+    }
+    let resume_one_text = outbound_text(&bodies[8]);
+    assert!(resume_one_text.contains(&first_header));
+    assert!(!resume_one_text.contains("on-boundary-UNIQUE"));
+    let final_text = outbound_text(&bodies[12]);
+    assert!(final_text.contains(&first_header));
+    assert!(!final_text.contains("on-boundary-UNIQUE"));
+    assert_eq!(session.history().len(), 26);
 }
