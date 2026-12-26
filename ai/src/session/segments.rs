@@ -1,10 +1,11 @@
 //! Context-management segment/checkpoint machinery (Part 1).
 //!
-//! Tracks session-global provider rounds, solicits checkpoints on the
-//! configured cadence, extracts checkpoint blocks from armed responses,
-//! and renders/writes the per-segment reading copy. Nothing here removes
-//! history from outbound requests except stripping a recorded checkpoint
-//! block from the boundary assistant message.
+//! Tracks session-global provider rounds, activates checkpointing on
+//! prompt usage, solicits checkpoints on the configured cadence, extracts
+//! checkpoint blocks from armed responses, and renders/writes the
+//! per-segment reading copy. Nothing here removes history from outbound
+//! requests except stripping a recorded checkpoint block from the boundary
+//! assistant message.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
@@ -17,11 +18,11 @@ use std::time::{Duration, UNIX_EPOCH};
 use super::file_tracking::FileChange;
 use super::*;
 
-/// A segment closes every five provider rounds.
+/// Once activated, a segment closes every five provider rounds.
 pub const SEGMENT_ROUNDS: u64 = 5;
 
-/// Early first checkpoint threshold, as a percentage of the declared
-/// context window (integer comparison).
+/// Prompt-usage threshold that activates checkpointing, as a percentage of
+/// the declared context window (integer comparison).
 pub const EARLY_TRIGGER_PERCENT: u64 = 7;
 
 /// The solicitation note, appended verbatim as its own trailing user
@@ -80,7 +81,7 @@ pub(crate) struct Tracker {
     next_round: u64,
     segment_start_round: u64,
     segments_closed: u64,
-    early_pending: bool,
+    activation_pending: bool,
     arm: Option<ArmPhase>,
     in_flight: Option<InFlight>,
     history_start: usize,
@@ -96,7 +97,7 @@ impl Tracker {
             next_round: 1,
             segment_start_round: 1,
             segments_closed: 0,
-            early_pending: false,
+            activation_pending: false,
             arm: None,
             in_flight: None,
             history_start: 0,
@@ -119,16 +120,17 @@ impl Tracker {
         self.history_start
     }
 
-    fn fifth_round_of_segment(&self, round: u64) -> bool {
-        round >= self.segment_start_round
+    fn cadence_round_armed(&self, round: u64) -> bool {
+        self.segments_closed > 0
+            && round >= self.segment_start_round
             && round - self.segment_start_round + 1 == SEGMENT_ROUNDS
     }
 
     /// Whether the next request to be dispatched carries the note.
     pub(crate) fn next_request_armed(&self) -> bool {
         self.arm.is_some()
-            || (self.segments_closed == 0 && self.early_pending)
-            || self.fifth_round_of_segment(self.next_round)
+            || (self.segments_closed == 0 && self.activation_pending)
+            || self.cadence_round_armed(self.next_round)
     }
 
     /// Mark a request as actually dispatched. The returned round is its
@@ -140,10 +142,10 @@ impl Tracker {
         self.next_round = self.next_round.saturating_add(1);
         let armed = if let Some(phase) = self.arm {
             Some(phase)
-        } else if self.segments_closed == 0 && self.early_pending {
+        } else if self.segments_closed == 0 && self.activation_pending {
             self.arm = Some(ArmPhase::First);
             Some(ArmPhase::First)
-        } else if self.fifth_round_of_segment(round) {
+        } else if self.cadence_round_armed(round) {
             self.arm = Some(ArmPhase::First);
             Some(ArmPhase::First)
         } else {
@@ -196,7 +198,7 @@ impl Tracker {
                     && u128::from(tokens) * 100
                         >= u128::from(window) * u128::from(EARLY_TRIGGER_PERCENT)
                 {
-                    self.early_pending = true;
+                    self.activation_pending = true;
                 }
             }
         }
@@ -236,7 +238,7 @@ impl Tracker {
         };
         self.segment_start_round = close.last_round.saturating_add(1);
         self.history_start = history_len;
-        self.early_pending = false;
+        self.activation_pending = false;
         self.arm = None;
         self.in_flight = None;
         content
@@ -570,16 +572,6 @@ mod tests {
     use crate::session::file_tracking::{FileChange, FileChangeClassification};
     use crate::temp::TestDir;
 
-    fn tracker_to_round_five() -> Tracker {
-        let mut tracker = Tracker::new();
-        for _ in 1..SEGMENT_ROUNDS {
-            assert!(!tracker.next_request_armed());
-            tracker.begin_dispatch();
-            assert!(tracker.on_response("ordinary reply", Some(1), None).is_none());
-        }
-        tracker
-    }
-
     #[test]
     fn extraction_hit_variants_and_last_marker_wins() {
         assert_eq!(
@@ -752,16 +744,33 @@ mod tests {
     }
 
     #[test]
-    fn cadence_round_five_arming_and_close() {
-        let mut tracker = tracker_to_round_five();
-        assert!(tracker.next_request_armed());
-        tracker.begin_dispatch();
-        let close = tracker
-            .on_response("checkpoint\nDid work. Next step.", None, None)
-            .expect("fifth-round armed response closes");
-        assert_eq!(close.first_round, 1);
-        assert_eq!(close.last_round, 5);
-        assert_eq!(close.text.as_deref(), Some("Did work. Next step."));
+    fn cadence_light_usage_never_arms_or_activates() {
+        let mut tracker = Tracker::new();
+        for round in 1..=12 {
+            assert!(!tracker.next_request_armed(), "round {round} unarmed");
+            tracker.begin_dispatch();
+            assert!(tracker
+                .on_response("ordinary reply", Some(60), Some(1000))
+                .is_none());
+            assert!(!tracker.next_request_armed(), "after round {round} unarmed");
+        }
+        assert_eq!(tracker.segments_closed, 0);
+        assert_eq!(tracker.segment_start_round, 1);
+    }
+
+    #[test]
+    fn cadence_no_window_never_arms_or_activates() {
+        let mut tracker = Tracker::new();
+        for round in 1..=12 {
+            assert!(!tracker.next_request_armed(), "round {round} unarmed");
+            tracker.begin_dispatch();
+            assert!(tracker
+                .on_response("ordinary reply", Some(100_000), None)
+                .is_none());
+            assert!(!tracker.next_request_armed(), "after round {round} unarmed");
+        }
+        assert_eq!(tracker.segments_closed, 0);
+        assert_eq!(tracker.segment_start_round, 1);
     }
 
     #[test]
@@ -779,24 +788,66 @@ mod tests {
             .expect("early armed response closes");
         assert_eq!(close.first_round, 1);
         assert_eq!(close.last_round, 3);
+        assert_eq!(close.text.as_deref(), Some("Early. Next."));
     }
 
     #[test]
-    fn cadence_no_window_first_checkpoint_at_round_five() {
+    fn cadence_late_crossing_at_round_twelve_closes_first_then_five_rounds_later() {
         let mut tracker = Tracker::new();
-        for round in 1..SEGMENT_ROUNDS {
+        for round in 1..=12 {
+            assert!(!tracker.next_request_armed(), "round {round} unarmed");
+            tracker.begin_dispatch();
+            let tokens = if round == 12 { 70 } else { 60 };
+            assert!(tracker
+                .on_response("ordinary reply", Some(tokens), Some(1000))
+                .is_none());
+        }
+        assert!(tracker.next_request_armed(), "round 12 crossing arms round 13");
+        tracker.begin_dispatch();
+        let first = tracker
+            .on_response(
+                "checkpoint\nLate first. Next.",
+                Some(10),
+                Some(1000),
+            )
+            .expect("armed round 13 closes the first segment");
+        assert_eq!(first.first_round, 1);
+        assert_eq!(first.last_round, 13);
+        assert_eq!(first.text.as_deref(), Some("Late first. Next."));
+        let _ = tracker.begin_close(first, Some(0), 0);
+
+        for round in 14..=17 {
             assert!(!tracker.next_request_armed(), "round {round} unarmed");
             tracker.begin_dispatch();
             assert!(tracker
-                .on_response("ok", Some(10_000), None)
+                .on_response("ordinary reply", Some(60), Some(1000))
                 .is_none());
         }
-        assert!(tracker.next_request_armed());
+        assert!(
+            tracker.next_request_armed(),
+            "round 18 is the fifth round after the first segment closed"
+        );
+        tracker.begin_dispatch();
+        let second = tracker
+            .on_response(
+                "checkpoint\nLate second. Next.",
+                Some(10),
+                Some(1000),
+            )
+            .expect("armed round 18 closes the second segment");
+        assert_eq!(second.first_round, 14);
+        assert_eq!(second.last_round, 18);
+        assert_eq!(second.text.as_deref(), Some("Late second. Next."));
     }
 
     #[test]
     fn cadence_reask_exactly_once_then_mechanical_close() {
-        let mut tracker = tracker_to_round_five();
+        let mut tracker = Tracker::new();
+        tracker.begin_dispatch();
+        assert!(tracker
+            .on_response("first ordinary reply", Some(70), Some(1000))
+            .is_none());
+        assert!(tracker.next_request_armed(), "activation arms the next request");
         tracker.begin_dispatch();
         assert!(tracker.on_response("no marker here", None, None).is_none());
         assert!(tracker.next_request_armed(), "re-ask armed");
@@ -805,20 +856,23 @@ mod tests {
             .on_response("still no marker", None, None)
             .expect("second miss closes mechanically");
         assert_eq!(close.first_round, 1);
-        assert_eq!(close.last_round, 6);
+        assert_eq!(close.last_round, 3);
         assert_eq!(close.text, None);
         let _ = tracker.begin_close(close, None, 0);
         assert!(!tracker.next_request_armed());
-        let _ = &mut tracker;
     }
 
     #[test]
     fn failed_armed_dispatch_consumes_neither_arm_nor_reask() {
-        let mut tracker = tracker_to_round_five();
+        let mut tracker = Tracker::new();
+        tracker.begin_dispatch();
+        assert!(tracker
+            .on_response("first ordinary reply", Some(70), Some(1000))
+            .is_none());
         assert!(tracker.next_request_armed());
         tracker.begin_dispatch();
         tracker.fail_dispatch();
-        assert!(tracker.next_request_armed(), "failed fifth-round arm carries");
+        assert!(tracker.next_request_armed(), "failed activation arm carries");
         tracker.begin_dispatch();
         assert!(tracker.on_response("no marker", None, None).is_none());
         assert!(tracker.next_request_armed(), "first armed response missed -> reask");
@@ -829,7 +883,9 @@ mod tests {
         let close = tracker
             .on_response("still no marker", None, None)
             .expect("re-ask response miss closes");
-        assert_eq!(close.last_round, 8);
+        assert_eq!(close.first_round, 1);
+        assert_eq!(close.last_round, 5);
         assert_eq!(close.text, None);
     }
+
 }

@@ -72,9 +72,13 @@ fn sse_response(events: &[serde_json::Value]) -> String {
 }
 
 fn reply_one(text: &str) -> String {
+    reply_one_usage(text, 10)
+}
+
+fn reply_one_usage(text: &str, prompt_tokens: u64) -> String {
     sse_response(&[
         serde_json::json!({"choices": [{"delta": {"content": text}}]}),
-        serde_json::json!({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}),
+        serde_json::json!({"choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 2}}),
     ])
 }
 
@@ -229,6 +233,46 @@ fn wait_turn_end(session: &mut Session) -> Vec<Outcome> {
     }
 }
 
+fn note_count(request: &serde_json::Value) -> usize {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["content"] == SOLICITATION_NOTE)
+        .count()
+}
+
+fn assert_no_checkpoint_activity(logger: &AiLogger, bodies: &[Vec<u8>], rounds: usize) {
+    assert_eq!(bodies.len(), rounds);
+    for (index, body) in bodies.iter().enumerate() {
+        let request: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(note_count(&request), 0, "request {} carries the note", index + 1);
+        let users = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .count();
+        assert_eq!(
+            users,
+            index + 1,
+            "request {} has no synthetic user messages",
+            index + 1
+        );
+    }
+    let rows = events(logger);
+    assert!(
+        rows.iter().all(|row| row["kind"] != "checkpoint"),
+        "unexpected checkpoint event: {rows:?}"
+    );
+    let segments_dir = logger.session_dir().join("segments");
+    assert!(
+        !segments_dir.exists(),
+        "segments directory must be created lazily on close: {}",
+        segments_dir.display()
+    );
+}
+
 fn checkpoint_of(outcomes: &[Outcome]) -> Option<(u64, u64, Option<String>)> {
     outcomes.iter().find_map(|outcome| match outcome {
         Outcome::Checkpoint {
@@ -260,10 +304,12 @@ fn two_boundaries_arm_only_selected_requests_write_files_and_strip_later_message
             10 => "boundary two\ncheckpoint\nFinished segment two. Next step three.".to_string(),
             _ => format!("answer {round}"),
         };
-        script.push(reply_one(&reply));
+        // Round 4 crosses 7% of the declared window, arming round 5.
+        script.push(reply_one_usage(&reply, if round == 4 { 70 } else { 10 }));
     }
     let stub = start_stub(script);
-    let cfg = config(&tmp, &stub.base_url);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
     let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
     let mut session = Session::new();
     session.set_config(cfg.clone());
@@ -449,10 +495,11 @@ fn recording_off_uses_the_same_session_directory_stamp_scheme() {
         } else {
             format!("off answer {round}")
         };
-        script.push(reply_one(&reply));
+        script.push(reply_one_usage(&reply, if round == 4 { 70 } else { 10 }));
     }
     let stub = start_stub(script);
-    let cfg = config(&tmp, &stub.base_url);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
     let id = "rec-off-seg-id";
     let mut session = Session::with_id(id.to_string());
     session.set_config(cfg.clone());
@@ -506,7 +553,12 @@ fn cancelled_armed_batch_restores_arm_and_later_round_closes() {
     let _guard = lock_unpoisoned(&ENV_LOCK);
     let tmp = TempDir::new("cancelled-armed");
     let mut script: Vec<String> = (1..=4)
-        .map(|round| reply_one(&format!("answer {round}")))
+        .map(|round| {
+            reply_one_usage(
+                &format!("answer {round}"),
+                if round == 4 { 70 } else { 10 },
+            )
+        })
         .collect();
     script.push(tool_reply(
         &[native_call(0, "cancel_me", r#"{"command":"echo pending"}"#)],
@@ -520,6 +572,7 @@ fn cancelled_armed_batch_restores_arm_and_later_round_closes() {
     let stub = start_stub(script);
     let mut cfg = config(&tmp, &stub.base_url);
     cfg.capabilities = Capabilities { shell: true };
+    cfg.context_window = Some(1000);
     let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
     let exe = tmp.0.path().join("shellbin");
     std::fs::write(&exe, b"dummy-shell-executable-fixture").unwrap();
@@ -651,10 +704,11 @@ fn failed_segment_write_keeps_close_and_records_error_event() {
         } else {
             format!("answer {round}")
         };
-        script.push(reply_one(&reply));
+        script.push(reply_one_usage(&reply, if round == 4 { 70 } else { 10 }));
     }
     let stub = start_stub(script);
-    let cfg = config(&tmp, &stub.base_url);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
     let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
     let mut session = Session::new();
     session.set_config(cfg.clone());
@@ -688,4 +742,242 @@ fn failed_segment_write_keeps_close_and_records_error_event() {
         checkpoint["text"],
         "Write fails but close stays. Next."
     );
+}
+
+#[test]
+fn light_session_with_window_never_activates_or_checkpoints() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("light");
+    let script: Vec<String> = (1..=12)
+        .map(|round| reply_one_usage(&format!("answer {round}"), 60))
+        .collect();
+    let stub = start_stub(script);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+    for round in 1..=12 {
+        let question = format!("light q {round}");
+        assert_eq!(send(&mut session, &cfg, &question), SendOutcome::Dispatched);
+        let outcomes = wait_turn_end(&mut session);
+        assert_eq!(checkpoint_of(&outcomes), None, "round {round}");
+    }
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_no_checkpoint_activity(&logger, bodies.as_slice(), 12);
+}
+
+#[test]
+fn no_window_session_never_activates_or_checkpoints() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("no-window");
+    let script: Vec<String> = (1..=12)
+        .map(|round| reply_one_usage(&format!("answer {round}"), 100_000))
+        .collect();
+    let stub = start_stub(script);
+    let cfg = config(&tmp, &stub.base_url);
+    assert_eq!(cfg.context_window, None);
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+    for round in 1..=12 {
+        let question = format!("no-window q {round}");
+        assert_eq!(send(&mut session, &cfg, &question), SendOutcome::Dispatched);
+        let outcomes = wait_turn_end(&mut session);
+        assert_eq!(checkpoint_of(&outcomes), None, "round {round}");
+    }
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_no_checkpoint_activity(&logger, bodies.as_slice(), 12);
+}
+
+#[test]
+fn late_crossing_at_round_twelve_arms_thirteen_then_next_segment_closes_five_later() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("late-crossing");
+    let mut script = Vec::new();
+    for round in 1..=18 {
+        let usage = if round == 12 { 70 } else { 60 };
+        let reply = match round {
+            13 => "late boundary one\ncheckpoint\nLate boundary one. Next.".to_string(),
+            18 => "late boundary two\ncheckpoint\nLate boundary two. Next.".to_string(),
+            _ => format!("answer {round}"),
+        };
+        script.push(reply_one_usage(&reply, usage));
+    }
+    let stub = start_stub(script);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+    for round in 1..=18 {
+        let question = format!("late q {round}");
+        assert_eq!(send(&mut session, &cfg, &question), SendOutcome::Dispatched);
+        let outcomes = wait_turn_end(&mut session);
+        match round {
+            13 => assert_eq!(
+                checkpoint_of(&outcomes),
+                Some((
+                    1,
+                    13,
+                    Some("Late boundary one. Next.".to_string())
+                ))
+            ),
+            18 => assert_eq!(
+                checkpoint_of(&outcomes),
+                Some((
+                    14,
+                    18,
+                    Some("Late boundary two. Next.".to_string())
+                ))
+            ),
+            _ => assert_eq!(checkpoint_of(&outcomes), None, "round {round}"),
+        }
+    }
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 18);
+    for (index, body) in bodies.iter().enumerate() {
+        let request: serde_json::Value = serde_json::from_slice(body).unwrap();
+        let armed = index == 12 || index == 17;
+        assert_eq!(
+            note_count(&request),
+            usize::from(armed),
+            "request {}",
+            index + 1
+        );
+        let messages = request["messages"].as_array().unwrap();
+        let last = messages.last().unwrap();
+        if armed {
+            assert_eq!(last["role"], "user", "request {}", index + 1);
+            assert_eq!(last["content"], SOLICITATION_NOTE, "request {}", index + 1);
+        } else {
+            assert_ne!(last["content"], SOLICITATION_NOTE, "request {}", index + 1);
+        }
+    }
+    drop(bodies);
+
+    let segments_dir = logger.session_dir().join("segments");
+    let files: Vec<PathBuf> = std::fs::read_dir(&segments_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(files.len(), 2, "{files:?}");
+    let first_file = files
+        .iter()
+        .find(|path| path.file_name().unwrap().to_string_lossy().contains("Late-boundary-one"))
+        .expect("first late segment file");
+    let second_file = files
+        .iter()
+        .find(|path| path.file_name().unwrap().to_string_lossy().contains("Late-boundary-two"))
+        .expect("second late segment file");
+    let first_text = std::fs::read_to_string(first_file).unwrap();
+    let second_text = std::fs::read_to_string(second_file).unwrap();
+    assert!(first_text.starts_with(&format!(
+        "[rounds 1–13 · saved at {}]\nLate boundary one. Next.\n",
+        first_file.display()
+    )));
+    assert!(second_text.starts_with(&format!(
+        "[rounds 14–18 · saved at {}]\nLate boundary two. Next.\n",
+        second_file.display()
+    )));
+
+    let rows = events(&logger);
+    let checkpoints: Vec<_> = rows
+        .iter()
+        .filter(|row| row["kind"] == "checkpoint")
+        .collect();
+    assert_eq!(checkpoints.len(), 2, "{rows:?}");
+    assert_eq!(checkpoints[0]["segment"], 1);
+    assert_eq!(checkpoints[0]["first_round"], 1);
+    assert_eq!(checkpoints[0]["last_round"], 13);
+    assert_eq!(checkpoints[0]["text"], "Late boundary one. Next.");
+    assert_eq!(checkpoints[1]["segment"], 2);
+    assert_eq!(checkpoints[1]["first_round"], 14);
+    assert_eq!(checkpoints[1]["last_round"], 18);
+    assert_eq!(checkpoints[1]["text"], "Late boundary two. Next.");
+}
+
+#[test]
+fn early_crossing_at_round_two_arms_round_three_and_closes_promptly() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("early-crossing");
+    let stub = start_stub(vec![
+        reply_one_usage("answer 1", 60),
+        reply_one_usage("answer 2", 70),
+        reply_one_usage(
+            "early boundary\ncheckpoint\nEarly boundary. Next.",
+            10,
+        ),
+    ]);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+    for round in 1..=3 {
+        let question = format!("early q {round}");
+        assert_eq!(send(&mut session, &cfg, &question), SendOutcome::Dispatched);
+        let outcomes = wait_turn_end(&mut session);
+        if round == 3 {
+            assert_eq!(
+                checkpoint_of(&outcomes),
+                Some((
+                    1,
+                    3,
+                    Some("Early boundary. Next.".to_string())
+                ))
+            );
+        } else {
+            assert_eq!(checkpoint_of(&outcomes), None, "round {round}");
+        }
+    }
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 3);
+    for (index, body) in bodies.iter().enumerate() {
+        let request: serde_json::Value = serde_json::from_slice(body).unwrap();
+        let armed = index == 2;
+        assert_eq!(
+            note_count(&request),
+            usize::from(armed),
+            "request {}",
+            index + 1
+        );
+        let messages = request["messages"].as_array().unwrap();
+        let last = messages.last().unwrap();
+        if armed {
+            assert_eq!(last["role"], "user", "request {}", index + 1);
+            assert_eq!(last["content"], SOLICITATION_NOTE, "request {}", index + 1);
+        } else {
+            assert_ne!(last["content"], SOLICITATION_NOTE, "request {}", index + 1);
+        }
+    }
+    drop(bodies);
+
+    let segments_dir = logger.session_dir().join("segments");
+    let files: Vec<PathBuf> = std::fs::read_dir(&segments_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let text = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(text.starts_with(&format!(
+        "[rounds 1–3 · saved at {}]\nEarly boundary. Next.\n",
+        files[0].display()
+    )));
+    let rows = events(&logger);
+    let checkpoints: Vec<_> = rows
+        .iter()
+        .filter(|row| row["kind"] == "checkpoint")
+        .collect();
+    assert_eq!(checkpoints.len(), 1, "{rows:?}");
+    assert_eq!(checkpoints[0]["segment"], 1);
+    assert_eq!(checkpoints[0]["first_round"], 1);
+    assert_eq!(checkpoints[0]["last_round"], 3);
+    assert_eq!(checkpoints[0]["text"], "Early boundary. Next.");
 }
