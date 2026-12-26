@@ -386,6 +386,12 @@ pub struct AiConfig {
     /// The initial-context policy (see `ContextPolicy`):
     /// resolved from `ai.toml`'s `context_policy` key.
     pub context_policy: ContextPolicy,
+    /// The declared context window for the effective provider +
+    /// model pair from `ai.toml`'s `[[models]]` table, when one
+    /// matches; `None` when no declaration matches. This is
+    /// declared metadata only in this stage — the provider's
+    /// `/models` listing is never consulted at ask time.
+    pub context_window: Option<u64>,
     /// Maximum inline SHELL tool-result bytes (resolved profile
     /// limit, clamped to the independent hard safety bound at use).
     pub max_inline_output_bytes: usize,
@@ -423,6 +429,7 @@ impl Default for AiConfig {
             credential: DEFAULT_CREDENTIAL.to_string(),
             system_prompt_extra: String::new(),
             context_policy: ContextPolicy::default(),
+            context_window: None,
             max_inline_output_bytes: DEFAULT_MAX_INLINE_OUTPUT_BYTES,
             max_inline_output_lines: DEFAULT_MAX_INLINE_OUTPUT_LINES,
             max_parallel_shell_calls: DEFAULT_MAX_PARALLEL_SHELL_CALLS,
@@ -447,6 +454,10 @@ struct AiFile {
     context_policy: Option<String>,
     provider: Option<String>,
     providers: Option<Vec<ProviderFile>>,
+    /// The optional `[[models]]` declarations. Kept as a raw
+    /// TOML value so the strict metadata validator can report
+    /// the offending entry instead of serde's generic shape error.
+    models: Option<toml::Value>,
     /// Opt-in research logging directory (see
     /// `crate::ailog`); the `GEV_AI_LOG_DIR` env var
     /// beats it when both are set.
@@ -462,6 +473,107 @@ struct ProviderFile {
     api_key_env: Option<String>,
     auth: Option<String>,
     credential: Option<String>,
+}
+
+/// One declared `[[models]]` entry from `ai.toml`: a provider
+/// name, a model slug and that model's context window in tokens.
+/// Entries are validated strictly at config load; an entry naming
+/// a provider or model that is not configured is inert, not an
+/// error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelMetadata {
+    pub provider: String,
+    pub model: String,
+    pub context_window: u64,
+}
+
+/// Format an entry label for validation errors: the index plus any
+/// provider/model spellings already present, so every message names
+/// the offending entry even when a required field is missing.
+fn model_entry_label(index: usize, table: &toml::map::Map<String, toml::Value>) -> String {
+    let mut parts = Vec::new();
+    for key in ["provider", "model"] {
+        if let Some(value) = table.get(key).and_then(|v| v.as_str()) {
+            let value = value.trim();
+            if !value.is_empty() {
+                parts.push(format!("{key} = {value:?}"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        format!("[[models]] entry {}", index + 1)
+    } else {
+        format!("[[models]] entry {} ({})", index + 1, parts.join(", "))
+    }
+}
+
+/// Strictly validate the optional `[[models]]` table. All three keys
+/// are required, unknown keys reject the entry, `context_window` is a
+/// positive integer, and duplicate provider + model pairs are rejected
+/// as ambiguous. Every error names the offending entry.
+fn parse_model_metadata(value: Option<&toml::Value>) -> Result<Vec<ModelMetadata>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let entries = value
+        .as_array()
+        .ok_or_else(|| "[[models]] must be an array of tables".to_string())?;
+    let mut out: Vec<ModelMetadata> = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let table = entry.as_table().ok_or_else(|| {
+            format!("[[models]] entry {}: must be a table", index + 1)
+        })?;
+        let label = model_entry_label(index, table);
+        for key in table.keys() {
+            if !matches!(key.as_str(), "provider" | "model" | "context_window") {
+                return Err(format!(
+                    "{label}: unknown key '{key}' — a [[models]] entry may only set provider, model and context_window"
+                ));
+            }
+        }
+        let required_string = |key: &str| -> Result<String, String> {
+            let Some(value) = table.get(key) else {
+                return Err(format!("{label}: missing required '{key}'"));
+            };
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("{label}: '{key}' must be a string"))?;
+            let text = text.trim();
+            if text.is_empty() {
+                return Err(format!("{label}: '{key}' must not be empty"));
+            }
+            Ok(text.to_string())
+        };
+        let provider = required_string("provider")?;
+        let model = required_string("model")?;
+        let Some(window) = table.get("context_window") else {
+            return Err(format!("{label}: missing required 'context_window'"));
+        };
+        let window = window
+            .as_integer()
+            .ok_or_else(|| format!("{label}: 'context_window' must be a positive integer"))?;
+        if window <= 0 {
+            return Err(format!(
+                "{label}: 'context_window' must be a positive integer (got {window})"
+            ));
+        }
+        let context_window = window as u64;
+        if let Some(previous) = out
+            .iter()
+            .position(|m| m.provider == provider && m.model == model)
+        {
+            return Err(format!(
+                "{label}: duplicate entry for provider {provider:?} and model {model:?} (also entry {}) — ambiguous",
+                previous + 1
+            ));
+        }
+        out.push(ModelMetadata {
+            provider,
+            model,
+            context_window,
+        });
+    }
+    Ok(out)
 }
 
 /// One provider entry the parser rejected for an
@@ -500,6 +612,14 @@ pub struct AiProviders {
     /// `context_policy` key (see `ContextPolicy`);
     /// `Folded` when the key is absent or invalid.
     pub context_policy: ContextPolicy,
+    /// The valid declared `[[models]]` metadata entries, in file
+    /// order. Resolution matches the effective provider + model
+    /// pair against this list; unmatched entries stay inert.
+    pub models: Vec<ModelMetadata>,
+    /// Validation errors from a tolerant parse's `[[models]]` table,
+    /// one per rejected table. The strict loader returns these as
+    /// an error before a host resolves or asks.
+    pub model_errors: Vec<String>,
     /// Provider entries the parser REJECTED for an
     /// invalid explicit authentication shape (A6d:
     /// an unrecognized `auth` value, or `stored`
@@ -547,6 +667,8 @@ impl Default for AiProviders {
             system_prompt_extra: String::new(),
             log_dir: None,
             context_policy: ContextPolicy::default(),
+            models: Vec::new(),
+            model_errors: Vec::new(),
             auth_errors: Vec::new(),
             auth_rejections: Vec::new(),
             selection_blocks: Vec::new(),
@@ -665,6 +787,22 @@ impl AiProviders {
         Self::from_file(file)
     }
 
+    /// Strict config parse: the same provider-set parse as
+    /// [`AiProviders::from_toml_str`], but malformed TOML and invalid
+    /// `[[models]]` entries are returned as an error naming the
+    /// offending entry instead of being tolerated. Ask paths load
+    /// configuration through this entry point so declared model
+    /// metadata is validated at load.
+    pub fn from_toml_str_checked(text: &str) -> Result<AiProviders, String> {
+        let file = toml::from_str::<AiFile>(text)
+            .map_err(|error| format!("ai.toml is not valid TOML: {error}"))?;
+        let models = parse_model_metadata(file.models.as_ref())?;
+        let mut out = Self::from_file(file);
+        out.models = models;
+        out.model_errors.clear();
+        Ok(out)
+    }
+
     /// Resolve from the same typed parse that accounts for explicit env-key
     /// names, including shadowed, rejected and incomplete definitions.
     /// A tolerant default on parse failure cannot establish coverage.
@@ -681,6 +819,10 @@ impl AiProviders {
     }
 
     fn from_file(file: AiFile) -> AiProviders {
+        let (models, model_errors) = match parse_model_metadata(file.models.as_ref()) {
+            Ok(models) => (models, Vec::new()),
+            Err(error) => (Vec::new(), vec![error]),
+        };
         let mut out = AiProviders {
             list: Vec::new(),
             preferred: file
@@ -705,6 +847,8 @@ impl AiProviders {
                 .as_deref()
                 .map(ContextPolicy::parse)
                 .unwrap_or_default(),
+            models,
+            model_errors,
             auth_errors: Vec::new(),
             auth_rejections: Vec::new(),
             selection_blocks: Vec::new(),
@@ -847,9 +991,28 @@ impl AiProviders {
         }
     }
 
+    /// Strict config load: read `path` and validate it through
+    /// [`AiProviders::from_toml_str_checked`]. Missing/unreadable files
+    /// are errors here (the ask paths check existence before calling).
+    pub fn load_from_checked(path: &std::path::Path) -> Result<AiProviders, String> {
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            format!("ai.toml at {} could not be read: {error}", path.display())
+        })?;
+        Self::from_toml_str_checked(&text)
+    }
+
     /// The provider with this exact name, when present.
     pub fn provider_named(&self, name: &str) -> Option<&Provider> {
         self.list.iter().find(|p| p.name == name)
+    }
+
+    /// The declared context window for this exact provider + model
+    /// pair, if an entry matches. Unmatched pairs have no known window.
+    pub fn context_window_for(&self, provider: &str, model: &str) -> Option<u64> {
+        self.models
+            .iter()
+            .find(|entry| entry.provider == provider && entry.model == model)
+            .map(|entry| entry.context_window)
     }
 
     /// Merge host-side fallback providers into this
@@ -1029,12 +1192,15 @@ impl AiProviders {
                 ));
             }
             if let Some(provider) = self.provider_named(name) {
-                return Ok(config_for(
+                let mut cfg = config_for(
                     provider,
                     model_override,
                     &self.system_prompt_extra,
                     self.context_policy,
-                ));
+                );
+                cfg.context_window =
+                    self.context_window_for(&cfg.provider_name, &cfg.model);
+                return Ok(cfg);
             }
             if let Some(rejection) = self.auth_rejections.iter().find(|r| r.name == name) {
                 return Err(format!(
@@ -1068,12 +1234,14 @@ impl AiProviders {
                 block.provider_name, block.reason
             ));
         }
-        Ok(config_for(
+        let mut cfg = config_for(
             &provider,
             model_override,
             &self.system_prompt_extra,
             self.context_policy,
-        ))
+        );
+        cfg.context_window = self.context_window_for(&cfg.provider_name, &cfg.model);
+        Ok(cfg)
     }
 }
 
@@ -1107,6 +1275,7 @@ pub fn config_for(
         credential: provider.credential.clone(),
         system_prompt_extra: system_prompt_extra.to_string(),
         context_policy,
+        context_window: None,
         max_inline_output_bytes: DEFAULT_MAX_INLINE_OUTPUT_BYTES,
         max_inline_output_lines: DEFAULT_MAX_INLINE_OUTPUT_LINES,
         max_parallel_shell_calls: DEFAULT_MAX_PARALLEL_SHELL_CALLS,
@@ -1123,6 +1292,13 @@ impl AiConfig {
     /// partial file the defaults per missing field.
     pub fn from_toml_str(text: &str) -> AiConfig {
         AiProviders::from_toml_str(text).resolve(None, None).unwrap_or_default()
+    }
+
+    /// Strict single-config parse through
+    /// [`AiProviders::from_toml_str_checked`].
+    pub fn from_toml_str_checked(text: &str) -> Result<AiConfig, String> {
+        AiProviders::from_toml_str_checked(text)?
+            .resolve(None, None)
     }
 
     /// The host the preview line names: the base URL

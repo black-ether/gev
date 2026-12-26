@@ -198,6 +198,7 @@ pub(super) fn resolve_selection(
         if let Some(model) = &sel.model {
             cfg.model = model.clone();
         }
+        cfg.context_window = providers.context_window_for(&cfg.provider_name, &cfg.model);
         cfg
     };
     if sel.agent {
@@ -263,7 +264,13 @@ pub(super) fn prepare_for_backend(
         None => gev_ai::aistate::AiSlice::default(),
     };
 
-    let providers = AiProviders::load_from(ai_path);
+    let providers = match AiProviders::load_from_checked(ai_path) {
+        Ok(providers) => providers,
+        Err(reason) => {
+            eprintln!("gev: ai.toml is invalid: {reason}");
+            return Err(1);
+        }
+    };
     // Resolve recording from the effective config after setup. The destination
     // is a top-level provider setting and preserves an explicit blank.
     let log_dir_cfg = providers.log_dir.clone();

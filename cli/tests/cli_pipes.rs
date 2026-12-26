@@ -5883,3 +5883,42 @@ fn nt6_part3_daemon_batch_cancels_whole_batch_attached_and_detached() {
     run_raw_daemon_batch("nt6-p3-cancel-attached", false, true);
     run_raw_daemon_batch("nt6-p3-cancel-detached", true, true);
 }
+
+#[test]
+fn models_table_validation_rejects_invalid_entry_and_unmatched_entry_is_inert() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = TempHome::new("models-metadata");
+    let provider = format!(
+        "[[providers]]\nname = \"Fixture\"\nbase_url = \"{}\"\nmodel = \"fixture\"\nauth = \"none\"\n",
+        stub.base_url
+    );
+    std::fs::write(
+        home.ai(),
+        format!(
+            "{provider}\n[[models]]\nprovider = \"Fixture\"\nmodel = \"fixture\"\ncontext_window = 0\n"
+        ),
+    )
+    .unwrap();
+    let output = home.run(&["a question"]);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("ai.toml is invalid"), "{err}");
+    assert!(err.contains("[[models]] entry 1"), "{err}");
+    assert!(err.contains("provider = \"Fixture\""), "{err}");
+    assert!(err.contains("context_window"), "{err}");
+    assert!(stub.bodies().is_empty(), "invalid config sends nothing");
+
+    // An unmatched entry loads and stays inert; the ask proceeds unchanged.
+    std::fs::write(
+        home.ai(),
+        format!(
+            "{provider}\n[[models]]\nprovider = \"Ghost\"\nmodel = \"ghost-model\"\ncontext_window = 4096\n"
+        ),
+    )
+    .unwrap();
+    let output = home.run(&["a question"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert_eq!(stub.bodies().len(), 1);
+    assert_eq!(stub.dropped(), 0);
+}

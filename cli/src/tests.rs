@@ -4465,3 +4465,91 @@ fn nt6_cli_profile_parallel_shell_limit_defaults_and_rejects_invalid_values() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn context_window_resolves_on_embedded_ask_path() {
+    let home = FlowHome::new("ctx-window-embedded");
+    let provider = "\
+[[providers]]
+name = \"Fixture\"
+base_url = \"http://127.0.0.1:1/v1\"
+model = \"model-a\"
+auth = \"none\"
+";
+    // Matching declared entry reaches the prepared embedded config.
+    std::fs::write(
+        home.ai(),
+        format!(
+            "{provider}\n[[models]]\nprovider = \"Fixture\"\nmodel = \"model-a\"\ncontext_window = 64000\n"
+        ),
+    )
+    .unwrap();
+    let prepared = prepare_for_backend(
+        &mut ScriptedPrompt::new(),
+        &home.ai(),
+        Some(&home.state()),
+        &Selection::NONE,
+    )
+    .unwrap();
+    assert_eq!(prepared.config.provider_name, "Fixture");
+    assert_eq!(prepared.config.model, "model-a");
+    assert_eq!(prepared.config.context_window, Some(64000));
+
+    // A named profile model override changes which entry matches.
+    let profiles = home.ai().parent().unwrap().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(profiles.join("work.toml"), "provider = \"Fixture\"\nmodel = \"model-b\"\n")
+        .unwrap();
+    std::fs::write(
+        home.ai(),
+        format!(
+            "{provider}\n[[models]]\nprovider = \"Fixture\"\nmodel = \"model-a\"\ncontext_window = 64000\n\n\
+             [[models]]\nprovider = \"Fixture\"\nmodel = \"model-b\"\ncontext_window = 32000\n"
+        ),
+    )
+    .unwrap();
+    let sel = Selection {
+        profile: Some("work".to_string()),
+        ..Selection::NONE
+    };
+    let prepared = prepare_for_backend(
+        &mut ScriptedPrompt::new(),
+        &home.ai(),
+        Some(&home.state()),
+        &sel,
+    )
+    .unwrap();
+    assert_eq!(prepared.config.model, "model-b");
+    assert_eq!(prepared.config.context_window, Some(32000));
+
+    // No matching entry (and no entry at all) leaves the window unknown.
+    std::fs::write(home.ai(), provider).unwrap();
+    let prepared = prepare_for_backend(
+        &mut ScriptedPrompt::new(),
+        &home.ai(),
+        Some(&home.state()),
+        &Selection::NONE,
+    )
+    .unwrap();
+    assert_eq!(prepared.config.context_window, None);
+
+    // Strict validation at config load rejects an invalid entry.
+    std::fs::write(
+        home.ai(),
+        format!(
+            "{provider}\n[[models]]\nprovider = \"Fixture\"\nmodel = \"model-a\"\ncontext_window = 0\n"
+        ),
+    )
+    .unwrap();
+    let mut prompt = ScriptedPrompt::new();
+    assert_eq!(
+        prepare_for_backend(
+            &mut prompt,
+            &home.ai(),
+            Some(&home.state()),
+            &Selection::NONE,
+        )
+        .err(),
+        Some(1)
+    );
+}

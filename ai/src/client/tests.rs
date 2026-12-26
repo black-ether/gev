@@ -4716,3 +4716,147 @@ fn a6f1_probe_gate_interaction_after_writer_edits() {
         );
     }
 }
+
+// ---- Declared per-model context windows (config v2 part 1) ----
+
+const WINDOW_PROVIDERS: &str = "\
+[[providers]]
+name = \"Alpha\"
+base_url = \"http://alpha.test/v1\"
+model = \"alpha-1\"
+auth = \"none\"
+
+[[providers]]
+name = \"Beta\"
+base_url = \"http://beta.test/v1\"
+model = \"beta-1\"
+auth = \"none\"
+";
+
+fn window_config(models: &str) -> String {
+    format!("{WINDOW_PROVIDERS}\n{models}")
+}
+
+#[test]
+fn models_table_valid_entry_loads_and_resolves() {
+    let text = window_config(
+        "[[models]]\nprovider = \"Alpha\"\nmodel = \"alpha-1\"\ncontext_window = 128000\n",
+    );
+    let providers = AiProviders::from_toml_str_checked(&text).expect("valid metadata loads");
+    assert_eq!(
+        providers.models,
+        vec![ModelMetadata {
+            provider: "Alpha".to_string(),
+            model: "alpha-1".to_string(),
+            context_window: 128000,
+        }]
+    );
+    assert_eq!(providers.context_window_for("Alpha", "alpha-1"), Some(128000));
+    let cfg = providers.resolve(None, None).unwrap();
+    assert_eq!(cfg.provider_name, "Alpha");
+    assert_eq!(cfg.model, "alpha-1");
+    assert_eq!(cfg.context_window, Some(128000));
+    // The strict single-config parse carries the same metadata.
+    assert_eq!(AiConfig::from_toml_str_checked(&text).unwrap().context_window, Some(128000));
+    // The tolerant parse also loads valid entries.
+    assert_eq!(AiConfig::from_toml_str(&text).context_window, Some(128000));
+}
+
+#[test]
+fn models_table_rejects_non_positive_and_non_integer_windows() {
+    for value in ["0", "-1", "-4096", "\"128000\"", "true", "12.5"] {
+        let text = window_config(&format!(
+            "[[models]]\nprovider = \"Alpha\"\nmodel = \"alpha-1\"\ncontext_window = {value}\n"
+        ));
+        let err = AiProviders::from_toml_str_checked(&text).unwrap_err();
+        assert!(err.contains("[[models]] entry 1"), "{value}: {err}");
+        assert!(err.contains("provider = \"Alpha\""), "{value}: {err}");
+        assert!(err.contains("model = \"alpha-1\""), "{value}: {err}");
+        assert!(err.contains("context_window"), "{value}: {err}");
+        assert!(err.contains("positive integer"), "{value}: {err}");
+        // The tolerant parse records the same rejection and carries no metadata.
+        let tolerant = AiProviders::from_toml_str(&text);
+        assert!(tolerant.models.is_empty(), "{value}");
+        assert_eq!(tolerant.model_errors.len(), 1, "{value}: {:?}", tolerant.model_errors);
+        assert!(tolerant.model_errors[0].contains("[[models]] entry 1"), "{value}");
+    }
+}
+
+#[test]
+fn models_table_rejects_unknown_key_and_missing_fields() {
+    let unknown = window_config(
+        "[[models]]\nprovider = \"Alpha\"\nmodel = \"alpha-1\"\ncontext_window = 4096\nmax_tokens = 100\n",
+    );
+    let err = AiProviders::from_toml_str_checked(&unknown).unwrap_err();
+    assert!(err.contains("[[models]] entry 1"), "{err}");
+    assert!(err.contains("provider = \"Alpha\""), "{err}");
+    assert!(err.contains("model = \"alpha-1\""), "{err}");
+    assert!(err.contains("unknown key 'max_tokens'"), "{err}");
+
+    for (missing, entry) in [
+        ("model = \"alpha-1\"\ncontext_window = 4096\n", "missing required 'provider'"),
+        ("provider = \"Alpha\"\ncontext_window = 4096\n", "missing required 'model'"),
+        ("provider = \"Alpha\"\nmodel = \"alpha-1\"\n", "missing required 'context_window'"),
+    ] {
+        let text = window_config(&format!("[[models]]\n{missing}"));
+        let err = AiProviders::from_toml_str_checked(&text).unwrap_err();
+        assert!(err.contains("[[models]] entry 1"), "{err}");
+        assert!(err.contains(entry), "{err}");
+    }
+}
+
+#[test]
+fn models_table_rejects_duplicate_pair_as_ambiguous() {
+    let text = window_config(
+        "[[models]]\nprovider = \"Alpha\"\nmodel = \"alpha-1\"\ncontext_window = 4096\n\n\
+         [[models]]\nprovider = \"Alpha\"\nmodel = \"alpha-1\"\ncontext_window = 8192\n",
+    );
+    let err = AiProviders::from_toml_str_checked(&text).unwrap_err();
+    assert!(err.contains("[[models]] entry 2"), "{err}");
+    assert!(err.contains("provider = \"Alpha\""), "{err}");
+    assert!(err.contains("model = \"alpha-1\""), "{err}");
+    assert!(err.contains("duplicate"), "{err}");
+    assert!(err.contains("ambiguous"), "{err}");
+    // A different model on the same provider is not a duplicate.
+    let ok = window_config(
+        "[[models]]\nprovider = \"Alpha\"\nmodel = \"alpha-1\"\ncontext_window = 4096\n\n\
+         [[models]]\nprovider = \"Alpha\"\nmodel = \"alpha-2\"\ncontext_window = 8192\n",
+    );
+    assert_eq!(AiProviders::from_toml_str_checked(&ok).unwrap().models.len(), 2);
+}
+
+#[test]
+fn models_table_unmatched_entries_load_inert_and_leave_window_unknown() {
+    let text = window_config(
+        "[[models]]\nprovider = \"Ghost\"\nmodel = \"ghost-1\"\ncontext_window = 999000\n\n\
+         [[models]]\nprovider = \"Alpha\"\nmodel = \"not-configured\"\ncontext_window = 32000\n",
+    );
+    let providers = AiProviders::from_toml_str_checked(&text).expect("unmatched entries are inert");
+    assert_eq!(providers.models.len(), 2);
+    let cfg = providers.resolve(None, None).unwrap();
+    assert_eq!(cfg.provider_name, "Alpha");
+    assert_eq!(cfg.model, "alpha-1");
+    assert_eq!(cfg.context_window, None);
+    // No models table at all yields no known window.
+    let bare = AiProviders::from_toml_str_checked(WINDOW_PROVIDERS).unwrap();
+    assert_eq!(bare.resolve(None, None).unwrap().context_window, None);
+    assert_eq!(AiConfig::default().context_window, None);
+}
+
+#[test]
+fn models_table_resolution_follows_model_override() {
+    let text = window_config(
+        "[[models]]\nprovider = \"Alpha\"\nmodel = \"alpha-1\"\ncontext_window = 11111\n\n\
+         [[models]]\nprovider = \"Alpha\"\nmodel = \"alpha-2\"\ncontext_window = 22222\n",
+    );
+    let providers = AiProviders::from_toml_str_checked(&text).unwrap();
+    assert_eq!(providers.resolve(None, None).unwrap().context_window, Some(11111));
+    assert_eq!(
+        providers.resolve(Some("Alpha"), Some("alpha-2")).unwrap().context_window,
+        Some(22222)
+    );
+    assert_eq!(
+        providers.resolve(Some("Alpha"), Some("alpha-3")).unwrap().context_window,
+        None
+    );
+}

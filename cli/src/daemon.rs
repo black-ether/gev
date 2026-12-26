@@ -2332,8 +2332,10 @@ fn resolve(root: &Path, request: &Request) -> Result<AiConfig, String> {
         gev_ai::aistate::load_from_path_checked(&root.join("state.toml")).map_err(|error| {
             format!("AI state could not be read reliably ({error}); nothing was sent")
         })?;
+    let providers = AiProviders::load_from_checked(&ai)
+        .map_err(|error| format!("ai.toml is invalid: {error}"))?;
     let cfg = crate::resolve_selection(
-        &AiProviders::load_from(&ai),
+        &providers,
         &slice,
         &request.selection,
         &root.join("profiles"),
@@ -3982,4 +3984,74 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn context_window_resolves_on_daemon_dispatch_path() {
+        let root = gev_ai::temp::TestDir::new("gev-daemon-context-window");
+        std::fs::create_dir_all(root.join("profiles")).unwrap();
+        let provider = "\
+[[providers]]
+name = \"Fixture\"
+base_url = \"http://127.0.0.1:1/v1\"
+model = \"model-a\"
+auth = \"none\"
+";
+        std::fs::write(
+            root.join("ai.toml"),
+            format!(
+                "{provider}\n[[models]]\nprovider = \"Fixture\"\nmodel = \"model-a\"\ncontext_window = 128000\n\n\
+                 [[models]]\nprovider = \"Fixture\"\nmodel = \"model-b\"\ncontext_window = 64000\n"
+            ),
+        )
+        .unwrap();
+        let request = request_from_turn(
+            &Turn::bare("q"),
+            &Selection::NONE,
+            "",
+            LogSetting::Off,
+            None,
+            false,
+        );
+        let cfg = resolve(&root, &request).expect("daemon resolves declared window");
+        assert_eq!(cfg.model, "model-a");
+        assert_eq!(cfg.context_window, Some(128000));
+
+        // A named profile model override changes which entry matches.
+        std::fs::write(
+            root.join("profiles").join("work.toml"),
+            "provider = \"Fixture\"\nmodel = \"model-b\"\n",
+        )
+        .unwrap();
+        let mut profile_request = request_from_turn(
+            &Turn::bare("q"),
+            &Selection::NONE,
+            "",
+            LogSetting::Off,
+            None,
+            false,
+        );
+        profile_request.selection.profile = Some("work".to_string());
+        let cfg = resolve(&root, &profile_request).expect("daemon resolves profile window");
+        assert_eq!(cfg.model, "model-b");
+        assert_eq!(cfg.context_window, Some(64000));
+
+        // No declared entry yields no window on the daemon path.
+        std::fs::write(root.join("ai.toml"), provider).unwrap();
+        let cfg = resolve(&root, &request).expect("daemon resolves without metadata");
+        assert_eq!(cfg.context_window, None);
+
+        // Strict validation rejects an invalid models entry at daemon config load.
+        std::fs::write(
+            root.join("ai.toml"),
+            format!(
+                "{provider}\n[[models]]\nprovider = \"Fixture\"\nmodel = \"model-a\"\ncontext_window = -1\n"
+            ),
+        )
+        .unwrap();
+        let error = resolve(&root, &request).expect_err("invalid metadata rejects");
+        assert!(error.contains("[[models]] entry 1"), "{error}");
+        assert!(error.contains("context_window"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

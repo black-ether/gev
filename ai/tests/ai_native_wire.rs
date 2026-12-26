@@ -54,6 +54,7 @@ fn cfg(base_url: &str) -> AiConfig {
         credential: String::new(),
         system_prompt_extra: String::new(),
         context_policy: ai::ContextPolicy::Full,
+        context_window: None,
         max_inline_output_bytes: ai::DEFAULT_MAX_INLINE_OUTPUT_BYTES,
         max_inline_output_lines: ai::DEFAULT_MAX_INLINE_OUTPUT_LINES,
         max_parallel_shell_calls: ai::DEFAULT_MAX_PARALLEL_SHELL_CALLS,

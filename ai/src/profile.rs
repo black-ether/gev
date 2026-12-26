@@ -2255,6 +2255,7 @@ pub fn resolve_profile_config(
     let mut cfg = config_for(provider, model_override, extra, policy);
     cfg.profile_name = profile.name.clone();
     cfg.capabilities = profile.capabilities;
+    cfg.context_window = merged.context_window_for(&cfg.provider_name, &cfg.model);
     apply_profile_limits(&mut cfg, profile);
     Ok(cfg)
 }
@@ -2283,6 +2284,8 @@ pub fn apply_profile_overrides(
         if let Some(model) = sel_model {
             cfg.model = model.to_string();
         }
+        cfg.context_window =
+            providers.context_window_for(&cfg.provider_name, &cfg.model);
         return Ok(cfg);
     };
     if name == base.provider_name {
@@ -2290,6 +2293,8 @@ pub fn apply_profile_overrides(
         if let Some(model) = sel_model {
             cfg.model = model.to_string();
         }
+        cfg.context_window =
+            providers.context_window_for(&cfg.provider_name, &cfg.model);
         return Ok(cfg);
     }
     let merged = providers.merged_with_state(slice);
@@ -2322,6 +2327,7 @@ pub fn apply_profile_overrides(
     let mut cfg = config_for(provider, sel_model, extra, policy);
     cfg.profile_name = profile.name.clone();
     cfg.capabilities = profile.capabilities;
+    cfg.context_window = merged.context_window_for(&cfg.provider_name, &cfg.model);
     apply_profile_limits(&mut cfg, profile);
     Ok(cfg)
 }
@@ -3531,4 +3537,47 @@ mod nt1_step4_profile_tests {
             assert!(text.contains("malformed"), "{invalid}: {text}");
         }
     }
+
+    #[test]
+    fn context_window_resolution_follows_profile_model_override() {
+        let providers = AiProviders::from_toml_str_checked(concat!(
+            "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://a/v1\"\nmodel = \"a-1\"\nauth = \"none\"\n\n",
+            "[[providers]]\nname = \"Beta\"\nbase_url = \"http://b/v1\"\nmodel = \"b-1\"\nauth = \"none\"\n\n",
+            "[[models]]\nprovider = \"Alpha\"\nmodel = \"a-1\"\ncontext_window = 1000\n\n",
+            "[[models]]\nprovider = \"Alpha\"\nmodel = \"a-2\"\ncontext_window = 2000\n\n",
+            "[[models]]\nprovider = \"Beta\"\nmodel = \"b-1\"\ncontext_window = 3000\n",
+        ))
+        .unwrap();
+        let slice = AiSlice::default();
+        let default_cfg =
+            resolve_profile_config(&providers, &slice, &Profile::builtin_default()).unwrap();
+        assert_eq!(default_cfg.context_window, Some(1000));
+
+        let profile = Profile {
+            name: "work".to_string(),
+            provider: Some("Alpha".to_string()),
+            model: Some("a-2".to_string()),
+            ..Profile::default()
+        };
+        let cfg = resolve_profile_config(&providers, &slice, &profile).unwrap();
+        assert_eq!(cfg.model, "a-2");
+        assert_eq!(cfg.context_window, Some(2000));
+
+        // An invocation-local model override changes which entry matches.
+        let same_provider =
+            apply_profile_overrides(&providers, &slice, &profile, &cfg, Some("Alpha"), Some("a-1"))
+                .unwrap();
+        assert_eq!(same_provider.context_window, Some(1000));
+        let other_provider =
+            apply_profile_overrides(&providers, &slice, &profile, &cfg, Some("Beta"), None)
+                .unwrap();
+        assert_eq!(other_provider.context_window, Some(3000));
+
+        // A pair with no declaration resolves to no known window.
+        let unknown =
+            apply_profile_overrides(&providers, &slice, &profile, &cfg, Some("Alpha"), Some("a-9"))
+                .unwrap();
+        assert_eq!(unknown.context_window, None);
+    }
+
 }
