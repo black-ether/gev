@@ -712,11 +712,16 @@ fn native_recordings_scrub_provider_ids_and_arguments_while_linking_invocations(
         let follow = requests[1]["consumes"].as_array().unwrap();
         assert_eq!(follow.len(), 2);
         for index in 0..2 {
+            let invocation_id = &invocations[index]["invocation_id"];
+            let result = results
+                .iter()
+                .find(|result| &result["invocation_id"] == invocation_id)
+                .expect("result correlated by invocation id");
             assert_eq!(follow[index]["origin_request"], 1);
-            assert_eq!(follow[index]["invocation_id"], invocations[index]["invocation_id"]);
-            assert_eq!(follow[index]["invocation_id"], results[index]["invocation_id"]);
+            assert_eq!(&follow[index]["invocation_id"], invocation_id);
+            assert_eq!(&result["invocation_id"], invocation_id);
             assert_eq!(follow[index]["provider_call_id"], invocations[index]["provider_call_id"]);
-            assert_eq!(follow[index]["provider_call_id"], results[index]["provider_call_id"]);
+            assert_eq!(follow[index]["provider_call_id"], result["provider_call_id"]);
             assert!(follow[index]["provider_call_id"].as_str().unwrap().contains("[redacted]"));
         }
         let starts = events_of(&rows, "execution_start");

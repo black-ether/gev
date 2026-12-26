@@ -698,6 +698,8 @@ fn se3_a_poisoned_map_and_entry_locks_recover_without_hidden_admission() {
     let registry = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 2);
     let reservation = reserve(&registry, 1);
     let id = reservation.id();
+    reservation.mark_post_fork();
+    drop(reservation);
     let bound = registry.bind_embedded().expect("bind");
 
     let poisoned_map = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -731,10 +733,11 @@ fn se3_a_poisoned_map_and_entry_locks_recover_without_hidden_admission() {
     let refused = bound
         .reserve(DispatchId(3), ExecutionId(3), ExecControl::new())
         .err()
-        .expect("poisoned entry lock still reports charged");
+        .expect("poisoned entry lock still reports charged cleanup");
     assert!(refused.contains("settled"), "{refused}");
-    reservation.cancel_no_spawn();
-    assert!(registry.resources().is_empty());
+    let abandoned = registry.abandon(id).expect("abandon failed cleanup");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+    assert!(registry.resources().iter().all(|r| !r.charged));
     let next = bound
         .reserve(DispatchId(4), ExecutionId(4), ExecControl::new())
         .expect("poison recovery admits only after release");

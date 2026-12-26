@@ -99,7 +99,7 @@ impl Diagnostics {
                     self.submit(&format!("gev: shell execution {} refused: {}\n", execution_id.0, reason.text));
                 }
                 Outcome::ExecutionCompleted { execution_id, .. } => {
-                    if let Some(result) = session.retirement_summary().filter(|r| r.execution_id == *execution_id) {
+                    if let Some(result) = session.retirement_summary_for(*execution_id) {
                         self.shell_result(&result);
                     }
                 }

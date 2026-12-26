@@ -1147,6 +1147,14 @@ impl CustodyRegistry {
         self.inner.pending_deposit_authorities()
     }
 
+    pub(crate) fn admission_status(&self) -> super::AdmissionStatus {
+        self.inner.admission_status()
+    }
+
+    pub(crate) fn admission_status_with_pending(&self, pending: usize) -> super::AdmissionStatus {
+        self.inner.admission_status_with_pending(pending)
+    }
+
     pub fn reserve(
         &self,
         dispatch_id: DispatchId,

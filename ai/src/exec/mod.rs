@@ -722,6 +722,17 @@ pub(crate) fn unconfirmed_custody_report(
     }
 }
 
+/// Non-consuming admission picture reported by an executor before a
+/// dispatch is committed. Session uses it to distinguish a full shared
+/// custody registry (queued while siblings still run) from an immediate
+/// admission refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmissionStatus {
+    Ready,
+    CapacityFull,
+    Refused(String),
+}
+
 /// Outcome of a bounded executor shutdown (SE2a.3 spec §3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShutdownOutcome {
@@ -856,6 +867,22 @@ pub trait ShellExecutor: Send + Sync {
     /// query by dispatch identity if they need the token and acknowledge
     /// it themselves. Documented as an SE3 host requirement.
     fn acknowledge_custody(&self, _id: CustodyId) {}
+
+    /// Non-consuming pre-dispatch admission check. Defaults to ready so
+    /// custom executors need not model a bounded registry; process-owning
+    /// executors report whether their custody registry can currently admit
+    /// another execution without consuming a slot.
+    fn admission_status(&self) -> AdmissionStatus {
+        AdmissionStatus::Ready
+    }
+
+    /// Admission check accounting for live executions the Session has
+    /// admitted but that may not have reached the executor's registry
+    /// reservation yet. Platform executors override this so capacity
+    /// queueing is not raced by concurrent worker starts.
+    fn admission_status_with_pending(&self, _pending: usize) -> AdmissionStatus {
+        self.admission_status()
+    }
 }
 
 /// Host-supplied execution scope: session base cwd, pinned shell

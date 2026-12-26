@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -84,6 +85,7 @@ pub struct WindowsShellExecutor {
     registry: WindowsOwnershipRegistry,
     pub(super) mailboxes: Mailboxes,
     resource_policy: WindowsResourcePolicy,
+    in_flight: AtomicUsize,
 }
 
 impl WindowsShellExecutor {
@@ -97,6 +99,7 @@ impl WindowsShellExecutor {
             registry: WindowsOwnershipRegistry::new(),
             mailboxes: Mutex::default(),
             resource_policy: resources::configured_policy(),
+            in_flight: AtomicUsize::new(0),
         }
     }
 
@@ -108,6 +111,7 @@ impl WindowsShellExecutor {
             registry: WindowsOwnershipRegistry::for_embedded_host()?,
             mailboxes: Mutex::default(),
             resource_policy: resources::configured_policy(),
+            in_flight: AtomicUsize::new(0),
         })
     }
 
@@ -139,6 +143,14 @@ impl ShellExecutor for WindowsShellExecutor {
         control: ExecControl,
         _sink: Arc<dyn ExecutionSink>,
     ) -> ExecResult {
+        struct InFlight<'a>(&'a AtomicUsize);
+        impl Drop for InFlight<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let _in_flight = InFlight(&self.in_flight);
         run_prepared(
             &self.registry,
             &self.mailboxes,
@@ -170,6 +182,15 @@ impl ShellExecutor for WindowsShellExecutor {
 
     fn acknowledge_custody(&self, id: CustodyId) {
         self.registry.acknowledge(id);
+    }
+
+    fn admission_status(&self) -> crate::exec::AdmissionStatus {
+        self.registry.admission_status()
+    }
+
+    fn admission_status_with_pending(&self, pending: usize) -> crate::exec::AdmissionStatus {
+        let pending = pending.saturating_sub(self.in_flight.load(Ordering::SeqCst));
+        self.registry.admission_status_with_pending(pending)
     }
 
     fn take_progress(&self, dispatch: DispatchId) -> Option<OutputSnapshot> {

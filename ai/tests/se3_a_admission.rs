@@ -447,31 +447,23 @@ fn helper_native_admission() {
 
     let marker = cwd.join("second-marker");
     let second = native::request(1, &native::marker_command(&marker), &cwd);
-    let second_dispatch = second.dispatch_id;
-    let before_refusal = native::attempts();
-    let refused = executor.execute(second, ExecControl::new(), Arc::new(NullSink));
+    let _second_dispatch = second.dispatch_id;
+    let before_sibling = native::attempts();
+    let sibling = executor.execute(second, ExecControl::new(), Arc::new(NullSink));
     assert!(
-        matches!(
-            &refused.outcome,
-            ExecOutcome::SpawnFailed(reason)
-                if reason.contains("embedded") && reason.contains("settled")
-        ),
-        "expected embedded refusal, got {:?}",
-        refused.outcome
+        matches!(&sibling.outcome, ExecOutcome::Exited(0)),
+        "batch sibling admitted concurrently, got {:?}",
+        sibling.outcome
     );
-    assert!(refused.custody_id.is_none());
     assert_eq!(
         native::attempts(),
-        before_refusal,
-        "refusal must not fork/CreateProcess"
+        before_sibling + 1,
+        "concurrent sibling creates its own process"
     );
-    assert!(!marker.exists(), "refused dispatch must not run");
-    assert!(executor
-        .custody_status_for_dispatch(second_dispatch)
-        .is_none());
+    assert!(marker.exists(), "concurrent sibling command ran");
     let rows = executor.resources();
     let charged: Vec<_> = rows.iter().filter(|r| r.charged).collect();
-    assert_eq!(charged.len(), 1, "{rows:?}");
+    assert_eq!(charged.len(), 1, "only the still-running sibling is charged: {rows:?}");
     assert_eq!(charged[0].report.dispatch_id, first_dispatch);
     assert!(
         matches!(executor.pending_deposit_authorities(), Ok(n) if n > 0),
@@ -587,26 +579,23 @@ fn helper_two_sessions() {
             o,
             Outcome::ExecutionCompleted { execution_id, result }
                 if *execution_id == ExecutionId(1)
-                    && result.outcome == "spawn_failed"
-                    && result
-                        .reason
-                        .as_deref()
-                        .is_some_and(|reason| reason.contains("embedded"))
+                    && result.outcome == "exited"
+                    && result.exit_code == Some(0)
         )),
         "{second_outcomes:?}"
     );
     assert_eq!(
         native::attempts(),
-        1,
-        "second Session refused before a second native creation"
+        2,
+        "second Session execution admitted concurrently while first runs"
     );
-    assert!(!second_marker.exists(), "second Session command never ran");
+    assert!(second_marker.exists(), "second Session command ran");
     let charged: Vec<_> = executor
         .resources()
         .into_iter()
         .filter(|r| r.charged)
         .collect();
-    assert_eq!(charged.len(), 1, "{charged:?}");
+    assert_eq!(charged.len(), 1, "only first Session remains charged: {charged:?}");
 
     std::fs::write(&release, b"go").expect("release first session execution");
     let first_outcomes = wait_turn_end(&mut session1);

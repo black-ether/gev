@@ -61,6 +61,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -481,6 +482,7 @@ impl Drop for ProgressMailboxGuard {
 pub struct UnixShellExecutor {
     registry: CustodyRegistry,
     mailboxes: Arc<Mutex<HashMap<DispatchId, Arc<Mutex<Option<OutputSnapshot>>>>>>,
+    in_flight: AtomicUsize,
 }
 
 impl UnixShellExecutor {
@@ -492,6 +494,7 @@ impl UnixShellExecutor {
         UnixShellExecutor {
             registry,
             mailboxes: Arc::new(Mutex::new(HashMap::new())),
+            in_flight: AtomicUsize::new(0),
         }
     }
 
@@ -535,6 +538,14 @@ impl ShellExecutor for UnixShellExecutor {
         control: ExecControl,
         _sink: Arc<dyn ExecutionSink>,
     ) -> ExecResult {
+        struct InFlight<'a>(&'a AtomicUsize);
+        impl Drop for InFlight<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let _in_flight = InFlight(&self.in_flight);
         let started = Instant::now();
         let failed = |reason: String| ExecResult {
             execution_id: req.execution_id,
@@ -655,6 +666,15 @@ impl ShellExecutor for UnixShellExecutor {
 
     fn acknowledge_custody(&self, id: CustodyId) {
         self.registry.acknowledge(id);
+    }
+
+    fn admission_status(&self) -> crate::exec::AdmissionStatus {
+        self.registry.admission_status()
+    }
+
+    fn admission_status_with_pending(&self, pending: usize) -> crate::exec::AdmissionStatus {
+        let pending = pending.saturating_sub(self.in_flight.load(Ordering::SeqCst));
+        self.registry.admission_status_with_pending(pending)
     }
 
     fn take_progress(&self, dispatch: DispatchId) -> Option<OutputSnapshot> {

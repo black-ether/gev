@@ -219,6 +219,13 @@ fn show_profile(
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "2000 (profile default)".to_string())
         );
+        println!(
+            "  max_parallel_shell_calls: {}",
+            loaded
+                .max_parallel_shell_calls
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "10 (profile default)".to_string())
+        );
     }
     // The effective resolution, when a configuration
     // exists to resolve against.
@@ -380,6 +387,7 @@ fn capture_effective(
         context_policy: Some(cfg.context_policy),
         max_inline_output_bytes: Some(cfg.max_inline_output_bytes),
         max_inline_output_lines: Some(cfg.max_inline_output_lines),
+        max_parallel_shell_calls: Some(cfg.max_parallel_shell_calls),
         capabilities: cfg.capabilities,
     };
     let contents = profile::render_capture(&captured, disclosure.as_deref());
@@ -450,6 +458,7 @@ fn capture_from_profile(
         context_policy: Some(cfg.context_policy),
         max_inline_output_bytes: Some(cfg.max_inline_output_bytes),
         max_inline_output_lines: Some(cfg.max_inline_output_lines),
+        max_parallel_shell_calls: Some(cfg.max_parallel_shell_calls),
         capabilities: cfg.capabilities,
     };
     let note = format!(

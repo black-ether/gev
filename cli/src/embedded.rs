@@ -159,7 +159,7 @@ impl Captured {
         for outcome in batch {
             self.answer.apply(outcome);
             if let Outcome::ExecutionCompleted { execution_id, .. } = outcome {
-                if let Some(facts) = session.retirement_summary().filter(|r| r.execution_id == *execution_id) {
+                if let Some(facts) = session.retirement_summary_for(*execution_id) {
                     self.commands.push(facts);
                 }
             }

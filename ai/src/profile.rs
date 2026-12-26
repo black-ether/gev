@@ -57,7 +57,8 @@ use crate::aistate::AiSlice;
 use crate::client::{
     config_for, AiConfig, AiProviders, Capabilities, ContextPolicy,
     DEFAULT_MAX_INLINE_OUTPUT_BYTES, DEFAULT_MAX_INLINE_OUTPUT_LINES,
-    HARD_MAX_INLINE_OUTPUT_BYTES, HARD_MAX_INLINE_OUTPUT_LINES,
+    DEFAULT_MAX_PARALLEL_SHELL_CALLS, HARD_MAX_INLINE_OUTPUT_BYTES,
+    HARD_MAX_INLINE_OUTPUT_LINES, HARD_MAX_PARALLEL_SHELL_CALLS,
 };
 use crate::persist::{self, TransactOpts};
 
@@ -113,6 +114,9 @@ pub struct Profile {
     /// Maximum inline SHELL tool-result lines; omitted means the
     /// intrinsic 2,000-line default.
     pub max_inline_output_lines: Option<usize>,
+    /// Maximum concurrent native SHELL calls per batch; omitted means
+    /// the intrinsic default of 10. Accepted range is 1..=32.
+    pub max_parallel_shell_calls: Option<usize>,
     /// The `[capabilities]` section, typed. The
     /// default (an omitted section or omitted `shell`)
     /// leaves shell disabled. The retired `need` key is
@@ -373,19 +377,20 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     let table = value
         .as_table()
         .ok_or_else(|| malformed("the file does not hold a TOML table".to_string()))?;
-    const KEYS: [&str; 7] = [
+    const KEYS: [&str; 8] = [
         "provider",
         "model",
         "system_prompt_extra",
         "context_policy",
         "max_inline_output_bytes",
         "max_inline_output_lines",
+        "max_parallel_shell_calls",
         "capabilities",
     ];
     for key in table.keys() {
         if !KEYS.contains(&key.as_str()) {
             return Err(malformed(format!(
-                "unknown key '{key}' — a profile may only set provider, model, system_prompt_extra, context_policy, max_inline_output_bytes, max_inline_output_lines and [capabilities] (credentials and endpoints belong to provider definitions, never to a profile)"
+                "unknown key '{key}' — a profile may only set provider, model, system_prompt_extra, context_policy, max_inline_output_bytes, max_inline_output_lines, max_parallel_shell_calls and [capabilities] (credentials and endpoints belong to provider definitions, never to a profile)"
             )));
         }
     }
@@ -484,6 +489,10 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         "max_inline_output_lines",
         HARD_MAX_INLINE_OUTPUT_LINES,
     )?;
+    let max_parallel_shell_calls = positive_limit(
+        "max_parallel_shell_calls",
+        HARD_MAX_PARALLEL_SHELL_CALLS,
+    )?;
     Ok(Profile {
         name: name.to_string(),
         provider,
@@ -492,6 +501,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         context_policy,
         max_inline_output_bytes,
         max_inline_output_lines,
+        max_parallel_shell_calls,
         capabilities,
     })
 }
@@ -681,6 +691,14 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
                 .unwrap_or(DEFAULT_MAX_INLINE_OUTPUT_LINES)
         ));
     }
+    if explicit || profile.max_parallel_shell_calls.is_some() {
+        text.push_str(&format!(
+            "max_parallel_shell_calls = {}\n",
+            profile
+                .max_parallel_shell_calls
+                .unwrap_or(DEFAULT_MAX_PARALLEL_SHELL_CALLS)
+        ));
+    }
     // The capabilities section (SE1): a capture writes `shell`
     // explicitly at its resolved value; a plain render writes it
     // only when it departs from the intrinsic default (false), so
@@ -713,6 +731,7 @@ pub fn profile_template(name: &str) -> String {
          # context_policy = \"view\"\n\
          # max_inline_output_bytes = 51200\n\
          # max_inline_output_lines = 2000\n\
+         # max_parallel_shell_calls = 10\n\
          \n\
          # [capabilities]\n\
          # shell = false\n"
@@ -812,6 +831,9 @@ pub struct ProfileChanges {
     /// `Some(Some(n))` sets the inline output line bound;
     /// `Some(None)` clears it back to the intrinsic default.
     pub max_inline_output_lines: Option<Option<usize>>,
+    /// `Some(Some(n))` sets the per-batch concurrency limit;
+    /// `Some(None)` clears it back to the intrinsic default.
+    pub max_parallel_shell_calls: Option<Option<usize>>,
     /// The `[capabilities] shell` setting (SE1):
     /// `Some(Some(b))` sets it, `Some(None)` clears
     /// it (back to the intrinsic default, disabled).
@@ -912,6 +934,13 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
         set_scalar_span(
             &mut out,
             "max_inline_output_lines",
+            limit.as_ref().map(|n| n.to_string()),
+        );
+    }
+    if let Some(limit) = &changes.max_parallel_shell_calls {
+        set_scalar_span(
+            &mut out,
+            "max_parallel_shell_calls",
             limit.as_ref().map(|n| n.to_string()),
         );
     }
@@ -2152,6 +2181,9 @@ fn apply_profile_limits(cfg: &mut AiConfig, profile: &Profile) {
     cfg.max_inline_output_lines = profile
         .max_inline_output_lines
         .unwrap_or(DEFAULT_MAX_INLINE_OUTPUT_LINES);
+    cfg.max_parallel_shell_calls = profile
+        .max_parallel_shell_calls
+        .unwrap_or(DEFAULT_MAX_PARALLEL_SHELL_CALLS);
 }
 
 /// Resolve the effective configuration under a
@@ -3426,6 +3458,77 @@ mod nt1_step4_profile_tests {
                     || text.contains("hard safety limit"),
                 "{key} = {value}: {text}"
             );
+        }
+    }
+
+    #[test]
+    fn parallel_shell_limit_defaults_range_and_strict_validation() {
+        let slice = AiSlice::default();
+        let providers = providers();
+        let builtin = resolve_profile_config(&providers, &slice, &Profile::builtin_default())
+            .unwrap();
+        assert_eq!(
+            builtin.max_parallel_shell_calls,
+            DEFAULT_MAX_PARALLEL_SHELL_CALLS
+        );
+        assert_eq!(DEFAULT_MAX_PARALLEL_SHELL_CALLS, 10);
+        assert_eq!(HARD_MAX_PARALLEL_SHELL_CALLS, 32);
+        for text in ["", "provider = \"Alpha\"\n"] {
+            let profile = parse_profile("r", text).unwrap();
+            assert_eq!(profile.max_parallel_shell_calls, None);
+            let cfg = resolve_profile_config(&providers, &slice, &profile).unwrap();
+            assert_eq!(cfg.max_parallel_shell_calls, 10);
+        }
+        for value in [1usize, 10, 32] {
+            let text = format!("provider = \"Alpha\"\nmax_parallel_shell_calls = {value}\n");
+            let profile = parse_profile("r", &text).unwrap();
+            assert_eq!(profile.max_parallel_shell_calls, Some(value));
+            let cfg = resolve_profile_config(&providers, &slice, &profile).unwrap();
+            assert_eq!(cfg.max_parallel_shell_calls, value);
+            let rendered = render_profile(&profile, None);
+            assert!(rendered.contains(&format!("max_parallel_shell_calls = {value}")), "{rendered}");
+            assert_eq!(parse_profile("r", &rendered).unwrap(), profile);
+            let capture = render_capture(&profile, None);
+            assert!(capture.contains(&format!("max_parallel_shell_calls = {value}")), "{capture}");
+        }
+        let default_capture = render_capture(&Profile::builtin_default(), None);
+        assert!(default_capture.contains("max_parallel_shell_calls = 10"), "{default_capture}");
+        let template = profile_template("r");
+        assert!(template.contains("# max_parallel_shell_calls = 10"), "{template}");
+        assert!(parse_profile("r", &template).is_ok());
+
+        let edited = edit_profile_text(
+            "provider = \"Alpha\" # keep\n",
+            &ProfileChanges {
+                max_parallel_shell_calls: Some(Some(4)),
+                ..ProfileChanges::default()
+            },
+        );
+        assert!(edited.contains("# keep"), "{edited}");
+        assert!(edited.contains("max_parallel_shell_calls = 4"), "{edited}");
+        let parsed = parse_profile("r", &edited).unwrap();
+        assert_eq!(parsed.max_parallel_shell_calls, Some(4));
+        let cleared = edit_profile_text(
+            &edited,
+            &ProfileChanges {
+                max_parallel_shell_calls: Some(None),
+                ..ProfileChanges::default()
+            },
+        );
+        assert!(!cleared.contains("max_parallel_shell_calls ="), "{cleared}");
+        assert_eq!(parse_profile("r", &cleared).unwrap().max_parallel_shell_calls, None);
+
+        for invalid in [
+            "0", "-1", "\"10\"", "10.5", "true", "false", "33", "64", "999999999999999999999",
+        ] {
+            let err = parse_profile(
+                "x",
+                &format!("provider = \"Alpha\"\nmax_parallel_shell_calls = {invalid}\n"),
+            )
+            .unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains("max_parallel_shell_calls"), "{invalid}: {text}");
+            assert!(text.contains("malformed"), "{invalid}: {text}");
         }
     }
 }

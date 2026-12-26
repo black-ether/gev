@@ -3932,4 +3932,52 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn nt6_daemon_profile_parallel_shell_limit_defaults_and_rejects_invalid_values() {
+        let root = gev_ai::temp::TestDir::new("gev-daemon-nt6-limits");
+        std::fs::create_dir_all(root.join("profiles")).unwrap();
+        std::fs::write(
+            root.join("ai.toml"),
+            "[[providers]]\nname = \"Fixture\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"model-a\"\nauth = \"none\"\n",
+        )
+        .unwrap();
+        let mut request = request_from_turn(
+            &Turn::bare("q"),
+            &Selection::NONE,
+            "",
+            LogSetting::Off,
+            None,
+            false,
+        );
+        request.selection.profile = Some("work".to_string());
+        let profile = root.join("profiles").join("work.toml");
+        std::fs::write(&profile, "provider = \"Fixture\"\n").unwrap();
+        let cfg = resolve(&root, &request).expect("omitted limit resolves");
+        assert_eq!(cfg.max_parallel_shell_calls, 10);
+        for value in [1usize, 10, 32] {
+            std::fs::write(
+                &profile,
+                format!("provider = \"Fixture\"\nmax_parallel_shell_calls = {value}\n"),
+            )
+            .unwrap();
+            let cfg = resolve(&root, &request).expect("valid parallel limit resolves");
+            assert_eq!(cfg.max_parallel_shell_calls, value);
+        }
+        for invalid in [
+            "provider = \"Fixture\"\nmax_parallel_shell_calls = 0\n",
+            "provider = \"Fixture\"\nmax_parallel_shell_calls = -1\n",
+            "provider = \"Fixture\"\nmax_parallel_shell_calls = \"10\"\n",
+            "provider = \"Fixture\"\nmax_parallel_shell_calls = true\n",
+            "provider = \"Fixture\"\nmax_parallel_shell_calls = 10.5\n",
+            "provider = \"Fixture\"\nmax_parallel_shell_calls = 33\n",
+        ] {
+            std::fs::write(&profile, invalid).unwrap();
+            let error = resolve(&root, &request).expect_err("invalid parallel limit rejects");
+            assert!(
+                error.contains("max_parallel_shell_calls"),
+                "daemon profile load rejects explicitly: {error}"
+            );
+        }
+    }
 }

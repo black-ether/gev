@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 
 use super::*;
@@ -74,13 +74,24 @@ struct Slot {
     execution: ExecutionId,
 }
 
+enum SlotState {
+    Unprepared,
+    Prepared {
+        request: PreparedExecRequest,
+        executor: Arc<dyn ShellExecutor>,
+    },
+    Admitted,
+    Done,
+}
+
 pub(super) struct PendingBatch {
     origin: RequestOrigin,
     assistant: Message,
     slots: Vec<Slot>,
-    results: Vec<ToolResult>,
-    live: bool,
-    custody_blocked: bool,
+    states: Vec<SlotState>,
+    results: Vec<Option<ToolResult>>,
+    queue: VecDeque<usize>,
+    prepared: bool,
 }
 
 impl PendingBatch {
@@ -91,13 +102,6 @@ impl PendingBatch {
         calls
     }
 
-    pub(super) fn drained(&self) -> bool {
-        self.results.len() == self.slots.len()
-    }
-
-    pub(super) fn live_invocation(&self) -> Option<InvocationId> {
-        self.live.then(|| self.slots[self.results.len()].invocation)
-    }
 }
 
 fn serialize_request(
@@ -462,7 +466,7 @@ impl Session {
         self.cur_reasoning.clear();
         self.cancel = None;
         let origin = self.request_origin();
-        let slots = response
+        let slots: Vec<Slot> = response
             .calls
             .iter()
             .map(|call| {
@@ -489,6 +493,7 @@ impl Session {
                 slot
             })
             .collect();
+        let slot_count = slots.len();
         self.pending_batch = Some(PendingBatch {
             origin,
             assistant: Message::assistant(
@@ -497,9 +502,10 @@ impl Session {
                 response.calls,
             ),
             slots,
-            results: Vec::new(),
-            live: false,
-            custody_blocked: false,
+            states: (0..slot_count).map(|_| SlotState::Unprepared).collect(),
+            results: (0..slot_count).map(|_| None).collect(),
+            queue: VecDeque::new(),
+            prepared: false,
         });
         outcomes.push(Outcome::AnswerCompleted {
             usage: response.usage,
@@ -509,25 +515,20 @@ impl Session {
     }
 
     pub(super) fn advance_native_batch(&mut self, outcomes: &mut Vec<Outcome>) -> PollEnd {
-        while let Some(batch) = &self.pending_batch {
-            let next = batch.results.len();
-            if next == batch.slots.len() {
-                return self.commit_native_batch(outcomes);
-            }
-            let Slot {
-                execution,
-                invocation,
-            } = batch.slots[next];
-            let args = batch.calls()[next].decoded_arguments.clone();
-            let custody_blocked = batch.custody_blocked || self.execution_active();
-            let prepared = if custody_blocked {
-                self.pending_batch.as_mut().unwrap().custody_blocked = true;
-                Err((
-                    ToolResultError::Custody,
-                    "another execution or its cleanup is still active".into(),
-                ))
-            } else {
-                match args {
+        if self.pending_batch.is_none() {
+            return PollEnd::Finished;
+        }
+        if !self.pending_batch.as_ref().expect("checked above").prepared {
+            let count = self.pending_batch.as_ref().unwrap().slots.len();
+            for index in 0..count {
+                let (execution, args) = {
+                    let batch = self.pending_batch.as_ref().unwrap();
+                    (
+                        batch.slots[index].execution,
+                        batch.calls()[index].decoded_arguments.clone(),
+                    )
+                };
+                let prepared = match args {
                     Ok(args) => self
                         .prepare_native_execution(execution, args)
                         .map_err(|reason| (ToolResultError::Preparation, reason)),
@@ -540,50 +541,174 @@ impl Session {
                         };
                         Err((kind, error.to_string()))
                     }
-                }
-            };
-            let (error, refusal) = match prepared {
-                Ok((request, executor)) => {
-                    self.pending_batch.as_mut().unwrap().live = true;
-                    match self.start_execution(request, executor) {
-                        Ok(()) => return PollEnd::Running,
-                        Err(reason) => {
-                            self.pending_batch.as_mut().unwrap().live = false;
-                            (ToolResultError::Admission, reason.to_string())
-                        }
+                };
+                match prepared {
+                    Ok((request, executor)) => {
+                        let batch = self.pending_batch.as_mut().unwrap();
+                        batch.states[index] = SlotState::Prepared { request, executor };
+                        batch.queue.push_back(index);
+                    }
+                    Err((kind, reason)) => {
+                        self.refuse_slot(index, kind, reason, outcomes);
                     }
                 }
-                Err(refusal) => refusal,
+            }
+            if let Some(batch) = self.pending_batch.as_mut() {
+                batch.prepared = true;
+            }
+        }
+        loop {
+            if self.exec_live.len() >= self.parallel_limit() {
+                break;
+            }
+            let Some(index) = self
+                .pending_batch
+                .as_ref()
+                .and_then(|batch| batch.queue.front().copied())
+            else {
+                break;
             };
-            let reason = self.diagnostic_field(&refusal, 1024).text;
-            let text = format!("[gev shell: execution refused — {reason}; nothing ran]");
-            let origin = self.pending_batch.as_ref().unwrap().origin.clone();
-            if let Some(log) = &self.log {
-                log.refusal(
-                    ailog::ExecutionAttemptRecord {
-                        turn_id: origin.turn,
-                        execution_id: execution.0,
-                        disposition: "refused".into(),
-                        reason: reason.clone(),
-                    },
-                    origin.request,
-                    invocation,
+            let batch_origin = self.pending_batch.as_ref().unwrap().origin.clone();
+            if self.earlier_batch_custody_outstanding(&batch_origin) {
+                self.pending_batch.as_mut().unwrap().queue.pop_front();
+                self.refuse_slot(
+                    index,
+                    ToolResultError::Custody,
+                    "another execution or its cleanup is still active".to_string(),
+                    outcomes,
+                );
+                continue;
+            }
+            let admission = {
+                let batch = self.pending_batch.as_ref().unwrap();
+                match &batch.states[index] {
+                    SlotState::Prepared { executor, .. } => {
+                        executor.admission_status_with_pending(self.exec_live.len())
+                    }
+                    _ => crate::exec::AdmissionStatus::Ready,
+                }
+            };
+            match admission {
+                crate::exec::AdmissionStatus::Ready => {
+                    let (request, executor) = {
+                        let batch = self.pending_batch.as_mut().unwrap();
+                        batch.queue.pop_front();
+                        match std::mem::replace(&mut batch.states[index], SlotState::Admitted) {
+                            SlotState::Prepared { request, executor } => (request, executor),
+                            _ => continue,
+                        }
+                    };
+                    let invocation = self.pending_batch.as_ref().unwrap().slots[index].invocation;
+                    if let Err(reason) = self.start_execution(request, executor, Some(invocation)) {
+                        self.refuse_slot(
+                            index,
+                            ToolResultError::Admission,
+                            reason.to_string(),
+                            outcomes,
+                        );
+                    }
+                }
+                crate::exec::AdmissionStatus::CapacityFull => {
+                    if !self.exec_live.is_empty() {
+                        break;
+                    }
+                    self.pending_batch.as_mut().unwrap().queue.pop_front();
+                    self.refuse_slot(
+                        index,
+                        ToolResultError::Custody,
+                        "custody registry capacity exhausted; execution refused before spawn"
+                            .to_string(),
+                        outcomes,
+                    );
+                }
+                crate::exec::AdmissionStatus::Refused(reason) => {
+                    self.pending_batch.as_mut().unwrap().queue.pop_front();
+                    self.refuse_slot(index, ToolResultError::Custody, reason, outcomes);
+                }
+            }
+        }
+        let ready = self.pending_batch.as_ref().is_some_and(|batch| {
+            batch.prepared && batch.queue.is_empty() && self.exec_live.is_empty()
+        });
+        if ready {
+            let missing: Vec<usize> = {
+                let batch = self.pending_batch.as_ref().unwrap();
+                batch
+                    .results
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, result)| result.is_none().then_some(index))
+                    .collect()
+            };
+            for index in missing {
+                self.record_slot_at(
+                    index,
+                    ToolStatus::Failed,
+                    Some(ToolResultError::Execution),
+                    "[gev shell: result missing at drain]".into(),
+                    None,
+                    ArtifactStatus::None,
+                    Some(outcomes),
                 );
             }
-            outcomes.push(Outcome::ExecutionRefused {
-                execution_id: execution,
-                reason,
-            });
-            self.record_slot(
-                ToolStatus::Refused,
-                Some(error),
-                text,
-                None,
-                ArtifactStatus::None,
-                Some(outcomes),
+            return self.commit_native_batch(outcomes);
+        }
+        PollEnd::Running
+    }
+
+    fn earlier_batch_custody_outstanding(&self, origin: &RequestOrigin) -> bool {
+        self.executor.as_ref().is_some_and(exec::executor_failed)
+            || !self.transferred.is_empty()
+            || self.held_custody.iter().any(|item| {
+                (item.origin.turn, item.origin.request) != (origin.turn, origin.request)
+            })
+            || self.exec_unconfirmed.iter().any(|item| {
+                (item.origin.turn, item.origin.request) != (origin.turn, origin.request)
+            })
+    }
+
+    fn refuse_slot(
+        &mut self,
+        index: usize,
+        error: ToolResultError,
+        refusal: String,
+        outcomes: &mut Vec<Outcome>,
+    ) {
+        let reason = self.diagnostic_field(&refusal, 1024).text;
+        let text = format!("[gev shell: execution refused — {reason}; nothing ran]");
+        let (execution, invocation, origin) = {
+            let batch = self.pending_batch.as_ref().expect("active batch");
+            (
+                batch.slots[index].execution,
+                batch.slots[index].invocation,
+                batch.origin.clone(),
+            )
+        };
+        if let Some(log) = &self.log {
+            log.refusal(
+                ailog::ExecutionAttemptRecord {
+                    turn_id: origin.turn,
+                    execution_id: execution.0,
+                    disposition: "refused".into(),
+                    reason: reason.clone(),
+                },
+                origin.request,
+                invocation,
             );
         }
-        PollEnd::Finished
+        outcomes.push(Outcome::ExecutionRefused {
+            execution_id: execution,
+            reason,
+        });
+        self.record_slot_at(
+            index,
+            ToolStatus::Refused,
+            Some(error),
+            text,
+            None,
+            ArtifactStatus::None,
+            Some(outcomes),
+        );
     }
 
     fn prepare_native_execution(
@@ -681,17 +806,23 @@ impl Session {
         artifact_status: ArtifactStatus,
         outcomes: &mut Vec<Outcome>,
     ) {
-        let custody_blocked = self.execution_active();
-        let Some(batch) = self.pending_batch.as_mut() else {
+        let Some(index) = self
+            .pending_batch
+            .as_ref()
+            .and_then(|batch| batch.slots.iter().position(|slot| slot.execution == execution))
+        else {
             return;
         };
-        if !batch.live || batch.slots[batch.results.len()].execution != execution {
+        if self
+            .pending_batch
+            .as_ref()
+            .is_some_and(|batch| batch.results[index].is_some())
+        {
             return;
         }
-        batch.live = false;
-        batch.custody_blocked |= custody_blocked;
         let error = (status == ToolStatus::Failed).then_some(ToolResultError::Execution);
-        self.record_slot(
+        self.record_slot_at(
+            index,
             status,
             error,
             text,
@@ -701,42 +832,49 @@ impl Session {
         );
     }
 
-    fn record_slot(
+    fn record_slot_at(
         &mut self,
+        index: usize,
         status: ToolStatus,
         error: Option<ToolResultError>,
         text: String,
         artifact: Option<ArtifactReference>,
         artifact_status: ArtifactStatus,
         outcomes: Option<&mut Vec<Outcome>>,
-    ) {
+    ) -> bool {
         let limits = self
             .turn_config
             .as_ref()
             .map(|cfg| OutputLimits::configured(cfg.max_inline_output_bytes, cfg.max_inline_output_lines))
             .unwrap_or_default();
         let text = bounded_result(text, limits);
+        let log = self.log.clone();
         let batch = self.pending_batch.as_mut().expect("active batch");
-        let next = batch.results.len();
-        let slot = &batch.slots[next];
-        let call = &batch.calls()[next];
+        if batch.results[index].is_some() {
+            return false;
+        }
+        let invocation = batch.slots[index].invocation;
+        let execution = batch.slots[index].execution;
+        let provider_call_id = batch.calls()[index].provider_call_id.clone();
+        let ordinal = batch.calls()[index].ordinal;
+        let provider_index = batch.calls()[index].provider_index;
         let result = ToolResult {
-            invocation_id: slot.invocation,
-            provider_call_id: call.provider_call_id.clone(),
+            invocation_id: invocation,
+            provider_call_id: provider_call_id.clone(),
             status,
             bounded_text: text,
             error,
             artifact,
         };
-        if let Some(log) = &self.log {
+        if let Some(log) = &log {
             let mut payload = serde_json::json!({
                 "turn_id": batch.origin.turn,
                 "request_id": batch.origin.request,
-                "ordinal": call.ordinal,
-                "provider_index": call.provider_index,
-                "provider_call_id": result.provider_call_id,
-                "invocation_id": result.invocation_id,
-                "execution_id": slot.execution.0,
+                "ordinal": ordinal,
+                "provider_index": provider_index,
+                "provider_call_id": provider_call_id,
+                "invocation_id": invocation,
+                "execution_id": execution.0,
                 "status": status,
                 "error_kind": error,
                 "artifact_status": artifact_status.as_str(),
@@ -748,55 +886,62 @@ impl Session {
         }
         if let Some(outcomes) = outcomes {
             outcomes.push(Outcome::NativeToolSettled {
-                invocation_id: result.invocation_id,
-                execution_id: slot.execution,
+                invocation_id: invocation,
+                execution_id: execution,
                 status,
             });
         }
-        batch.results.push(result);
+        batch.results[index] = Some(result);
+        batch.states[index] = SlotState::Done;
+        true
     }
 
     pub(super) fn cancel_native_batch(&mut self) {
-        let Some(batch) = &self.pending_batch else {
+        let Some(batch) = self.pending_batch.take() else {
             return;
         };
-        let live = batch.live;
-        let remaining = batch.slots.len() - batch.results.len();
-        let executions: Vec<ExecutionId> =
-            batch.slots.iter().map(|slot| slot.execution).collect();
-        for execution_id in executions {
-            self.spool.cancel_execution(execution_id);
+        let origin = batch.origin.clone();
+        for slot in &batch.slots {
+            self.spool.cancel_execution(slot.execution);
         }
-        for index in 0..remaining {
-            let (status, detail) = if index == 0 && live {
-                (ToolStatus::Cancelled, "[gev shell: invocation cancelled]")
-            } else {
-                (
-                    ToolStatus::Skipped,
-                    "[gev shell: invocation skipped after cancellation]",
-                )
-            };
-            self.record_slot(
-                status,
+        let count = batch.slots.len();
+        self.pending_batch = Some(batch);
+        let missing: Vec<usize> = {
+            let batch = self.pending_batch.as_ref().unwrap();
+            batch
+                .results
+                .iter()
+                .enumerate()
+                .filter_map(|(index, result)| result.is_none().then_some(index))
+                .collect()
+        };
+        for index in missing {
+            self.record_slot_at(
+                index,
+                ToolStatus::Cancelled,
                 None,
-                detail.into(),
+                "[gev shell: invocation cancelled]".into(),
                 None,
                 ArtifactStatus::OmittedCancelled,
                 None,
             );
         }
-        let batch = self.pending_batch.take().unwrap();
-        self.record_batch(&batch.origin, batch.slots.len(), "cancelled");
+        self.pending_batch.take();
+        self.record_batch(&origin, count, "cancelled");
     }
 
     fn commit_native_batch(&mut self, outcomes: &mut Vec<Outcome>) -> PollEnd {
         let batch = self.pending_batch.take().expect("drained batch");
-        let result_links: Vec<(InvocationId, String)> = batch
+        let results: Vec<ToolResult> = batch
             .results
+            .into_iter()
+            .map(|result| result.expect("every slot has a result at drain"))
+            .collect();
+        let result_links: Vec<(InvocationId, String)> = results
             .iter()
             .map(|result| (result.invocation_id, result.provider_call_id.clone()))
             .collect();
-        let results = Message::tool_results(batch.results);
+        let results = Message::tool_results(results);
         let cfg = self.turn_config.as_ref().expect("committed turn");
         let key = match self.resolve_request_key(cfg) {
             KeyResolution::Key(value) => {

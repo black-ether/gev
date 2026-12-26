@@ -4416,3 +4416,50 @@ fn nt1_step4_cli_profile_resolves_inline_output_limits() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn nt6_cli_profile_parallel_shell_limit_defaults_and_rejects_invalid_values() {
+    let providers = AiProviders::from_toml_str(TWO_PROVIDERS);
+    let slice = gev_ai::aistate::AiSlice::default();
+    let dir = gev_ai::temp::TestDir::new("gev-nt6-profile-parallel");
+    let sel = Selection {
+        profile: Some("research".to_string()),
+        ..Selection::NONE
+    };
+    std::fs::write(dir.join("research.toml"), "provider = \"Alpha\"\n").unwrap();
+    let cfg = resolve_selection(&providers, &slice, &sel, &dir).unwrap();
+    assert_eq!(cfg.max_parallel_shell_calls, 10);
+    let builtin = resolve_selection(
+        &providers,
+        &slice,
+        &Selection::NONE,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(builtin.max_parallel_shell_calls, 10);
+    for value in [1usize, 10, 32] {
+        std::fs::write(
+            dir.join("research.toml"),
+            format!("provider = \"Alpha\"\nmax_parallel_shell_calls = {value}\n"),
+        )
+        .unwrap();
+        let cfg = resolve_selection(&providers, &slice, &sel, &dir).unwrap();
+        assert_eq!(cfg.max_parallel_shell_calls, value);
+    }
+    for invalid in [
+        "provider = \"Alpha\"\nmax_parallel_shell_calls = 0\n",
+        "provider = \"Alpha\"\nmax_parallel_shell_calls = -1\n",
+        "provider = \"Alpha\"\nmax_parallel_shell_calls = \"10\"\n",
+        "provider = \"Alpha\"\nmax_parallel_shell_calls = true\n",
+        "provider = \"Alpha\"\nmax_parallel_shell_calls = 10.5\n",
+        "provider = \"Alpha\"\nmax_parallel_shell_calls = 33\n",
+    ] {
+        std::fs::write(dir.join("research.toml"), invalid).unwrap();
+        let err = resolve_selection(&providers, &slice, &sel, &dir).unwrap_err();
+        assert!(
+            err.contains("max_parallel_shell_calls"),
+            "embedded profile load rejects explicitly: {err}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

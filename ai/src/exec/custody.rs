@@ -128,7 +128,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{
-    CustodyId, CustodyPhase, CustodyReport, DispatchId, ExecControl, ExecutionId, ShutdownOutcome,
+    AdmissionStatus, CustodyId, CustodyPhase, CustodyReport, DispatchId, ExecControl,
+    ExecutionId, ShutdownOutcome,
 };
 
 /// Concurrent dispatches with a held barrier or an outstanding resource obligation.
@@ -627,6 +628,51 @@ impl EntryShared {
             age: s.started.elapsed(),
             last_error: s.last_error.clone(),
             resources_not_reclaimed: s.resources_not_reclaimed,
+        }
+    }
+}
+
+enum AdmissionBlock {
+    Closed,
+    Unbound,
+    AccountingFault,
+    CleanupUnsettled(usize),
+    DepositAuthorities(usize),
+    Capacity(usize),
+    ReportCapacity,
+}
+
+impl AdmissionBlock {
+    fn reserve_message(&self) -> String {
+        match self {
+            AdmissionBlock::Closed => {
+                "custody registry is shut down; execution refused before spawn".to_string()
+            }
+            AdmissionBlock::Unbound => {
+                "embedded custody registry refuses an unbound executor handle; \
+                 execution refused before spawn"
+                    .to_string()
+            }
+            AdmissionBlock::AccountingFault => {
+                "embedded custody registry deposit accounting faulted; \
+                 execution refused before spawn"
+                    .to_string()
+            }
+            AdmissionBlock::CleanupUnsettled(charged) => format!(
+                "embedded custody registry requires earlier cleanup to be settled \
+                 ({charged} charged); execution refused before spawn"
+            ),
+            AdmissionBlock::DepositAuthorities(authorities) => format!(
+                "embedded custody registry has {authorities} live deposit authorities; \
+                 execution refused before spawn"
+            ),
+            AdmissionBlock::Capacity(active) => format!(
+                "custody registry capacity exhausted ({active} charged of {CUSTODY_REGISTRY_CAPACITY}); execution refused before spawn"
+            ),
+            AdmissionBlock::ReportCapacity => {
+                "custody registry report capacity exhausted; execution refused before spawn"
+                    .to_string()
+            }
         }
     }
 }
@@ -1250,6 +1296,78 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
         }
     }
 
+    fn admission_block_locked(&self, map: &RegistryMap, pending: usize) -> Result<(), AdmissionBlock> {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(AdmissionBlock::Closed);
+        }
+        let mut active = 0usize;
+        let mut blocked = 0usize;
+        let mut live_authorities = 0usize;
+        let mut reports = 0usize;
+        let mut evictable = false;
+        for shared in map.entries.values() {
+            let s = shared.lock();
+            if !s.report_evicted {
+                reports += 1;
+                if s.phase.releases_barrier() && s.holder_observed {
+                    evictable = true;
+                }
+            }
+            if !s.charged() {
+                continue;
+            }
+            active += 1;
+            let live = matches!(
+                s.owner,
+                ResourceState::Active | ResourceState::Reclaimer
+            ) && matches!(s.phase, CustodyPhase::Running | CustodyPhase::Cleaning);
+            if live {
+                live_authorities = live_authorities.saturating_add(s.live_deposit_handles);
+            } else {
+                blocked += 1;
+            }
+        }
+        if map.embedded_bound {
+            if !self.caller_bound {
+                return Err(AdmissionBlock::Unbound);
+            }
+            if self.inner.deposit_accounting_fault.load(Ordering::SeqCst) {
+                return Err(AdmissionBlock::AccountingFault);
+            }
+            if blocked != 0 {
+                return Err(AdmissionBlock::CleanupUnsettled(blocked));
+            }
+            let authorities = self.inner.deposit_authorities.load(Ordering::SeqCst);
+            if authorities > live_authorities {
+                return Err(AdmissionBlock::DepositAuthorities(authorities));
+            }
+        }
+        if active.saturating_add(pending) >= self.inner.capacity {
+            return Err(AdmissionBlock::Capacity(active));
+        }
+        if reports >= self.inner.capacity.saturating_mul(2) && !evictable {
+            return Err(AdmissionBlock::ReportCapacity);
+        }
+        Ok(())
+    }
+
+    /// Non-consuming admission view for Session queueing. Mirrors reserve's
+    /// embedded fences and capacity checks without mutating registry state.
+    pub(crate) fn admission_status(&self) -> AdmissionStatus {
+        self.admission_status_with_pending(0)
+    }
+
+    pub(crate) fn admission_status_with_pending(&self, pending: usize) -> AdmissionStatus {
+        let map = self.map_lock();
+        match self.admission_block_locked(&map, pending) {
+            Ok(()) => AdmissionStatus::Ready,
+            Err(AdmissionBlock::Capacity(_) | AdmissionBlock::ReportCapacity) => {
+                AdmissionStatus::CapacityFull
+            }
+            Err(block) => AdmissionStatus::Refused(block.reserve_message()),
+        }
+    }
+
     /// Reserve bounded capacity and reclaimer availability before resource
     /// creation. On success the returned reservation must be settled by
     /// exactly one of: `cancel_no_spawn` (no resource was created), the
@@ -1278,35 +1396,14 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
                 "custody registry is shut down; execution refused before spawn".to_string(),
             );
         }
-        let active = map.entries.values().filter(|s| s.lock().charged()).count();
-        if map.embedded_bound {
-            if !self.caller_bound {
-                return Err(
-                    "embedded custody registry refuses an unbound executor handle; \
-                     execution refused before spawn"
-                        .to_string(),
-                );
-            }
-            if self.inner.deposit_accounting_fault.load(Ordering::SeqCst) {
-                return Err(
-                    "embedded custody registry deposit accounting faulted; \
-                     execution refused before spawn"
-                        .to_string(),
-                );
-            }
-            if active != 0 {
+        if let Err(block) = self.admission_block_locked(&map, 0) {
+            if let AdmissionBlock::Capacity(active) = block {
                 return Err(format!(
-                    "embedded custody registry requires the previous execution's \
-                     ownership to be settled ({active} charged); execution refused before spawn"
+                    "custody registry capacity exhausted ({active} charged of {}); execution refused before spawn",
+                    self.inner.capacity
                 ));
             }
-            let authorities = self.inner.deposit_authorities.load(Ordering::SeqCst);
-            if authorities != 0 {
-                return Err(format!(
-                    "embedded custody registry has {authorities} live deposit authorities; \
-                     execution refused before spawn"
-                ));
-            }
+            return Err(block.reserve_message());
         }
         #[cfg(test)]
         crate::exec::custody::se3_seams::maybe_block_reserve_before_insert(&self.inner);
@@ -1316,12 +1413,6 @@ impl<B: CustodyBackend> CustodyRegistry<B> {
                  execution refused before spawn"
                     .to_string(),
             );
-        }
-        if active >= self.inner.capacity {
-            return Err(format!(
-                "custody registry capacity exhausted ({active} charged of {}); execution refused before spawn",
-                self.inner.capacity
-            ));
         }
         // Evict only released, explicitly holder-acknowledged terminal
         // reports so outstanding status and Session observation remain

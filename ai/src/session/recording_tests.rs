@@ -86,10 +86,10 @@ fn d2_recording_cannot_change_join_publication() {
                     let (sent, wait) = mpsc::channel();
                     let (resume, gate) = mpsc::channel();
                     s.gate_worker_return(sent, gate);
-                    s.start_execution(request(dispatch), mock.clone())
+                    s.start_execution(request(dispatch), mock.clone(), None)
                         .unwrap();
                     wait.recv_timeout(LIMIT).unwrap();
-                    let ticket = &s.exec_handle.as_ref().unwrap().ticket;
+                    let ticket = &s.exec_live.first().unwrap().ticket;
                     let counts = ticket.proof_probe();
                     let pause = transfer
                         .then(|| ticket.pause(if unwind { "publication" } else { "joined" }));
@@ -113,7 +113,7 @@ fn d2_recording_cannot_change_join_publication() {
                     } else {
                         resume.send(()).unwrap();
                         let deadline = Instant::now() + LIMIT;
-                        while s.exec_handle.is_some() {
+                        while !s.exec_live.is_empty() {
                             s.poll_execution_result(&mut out);
                             assert!(Instant::now() < deadline);
                             std::thread::yield_now();
@@ -192,7 +192,7 @@ fn d2_retirement_before_worker_entry() {
         s.waiter_exit = Some(ack);
         let mock = Arc::new(MockExecutor::new());
         let dispatch = DispatchId::mint();
-        s.start_execution(request(dispatch), mock.clone())
+        s.start_execution(request(dispatch), mock.clone(), None)
             .unwrap();
         s.cancel();
         assert!(s.attach_executor(Arc::new(MockExecutor::new())).is_err());

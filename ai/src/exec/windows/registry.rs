@@ -52,6 +52,14 @@ impl WindowsOwnershipRegistry {
         self.registry.pending_deposit_authorities()
     }
 
+    pub(crate) fn admission_status(&self) -> crate::exec::AdmissionStatus {
+        self.registry.admission_status()
+    }
+
+    pub(crate) fn admission_status_with_pending(&self, pending: usize) -> crate::exec::AdmissionStatus {
+        self.registry.admission_status_with_pending(pending)
+    }
+
     #[cfg(test)]
     pub(super) fn fixture() -> Self {
         Self::with_capacity(crate::exec::custody::CUSTODY_REGISTRY_CAPACITY)

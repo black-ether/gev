@@ -148,43 +148,90 @@ impl Session {
 
     pub fn execution_hold(&mut self) -> Option<ExecutionHold> {
         self.refresh_custody_hold();
-        let (origin, execution_id, dispatch_id) = self.hold_key.as_ref()?;
-        let (stage, token) = if let Some(LiveWorker { handle, .. }) = &self.exec_handle {
-            (
-                if handle.worker.is_finished() {
-                    HoldStage::ResultPending
-                } else {
-                    HoldStage::Live
-                },
-                None,
-            )
-        } else if let Some(watch) = &self.custody {
-            match watch.status() {
+        if let Some(worker) = self.exec_live.first() {
+            let origin = worker.description.origin.clone();
+            let execution_id = worker.handle.execution_id;
+            let dispatch_id = worker.handle.dispatch_id;
+            let stage = if worker.handle.worker.is_finished() {
+                HoldStage::ResultPending
+            } else {
+                HoldStage::Live
+            };
+            return Some(ExecutionHold {
+                origin,
+                execution_id,
+                dispatch_id,
+                stage,
+                token: None,
+            });
+        }
+        if let Some(item) = self.transferred.first() {
+            let (stage, token) = match item.watch.status() {
                 (false, _) => (HoldStage::Transferring, None),
                 (true, Some(id)) => (HoldStage::Held, Some(id)),
                 (true, None) => (HoldStage::Unconfirmed, None),
-            }
-        } else if let Some((_, id)) = self.exec_custody.as_ref() {
-            (HoldStage::Held, Some(*id))
-        } else if self.exec_unconfirmed.is_some() || exec::custody_failure(*dispatch_id).is_some() {
-            (HoldStage::Unconfirmed, None)
-        } else {
-            return None;
-        };
-        Some(ExecutionHold {
-            origin: origin.clone(),
-            execution_id: *execution_id,
-            dispatch_id: *dispatch_id,
-            stage,
-            token,
-        })
+            };
+            return Some(ExecutionHold {
+                origin: item.origin.clone(),
+                execution_id: item.execution_id,
+                dispatch_id: item.dispatch_id,
+                stage,
+                token,
+            });
+        }
+        if let Some(item) = self.held_custody.first() {
+            return Some(ExecutionHold {
+                origin: item.origin.clone(),
+                execution_id: item.execution_id,
+                dispatch_id: item.dispatch_id,
+                stage: HoldStage::Held,
+                token: Some(item.custody_id),
+            });
+        }
+        if let Some(item) = self.exec_unconfirmed.first() {
+            return Some(ExecutionHold {
+                origin: item.origin.clone(),
+                execution_id: item.execution_id,
+                dispatch_id: item.dispatch_id,
+                stage: HoldStage::Unconfirmed,
+                token: None,
+            });
+        }
+        let (origin, execution_id, dispatch_id) = self.last_hold.as_ref()?;
+        if exec::custody_failure(*dispatch_id).is_some() {
+            return Some(ExecutionHold {
+                origin: origin.clone(),
+                execution_id: *execution_id,
+                dispatch_id: *dispatch_id,
+                stage: HoldStage::Unconfirmed,
+                token: None,
+            });
+        }
+        None
     }
 
     pub fn retirement_summary(&self) -> Option<exec::RetirementSummary> {
-        self.custody
-            .as_ref()
-            .and_then(CustodyWatch::summary)
-            .or_else(|| self.terminal.clone())
+        self.transferred
+            .iter()
+            .find_map(|item| item.watch.summary())
+            .or_else(|| self.terminals.last().cloned())
+    }
+
+    pub fn retirement_summary_for(
+        &self,
+        execution_id: ExecutionId,
+    ) -> Option<exec::RetirementSummary> {
+        self.transferred
+            .iter()
+            .filter_map(|item| item.watch.summary())
+            .find(|summary| summary.execution_id == execution_id)
+            .or_else(|| {
+                self.terminals
+                    .iter()
+                    .rev()
+                    .find(|summary| summary.execution_id == execution_id)
+                    .cloned()
+            })
     }
 
     /// Also covers last-holder failures from a different Session attached to
@@ -194,7 +241,10 @@ impl Session {
     }
 
     pub fn live_dispatch(&self) -> Option<DispatchDescription> {
-        self.live_description.clone()
+        self.exec_live
+            .first()
+            .map(|worker| worker.description.clone())
+            .or_else(|| self.transferred.first().map(|item| item.description.clone()))
     }
 
     pub fn request_ordinal(&self) -> u64 {

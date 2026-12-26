@@ -1237,7 +1237,7 @@ fn se3_a_bind_and_reserve_races_are_linearized_under_the_map_lock() {
 }
 
 #[test]
-fn se3_a_two_bound_reservations_are_serialized_into_exactly_one_admission() {
+fn se3_a_two_bound_reservations_serialize_and_admit_concurrently() {
     use crate::exec::custody::se3_seams;
 
     let registry = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 4);
@@ -1258,21 +1258,17 @@ fn se3_a_two_bound_reservations_are_serialized_into_exactly_one_admission() {
         "second reservation must serialize behind the map lock"
     );
     gate.release();
-    let one = first.join().unwrap();
-    let two = second.join().unwrap();
-    let (winner, winner_dispatch, loser_error, loser_dispatch) = match (one, two) {
-        (Ok(winner), Err(loser_error)) => (winner, DispatchId(1), loser_error, DispatchId(2)),
-        (Err(loser_error), Ok(winner)) => (winner, DispatchId(2), loser_error, DispatchId(1)),
-        (Ok(_), Ok(_)) => panic!("both reservations succeeded"),
-        (Err(_), Err(_)) => panic!("both reservations failed"),
-    };
-    assert!(loser_error.contains("settled"), "{loser_error}");
-    assert_eq!(registry.resources().len(), 1);
-    assert!(registry.status_for_dispatch(winner_dispatch).is_some());
-    assert!(registry.status_for_dispatch(loser_dispatch).is_none());
-    winner.cancel_no_spawn();
+    let one = first.join().unwrap().expect("first sibling admitted");
+    let two = second.join().unwrap().expect("second sibling admitted concurrently");
+    assert_eq!(registry.resources().len(), 2);
+    assert_eq!(registry.resources().iter().filter(|r| r.charged).count(), 2);
+    assert!(registry.status_for_dispatch(DispatchId(1)).is_some());
+    assert!(registry.status_for_dispatch(DispatchId(2)).is_some());
+    one.cancel_no_spawn();
+    two.cancel_no_spawn();
     assert!(registry.resources().is_empty());
-    assert!(registry.status_for_dispatch(winner_dispatch).is_none());
+    assert!(registry.status_for_dispatch(DispatchId(1)).is_none());
+    assert!(registry.status_for_dispatch(DispatchId(2)).is_none());
 }
 
 #[test]

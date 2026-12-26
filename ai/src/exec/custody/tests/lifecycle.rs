@@ -686,32 +686,39 @@ fn se3_a_shutdown_races_reserve_and_bind_atomically_on_embedded_core() {
     inside.release();
     let row = worker.join().unwrap();
     let bound = binding.join().unwrap();
-    assert!(bound.reserve(DispatchId(2), ExecutionId(2), ExecControl::new()).is_err());
+    let sibling = bound
+        .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+        .expect("live running sibling is admitted concurrently after bind");
+    assert_eq!(registry.resources().iter().filter(|r| r.charged).count(), 2);
     row.cancel_no_spawn();
-    bound.reserve(DispatchId(2), ExecutionId(2), ExecControl::new()).unwrap().cancel_no_spawn();
+    sibling.cancel_no_spawn();
+    assert!(registry.resources().is_empty());
 }
 
 #[test]
 fn se3_a_embedded_admission_refuses_every_charged_state_and_admits_after_release() {
-    // 1. Active Running row seeded before binding.
+    // 1. Batch siblings hold charges concurrently, including a live
+    // deposit authority tied to a running sibling; rollback restores empty
+    // admission.
     {
         let registry = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 2);
         let reservation = reserve(&registry, 1);
-        let id = reservation.id();
-        let bound = registry.bind_embedded().expect("bind with running row");
-        let err = bound
+        let deposit = reservation.deposit_handle();
+        assert_eq!(registry.pending_deposit_authorities(), Ok(1));
+        let bound = registry.bind_embedded().expect("bind with running sibling");
+        let sibling = bound
             .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
-            .err()
-            .expect("running row blocks embedded admission");
-        assert!(err.contains("settled"), "{err}");
-        assert_eq!(registry.resources().len(), 1);
-        assert!(registry.status_for_dispatch(DispatchId(2)).is_none());
-        assert_eq!(registry.resources()[0].report.custody_id, id);
+            .expect("running sibling admitted concurrently");
+        assert_eq!(registry.resources().len(), 2);
+        assert_eq!(registry.resources().iter().filter(|r| r.charged).count(), 2);
+        assert!(registry.status_for_dispatch(DispatchId(2)).is_some());
+        sibling.cancel_no_spawn();
+        drop(deposit);
         reservation.cancel_no_spawn();
         assert!(registry.resources().is_empty());
         let next = bound
-            .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
-            .expect("admit after rollback");
+            .reserve(DispatchId(3), ExecutionId(3), ExecControl::new())
+            .expect("admit after all siblings released");
         next.cancel_no_spawn();
     }
 
@@ -924,4 +931,47 @@ fn se3_a_embedded_admission_refuses_every_charged_state_and_admits_after_release
             ShutdownOutcome::Outstanding(_)
         ));
     }
+}
+
+#[test]
+fn embedded_admission_status_allows_live_siblings_and_reports_blocked_cleanup() {
+    let registry = CustodyRegistry::with_backend_capacity(FakeBackend::new(), 2);
+    let bound = registry.bind_embedded().expect("bind");
+    let first = bound
+        .reserve(DispatchId(1), ExecutionId(1), ExecControl::new())
+        .expect("first sibling");
+    let first_id = first.id();
+    assert_eq!(bound.admission_status(), crate::exec::AdmissionStatus::Ready);
+    let second = bound
+        .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+        .expect("second sibling");
+    assert_eq!(
+        bound.admission_status(),
+        crate::exec::AdmissionStatus::CapacityFull,
+        "capacity is bounded even with live siblings"
+    );
+    second.cancel_no_spawn();
+    assert_eq!(
+        bound.admission_status_with_pending(1),
+        crate::exec::AdmissionStatus::CapacityFull,
+        "a pending sibling consumes a capacity slot before its reservation"
+    );
+    assert_eq!(bound.admission_status_with_pending(0), crate::exec::AdmissionStatus::Ready);
+    let second = bound
+        .reserve(DispatchId(2), ExecutionId(2), ExecControl::new())
+        .expect("second sibling");
+    second.cancel_no_spawn();
+    assert_eq!(bound.admission_status(), crate::exec::AdmissionStatus::Ready);
+    first.mark_post_fork();
+    drop(first);
+    match bound.admission_status() {
+        crate::exec::AdmissionStatus::Refused(reason) => {
+            assert!(reason.contains("settled"), "{reason}");
+            assert!(reason.contains("cleanup"), "{reason}");
+        }
+        other => panic!("expected cleanup refusal, got {other:?}"),
+    }
+    let abandoned = bound.abandon(first_id).expect("abandon earlier cleanup");
+    assert_eq!(abandoned.phase, CustodyPhase::Abandoned);
+    assert_eq!(bound.admission_status(), crate::exec::AdmissionStatus::Ready);
 }

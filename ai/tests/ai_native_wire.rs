@@ -56,6 +56,7 @@ fn cfg(base_url: &str) -> AiConfig {
         context_policy: ai::ContextPolicy::Full,
         max_inline_output_bytes: ai::DEFAULT_MAX_INLINE_OUTPUT_BYTES,
         max_inline_output_lines: ai::DEFAULT_MAX_INLINE_OUTPUT_LINES,
+        max_parallel_shell_calls: ai::DEFAULT_MAX_PARALLEL_SHELL_CALLS,
         profile_name: "default".to_string(),
         capabilities: ai::Capabilities::default(),
     }
@@ -408,6 +409,9 @@ fn shell_declaration_and_structured_message_encoding_preserve_tool_free_shape() 
     assert!(description.contains("cwd defaults to the pinned invocation directory"));
     assert!(description.contains("timeout_s defaults to 300"));
     assert!(description.contains("honoured as given"));
+    assert!(description.contains(
+        "Calls in one response run in parallel. Only group independent commands; run dependent ones in later responses."
+    ));
     assert!(!description.contains("clamped to 600"));
     assert!(!description.contains("defaults to 120"));
     assert!(!description.contains("executable"));

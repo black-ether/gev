@@ -8,9 +8,9 @@ mod observation;
 pub use observation::*;
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::ailog::{self, AiLogger, RequestTrace, SecretSet, TargetInfo};
@@ -444,6 +444,9 @@ struct LiveWorker {
     handle: ExecHandle,
     ticket: exec::WaiterTicket,
     rx: Receiver<ExecResult>,
+    progress: ExecProgress,
+    description: DispatchDescription,
+    completion_order: Arc<AtomicU64>,
 }
 
 struct ExecProgress {
@@ -453,8 +456,85 @@ struct ExecProgress {
     sink: Arc<dyn ExecutionSink>,
 }
 
+/// Admission-order fence for execution_start records. Workers still write
+/// their own start event (preserving late-start semantics for a worker that
+/// never entered), but they publish in the order Session admitted them.
+struct ShellStartOrder {
+    next: Mutex<u64>,
+    ready: Condvar,
+}
+
+impl ShellStartOrder {
+    fn new() -> ShellStartOrder {
+        ShellStartOrder {
+            next: Mutex::new(0),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn publish(&self, seq: u64, write: impl FnOnce()) {
+        let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        while *next != seq {
+            next = self.ready.wait(next).unwrap_or_else(|e| e.into_inner());
+        }
+        let guard = AdvanceStart {
+            order: self,
+            _armed: true,
+        };
+        drop(next);
+        write();
+        drop(guard);
+    }
+}
+
+struct AdvanceStart<'a> {
+    order: &'a ShellStartOrder,
+    _armed: bool,
+}
+
+impl Drop for AdvanceStart<'_> {
+    fn drop(&mut self) {
+        let mut next = self.order.next.lock().unwrap_or_else(|e| e.into_inner());
+        *next = next.saturating_add(1);
+        self.order.ready.notify_all();
+    }
+}
+
+struct CompletionFinalizer {
+    order: Arc<AtomicU64>,
+    counter: Arc<AtomicU64>,
+}
+
+impl Drop for CompletionFinalizer {
+    fn drop(&mut self) {
+        let next = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+        self.order.store(next, Ordering::SeqCst);
+    }
+}
+
+/// A live handle transferred to the custody joiner on reset/cancel/drop.
+struct TransferredExecution {
+    watch: CustodyWatch,
+    origin: RequestOrigin,
+    execution_id: ExecutionId,
+    dispatch_id: DispatchId,
+    description: DispatchDescription,
+}
+
+/// A registry charge the Session is still tracking after a result was
+/// delivered (unresolved cleanup or token-backed custody).
+struct HeldCustody {
+    origin: RequestOrigin,
+    executor: Arc<dyn ShellExecutor>,
+    execution_id: ExecutionId,
+    dispatch_id: DispatchId,
+    custody_id: CustodyId,
+    token_backed: bool,
+}
+
 #[derive(Clone)]
 struct UnconfirmedCustody {
+    origin: RequestOrigin,
     executor: Arc<dyn ShellExecutor>,
     dispatch_id: DispatchId,
     execution_id: ExecutionId,
@@ -619,7 +699,6 @@ pub struct Session {
     /// one is attached, so resolved keys are scrubbed from records.
     secrets: SecretSet,
     last_request: Option<RequestSnapshot>,
-    live_description: Option<DispatchDescription>,
     #[cfg(feature = "test-support")]
     worker_gate: Option<Receiver<()>>,
     #[cfg(feature = "test-support")]
@@ -633,39 +712,25 @@ pub struct Session {
     waiter_exit: Option<mpsc::Sender<()>>,
     #[cfg(test)]
     entry_gate: Option<Receiver<()>>,
-    exec_handle: Option<LiveWorker>,
+    /// The bounded set of live executions admitted for the current batch.
+    exec_live: Vec<LiveWorker>,
     execution_transition: Option<ExecutionTransition>,
-    hold_key: Option<(RequestOrigin, ExecutionId, DispatchId)>,
-    terminal: Option<exec::RetirementSummary>,
-    /// Completion barrier for an execution transferred to custody
-    /// (reset/cancel/drop, SE1-C2): the transferred worker remains an
-    /// outstanding execution until the joiner finishes and cleanup
-    /// is confirmed complete.
-    custody: Option<CustodyWatch>,
-    /// SE2a.3 registry custody barrier: set when a delivered
-    /// result carried a custody token whose registry phase has
-    /// not released the barrier. The Session barrier (send /
-    /// dispatch / attach / conflicting execution refusals) stays
-    /// held while this is present; `poll` refreshes it from the
-    /// executor's custody status without ever blocking on
-    /// cleanup. Distinct from `custody` above (the SE1 worker
-    /// joiner watch), which tracks a transferred *worker*; this
-    /// tracks *process custody* after the worker was joined and
-    /// the result delivered.
-    exec_custody: Option<(Arc<dyn ShellExecutor>, CustodyId)>,
-    token_backed: bool,
-    /// Progress forwarding source for the live execution
-    /// (SE2a.3-C1): executor, dispatch identity, bounded session
-    /// mailbox (populated by the MailboxSink handed to every
-    /// executor including the mock), and the host sink. On `poll`,
-    /// snapshots are pulled and forwarded to the host sink — so host
-    /// sink code runs on the host's poll thread, never on a
-    /// supervisor or worker thread.
-    exec_progress: Option<ExecProgress>,
-    /// Non-Complete live result delivered without any custody token
-    /// or recoverable per-dispatch report (SE2a.3-C1). Keeps the
-    /// barrier fail-closed instead of silently releasing it.
-    exec_unconfirmed: Option<UnconfirmedCustody>,
+    last_hold: Option<(RequestOrigin, ExecutionId, DispatchId)>,
+    terminals: Vec<exec::RetirementSummary>,
+    /// Handles transferred to the custody joiner (reset/cancel/drop):
+    /// each remains an outstanding execution until its joiner proves
+    /// termination and cleanup confirmation.
+    transferred: Vec<TransferredExecution>,
+    /// Registry charges tracked after result delivery while their
+    /// cleanup/barrier is unresolved.
+    held_custody: Vec<HeldCustody>,
+    /// Non-Complete live results delivered without any custody token
+    /// or recoverable per-dispatch report. Keeps the barrier held.
+    exec_unconfirmed: Vec<UnconfirmedCustody>,
+    /// Admission-order sequence for execution_start records.
+    shell_start_seq: u64,
+    shell_start_order: Arc<ShellStartOrder>,
+    shell_completion_counter: Arc<AtomicU64>,
     /// Per-session execution identity sequence (never reset).
     shell_exec_seq: u64,
     /// Per-turn provider request sequence, independent of logging.
@@ -735,7 +800,6 @@ impl Session {
             spool: exec::spool::SpoolManager::new(),
             secrets: SecretSet::new(),
             last_request: None,
-            live_description: None,
             #[cfg(feature = "test-support")]
             worker_gate: None,
             #[cfg(feature = "test-support")]
@@ -748,15 +812,16 @@ impl Session {
             waiter_exit: None,
             #[cfg(test)]
             entry_gate: None,
-            exec_handle: None,
+            exec_live: Vec::new(),
             execution_transition: None,
-            hold_key: None,
-            terminal: None,
-            custody: None,
-            exec_custody: None,
-            token_backed: false,
-            exec_unconfirmed: None,
-            exec_progress: None,
+            last_hold: None,
+            terminals: Vec::new(),
+            transferred: Vec::new(),
+            held_custody: Vec::new(),
+            exec_unconfirmed: Vec::new(),
+            shell_start_seq: 0,
+            shell_start_order: Arc::new(ShellStartOrder::new()),
+            shell_completion_counter: Arc::new(AtomicU64::new(0)),
             shell_exec_seq: 0,
             turn_request_seq: 0,
             invocation_seq: 0,
@@ -971,16 +1036,12 @@ impl Session {
     /// B13; decision 1).
     fn execution_attachment_refusal(&self) -> Option<LoggerAttachRefusal> {
         if self.executor_retirement_pending() { return Some(LoggerAttachRefusal::CustodyOutstanding); }
-        if self.exec_handle.is_some() {
+        if !self.exec_live.is_empty() {
             return Some(LoggerAttachRefusal::ExecutionActive);
         }
-        if self.exec_custody.is_some()
-            || self.exec_unconfirmed.is_some()
-            || self
-                .custody
-                .as_ref()
-                .map(CustodyWatch::outstanding)
-                .unwrap_or(false)
+        if !self.held_custody.is_empty()
+            || !self.exec_unconfirmed.is_empty()
+            || self.transferred.iter().any(|t| t.watch.outstanding())
         {
             return Some(LoggerAttachRefusal::CustodyOutstanding);
         }
@@ -1285,66 +1346,76 @@ impl Session {
         }
     }
 
-    /// SE2a.3: refresh the registry custody hold from the
-    /// executor's current status (non-blocking). Called from
-    /// `poll` and from the `&mut self` entry points that consult
-    /// the barrier (`send`, `start_execution`), so a barrier release is
-    /// observed at the first consultation after the registry
-    /// confirms it — never on elapsed time, and a missing entry
+    /// SE2a.3: refresh every tracked registry custody hold from the
+    /// executor's current status (non-blocking). Called from `poll` and
+    /// from the `&mut self` entry points that consult the barrier, so a
+    /// barrier release is observed at the first consultation after the
+    /// registry confirms it — never on elapsed time, and a missing entry
     /// is never treated as reclaimed.
     fn refresh_custody_hold(&mut self) {
-        if let Some((executor, custody_id)) = self.exec_custody.clone() {
-            let row = self.held_token_report(&executor, custody_id);
-            self.token_backed = row.is_some();
-            if let Some(report) = row {
-                if report.phase.releases_barrier() {
-                    executor.acknowledge_custody(custody_id);
-                    self.exec_custody = None;
+        let held = std::mem::take(&mut self.held_custody);
+        for mut item in held {
+            let row = Self::held_token_report(&item);
+            item.token_backed = row.is_some();
+            match row {
+                Some(report) if report.phase.releases_barrier() => {
+                    item.executor.acknowledge_custody(item.custody_id);
                 }
+                _ => self.held_custody.push(item),
             }
         }
-        if let Some(unconfirmed) = &self.exec_unconfirmed {
-            if let Some(report) = unconfirmed.recover() {
-                let executor = unconfirmed.executor.clone();
+        let unconfirmed = std::mem::take(&mut self.exec_unconfirmed);
+        for item in unconfirmed {
+            if let Some(report) = item.recover() {
+                let executor = item.executor.clone();
                 if report.phase.releases_barrier() {
                     executor.acknowledge_custody(report.custody_id);
-                    self.exec_unconfirmed = None;
                 } else {
-                    self.token_backed = true;
-                    self.exec_custody = Some((executor, report.custody_id));
-                    self.exec_unconfirmed = None;
+                    self.held_custody.push(HeldCustody {
+                        origin: item.origin,
+                        executor,
+                        execution_id: item.execution_id,
+                        dispatch_id: item.dispatch_id,
+                        custody_id: report.custody_id,
+                        token_backed: true,
+                    });
                 }
+            } else {
+                self.exec_unconfirmed.push(item);
             }
         }
-        if let Some(watch) = self.custody.clone() {
-            if !watch.outstanding() {
-                self.terminal = watch.summary();
-                // The transferred watch is settled (including an
-                // acknowledged report that was later evicted). Clear
-                // the settled Session watch so it cannot resurrect the
-                // barrier or retain a stale executor reference.
-                self.custody = None;
-                self.live_description = None;
+        let transferred = std::mem::take(&mut self.transferred);
+        for item in transferred {
+            if item.watch.outstanding() {
+                self.transferred.push(item);
+            } else {
+                if let Some(summary) = item.watch.summary() {
+                    self.terminals.push(summary);
+                }
             }
         }
     }
 
-    fn held_token_report(&self, executor: &Arc<dyn ShellExecutor>, id: CustodyId) -> Option<CustodyReport> {
-        let (_, execution, dispatch) = self.hold_key.as_ref()?;
-        executor.custody_status(id).filter(|r| (r.execution_id, r.dispatch_id, r.custody_id) == (*execution, *dispatch, id))
+    fn held_token_report(item: &HeldCustody) -> Option<CustodyReport> {
+        item.executor.custody_status(item.custody_id).filter(|r| {
+            (r.execution_id, r.dispatch_id, r.custody_id)
+                == (item.execution_id, item.dispatch_id, item.custody_id)
+        })
     }
 
     fn custody_owner_executor(&self) -> Option<Arc<dyn ShellExecutor>> {
-        if let Some((executor, _)) = &self.exec_custody {
-            return Some(executor.clone());
+        if let Some(item) = self.held_custody.first() {
+            return Some(item.executor.clone());
         }
-        if let Some(unconfirmed) = &self.exec_unconfirmed {
-            return Some(unconfirmed.executor.clone());
+        if let Some(item) = self.exec_unconfirmed.first() {
+            return Some(item.executor.clone());
         }
-        if let Some(executor) = self.exec_handle.as_ref().and_then(|w| w.handle.executor.as_ref()) {
-            return Some(executor.clone());
+        if let Some(worker) = self.exec_live.first() {
+            if let Some(executor) = worker.handle.executor.as_ref() {
+                return Some(executor.clone());
+            }
         }
-        if let Some(executor) = self.custody.as_ref().and_then(CustodyWatch::executor) {
+        if let Some(executor) = self.transferred.iter().find_map(|t| t.watch.executor()) {
             return Some(executor);
         }
         self.executor.clone()
@@ -1376,14 +1447,10 @@ impl Session {
 
     fn execution_active(&self) -> bool {
         self.executor.as_ref().is_some_and(exec::executor_failed)
-            || self.exec_handle.is_some()
-            || self.exec_custody.is_some()
-            || self.exec_unconfirmed.is_some()
-            || self
-                .custody
-                .as_ref()
-                .map(CustodyWatch::outstanding)
-                .unwrap_or(false)
+            || !self.exec_live.is_empty()
+            || !self.held_custody.is_empty()
+            || !self.exec_unconfirmed.is_empty()
+            || self.transferred.iter().any(|t| t.watch.outstanding())
     }
 
     /// Start a validated request. The logger and worker receive the same bytes.
@@ -1536,7 +1603,7 @@ impl Session {
     /// because an already-ended turn received another cancellation.
     pub fn cancel(&mut self) -> CancelReport {
         let in_flight = self.disconnect_provider(RequestEndKind::Cancelled);
-        if !in_flight && self.active_turn.is_none() && self.exec_handle.is_none() {
+        if !in_flight && self.active_turn.is_none() && self.exec_live.is_empty() {
             return CancelReport { answer_had_text: false };
         }
         self.transfer_execution_to_custody();
@@ -1593,9 +1660,34 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn with_test_worker(handle: ExecHandle, ticket: exec::WaiterTicket) -> Session {
         let mut session = Session::new();
-        session.executor = handle.executor.clone();
-        session.hold_key = Some((session.request_origin(), handle.execution_id, handle.dispatch_id));
-        session.exec_handle = Some(LiveWorker { handle, ticket, rx: mpsc::channel().1 });
+        let executor = handle.executor.clone();
+        session.executor = executor.clone();
+        let origin = session.request_origin();
+        let execution_id = handle.execution_id;
+        let dispatch_id = handle.dispatch_id;
+        session.last_hold = Some((origin.clone(), execution_id, dispatch_id));
+        let description = DispatchDescription {
+            origin,
+            execution_id,
+            dispatch_id,
+            dialect: ExecDialect::Bash,
+            command: DisplayField { text: String::new(), truncated: false, withheld: false },
+            cwd: DisplayField { text: String::new(), truncated: false, withheld: false },
+        };
+        let progress = ExecProgress {
+            executor: executor.unwrap_or_else(|| Arc::new(exec::mock::MockExecutor::new())),
+            dispatch_id,
+            mailbox: Arc::new(Mutex::new(None)),
+            sink: Arc::new(NullSink),
+        };
+        session.exec_live.push(LiveWorker {
+            handle,
+            ticket,
+            rx: mpsc::channel().1,
+            progress,
+            description,
+            completion_order: Arc::new(AtomicU64::new(0)),
+        });
         session
     }
 
@@ -1604,18 +1696,33 @@ impl Session {
         ExecutionId(self.shell_exec_seq)
     }
 
-    /// Hand a live execution to the custody joiner (A9.3): set its
-    /// cancel flag, then move the handle to the exec module's joiner,
-    /// which joins the worker and writes `execution_end`. Works with
-    /// or without an attached logger. The returned watch becomes the
-    /// Session's completion barrier: the transferred worker stays an
-    /// outstanding execution (refusing new turns) until cleanup and
-    /// joining complete; a contract violation keeps the barrier held.
+    /// Hand every live execution to the custody joiner: set its cancel
+    /// flag, then move each handle to the exec module's joiner, which joins
+    /// the worker and writes `execution_end`. Works with or without an
+    /// attached logger. Each returned watch becomes the Session's completion
+    /// barrier until cleanup and joining complete.
     fn transfer_execution_to_custody(&mut self) {
-        if let Some(LiveWorker { handle, ticket, rx }) = self.exec_handle.take() {
+        let live = std::mem::take(&mut self.exec_live);
+        for worker in live {
+            let LiveWorker {
+                handle,
+                ticket,
+                rx,
+                description,
+                ..
+            } = worker;
             handle.control.cancel();
-            self.custody = Some(ticket.offer(handle, Some(rx)));
-            self.exec_progress = None;
+            let origin = description.origin.clone();
+            let execution_id = handle.execution_id;
+            let dispatch_id = handle.dispatch_id;
+            let watch = ticket.offer(handle, Some(rx));
+            self.transferred.push(TransferredExecution {
+                watch,
+                origin,
+                execution_id,
+                dispatch_id,
+                description,
+            });
         }
     }
 
@@ -1659,19 +1766,28 @@ impl Session {
         self.return_gate = Some((sent, release));
     }
 
+    fn parallel_limit(&self) -> usize {
+        self.turn_config
+            .as_ref()
+            .map(|cfg| cfg.max_parallel_shell_calls)
+            .unwrap_or(crate::client::DEFAULT_MAX_PARALLEL_SHELL_CALLS)
+            .clamp(1, crate::client::HARD_MAX_PARALLEL_SHELL_CALLS)
+    }
+
     fn start_execution(
         &mut self,
         request: PreparedExecRequest,
         executor: Arc<dyn ShellExecutor>,
+        invocation: Option<InvocationId>,
     ) -> Result<(), &'static str> {
         self.refresh_custody_hold();
-        if self.execution_active() {
-            return Err("another execution or its cleanup is still active");
+        if self.exec_live.len() >= self.parallel_limit() {
+            return Err("parallel execution limit reached");
         }
         let id = request.execution_id;
         let producer = self.request_origin();
         let origin = (producer.turn, producer.request);
-        let description = DispatchDescription::new(producer, &request);
+        let description = DispatchDescription::new(producer.clone(), &request);
         let control = ExecControl::new();
         let (tx, rx) = mpsc::channel();
         let logger = self.log.clone();
@@ -1697,13 +1813,17 @@ impl Session {
         };
         let context = exec::terminal::Context {
             request: description.origin.request,
-            invocation: self.pending_batch.as_ref().and_then(PendingBatch::live_invocation),
+            invocation,
             dialect: request.shell.dialect,
             cwd: request.cwd.clone(),
             spill: request.spill.clone(),
         };
-        let invocation = context.invocation;
         let worker_request = request;
+        let start_seq = self.shell_start_seq;
+        self.shell_start_seq += 1;
+        let start_order = self.shell_start_order.clone();
+        let completion_order = Arc::new(AtomicU64::new(0));
+        let completion_counter = self.shell_completion_counter.clone();
         #[cfg(feature = "test-support")]
         let gate = self.worker_gate.take();
         const SPAWN_FAILURE: &str = "could not start shell execution worker";
@@ -1726,20 +1846,29 @@ impl Session {
         }
         #[cfg(test)]
         let entry_gate = self.entry_gate.take();
+        let worker_completion_order = completion_order.clone();
         let run = move || {
+            let _completion = CompletionFinalizer {
+                order: worker_completion_order,
+                counter: completion_counter,
+            };
             #[cfg(test)]
             if let Some(gate) = entry_gate {
                 gate.recv_timeout(Duration::from_secs(5)).unwrap();
             }
             // Committed execution dispatch: written at worker start,
             // before the executor is called; process_started is false.
-            exec::write_native_execution_start(
-                worker_logger.as_deref(),
-                origin.0,
-                origin,
-                &worker_request,
-                invocation,
-            );
+            // Publication waits for earlier admissions so execution_start
+            // records stay in admission order under concurrency.
+            start_order.publish(start_seq, || {
+                exec::write_native_execution_start(
+                    worker_logger.as_deref(),
+                    origin.0,
+                    origin,
+                    &worker_request,
+                    invocation,
+                );
+            });
             #[cfg(feature = "test-support")]
             if let Some(gate) = gate {
                 let _ = gate.recv();
@@ -1812,23 +1941,28 @@ impl Session {
             .with_context(context)
             .with_executor(pinned_executor)
             .with_dispatch_id(dispatch_id);
-        self.exec_handle = Some(LiveWorker { handle, ticket, rx });
+        if self.exec_live.is_empty() && self.transferred.is_empty() {
+            self.terminals.clear();
+        }
+        self.exec_live.push(LiveWorker {
+            handle,
+            ticket,
+            rx,
+            progress,
+            description,
+            completion_order,
+        });
         self.execution_transition = Some(ExecutionTransition::Installed(Instant::now()));
-        self.hold_key = Some((description.origin.clone(), id, dispatch_id));
-        self.terminal = None;
-        self.live_description = Some(description);
-        self.exec_progress = Some(progress);
+        self.last_hold = Some((producer, id, dispatch_id));
         Ok(())
     }
 
     /// Signal only the matching live execution. Stale IDs are inert.
     pub fn cancel_execution(&mut self, id: ExecutionId) -> bool {
-        if let Some(LiveWorker { handle, .. }) = &self.exec_handle {
-            if handle.execution_id == id {
-                handle.control.cancel();
-                self.spool.cancel_execution(id);
-                return true;
-            }
+        if let Some(worker) = self.exec_live.iter().find(|w| w.handle.execution_id == id) {
+            worker.handle.control.cancel();
+            self.spool.cancel_execution(id);
+            return true;
         }
         false
     }
@@ -1838,16 +1972,23 @@ impl Session {
     /// barrier, if any. Status inspection stays possible while
     /// the barrier is held; this never blocks on cleanup.
     pub fn custody_status(&self) -> Option<CustodyReport> {
-        if let Some((executor, custody_id)) = &self.exec_custody {
-            return self.held_token_report(executor, *custody_id);
-        }
-        if let Some(unconfirmed) = &self.exec_unconfirmed {
-            if let Some(report) = unconfirmed.recover() {
+        for item in &self.held_custody {
+            if let Some(report) = Self::held_token_report(item) {
                 return Some(report);
             }
-            return Some(Self::unconfirmed_pending_report(unconfirmed));
         }
-        self.custody.as_ref()?.custody_report()
+        for item in &self.exec_unconfirmed {
+            if let Some(report) = item.recover() {
+                return Some(report);
+            }
+            return Some(Self::unconfirmed_pending_report(item));
+        }
+        for item in &self.transferred {
+            if let Some(report) = item.watch.custody_report() {
+                return Some(report);
+            }
+        }
+        None
     }
 
     /// SE2a.3: all outstanding custody reports from the
@@ -1866,7 +2007,7 @@ impl Session {
                 reports.push(report);
             }
         };
-        if let Some(unconfirmed) = &self.exec_unconfirmed {
+        for unconfirmed in &self.exec_unconfirmed {
             if let Some(report) = unconfirmed.recover() {
                 if !report.phase.releases_barrier() {
                     push_unique(&mut reports, report);
@@ -1875,15 +2016,15 @@ impl Session {
                 push_unique(&mut reports, Self::unconfirmed_pending_report(unconfirmed));
             }
         }
-        if let Some(watch) = &self.custody {
-            if let Some(report) = watch.custody_report() {
+        for item in &self.transferred {
+            if let Some(report) = item.watch.custody_report() {
                 if !report.phase.releases_barrier() {
                     push_unique(&mut reports, report);
                 }
             }
         }
-        if let Some((executor, custody_id)) = &self.exec_custody {
-            if let Some(report) = self.held_token_report(executor, *custody_id) {
+        for item in &self.held_custody {
+            if let Some(report) = Self::held_token_report(item) {
                 if !report.phase.releases_barrier() {
                     push_unique(&mut reports, report);
                 }
@@ -1950,8 +2091,23 @@ impl Session {
         });
         let handle = ExecHandle::new(worker, ExecControl::new(), id, false, Default::default(), None, 1)
             .with_dispatch_id(dispatch).with_executor(executor);
-        self.hold_key = Some((self.request_origin(), id, dispatch));
-        self.custody = Some(ticket.offer(handle, None));
+        let origin = self.request_origin();
+        self.last_hold = Some((origin.clone(), id, dispatch));
+        let description = DispatchDescription {
+            origin: origin.clone(),
+            execution_id: id,
+            dispatch_id: dispatch,
+            dialect: ExecDialect::Bash,
+            command: DisplayField { text: String::new(), truncated: false, withheld: false },
+            cwd: DisplayField { text: String::new(), truncated: false, withheld: false },
+        };
+        self.transferred.push(TransferredExecution {
+            watch: ticket.offer(handle, None),
+            origin,
+            execution_id: id,
+            dispatch_id: dispatch,
+            description,
+        });
     }
 
     /// SE2a.3: explicitly abandon the custody holding this
@@ -1965,61 +2121,102 @@ impl Session {
     /// successful reclamation. No automatic abandonment exists.
     /// Returns `None` when no custody is held.
     pub fn abandon_custody(&mut self) -> Option<CustodyReport> {
-        if let Some((executor, custody_id)) = self.exec_custody.clone() {
-            let held = self.held_token_report(&executor, custody_id)?;
-            let report = exec::abandon_matching(&executor, &held);
+        let mut first_report = None;
+        let held = std::mem::take(&mut self.held_custody);
+        for item in held {
+            let Some(held_report) = Self::held_token_report(&item) else {
+                self.held_custody.push(item);
+                continue;
+            };
+            let report = exec::abandon_matching(&item.executor, &held_report);
             match &report {
                 Some(r) if r.phase.releases_barrier() => {
-                    executor.acknowledge_custody(custody_id);
-                    self.exec_custody = None;
+                    item.executor.acknowledge_custody(item.custody_id);
                 }
-                _ => {
-                    // The transition has not published a releasing
-                    // phase yet (e.g. the lease was still with the
-                    // supervisor): the barrier stays held and the
-                    // recorded request takes effect at transfer.
-                }
+                _ => self.held_custody.push(item),
             }
-            return report;
+            if first_report.is_none() {
+                first_report = report;
+            }
         }
-        if let Some(unconfirmed) = self.exec_unconfirmed.clone() {
-            if let Some(report) = unconfirmed.recover() {
-                // Once known, the token stays known even if the callback
-                // returns no row or an unrelated releasing row.
-                self.exec_unconfirmed = None;
-                self.token_backed = true;
-                self.exec_custody = Some((unconfirmed.executor.clone(), report.custody_id));
-                let result = exec::abandon_matching(&unconfirmed.executor, &report);
+        let unconfirmed = std::mem::take(&mut self.exec_unconfirmed);
+        for item in unconfirmed {
+            if let Some(report) = item.recover() {
+                let mut held = HeldCustody {
+                    origin: item.origin.clone(),
+                    executor: item.executor.clone(),
+                    execution_id: item.execution_id,
+                    dispatch_id: item.dispatch_id,
+                    custody_id: report.custody_id,
+                    token_backed: true,
+                };
+                let result = exec::abandon_matching(&item.executor, &report);
                 if result.as_ref().is_some_and(|r| r.phase.releases_barrier()) {
-                    unconfirmed.executor.acknowledge_custody(report.custody_id);
-                    self.exec_custody = None;
+                    item.executor.acknowledge_custody(report.custody_id);
+                } else {
+                    held.token_backed = true;
+                    self.held_custody.push(held);
                 }
-                return result;
-            }
-            // No registry entry can be recovered. Record the explicit
-            // Session-side abandonment (identified by dispatch, stating
-            // reclamation was not confirmed) and only then release the
-            // barrier by consuming exec_unconfirmed.
-            let report = Self::unconfirmed_abandonment_report(&unconfirmed);
-            self.exec_unconfirmed = None;
-            return Some(report);
-        }
-        let watch = self.custody.clone()?;
-        let report = watch.abandon_custody();
-        if let Some(report) = &report {
-            if report.phase.releases_barrier() {
-                self.refresh_custody_hold();
+                if first_report.is_none() {
+                    first_report = result;
+                }
+            } else {
+                let report = Self::unconfirmed_abandonment_report(&item);
+                if first_report.is_none() {
+                    first_report = Some(report);
+                }
             }
         }
-        report
+        let transferred = std::mem::take(&mut self.transferred);
+        for item in transferred {
+            let report = item.watch.abandon_custody();
+            if report.is_some() {
+                if first_report.is_none() {
+                    first_report = report.clone();
+                }
+                if !item.watch.outstanding() {
+                    if let Some(summary) = item.watch.summary() {
+                        self.terminals.push(summary);
+                    }
+                } else {
+                    self.transferred.push(item);
+                }
+            } else {
+                self.transferred.push(item);
+            }
+        }
+        self.refresh_custody_hold();
+        first_report
     }
 
-    /// Process the live execution's terminal result once, non-blocking.
+    /// Process every finished live execution's terminal result once,
+    /// in completion order, non-blocking.
     fn poll_execution_result(&mut self, outcomes: &mut Vec<Outcome>) {
-        if !self.exec_handle.as_ref().is_some_and(|w| w.handle.worker.is_finished()) {
-            return;
+        loop {
+            let Some(index) = self
+                .exec_live
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| w.handle.worker.is_finished())
+                .min_by_key(|(index, w)| (w.completion_order.load(Ordering::SeqCst), *index))
+                .map(|(index, _)| index)
+            else {
+                break;
+            };
+            let worker = self.exec_live.remove(index);
+            self.finish_live_worker(worker, outcomes);
         }
-        let LiveWorker { handle, ticket, rx } = self.exec_handle.take().unwrap();
+    }
+
+    fn finish_live_worker(&mut self, worker: LiveWorker, outcomes: &mut Vec<Outcome>) {
+        let LiveWorker {
+            handle,
+            ticket,
+            rx,
+            description,
+            ..
+        } = worker;
+        let origin = description.origin.clone();
         let ExecHandle { worker, execution_id: exec_id, logger, turn_id, timeout_clamped,
             output_limits: limits, executor: result_executor,
             dispatch_id, context, .. } = handle;
@@ -2027,9 +2224,9 @@ impl Session {
         drop(ticket); // disconnected empty slot: poll alone owns the join
         let mut result = exec::join_result(worker, exec_id, Some(rx));
         self.execution_transition = Some(ExecutionTransition::Consumed(Instant::now()));
-        self.terminal = Some(exec::RetirementSummary::new(exec_id, dispatch_id, &result));
-        obligation.summary = self.terminal.clone();
-        self.live_description = None;
+        let summary = exec::RetirementSummary::new(exec_id, dispatch_id, &result);
+        obligation.summary = Some(summary.clone());
+        self.terminals.push(summary);
         // SE2a.3-C1 custody barrier: the worker has been joined and
         // the result is about to be delivered. A non-Complete result
         // with no token recovers custody by the globally unique
@@ -2038,14 +2235,14 @@ impl Session {
         // releasing. A token follows the registry until a
         // barrier-releasing phase (Confirmed Reclaimed or recorded
         // Abandoned) is observed.
-        self.exec_progress = None;
         if let Some(executor) = result_executor {
             if result.custody_id.is_none() {
                 if result.cleanup != CleanupStatus::Complete {
                     if let Some(report) = exec::recover_dispatch_custody(&executor, exec_id, dispatch_id) {
                         result.custody_id = Some(report.custody_id);
                     } else {
-                        self.exec_unconfirmed = Some(UnconfirmedCustody {
+                        self.exec_unconfirmed.push(UnconfirmedCustody {
+                            origin: origin.clone(),
                             executor: executor.clone(),
                             dispatch_id,
                             execution_id: exec_id,
@@ -2067,12 +2264,22 @@ impl Session {
                 }
             }
             if let Some(custody_id) = result.custody_id {
-                let row = self.held_token_report(&executor, custody_id);
-                self.token_backed = row.is_some();
+                let row = executor.custody_status(custody_id).filter(|r| {
+                    (r.execution_id, r.dispatch_id, r.custody_id)
+                        == (exec_id, dispatch_id, custody_id)
+                });
+                let token_backed = row.is_some();
                 if row.is_some_and(|r| r.phase.releases_barrier()) {
                     executor.acknowledge_custody(custody_id);
                 } else {
-                    self.exec_custody = Some((executor, custody_id));
+                    self.held_custody.push(HeldCustody {
+                        origin: origin.clone(),
+                        executor,
+                        execution_id: exec_id,
+                        dispatch_id,
+                        custody_id,
+                        token_backed,
+                    });
                 }
             }
         }
@@ -2103,11 +2310,6 @@ impl Session {
             finished.artifact_status,
             outcomes,
         );
-        if self.pending_batch.as_ref().is_some_and(PendingBatch::drained)
-            && self.advance_native_batch(outcomes) == PollEnd::Finished
-        {
-            self.finish_turn(outcomes);
-        }
     }
 
     // ---- The drain (A5c) ------------------------------
@@ -2138,12 +2340,13 @@ impl Session {
             outcomes.push(Outcome::Notice(text));
         }
         // SE2a.3-C1 progress forwarding: pull the latest snapshot
-        // from the session mailbox (populated by MailboxSink for
-        // every executor, including the mock) or the executor's
-        // dispatch-keyed mailbox, and forward it to the host sink
-        // here, on the host's poll thread — host sink code never
+        // from each execution's session mailbox (populated by
+        // MailboxSink for every executor, including the mock) or the
+        // executor's dispatch-keyed mailbox, and forward it to the host
+        // sink here, on the host's poll thread — host sink code never
         // runs on a supervisor or worker thread.
-        if let Some(progress) = &self.exec_progress {
+        for worker in &self.exec_live {
+            let progress = &worker.progress;
             let from_mailbox = progress
                 .mailbox
                 .lock()
@@ -2157,20 +2360,19 @@ impl Session {
             }
         }
         // SE2a.3 custody barrier refresh: if the registry now
-        // reports a barrier-releasing phase for the held token,
+        // reports a barrier-releasing phase for any held token,
         // the barrier clears. This only *queries* status —
         // poll never waits on cleanup.
         self.refresh_custody_hold();
-        // A live execution's terminal result and follow-up dispatch
+        // Live execution terminal results and follow-up dispatch
         // can complete even with no provider request streaming.
         self.poll_execution_result(&mut outcomes);
-        if !outcomes.is_empty() {
-            return outcomes;
+        if self.pending_batch.is_some()
+            && self.advance_native_batch(&mut outcomes) == PollEnd::Finished
+        {
+            self.finish_turn(&mut outcomes);
         }
-        if self.pending_batch.is_some() && self.exec_handle.is_none() {
-            if self.advance_native_batch(&mut outcomes) == PollEnd::Finished {
-                self.finish_turn(&mut outcomes);
-            }
+        if !outcomes.is_empty() {
             return outcomes;
         }
         let Some(rx) = self.rx.take() else {
@@ -2329,13 +2531,44 @@ impl Drop for Session {
         self.signal_and_disconnect();
         self.transfer_execution_to_custody();
         self.spool.close();
-        if !self.token_backed {
-            if let (Some((executor, _)), Some((_, id, dispatch))) = (&self.exec_custody, &self.hold_key) {
-                exec::retain_unconfirmed(*id, *dispatch, Some(executor.clone()), "missing registry token", self.terminal.clone());
+        let held = std::mem::take(&mut self.held_custody);
+        for item in held {
+            if !item.token_backed {
+                let summary = self
+                    .terminals
+                    .iter()
+                    .rev()
+                    .find(|s| {
+                        s.execution_id == item.execution_id
+                            && s.dispatch_id == item.dispatch_id
+                    })
+                    .cloned();
+                exec::retain_unconfirmed(
+                    item.execution_id,
+                    item.dispatch_id,
+                    Some(item.executor),
+                    "missing registry token",
+                    summary,
+                );
             }
         }
-        if let Some(u) = self.exec_unconfirmed.take() {
-            exec::retain_unconfirmed(u.execution_id, u.dispatch_id, Some(u.executor), "unconfirmed session drop", self.terminal.take());
+        let unconfirmed = std::mem::take(&mut self.exec_unconfirmed);
+        for u in unconfirmed {
+            let summary = self
+                .terminals
+                .iter()
+                .rev()
+                .find(|s| {
+                    s.execution_id == u.execution_id && s.dispatch_id == u.dispatch_id
+                })
+                .cloned();
+            exec::retain_unconfirmed(
+                u.execution_id,
+                u.dispatch_id,
+                Some(u.executor),
+                "unconfirmed session drop",
+                summary,
+            );
         }
     }
 }
@@ -2510,10 +2743,10 @@ mod b1_guard_tests {
                 }
                 _ => test_seams::arm_panic_before_arming(),
             }
-            session.start_execution(request, executor.clone()).unwrap();
+            session.start_execution(request, executor.clone(), None).unwrap();
             let mut outcomes = vec![];
             let end = Instant::now() + Duration::from_secs(12);
-            while session.exec_handle.is_some() {
+            while !session.exec_live.is_empty() {
                 session.poll_execution_result(&mut outcomes);
                 assert!(Instant::now() < end);
                 std::thread::sleep(Duration::from_millis(5));
@@ -2585,10 +2818,10 @@ mod b1_guard_tests {
                 cwd: std::env::current_dir().unwrap(), env: vec![], timeout: Duration::from_secs(1), timeout_clamped: false,
                 output_limits: OutputLimits::default(), spill: None,
             };
-            assert_eq!(s.start_execution(req, mock.clone()).is_err(), fail);
+            assert_eq!(s.start_execution(req, mock.clone(), None).is_err(), fail);
             let mut outcomes = vec![];
             let deadline = Instant::now() + Duration::from_secs(5);
-            while s.exec_handle.is_some() {
+            while !s.exec_live.is_empty() {
                 s.poll_execution_result(&mut outcomes);
                 assert!(Instant::now() < deadline);
                 std::thread::yield_now();
@@ -2627,6 +2860,10 @@ mod b1_guard_tests {
     #[test]
     fn dispatch_refuses_to_overwrite_live_execution_handle_and_receiver() {
         let mut session = Session::new();
+        session.turn_config = Some(crate::client::AiConfig {
+            max_parallel_shell_calls: 1,
+            ..Default::default()
+        });
         let (tx, rx) = mpsc::channel::<ExecResult>();
         let handle = ExecHandle::new(
             std::thread::spawn(|| {
@@ -2641,7 +2878,29 @@ mod b1_guard_tests {
         );
         let executor = Arc::new(exec::mock::MockExecutor::new());
         let ticket = exec::WaiterTicket::arm(handle.execution_id, handle.dispatch_id, executor.clone(), None).unwrap();
-        session.exec_handle = Some(LiveWorker { handle, ticket, rx });
+        let origin = session.request_origin();
+        let dispatch_id = handle.dispatch_id;
+        let description = DispatchDescription {
+            origin,
+            execution_id: ExecutionId(1),
+            dispatch_id,
+            dialect: ExecDialect::Bash,
+            command: DisplayField { text: String::new(), truncated: false, withheld: false },
+            cwd: DisplayField { text: String::new(), truncated: false, withheld: false },
+        };
+        session.exec_live.push(LiveWorker {
+            handle,
+            ticket,
+            rx,
+            progress: ExecProgress {
+                executor: executor.clone(),
+                dispatch_id,
+                mailbox: Arc::new(Mutex::new(None)),
+                sink: Arc::new(NullSink),
+            },
+            description,
+            completion_order: Arc::new(AtomicU64::new(0)),
+        });
         let request = PreparedExecRequest {
             execution_id: ExecutionId(2),
             dispatch_id: DispatchId::mint(),
@@ -2657,15 +2916,15 @@ mod b1_guard_tests {
             output_limits: OutputLimits::default(),
             spill: None,
         };
-        let control = session.exec_handle.as_ref().unwrap().handle.control.clone();
-        assert!(session.start_execution(request, executor.clone()).is_err());
+        let control = session.exec_live[0].handle.control.clone();
+        assert!(session.start_execution(request, executor.clone(), None).is_err());
         assert_eq!(executor.calls(), 0);
         assert!(session.cancel_execution(ExecutionId(1)));
         assert!(control.is_cancelled());
         assert_eq!(
             session
-                .exec_handle
-                .as_ref()
+                .exec_live
+                .first()
                 .expect("live handle retained").handle
                 .execution_id,
             ExecutionId(1)
@@ -2673,13 +2932,13 @@ mod b1_guard_tests {
         tx.send(ExecResult::new(ExecutionId(1), ExecOutcome::Exited(0)))
             .unwrap();
         assert_eq!(
-            session.exec_handle.as_ref().unwrap().rx
+            session.exec_live.first().unwrap().rx
                 .recv()
                 .unwrap()
                 .execution_id,
             ExecutionId(1)
         );
-        let handle = session.exec_handle.take().expect("handle");
+        let handle = session.exec_live.remove(0);
         let _ = handle.handle.worker.join();
     }
 }

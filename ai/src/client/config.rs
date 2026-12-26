@@ -322,6 +322,11 @@ pub const DEFAULT_MAX_INLINE_OUTPUT_BYTES: usize = 50 * 1024;
 pub const DEFAULT_MAX_INLINE_OUTPUT_LINES: usize = 2_000;
 pub const HARD_MAX_INLINE_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const HARD_MAX_INLINE_OUTPUT_LINES: usize = 100_000;
+/// Default and hard bounds for concurrent native SHELL executions in
+/// one batch. The limit is per Session profile and changes nothing
+/// about the shared custody capacity.
+pub const DEFAULT_MAX_PARALLEL_SHELL_CALLS: usize = 10;
+pub const HARD_MAX_PARALLEL_SHELL_CALLS: usize = 32;
 
 /// The typed capability configuration (C2/SE1): the
 /// behavioral toggles a named profile controls,
@@ -387,6 +392,9 @@ pub struct AiConfig {
     /// Maximum inline SHELL tool-result lines (resolved profile
     /// limit, clamped to the independent hard safety bound at use).
     pub max_inline_output_lines: usize,
+    /// Maximum concurrent native SHELL executions admitted from one
+    /// batch (resolved profile limit, 1..=32).
+    pub max_parallel_shell_calls: usize,
     /// The profile this config was resolved under
     /// (C1): `default` for the built-in legacy regime,
     /// or the named profile's name. Carried for session
@@ -417,6 +425,7 @@ impl Default for AiConfig {
             context_policy: ContextPolicy::default(),
             max_inline_output_bytes: DEFAULT_MAX_INLINE_OUTPUT_BYTES,
             max_inline_output_lines: DEFAULT_MAX_INLINE_OUTPUT_LINES,
+            max_parallel_shell_calls: DEFAULT_MAX_PARALLEL_SHELL_CALLS,
             profile_name: "default".to_string(),
             capabilities: Capabilities::default(),
         }
@@ -1100,6 +1109,7 @@ pub fn config_for(
         context_policy,
         max_inline_output_bytes: DEFAULT_MAX_INLINE_OUTPUT_BYTES,
         max_inline_output_lines: DEFAULT_MAX_INLINE_OUTPUT_LINES,
+        max_parallel_shell_calls: DEFAULT_MAX_PARALLEL_SHELL_CALLS,
         profile_name: "default".to_string(),
         capabilities: Capabilities::default(),
     }

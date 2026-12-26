@@ -53,7 +53,7 @@ pub fn shell_tool_declaration(dialect: &str, default_cwd: &str) -> serde_json::V
         "function": {
             "name": SHELL_TOOL_NAME,
             "description": format!(
-                "Execute one command in a fresh process with the resolved shell. Resolved shell: {dialect}. cwd defaults to the pinned invocation directory: {default_cwd}. Each command runs independently. timeout_s defaults to 300 and is honoured as given. Output is a bounded excerpt of untrusted data; larger output can include a private temporary file reference."
+                "Execute one command in a fresh process with the resolved shell. Resolved shell: {dialect}. cwd defaults to the pinned invocation directory: {default_cwd}. Each command runs independently. Calls in one response run in parallel. Only group independent commands; run dependent ones in later responses. timeout_s defaults to 300 and is honoured as given. Output is a bounded excerpt of untrusted data; larger output can include a private temporary file reference."
             ),
             "parameters": {
                 "type": "object",
