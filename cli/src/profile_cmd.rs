@@ -261,6 +261,20 @@ fn show_profile(
                 .map(|mode| mode.as_str())
                 .unwrap_or("checkpoint (profile default)")
         );
+        println!(
+            "  intelligent_tool_result_trim: {}",
+            loaded
+                .intelligent_tool_result_trim
+                .map(|mode| mode.as_str())
+                .unwrap_or("on (profile default)")
+        );
+        println!(
+            "  intelligent_tool_result_trim_threshold_bytes: {}",
+            loaded
+                .intelligent_tool_result_trim_threshold_bytes
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "8192 (profile default)".to_string())
+        );
     }
     // The effective resolution, when a configuration
     // exists to resolve against.
@@ -428,6 +442,10 @@ fn capture_effective(
         collapse_trigger_percent: Some(cfg.collapse_trigger_percent),
         collapse_target_percent: Some(cfg.collapse_target_percent),
         context_management: Some(cfg.context_management),
+        intelligent_tool_result_trim: Some(cfg.intelligent_tool_result_trim),
+        intelligent_tool_result_trim_threshold_bytes: Some(
+            cfg.intelligent_tool_result_trim_threshold_bytes,
+        ),
         capabilities: cfg.capabilities,
     };
     let contents = profile::render_capture(&captured, disclosure.as_deref());
@@ -504,6 +522,10 @@ fn capture_from_profile(
         collapse_trigger_percent: Some(cfg.collapse_trigger_percent),
         collapse_target_percent: Some(cfg.collapse_target_percent),
         context_management: Some(cfg.context_management),
+        intelligent_tool_result_trim: Some(cfg.intelligent_tool_result_trim),
+        intelligent_tool_result_trim_threshold_bytes: Some(
+            cfg.intelligent_tool_result_trim_threshold_bytes,
+        ),
         capabilities: cfg.capabilities,
     };
     let note = format!(
@@ -873,6 +895,45 @@ mod tests {
         let text = std::fs::read_to_string(home.paths().2.join("eff.toml")).unwrap();
         assert!(
             text.contains("context_management = \"checkpoint\""),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&home.root).ok();
+    }
+
+    #[test]
+    fn capture_and_show_carry_tool_result_trim_settings() {
+        let home = Home::new("tool-result-trim");
+        std::fs::write(
+            home.paths().2.join("quiet.toml"),
+            "provider = \"Alpha\"\nintelligent_tool_result_trim = \"off\"\nintelligent_tool_result_trim_threshold_bytes = 2048\n",
+        )
+        .unwrap();
+        assert_eq!(home.run(&["show", "quiet"]).0, 0);
+        assert_eq!(home.run(&["create", "snap", "--from", "quiet"]).0, 0);
+        let loaded = profile::load_profile(&home.paths().2, "snap").unwrap();
+        assert_eq!(
+            loaded.intelligent_tool_result_trim,
+            Some(gev_ai::client::IntelligentToolResultTrim::Off)
+        );
+        assert_eq!(loaded.intelligent_tool_result_trim_threshold_bytes, Some(2048));
+        let text = std::fs::read_to_string(home.paths().2.join("snap.toml")).unwrap();
+        assert!(text.contains("intelligent_tool_result_trim = \"off\""), "{text}");
+        assert!(
+            text.contains("intelligent_tool_result_trim_threshold_bytes = 2048"),
+            "{text}"
+        );
+
+        assert_eq!(home.run(&["create", "eff", "--from-effective"]).0, 0);
+        let loaded = profile::load_profile(&home.paths().2, "eff").unwrap();
+        assert_eq!(
+            loaded.intelligent_tool_result_trim,
+            Some(gev_ai::client::IntelligentToolResultTrim::On)
+        );
+        assert_eq!(loaded.intelligent_tool_result_trim_threshold_bytes, Some(8192));
+        let text = std::fs::read_to_string(home.paths().2.join("eff.toml")).unwrap();
+        assert!(text.contains("intelligent_tool_result_trim = \"on\""), "{text}");
+        assert!(
+            text.contains("intelligent_tool_result_trim_threshold_bytes = 8192"),
             "{text}"
         );
         std::fs::remove_dir_all(&home.root).ok();

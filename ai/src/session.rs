@@ -6,6 +6,7 @@ mod native;
 use native::PendingBatch;
 mod file_tracking;
 pub mod segments;
+pub mod tool_trims;
 pub use file_tracking::{FileChange, FileChangeClassification, FileChangeKind};
 pub use crate::usage::UsageSums;
 mod observation;
@@ -372,6 +373,13 @@ pub enum Outcome {
         last_round: u64,
         path: PathBuf,
     },
+    /// A long tool result resolved to a summary replacement, with its full
+    /// output saved at `path`.
+    ToolResultTrim {
+        call_id: String,
+        path: PathBuf,
+        summary: String,
+    },
     /// Statistics for a completed turn, emitted once after its final answer.
     TurnSummary(TurnSummary),
     /// A malformed or refused request. No worker ran.
@@ -621,6 +629,8 @@ pub struct Session {
     started_at: SystemTime,
     /// Segment cadence, checkpoint boundaries and closed-segment metadata.
     segments: segments::Tracker,
+    /// Model-directed tool-result trim state and in-flight presentation set.
+    tool_trims: tool_trims::Tracker,
     /// Global segment-file retention in force for this session.
     segment_retention: SegmentRetention,
     /// Configured global `log_dir` carried in the resolved config, for the
@@ -850,6 +860,7 @@ impl Session {
             id,
             started_at: SystemTime::now(),
             segments: segments::Tracker::new(),
+            tool_trims: tool_trims::Tracker::new(),
             segment_retention: SegmentRetention::Keep,
             log_dir_cfg: None,
             title: None,
@@ -1477,7 +1488,7 @@ impl Session {
             .unwrap_or_default()
     }
 
-    fn segment_dir(&self) -> Result<PathBuf, String> {
+    fn session_base_dir(&self) -> Result<PathBuf, String> {
         let base = if let Some(log) = &self.log {
             log.session_dir().to_path_buf()
         } else {
@@ -1489,7 +1500,15 @@ impl Session {
                 self.id
             ))
         };
-        Ok(base.join("segments"))
+        Ok(base)
+    }
+
+    fn segment_dir(&self) -> Result<PathBuf, String> {
+        Ok(self.session_base_dir()?.join("segments"))
+    }
+
+    fn trimmed_results_dir(&self) -> Result<PathBuf, String> {
+        Ok(self.session_base_dir()?.join("trimmed-results"))
     }
 
     /// Finish a segment close: write its reading copy, record the
@@ -1559,6 +1578,180 @@ impl Session {
             last_round: content.last_round,
             text: content.text,
         });
+    }
+
+    fn canonical_tool_result(&self, call_id: &str) -> Option<(String, Option<PathBuf>)> {
+        for message in &self.history {
+            if let Message::ToolResults(results) = message {
+                if let Some(result) = results
+                    .iter()
+                    .find(|result| result.provider_call_id == call_id)
+                {
+                    return Some((
+                        result.bounded_text.clone(),
+                        result.artifact.as_ref().map(|artifact| artifact.path.clone()),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve any pending first-presentation calls against the committed
+    /// response text. Cancelled, dropped or non-committed responses never
+    /// reach this method, so their pending calls survive untouched.
+    fn resolve_tool_result_trims(
+        &mut self,
+        text: &str,
+        assistant_index: Option<usize>,
+        outcomes: &mut Vec<Outcome>,
+    ) {
+        let Some(presented) = self.tool_trims.take_presented() else {
+            return;
+        };
+        if !self.segment_policy().trim_enabled() {
+            return;
+        }
+        if presented.is_empty() {
+            return;
+        }
+        let parsed = tool_trims::parse_response(text);
+        let presented_count = presented.len();
+        let mut consumed_spans: Vec<std::ops::Range<usize>> = Vec::new();
+        for call_id in presented {
+            if !self.tool_trims.is_unresolved(&call_id) {
+                continue;
+            }
+            let blocks: Vec<&tool_trims::Block> = parsed
+                .blocks
+                .iter()
+                .filter(|block| block.call_id == call_id)
+                .collect();
+            if blocks.len() > 1 {
+                self.tool_trims
+                    .set_state(&call_id, tool_trims::State::Declined);
+                continue;
+            }
+            let Some(block) = blocks.first() else {
+                if presented_count == 1 {
+                    if let Some(standalone) = parsed.standalone_keep_all.clone() {
+                        self.tool_trims.set_state(&call_id, tool_trims::State::KeptAll);
+                        consumed_spans.push(standalone);
+                        continue;
+                    }
+                }
+                self.tool_trims
+                    .set_state(&call_id, tool_trims::State::Declined);
+                continue;
+            };
+            if !block.valid {
+                self.tool_trims
+                    .set_state(&call_id, tool_trims::State::Declined);
+                continue;
+            }
+            let Some((bounded_text, artifact_path)) = self.canonical_tool_result(&call_id) else {
+                self.tool_trims
+                    .set_state(&call_id, tool_trims::State::Declined);
+                continue;
+            };
+            let line_count = tool_trims::output_lines(&bounded_text).len();
+            let keep = match &block.keep {
+                None => tool_trims::KeepSpec::Ranges(Vec::new()),
+                Some(raw) => match tool_trims::parse_keep(raw, line_count) {
+                    Ok(spec) => spec,
+                    Err(_) => {
+                        self.tool_trims
+                            .set_state(&call_id, tool_trims::State::Declined);
+                        continue;
+                    }
+                },
+            };
+            let keep_ranges = match keep {
+                tool_trims::KeepSpec::All => {
+                    self.tool_trims.set_state(&call_id, tool_trims::State::KeptAll);
+                    consumed_spans.push(tool_trims::consume_block_span(text, &block.span));
+                    continue;
+                }
+                tool_trims::KeepSpec::Ranges(ranges) => ranges,
+            };
+            let summary = block.summary.clone();
+            let Ok(dir) = self.trimmed_results_dir() else {
+                self.tool_trims
+                    .set_state(&call_id, tool_trims::State::Declined);
+                continue;
+            };
+            let candidate = tool_trims::candidate_saved_path(&dir, &call_id);
+            let total_lines = tool_trims::output_lines(&bounded_text).len();
+            let covered_lines: usize = keep_ranges
+                .iter()
+                .map(|&(start, end)| end.saturating_sub(start).saturating_add(1))
+                .sum();
+            let covers_every_line = !keep_ranges.is_empty() && covered_lines == total_lines;
+            let prospective = tool_trims::replacement(
+                &call_id,
+                &bounded_text,
+                &summary,
+                &keep_ranges,
+                &candidate,
+            );
+            if !covers_every_line && prospective.len() >= bounded_text.len() {
+                self.tool_trims
+                    .set_state(&call_id, tool_trims::State::Declined);
+                continue;
+            }
+            let content = match artifact_path {
+                Some(path) => std::fs::read(&path)
+                    .unwrap_or_else(|_| bounded_text.as_bytes().to_vec()),
+                None => bounded_text.as_bytes().to_vec(),
+            };
+            let saved = match tool_trims::write_trimmed_result(&dir, &call_id, &content) {
+                Ok(path) => path,
+                Err(_) => {
+                    self.tool_trims
+                        .set_state(&call_id, tool_trims::State::Declined);
+                    continue;
+                }
+            };
+            let rendered = tool_trims::replacement(
+                &call_id,
+                &bounded_text,
+                &summary,
+                &keep_ranges,
+                &saved,
+            );
+            if !covers_every_line && rendered.len() >= bounded_text.len() {
+                let _ = std::fs::remove_file(&saved);
+                self.tool_trims
+                    .set_state(&call_id, tool_trims::State::Declined);
+                continue;
+            }
+            self.tool_trims.set_state(
+                &call_id,
+                tool_trims::State::Trimmed {
+                    summary: summary.clone(),
+                    keep: keep_ranges,
+                    saved: saved.clone(),
+                },
+            );
+            consumed_spans.push(tool_trims::consume_block_span(text, &block.span));
+            if let Some(log) = &self.log {
+                let turn = self.active_turn.unwrap_or(self.turn_seq);
+                let fields = serde_json::json!({
+                    "call_id": call_id,
+                    "provider_call_id": call_id,
+                    "path": saved.display().to_string(),
+                });
+                log.native_activity(turn, "tool_result_trim", &fields);
+            }
+            outcomes.push(Outcome::ToolResultTrim {
+                call_id,
+                path: saved,
+                summary,
+            });
+        }
+        if let Some(index) = assistant_index {
+            self.tool_trims.record_consumed(index, consumed_spans);
+        }
     }
 
     /// Account for and report a successfully built outbound projection:
@@ -1793,6 +1986,8 @@ impl Session {
             self.segments.begin_dispatch();
             self.round_recovery_attempted = false;
         }
+        self.tool_trims
+            .begin_dispatch(outbound.presented_pending.clone());
         self.turn_request_seq += 1;
         if self.turn_summary_active {
             self.turn_summary.requests = self.turn_summary.requests.saturating_add(1);
@@ -1862,6 +2057,7 @@ impl Session {
         self.spool.reset();
         self.history.clear();
         self.segments.reset();
+        self.tool_trims.reset();
         self.replay_blocked = false;
         self.last_turn_provider = None;
         self.pending_notice = None;
@@ -1932,6 +2128,7 @@ impl Session {
 
     fn close_turn_cancelled(&mut self) {
         self.cancel_native_batch();
+        self.tool_trims.fail_dispatch();
         self.active_turn = None;
         self.turn_config = None;
         self.shell_advertised = false;
@@ -1951,6 +2148,7 @@ impl Session {
         let in_flight = self.disconnect_provider(RequestEndKind::Cancelled);
         if in_flight {
             self.segments.fail_dispatch();
+            self.tool_trims.fail_dispatch();
         }
         if !in_flight && self.active_turn.is_none() && self.exec_live.is_empty() {
             return CancelReport { answer_had_text: false };
@@ -2782,6 +2980,7 @@ impl Session {
                         end = PollEnd::Redispatched;
                     } else {
                         self.segments.fail_dispatch();
+                        self.tool_trims.fail_dispatch();
                         self.replay_blocked |= self.sent_invalid_arguments;
                         self.log_turn_error = true;
                         outcomes.push(Outcome::Notice(self.error_notice(&msg)));
@@ -2807,6 +3006,7 @@ impl Session {
                     // (a panic): surface it, never hang.
                     self.end_request(RequestEndKind::Disconnected, None);
                     self.segments.fail_dispatch();
+                    self.tool_trims.fail_dispatch();
                     self.log_turn_error = true;
                     outcomes.push(Outcome::Disconnected);
                     end = PollEnd::Finished;
@@ -2893,6 +3093,7 @@ impl Session {
 
     fn finish_turn(&mut self, outcomes: &mut Vec<Outcome>) {
         self.cancel = None;
+        self.tool_trims.fail_dispatch();
         self.turn_config = None;
         self.shell_advertised = false;
         self.active_turn = None;
@@ -2934,6 +3135,7 @@ impl Session {
             if let Some(close) = close {
                 self.finish_segment_close(close, None, outcomes);
             }
+            self.resolve_tool_result_trims(observed, None, outcomes);
             outcomes.push(Outcome::AnswerCompleted {
                 usage,
                 disposition: AnswerDisposition::Empty,
@@ -2941,6 +3143,7 @@ impl Session {
             outcomes.push(Outcome::Notice("the model returned an empty answer".into()));
             return PollEnd::Finished;
         }
+        let trim_text = text.clone();
         self.history.push(Message::assistant(Some(text), replay, Vec::new()));
         let boundary_index = self.history.len().saturating_sub(1);
         outcomes.push(Outcome::AnswerCompleted {
@@ -2950,6 +3153,7 @@ impl Session {
         if let Some(close) = close {
             self.finish_segment_close(close, Some(boundary_index), outcomes);
         }
+        self.resolve_tool_result_trims(&trim_text, Some(boundary_index), outcomes);
         if self.turn_summary_active {
             let mut summary = self.turn_summary.clone();
             summary.duration_ms = self
@@ -3008,8 +3212,9 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if self.segment_retention == SegmentRetention::WithSession {
-            if let Ok(dir) = self.segment_dir() {
-                segments::remove_segment_files_in(&dir);
+            if let Ok(base) = self.session_base_dir() {
+                segments::remove_segment_files_in(&base.join("segments"));
+                segments::remove_segment_files_in(&base.join("trimmed-results"));
             }
         }
         self.signal_and_disconnect();
@@ -3425,6 +3630,131 @@ mod b1_guard_tests {
         );
         let handle = session.exec_live.remove(0);
         let _ = handle.handle.worker.join();
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+    use crate::client::{ToolResult, ToolResultError};
+    use crate::temp::TestDir;
+
+    fn artifact_result(call_id: &str, artifact_path: PathBuf) -> ToolResult {
+        ToolResult {
+            provider_call_id: call_id.to_string(),
+            invocation_id: InvocationId(1),
+            status: ToolStatus::Succeeded,
+            error: None::<ToolResultError>,
+            bounded_text: (1..=100)
+                .map(|n| format!("capped line {n:03} {}", "x".repeat(70)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            artifact: Some(ArtifactReference {
+                path: artifact_path,
+                status: ArtifactStatus::PartialCap,
+                persisted_bytes: 9000,
+                persisted_lines: 100,
+                available_start_line: 1,
+                available_end_line: 100,
+                last_line_partial: false,
+                omitted_start_line: None,
+                omitted_end_line: None,
+                omitted_bytes: 0,
+                omitted_lines: 0,
+                total_bytes: 9000,
+                total_lines: 100,
+            }),
+        }
+    }
+
+    #[test]
+    fn replacement_no_smaller_than_original_declines_without_saving() {
+        let tmp = TestDir::new("trim-no-smaller");
+        let logger = AiLogger::create(&tmp.path().join("logs")).unwrap();
+        let mut session = Session::new();
+        let mut cfg = AiConfig::default();
+        cfg.intelligent_tool_result_trim_threshold_bytes = 16;
+        session.set_config(cfg.clone());
+        session.attach_logger(logger.clone()).unwrap();
+        session.turn_config = Some(cfg);
+        session.active_turn = Some(1);
+        session.turn_seq = 1;
+        session.history.push(Message::tool_results(vec![ToolResult {
+            provider_call_id: "call_small".to_string(),
+            invocation_id: InvocationId(1),
+            status: ToolStatus::Succeeded,
+            error: None::<ToolResultError>,
+            bounded_text: "tiny output".to_string(),
+            artifact: None,
+        }]));
+        session.tool_trims.mark_pending("call_small");
+        session
+            .tool_trims
+            .begin_dispatch(vec!["call_small".to_string()]);
+        let mut outcomes = Vec::new();
+        session.resolve_tool_result_trims(
+            &format!(
+                "<tool_result_sum call=\"call_small\">{}</tool_result_sum>",
+                "very long summary ".repeat(40)
+            ),
+            None,
+            &mut outcomes,
+        );
+        assert!(outcomes.is_empty(), "{outcomes:?}");
+        assert_eq!(
+            session.tool_trims.state("call_small"),
+            Some(&tool_trims::State::Declined)
+        );
+        assert!(!logger.session_dir().join("trimmed-results").exists());
+    }
+
+    #[test]
+    fn artifact_backed_result_saves_artifact_bytes_not_bounded_text() {
+        let tmp = TestDir::new("trim-artifact");
+        let artifact_path = tmp.path().join("spool-artifact.txt");
+        let artifact_bytes = b"FULL ARTIFACT BYTES\nline two\nline three\n";
+        std::fs::write(&artifact_path, artifact_bytes).unwrap();
+        let logger = AiLogger::create(&tmp.path().join("logs")).unwrap();
+        let mut session = Session::new();
+        let mut cfg = AiConfig::default();
+        cfg.intelligent_tool_result_trim_threshold_bytes = 64;
+        session.set_config(cfg.clone());
+        session.attach_logger(logger.clone()).unwrap();
+        session.turn_config = Some(cfg);
+        session.active_turn = Some(1);
+        session.turn_seq = 1;
+        session
+            .history
+            .push(Message::tool_results(vec![artifact_result("call_art", artifact_path)]));
+        session.tool_trims.mark_pending("call_art");
+        session
+            .tool_trims
+            .begin_dispatch(vec!["call_art".to_string()]);
+        let mut outcomes = Vec::new();
+        session.resolve_tool_result_trims(
+            "<tool_result_sum call=\"call_art\">Artifact summary.</tool_result_sum>",
+            None,
+            &mut outcomes,
+        );
+        let trims: Vec<_> = outcomes
+            .iter()
+            .filter_map(|outcome| match outcome {
+                Outcome::ToolResultTrim {
+                    call_id,
+                    path,
+                    summary,
+                } => Some((call_id.clone(), path.clone(), summary.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(trims.len(), 1, "{outcomes:?}");
+        assert_eq!(trims[0].0, "call_art");
+        assert_eq!(trims[0].2, "Artifact summary.");
+        assert_eq!(std::fs::read(&trims[0].1).unwrap(), artifact_bytes);
+        assert!(matches!(
+            session.tool_trims.state("call_art"),
+            Some(tool_trims::State::Trimmed { .. })
+        ));
     }
 }
 

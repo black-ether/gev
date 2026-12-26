@@ -371,6 +371,53 @@ impl ContextManagement {
 /// The default context-management mode (checkpointing enabled).
 pub const DEFAULT_CONTEXT_MANAGEMENT: ContextManagement = ContextManagement::Checkpoint;
 
+/// Model-directed trimming of long tool results, selected by a profile's
+/// `intelligent_tool_result_trim` setting. Independent of `context_management`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IntelligentToolResultTrim {
+    /// Eligible long tool results are numbered and noted, then trimmed
+    /// according to the model's summary block.
+    #[default]
+    On,
+    /// Tool-result trimming is disabled for the turn.
+    Off,
+}
+
+impl IntelligentToolResultTrim {
+    /// Parse the strict profile spelling: only `"on"` and `"off"`.
+    /// Every error names `intelligent_tool_result_trim`.
+    pub fn parse(value: &str) -> Result<IntelligentToolResultTrim, String> {
+        match value {
+            "on" => Ok(IntelligentToolResultTrim::On),
+            "off" => Ok(IntelligentToolResultTrim::Off),
+            other => Err(format!(
+                "'intelligent_tool_result_trim' value '{other}' is not recognized — use \"on\" or \"off\""
+            )),
+        }
+    }
+
+    /// The profile spelling for this mode.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IntelligentToolResultTrim::On => "on",
+            IntelligentToolResultTrim::Off => "off",
+        }
+    }
+
+    /// Whether intelligent tool-result trimming runs for a turn in this mode.
+    pub fn is_enabled(self) -> bool {
+        matches!(self, IntelligentToolResultTrim::On)
+    }
+}
+
+/// The default intelligent tool-result trim mode (enabled).
+pub const DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM: IntelligentToolResultTrim =
+    IntelligentToolResultTrim::On;
+
+/// The default byte threshold at which a tool result becomes eligible for
+/// model-directed trimming.
+pub const DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES: usize = 8192;
+
 /// Default context-management thresholds and cadence. The Part 1/2
 /// constants in `session::segments` define these defaults; the profile
 /// settings and resolved `AiConfig` values govern behavior.
@@ -528,6 +575,13 @@ pub struct AiConfig {
     /// Context-management mode (resolved profile setting; `checkpoint`
     /// default, or `off` to stop the feature for the turn).
     pub context_management: ContextManagement,
+    /// Model-directed tool-result trimming mode (resolved profile setting;
+    /// `on` default, or `off` to stop trimming for the turn). Independent
+    /// of `context_management`.
+    pub intelligent_tool_result_trim: IntelligentToolResultTrim,
+    /// Minimum canonical tool-result byte length eligible for trimming
+    /// (resolved profile setting, positive, default 8192).
+    pub intelligent_tool_result_trim_threshold_bytes: usize,
     /// Global `ai.toml` `segment_retention` setting carried with the
     /// resolved configuration so the shared Session setup can apply it.
     pub segment_retention: SegmentRetention,
@@ -571,6 +625,9 @@ impl Default for AiConfig {
             collapse_trigger_percent: DEFAULT_COLLAPSE_TRIGGER_PERCENT,
             collapse_target_percent: DEFAULT_COLLAPSE_TARGET_PERCENT,
             context_management: DEFAULT_CONTEXT_MANAGEMENT,
+            intelligent_tool_result_trim: DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
+            intelligent_tool_result_trim_threshold_bytes:
+                DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES,
             segment_retention: SegmentRetention::Keep,
             log_dir: None,
             profile_name: "default".to_string(),
@@ -1440,6 +1497,9 @@ pub fn config_for(
         collapse_trigger_percent: DEFAULT_COLLAPSE_TRIGGER_PERCENT,
         collapse_target_percent: DEFAULT_COLLAPSE_TARGET_PERCENT,
         context_management: DEFAULT_CONTEXT_MANAGEMENT,
+        intelligent_tool_result_trim: DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
+        intelligent_tool_result_trim_threshold_bytes:
+            DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES,
         segment_retention: SegmentRetention::Keep,
         log_dir: None,
         profile_name: "default".to_string(),

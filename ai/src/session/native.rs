@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use super::file_tracking::Snapshot;
@@ -112,6 +112,9 @@ pub(super) struct Outbound {
     pub(super) trim: TrimSummary,
     pub(super) collapses: Vec<CollapseReport>,
     pub(super) fileless_warnings: Vec<FilelessWarning>,
+    /// Pending tool-result call IDs whose full first presentation actually
+    /// survived trimming in this dispatch.
+    pub(super) presented_pending: Vec<String>,
     result_positions: Vec<(InvocationId, usize)>,
 }
 
@@ -567,6 +570,39 @@ fn forced_recovery_shorten(mut projection: Projection) -> (Projection, TrimSumma
 }
 
 impl Session {
+    fn trim_candidates(
+        &self,
+        policy: &segments::SegmentPolicy,
+    ) -> HashMap<String, String> {
+        let mut expected = HashMap::new();
+        if !policy.trim_enabled() {
+            return expected;
+        }
+        let first_end = self.segments.first_segment_end(self.history.len());
+        for (index, message) in self.history.iter().enumerate() {
+            if index < first_end {
+                continue;
+            }
+            if let Message::ToolResults(results) = message {
+                for result in results {
+                    if result.bounded_text.len() >= policy.tool_result_trim_threshold_bytes
+                        && self.tool_trims.is_unresolved(&result.provider_call_id)
+                    {
+                        expected
+                            .entry(result.provider_call_id.clone())
+                            .or_insert_with(|| {
+                                tool_trims::first_presentation(
+                                    &result.provider_call_id,
+                                    &result.bounded_text,
+                                )
+                            });
+                    }
+                }
+            }
+        }
+        expected
+    }
+
     fn project_messages(
         &self,
         system: &str,
@@ -574,6 +610,8 @@ impl Session {
         armed: bool,
         collapsed: &HashSet<u64>,
         management_enabled: bool,
+        trim_enabled: bool,
+        noted: &HashSet<String>,
     ) -> Projection {
         let history = &self.history;
         let closed = self.segments.closed_segments();
@@ -608,22 +646,59 @@ impl Session {
                     }
                 }
             }
-            let projected = if management_enabled && self.segments.is_strip_boundary(index) {
-                match &history[index] {
-                    Message::Assistant {
-                        text: Some(text),
-                        reasoning_replay,
-                        calls,
-                    } => Message::Assistant {
-                        text: Some(segments::strip_checkpoint_block(text)),
-                        reasoning_replay: reasoning_replay.clone(),
-                        calls: calls.clone(),
-                    },
-                    other => other.clone(),
+            let mut projected = history[index].clone();
+            if trim_enabled {
+                if let Message::Assistant {
+                    text: Some(text), ..
+                } = &mut projected
+                {
+                    let spans = self.tool_trims.consumed_spans(index);
+                    if !spans.is_empty() {
+                        *text = tool_trims::strip_consumed(text, spans);
+                    }
                 }
-            } else {
-                history[index].clone()
-            };
+            }
+            if management_enabled && self.segments.is_strip_boundary(index) {
+                if let Message::Assistant {
+                    text: Some(text), ..
+                } = &mut projected
+                {
+                    *text = segments::strip_checkpoint_block(text);
+                }
+            }
+            if trim_enabled && !(index < first_end) {
+                if let Message::ToolResults(results) = &mut projected {
+                    for result in results.iter_mut() {
+                        match self.tool_trims.state(&result.provider_call_id) {
+                            Some(tool_trims::State::Trimmed {
+                                summary,
+                                keep,
+                                saved,
+                            }) => {
+                                let original = result.bounded_text.clone();
+                                result.bounded_text = tool_trims::replacement(
+                                    &result.provider_call_id,
+                                    &original,
+                                    summary,
+                                    keep,
+                                    saved,
+                                );
+                            }
+                            Some(tool_trims::State::KeptAll)
+                            | Some(tool_trims::State::Declined) => {}
+                            Some(tool_trims::State::Pending) | None => {
+                                if noted.contains(&result.provider_call_id) {
+                                    let original = result.bounded_text.clone();
+                                    result.bounded_text = tool_trims::first_presentation(
+                                        &result.provider_call_id,
+                                        &original,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let pin = matches!(projected, Message::User(_))
                 || (matches!(projected, Message::ToolResults(_)) && index < first_end);
             messages.push(projected);
@@ -652,8 +727,15 @@ impl Session {
         let tail: Vec<Message> = tail.into_iter().cloned().collect();
         let policy = segments::SegmentPolicy::from_config(cfg);
         let management_enabled = policy.enabled();
+        let trim_enabled = policy.trim_enabled();
         self.segments.set_policy(policy);
         let armed = management_enabled && self.segments.next_request_armed();
+        let expected_trims = if trim_enabled {
+            self.trim_candidates(&segments::SegmentPolicy::from_config(cfg))
+        } else {
+            HashMap::new()
+        };
+        let noted_trims: HashSet<String> = expected_trims.keys().cloned().collect();
         let system = self.turn_system(cfg);
         let shell = if advertised {
             let scope = self.exec_scope.as_ref();
@@ -673,8 +755,15 @@ impl Session {
         } else {
             HashSet::new()
         };
-        let mut current =
-            self.project_messages(&system, &tail, armed, &collapsed, management_enabled);
+        let mut current = self.project_messages(
+            &system,
+            &tail,
+            armed,
+            &collapsed,
+            management_enabled,
+            trim_enabled,
+            &noted_trims,
+        );
         let mut current_len = serialize_request(cfg, &current.messages, &shell).1.len();
         let mut new_collapsed: Vec<u64> = Vec::new();
         let mut collapse_reports: Vec<CollapseReport> = Vec::new();
@@ -699,6 +788,8 @@ impl Session {
                             armed,
                             &next_set,
                             management_enabled,
+                            trim_enabled,
+                            &noted_trims,
                         );
                         let next_len = serialize_request(cfg, &next.messages, &shell).1.len();
                         collapse_reports.push(CollapseReport {
@@ -741,6 +832,8 @@ impl Session {
                                 armed,
                                 &next_set,
                                 management_enabled,
+                                trim_enabled,
+                                &noted_trims,
                             );
                             let next_len = serialize_request(cfg, &next.messages, &shell).1.len();
                             let removed = current_len.saturating_sub(next_len);
@@ -794,6 +887,22 @@ impl Session {
             matches!(message, Message::Assistant { calls, .. }
                 if calls.iter().any(|call| call.decoded_arguments.is_err()))
         });
+        let mut presented_pending = Vec::new();
+        if trim_enabled {
+            for message in &projection.messages {
+                if let Message::ToolResults(results) = message {
+                    for result in results {
+                        if let Some(expected) = expected_trims.get(&result.provider_call_id) {
+                            if &result.bounded_text == expected
+                                && !presented_pending.contains(&result.provider_call_id)
+                            {
+                                presented_pending.push(result.provider_call_id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let (typed, body) = serialize_request(cfg, &projection.messages, &shell);
         let result_positions = tool_result_positions(&projection.messages);
         let newly_warned: Vec<u64> = warnings
@@ -802,6 +911,11 @@ impl Session {
             .collect();
         self.segments
             .apply_projection(&new_collapsed, &newly_warned);
+        if trim_enabled {
+            for call_id in expected_trims.keys() {
+                self.tool_trims.mark_pending(call_id);
+            }
+        }
         Ok(Outbound {
             typed,
             body,
@@ -809,6 +923,7 @@ impl Session {
             trim,
             collapses: collapse_reports,
             fileless_warnings: warnings,
+            presented_pending,
             result_positions,
         })
     }
@@ -1350,6 +1465,7 @@ impl Session {
     }
 
     pub(super) fn cancel_native_batch(&mut self) {
+        self.tool_trims.fail_dispatch();
         let Some(batch) = self.pending_batch.take() else {
             return;
         };
@@ -1417,6 +1533,13 @@ impl Session {
         if let Some(close) = segment_close {
             self.finish_segment_close(close, Some(assistant_index), outcomes);
         }
+        let assistant_text = match &self.history[assistant_index] {
+            Message::Assistant {
+                text: Some(text), ..
+            } => text.clone(),
+            _ => String::new(),
+        };
+        self.resolve_tool_result_trims(&assistant_text, Some(assistant_index), outcomes);
         let cfg = self
             .turn_config
             .clone()

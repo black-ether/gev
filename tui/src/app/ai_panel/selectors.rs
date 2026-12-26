@@ -599,6 +599,9 @@ impl Model {
                 };
                 cfg.segment_retention = self.ai.segment_retention;
                 cfg.log_dir = self.ai.log_dir_cfg.clone();
+                if self.ai_named_profile() {
+                    self.ai.profile.apply_limits(&mut cfg);
+                }
                 if self.ai.config_error.is_none() {
                     self.ai.session.set_config(cfg);
                     self.ai.pending_override = Some((name.to_string(), Some(id.to_string())));

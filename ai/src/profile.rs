@@ -56,9 +56,11 @@ use std::path::{Path, PathBuf};
 use crate::aistate::AiSlice;
 use crate::client::{
     config_for, AiConfig, AiProviders, Capabilities, ContextManagement, ContextPolicy,
-    DEFAULT_CHECKPOINT_ACTIVATION_PERCENT, DEFAULT_CHECKPOINT_INTERVAL_ROUNDS,
-    DEFAULT_COLLAPSE_TARGET_PERCENT, DEFAULT_COLLAPSE_TRIGGER_PERCENT,
-    DEFAULT_CONTEXT_MANAGEMENT, DEFAULT_MAX_INLINE_OUTPUT_BYTES,
+    IntelligentToolResultTrim, DEFAULT_CHECKPOINT_ACTIVATION_PERCENT,
+    DEFAULT_CHECKPOINT_INTERVAL_ROUNDS, DEFAULT_COLLAPSE_TARGET_PERCENT,
+    DEFAULT_COLLAPSE_TRIGGER_PERCENT, DEFAULT_CONTEXT_MANAGEMENT,
+    DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
+    DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES, DEFAULT_MAX_INLINE_OUTPUT_BYTES,
     DEFAULT_MAX_INLINE_OUTPUT_LINES, DEFAULT_MAX_PARALLEL_SHELL_CALLS,
     HARD_MAX_INLINE_OUTPUT_BYTES, HARD_MAX_INLINE_OUTPUT_LINES,
     HARD_MAX_PARALLEL_SHELL_CALLS,
@@ -134,6 +136,12 @@ pub struct Profile {
     pub collapse_target_percent: Option<u64>,
     /// Context-management mode (`"checkpoint"` default, or `"off"`).
     pub context_management: Option<ContextManagement>,
+    /// Model-directed tool-result trimming (`"on"` default, or `"off"`).
+    /// Independent of `context_management`.
+    pub intelligent_tool_result_trim: Option<IntelligentToolResultTrim>,
+    /// Minimum canonical tool-result byte length eligible for trimming;
+    /// omitted means the intrinsic 8,192-byte default. Positive integer.
+    pub intelligent_tool_result_trim_threshold_bytes: Option<usize>,
     /// The `[capabilities]` section, typed. The
     /// default (an omitted section or omitted `shell`)
     /// leaves shell disabled. The retired `need` key is
@@ -153,6 +161,13 @@ impl Profile {
 
     pub fn is_default(&self) -> bool {
         self.name == DEFAULT_PROFILE
+    }
+
+    /// Apply this profile's limit/cadence/policy fields to an already-built
+    /// config. Used by hosts that rebuild a config from parts for a run-only
+    /// provider/model pick while staying under this named profile.
+    pub fn apply_limits(&self, cfg: &mut AiConfig) {
+        apply_profile_limits(cfg, self);
     }
 }
 
@@ -394,7 +409,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     let table = value
         .as_table()
         .ok_or_else(|| malformed("the file does not hold a TOML table".to_string()))?;
-    const KEYS: [&str; 13] = [
+    const KEYS: [&str; 15] = [
         "provider",
         "model",
         "system_prompt_extra",
@@ -407,12 +422,14 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         "collapse_trigger_percent",
         "collapse_target_percent",
         "context_management",
+        "intelligent_tool_result_trim",
+        "intelligent_tool_result_trim_threshold_bytes",
         "capabilities",
     ];
     for key in table.keys() {
         if !KEYS.contains(&key.as_str()) {
             return Err(malformed(format!(
-                "unknown key '{key}' — a profile may only set provider, model, system_prompt_extra, context_policy, max_inline_output_bytes, max_inline_output_lines, max_parallel_shell_calls, checkpoint_activation_percent, checkpoint_interval_rounds, collapse_trigger_percent, collapse_target_percent, context_management and [capabilities] (credentials and endpoints belong to provider definitions, never to a profile)"
+                "unknown key '{key}' — a profile may only set provider, model, system_prompt_extra, context_policy, max_inline_output_bytes, max_inline_output_lines, max_parallel_shell_calls, checkpoint_activation_percent, checkpoint_interval_rounds, collapse_trigger_percent, collapse_target_percent, context_management, intelligent_tool_result_trim, intelligent_tool_result_trim_threshold_bytes and [capabilities] (credentials and endpoints belong to provider definitions, never to a profile)"
             )));
         }
     }
@@ -558,6 +575,41 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
             Some(ContextManagement::parse(raw).map_err(|reason| malformed(reason))?)
         }
     };
+    let intelligent_tool_result_trim = match table.get("intelligent_tool_result_trim") {
+        None => None,
+        Some(value) => {
+            let raw = value.as_str().ok_or_else(|| {
+                malformed(
+                    "'intelligent_tool_result_trim' must be a string: \"on\" or \"off\"".to_string(),
+                )
+            })?;
+            Some(IntelligentToolResultTrim::parse(raw).map_err(|reason| malformed(reason))?)
+        }
+    };
+    let intelligent_tool_result_trim_threshold_bytes =
+        match table.get("intelligent_tool_result_trim_threshold_bytes") {
+            None => None,
+            Some(value) => {
+                let number = value.as_integer().ok_or_else(|| {
+                    malformed(
+                        "'intelligent_tool_result_trim_threshold_bytes' must be a positive integer"
+                            .to_string(),
+                    )
+                })?;
+                if number <= 0 {
+                    return Err(malformed(format!(
+                        "'intelligent_tool_result_trim_threshold_bytes' must be a positive integer greater than 0 (got {number})"
+                    )));
+                }
+                let number = usize::try_from(number).map_err(|_| {
+                    malformed(
+                        "'intelligent_tool_result_trim_threshold_bytes' is outside the supported integer range"
+                            .to_string(),
+                    )
+                })?;
+                Some(number)
+            }
+        };
     let effective_trigger =
         collapse_trigger_percent.unwrap_or(DEFAULT_COLLAPSE_TRIGGER_PERCENT);
     let effective_target =
@@ -581,6 +633,8 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         collapse_trigger_percent,
         collapse_target_percent,
         context_management,
+        intelligent_tool_result_trim,
+        intelligent_tool_result_trim_threshold_bytes,
         capabilities,
     })
 }
@@ -821,6 +875,25 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
             )
         ));
     }
+    if explicit || profile.intelligent_tool_result_trim.is_some() {
+        text.push_str(&format!(
+            "intelligent_tool_result_trim = {}\n",
+            basic(
+                profile
+                    .intelligent_tool_result_trim
+                    .unwrap_or(DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM)
+                    .as_str()
+            )
+        ));
+    }
+    if explicit || profile.intelligent_tool_result_trim_threshold_bytes.is_some() {
+        text.push_str(&format!(
+            "intelligent_tool_result_trim_threshold_bytes = {}\n",
+            profile
+                .intelligent_tool_result_trim_threshold_bytes
+                .unwrap_or(DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES)
+        ));
+    }
     // The capabilities section (SE1): a capture writes `shell`
     // explicitly at its resolved value; a plain render writes it
     // only when it departs from the intrinsic default (false), so
@@ -859,6 +932,8 @@ pub fn profile_template(name: &str) -> String {
          # collapse_trigger_percent = 50\n\
          # collapse_target_percent = 40\n\
          # context_management = \"checkpoint\"\n\
+         # intelligent_tool_result_trim = \"on\"\n\
+         # intelligent_tool_result_trim_threshold_bytes = 8192\n\
          \n\
          # [capabilities]\n\
          # shell = false\n"
@@ -968,6 +1043,12 @@ pub struct ProfileChanges {
     /// `Some(Some(mode))` sets the context-management mode; `Some(None)`
     /// clears it back to the intrinsic `"checkpoint"` default.
     pub context_management: Option<Option<ContextManagement>>,
+    /// `Some(Some(mode))` sets the intelligent tool-result trim mode;
+    /// `Some(None)` clears it back to the intrinsic `"on"` default.
+    pub intelligent_tool_result_trim: Option<Option<IntelligentToolResultTrim>>,
+    /// `Some(Some(bytes))` sets the trim threshold; `Some(None)` clears it
+    /// back to the intrinsic 8,192-byte default.
+    pub intelligent_tool_result_trim_threshold_bytes: Option<Option<usize>>,
     /// The `[capabilities] shell` setting (SE1):
     /// `Some(Some(b))` sets it, `Some(None)` clears
     /// it (back to the intrinsic default, disabled).
@@ -1093,6 +1174,20 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
             &mut out,
             "context_management",
             mode.as_ref().map(|mode| basic(mode.as_str())),
+        );
+    }
+    if let Some(mode) = &changes.intelligent_tool_result_trim {
+        set_scalar_span(
+            &mut out,
+            "intelligent_tool_result_trim",
+            mode.as_ref().map(|mode| basic(mode.as_str())),
+        );
+    }
+    if let Some(threshold) = &changes.intelligent_tool_result_trim_threshold_bytes {
+        set_scalar_span(
+            &mut out,
+            "intelligent_tool_result_trim_threshold_bytes",
+            threshold.as_ref().map(|bytes| bytes.to_string()),
         );
     }
     if let Some(shell) = &changes.shell {
@@ -2350,6 +2445,12 @@ fn apply_profile_limits(cfg: &mut AiConfig, profile: &Profile) {
     cfg.context_management = profile
         .context_management
         .unwrap_or(DEFAULT_CONTEXT_MANAGEMENT);
+    cfg.intelligent_tool_result_trim = profile
+        .intelligent_tool_result_trim
+        .unwrap_or(DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM);
+    cfg.intelligent_tool_result_trim_threshold_bytes = profile
+        .intelligent_tool_result_trim_threshold_bytes
+        .unwrap_or(DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES);
 }
 
 /// Resolve the effective configuration under a
@@ -3971,6 +4072,132 @@ mod nt1_step4_profile_tests {
                 .context_management,
             ContextManagement::Checkpoint
         );
+    }
+
+    #[test]
+    fn intelligent_tool_result_trim_profile_settings_validate_resolve_render_and_edit() {
+        let slice = AiSlice::default();
+        let providers = providers();
+        let builtin = resolve_profile_config(&providers, &slice, &Profile::builtin_default())
+            .unwrap();
+        assert_eq!(
+            builtin.intelligent_tool_result_trim,
+            IntelligentToolResultTrim::On
+        );
+        assert_eq!(builtin.intelligent_tool_result_trim_threshold_bytes, 8192);
+        let omitted = parse_profile("r", "provider = \"Alpha\"\n").unwrap();
+        assert_eq!(omitted.intelligent_tool_result_trim, None);
+        assert_eq!(omitted.intelligent_tool_result_trim_threshold_bytes, None);
+        let resolved = resolve_profile_config(&providers, &slice, &omitted).unwrap();
+        assert_eq!(
+            resolved.intelligent_tool_result_trim,
+            IntelligentToolResultTrim::On
+        );
+        assert_eq!(resolved.intelligent_tool_result_trim_threshold_bytes, 8192);
+
+        let text = "provider = \"Alpha\"\nintelligent_tool_result_trim = \"off\"\nintelligent_tool_result_trim_threshold_bytes = 1234\n";
+        let profile = parse_profile("r", text).unwrap();
+        assert_eq!(
+            profile.intelligent_tool_result_trim,
+            Some(IntelligentToolResultTrim::Off)
+        );
+        assert_eq!(profile.intelligent_tool_result_trim_threshold_bytes, Some(1234));
+        let cfg = resolve_profile_config(&providers, &slice, &profile).unwrap();
+        assert_eq!(cfg.intelligent_tool_result_trim, IntelligentToolResultTrim::Off);
+        assert_eq!(cfg.intelligent_tool_result_trim_threshold_bytes, 1234);
+        let switched =
+            apply_profile_overrides(&providers, &slice, &profile, &cfg, Some("Beta"), None)
+                .unwrap();
+        assert_eq!(switched.intelligent_tool_result_trim, IntelligentToolResultTrim::Off);
+        assert_eq!(switched.intelligent_tool_result_trim_threshold_bytes, 1234);
+        let rendered = render_profile(&profile, None);
+        assert!(
+            rendered.contains("intelligent_tool_result_trim = \"off\""),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("intelligent_tool_result_trim_threshold_bytes = 1234"),
+            "{rendered}"
+        );
+        assert_eq!(parse_profile("r", &rendered).unwrap(), profile);
+        let capture = render_capture(&Profile::builtin_default(), None);
+        assert!(
+            capture.contains("intelligent_tool_result_trim = \"on\""),
+            "{capture}"
+        );
+        assert!(
+            capture.contains("intelligent_tool_result_trim_threshold_bytes = 8192"),
+            "{capture}"
+        );
+        let template = profile_template("r");
+        assert!(
+            template.contains("# intelligent_tool_result_trim = \"on\""),
+            "{template}"
+        );
+        assert!(
+            template.contains("# intelligent_tool_result_trim_threshold_bytes = 8192"),
+            "{template}"
+        );
+        assert!(parse_profile("r", &template).is_ok());
+
+        for invalid in [
+            "intelligent_tool_result_trim = \"checkpoint\"\n",
+            "intelligent_tool_result_trim = \"disabled\"\n",
+            "intelligent_tool_result_trim = \"ON\"\n",
+            "intelligent_tool_result_trim = \"on \"\n",
+            "intelligent_tool_result_trim = \"\"\n",
+            "intelligent_tool_result_trim = 7\n",
+            "intelligent_tool_result_trim = true\n",
+        ] {
+            let err = parse_profile("x", invalid).unwrap_err().to_string();
+            assert!(err.contains("intelligent_tool_result_trim"), "{invalid}: {err}");
+        }
+        for invalid in ["0", "-1", "\"5\"", "5.5", "true", "999999999999999999999"] {
+            let err = parse_profile(
+                "x",
+                &format!("intelligent_tool_result_trim_threshold_bytes = {invalid}\n"),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("intelligent_tool_result_trim_threshold_bytes"),
+                "{invalid}: {err}"
+            );
+            assert!(err.contains("positive integer") || err.contains("malformed"), "{err}");
+        }
+
+        let edited = edit_profile_text(
+            "provider = \"Alpha\" # keep\n",
+            &ProfileChanges {
+                intelligent_tool_result_trim: Some(Some(IntelligentToolResultTrim::Off)),
+                intelligent_tool_result_trim_threshold_bytes: Some(Some(99)),
+                ..ProfileChanges::default()
+            },
+        );
+        assert!(edited.contains("# keep"), "{edited}");
+        let parsed = parse_profile("r", &edited).unwrap();
+        assert_eq!(
+            parsed.intelligent_tool_result_trim,
+            Some(IntelligentToolResultTrim::Off)
+        );
+        assert_eq!(parsed.intelligent_tool_result_trim_threshold_bytes, Some(99));
+        let cleared = edit_profile_text(
+            &edited,
+            &ProfileChanges {
+                intelligent_tool_result_trim: Some(None),
+                intelligent_tool_result_trim_threshold_bytes: Some(None),
+                ..ProfileChanges::default()
+            },
+        );
+        let parsed = parse_profile("r", &cleared).unwrap();
+        assert_eq!(parsed.intelligent_tool_result_trim, None);
+        assert_eq!(parsed.intelligent_tool_result_trim_threshold_bytes, None);
+        let resolved = resolve_profile_config(&providers, &slice, &parsed).unwrap();
+        assert_eq!(
+            resolved.intelligent_tool_result_trim,
+            IntelligentToolResultTrim::On
+        );
+        assert_eq!(resolved.intelligent_tool_result_trim_threshold_bytes, 8192);
     }
 
 }

@@ -18,7 +18,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use super::file_tracking::FileChange;
 use super::*;
-use crate::client::ContextManagement;
+use crate::client::{ContextManagement, IntelligentToolResultTrim};
 
 /// Once activated, a segment closes every five provider rounds.
 pub const SEGMENT_ROUNDS: u64 = 5;
@@ -44,6 +44,8 @@ pub(crate) struct SegmentPolicy {
     pub interval_rounds: u64,
     pub collapse_trigger_percent: u64,
     pub collapse_target_percent: u64,
+    pub tool_result_trim: IntelligentToolResultTrim,
+    pub tool_result_trim_threshold_bytes: usize,
 }
 
 impl Default for SegmentPolicy {
@@ -54,6 +56,9 @@ impl Default for SegmentPolicy {
             interval_rounds: SEGMENT_ROUNDS,
             collapse_trigger_percent: COLLAPSE_TRIGGER_PERCENT,
             collapse_target_percent: COLLAPSE_TARGET_PERCENT,
+            tool_result_trim: IntelligentToolResultTrim::On,
+            tool_result_trim_threshold_bytes:
+                crate::client::DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES,
         }
     }
 }
@@ -66,12 +71,20 @@ impl SegmentPolicy {
             interval_rounds: cfg.checkpoint_interval_rounds.max(1),
             collapse_trigger_percent: cfg.collapse_trigger_percent,
             collapse_target_percent: cfg.collapse_target_percent,
+            tool_result_trim: cfg.intelligent_tool_result_trim,
+            tool_result_trim_threshold_bytes: cfg.intelligent_tool_result_trim_threshold_bytes,
         }
     }
 
     /// Whether context management runs for a turn under this policy.
     pub(crate) fn enabled(&self) -> bool {
         self.management.is_enabled()
+    }
+
+    /// Whether intelligent tool-result trimming runs for a turn. Independent
+    /// of context management.
+    pub(crate) fn trim_enabled(&self) -> bool {
+        self.tool_result_trim.is_enabled()
     }
 }
 
@@ -492,9 +505,10 @@ pub(crate) fn remove_segment_files_in(dir: &Path) -> usize {
     removed
 }
 
-/// Remove segment files from session directories under `root` whose own
-/// last-modified time is older than `days` relative to `now`, exempting
-/// live sessions in this process. Only segment files are deleted.
+/// Remove segment and trimmed-result files from session directories under
+/// `root` whose own last-modified time is older than `days` relative to
+/// `now`, exempting live sessions in this process. Only those files are
+/// deleted; logs and payloads survive.
 pub fn sweep_old_segment_files(root: &Path, days: u64, now: SystemTime) -> usize {
     let limit = days
         .checked_mul(24 * 60 * 60)
@@ -527,6 +541,7 @@ pub fn sweep_old_segment_files(root: &Path, days: u64, now: SystemTime) -> usize
         };
         if inactive > limit {
             removed = removed.saturating_add(remove_segment_files_in(&path.join("segments")));
+            removed = removed.saturating_add(remove_segment_files_in(&path.join("trimmed-results")));
         }
     }
     removed

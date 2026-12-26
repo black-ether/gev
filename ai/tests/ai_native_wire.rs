@@ -63,6 +63,9 @@ fn cfg(base_url: &str) -> AiConfig {
         collapse_trigger_percent: ai::DEFAULT_COLLAPSE_TRIGGER_PERCENT,
         collapse_target_percent: ai::DEFAULT_COLLAPSE_TARGET_PERCENT,
         context_management: ai::DEFAULT_CONTEXT_MANAGEMENT,
+        intelligent_tool_result_trim: ai::DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
+        intelligent_tool_result_trim_threshold_bytes:
+            ai::DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES,
         segment_retention: ai::SegmentRetention::Keep,
         log_dir: None,
         profile_name: "default".to_string(),

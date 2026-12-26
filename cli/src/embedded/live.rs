@@ -328,6 +328,17 @@ fn collapse_line(first_round: u64, last_round: u64, path: &std::path::Path) -> S
     )
 }
 
+fn tool_result_trim_line(call_id: &str, summary: &str) -> String {
+    let first_line = summary
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .replace(['\r', '\n'], " ");
+    format!("trimmed · {call_id} · {first_line}")
+}
+
 impl PlainDisplay {
     pub(crate) fn new(provider: &str, model: &str, context_window: Option<u64>) -> Self {
         Self {
@@ -352,6 +363,9 @@ impl PlainDisplay {
                 last_round,
                 path,
             } => vec![collapse_line(*first_round, *last_round, path)],
+            Outcome::ToolResultTrim {
+                call_id, summary, ..
+            } => vec![tool_result_trim_line(call_id, summary)],
             Outcome::TurnSummary(summary) => self.display.summary_lines(summary, Style::Plain),
             Outcome::TurnEnded => {
                 self.display.files = TurnFiles::default();
@@ -559,6 +573,15 @@ impl LiveRenderer {
                 self.committed.push(format!(
                     "{GRAY}{}{RESET}",
                     collapse_line(*first_round, *last_round, path)
+                ));
+            }
+            Outcome::ToolResultTrim {
+                call_id, summary, ..
+            } => {
+                self.close_round(now);
+                self.committed.push(format!(
+                    "{GRAY}{}{RESET}",
+                    tool_result_trim_line(call_id, summary)
                 ));
             }
             Outcome::TurnSummary(summary) => {
@@ -1886,6 +1909,36 @@ mod tests {
                 text: None,
             }),
             vec!["checkpoint · rounds 6–10 · no summary"]
+        );
+    }
+
+    #[test]
+    fn tool_result_trim_lines_render_gray_in_live_and_plain_identically() {
+        let mut renderer = LiveRenderer::new();
+        let start = Instant::now();
+        renderer.start_ask(1, "Provider", "model", None, start);
+        renderer.apply_outcome(&answered(Some(usage(100, 20))), start);
+        renderer.apply_outcome(
+            &Outcome::ToolResultTrim {
+                call_id: "call_3".into(),
+                path: PathBuf::from("sessions/abc/trimmed-results/call_3.txt"),
+                summary: "One parser test failed.\nMore detail.".into(),
+            },
+            start,
+        );
+        let frame = renderer.frame(start, None);
+        assert_eq!(
+            frame.committed.last().unwrap(),
+            &format!("{GRAY}trimmed · call_3 · One parser test failed.{RESET}")
+        );
+        let mut display = PlainDisplay::new("Provider", "model", None);
+        assert_eq!(
+            display.observe_outcome(&Outcome::ToolResultTrim {
+                call_id: "call_3".into(),
+                path: PathBuf::from("sessions/abc/trimmed-results/call_3.txt"),
+                summary: "One parser test failed.\nMore detail.".into(),
+            }),
+            vec!["trimmed · call_3 · One parser test failed."]
         );
     }
 

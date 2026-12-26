@@ -3975,6 +3975,9 @@ fn native_context_bound_shortens_newest_batch_and_keeps_later_sends_available() 
     let stub = start_stub(script);
     let mut cfg = config(&tmp, &stub.base_url, true);
     cfg.context_window = Some(1000);
+    // This fixture pins the native context-bound ladder's shortening of the
+    // newest batch, not intelligent tool-result trimming.
+    cfg.intelligent_tool_result_trim = gev_ai::client::IntelligentToolResultTrim::Off;
     let logger = make_logger(&tmp);
     let mock = Arc::new(MockExecutor::new());
     for _ in 0..2 {

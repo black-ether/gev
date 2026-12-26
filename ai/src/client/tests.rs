@@ -4929,3 +4929,30 @@ fn context_management_mode_parse_is_strict_and_names_context_management() {
         ContextManagement::Checkpoint
     );
 }
+
+#[test]
+fn intelligent_tool_result_trim_parse_is_strict_and_defaults_are_on_8192() {
+    assert_eq!(
+        IntelligentToolResultTrim::default(),
+        IntelligentToolResultTrim::On
+    );
+    assert_eq!(
+        IntelligentToolResultTrim::parse("on").unwrap(),
+        IntelligentToolResultTrim::On
+    );
+    assert_eq!(
+        IntelligentToolResultTrim::parse("off").unwrap(),
+        IntelligentToolResultTrim::Off
+    );
+    assert_eq!(IntelligentToolResultTrim::On.as_str(), "on");
+    assert_eq!(IntelligentToolResultTrim::Off.as_str(), "off");
+    assert!(IntelligentToolResultTrim::On.is_enabled());
+    assert!(!IntelligentToolResultTrim::Off.is_enabled());
+    for invalid in ["checkpoint", "enabled", "On", "OFF", "", " on"] {
+        let err = IntelligentToolResultTrim::parse(invalid).unwrap_err();
+        assert!(err.contains("intelligent_tool_result_trim"), "{invalid}: {err}");
+    }
+    let cfg = AiConfig::default();
+    assert_eq!(cfg.intelligent_tool_result_trim, IntelligentToolResultTrim::On);
+    assert_eq!(cfg.intelligent_tool_result_trim_threshold_bytes, 8192);
+}
