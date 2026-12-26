@@ -442,6 +442,7 @@ impl Model {
             // wiring in SE1).
             ai::Outcome::NativeToolSettled { .. }
             | ai::Outcome::ExecutionOutput { .. }
+            | ai::Outcome::ExecutionStarted { .. }
             | ai::Outcome::ExecutionRefused { .. }
             | ai::Outcome::ExecutionCompleted { .. } => {}
         }

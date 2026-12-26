@@ -3783,13 +3783,20 @@ fn logical_rounds_freeze_usage_and_transport_timing_before_redispatch() {
             sink.apply(event);
         }
         assert!(
-            matches!(
-                batch.last(),
-                Some(Outcome::AnswerCompleted {
+            batch.iter().any(|event| matches!(
+                event,
+                Outcome::AnswerCompleted {
                     disposition: AnswerDisposition::ToolBatch,
                     ..
-                })
-            ),
+                }
+            )),
+            "{batch:?}"
+        );
+        assert!(
+            batch.iter().any(|event| matches!(
+                event,
+                Outcome::ExecutionStarted { command, .. } if command == "cargo test --lib"
+            )),
             "{batch:?}"
         );
         let first_done = session.last_request().unwrap();

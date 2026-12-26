@@ -312,6 +312,11 @@ pub enum Outcome {
         execution_id: ExecutionId,
         snapshot: OutputSnapshot,
     },
+    /// A dispatched execution started; `command` is the display-safe command.
+    ExecutionStarted {
+        execution_id: ExecutionId,
+        command: String,
+    },
     /// A malformed or refused request. No worker ran.
     ExecutionRefused {
         execution_id: ExecutionId,
@@ -1773,7 +1778,7 @@ impl Session {
         request: PreparedExecRequest,
         executor: Arc<dyn ShellExecutor>,
         invocation: Option<InvocationId>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<DispatchDescription, &'static str> {
         self.refresh_custody_hold();
         if self.exec_live.len() >= self.parallel_limit() {
             return Err("parallel execution limit reached");
@@ -1940,6 +1945,7 @@ impl Session {
         if self.exec_live.is_empty() && self.transferred.is_empty() {
             self.terminals.clear();
         }
+        let started = description.clone();
         self.exec_live.push(LiveWorker {
             handle,
             ticket,
@@ -1950,7 +1956,7 @@ impl Session {
         });
         self.execution_transition = Some(ExecutionTransition::Installed(Instant::now()));
         self.last_hold = Some((producer, id, dispatch_id));
-        Ok(())
+        Ok(started)
     }
 
     /// Signal only the matching live execution. Stale IDs are inert.

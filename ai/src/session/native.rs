@@ -599,13 +599,17 @@ impl Session {
                         }
                     };
                     let invocation = self.pending_batch.as_ref().unwrap().slots[index].invocation;
-                    if let Err(reason) = self.start_execution(request, executor, Some(invocation)) {
-                        self.refuse_slot(
+                    match self.start_execution(request, executor, Some(invocation)) {
+                        Ok(description) => outcomes.push(Outcome::ExecutionStarted {
+                            execution_id: description.execution_id,
+                            command: description.command.text,
+                        }),
+                        Err(reason) => self.refuse_slot(
                             index,
                             ToolResultError::Admission,
                             reason.to_string(),
                             outcomes,
-                        );
+                        ),
                     }
                 }
                 crate::exec::AdmissionStatus::CapacityFull => {
