@@ -7351,3 +7351,136 @@ fn turn_summary_second_turn_starts_from_zero() {
     assert_eq!(summary.usage.reasoning, None);
     assert_eq!(summary.usage.cost, None);
 }
+
+// ---- CM Part 2 F1 regression: the first-segment pin attaches at close ----
+//
+// Before segment 1 closes there is no pinned range, so the byte ladder
+// treats tool results exactly as it did before context management: the
+// oldest result is stubbed and the send dispatches. Two variants: no
+// declared window (no segment ever closes) and a declared window whose
+// 7% activation is never crossed.
+
+fn old_result_stub_scenario(name: &str, window: Option<u64>) {
+    let tmp = TempDir::new(name);
+    let first_args = shell_json("echo first", None, None);
+    let second_args = shell_json("echo second", None, None);
+    let script = vec![
+        tool_reply(&[native_call(0, "call_first", &first_args)], "", (10, 2)),
+        tool_reply(&[native_call(0, "call_second", &second_args)], "", (10, 2)),
+        reply_one("done"),
+        reply_one("turn two done"),
+    ];
+    let stub = start_stub(script);
+    let mut cfg = config(&tmp, &stub.base_url, true);
+    cfg.context_window = window;
+    cfg.max_inline_output_bytes = 64 * 1024;
+    cfg.max_inline_output_lines = 10000;
+    let logger = make_logger(&tmp);
+    let text = file_lines(8000);
+    let exec = CollectorExecutor::new_many(vec![
+        output_script(ExecOutcome::Exited(0), &[&text]),
+        output_script(ExecOutcome::Exited(0), &["ok"]),
+    ]);
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        Some(logger.clone()),
+        Some(exec),
+    );
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    let _ = wait_turn_end(&mut session);
+    let result_messages: Vec<_> = session
+        .history()
+        .iter()
+        .filter_map(|message| match message {
+            gev_ai::client::Message::ToolResults(results) => Some(results.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(result_messages.len(), 2);
+    let first = &result_messages[0][0];
+    let first_path = first
+        .artifact
+        .as_ref()
+        .expect("first result artifact reference")
+        .path
+        .clone();
+    assert!(first_path.exists(), "saved artifact exists before trimming");
+    let original_first_text = first.bounded_text.clone();
+    assert!(original_first_text.len() > 2048, "{}", original_first_text.len());
+    let second_call_id = result_messages[1][0].provider_call_id.clone();
+    let second_text = result_messages[1][0].bounded_text.clone();
+
+    let question = "q".repeat(8 * 1024 * 1024 - original_first_text.len());
+    assert!(matches!(send(&mut session, &cfg, &question), SendOutcome::CapWarning { .. }));
+    assert_eq!(send(&mut session, &cfg, &question), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    assert!(
+        outcomes.iter().any(|outcome| matches!(outcome,
+            Outcome::Notice(text) if text.contains("context trimmed")
+                && text.contains("replaced 1 oldest tool result with output removed")
+        )),
+        "{outcomes:?}"
+    );
+    let requests = lock_unpoisoned(&stub.bodies);
+    assert_eq!(requests.len(), 4);
+    assert!(requests[3].len() <= 8 * 1024 * 1024);
+    let body: serde_json::Value = serde_json::from_slice(&requests[3]).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    let first_tool = messages
+        .iter()
+        .find(|message| {
+            message["role"] == "tool"
+                && message["tool_call_id"] == first.provider_call_id.as_str()
+        })
+        .expect("old first tool result remains");
+    let first_content = first_tool["content"].as_str().unwrap();
+    assert!(first_content.contains("output removed"), "{first_content}");
+    assert!(
+        first_content.contains(&first_path.to_string_lossy().to_string()),
+        "{first_content}"
+    );
+    let second_tool = messages
+        .iter()
+        .find(|message| {
+            message["role"] == "tool" && message["tool_call_id"] == second_call_id.as_str()
+        })
+        .expect("newest batch tool result remains");
+    assert_eq!(second_tool["content"].as_str().unwrap(), second_text);
+    let summaries = turn_summaries(&outcomes);
+    assert_eq!(summaries.len(), 1, "{outcomes:?}");
+    assert_eq!(summaries[0].trim_count, 1, "{summaries:?}");
+    assert_eq!(
+        summaries[0].trim_bytes,
+        (original_first_text.len() - first_content.len()) as u64,
+        "trim bytes match the content actually dropped"
+    );
+    drop(requests);
+
+    // Trimming is outbound-only: canonical history retains the full result.
+    let after: Vec<_> = session
+        .history()
+        .iter()
+        .filter_map(|message| match message {
+            gev_ai::client::Message::ToolResults(results) => Some(results.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(after[0][0].bounded_text, original_first_text);
+    let evs = events(&logger);
+    assert_eq!(events_of(&evs, "native_result").len(), 2);
+    assert_eq!(events_of(&evs, "request_start").len(), 4);
+}
+
+#[test]
+fn native_context_bound_stubs_oldest_result_with_no_window_before_any_segment() {
+    old_result_stub_scenario("native-context-old-result-no-window", None);
+}
+
+#[test]
+fn native_context_bound_stubs_oldest_result_with_unactivated_window() {
+    old_result_stub_scenario(
+        "native-context-old-result-unactivated",
+        Some(1_000_000),
+    );
+}

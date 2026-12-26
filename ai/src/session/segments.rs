@@ -340,11 +340,16 @@ impl Tracker {
         self.warned_fileless.extend(warned_fileless.iter().copied());
     }
 
+    /// End of the first segment's pinned range in history. The pin attaches
+    /// at close: with no closed segment the range is empty, so pre-close
+    /// projections leave tool results to the ordinary trimming ladder
+    /// (trimming is projection-only; the canonical results reach the
+    /// segment file at close regardless).
     pub(crate) fn first_segment_end(&self, history_len: usize) -> usize {
         self.closed
             .first()
             .map(|segment| segment.history_end.min(history_len))
-            .unwrap_or(history_len)
+            .unwrap_or(0)
     }
 }
 
