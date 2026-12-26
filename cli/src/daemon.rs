@@ -2961,7 +2961,7 @@ fn serve_detached(
             append(
                 &mut events,
                 &exec,
-                Event::Diagnostic(format!("gev: asking {provider_name} ({model})…")),
+                Event::Diagnostic(format!("{provider_name} | {model}")),
             );
             if mode == Mode::Create {
                 append(
@@ -3349,7 +3349,7 @@ fn serve_client(
             let mut written = events.write(
                 &mut stream,
                 Event::Diagnostic(format!(
-                    "gev: asking {} ({})…",
+                    "{} | {}",
                     resolved.provider_name, resolved.model
                 )),
             );

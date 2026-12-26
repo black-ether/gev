@@ -464,7 +464,7 @@ fn production_agent_flag_runs_autonomously_without_a_profile_and_records_by_defa
 
     let err = stderr(&output);
     assert!(
-        err.contains("gev: asking C2 Fixture (fixture-model)…"),
+        err.contains("C2 Fixture | fixture-model"),
         "provider/model announcement restored: {err}"
     );
     assert!(err.contains("exit 7"), "actual failure remains visible: {err}");
@@ -514,7 +514,7 @@ fn production_agent_records_by_default_even_without_a_command() {
     assert!(!home.ai().parent().unwrap().join("profiles").exists());
     assert!(!home.state().exists());
     let err = stderr(&output);
-    assert!(err.contains("gev: asking C2 Fixture (fixture-model)…"), "{err}");
+    assert!(err.contains("C2 Fixture | fixture-model"), "{err}");
     assert!(!err.contains("shell execution"), "clean no-command ask is quiet: {err}");
     assert_eq!(stub.dropped(), 0);
 }
@@ -560,7 +560,7 @@ fn production_agent_combines_with_provider_override_and_clean_success_output() {
     assert!(requests[0].contains("\"model\":\"ds-model\""), "{}", requests[0]);
     assert!(requests[0].contains("task"));
     let err = stderr(&output);
-    assert!(err.contains("gev: asking DeepSeek (ds-model)…"), "{err}");
+    assert!(err.contains("DeepSeek | ds-model"), "{err}");
     assert!(!err.contains("shell execution"), "successful execution is routine: {err}");
     assert!(!err.contains("dispatch"), "{err}");
     assert!(!err.contains("capture"), "{err}");

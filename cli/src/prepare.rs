@@ -443,7 +443,7 @@ pub(super) fn dispatch_plain_after_prepare(
     log_dir_cfg: Option<&str>,
     log: bool,
 ) -> Result<String, i32> {
-    let announce = format!("gev: asking {} ({})…", cfg.provider_name, cfg.model);
+    let announce = format!("{} | {}", cfg.provider_name, cfg.model);
     run_turn(
         turn,
         cfg,

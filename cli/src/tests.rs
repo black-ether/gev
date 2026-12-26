@@ -2165,7 +2165,7 @@ fn a8b_cli_setup_is_usable_by_the_editor_surface() {
         Some(store),
         None,
         false,
-        "gev: asking (test)",
+        "Stub Interop | test",
         CLI_SYSTEM_PROMPT,
         gev_ai::context::HostPromptKind::Cli,
     ) {

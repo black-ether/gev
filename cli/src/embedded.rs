@@ -77,7 +77,7 @@ pub(crate) fn run_one_shot(
         None => sink,
     };
     let announce = format!(
-        "gev: asking {} ({})…\n",
+        "{} | {}\n",
         ask.config.provider_name, ask.config.model
     );
     if let Some(live) = &live {

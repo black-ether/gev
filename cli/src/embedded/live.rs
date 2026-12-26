@@ -22,6 +22,7 @@ const RED: &str = "\x1b[31m";
 const YELLOW: &str = "\x1b[33m";
 const THINKING_WORDS: [&str; 3] = ["thinking", "cooking", "let me cook"];
 const TICK: Duration = Duration::from_millis(100);
+const FALLBACK_WIDTH: usize = 80;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Frame {
@@ -116,7 +117,7 @@ impl LiveRenderer {
         self.turn = turn;
         self.begin_round(1, context_window, now);
         self.committed
-            .push(format!("{GRAY}gev: asking {provider} ({model})…{RESET}"));
+            .push(format!("{GRAY}{provider} | {model}{RESET}"));
     }
 
     pub(crate) fn begin_round(
@@ -190,7 +191,8 @@ impl LiveRenderer {
         }
     }
 
-    pub(crate) fn frame(&self, now: Instant) -> Frame {
+    pub(crate) fn frame(&self, now: Instant, terminal_width: Option<usize>) -> Frame {
+        let width = resolve_width(terminal_width);
         let mut dynamic = Vec::new();
         if let Some(thinking) = &self.thinking {
             let ticks = now
@@ -198,14 +200,11 @@ impl LiveRenderer {
                 .as_millis()
                 / TICK.as_millis();
             let dots = 1 + (ticks % 3) as usize;
-            dynamic.push(format!(
-                "{GRAY}{}{}{RESET}",
-                thinking.word,
-                ".".repeat(dots)
-            ));
+            let prefix = format!("{GRAY}{}{}", thinking.word, ".".repeat(dots));
+            dynamic.push(clip_dynamic(&prefix, RESET, width));
         } else {
             for execution in &self.executions {
-                dynamic.push(execution_line(execution, now));
+                dynamic.push(dynamic_execution_line(execution, now, width));
             }
         }
         Frame {
@@ -255,24 +254,134 @@ impl LiveRenderer {
     }
 }
 
-fn execution_line(execution: &Execution, now: Instant) -> String {
+fn execution_parts(execution: &Execution, now: Instant) -> (String, String) {
     match execution.state {
         ExecutionState::Running { started } => {
             let seconds = now.saturating_duration_since(started).as_secs_f64();
-            format!(
-                "{GRAY}$ {} · {:.1}s{RESET}",
-                execution.command, seconds
+            (
+                format!("{GRAY}$ {}", execution.command),
+                format!(" · {:.1}s{RESET}", seconds),
             )
         }
         ExecutionState::Settled { ok, duration_ms } => {
             let (color, mark) = if ok { (GREEN, "✓") } else { (RED, "✗") };
             let seconds = duration_ms as f64 / 1000.0;
-            format!(
-                "{color}$ {} {mark}{RESET} · {:.1}s",
-                execution.command, seconds
+            (
+                format!("{color}$ {}", execution.command),
+                format!(" {mark}{RESET} · {:.1}s", seconds),
             )
         }
     }
+}
+
+fn execution_line(execution: &Execution, now: Instant) -> String {
+    let (prefix, suffix) = execution_parts(execution, now);
+    format!("{prefix}{suffix}")
+}
+
+fn dynamic_execution_line(execution: &Execution, now: Instant, width: usize) -> String {
+    let (prefix, suffix) = execution_parts(execution, now);
+    clip_dynamic(&prefix, &suffix, width)
+}
+
+// ---- ANSI-aware dynamic-line width handling ------------------------------
+
+fn ansi_sequence_len(chars: &[char], start: usize) -> usize {
+    let mut index = start + 1;
+    if index >= chars.len() {
+        return 1;
+    }
+    match chars[index] {
+        '[' => {
+            index += 1;
+            while index < chars.len() {
+                let ch = chars[index];
+                index += 1;
+                if ('@'..='~').contains(&ch) {
+                    break;
+                }
+            }
+            index
+        }
+        ']' => {
+            index += 1;
+            while index < chars.len() {
+                let ch = chars[index];
+                if ch == '\x07' {
+                    index += 1;
+                    break;
+                }
+                if ch == '\x1b' && index + 1 < chars.len() && chars[index + 1] == '\\' {
+                    index += 2;
+                    break;
+                }
+                index += 1;
+            }
+            index
+        }
+        _ => index + 1,
+    }
+}
+
+fn visible_width(text: &str) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut width = 0;
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '\x1b' {
+            index = ansi_sequence_len(&chars, index);
+        } else {
+            width += 1;
+            index += 1;
+        }
+    }
+    width
+}
+
+fn take_visible(text: &str, max_visible: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut kept = String::new();
+    let mut visible = 0;
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '\x1b' {
+            let end = ansi_sequence_len(&chars, index);
+            for ch in &chars[index..end] {
+                kept.push(*ch);
+            }
+            index = end;
+            continue;
+        }
+        if visible == max_visible {
+            break;
+        }
+        kept.push(chars[index]);
+        visible += 1;
+        index += 1;
+    }
+    kept
+}
+
+fn clip_dynamic(prefix: &str, suffix: &str, width: usize) -> String {
+    let width = resolve_width(Some(width));
+    let prefix_width = visible_width(prefix);
+    let suffix_width = visible_width(suffix);
+    if prefix_width.saturating_add(suffix_width) <= width {
+        return format!("{prefix}{suffix}");
+    }
+    let available = width.saturating_sub(suffix_width);
+    if available == 0 {
+        let kept = take_visible(suffix, width.saturating_sub(1));
+        return format!("{kept}…{RESET}");
+    }
+    let kept_prefix = take_visible(prefix, available.saturating_sub(1));
+    format!("{kept_prefix}…{suffix}")
+}
+
+fn resolve_width(terminal_width: Option<usize>) -> usize {
+    terminal_width
+        .filter(|&width| width > 0)
+        .unwrap_or(FALLBACK_WIDTH)
 }
 
 fn compact_tokens(tokens: u64) -> String {
@@ -441,6 +550,37 @@ fn enable_vt() -> Option<VtGuard> {
     }
 }
 
+#[cfg(windows)]
+fn query_terminal_width() -> Option<usize> {
+    use windows_sys::Win32::System::Console::{
+        GetConsoleScreenBufferInfo, GetStdHandle, CONSOLE_SCREEN_BUFFER_INFO, STD_ERROR_HANDLE,
+    };
+    let handle = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: handle is the borrowed stderr handle and info is writable.
+    if unsafe { GetConsoleScreenBufferInfo(handle, &mut info) } == 0 {
+        return None;
+    }
+    let width = i32::from(info.srWindow.Right) - i32::from(info.srWindow.Left) + 1;
+    (width > 0).then_some(width as usize)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn query_terminal_width() -> Option<usize> {
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: STDERR_FILENO is valid and size is writable for TIOCGWINSZ.
+    let result = unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut size) };
+    (result == 0 && size.ws_col > 0).then_some(size.ws_col as usize)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn query_terminal_width() -> Option<usize> {
+    None
+}
+
 struct LiveShared {
     renderer: LiveRenderer,
     writer: File,
@@ -455,7 +595,9 @@ impl LiveShared {
         if !self.active {
             return;
         }
-        let frame = self.renderer.frame(now);
+        let frame = self
+            .renderer
+            .frame(now, query_terminal_width());
         let mut out = String::new();
         if self.dynamic_lines > 0 {
             out.push_str(&format!("\r\x1b[{}A", self.dynamic_lines));
@@ -693,12 +835,12 @@ mod tests {
         let start = Instant::now();
         renderer.start_ask(1, "Provider", "model", None, start);
         renderer.apply_outcome(&started(7, "cargo test --lib"), start);
-        let early = renderer.frame(start + Duration::from_millis(200));
+        let early = renderer.frame(start + Duration::from_millis(200), None);
         assert_eq!(
             early.dynamic[0],
             format!("{GRAY}$ cargo test --lib · 0.2s{RESET}")
         );
-        let later = renderer.frame(start + Duration::from_millis(1700));
+        let later = renderer.frame(start + Duration::from_millis(1700), None);
         assert_eq!(
             later.dynamic[0],
             format!("{GRAY}$ cargo test --lib · 1.7s{RESET}")
@@ -717,7 +859,7 @@ mod tests {
             &completed(2, "exited", Some(0), 1234),
             start + Duration::from_millis(1500),
         );
-        let partial = renderer.frame(start + Duration::from_millis(2000));
+        let partial = renderer.frame(start + Duration::from_millis(2000), None);
         assert_eq!(
             partial.dynamic[0],
             format!("{GRAY}$ first command · 2.0s{RESET}")
@@ -731,7 +873,7 @@ mod tests {
             &completed(1, "exited", Some(9), 500),
             start + Duration::from_millis(2100),
         );
-        let done = renderer.frame(start + Duration::from_millis(5000));
+        let done = renderer.frame(start + Duration::from_millis(5000), None);
         assert_eq!(
             done.dynamic[0],
             format!("{RED}$ first command ✗{RESET} · 0.5s")
@@ -752,7 +894,7 @@ mod tests {
             &completed(1, "exited", Some(0), 4200),
             start + Duration::from_millis(250),
         );
-        let frame = renderer.frame(start + Duration::from_millis(9000));
+        let frame = renderer.frame(start + Duration::from_millis(9000), None);
         assert_eq!(
             frame.dynamic[0],
             format!("{GREEN}$ slow measured ✓{RESET} · 4.2s")
@@ -766,7 +908,7 @@ mod tests {
         renderer.start_ask(1, "Provider", "model", None, start);
         renderer.apply_outcome(&answered(Some(usage(17_000, 6_200))), start);
         renderer.apply_outcome(&Outcome::TurnEnded, start);
-        let frame = renderer.frame(start);
+        let frame = renderer.frame(start, None);
         let stats = frame
             .committed
             .iter()
@@ -803,7 +945,7 @@ mod tests {
         renderer.begin_round(2, None, start);
         renderer.apply_outcome(&answered(Some(usage(11_000, 5_450))), start);
         renderer.apply_outcome(&Outcome::TurnEnded, start);
-        let frame = renderer.frame(start);
+        let frame = renderer.frame(start, None);
         let stats = frame
             .committed
             .iter()
@@ -822,7 +964,7 @@ mod tests {
         renderer.start_ask(1, "Provider", "model", Some(1_000_000), start);
         renderer.apply_outcome(&answered(Some(usage(72_000, 6_200))), start);
         renderer.apply_outcome(&Outcome::TurnEnded, start);
-        let frame = renderer.frame(start);
+        let frame = renderer.frame(start, None);
         let stats = frame
             .committed
             .iter()
@@ -862,7 +1004,7 @@ mod tests {
         renderer.start_ask(1, "Provider", "model", None, start);
         renderer.apply_outcome(&answered(Some(usage(17_000, 6_200))), start);
         renderer.apply_outcome(&Outcome::TurnEnded, start);
-        let frame = renderer.frame(start);
+        let frame = renderer.frame(start, None);
         let stats = frame
             .committed
             .iter()
@@ -882,7 +1024,7 @@ mod tests {
         renderer.begin_round(2, Some(64_000), start);
         renderer.apply_outcome(&answered(Some(usage(9_216, 1_000))), start);
         renderer.apply_outcome(&Outcome::TurnEnded, start);
-        let frame = renderer.frame(start);
+        let frame = renderer.frame(start, None);
         let round_one = frame
             .committed
             .iter()
@@ -908,13 +1050,100 @@ mod tests {
     }
 
     #[test]
+    fn long_dynamic_execution_line_fits_with_ellipsis_and_suffix_intact() {
+        let mut renderer = LiveRenderer::new();
+        let start = Instant::now();
+        let command = format!("echo {}", "x".repeat(240));
+        renderer.start_ask(1, "Provider", "model", None, start);
+        renderer.apply_outcome(&started(1, &command), start);
+        let frame = renderer.frame(start + Duration::from_millis(200), Some(40));
+        let running = &frame.dynamic[0];
+        assert_eq!(visible_width(running), 40);
+        assert!(running.contains('…'));
+        assert!(running.ends_with(&format!(" · 0.2s{RESET}")));
+        assert!(!running.contains(&"x".repeat(30)));
+
+        renderer.apply_outcome(
+            &completed(1, "exited", Some(0), 1234),
+            start + Duration::from_millis(300),
+        );
+        let settled = renderer.frame(start + Duration::from_millis(400), Some(40));
+        let line = &settled.dynamic[0];
+        assert_eq!(visible_width(line), 40);
+        assert!(line.contains('…'));
+        assert!(line.ends_with(&format!(" ✓{RESET} · 1.2s")));
+    }
+
+    #[test]
+    fn thinking_line_uses_dynamic_width_truncation() {
+        let mut renderer = LiveRenderer::new();
+        let start = Instant::now();
+        renderer.start_ask(1, "Provider", "model", None, start);
+        let frame = renderer.frame(start, Some(8));
+        let line = &frame.dynamic[0];
+        assert_eq!(visible_width(line), 8);
+        assert!(line.starts_with(GRAY));
+        assert!(line.ends_with(&format!("…{RESET}")));
+    }
+
+    #[test]
+    fn dynamic_width_ignores_ansi_and_never_splits_multibyte_characters() {
+        let mut renderer = LiveRenderer::new();
+        let start = Instant::now();
+        let command = format!("{}{}", "é".repeat(50), "x".repeat(50));
+        renderer.start_ask(1, "Provider", "model", None, start);
+        renderer.apply_outcome(&started(1, &format!("{RED}ééé{RESET}{command}")), start);
+        let frame = renderer.frame(start + Duration::from_millis(200), Some(32));
+        let line = &frame.dynamic[0];
+        assert_eq!(visible_width(line), 32);
+        assert!(line.contains('…'));
+        assert!(line.ends_with(&format!(" · 0.2s{RESET}")));
+        assert!(line.contains(RED));
+        assert!(line.contains(RESET));
+
+        let styled = format!("{GRAY}{BOLD}ab{RESET}");
+        assert_eq!(visible_width(&styled), 2);
+        assert_eq!(visible_width(&format!("{}{RESET}", "界".repeat(12))), 12);
+    }
+
+    #[test]
+    fn dynamic_line_exactly_at_terminal_width_is_untouched() {
+        let mut renderer = LiveRenderer::new();
+        let start = Instant::now();
+        let width = 30;
+        let command = "c".repeat(width - 9);
+        renderer.start_ask(1, "Provider", "model", None, start);
+        renderer.apply_outcome(&started(1, &command), start);
+        let frame = renderer.frame(start + Duration::from_millis(200), Some(width));
+        assert_eq!(
+            frame.dynamic[0],
+            format!("{GRAY}$ {command} · 0.2s{RESET}")
+        );
+        assert!(!frame.dynamic[0].contains('…'));
+    }
+
+    #[test]
+    fn unknown_width_falls_back_to_80_columns() {
+        let mut renderer = LiveRenderer::new();
+        let start = Instant::now();
+        renderer.start_ask(1, "Provider", "model", None, start);
+        renderer.apply_outcome(&started(1, &"z".repeat(200)), start);
+        let frame = renderer.frame(start + Duration::from_millis(200), None);
+        let line = &frame.dynamic[0];
+        assert_eq!(resolve_width(None), 80);
+        assert_eq!(visible_width(line), 80);
+        assert!(line.contains('…'));
+        assert!(line.ends_with(&format!(" · 0.2s{RESET}")));
+    }
+
+    #[test]
     fn no_usage_round_prints_no_stats_line() {
         let mut renderer = LiveRenderer::new();
         let start = Instant::now();
         renderer.start_ask(1, "Provider", "model", None, start);
         renderer.apply_outcome(&answered(None), start);
         renderer.apply_outcome(&Outcome::TurnEnded, start);
-        let frame = renderer.frame(start);
+        let frame = renderer.frame(start, None);
         assert!(frame.committed.iter().all(|line| !line.contains('↓')));
         assert!(frame.committed.iter().all(|line| !line.contains('↑')));
     }
