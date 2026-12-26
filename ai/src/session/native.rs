@@ -107,6 +107,7 @@ pub(super) struct PendingBatch {
     origin: RequestOrigin,
     batch_id: u64,
     assistant: Message,
+    segment_close: Option<segments::SegmentClose>,
     slots: Vec<Slot>,
     states: Vec<SlotState>,
     results: Vec<Option<ToolResult>>,
@@ -456,7 +457,29 @@ impl Session {
         tail: impl IntoIterator<Item = &'a Message>,
     ) -> Result<Outbound, Refusal> {
         let mut messages = vec![Message::system(self.turn_system(cfg))];
-        messages.extend(self.history.iter().chain(tail).cloned());
+        for (index, message) in self.history.iter().enumerate() {
+            let projected = if self.segments.is_strip_boundary(index) {
+                match message {
+                    Message::Assistant {
+                        text: Some(text),
+                        reasoning_replay,
+                        calls,
+                    } => Message::Assistant {
+                        text: Some(segments::strip_checkpoint_block(text)),
+                        reasoning_replay: reasoning_replay.clone(),
+                        calls: calls.clone(),
+                    },
+                    other => other.clone(),
+                }
+            } else {
+                message.clone()
+            };
+            messages.push(projected);
+        }
+        messages.extend(tail.into_iter().cloned());
+        if self.segments.next_request_armed() {
+            messages.push(Message::user(segments::SOLICITATION_NOTE));
+        }
         let shell = if advertised {
             let scope = self.exec_scope.as_ref();
             let dialect = scope
@@ -513,7 +536,12 @@ impl Session {
                     outcomes,
                 );
             }
-            return self.finish_done(response.usage, response.reasoning_replay, outcomes);
+            return self.finish_done(
+                response.usage,
+                response.reasoning_replay,
+                Some(response.text),
+                outcomes,
+            );
         }
         let mut ids = HashSet::new();
         let valid = response.finish_reason.as_deref() == Some("tool_calls")
@@ -529,6 +557,13 @@ impl Session {
         if !valid {
             return self.native_error("invalid native tool batch identities or order", outcomes);
         }
+        let response_text = response.text.clone();
+        let prompt_tokens = Self::prompt_tokens(response.usage.as_ref());
+        let segment_close = self.segments.on_response(
+            &response_text,
+            prompt_tokens,
+            self.context_window(),
+        );
         self.cur_answer.clear();
         self.cur_reasoning.clear();
         self.cancel = None;
@@ -571,6 +606,7 @@ impl Session {
                 response.reasoning_replay,
                 response.calls,
             ),
+            segment_close,
             slots,
             states: (0..slot_count).map(|_| SlotState::Unprepared).collect(),
             results: (0..slot_count).map(|_| None).collect(),
@@ -685,10 +721,14 @@ impl Session {
                         false
                     };
                     match self.start_execution(request, executor, Some(invocation)) {
-                        Ok(description) => outcomes.push(Outcome::ExecutionStarted {
-                            execution_id: description.execution_id,
-                            command: description.command.text,
-                        }),
+                        Ok(description) => {
+                            self.segments
+                                .record_command(description.command.text.clone());
+                            outcomes.push(Outcome::ExecutionStarted {
+                                execution_id: description.execution_id,
+                                command: description.command.text,
+                            })
+                        }
                         Err(reason) => {
                             if captured {
                                 if let Some(batch) = self.pending_batch.as_mut() {
@@ -1045,6 +1085,7 @@ impl Session {
         let batch = self.pending_batch.take().expect("drained batch");
         let batch_id = batch.batch_id;
         let file_tracking = batch.file_tracking;
+        let segment_close = batch.segment_close;
         let results: Vec<ToolResult> = batch
             .results
             .into_iter()
@@ -1068,8 +1109,12 @@ impl Session {
         // trimming only changes the outbound projection, never the
         // canonical history/session record.
         self.record_batch(&batch.origin, batch.slots.len(), "committed");
+        let assistant_index = self.history.len();
         self.history.extend([batch.assistant, results]);
         self.emit_file_changes(&batch.origin, batch_id, file_tracking, outcomes);
+        if let Some(close) = segment_close {
+            self.finish_segment_close(close, Some(assistant_index), outcomes);
+        }
         let cfg = self.turn_config.as_ref().expect("committed turn");
         let outbound = match self.build_outbound(cfg, true, []) {
             Ok(outbound) => outbound,
@@ -1109,7 +1154,7 @@ impl Session {
     }
 
     fn emit_file_changes(
-        &self,
+        &mut self,
         origin: &RequestOrigin,
         batch_id: u64,
         tracking: BatchFileTracking,
@@ -1134,6 +1179,7 @@ impl Session {
             });
             log.native_activity(origin.turn, "file_changes", &payload);
         }
+        self.segments.record_file_changes(files.clone());
         outcomes.push(Outcome::FileChanges {
             batch_id,
             turn_id: origin.turn,

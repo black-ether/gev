@@ -425,7 +425,7 @@ pub fn rfc3339_utc(t: SystemTime) -> String {
 }
 
 /// The session-directory stamp: `20261205-134506` (UTC).
-fn dir_stamp(t: SystemTime) -> String {
+pub(crate) fn dir_stamp(t: SystemTime) -> String {
     let dur = t.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
     let secs = dur.as_secs();
     let (y, m, d) = civil_from_days((secs / 86_400) as i64);

@@ -307,6 +307,13 @@ pub(crate) struct PlainDisplay {
     display: TurnDisplay,
 }
 
+fn checkpoint_line(first_round: u64, last_round: u64, text: Option<&str>) -> String {
+    match text.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => format!("checkpoint · {}", text.replace(['\r', '\n'], " ")),
+        None => format!("checkpoint · rounds {first_round}–{last_round} · no summary"),
+    }
+}
+
 impl PlainDisplay {
     pub(crate) fn new(provider: &str, model: &str, context_window: Option<u64>) -> Self {
         Self {
@@ -321,6 +328,11 @@ impl PlainDisplay {
     pub(crate) fn observe_outcome(&mut self, outcome: &Outcome) -> Vec<String> {
         match outcome {
             Outcome::FileChanges { files, .. } => self.display.file_rows(files, Style::Plain),
+            Outcome::Checkpoint {
+                first_round,
+                last_round,
+                text,
+            } => vec![checkpoint_line(*first_round, *last_round, text.as_deref())],
             Outcome::TurnSummary(summary) => self.display.summary_lines(summary, Style::Plain),
             Outcome::TurnEnded => {
                 self.display.files = TurnFiles::default();
@@ -507,6 +519,17 @@ impl LiveRenderer {
                 self.commit_executions(now);
                 let rows = self.display.file_rows(files, Style::Ansi);
                 self.committed.extend(rows);
+            }
+            Outcome::Checkpoint {
+                first_round,
+                last_round,
+                text,
+            } => {
+                self.close_round(now);
+                self.committed.push(format!(
+                    "{GRAY}{}{RESET}",
+                    checkpoint_line(*first_round, *last_round, text.as_deref())
+                ));
             }
             Outcome::TurnSummary(summary) => {
                 self.close_round(now);
@@ -1769,4 +1792,68 @@ mod tests {
         assert!(frame.committed[rule + 4].contains("files 1 created · +5 −0"));
         assert!(frame.committed[rule + 5].contains("log session/events.jsonl"));
     }
+    #[test]
+    fn checkpoint_lines_render_gray_after_round_settled_lines_and_plain_identically() {
+        let mut renderer = LiveRenderer::new();
+        let start = Instant::now();
+        renderer.start_ask(1, "Provider", "model", None, start);
+        renderer.apply_outcome(&started(1, "cargo test"), start);
+        renderer.apply_outcome(&completed(1, "exited", Some(0), 1200), start);
+        renderer.apply_outcome(&answered(Some(usage(100, 20))), start);
+        renderer.apply_outcome(
+            &Outcome::Checkpoint {
+                first_round: 5,
+                last_round: 5,
+                text: Some("Did work. Next step.".into()),
+            },
+            start,
+        );
+        renderer.apply_outcome(
+            &Outcome::Checkpoint {
+                first_round: 6,
+                last_round: 10,
+                text: None,
+            },
+            start,
+        );
+        let frame = renderer.frame(start, None);
+        let command = frame
+            .committed
+            .iter()
+            .position(|line| line.contains("$ cargo test"))
+            .expect("command line");
+        let stats = frame
+            .committed
+            .iter()
+            .position(|line| line.contains("[↓100]"))
+            .expect("round stats");
+        assert!(stats > command);
+        assert_eq!(
+            frame.committed[stats + 1],
+            format!("{GRAY}checkpoint · Did work. Next step.{RESET}")
+        );
+        assert_eq!(
+            frame.committed[stats + 2],
+            format!("{GRAY}checkpoint · rounds 6–10 · no summary{RESET}")
+        );
+
+        let mut display = PlainDisplay::new("Provider", "model", None);
+        assert_eq!(
+            display.observe_outcome(&Outcome::Checkpoint {
+                first_round: 5,
+                last_round: 5,
+                text: Some("Did work. Next step.".into()),
+            }),
+            vec!["checkpoint · Did work. Next step."]
+        );
+        assert_eq!(
+            display.observe_outcome(&Outcome::Checkpoint {
+                first_round: 6,
+                last_round: 10,
+                text: None,
+            }),
+            vec!["checkpoint · rounds 6–10 · no summary"]
+        );
+    }
+
 }

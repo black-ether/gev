@@ -528,9 +528,13 @@ fn d2_mixed_turn_links_only_the_inserted_message() {
         let link = &row["consumes"][0];
         assert_eq!(link["origin_turn"], 7);
         assert_eq!(link["origin_request"], i);
+        let messages = wire["messages"].as_array().unwrap();
+        let note_tail = messages
+            .last()
+            .is_some_and(|m| m["content"] == gev_ai::session::segments::SOLICITATION_NOTE);
         assert_eq!(
             link["message_index"],
-            wire["messages"].as_array().unwrap().len() - 1
+            messages.len() - 1 - usize::from(note_tail)
         );
         assert_eq!(link["invocation_id"], i);
     }

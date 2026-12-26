@@ -444,6 +444,7 @@ impl Model {
             | ai::Outcome::ExecutionOutput { .. }
             | ai::Outcome::ExecutionStarted { .. }
             | ai::Outcome::FileChanges { .. }
+            | ai::Outcome::Checkpoint { .. }
             | ai::Outcome::TurnSummary(_)
             | ai::Outcome::ExecutionRefused { .. }
             | ai::Outcome::ExecutionCompleted { .. } => {}

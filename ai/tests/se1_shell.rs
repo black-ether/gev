@@ -1415,8 +1415,11 @@ fn native_attempts_and_rounds_continue_past_the_retired_limits() {
     assert_eq!(bodies.len(), 26);
     for bytes in &*bodies {
         let body: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-        let users = body["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "user").count();
-        assert_eq!(users, 1, "no synthetic user feedback");
+        let messages = body["messages"].as_array().unwrap();
+        let users: Vec<_> = messages.iter().filter(|m| m["role"] == "user").collect();
+        let armed = users.len() == 2
+            && users[1]["content"] == gev_ai::session::segments::SOLICITATION_NOTE;
+        assert!(users.len() == 1 || armed, "no synthetic user feedback beyond the checkpoint note");
         assert!(body.get("tools").is_some());
     }
 }

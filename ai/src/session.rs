@@ -5,6 +5,7 @@
 mod native;
 use native::PendingBatch;
 mod file_tracking;
+pub mod segments;
 pub use file_tracking::{FileChange, FileChangeClassification, FileChangeKind};
 pub use crate::usage::UsageSums;
 mod observation;
@@ -14,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::ailog::{self, AiLogger, RequestTrace, SecretSet, TargetInfo};
 use super::client::{
@@ -353,6 +354,13 @@ pub enum Outcome {
         request_id: u64,
         files: Vec<FileChange>,
     },
+    /// A segment checkpoint closed: its global round range and model text
+    /// (`None` for a mechanical close).
+    Checkpoint {
+        first_round: u64,
+        last_round: u64,
+        text: Option<String>,
+    },
     /// Statistics for a completed turn, emitted once after its final answer.
     TurnSummary(TurnSummary),
     /// A malformed or refused request. No worker ran.
@@ -597,6 +605,11 @@ pub struct Session {
     /// logger is created with it) and in runtime
     /// events; hosts keep no second id for the session.
     id: String,
+    /// Session construction time, used for the recording-off session
+    /// directory stamp (the same scheme the logger uses).
+    started_at: SystemTime,
+    /// Segment cadence, checkpoint boundaries and closed-segment metadata.
+    segments: segments::Tracker,
     /// The conversation title: derived deterministically
     /// from the first meaningful non-empty line of the
     /// first user question accepted into the
@@ -807,6 +820,8 @@ impl Session {
         assert_send::<Session>();
         Session {
             id,
+            started_at: SystemTime::now(),
+            segments: segments::Tracker::new(),
             title: None,
             turn_seq: 0,
             turn_high_water: 0,
@@ -1392,6 +1407,98 @@ impl Session {
         self.turn_summary.usage.absorb(&round);
     }
 
+    fn prompt_tokens(usage: Option<&Usage>) -> Option<u64> {
+        let usage = usage?;
+        usage.prompt_tokens.or_else(|| {
+            UsageSums::from_value(usage.recording_value().as_ref()).input
+        })
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        self.turn_config
+            .as_ref()
+            .and_then(|cfg| cfg.context_window)
+            .or_else(|| self.config.as_ref().and_then(|cfg| cfg.context_window))
+    }
+
+    fn segment_dir(&self) -> Result<PathBuf, String> {
+        let base = if let Some(log) = &self.log {
+            log.session_dir().to_path_buf()
+        } else {
+            let root = crate::paths::sessions_dir_with(&|name| std::env::var_os(name))
+                .ok_or_else(|| "no sessions directory resolved".to_string())?;
+            root.join(format!(
+                "{}-{}",
+                ailog::dir_stamp(self.started_at),
+                self.id
+            ))
+        };
+        Ok(base.join("segments"))
+    }
+
+    /// Finish a segment close: write its reading copy, record the
+    /// checkpoint event when recording is on, retain metadata, and emit
+    /// the CLI outcome. A write failure never fails the close.
+    fn finish_segment_close(
+        &mut self,
+        close: segments::SegmentClose,
+        boundary_index: Option<usize>,
+        outcomes: &mut Vec<Outcome>,
+    ) {
+        let start = self.segments.history_start().min(self.history.len());
+        let history_len = self.history.len();
+        let content = self.segments.begin_close(close, boundary_index, history_len);
+        let history = &self.history[start..history_len];
+        let dir = self.segment_dir();
+        let write_result = match dir {
+            Ok(dir) => {
+                let hhmm = segments::local_hhmm(SystemTime::now());
+                segments::write_segment_file(&dir, &hhmm, &content, history)
+            }
+            Err(error) => Err(error),
+        };
+        let (file, bytes, error) = match write_result {
+            Ok((path, bytes)) => (Some(path), bytes, None),
+            Err(error) => (None, 0, Some(error)),
+        };
+        if let Some(log) = &self.log {
+            let turn = self.active_turn.unwrap_or(self.turn_seq);
+            let path_value = match &file {
+                Some(path) => serde_json::json!(path.display().to_string()),
+                None => serde_json::Value::Null,
+            };
+            let error_value = match &error {
+                Some(error) => serde_json::json!(error),
+                None => serde_json::Value::Null,
+            };
+            let fields = serde_json::json!({
+                "segment": content.segment_number,
+                "first_round": content.first_round,
+                "last_round": content.last_round,
+                "path": path_value,
+                "error": error_value,
+                "text": content.text.clone(),
+                "bytes": bytes,
+            });
+            log.native_activity(turn, "checkpoint", &fields);
+        }
+        self.segments.record_closed(segments::ClosedSegment {
+            segment_number: content.segment_number,
+            first_round: content.first_round,
+            last_round: content.last_round,
+            text: content.text.clone(),
+            file,
+            error,
+            bytes,
+            boundary_index,
+        });
+        outcomes.push(Outcome::Checkpoint {
+            first_round: content.first_round,
+            last_round: content.last_round,
+            text: content.text,
+        });
+    }
+
     fn queue_pending_notice(&mut self, text: String) {
         match &mut self.pending_notice {
             Some(existing) => {
@@ -1547,6 +1654,7 @@ impl Session {
         consumes: &[ailog::ToolConsumption],
     ) {
         let cfg = self.turn_config.clone().expect("committed turn");
+        self.segments.begin_dispatch();
         self.turn_request_seq += 1;
         if self.turn_summary_active {
             self.turn_summary.requests = self.turn_summary.requests.saturating_add(1);
@@ -1613,6 +1721,7 @@ impl Session {
         self.close_turn_cancelled();
         self.spool.reset();
         self.history.clear();
+        self.segments.reset();
         self.replay_blocked = false;
         self.last_turn_provider = None;
         self.pending_notice = None;
@@ -1696,6 +1805,9 @@ impl Session {
     /// because an already-ended turn received another cancellation.
     pub fn cancel(&mut self) -> CancelReport {
         let in_flight = self.disconnect_provider(RequestEndKind::Cancelled);
+        if in_flight {
+            self.segments.fail_dispatch();
+        }
         if !in_flight && self.active_turn.is_none() && self.exec_live.is_empty() {
             return CancelReport { answer_had_text: false };
         }
@@ -2517,6 +2629,7 @@ impl Session {
                 }
                 Ok(AiEvent::Error(msg)) => {
                     self.end_request(RequestEndKind::Error, None);
+                    self.segments.fail_dispatch();
                     self.replay_blocked |= self.sent_invalid_arguments;
                     self.log_turn_error = true;
                     outcomes.push(Outcome::Notice(self.error_notice(&msg)));
@@ -2526,7 +2639,7 @@ impl Session {
                 Ok(AiEvent::Done { usage }) => {
                     self.record_round_usage(usage.as_ref());
                     self.end_request(RequestEndKind::Done, usage.clone());
-                    end = self.finish_done(usage, None, &mut outcomes);
+                    end = self.finish_done(usage, None, None, &mut outcomes);
                     break;
                 }
                 Ok(AiEvent::Completed(response)) => {
@@ -2540,6 +2653,7 @@ impl Session {
                     // The worker vanished without a Done
                     // (a panic): surface it, never hang.
                     self.end_request(RequestEndKind::Disconnected, None);
+                    self.segments.fail_dispatch();
                     self.log_turn_error = true;
                     outcomes.push(Outcome::Disconnected);
                     end = PollEnd::Finished;
@@ -2588,12 +2702,23 @@ impl Session {
         &mut self,
         usage: Option<Usage>,
         replay: Option<ReasoningReplay>,
+        response_text: Option<String>,
         outcomes: &mut Vec<Outcome>,
     ) -> PollEnd {
         let text = std::mem::take(&mut self.cur_answer);
         self.cur_reasoning.clear();
+        let observed = response_text.as_deref().unwrap_or(&text);
+        let prompt_tokens = Self::prompt_tokens(usage.as_ref());
+        let close = self.segments.on_response(
+            observed,
+            prompt_tokens,
+            self.context_window(),
+        );
         if text.trim().is_empty() {
             self.log_turn_error = true;
+            if let Some(close) = close {
+                self.finish_segment_close(close, None, outcomes);
+            }
             outcomes.push(Outcome::AnswerCompleted {
                 usage,
                 disposition: AnswerDisposition::Empty,
@@ -2602,10 +2727,14 @@ impl Session {
             return PollEnd::Finished;
         }
         self.history.push(Message::assistant(Some(text), replay, Vec::new()));
+        let boundary_index = self.history.len().saturating_sub(1);
         outcomes.push(Outcome::AnswerCompleted {
             usage,
             disposition: AnswerDisposition::Final,
         });
+        if let Some(close) = close {
+            self.finish_segment_close(close, Some(boundary_index), outcomes);
+        }
         if self.turn_summary_active {
             let mut summary = self.turn_summary.clone();
             summary.duration_ms = self
