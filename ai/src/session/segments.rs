@@ -2,10 +2,10 @@
 //!
 //! Tracks session-global provider rounds, activates checkpointing on
 //! prompt usage, solicits checkpoints on the configured cadence, extracts
-//! checkpoint blocks from armed responses, and renders/writes the
-//! per-segment reading copy. Nothing here removes history from outbound
-//! requests except stripping a recorded checkpoint block from the boundary
-//! assistant message.
+//! checkpoint blocks from armed responses, renders/writes the per-segment
+//! reading copy, and decides which closed segments collapse under context
+//! pressure. Collapse only changes the outbound projection; canonical
+//! history is never modified.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
@@ -25,6 +25,14 @@ pub const SEGMENT_ROUNDS: u64 = 5;
 /// the declared context window (integer comparison).
 pub const EARLY_TRIGGER_PERCENT: u64 = 7;
 
+/// Proactive collapse engages once a completed round's prompt usage reaches
+/// this percentage of the declared context window (integer comparison).
+pub const COLLAPSE_TRIGGER_PERCENT: u64 = 50;
+
+/// Proactive collapse spends closed segments until the estimated context
+/// size lands at or below this percentage of the declared window.
+pub const COLLAPSE_TARGET_PERCENT: u64 = 40;
+
 /// The solicitation note, appended verbatim as its own trailing user
 /// message in the outbound projection of an armed request.
 pub const SOLICITATION_NOTE: &str = "[gev harness note, not from the user] Continue your task as normal. At the end of this reply, add a checkpoint of 1–2 short sentences: progress so far—what has been done or learned, and what you'll do next. Use this format:\ncheckpoint\n<your 1–2 sentences>";
@@ -41,9 +49,11 @@ pub(crate) struct ClosedContent {
     pub file_batches: Vec<Vec<FileChange>>,
 }
 
-/// A retained record of one closed segment. Part 2 can inspect whether a
-/// segment landed file-less; the boundary index records the assistant
-/// history message that may need checkpoint stripping.
+/// A retained record of one closed segment. `history_start..history_end`
+/// is its canonical-history range; `index_entry` is the header text of a
+/// successfully written segment file (the replacement index message when
+/// collapsed). A file-less segment has no `index_entry` and is never
+/// collapsed.
 #[derive(Clone, Debug)]
 pub struct ClosedSegment {
     pub segment_number: u64,
@@ -54,6 +64,15 @@ pub struct ClosedSegment {
     pub error: Option<String>,
     pub bytes: usize,
     pub boundary_index: Option<usize>,
+    pub history_start: usize,
+    pub history_end: usize,
+    pub index_entry: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UsageAnchor {
+    pub prompt_tokens: u64,
+    pub request_bytes: usize,
 }
 
 /// A close decision produced when an armed response completes.
@@ -89,6 +108,9 @@ pub(crate) struct Tracker {
     file_batches: Vec<Vec<FileChange>>,
     strip_boundaries: HashSet<usize>,
     closed: Vec<ClosedSegment>,
+    usage_anchor: Option<UsageAnchor>,
+    collapsed: HashSet<u64>,
+    warned_fileless: HashSet<u64>,
 }
 
 impl Tracker {
@@ -105,6 +127,9 @@ impl Tracker {
             file_batches: Vec::new(),
             strip_boundaries: HashSet::new(),
             closed: Vec::new(),
+            usage_anchor: None,
+            collapsed: HashSet::new(),
+            warned_fileless: HashSet::new(),
         }
     }
 
@@ -248,10 +273,108 @@ impl Tracker {
         self.closed.push(closed);
     }
 
-    #[cfg(test)]
-    fn closed_segments(&self) -> &[ClosedSegment] {
+    pub(crate) fn closed_segments(&self) -> &[ClosedSegment] {
         &self.closed
     }
+
+    /// Record the last provider-reported usage together with the projected
+    /// byte size of the request that produced it. The ratio between the two
+    /// is the session's own token-per-byte estimate.
+    pub(crate) fn observe_usage(&mut self, prompt_tokens: Option<u64>, request_bytes: Option<usize>) {
+        if let (Some(prompt_tokens), Some(request_bytes)) = (prompt_tokens, request_bytes) {
+            if request_bytes > 0 {
+                self.usage_anchor = Some(UsageAnchor {
+                    prompt_tokens,
+                    request_bytes,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn collapse_triggered(&self, window: Option<u64>) -> bool {
+        let Some(window) = window.filter(|&window| window > 0) else {
+            return false;
+        };
+        let Some(anchor) = self.usage_anchor else {
+            return false;
+        };
+        u128::from(anchor.prompt_tokens) * 100
+            >= u128::from(window) * u128::from(COLLAPSE_TRIGGER_PERCENT)
+    }
+
+    /// Whether the current usage anchor, reduced by `removed_bytes` at the
+    /// anchor's own ratio, lands at or below the collapse target.
+    pub(crate) fn collapse_target_met(&self, window: Option<u64>, removed_bytes: usize) -> bool {
+        let Some(window) = window.filter(|&window| window > 0) else {
+            return true;
+        };
+        let Some(anchor) = self.usage_anchor else {
+            return true;
+        };
+        let remaining_bytes = anchor.request_bytes.saturating_sub(removed_bytes) as u128;
+        let left = u128::from(anchor.prompt_tokens)
+            .saturating_mul(remaining_bytes)
+            .saturating_mul(100);
+        let right = u128::from(window)
+            .saturating_mul(u128::from(COLLAPSE_TARGET_PERCENT))
+            .saturating_mul(anchor.request_bytes as u128);
+        left <= right
+    }
+
+    pub(crate) fn collapsed_segments(&self) -> &HashSet<u64> {
+        &self.collapsed
+    }
+
+    pub(crate) fn fileless_warned(&self, segment_number: u64) -> bool {
+        self.warned_fileless.contains(&segment_number)
+    }
+
+    /// Commit newly collapsed segment numbers and newly warned file-less
+    /// segments after a projection has been built successfully.
+    pub(crate) fn apply_projection(
+        &mut self,
+        collapsed_segments: &[u64],
+        warned_fileless: &[u64],
+    ) {
+        self.collapsed.extend(collapsed_segments.iter().copied());
+        self.warned_fileless.extend(warned_fileless.iter().copied());
+    }
+
+    pub(crate) fn first_segment_end(&self, history_len: usize) -> usize {
+        self.closed
+            .first()
+            .map(|segment| segment.history_end.min(history_len))
+            .unwrap_or(history_len)
+    }
+}
+
+/// Case-insensitive length-rejection classification over provider error
+/// text. Any other error is left to the ordinary error path.
+pub(crate) fn is_length_rejection(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    const PHRASES: [&str; 7] = [
+        "context_length_exceeded",
+        "maximum context length",
+        "prompt is too long",
+        "too many tokens",
+        "input is too long",
+        "request too large",
+        "reduce the length of the messages",
+    ];
+    PHRASES.iter().any(|phrase| lower.contains(phrase))
+}
+
+/// HTTP status from a provider error string shaped `HTTP {status}: {detail}`.
+pub(crate) fn error_http_status(error: &str) -> Option<u16> {
+    let rest = error.strip_prefix("HTTP ")?;
+    let code = rest.split(':').next()?.trim();
+    code.parse().ok()
+}
+
+pub(crate) fn fileless_warning(first_round: u64, last_round: u64) -> String {
+    format!(
+        "segment rounds {first_round}–{last_round} kept in full because its segment file could not be written"
+    )
 }
 
 /// Last line whose trimmed content equals the marker (case-insensitive).
@@ -886,6 +1009,70 @@ mod tests {
         assert_eq!(close.first_round, 1);
         assert_eq!(close.last_round, 5);
         assert_eq!(close.text, None);
+    }
+
+    #[test]
+    fn collapse_trigger_and_target_use_latest_usage_anchor_ratio() {
+        let mut tracker = Tracker::new();
+        assert!(!tracker.collapse_triggered(Some(1000)));
+        tracker.observe_usage(Some(499), Some(1000));
+        assert!(!tracker.collapse_triggered(Some(1000)), "49.9% does not trigger");
+        tracker.observe_usage(Some(500), Some(1000));
+        assert!(tracker.collapse_triggered(Some(1000)), "50% triggers");
+        assert!(!tracker.collapse_triggered(None));
+        assert!(!tracker.collapse_triggered(Some(0)));
+
+        // Anchor ratio 500 tokens / 1000 bytes; target is 40% of 1000 = 400.
+        // Removing 200 bytes estimates 300 tokens (<= target); 199 bytes
+        // estimates 400.5 tokens (> target).
+        assert!(!tracker.collapse_target_met(Some(1000), 199));
+        assert!(tracker.collapse_target_met(Some(1000), 200));
+        assert!(tracker.collapse_target_met(Some(1000), 1000));
+        assert!(tracker.collapse_target_met(None, 0));
+        assert!(!tracker.collapse_target_met(Some(1000), 0));
+    }
+
+    #[test]
+    fn usage_anchor_requires_both_tokens_and_projected_bytes() {
+        let mut tracker = Tracker::new();
+        tracker.observe_usage(Some(600), None);
+        assert!(!tracker.collapse_triggered(Some(1000)));
+        tracker.observe_usage(Some(600), Some(0));
+        assert!(!tracker.collapse_triggered(Some(1000)));
+        tracker.observe_usage(Some(600), Some(1200));
+        assert!(tracker.collapse_triggered(Some(1000)));
+        assert_eq!(
+            tracker.usage_anchor,
+            Some(UsageAnchor {
+                prompt_tokens: 600,
+                request_bytes: 1200
+            })
+        );
+    }
+
+    #[test]
+    fn length_rejection_phrases_are_case_insensitive_and_status_is_parsed() {
+        for text in [
+            "HTTP 400: context_length_exceeded",
+            "HTTP 400: This model's MAXIMUM CONTEXT LENGTH is 8192 tokens",
+            "prompt is too long: 9000 tokens > 8000 maximum",
+            "HTTP 413: Too Many Tokens in request",
+            "HTTP 400: INPUT IS TOO LONG",
+            "Request Too Large for model",
+            "HTTP 400: reduce the length of the messages and try again",
+        ] {
+            assert!(is_length_rejection(text), "{text}");
+        }
+        for text in [
+            "HTTP 401: invalid api key",
+            "HTTP 429: rate limited",
+            "HTTP 500: internal error",
+            "request failed: connection reset",
+        ] {
+            assert!(!is_length_rejection(text), "{text}");
+        }
+        assert_eq!(error_http_status("HTTP 400: context_length_exceeded"), Some(400));
+        assert_eq!(error_http_status("request failed"), None);
     }
 
 }

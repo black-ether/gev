@@ -282,10 +282,17 @@ impl TurnDisplay {
                 percentage
             ));
         }
-        if summary.trim_count > 0 {
+        if summary.trim_count > 0 || summary.trim_segments > 0 {
+            let mut trimmed_parts = Vec::new();
+            if summary.trim_count > 0 {
+                trimmed_parts.push(plural(summary.trim_count, "output", "outputs"));
+            }
+            if summary.trim_segments > 0 {
+                trimmed_parts.push(plural(summary.trim_segments, "segment", "segments"));
+            }
             context_parts.push(format!(
                 "trimmed {} · {} dropped",
-                plural(summary.trim_count, "output", "outputs"),
+                trimmed_parts.join(" · "),
                 compact_bytes(summary.trim_bytes)
             ));
         }
@@ -314,6 +321,13 @@ fn checkpoint_line(first_round: u64, last_round: u64, text: Option<&str>) -> Str
     }
 }
 
+fn collapse_line(first_round: u64, last_round: u64, path: &std::path::Path) -> String {
+    format!(
+        "collapsed rounds {first_round}–{last_round} · saved at {}",
+        path.display()
+    )
+}
+
 impl PlainDisplay {
     pub(crate) fn new(provider: &str, model: &str, context_window: Option<u64>) -> Self {
         Self {
@@ -333,6 +347,11 @@ impl PlainDisplay {
                 last_round,
                 text,
             } => vec![checkpoint_line(*first_round, *last_round, text.as_deref())],
+            Outcome::Collapse {
+                first_round,
+                last_round,
+                path,
+            } => vec![collapse_line(*first_round, *last_round, path)],
             Outcome::TurnSummary(summary) => self.display.summary_lines(summary, Style::Plain),
             Outcome::TurnEnded => {
                 self.display.files = TurnFiles::default();
@@ -529,6 +548,17 @@ impl LiveRenderer {
                 self.committed.push(format!(
                     "{GRAY}{}{RESET}",
                     checkpoint_line(*first_round, *last_round, text.as_deref())
+                ));
+            }
+            Outcome::Collapse {
+                first_round,
+                last_round,
+                path,
+            } => {
+                self.close_round(now);
+                self.committed.push(format!(
+                    "{GRAY}{}{RESET}",
+                    collapse_line(*first_round, *last_round, path)
                 ));
             }
             Outcome::TurnSummary(summary) => {
@@ -1533,6 +1563,7 @@ mod tests {
             tool_failures: 0,
             peak_prompt_tokens: 96_000,
             trim_count: 0,
+            trim_segments: 0,
             trim_bytes: 0,
             duration_ms: 52_300,
         }
@@ -1626,6 +1657,7 @@ mod tests {
             tool_failures: 0,
             peak_prompt_tokens: 8_000,
             trim_count: 0,
+            trim_segments: 0,
             trim_bytes: 0,
             duration_ms: 1_250,
         };
@@ -1690,6 +1722,7 @@ mod tests {
             tool_failures: 0,
             peak_prompt_tokens: 100_000,
             trim_count: 0,
+            trim_segments: 0,
             trim_bytes: 0,
             duration_ms: 4_000,
         };
@@ -1854,6 +1887,84 @@ mod tests {
             }),
             vec!["checkpoint · rounds 6–10 · no summary"]
         );
+    }
+
+    #[test]
+    fn collapse_lines_render_gray_in_live_and_plain_identically() {
+        let mut renderer = LiveRenderer::new();
+        let start = Instant::now();
+        renderer.start_ask(1, "Provider", "model", None, start);
+        renderer.apply_outcome(&answered(Some(usage(100, 20))), start);
+        let path = PathBuf::from("sessions/abc/segments/1234_First.md");
+        renderer.apply_outcome(
+            &Outcome::Collapse {
+                first_round: 1,
+                last_round: 5,
+                path: path.clone(),
+            },
+            start,
+        );
+        let frame = renderer.frame(start, None);
+        assert_eq!(
+            frame.committed.last().unwrap(),
+            &format!(
+                "{GRAY}collapsed rounds 1–5 · saved at {}{RESET}",
+                path.display()
+            )
+        );
+        let stats = frame
+            .committed
+            .iter()
+            .position(|line| line.contains("[↓100]"))
+            .expect("round stats");
+        assert!(frame.committed.len() > stats + 1);
+
+        let mut display = PlainDisplay::new("Provider", "model", None);
+        assert_eq!(
+            display.observe_outcome(&Outcome::Collapse {
+                first_round: 1,
+                last_round: 5,
+                path: path.clone(),
+            }),
+            vec![format!(
+                "collapsed rounds 1–5 · saved at {}",
+                path.display()
+            )]
+        );
+    }
+
+    #[test]
+    fn summary_prints_collapsed_segment_counts_only_when_nonzero() {
+        let mut display = TurnDisplay::new("Provider", "model", Some(128_000));
+        let mut summary = stats_summary();
+        summary.peak_prompt_tokens = 64_000;
+        summary.trim_segments = 1;
+        summary.trim_bytes = 2048;
+        let lines = display.summary_lines(&summary, Style::Plain);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("trimmed 1 segment · 2 KB dropped")),
+            "{lines:?}"
+        );
+
+        summary.trim_count = 2;
+        summary.trim_bytes = 412 * 1024;
+        let lines = display.summary_lines(&summary, Style::Plain);
+        assert!(
+            lines.iter().any(|line| line
+                == "context peak 64k / 128k (50.0%) · trimmed 2 outputs · 1 segment · 412 KB dropped"),
+            "{lines:?}"
+        );
+
+        summary.trim_segments = 0;
+        let lines = display.summary_lines(&summary, Style::Plain);
+        assert!(
+            lines.iter().any(|line| line
+                == "context peak 64k / 128k (50.0%) · trimmed 2 outputs · 412 KB dropped"),
+            "{lines:?}"
+        );
+        assert!(lines.iter().all(|line| !line.contains("segment")));
     }
 
 }

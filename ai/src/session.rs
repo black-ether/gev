@@ -278,7 +278,11 @@ pub struct TurnSummary {
     /// Outbound trimming actions (stubs, dropped exchanges or shortened
     /// results) during the turn.
     pub trim_count: u64,
-    /// Total content bytes dropped by those trimming actions.
+    /// Closed segments collapsed during the turn. Their projected bytes
+    /// removed are included in `trim_bytes`.
+    #[serde(default)]
+    pub trim_segments: u64,
+    /// Total content bytes dropped by those trimming actions and collapses.
     pub trim_bytes: u64,
     /// Wall-clock time from the turn's first request to its completion.
     pub duration_ms: u64,
@@ -360,6 +364,12 @@ pub enum Outcome {
         first_round: u64,
         last_round: u64,
         text: Option<String>,
+    },
+    /// A closed segment collapsed out of the outbound projection.
+    Collapse {
+        first_round: u64,
+        last_round: u64,
+        path: PathBuf,
     },
     /// Statistics for a completed turn, emitted once after its final answer.
     TurnSummary(TurnSummary),
@@ -670,6 +680,14 @@ pub struct Session {
     cur_answer: String,
     /// The committed turn's provider and capability authority.
     turn_config: Option<AiConfig>,
+    /// Projected request byte size of the in-flight attempt; paired with a
+    /// completed response's prompt tokens for collapse estimation.
+    request_projected_bytes: Option<usize>,
+    /// One reactive length-rejection recovery is allowed per provider round.
+    round_recovery_attempted: bool,
+    /// Tool consumptions carried by the in-flight round, reused if a length
+    /// rejection redispatches that round.
+    inflight_consumes: Vec<ailog::ToolConsumption>,
     shell_advertised: bool,
     pending_batch: Option<PendingBatch>,
     replay_blocked: bool,
@@ -678,6 +696,9 @@ pub struct Session {
     /// conversation, used to warn once when it changes.
     last_turn_provider: Option<String>,
     pending_notice: Option<String>,
+    /// Outcomes produced while building an outbound projection before the
+    /// host next polls (segment collapses and file-less warnings).
+    pending_outcomes: Vec<Outcome>,
     /// The current input already drew the over-cap
     /// warning; a second send goes through. Any input
     /// edit clears it (the host calls
@@ -836,12 +857,16 @@ impl Session {
             cur_reasoning: String::new(),
             cur_answer: String::new(),
             turn_config: None,
+            request_projected_bytes: None,
+            round_recovery_attempted: false,
+            inflight_consumes: Vec::new(),
             shell_advertised: false,
             pending_batch: None,
             replay_blocked: false,
             sent_invalid_arguments: false,
             last_turn_provider: None,
             pending_notice: None,
+            pending_outcomes: Vec::new(),
             cap_warned: false,
             store: None,
             log: None,
@@ -1296,11 +1321,15 @@ impl Session {
             return SendOutcome::Refused(Refusal::ReplayRequiresReset);
         }
         let user = messages.into_iter().last().map(|last| Message::user(last.content));
-        let outbound = match self.build_outbound(&cfg, shell_advertised, user.iter()) {
+        let outbound = match self.build_outbound(
+            &cfg,
+            shell_advertised,
+            user.iter(),
+            native::ProjectionMode::Normal,
+        ) {
             Ok(outbound) => outbound,
             Err(refusal) => return SendOutcome::Refused(refusal),
         };
-        let trim_notice = (!outbound.trim.is_empty()).then(|| outbound.trim.notice());
         self.cap_warned = false;
         // The send is committed: the turn starts here,
         // before the first request goes out. The turn
@@ -1358,15 +1387,22 @@ impl Session {
             }
         }
         self.last_turn_provider = Some(cfg.provider_name.clone());
-        if let Some(text) = trim_notice {
-            self.queue_pending_notice(text);
+        let mut projection_outcomes = Vec::new();
+        self.record_projection(&outbound, &mut projection_outcomes);
+        let trim_notice = (!outbound.trim.is_empty()).then(|| outbound.trim.notice());
+        for outcome in projection_outcomes {
+            match outcome {
+                Outcome::Notice(text) if Some(&text) == trim_notice.as_ref() => {
+                    self.queue_pending_notice(text);
+                }
+                other => self.pending_outcomes.push(other),
+            }
         }
         self.history.extend(user);
         self.turn_config = Some(cfg);
         self.shell_advertised = shell_advertised;
         self.turn_request_seq = 0;
-        self.record_trim(&outbound.trim);
-        self.dispatch_with(dispatch_key, outbound, &[]);
+        self.dispatch_with(dispatch_key, outbound, &[], false);
         SendOutcome::Dispatched
     }
 
@@ -1461,6 +1497,9 @@ impl Session {
             Ok((path, bytes)) => (Some(path), bytes, None),
             Err(error) => (None, 0, Some(error)),
         };
+        let index_entry = file
+            .as_ref()
+            .map(|path| segments::index_entry(path, &content));
         if let Some(log) = &self.log {
             let turn = self.active_turn.unwrap_or(self.turn_seq);
             let path_value = match &file {
@@ -1491,12 +1530,85 @@ impl Session {
             error,
             bytes,
             boundary_index,
+            history_start: start,
+            history_end: history_len,
+            index_entry,
         });
         outcomes.push(Outcome::Checkpoint {
             first_round: content.first_round,
             last_round: content.last_round,
             text: content.text,
         });
+    }
+
+    /// Account for and report a successfully built outbound projection:
+    /// trim/collapse statistics, recording events, collapse outcomes and
+    /// file-less segment warnings.
+    fn record_projection(&mut self, outbound: &native::Outbound, outcomes: &mut Vec<Outcome>) {
+        self.record_trim(&outbound.trim);
+        if self.turn_summary_active {
+            let segments = u64::try_from(outbound.collapses.len()).unwrap_or(u64::MAX);
+            let collapsed_bytes = outbound
+                .collapses
+                .iter()
+                .fold(0usize, |total, collapse| {
+                    total.saturating_add(collapse.removed_bytes)
+                });
+            self.turn_summary.trim_segments =
+                self.turn_summary.trim_segments.saturating_add(segments);
+            self.turn_summary.trim_bytes = self.turn_summary.trim_bytes.saturating_add(
+                u64::try_from(collapsed_bytes).unwrap_or(u64::MAX),
+            );
+        }
+        if let Some(log) = &self.log {
+            let turn = self.active_turn.unwrap_or(self.turn_seq);
+            for collapse in &outbound.collapses {
+                let fields = serde_json::json!({
+                    "segment": collapse.segment_number,
+                    "first_round": collapse.first_round,
+                    "last_round": collapse.last_round,
+                    "path": collapse.path.display().to_string(),
+                    "removed_bytes": collapse.removed_bytes,
+                });
+                log.native_activity(turn, "collapsed", &fields);
+            }
+        }
+        for collapse in &outbound.collapses {
+            outcomes.push(Outcome::Collapse {
+                first_round: collapse.first_round,
+                last_round: collapse.last_round,
+                path: collapse.path.clone(),
+            });
+        }
+        for warning in &outbound.fileless_warnings {
+            outcomes.push(Outcome::Notice(segments::fileless_warning(
+                warning.first_round,
+                warning.last_round,
+            )));
+        }
+        if !outbound.trim.is_empty() {
+            outcomes.push(Outcome::Notice(outbound.trim.notice()));
+        }
+    }
+
+    fn record_recovery_event(
+        &self,
+        error: &str,
+        segments_collapsed: u64,
+        bytes_shortened: usize,
+    ) {
+        let Some(log) = &self.log else {
+            return;
+        };
+        let turn = self.active_turn.unwrap_or(self.turn_seq);
+        let status = segments::error_http_status(error);
+        let fields = serde_json::json!({
+            "status": status,
+            "error": error,
+            "segments_collapsed": segments_collapsed,
+            "bytes_shortened": bytes_shortened,
+        });
+        log.native_activity(turn, "context_recovery", &fields);
     }
 
     fn queue_pending_notice(&mut self, text: String) {
@@ -1652,9 +1764,13 @@ impl Session {
         key: Option<String>,
         outbound: native::Outbound,
         consumes: &[ailog::ToolConsumption],
+        retry: bool,
     ) {
         let cfg = self.turn_config.clone().expect("committed turn");
-        self.segments.begin_dispatch();
+        if !retry {
+            self.segments.begin_dispatch();
+            self.round_recovery_attempted = false;
+        }
         self.turn_request_seq += 1;
         if self.turn_summary_active {
             self.turn_summary.requests = self.turn_summary.requests.saturating_add(1);
@@ -1664,6 +1780,8 @@ impl Session {
         }
         self.sent_invalid_arguments = outbound.invalid_arguments;
         let body = outbound.body;
+        self.request_projected_bytes = Some(body.len());
+        self.inflight_consumes = consumes.to_vec();
         let trace = match (self.log.clone(), self.log_turn) {
             (Some(log), Some(_)) => {
                 let origin = self.request_origin();
@@ -1725,6 +1843,10 @@ impl Session {
         self.replay_blocked = false;
         self.last_turn_provider = None;
         self.pending_notice = None;
+        self.pending_outcomes.clear();
+        self.request_projected_bytes = None;
+        self.round_recovery_attempted = false;
+        self.inflight_consumes.clear();
         self.cur_reasoning.clear();
         self.cur_answer.clear();
         self.cap_warned = false;
@@ -2571,6 +2693,7 @@ impl Session {
         if let Some(text) = self.pending_notice.take() {
             outcomes.push(Outcome::Notice(text));
         }
+        outcomes.extend(self.pending_outcomes.drain(..));
         // SE2a.3-C1 progress forwarding: pull the latest snapshot
         // from each execution's session mailbox (populated by
         // MailboxSink for every executor, including the mock) or the
@@ -2629,11 +2752,18 @@ impl Session {
                 }
                 Ok(AiEvent::Error(msg)) => {
                     self.end_request(RequestEndKind::Error, None);
-                    self.segments.fail_dispatch();
-                    self.replay_blocked |= self.sent_invalid_arguments;
-                    self.log_turn_error = true;
-                    outcomes.push(Outcome::Notice(self.error_notice(&msg)));
-                    end = PollEnd::Finished;
+                    if segments::is_length_rejection(&msg)
+                        && !self.round_recovery_attempted
+                        && self.attempt_length_recovery(&msg, &mut outcomes)
+                    {
+                        end = PollEnd::Redispatched;
+                    } else {
+                        self.segments.fail_dispatch();
+                        self.replay_blocked |= self.sent_invalid_arguments;
+                        self.log_turn_error = true;
+                        outcomes.push(Outcome::Notice(self.error_notice(&msg)));
+                        end = PollEnd::Finished;
+                    }
                     break;
                 }
                 Ok(AiEvent::Done { usage }) => {
@@ -2683,11 +2813,66 @@ impl Session {
         }
     }
 
+    /// One reactive recovery attempt for a provider length rejection: resolve
+    /// the key, rebuild the projection in Recovery mode (collapse every
+    /// eligible closed segment and force the shortening pass), report it, and
+    /// redispatch the same round. Returns true only when the retry is
+    /// dispatched; the caller runs the ordinary error path otherwise.
+    fn attempt_length_recovery(&mut self, error: &str, outcomes: &mut Vec<Outcome>) -> bool {
+        self.round_recovery_attempted = true;
+        let Some(cfg) = self.turn_config.clone() else {
+            return false;
+        };
+        let key = match self.resolve_request_key(&cfg) {
+            KeyResolution::Key(value) => {
+                self.secrets.add(Some(&value));
+                Some(value)
+            }
+            KeyResolution::NoKey => None,
+            _ => return false,
+        };
+        let outbound = match self.build_outbound(
+            &cfg,
+            self.shell_advertised,
+            [],
+            native::ProjectionMode::Recovery,
+        ) {
+            Ok(outbound) => outbound,
+            Err(_) => return false,
+        };
+        self.record_projection(&outbound, outcomes);
+        let segments_collapsed = u64::try_from(outbound.collapses.len()).unwrap_or(u64::MAX);
+        let bytes_shortened = outbound.trim.trimmed_bytes();
+        self.record_recovery_event(error, segments_collapsed, bytes_shortened);
+        let consumes: Vec<ailog::ToolConsumption> = self
+            .inflight_consumes
+            .iter()
+            .map(|consumption| ailog::ToolConsumption {
+                origin_turn: consumption.origin_turn,
+                origin_request: consumption.origin_request,
+                invocation_id: consumption.invocation_id,
+                provider_call_id: consumption.provider_call_id.clone(),
+                message_index: outbound
+                    .result_message_index(consumption.invocation_id)
+                    .unwrap_or(consumption.message_index),
+            })
+            .collect();
+        outcomes.push(Outcome::Notice(
+            "the provider rejected the request as too long, gev compacted the history and retried"
+                .to_string(),
+        ));
+        self.dispatch_with(key, outbound, &consumes, true);
+        true
+    }
+
     fn finish_turn(&mut self, outcomes: &mut Vec<Outcome>) {
         self.cancel = None;
         self.turn_config = None;
         self.shell_advertised = false;
         self.active_turn = None;
+        self.request_projected_bytes = None;
+        self.round_recovery_attempted = false;
+        self.inflight_consumes.clear();
         self.cur_answer.clear();
         self.cur_reasoning.clear();
         if let (Some(log), Some(tid)) = (&self.log, self.log_turn.take()) {
@@ -2709,6 +2894,8 @@ impl Session {
         self.cur_reasoning.clear();
         let observed = response_text.as_deref().unwrap_or(&text);
         let prompt_tokens = Self::prompt_tokens(usage.as_ref());
+        self.segments
+            .observe_usage(prompt_tokens, self.request_projected_bytes);
         let close = self.segments.on_response(
             observed,
             prompt_tokens,

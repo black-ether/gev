@@ -648,6 +648,7 @@ enum Storage {
 
 /// A freshly consumed tool result. Later history appearances are replay.
 #[derive(serde::Serialize)]
+#[derive(Clone)]
 pub(crate) struct ToolConsumption {
     pub origin_turn: u64,
     pub origin_request: u64,

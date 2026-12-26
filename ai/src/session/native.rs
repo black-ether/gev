@@ -1,5 +1,5 @@
 use std::collections::{HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::file_tracking::Snapshot;
 use super::*;
@@ -12,6 +12,9 @@ use crate::client::{
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const REMOVED_OUTPUT: &str = "output removed";
 const SHORTENED_OUTPUT: &str = "[output shortened]";
+/// Emergency cap applied to the largest remaining unpinned tool results after
+/// a provider length rejection; the ordinary ladder keeps its byte gate.
+const RECOVERY_RESULT_CAP_BYTES: usize = 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct TrimSummary {
@@ -24,6 +27,10 @@ pub(super) struct TrimSummary {
 impl TrimSummary {
     pub(super) fn is_empty(&self) -> bool {
         self.removed_results == 0 && self.dropped_exchanges == 0 && self.shortened_results == 0
+    }
+
+    pub(super) fn trimmed_bytes(&self) -> usize {
+        self.trimmed_bytes
     }
 
     pub(super) fn turn_stats(&self) -> (u64, u64) {
@@ -62,6 +69,40 @@ impl TrimSummary {
         }
         format!("context trimmed — {}", parts.join("; "))
     }
+
+    pub(super) fn merge(&mut self, other: &TrimSummary) {
+        self.removed_results = self.removed_results.saturating_add(other.removed_results);
+        self.dropped_exchanges = self.dropped_exchanges.saturating_add(other.dropped_exchanges);
+        self.shortened_results = self.shortened_results.saturating_add(other.shortened_results);
+        self.trimmed_bytes = self.trimmed_bytes.saturating_add(other.trimmed_bytes);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProjectionMode {
+    Normal,
+    Recovery,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CollapseReport {
+    pub(super) segment_number: u64,
+    pub(super) first_round: u64,
+    pub(super) last_round: u64,
+    pub(super) path: PathBuf,
+    pub(super) removed_bytes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FilelessWarning {
+    pub(super) segment_number: u64,
+    pub(super) first_round: u64,
+    pub(super) last_round: u64,
+}
+
+struct Projection {
+    messages: Vec<Message>,
+    pinned: Vec<bool>,
 }
 
 pub(super) struct Outbound {
@@ -69,6 +110,8 @@ pub(super) struct Outbound {
     pub(super) body: Vec<u8>,
     pub(super) invalid_arguments: bool,
     pub(super) trim: TrimSummary,
+    pub(super) collapses: Vec<CollapseReport>,
+    pub(super) fileless_warnings: Vec<FilelessWarning>,
     result_positions: Vec<(InvocationId, usize)>,
 }
 
@@ -175,46 +218,33 @@ fn newest_batch_pair(messages: &[Message]) -> Option<(usize, usize)> {
         .map(|index| (index, index + 1))
 }
 
-/// Ranges of complete history exchanges in oldest-first order, excluding the
-/// newest tool batch (which is handled by shortening its results instead).
+/// Ranges of unpinned, non-user complete history units in oldest-first order,
+/// excluding the newest tool batch (which is handled by shortening its results
+/// instead). A unit is either an assistant message without calls or an
+/// assistant-with-calls message paired with its following ToolResults. User
+/// messages and pinned tool results are never part of a droppable unit.
 fn complete_exchange_ranges(
     messages: &[Message],
+    pinned: &[bool],
     newest_batch: Option<(usize, usize)>,
 ) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
-    let last = messages.len().saturating_sub(1);
     let mut index = 1usize;
     while index < messages.len() {
         if batch_pair_at(messages, index) {
-            if newest_batch != Some((index, index + 1)) {
+            let pinned_here = pinned.get(index).copied().unwrap_or(false)
+                || pinned.get(index + 1).copied().unwrap_or(false);
+            if newest_batch != Some((index, index + 1)) && !pinned_here {
                 ranges.push((index, index + 2));
             }
             index += 2;
             continue;
         }
         match &messages[index] {
-            Message::User(_) => {
-                if matches!(
-                    messages.get(index + 1),
-                    Some(Message::Assistant { calls, .. }) if calls.is_empty()
-                ) {
-                    ranges.push((index, index + 2));
-                    index += 2;
-                    continue;
-                }
-                if batch_pair_at(messages, index + 1) {
-                    if newest_batch != Some((index + 1, index + 2)) {
-                        ranges.push((index, index + 3));
-                        index += 3;
-                        continue;
-                    }
-                } else if index != last && index + 1 < messages.len() {
+            Message::Assistant { calls, .. } if calls.is_empty() => {
+                if !pinned.get(index).copied().unwrap_or(false) {
                     ranges.push((index, index + 1));
                 }
-                index += 1;
-            }
-            Message::Assistant { calls, .. } if calls.is_empty() => {
-                ranges.push((index, index + 1));
                 index += 1;
             }
             _ => index += 1,
@@ -233,14 +263,14 @@ fn removed_output_text(artifact: Option<&ArtifactReference>) -> String {
 }
 
 fn apply_output_replacements(
-    messages: &mut [Message],
+    projection: &mut Projection,
     eligible: &[(usize, usize)],
     originals: &[String],
     count: usize,
 ) -> usize {
     let mut dropped_bytes = 0usize;
     for (ordinal, &(message_index, result_index)) in eligible.iter().enumerate() {
-        let Some(Message::ToolResults(results)) = messages.get_mut(message_index) else {
+        let Some(Message::ToolResults(results)) = projection.messages.get_mut(message_index) else {
             continue;
         };
         let Some(result) = results.get_mut(result_index) else {
@@ -312,19 +342,22 @@ fn shorten_result(original: &ToolResult, cap: usize) -> ToolResult {
 fn trim_to_fit(
     cfg: &AiConfig,
     shell: &Option<(String, String)>,
-    mut messages: Vec<Message>,
-) -> Result<(Vec<Message>, TrimSummary), Refusal> {
+    mut projection: Projection,
+) -> Result<(Projection, TrimSummary), Refusal> {
     let mut summary = TrimSummary::default();
-    if request_fits(cfg, &messages, shell) {
-        return Ok((messages, summary));
+    if request_fits(cfg, &projection.messages, shell) {
+        return Ok((projection, summary));
     }
 
-    // 1. Replace the oldest historical tool results (never the newest batch)
-    // with a short removed-output notice that retains an existing saved path.
-    let newest_results = newest_batch_pair(&messages).map(|(_, results)| results);
+    // 1. Replace the oldest unpinned historical tool results (never the newest
+    // batch and never pinned results) with a short removed-output notice that
+    // retains an existing saved path.
+    let newest_results = newest_batch_pair(&projection.messages).map(|(_, results)| results);
     let mut eligible = Vec::new();
-    for (message_index, message) in messages.iter().enumerate() {
-        if Some(message_index) == newest_results {
+    for (message_index, message) in projection.messages.iter().enumerate() {
+        if Some(message_index) == newest_results
+            || projection.pinned.get(message_index).copied().unwrap_or(false)
+        {
             continue;
         }
         if let Message::ToolResults(results) = message {
@@ -335,77 +368,88 @@ fn trim_to_fit(
         let originals: Vec<String> = eligible
             .iter()
             .map(|&(message_index, result_index)| {
-                let Message::ToolResults(results) = &messages[message_index] else {
+                let Message::ToolResults(results) = &projection.messages[message_index] else {
                     unreachable!()
                 };
                 results[result_index].bounded_text.clone()
             })
             .collect();
         let all_removed_bytes =
-            apply_output_replacements(&mut messages, &eligible, &originals, eligible.len());
-        if request_fits(cfg, &messages, shell) {
+            apply_output_replacements(&mut projection, &eligible, &originals, eligible.len());
+        if request_fits(cfg, &projection.messages, shell) {
             let mut low = 0usize;
             let mut high = eligible.len();
             while low < high {
                 let middle = low + (high - low) / 2;
-                apply_output_replacements(&mut messages, &eligible, &originals, middle);
-                if request_fits(cfg, &messages, shell) {
+                apply_output_replacements(&mut projection, &eligible, &originals, middle);
+                if request_fits(cfg, &projection.messages, shell) {
                     high = middle;
                 } else {
                     low = middle + 1;
                 }
             }
             let removed_bytes =
-                apply_output_replacements(&mut messages, &eligible, &originals, low);
+                apply_output_replacements(&mut projection, &eligible, &originals, low);
             summary.removed_results = low;
             summary.trimmed_bytes = summary.trimmed_bytes.saturating_add(removed_bytes);
-            return Ok((messages, summary));
+            return Ok((projection, summary));
         }
         summary.removed_results = eligible.len();
         summary.trimmed_bytes = summary.trimmed_bytes.saturating_add(all_removed_bytes);
-        // `messages` already has all eligible results replaced.
+        // `projection` already has all eligible results replaced.
     }
 
-    // 2. Drop the oldest complete exchanges until the request fits.
-    while !request_fits(cfg, &messages, shell) {
-        let newest_batch = newest_batch_pair(&messages);
-        let ranges = complete_exchange_ranges(&messages, newest_batch);
+    // 2. Drop the oldest unpinned, non-user complete exchanges until the
+    // request fits.
+    while !request_fits(cfg, &projection.messages, shell) {
+        let newest_batch = newest_batch_pair(&projection.messages);
+        let ranges =
+            complete_exchange_ranges(&projection.messages, &projection.pinned, newest_batch);
         let Some(&(start, end)) = ranges.first() else {
             break;
         };
-        let dropped_bytes: usize = messages[start..end]
+        let dropped_bytes: usize = projection.messages[start..end]
             .iter()
             .map(message_content_bytes)
             .sum();
-        messages.drain(start..end);
+        projection.messages.drain(start..end);
+        projection.pinned.drain(start..end);
         summary.dropped_exchanges += 1;
         summary.trimmed_bytes = summary.trimmed_bytes.saturating_add(dropped_bytes);
     }
-    if request_fits(cfg, &messages, shell) {
-        return Ok((messages, summary));
+    if request_fits(cfg, &projection.messages, shell) {
+        return Ok((projection, summary));
     }
 
     // 3. If the newest tool batch alone is still too large, shorten its
-    // results while keeping one result entry per call.
-    let Some((_, results_index)) = newest_batch_pair(&messages) else {
+    // unpinned results while keeping one result entry per call.
+    let Some((_, results_index)) = newest_batch_pair(&projection.messages) else {
         return Err(Refusal::ContextTooLarge);
     };
-    let Message::ToolResults(original_results) = &messages[results_index] else {
+    if projection
+        .pinned
+        .get(results_index)
+        .copied()
+        .unwrap_or(false)
+    {
+        return Err(Refusal::ContextTooLarge);
+    }
+    let Message::ToolResults(original_results) = &projection.messages[results_index] else {
         unreachable!()
     };
     let original_results = original_results.clone();
     if original_results.is_empty() {
         return Err(Refusal::ContextTooLarge);
     }
-    let apply_cap = |messages: &mut [Message], cap: usize| {
+    let apply_cap = |projection: &mut Projection, cap: usize| {
         let results = original_results
             .iter()
             .map(|result| shorten_result(result, cap))
             .collect();
-        messages[results_index] = Message::tool_results(results);
+        projection.messages[results_index] = Message::tool_results(results);
     };
-    apply_cap(&mut messages, 0);
-    if !request_fits(cfg, &messages, shell) {
+    apply_cap(&mut projection, 0);
+    if !request_fits(cfg, &projection.messages, shell) {
         return Err(Refusal::ContextTooLarge);
     }
     let max_len = original_results
@@ -417,15 +461,15 @@ fn trim_to_fit(
     let mut high = max_len;
     while low < high {
         let middle = low + (high - low + 1) / 2;
-        apply_cap(&mut messages, middle);
-        if request_fits(cfg, &messages, shell) {
+        apply_cap(&mut projection, middle);
+        if request_fits(cfg, &projection.messages, shell) {
             low = middle;
         } else {
             high = middle - 1;
         }
     }
-    apply_cap(&mut messages, low);
-    let Message::ToolResults(shortened_results) = &messages[results_index] else {
+    apply_cap(&mut projection, low);
+    let Message::ToolResults(shortened_results) = &projection.messages[results_index] else {
         unreachable!()
     };
     let mut changed_results = 0usize;
@@ -443,23 +487,128 @@ fn trim_to_fit(
     }
     summary.shortened_results = changed_results;
     summary.trimmed_bytes = summary.trimmed_bytes.saturating_add(dropped_bytes);
-    if !request_fits(cfg, &messages, shell) {
+    if !request_fits(cfg, &projection.messages, shell) {
         return Err(Refusal::ContextTooLarge);
     }
-    Ok((messages, summary))
+    Ok((projection, summary))
+}
+
+/// Forced reactive pass for a provider length rejection: stub every unpinned
+/// historical (non-newest-batch) tool result oldest-first, then cap every
+/// remaining unpinned result, including the newest batch's. Pinned results are
+/// exempt. Runs regardless of the ordinary 8 MiB gate.
+fn forced_recovery_shorten(mut projection: Projection) -> (Projection, TrimSummary) {
+    let mut summary = TrimSummary::default();
+    let newest_results = newest_batch_pair(&projection.messages).map(|(_, results)| results);
+    let mut eligible = Vec::new();
+    for (message_index, message) in projection.messages.iter().enumerate() {
+        if Some(message_index) == newest_results
+            || projection.pinned.get(message_index).copied().unwrap_or(false)
+        {
+            continue;
+        }
+        if let Message::ToolResults(results) = message {
+            eligible.extend((0..results.len()).map(|index| (message_index, index)));
+        }
+    }
+    if !eligible.is_empty() {
+        let originals: Vec<String> = eligible
+            .iter()
+            .map(|&(message_index, result_index)| {
+                let Message::ToolResults(results) = &projection.messages[message_index] else {
+                    unreachable!()
+                };
+                results[result_index].bounded_text.clone()
+            })
+            .collect();
+        let dropped_bytes =
+            apply_output_replacements(&mut projection, &eligible, &originals, eligible.len());
+        let mut changed = 0usize;
+        for (ordinal, &(message_index, result_index)) in eligible.iter().enumerate() {
+            if let Some(Message::ToolResults(results)) = projection.messages.get(message_index) {
+                if let Some(result) = results.get(result_index) {
+                    if result.bounded_text != originals[ordinal] {
+                        changed += 1;
+                    }
+                }
+            }
+        }
+        summary.removed_results = changed;
+        summary.trimmed_bytes = summary.trimmed_bytes.saturating_add(dropped_bytes);
+    }
+
+    let mut shortened = 0usize;
+    let mut dropped_bytes = 0usize;
+    {
+        let Projection { messages, pinned } = &mut projection;
+        for (message_index, message) in messages.iter_mut().enumerate() {
+            if pinned.get(message_index).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Message::ToolResults(results) = message {
+                for result in results.iter_mut() {
+                    if result.bounded_text.len() > RECOVERY_RESULT_CAP_BYTES {
+                        let before = result.bounded_text.len();
+                        result.bounded_text =
+                            shortened_text(&result.bounded_text, RECOVERY_RESULT_CAP_BYTES);
+                        let after = result.bounded_text.len();
+                        if after < before {
+                            shortened += 1;
+                            dropped_bytes = dropped_bytes.saturating_add(before - after);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    summary.shortened_results = shortened;
+    summary.trimmed_bytes = summary.trimmed_bytes.saturating_add(dropped_bytes);
+    (projection, summary)
 }
 
 impl Session {
-    pub(super) fn build_outbound<'a>(
-        &'a self,
-        cfg: &AiConfig,
-        advertised: bool,
-        tail: impl IntoIterator<Item = &'a Message>,
-    ) -> Result<Outbound, Refusal> {
-        let mut messages = vec![Message::system(self.turn_system(cfg))];
-        for (index, message) in self.history.iter().enumerate() {
+    fn project_messages(
+        &self,
+        system: &str,
+        tail: &[Message],
+        armed: bool,
+        collapsed: &HashSet<u64>,
+    ) -> Projection {
+        let history = &self.history;
+        let closed = self.segments.closed_segments();
+        let first_end = self.segments.first_segment_end(history.len());
+        let mut messages = vec![Message::system(system)];
+        let mut pinned = vec![true];
+        let mut index = 0usize;
+        while index < history.len() {
+            if let Some(segment) = closed
+                .iter()
+                .find(|segment| segment.history_start == index && segment.history_end <= history.len())
+            {
+                if collapsed.contains(&segment.segment_number) {
+                    if let Some(entry) = segment.index_entry.as_ref() {
+                        messages.push(Message::user(entry.clone()));
+                        pinned.push(true);
+                        for inner in segment.history_start..segment.history_end {
+                            match &history[inner] {
+                                Message::User(_) => {
+                                    messages.push(history[inner].clone());
+                                    pinned.push(true);
+                                }
+                                Message::ToolResults(_) if segment.segment_number == 1 => {
+                                    messages.push(history[inner].clone());
+                                    pinned.push(true);
+                                }
+                                _ => {}
+                            }
+                        }
+                        index = segment.history_end;
+                        continue;
+                    }
+                }
+            }
             let projected = if self.segments.is_strip_boundary(index) {
-                match message {
+                match &history[index] {
                     Message::Assistant {
                         text: Some(text),
                         reasoning_replay,
@@ -472,14 +621,36 @@ impl Session {
                     other => other.clone(),
                 }
             } else {
-                message.clone()
+                history[index].clone()
             };
+            let pin = matches!(projected, Message::User(_))
+                || (matches!(projected, Message::ToolResults(_)) && index < first_end);
             messages.push(projected);
+            pinned.push(pin);
+            index += 1;
         }
-        messages.extend(tail.into_iter().cloned());
-        if self.segments.next_request_armed() {
+        for message in tail {
+            let pin = matches!(message, Message::User(_));
+            messages.push(message.clone());
+            pinned.push(pin);
+        }
+        if armed {
             messages.push(Message::user(segments::SOLICITATION_NOTE));
+            pinned.push(true);
         }
+        Projection { messages, pinned }
+    }
+
+    pub(super) fn build_outbound<'a>(
+        &mut self,
+        cfg: &AiConfig,
+        advertised: bool,
+        tail: impl IntoIterator<Item = &'a Message>,
+        mode: ProjectionMode,
+    ) -> Result<Outbound, Refusal> {
+        let tail: Vec<Message> = tail.into_iter().cloned().collect();
+        let armed = self.segments.next_request_armed();
+        let system = self.turn_system(cfg);
         let shell = if advertised {
             let scope = self.exec_scope.as_ref();
             let dialect = scope
@@ -490,27 +661,131 @@ impl Session {
                 .unwrap_or_else(|| self.start_cwd.clone());
             Some((dialect.to_string(), cwd.to_string_lossy().into_owned()))
         } else {
-            if messages.iter().any(|message| match message {
+            None
+        };
+        let window = cfg.context_window;
+        let mut collapsed: HashSet<u64> = self.segments.collapsed_segments().clone();
+        let mut current = self.project_messages(&system, &tail, armed, &collapsed);
+        let mut current_len = serialize_request(cfg, &current.messages, &shell).1.len();
+        let mut new_collapsed: Vec<u64> = Vec::new();
+        let mut collapse_reports: Vec<CollapseReport> = Vec::new();
+        let mut warnings: Vec<FilelessWarning> = Vec::new();
+        let mut warned_local: HashSet<u64> = HashSet::new();
+
+        if mode == ProjectionMode::Recovery {
+            let closed = self.segments.closed_segments().to_vec();
+            for segment in closed {
+                if collapsed.contains(&segment.segment_number) {
+                    continue;
+                }
+                if let (Some(path), Some(_)) = (segment.file.as_ref(), segment.index_entry.as_ref())
+                {
+                    let mut next_set = collapsed.clone();
+                    next_set.insert(segment.segment_number);
+                    let next = self.project_messages(&system, &tail, armed, &next_set);
+                    let next_len = serialize_request(cfg, &next.messages, &shell).1.len();
+                    collapse_reports.push(CollapseReport {
+                        segment_number: segment.segment_number,
+                        first_round: segment.first_round,
+                        last_round: segment.last_round,
+                        path: path.clone(),
+                        removed_bytes: current_len.saturating_sub(next_len),
+                    });
+                    new_collapsed.push(segment.segment_number);
+                    collapsed = next_set;
+                    current = next;
+                    current_len = next_len;
+                } else if !self.segments.fileless_warned(segment.segment_number)
+                    && warned_local.insert(segment.segment_number)
+                {
+                    warnings.push(FilelessWarning {
+                        segment_number: segment.segment_number,
+                        first_round: segment.first_round,
+                        last_round: segment.last_round,
+                    });
+                }
+            }
+        } else if self.segments.collapse_triggered(window) {
+            let closed = self.segments.closed_segments().to_vec();
+            let mut removed_from_anchor = 0usize;
+            if !self.segments.collapse_target_met(window, 0) {
+                for segment in closed {
+                    if collapsed.contains(&segment.segment_number) {
+                        continue;
+                    }
+                    if let (Some(path), Some(_)) =
+                        (segment.file.as_ref(), segment.index_entry.as_ref())
+                    {
+                        let mut next_set = collapsed.clone();
+                        next_set.insert(segment.segment_number);
+                        let next = self.project_messages(&system, &tail, armed, &next_set);
+                        let next_len = serialize_request(cfg, &next.messages, &shell).1.len();
+                        let removed = current_len.saturating_sub(next_len);
+                        collapse_reports.push(CollapseReport {
+                            segment_number: segment.segment_number,
+                            first_round: segment.first_round,
+                            last_round: segment.last_round,
+                            path: path.clone(),
+                            removed_bytes: removed,
+                        });
+                        new_collapsed.push(segment.segment_number);
+                        removed_from_anchor = removed_from_anchor.saturating_add(removed);
+                        collapsed = next_set;
+                        current = next;
+                        current_len = next_len;
+                        if self.segments.collapse_target_met(window, removed_from_anchor) {
+                            break;
+                        }
+                    } else if !self.segments.fileless_warned(segment.segment_number)
+                        && warned_local.insert(segment.segment_number)
+                    {
+                        warnings.push(FilelessWarning {
+                            segment_number: segment.segment_number,
+                            first_round: segment.first_round,
+                            last_round: segment.last_round,
+                        });
+                    }
+                }
+            }
+        }
+
+        let (projection, trim) = match mode {
+            ProjectionMode::Normal => trim_to_fit(cfg, &shell, current)?,
+            ProjectionMode::Recovery => {
+                let (projected, mut forced_summary) = forced_recovery_shorten(current);
+                let (projected, extra) = trim_to_fit(cfg, &shell, projected)?;
+                forced_summary.merge(&extra);
+                (projected, forced_summary)
+            }
+        };
+        if !advertised
+            && projection.messages.iter().any(|message| match message {
                 Message::Assistant { calls, .. } => !calls.is_empty(),
                 Message::ToolResults(_) => true,
                 _ => false,
-            }) {
-                return Err(Refusal::ReplayRequiresReset);
-            }
-            None
-        };
-        let (messages, trim) = trim_to_fit(cfg, &shell, messages)?;
-        let invalid_arguments = messages.iter().any(|message| {
+            })
+        {
+            return Err(Refusal::ReplayRequiresReset);
+        }
+        let invalid_arguments = projection.messages.iter().any(|message| {
             matches!(message, Message::Assistant { calls, .. }
                 if calls.iter().any(|call| call.decoded_arguments.is_err()))
         });
-        let (typed, body) = serialize_request(cfg, &messages, &shell);
-        let result_positions = tool_result_positions(&messages);
+        let (typed, body) = serialize_request(cfg, &projection.messages, &shell);
+        let result_positions = tool_result_positions(&projection.messages);
+        let newly_warned: Vec<u64> = warnings
+            .iter()
+            .map(|warning| warning.segment_number)
+            .collect();
+        self.segments
+            .apply_projection(&new_collapsed, &newly_warned);
         Ok(Outbound {
             typed,
             body,
             invalid_arguments,
             trim,
+            collapses: collapse_reports,
+            fileless_warnings: warnings,
             result_positions,
         })
     }
@@ -559,6 +834,8 @@ impl Session {
         }
         let response_text = response.text.clone();
         let prompt_tokens = Self::prompt_tokens(response.usage.as_ref());
+        self.segments
+            .observe_usage(prompt_tokens, self.request_projected_bytes);
         let segment_close = self.segments.on_response(
             &response_text,
             prompt_tokens,
@@ -1115,8 +1392,11 @@ impl Session {
         if let Some(close) = segment_close {
             self.finish_segment_close(close, Some(assistant_index), outcomes);
         }
-        let cfg = self.turn_config.as_ref().expect("committed turn");
-        let outbound = match self.build_outbound(cfg, true, []) {
+        let cfg = self
+            .turn_config
+            .clone()
+            .expect("committed turn");
+        let outbound = match self.build_outbound(&cfg, true, [], ProjectionMode::Normal) {
             Ok(outbound) => outbound,
             Err(refusal) => {
                 let reason = match refusal {
@@ -1128,10 +1408,7 @@ impl Session {
                 return self.native_error(&reason, outcomes);
             }
         };
-        self.record_trim(&outbound.trim);
-        if !outbound.trim.is_empty() {
-            outcomes.push(Outcome::Notice(outbound.trim.notice()));
-        }
+        self.record_projection(&outbound, outcomes);
         let consumes: Vec<_> = result_links
             .into_iter()
             .map(|(invocation_id, provider_call_id)| ailog::ToolConsumption {
@@ -1146,7 +1423,7 @@ impl Session {
             .collect();
         match key {
             Ok(key) => {
-                self.dispatch_with(key, outbound, &consumes);
+                self.dispatch_with(key, outbound, &consumes, false);
                 PollEnd::Redispatched
             }
             Err(refusal) => self.native_error(&mid_turn_refusal_text(refusal), outcomes),
@@ -1216,5 +1493,163 @@ fn bounded_result(text: String, limits: OutputLimits) -> String {
         "[gev shell: result unavailable]".into()
     } else {
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(id: &str, text: &str) -> ToolResult {
+        ToolResult {
+            provider_call_id: id.to_string(),
+            invocation_id: crate::client::InvocationId(1),
+            status: crate::client::ToolStatus::Succeeded,
+            error: None,
+            bounded_text: text.to_string(),
+            artifact: None,
+        }
+    }
+
+    fn call(id: &str) -> NativeCall {
+        NativeCall {
+            provider_call_id: id.to_string(),
+            name: "shell".to_string(),
+            arguments_json: "{}".to_string(),
+            ordinal: 0,
+            provider_index: 0,
+            extras: serde_json::Map::new(),
+            function_extras: serde_json::Map::new(),
+            decoded_arguments: Err(CallArgumentError::InvalidArguments("fixture".to_string())),
+        }
+    }
+
+    #[test]
+    fn exchange_ranges_skip_users_and_pinned_tool_batches() {
+        let messages = vec![
+            Message::system("sys"),
+            Message::user("U1"),
+            Message::assistant(None, None, vec![call("pinned_call")]),
+            Message::tool_results(vec![result("pinned_call", "PINNED")]),
+            Message::user("U2"),
+            Message::assistant(Some("drop me".to_string()), None, Vec::new()),
+            Message::user("U3"),
+        ];
+        let pinned = vec![true, true, false, true, true, false, true];
+        let ranges = complete_exchange_ranges(&messages, &pinned, Some((2, 3)));
+        assert_eq!(ranges, vec![(5, 6)], "only the unpinned assistant unit is droppable");
+        assert!(ranges.iter().all(|&(start, end)| {
+            !messages[start..end]
+                .iter()
+                .any(|message| matches!(message, Message::User(_)))
+        }));
+    }
+
+    #[test]
+    fn forced_recovery_stubs_unpinned_history_and_caps_remaining_but_keeps_pins() {
+        let pinned_text = format!("PINNED{}", "p".repeat(5000));
+        let stub_text = format!("STUBME{}", "s".repeat(5000));
+        let newest_text = format!("NEWEST{}", "n".repeat(5000));
+        let messages = vec![
+            Message::system("sys"),
+            Message::user("U1"),
+            Message::assistant(None, None, vec![call("pinned_call")]),
+            Message::tool_results(vec![result("pinned_call", &pinned_text)]),
+            Message::user("U2"),
+            Message::assistant(None, None, vec![call("old_call")]),
+            Message::tool_results(vec![result("old_call", &stub_text)]),
+            Message::user("U3"),
+            Message::assistant(None, None, vec![call("new_call")]),
+            Message::tool_results(vec![result("new_call", &newest_text)]),
+        ];
+        let pinned = vec![true, true, true, true, true, true, false, true, false, false];
+        let projected = Projection { messages, pinned };
+        let (projected, summary) = forced_recovery_shorten(projected);
+        assert_eq!(summary.removed_results, 1);
+        assert_eq!(summary.shortened_results, 1);
+        assert!(summary.trimmed_bytes > 0);
+
+        let Message::ToolResults(pinned_results) = &projected.messages[3] else {
+            panic!("pinned results remain");
+        };
+        assert_eq!(pinned_results[0].bounded_text, pinned_text);
+        let Message::ToolResults(old_results) = &projected.messages[6] else {
+            panic!("old results remain");
+        };
+        assert_eq!(old_results[0].bounded_text, REMOVED_OUTPUT);
+        let Message::ToolResults(new_results) = &projected.messages[9] else {
+            panic!("new results remain");
+        };
+        assert!(new_results[0].bounded_text.ends_with(SHORTENED_OUTPUT));
+        assert!(new_results[0].bounded_text.len() <= RECOVERY_RESULT_CAP_BYTES);
+        for index in [1usize, 4, 7] {
+            assert!(matches!(projected.messages[index], Message::User(_)));
+            assert!(projected.pinned[index]);
+        }
+    }
+
+    #[test]
+    fn ordinary_trim_stub_and_drop_steps_respect_user_and_first_segment_pins() {
+        let cfg = AiConfig::default();
+        let pinned_text = format!("PINNED{}", "p".repeat(4 * 1024 * 1024));
+        let stub_text = format!("STUBME{}", "s".repeat(4 * 1024 * 1024));
+        let messages = vec![
+            Message::system("sys"),
+            Message::user("U1"),
+            Message::assistant(None, None, vec![call("pinned_call")]),
+            Message::tool_results(vec![result("pinned_call", &pinned_text)]),
+            Message::user("U2"),
+            Message::assistant(None, None, vec![call("old_call")]),
+            Message::tool_results(vec![result("old_call", &stub_text)]),
+            Message::user("U3"),
+            Message::assistant(None, None, vec![call("new_call")]),
+            Message::tool_results(vec![result("new_call", "small newest")]),
+        ];
+        let pinned = vec![true, true, true, true, true, true, false, true, false, false];
+        let (projected, summary) =
+            trim_to_fit(&cfg, &None, Projection { messages, pinned }).expect("fits after stub");
+        assert_eq!(summary.removed_results, 1, "only the unpinned historical result is stubbed");
+        assert_eq!(summary.dropped_exchanges, 0);
+        let Message::ToolResults(pinned_results) = &projected.messages[3] else {
+            panic!("pinned results remain");
+        };
+        assert_eq!(pinned_results[0].bounded_text, pinned_text);
+        let Message::ToolResults(old_results) = &projected.messages[6] else {
+            panic!("old results remain");
+        };
+        assert_eq!(old_results[0].bounded_text, REMOVED_OUTPUT);
+        for index in [1usize, 4, 7] {
+            assert!(matches!(projected.messages[index], Message::User(_)));
+        }
+
+        // Drop-step pressure: a pinned first-segment tool batch is skipped;
+        // only the unpinned assistant unit is dropped, and users stay.
+        let drop_pinned = format!("DROP-PIN{}", "q".repeat(4 * 1024 * 1024));
+        let drop_assistant = format!("DROP-ASSISTANT{}", "a".repeat(4 * 1024 * 1024));
+        let messages = vec![
+            Message::system("sys"),
+            Message::user("U1"),
+            Message::assistant(None, None, vec![call("drop_pinned_call")]),
+            Message::tool_results(vec![result("drop_pinned_call", &drop_pinned)]),
+            Message::user("U2"),
+            Message::assistant(Some(drop_assistant.clone()), None, Vec::new()),
+            Message::user("U3"),
+        ];
+        let pinned = vec![true, true, true, true, true, false, true];
+        let (projected, summary) =
+            trim_to_fit(&cfg, &None, Projection { messages, pinned }).expect("fits after drop");
+        assert_eq!(summary.dropped_exchanges, 1);
+        assert_eq!(summary.removed_results, 0);
+        let Message::ToolResults(pinned_results) = &projected.messages[3] else {
+            panic!("pinned tool results survive drop pressure");
+        };
+        assert_eq!(pinned_results[0].bounded_text, drop_pinned);
+        assert!(!projected
+            .messages
+            .iter()
+            .any(|message| message.content().starts_with("DROP-ASSISTANT")));
+        for index in [1usize, 4, 5] {
+            assert!(matches!(projected.messages[index], Message::User(_)));
+        }
     }
 }

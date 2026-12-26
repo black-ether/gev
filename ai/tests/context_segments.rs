@@ -5,7 +5,10 @@ use gev_ai::ailog::{AiLogger, TargetInfo};
 use gev_ai::client::{AiConfig, AiProviders, Capabilities, ChatMessage};
 use gev_ai::context::system_content;
 use gev_ai::exec::mock::MockExecutor;
-use gev_ai::exec::{ExecDialect, ExecScope, ResolvedShell};
+use gev_ai::exec::{
+    CaptureStatus, CleanupStatus, ExecDialect, ExecOutcome, ExecScope, OutputExcerpt,
+    ResolvedShell,
+};
 use gev_ai::session::segments::SOLICITATION_NOTE;
 use gev_ai::session::{AnswerDisposition, Outcome, SendOutcome, Session};
 use std::ffi::OsString;
@@ -80,6 +83,71 @@ fn reply_one_usage(text: &str, prompt_tokens: u64) -> String {
         serde_json::json!({"choices": [{"delta": {"content": text}}]}),
         serde_json::json!({"choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 2}}),
     ])
+}
+
+fn reply_one_no_usage(text: &str) -> String {
+    sse_response(&[serde_json::json!({"choices": [{"delta": {"content": text}}]})])
+}
+
+fn error_reply(status: u16, detail: &str) -> String {
+    let body = serde_json::json!({"error": {"message": detail}}).to_string();
+    format!(
+        "HTTP/1.1 {status} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+fn openai_length_reply() -> String {
+    error_reply(
+        400,
+        "This model's maximum context length is 1000 tokens; context_length_exceeded",
+    )
+}
+
+fn large_output(text: &str) -> OutputExcerpt {
+    let bytes = text.len();
+    OutputExcerpt {
+        text: text.to_string(),
+        raw_bytes_observed: bytes,
+        sanitised_bytes_produced: bytes,
+        retained_bytes: bytes,
+        omitted_bytes: 0,
+        sanitised_lines_produced: 1,
+        retained_lines: 1,
+        omitted_lines: 0,
+        capture: CaptureStatus::Complete,
+    }
+}
+
+fn shell_session(
+    tmp: &TempDir,
+    cfg: &AiConfig,
+    logger: Option<Arc<AiLogger>>,
+    mock: Option<Arc<MockExecutor>>,
+) -> Session {
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    if let Some(logger) = logger {
+        session.attach_logger(logger).unwrap();
+    }
+    let exe = tmp.0.path().join("shellbin");
+    if !exe.exists() {
+        std::fs::write(&exe, b"dummy-shell-executable-fixture").unwrap();
+    }
+    let scope = ExecScope::new(
+        tmp.0.path().to_path_buf(),
+        ResolvedShell {
+            dialect: ExecDialect::Bash,
+            executable: exe,
+        },
+        Vec::new(),
+    );
+    session.attach_exec_scope(scope).unwrap();
+    if let Some(mock) = mock {
+        session.attach_executor(mock).unwrap();
+    }
+    session
 }
 
 fn native_call(index: usize, id: &str, arguments: &str) -> serde_json::Value {
@@ -290,6 +358,48 @@ fn events(logger: &AiLogger) -> Vec<serde_json::Value> {
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+fn collapses_of(outcomes: &[Outcome]) -> Vec<(u64, u64, PathBuf)> {
+    outcomes
+        .iter()
+        .filter_map(|outcome| match outcome {
+            Outcome::Collapse {
+                first_round,
+                last_round,
+                path,
+            } => Some((*first_round, *last_round, path.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn notices_of(outcomes: &[Outcome]) -> Vec<String> {
+    outcomes
+        .iter()
+        .filter_map(|outcome| match outcome {
+            Outcome::Notice(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn outbound_text(body: &[u8]) -> String {
+    let request: serde_json::Value = serde_json::from_slice(body).unwrap();
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn summary_of(outcomes: &[Outcome]) -> Option<gev_ai::session::TurnSummary> {
+    outcomes.iter().find_map(|outcome| match outcome {
+        Outcome::TurnSummary(summary) => Some(summary.clone()),
+        _ => None,
+    })
 }
 
 #[test]
@@ -980,4 +1090,972 @@ fn early_crossing_at_round_two_arms_round_three_and_closes_promptly() {
     assert_eq!(checkpoints[0]["first_round"], 1);
     assert_eq!(checkpoints[0]["last_round"], 3);
     assert_eq!(checkpoints[0]["text"], "Early boundary. Next.");
+}
+
+#[test]
+fn proactive_collapse_lands_at_target_oldest_first_and_is_monotonic() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("proactive-collapse");
+    let mut script = Vec::new();
+    for round in 1..=13 {
+        let reply = match round {
+            5 => format!(
+                "segment-one-body-UNIQUE {} boundary one\ncheckpoint\nFinished segment one. Next.",
+                "a".repeat(700)
+            ),
+            10 => format!(
+                "segment-two-body-UNIQUE {} boundary two\ncheckpoint\nFinished segment two. Next.",
+                "b".repeat(700)
+            ),
+            11 => format!("current-segment-UNIQUE {}", "c".repeat(700)),
+            _ => format!("answer-{round}-{}", "d".repeat(300)),
+        };
+        let usage = match round {
+            4 => 70,
+            11 => 800,
+            _ => 10,
+        };
+        script.push(reply_one_usage(&reply, usage));
+    }
+    let stub = start_stub(script);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+
+    let mut round12_collapses = Vec::new();
+    let mut round12_outcomes = Vec::new();
+    for round in 1..=13 {
+        let question = format!("collapse question {round}");
+        assert_eq!(send(&mut session, &cfg, &question), SendOutcome::Dispatched);
+        let outcomes = wait_turn_end(&mut session);
+        if round == 12 {
+            round12_collapses = collapses_of(&outcomes);
+            round12_outcomes = outcomes.clone();
+            assert!(
+                !round12_collapses.is_empty(),
+                "proactive collapse engaged: {outcomes:?}"
+            );
+            for pair in round12_collapses.windows(2) {
+                assert!(
+                    pair[0].1 < pair[1].0,
+                    "collapses are oldest-first and non-overlapping: {round12_collapses:?}"
+                );
+            }
+        } else if round == 13 {
+            assert!(
+                collapses_of(&outcomes).is_empty(),
+                "low usage adds no new collapse: {outcomes:?}"
+            );
+        }
+    }
+    assert_eq!(round12_collapses[0].0, 1, "oldest segment collapses first");
+
+    let collapsed_events: Vec<serde_json::Value> = events(&logger)
+        .into_iter()
+        .filter(|row| row["kind"] == "collapsed")
+        .collect();
+    assert_eq!(
+        collapsed_events.len(),
+        round12_collapses.len(),
+        "{collapsed_events:?}"
+    );
+    let mut removed_total = 0u64;
+    for (event, collapse) in collapsed_events.iter().zip(round12_collapses.iter()) {
+        assert!(event["segment"].as_u64().unwrap() > 0);
+        assert_eq!(event["first_round"].as_u64(), Some(collapse.0));
+        assert_eq!(event["last_round"].as_u64(), Some(collapse.1));
+        assert_eq!(
+            event["path"].as_str(),
+            Some(collapse.2.to_string_lossy().as_ref())
+        );
+        let removed = event["removed_bytes"].as_u64().unwrap();
+        assert!(removed > 0, "collapse records projected bytes removed");
+        removed_total = removed_total.saturating_add(removed);
+    }
+    assert_eq!(
+        removed_total as usize,
+        round12_collapses
+            .iter()
+            .zip(collapsed_events.iter())
+            .map(|(_, event)| event["removed_bytes"].as_u64().unwrap())
+            .sum::<u64>() as usize
+    );
+    let summary = summary_of(&round12_outcomes).expect("turn summary");
+    assert_eq!(summary.trim_segments, round12_collapses.len() as u64);
+    assert_eq!(summary.trim_count, 0, "no byte-ladder trim needed");
+    assert_eq!(summary.trim_bytes, removed_total);
+
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 13);
+    let body11_len = bodies[10].len() as u128;
+    let remaining = body11_len.saturating_sub(u128::from(removed_total));
+    let target_hit = 800u128 * remaining * 100 <= 1000u128 * 40 * body11_len;
+    assert!(
+        target_hit || collapsed_events.len() == 2,
+        "estimate must hit target or exhaust collapsible segments: target_hit={target_hit}, collapsed={}",
+        collapsed_events.len()
+    );
+
+    let request12_text = outbound_text(&bodies[11]);
+    for collapse in &round12_collapses {
+        let file_text = std::fs::read_to_string(&collapse.2).unwrap();
+        let header = file_text.lines().next().unwrap();
+        assert!(
+            request12_text.contains(header),
+            "collapsed segment index entry appears in outbound projection: {header}"
+        );
+    }
+    assert!(
+        !request12_text.contains("segment-one-body-UNIQUE"),
+        "collapsed oldest assistant text is omitted"
+    );
+    assert!(
+        request12_text.contains("current-segment-UNIQUE"),
+        "the current unclosed segment is untouched"
+    );
+    for round in 1..=12 {
+        assert!(
+            request12_text.contains(&format!("collapse question {round}")),
+            "user message {round} survives collapse"
+        );
+    }
+
+    // The collapsed projection is monotonic: a later low-usage request still
+    // carries the same collapsed index entries and omits the collapsed bodies.
+    let request13_text = outbound_text(&bodies[12]);
+    let first_file_text = std::fs::read_to_string(&round12_collapses[0].2).unwrap();
+    let first_header = first_file_text.lines().next().unwrap();
+    assert!(request13_text.contains(first_header));
+    assert!(!request13_text.contains("segment-one-body-UNIQUE"));
+
+    // Canonical history and segment files stay complete.
+    assert_eq!(session.history().len(), 26);
+    let history_text = session
+        .history()
+        .iter()
+        .map(|message| message.content().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(history_text.contains("segment-one-body-UNIQUE"));
+    assert!(history_text.contains("segment-two-body-UNIQUE"));
+    let first_file = std::fs::read_to_string(&round12_collapses[0].2).unwrap();
+    assert!(first_file.contains("Finished segment one. Next."));
+}
+
+#[test]
+fn fileless_segment_is_never_collapsed_and_warns_once_before_newer_collapses() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("fileless-collapse");
+    let mut script = Vec::new();
+    for round in 1..=13 {
+        let reply = match round {
+            5 => format!(
+                "fileless-body-UNIQUE {} boundary one\ncheckpoint\nFileless boundary. Next.",
+                "e".repeat(500)
+            ),
+            10 => format!(
+                "second-body-UNIQUE {} boundary two\ncheckpoint\nSecond boundary. Next.",
+                "f".repeat(500)
+            ),
+            11 => format!("current-body-UNIQUE {}", "g".repeat(500)),
+            _ => format!("answer-{round}-{}", "h".repeat(200)),
+        };
+        let usage = match round {
+            4 => 70,
+            11 => 900,
+            _ => 10,
+        };
+        script.push(reply_one_usage(&reply, usage));
+    }
+    let stub = start_stub(script);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+
+    for round in 1..=4 {
+        assert_eq!(
+            send(&mut session, &cfg, &format!("fileless question {round}")),
+            SendOutcome::Dispatched
+        );
+        let _ = wait_turn_end(&mut session);
+    }
+    let segments_path = logger.session_dir().join("segments");
+    std::fs::write(&segments_path, b"block segment directory").unwrap();
+    assert_eq!(
+        send(&mut session, &cfg, "fileless question 5"),
+        SendOutcome::Dispatched
+    );
+    let outcomes = wait_turn_end(&mut session);
+    assert_eq!(
+        checkpoint_of(&outcomes),
+        Some((1, 5, Some("Fileless boundary. Next.".to_string())))
+    );
+    assert!(segments_path.is_file(), "first segment write failed");
+    std::fs::remove_file(&segments_path).unwrap();
+
+    for round in 6..=11 {
+        assert_eq!(
+            send(&mut session, &cfg, &format!("fileless question {round}")),
+            SendOutcome::Dispatched
+        );
+        let outcomes = wait_turn_end(&mut session);
+        if round == 10 {
+            assert_eq!(
+                checkpoint_of(&outcomes),
+                Some((6, 10, Some("Second boundary. Next.".to_string())))
+            );
+        }
+    }
+    assert!(segments_path.is_dir(), "second segment file landed");
+
+    let mut all_warnings = Vec::new();
+    for round in 12..=13 {
+        assert_eq!(
+            send(&mut session, &cfg, &format!("fileless question {round}")),
+            SendOutcome::Dispatched
+        );
+        let outcomes = wait_turn_end(&mut session);
+        if round == 12 {
+            let collapses = collapses_of(&outcomes);
+            assert_eq!(
+                collapses.iter().map(|(first, last, _)| (*first, *last)).collect::<Vec<_>>(),
+                vec![(6, 10)],
+                "fileless segment 1 is skipped; segment 2 collapses"
+            );
+        }
+        for notice in notices_of(&outcomes) {
+            if notice.contains("could not be written") {
+                all_warnings.push(notice);
+            }
+        }
+    }
+    assert_eq!(all_warnings.len(), 1, "{all_warnings:?}");
+    assert!(
+        all_warnings[0].contains("rounds 1–5")
+            && all_warnings[0].contains("kept in full")
+            && all_warnings[0].contains("could not be written"),
+        "{all_warnings:?}"
+    );
+
+    let bodies = lock_unpoisoned(&stub.bodies);
+    let request12 = String::from_utf8_lossy(&bodies[11]);
+    assert!(
+        request12.contains("fileless-body-UNIQUE"),
+        "file-less segment remains in full"
+    );
+    assert!(
+        !request12.contains("[rounds 1–5 · saved at"),
+        "file-less segment has no collapsed index entry"
+    );
+    assert!(
+        request12.contains("[rounds 6–10 · saved at"),
+        "newer file-backed segment collapses"
+    );
+    let request13 = String::from_utf8_lossy(&bodies[12]);
+    assert!(request13.contains("fileless-body-UNIQUE"));
+    assert!(request13.contains("[rounds 6–10 · saved at"));
+    drop(bodies);
+
+    let collapsed_events: Vec<_> = events(&logger)
+        .into_iter()
+        .filter(|row| row["kind"] == "collapsed")
+        .collect();
+    assert_eq!(collapsed_events.len(), 1, "{collapsed_events:?}");
+    assert_eq!(collapsed_events[0]["segment"], 2);
+    assert_eq!(collapsed_events[0]["first_round"], 6);
+    assert_eq!(collapsed_events[0]["last_round"], 10);
+}
+
+fn setup_rounds_script(script: &mut Vec<String>) {
+    for round in 1..=10 {
+        let reply = match round {
+            5 => "first segment\ncheckpoint\nFirst segment done. Next.".to_string(),
+            10 => "second segment\ncheckpoint\nSecond segment done. Next.".to_string(),
+            _ => format!("setup answer {round}"),
+        };
+        let usage = if round == 4 { 70 } else { 10 };
+        script.push(reply_one_usage(&reply, usage));
+    }
+}
+
+fn drive_setup_rounds(session: &mut Session, cfg: &AiConfig) {
+    for round in 1..=10 {
+        assert_eq!(
+            send(session, cfg, &format!("setup question {round}")),
+            SendOutcome::Dispatched
+        );
+        let outcomes = wait_turn_end(session);
+        match round {
+            5 => assert_eq!(
+                checkpoint_of(&outcomes),
+                Some((1, 5, Some("First segment done. Next.".to_string())))
+            ),
+            10 => assert_eq!(
+                checkpoint_of(&outcomes),
+                Some((6, 10, Some("Second segment done. Next.".to_string())))
+            ),
+            _ => assert_eq!(checkpoint_of(&outcomes), None, "round {round}"),
+        }
+    }
+}
+
+#[test]
+fn reactive_recovery_on_opening_request_collapses_shortens_and_retries_once() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("recover-open");
+    let mut script = Vec::new();
+    setup_rounds_script(&mut script);
+    script.push(tool_reply(
+        &[native_call(0, "recovery_call", r#"{"command":"echo big"}"#)],
+        "",
+        (10, 2),
+    ));
+    script.push(reply_one_usage("tool turn final", 10));
+    script.push(openai_length_reply());
+    script.push(reply_one_usage("recovered opening answer", 10));
+    let stub = start_stub(script);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.capabilities = Capabilities { shell: true };
+    cfg.context_window = Some(1000);
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mock = Arc::new(MockExecutor::new());
+    let long_output = format!("{}TAIL-MARKER", "K".repeat(5000));
+    mock.script_result_with(
+        ExecOutcome::Exited(0),
+        large_output(&long_output),
+        CleanupStatus::Complete,
+        0,
+    );
+    let mut session = shell_session(
+        &tmp,
+        &cfg,
+        Some(logger.clone()),
+        Some(mock.clone()),
+    );
+    drive_setup_rounds(&mut session, &cfg);
+
+    assert_eq!(
+        send(&mut session, &cfg, "tool question"),
+        SendOutcome::Dispatched
+    );
+    let outcomes = wait_turn_end(&mut session);
+    assert!(outcomes.iter().any(|outcome| matches!(
+        outcome,
+        Outcome::AnswerCompleted {
+            disposition: AnswerDisposition::Final,
+            ..
+        }
+    )));
+    assert_eq!(mock.calls(), 1, "the tool batch executed once");
+
+    assert_eq!(
+        send(&mut session, &cfg, "recovered question"),
+        SendOutcome::Dispatched
+    );
+    let outcomes = wait_turn_end(&mut session);
+    assert!(outcomes.iter().any(|outcome| matches!(
+        outcome,
+        Outcome::AnswerCompleted {
+            disposition: AnswerDisposition::Final,
+            ..
+        }
+    )), "{outcomes:?}");
+    let notices = notices_of(&outcomes);
+    assert!(
+        notices
+            .iter()
+            .any(|text| text.contains("rejected the request as too long")
+                && text.contains("retried")),
+        "{notices:?}"
+    );
+    let collapses = collapses_of(&outcomes);
+    assert_eq!(
+        collapses
+            .iter()
+            .map(|(first, last, _)| (*first, *last))
+            .collect::<Vec<_>>(),
+        vec![(1, 5), (6, 10)],
+        "all eligible closed segments collapse during recovery"
+    );
+    assert_eq!(mock.calls(), 1, "the retry never re-runs the command");
+
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 14);
+    let rejected = &bodies[12];
+    let retried = &bodies[13];
+    assert_ne!(rejected.len(), retried.len());
+    let retried_text = outbound_text(retried);
+    for collapse in &collapses {
+        let file_text = std::fs::read_to_string(&collapse.2).unwrap();
+        let header = file_text.lines().next().unwrap();
+        assert!(retried_text.contains(header), "{header}");
+    }
+    assert!(retried_text.contains("recovered question"));
+    for round in 1..=10 {
+        assert!(
+            retried_text.contains(&format!("setup question {round}")),
+            "user message {round} intact"
+        );
+    }
+    assert!(retried_text.contains("tool question"));
+    assert!(retried_text.contains("[output shortened]"));
+    assert!(!retried_text.contains(&long_output));
+    let retried_json: serde_json::Value = serde_json::from_slice(retried).unwrap();
+    let tool_messages: Vec<&str> = retried_json["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .filter_map(|message| message["content"].as_str())
+        .collect();
+    assert_eq!(tool_messages.len(), 1, "one result per call");
+    assert!(tool_messages[0].ends_with("[output shortened]"));
+    assert!(
+        tool_messages[0].len() <= 1024,
+        "shortened tool output capped: {}",
+        tool_messages[0].len()
+    );
+    drop(bodies);
+
+    // Canonical history keeps the full untrimmed tool output.
+    let history_results: Vec<_> = session
+        .history()
+        .iter()
+        .filter_map(|message| match message {
+            gev_ai::client::Message::ToolResults(results) => Some(results),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(history_results.len(), 1);
+    assert_eq!(history_results[0].len(), 1);
+    assert!(history_results[0][0].bounded_text.ends_with(&long_output));
+    assert!(history_results[0][0].bounded_text.contains(&"K".repeat(5000)));
+
+    let collapsed_events: Vec<_> = events(&logger)
+        .into_iter()
+        .filter(|row| row["kind"] == "collapsed")
+        .collect();
+    assert_eq!(collapsed_events.len(), 2, "{collapsed_events:?}");
+    let recovery_events: Vec<_> = events(&logger)
+        .into_iter()
+        .filter(|row| row["kind"] == "context_recovery")
+        .collect();
+    assert_eq!(recovery_events.len(), 1, "{recovery_events:?}");
+    let recovery = &recovery_events[0];
+    assert_eq!(recovery["status"], 400);
+    assert_eq!(recovery["segments_collapsed"], 2);
+    assert!(recovery["bytes_shortened"].as_u64().unwrap() > 0);
+    assert!(
+        recovery["error"]
+            .as_str()
+            .unwrap()
+            .contains("context_length_exceeded")
+    );
+}
+
+#[test]
+fn reactive_recovery_on_follow_up_does_not_rerun_batch_and_keeps_round_accounting() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("recover-follow-up");
+    let mut script = Vec::new();
+    setup_rounds_script(&mut script);
+    script.push(tool_reply(
+        &[native_call(0, "followup_call", r#"{"command":"echo followup"}"#)],
+        "",
+        (10, 2),
+    ));
+    script.push(openai_length_reply());
+    script.push(reply_one_usage("recovered follow-up answer", 10));
+    script.push(reply_one_usage("answer 13", 10));
+    script.push(reply_one_usage("answer 14", 10));
+    script.push(reply_one_usage(
+        "segment three\ncheckpoint\nSegment three done. Next.",
+        10,
+    ));
+    let stub = start_stub(script);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.capabilities = Capabilities { shell: true };
+    cfg.context_window = Some(1000);
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mock = Arc::new(MockExecutor::new());
+    let long_output = format!("{}FOLLOW-UP-TAIL", "L".repeat(5000));
+    mock.script_result_with(
+        ExecOutcome::Exited(0),
+        large_output(&long_output),
+        CleanupStatus::Complete,
+        0,
+    );
+    let mut session = shell_session(
+        &tmp,
+        &cfg,
+        Some(logger.clone()),
+        Some(mock.clone()),
+    );
+    drive_setup_rounds(&mut session, &cfg);
+
+    assert_eq!(
+        send(&mut session, &cfg, "tool question"),
+        SendOutcome::Dispatched
+    );
+    let outcomes = wait_turn_end(&mut session);
+    assert!(outcomes.iter().any(|outcome| matches!(
+        outcome,
+        Outcome::AnswerCompleted {
+            disposition: AnswerDisposition::Final,
+            ..
+        }
+    )), "{outcomes:?}");
+    let notices = notices_of(&outcomes);
+    assert!(
+        notices
+            .iter()
+            .any(|text| text.contains("rejected the request as too long")
+                && text.contains("retried")),
+        "{notices:?}"
+    );
+    let collapses = collapses_of(&outcomes);
+    assert_eq!(
+        collapses
+            .iter()
+            .map(|(first, last, _)| (*first, *last))
+            .collect::<Vec<_>>(),
+        vec![(1, 5), (6, 10)]
+    );
+    assert_eq!(mock.calls(), 1, "batch command ran once, not again on retry");
+
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 13);
+    let retried = &bodies[12];
+    let retried_text = outbound_text(retried);
+    assert!(retried_text.contains("[output shortened]"));
+    assert!(!retried_text.contains(&long_output));
+    assert!(retried_text.contains("tool question"));
+    let retried_json: serde_json::Value = serde_json::from_slice(retried).unwrap();
+    let tool_messages: Vec<&str> = retried_json["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .filter_map(|message| message["content"].as_str())
+        .collect();
+    assert_eq!(tool_messages.len(), 1);
+    assert!(tool_messages[0].ends_with("[output shortened]"));
+    drop(bodies);
+
+    for round in 13..=15 {
+        assert_eq!(
+            send(&mut session, &cfg, &format!("setup question {round}")),
+            SendOutcome::Dispatched
+        );
+        let outcomes = wait_turn_end(&mut session);
+        if round == 15 {
+            assert_eq!(
+                checkpoint_of(&outcomes),
+                Some((
+                    11,
+                    15,
+                    Some("Segment three done. Next.".to_string())
+                )),
+                "failed follow-up attempt and retry count as one segment round"
+            );
+        } else {
+            assert_eq!(checkpoint_of(&outcomes), None, "round {round}");
+        }
+    }
+    assert_eq!(session.history().len(), 30);
+    let recovery_events: Vec<_> = events(&logger)
+        .into_iter()
+        .filter(|row| row["kind"] == "context_recovery")
+        .collect();
+    assert_eq!(recovery_events.len(), 1, "{recovery_events:?}");
+    assert_eq!(recovery_events[0]["status"], 400);
+    assert_eq!(recovery_events[0]["segments_collapsed"], 2);
+    assert!(recovery_events[0]["bytes_shortened"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn reactive_recovery_retry_failure_ends_turn_and_later_ask_works() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("recover-twice");
+    let stub = start_stub(vec![
+        openai_length_reply(),
+        openai_length_reply(),
+        reply_one_usage("next ask answer", 10),
+    ]);
+    let cfg = config(&tmp, &stub.base_url);
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+
+    assert_eq!(send(&mut session, &cfg, "first question"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    assert!(!outcomes.iter().any(|outcome| matches!(
+        outcome,
+        Outcome::AnswerCompleted {
+            disposition: AnswerDisposition::Final,
+            ..
+        }
+    )));
+    let notices = notices_of(&outcomes);
+    assert!(
+        notices.iter().any(|text| text.contains("error —") && text.contains("context_length_exceeded")),
+        "{notices:?}"
+    );
+    assert_eq!(
+        lock_unpoisoned(&stub.bodies).len(),
+        2,
+        "only one retry per round"
+    );
+    let recovery_events: Vec<_> = events(&logger)
+        .into_iter()
+        .filter(|row| row["kind"] == "context_recovery")
+        .collect();
+    assert_eq!(recovery_events.len(), 1, "{recovery_events:?}");
+
+    assert_eq!(send(&mut session, &cfg, "second question"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    assert!(outcomes.iter().any(|outcome| matches!(
+        outcome,
+        Outcome::AnswerCompleted {
+            disposition: AnswerDisposition::Final,
+            ..
+        }
+    )));
+    assert_eq!(lock_unpoisoned(&stub.bodies).len(), 3);
+}
+
+#[test]
+fn non_length_errors_never_trigger_recovery_or_retry() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    for status in [401_u16, 429_u16] {
+        let tmp = TempDir::new(&format!("non-length-{status}"));
+        let stub = start_stub(vec![
+            error_reply(status, "ordinary provider failure"),
+            reply_one_usage("later answer", 10),
+        ]);
+        let cfg = config(&tmp, &stub.base_url);
+        let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+        let mut session = Session::new();
+        session.set_config(cfg.clone());
+        session.attach_logger(logger.clone()).unwrap();
+
+        assert_eq!(send(&mut session, &cfg, "first"), SendOutcome::Dispatched);
+        let outcomes = wait_turn_end(&mut session);
+        let notices = notices_of(&outcomes);
+        assert!(
+            notices.iter().any(|text| text.contains("error —") && text.contains(&status.to_string())),
+            "{status}: {notices:?}"
+        );
+        assert_eq!(
+            lock_unpoisoned(&stub.bodies).len(),
+            1,
+            "status {status} did not retry"
+        );
+        assert!(events(&logger)
+            .iter()
+            .all(|row| row["kind"] != "context_recovery"));
+        assert!(collapses_of(&outcomes).is_empty());
+
+        assert_eq!(send(&mut session, &cfg, "second"), SendOutcome::Dispatched);
+        let outcomes = wait_turn_end(&mut session);
+        assert!(outcomes.iter().any(|outcome| matches!(
+            outcome,
+            Outcome::AnswerCompleted {
+                disposition: AnswerDisposition::Final,
+                ..
+            }
+        )));
+        assert_eq!(lock_unpoisoned(&stub.bodies).len(), 2);
+    }
+}
+
+#[test]
+fn reactive_recovery_works_without_a_declared_window() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("recover-no-window");
+    let stub = start_stub(vec![
+        error_reply(413, "prompt is too long for this model"),
+        reply_one_usage("no window recovered", 10),
+    ]);
+    let cfg = config(&tmp, &stub.base_url);
+    assert_eq!(cfg.context_window, None);
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+
+    assert_eq!(send(&mut session, &cfg, "no window question"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    assert!(outcomes.iter().any(|outcome| matches!(
+        outcome,
+        Outcome::AnswerCompleted {
+            disposition: AnswerDisposition::Final,
+            ..
+        }
+    )), "{outcomes:?}");
+    assert!(notices_of(&outcomes)
+        .iter()
+        .any(|text| text.contains("rejected the request as too long")));
+    assert!(collapses_of(&outcomes).is_empty());
+    assert_eq!(lock_unpoisoned(&stub.bodies).len(), 2);
+    let recovery_events: Vec<_> = events(&logger)
+        .into_iter()
+        .filter(|row| row["kind"] == "context_recovery")
+        .collect();
+    assert_eq!(recovery_events.len(), 1, "{recovery_events:?}");
+    assert_eq!(recovery_events[0]["status"], 413);
+    assert_eq!(recovery_events[0]["segments_collapsed"], 0);
+    assert_eq!(recovery_events[0]["bytes_shortened"], 0);
+}
+
+#[test]
+fn declared_window_without_reported_usage_never_estimates_or_collapses() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("no-usage-collapse");
+    let script: Vec<String> = (1..=12)
+        .map(|round| reply_one_no_usage(&format!("no-usage answer {round}")))
+        .collect();
+    let stub = start_stub(script);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+    for round in 1..=12 {
+        assert_eq!(
+            send(&mut session, &cfg, &format!("no-usage question {round}")),
+            SendOutcome::Dispatched
+        );
+        let outcomes = wait_turn_end(&mut session);
+        assert!(collapses_of(&outcomes).is_empty());
+        assert_eq!(checkpoint_of(&outcomes), None);
+    }
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 12);
+    assert!(bodies.iter().all(|body| !outbound_text(body).contains("collapsed rounds")));
+    assert!(events(&logger)
+        .iter()
+        .all(|row| row["kind"] != "collapsed" && row["kind"] != "checkpoint"));
+}
+
+#[test]
+fn first_segment_tool_results_stay_inline_when_first_segment_collapses() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("collapse-first-pins");
+    let long_output = format!("PINNED-TOOL-TAIL{}", "P".repeat(5000));
+    let mut script = Vec::new();
+    script.push(tool_reply(
+        &[native_call(0, "pin_call", r#"{"command":"echo pinned"}"#)],
+        "",
+        (10, 2),
+    ));
+    script.push(reply_one_usage("tool final", 10));
+    script.push(reply_one_usage("answer 3", 10));
+    script.push(reply_one_usage("answer 4", 70));
+    script.push(reply_one_usage(
+        "pin boundary\ncheckpoint\nFirst segment pinned. Next.",
+        10,
+    ));
+    script.push(reply_one_usage("answer 6", 800));
+    script.push(reply_one_usage("answer 7", 10));
+    let stub = start_stub(script);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.capabilities = Capabilities { shell: true };
+    cfg.context_window = Some(1000);
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mock = Arc::new(MockExecutor::new());
+    mock.script_result_with(
+        ExecOutcome::Exited(0),
+        large_output(&long_output),
+        CleanupStatus::Complete,
+        0,
+    );
+    let mut session = shell_session(&tmp, &cfg, Some(logger.clone()), Some(mock.clone()));
+
+    assert_eq!(
+        send(&mut session, &cfg, "pin question 1"),
+        SendOutcome::Dispatched
+    );
+    let outcomes = wait_turn_end(&mut session);
+    assert_eq!(checkpoint_of(&outcomes), None);
+    for round in 2..=6 {
+        assert_eq!(
+            send(&mut session, &cfg, &format!("pin question {round}")),
+            SendOutcome::Dispatched
+        );
+        let outcomes = wait_turn_end(&mut session);
+        match round {
+            4 => assert_eq!(
+                checkpoint_of(&outcomes),
+                Some((1, 5, Some("First segment pinned. Next.".to_string())))
+            ),
+            6 => assert_eq!(
+                collapses_of(&outcomes)
+                    .iter()
+                    .map(|(first, last, _)| (*first, *last))
+                    .collect::<Vec<_>>(),
+                vec![(1, 5)]
+            ),
+            _ => assert_eq!(checkpoint_of(&outcomes), None, "round {round}"),
+        }
+    }
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 7);
+    let request7: serde_json::Value = serde_json::from_slice(&bodies[6]).unwrap();
+    let messages = request7["messages"].as_array().unwrap();
+    let user_contents: Vec<&str> = messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .collect();
+    for round in 1..=6 {
+        assert!(
+            user_contents.contains(&format!("pin question {round}").as_str()),
+            "user message {round} remains verbatim"
+        );
+    }
+    assert!(user_contents
+        .iter()
+        .any(|content| content.starts_with("[rounds 1–5 · saved at ")));
+    let tool_contents: Vec<&str> = messages
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .filter_map(|message| message["content"].as_str())
+        .collect();
+    assert_eq!(tool_contents.len(), 1, "first-segment tool results stay inline");
+    assert!(
+        tool_contents[0].ends_with(&long_output),
+        "pinned tool result is verbatim"
+    );
+    assert!(tool_contents[0].len() > long_output.len());
+    assert!(!outbound_text(&bodies[6]).contains("tool final"));
+    assert!(outbound_text(&bodies[6]).contains("answer 6"));
+    drop(bodies);
+
+    let history_results: Vec<_> = session
+        .history()
+        .iter()
+        .filter_map(|message| match message {
+            gev_ai::client::Message::ToolResults(results) => Some(results),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(history_results.len(), 1);
+    assert!(history_results[0][0].bounded_text.contains(&long_output));
+    assert_eq!(mock.calls(), 1);
+}
+
+fn large_reply_usage(prefix: &str, prompt_tokens: u64) -> String {
+    let chunk_size = 250_000;
+    let chunk = "z".repeat(chunk_size);
+    let first = format!(
+        "{prefix}{}",
+        "z".repeat(chunk_size.saturating_sub(prefix.len()))
+    );
+    let parts = [first.as_str(), chunk.as_str(), chunk.as_str(), chunk.as_str()];
+    let mut events: Vec<serde_json::Value> = parts
+        .iter()
+        .map(|part| serde_json::json!({"choices": [{"delta": {"content": part}}]}))
+        .collect();
+    events.push(
+        serde_json::json!({"choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 2}}),
+    );
+    sse_response(&events)
+}
+
+fn send_maybe_cap(session: &mut Session, cfg: &AiConfig, question: &str) {
+    match send(session, cfg, question) {
+        SendOutcome::Dispatched => {}
+        SendOutcome::CapWarning { .. } => {
+            assert_eq!(send(session, cfg, question), SendOutcome::Dispatched);
+        }
+        other => panic!("unexpected send outcome: {other:?}"),
+    }
+}
+
+#[test]
+fn fileless_overflow_warning_falls_through_to_the_emergency_ladder() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("fileless-overflow");
+    let script = vec![
+        large_reply_usage("BIG-ASSISTANT-1:", 10),
+        large_reply_usage("BIG-ASSISTANT-2:", 10),
+        large_reply_usage("BIG-ASSISTANT-3:", 10),
+        large_reply_usage("BIG-ASSISTANT-4:", 70),
+        reply_one_usage(
+            "fileless overflow\ncheckpoint\nFileless overflow. Next.",
+            800,
+        ),
+        reply_one_usage("after overflow", 10),
+    ];
+    let stub = start_stub(script);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+
+    let huge = format!("Q-BIG-MARKER{}", "q".repeat(5 * 1024 * 1024));
+    send_maybe_cap(&mut session, &cfg, &huge);
+    let _ = wait_turn_end(&mut session);
+    for round in 2..=4 {
+        send_maybe_cap(&mut session, &cfg, &format!("overflow q{round}"));
+        let _ = wait_turn_end(&mut session);
+    }
+    let segments_path = logger.session_dir().join("segments");
+    std::fs::write(&segments_path, b"block segment directory").unwrap();
+    send_maybe_cap(&mut session, &cfg, "overflow q5");
+    let outcomes = wait_turn_end(&mut session);
+    assert_eq!(
+        checkpoint_of(&outcomes),
+        Some((1, 5, Some("Fileless overflow. Next.".to_string())))
+    );
+    assert!(segments_path.is_file(), "segment write failed");
+    std::fs::remove_file(&segments_path).unwrap();
+
+    send_maybe_cap(&mut session, &cfg, "overflow q6");
+    let outcomes = wait_turn_end(&mut session);
+    assert!(collapses_of(&outcomes).is_empty(), "fileless segment never collapses");
+    let notices = notices_of(&outcomes);
+    assert!(
+        notices.iter().any(|text| text.contains("rounds 1–5")
+            && text.contains("could not be written")
+            && text.contains("kept in full")),
+        "{notices:?}"
+    );
+    assert!(
+        notices.iter().any(|text| text.contains("context trimmed")
+            && text.contains("dropped ")),
+        "emergency ladder handled overflow: {notices:?}"
+    );
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 6);
+    let request6 = &bodies[5];
+    assert!(
+        request6.len() <= 8 * 1024 * 1024,
+        "request {} exceeds bound",
+        request6.len()
+    );
+    let text = outbound_text(request6);
+    assert!(text.contains("Q-BIG-MARKER"), "pinned user message survives");
+    for round in 2..=6 {
+        assert!(text.contains(&format!("overflow q{round}")));
+    }
+    assert!(!text.contains("[rounds 1–5 · saved at"));
+    drop(bodies);
+    assert_eq!(session.history().len(), 12, "canonical history stays complete");
+    let collapsed_events: Vec<_> = events(&logger)
+        .into_iter()
+        .filter(|row| row["kind"] == "collapsed")
+        .collect();
+    assert!(collapsed_events.is_empty());
 }

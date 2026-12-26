@@ -279,6 +279,7 @@ fn tags(outcomes: &[Outcome]) -> Vec<String> {
             Outcome::ExecutionStarted { .. } => "execution-started".to_string(),
             Outcome::FileChanges { .. } => "file-changes".to_string(),
             Outcome::Checkpoint { .. } => "checkpoint".to_string(),
+            Outcome::Collapse { .. } => "collapse".to_string(),
             Outcome::TurnSummary(_) => "turn-summary".to_string(),
             Outcome::ExecutionRefused { .. } => "execution-refused".to_string(),
             Outcome::ExecutionCompleted { .. } => "execution-completed".to_string(),

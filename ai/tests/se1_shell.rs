@@ -179,6 +179,30 @@ fn reply_one(text: &str) -> String {
     reply(&[text], (10, 2))
 }
 
+fn checkpoint_setup_replies() -> Vec<String> {
+    (1..=5)
+        .map(|round| {
+            let text = if round == 5 {
+                "setup done\ncheckpoint\nSetup done. Next.".to_string()
+            } else {
+                format!("setup answer {round}")
+            };
+            let usage = if round == 4 { (70, 2) } else { (10, 2) };
+            reply(&[&text], usage)
+        })
+        .collect()
+}
+
+fn drive_checkpoint_setup(session: &mut Session, cfg: &AiConfig) {
+    for round in 1..=5 {
+        assert_eq!(
+            send(session, cfg, &format!("setup question {round}")),
+            SendOutcome::Dispatched
+        );
+        let _ = wait_turn_end(session);
+    }
+}
+
 // ---- Temp dirs / config / scope ----
 
 struct TempDir(gev_ai::temp::TestDir);
@@ -3942,12 +3966,15 @@ fn native_context_bound_shortens_newest_batch_and_keeps_later_sends_available() 
         "",
         (10, 2),
     );
-    let stub = start_stub(vec![
+    let mut script = checkpoint_setup_replies();
+    script.extend([
         two,
         reply_one("after trim"),
         reply_one("later send ok"),
     ]);
-    let cfg = config(&tmp, &stub.base_url, true);
+    let stub = start_stub(script);
+    let mut cfg = config(&tmp, &stub.base_url, true);
+    cfg.context_window = Some(1000);
     let logger = make_logger(&tmp);
     let mock = Arc::new(MockExecutor::new());
     for _ in 0..2 {
@@ -3964,6 +3991,7 @@ fn native_context_bound_shortens_newest_batch_and_keeps_later_sends_available() 
         Some(logger.clone()),
         Some(mock.clone()),
     );
+    drive_checkpoint_setup(&mut session, &cfg);
     let question = "q".repeat(8 * 1024 * 1024 - 20 * 1024);
     assert!(matches!(send(&mut session, &cfg, &question), SendOutcome::CapWarning { .. }));
     assert_eq!(send(&mut session, &cfg, &question), SendOutcome::Dispatched);
@@ -3977,10 +4005,10 @@ fn native_context_bound_shortens_newest_batch_and_keeps_later_sends_available() 
     );
     assert_eq!(mock.calls(), 2);
     let requests = lock_unpoisoned(&stub.bodies);
-    assert_eq!(requests.len(), 2, "the trimmed follow-up is dispatched");
-    assert!(requests[0].len() <= 8 * 1024 * 1024);
-    assert!(requests[1].len() <= 8 * 1024 * 1024);
-    let follow: serde_json::Value = serde_json::from_slice(&requests[1]).unwrap();
+    assert_eq!(requests.len(), 7, "five setup rounds plus the trimmed follow-up");
+    assert!(requests[5].len() <= 8 * 1024 * 1024);
+    assert!(requests[6].len() <= 8 * 1024 * 1024);
+    let follow: serde_json::Value = serde_json::from_slice(&requests[6]).unwrap();
     let tools: Vec<&str> = follow["messages"]
         .as_array()
         .unwrap()
@@ -4011,7 +4039,7 @@ fn native_context_bound_shortens_newest_batch_and_keeps_later_sends_available() 
         .all(|result| result.bounded_text.len() > 32 * 1024));
     let evs = events(&logger);
     assert_eq!(events_of(&evs, "native_result").len(), 2);
-    assert_eq!(events_of(&evs, "request_start").len(), 2);
+    assert_eq!(events_of(&evs, "request_start").len(), 7);
     assert!(!all_logger_text(&logger).is_empty());
 
     // Later sends trim again instead of hitting a reset block.
@@ -4022,8 +4050,8 @@ fn native_context_bound_shortens_newest_batch_and_keeps_later_sends_available() 
         Outcome::AnswerCompleted { disposition: AnswerDisposition::Final, .. }
     )));
     let requests = lock_unpoisoned(&stub.bodies);
-    assert_eq!(requests.len(), 3);
-    assert!(requests[2].len() <= 8 * 1024 * 1024);
+    assert_eq!(requests.len(), 8);
+    assert!(requests[7].len() <= 8 * 1024 * 1024);
 }
 
 #[test]
@@ -4031,13 +4059,16 @@ fn native_context_bound_replaces_old_tool_results_with_saved_path() {
     let tmp = TempDir::new("native-context-old-result");
     let first_args = shell_json("echo first", None, None);
     let second_args = shell_json("echo second", None, None);
-    let stub = start_stub(vec![
+    let mut script = checkpoint_setup_replies();
+    script.extend([
         tool_reply(&[native_call(0, "call_first", &first_args)], "", (10, 2)),
         tool_reply(&[native_call(0, "call_second", &second_args)], "", (10, 2)),
         reply_one("done"),
         reply_one("turn two done"),
     ]);
+    let stub = start_stub(script);
     let mut cfg = config(&tmp, &stub.base_url, true);
+    cfg.context_window = Some(1000);
     cfg.max_inline_output_bytes = 64 * 1024;
     cfg.max_inline_output_lines = 10000;
     let logger = make_logger(&tmp);
@@ -4052,6 +4083,7 @@ fn native_context_bound_replaces_old_tool_results_with_saved_path() {
         Some(logger.clone()),
         Some(exec),
     );
+    drive_checkpoint_setup(&mut session, &cfg);
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
     let _ = wait_turn_end(&mut session);
     let result_messages: Vec<_> = session
@@ -4088,9 +4120,9 @@ fn native_context_bound_replaces_old_tool_results_with_saved_path() {
         "{outcomes:?}"
     );
     let requests = lock_unpoisoned(&stub.bodies);
-    assert_eq!(requests.len(), 4);
-    assert!(requests[3].len() <= 8 * 1024 * 1024);
-    let body: serde_json::Value = serde_json::from_slice(&requests[3]).unwrap();
+    assert_eq!(requests.len(), 9);
+    assert!(requests[8].len() <= 8 * 1024 * 1024);
+    let body: serde_json::Value = serde_json::from_slice(&requests[8]).unwrap();
     let messages = body["messages"].as_array().unwrap();
     let first_tool = messages
         .iter()
@@ -4136,45 +4168,67 @@ fn native_context_bound_replaces_old_tool_results_with_saved_path() {
     assert!(!after[0][0].bounded_text.contains("output removed"));
     let evs = events(&logger);
     assert_eq!(events_of(&evs, "native_result").len(), 2);
-    assert_eq!(events_of(&evs, "request_start").len(), 4);
+    assert_eq!(events_of(&evs, "request_start").len(), 9);
 }
 
 #[test]
 fn native_context_bound_drops_oldest_complete_exchanges_on_send() {
     let tmp = TempDir::new("native-context-drop");
-    let stub = start_stub(vec![
-        reply_one("answer one"),
-        reply_one("answer two"),
-        reply_one("answer three"),
-    ]);
+    // Assistant answer text is capped at 1 MiB per response; nine ~1 MB
+    // answers push the tenth request over 8 MiB while user messages stay
+    // pinned and the oldest assistant exchange becomes droppable.
+    let chunk = "x".repeat(250_000);
+    let script: Vec<String> = (1..=10)
+        .map(|round| {
+            if round <= 9 {
+                let marker = format!("A{round}-MARKER");
+                let body = format!("{marker}{}", &chunk[marker.len()..]);
+                let parts = [body.as_str(), chunk.as_str(), chunk.as_str(), chunk.as_str()];
+                reply(&parts, (10, 2))
+            } else {
+                reply_one("answer ten")
+            }
+        })
+        .collect();
+    let stub = start_stub(script);
     let cfg = config(&tmp, &stub.base_url, true);
     let mock = Arc::new(MockExecutor::new());
     let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, Some(mock));
-    let q1 = format!("Q1-MARKER{}", "a".repeat(3 * 1024 * 1024));
-    let q2 = format!("Q2-MARKER{}", "b".repeat(3 * 1024 * 1024));
-    let q3 = format!("Q3-MARKER{}", "c".repeat(3 * 1024 * 1024));
-    for question in [&q1, &q2, &q3] {
-        assert!(matches!(send(&mut session, &cfg, question), SendOutcome::CapWarning { .. }));
-        assert_eq!(send(&mut session, &cfg, question), SendOutcome::Dispatched);
+    for round in 1..=10 {
+        let question = format!("Q{round}-MARKER");
+        let outcome = send(&mut session, &cfg, &question);
+        if matches!(outcome, SendOutcome::CapWarning { .. }) {
+            assert_eq!(send(&mut session, &cfg, &question), SendOutcome::Dispatched);
+        } else {
+            assert_eq!(outcome, SendOutcome::Dispatched);
+        }
         let outcomes = wait_turn_end(&mut session);
-        if question == &q3 {
+        if round == 10 {
             assert!(
                 outcomes.iter().any(|outcome| matches!(outcome,
                     Outcome::Notice(text) if text.contains("context trimmed")
-                        && text.contains("dropped 1 oldest complete exchange")
+                        && text.contains("dropped ")
+                        && text.contains("oldest complete exchange")
                 )),
                 "{outcomes:?}"
             );
         }
     }
     let requests = lock_unpoisoned(&stub.bodies);
-    assert_eq!(requests.len(), 3);
-    assert!(requests[2].len() <= 8 * 1024 * 1024);
-    let body = String::from_utf8_lossy(&requests[2]);
-    assert!(!body.contains("Q1-MARKER"), "oldest exchange dropped");
-    assert!(body.contains("Q2-MARKER") && body.contains("Q3-MARKER"));
-    assert_eq!(session.history().len(), 6, "canonical history remains intact");
+    assert_eq!(requests.len(), 10);
+    assert!(requests[9].len() <= 8 * 1024 * 1024);
+    let body = String::from_utf8_lossy(&requests[9]);
+    for round in 1..=10 {
+        assert!(
+            body.contains(&format!("Q{round}-MARKER")),
+            "pinned user message {round} is never dropped"
+        );
+    }
+    assert!(!body.contains("A1-MARKER"), "oldest assistant exchange dropped");
+    assert!(body.contains("A2-MARKER"), "newer assistant exchange remains");
+    assert_eq!(session.history().len(), 20, "canonical history remains intact");
     assert!(session.history()[0].content().starts_with("Q1-MARKER"));
+    assert!(session.history()[1].content().starts_with("A1-MARKER"));
 }
 
 #[test]
@@ -6640,12 +6694,15 @@ fn nt6_part3_trimming_preserves_every_batch_result_entry() {
         .enumerate()
         .map(|(index, id)| native_call(index, id, &shell_json(&format!("echo new{index}"), None, None)))
         .collect();
-    let stub = start_stub(vec![
+    let mut script = checkpoint_setup_replies();
+    script.extend([
         tool_reply(&old_calls, "", (10, 2)),
         tool_reply(&new_calls, "", (10, 2)),
         reply_one("done"),
     ]);
+    let stub = start_stub(script);
     let mut cfg = config(&tmp, &stub.base_url, true);
+    cfg.context_window = Some(1000);
     cfg.max_inline_output_bytes = 1024 * 1024;
     cfg.max_inline_output_lines = 100_000;
     cfg.max_parallel_shell_calls = 10;
@@ -6672,6 +6729,7 @@ fn nt6_part3_trimming_preserves_every_batch_result_entry() {
         None,
         Some(mock.clone()),
     );
+    drive_checkpoint_setup(&mut session, &cfg);
     let question = format!("Q{}", "q".repeat(5_400_000));
     assert!(matches!(send(&mut session, &cfg, &question), SendOutcome::CapWarning { .. }));
     assert_eq!(send(&mut session, &cfg, &question), SendOutcome::Dispatched);
@@ -6685,11 +6743,11 @@ fn nt6_part3_trimming_preserves_every_batch_result_entry() {
     );
     assert_eq!(mock.calls(), 6, "all batch commands ran");
     let bodies = lock_unpoisoned(&stub.bodies);
-    assert_eq!(bodies.len(), 3, "two batch replies and one final answer");
+    assert_eq!(bodies.len(), 8, "five setup rounds, two batch replies and one final answer");
     for body in bodies.iter() {
         assert!(body.len() <= 8 * 1024 * 1024, "request exceeded bound: {}", body.len());
     }
-    let trimmed: serde_json::Value = serde_json::from_slice(&bodies[2]).unwrap();
+    let trimmed: serde_json::Value = serde_json::from_slice(&bodies[7]).unwrap();
     let messages = trimmed["messages"].as_array().unwrap();
     let mut assistant_calls: Vec<(Vec<String>, bool)> = Vec::new();
     let mut tool_results: std::collections::HashMap<String, Vec<String>> =

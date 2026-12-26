@@ -309,6 +309,7 @@ fn schema_key(s: &str) -> bool {
             | "last_line_partial" | "omitted_start_line" | "omitted_end_line"
             | "omitted_bytes" | "omitted_lines" | "total_bytes" | "total_lines"
             | "segment" | "first_round" | "last_round" | "bytes" | "error" | "text"
+            | "removed_bytes" | "segments_collapsed" | "bytes_shortened"
     )
 }
 
