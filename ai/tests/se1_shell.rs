@@ -5626,7 +5626,7 @@ fn parallel_batch_executes_concurrently_and_preserves_invocation_order() {
     use std::sync::Condvar;
     struct OrderState {
         arrived: usize,
-        completed: Vec<String>,
+        released: Vec<String>,
     }
     let tmp = TempDir::new("nt6-order");
     let commands: Vec<String> = vec![
@@ -5637,7 +5637,7 @@ fn parallel_batch_executes_concurrently_and_preserves_invocation_order() {
     let stub = start_stub(vec![batch_reply(&commands), reply_one("final")]);
     let cfg = config(&tmp, &stub.base_url, true);
     let logger = make_logger(&tmp);
-    let order = Arc::new((Mutex::new(OrderState { arrived: 0, completed: Vec::new() }), Condvar::new()));
+    let order = Arc::new((Mutex::new(OrderState { arrived: 0, released: Vec::new() }), Condvar::new()));
     let closure_order = order.clone();
     let executor = ProbeExecutor::new(move |req, _control| {
         let (lock, cv) = &*closure_order;
@@ -5653,33 +5653,16 @@ fn parallel_batch_executes_concurrently_and_preserves_invocation_order() {
             let (guard, _) = cv.wait_timeout(state, left).unwrap();
             state = guard;
         }
-        if req.command == "echo two" || req.command == "echo one" {
-            let wait_for = if req.command == "echo two" {
-                "echo three"
-            } else {
-                "echo two"
-            };
-            while !state.completed.iter().any(|done| done == wait_for) {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return text_result(req.execution_id, ExecOutcome::Uncertain("completion order stalled".into()), "");
-                }
-                let (guard, _) = cv.wait_timeout(state, left).unwrap();
-                state = guard;
+        while !state.released.iter().any(|command| command == &req.command) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return text_result(req.execution_id, ExecOutcome::Uncertain("completion order stalled".into()), "");
             }
+            let (guard, _) = cv.wait_timeout(state, left).unwrap();
+            state = guard;
         }
-        let command = req.command.clone();
-        state.completed.push(command.clone());
-        cv.notify_all();
         drop(state);
-        let delay = match command.as_str() {
-            "echo three" => 10,
-            "echo two" => 50,
-            "echo one" => 100,
-            _ => 10,
-        };
-        std::thread::sleep(Duration::from_millis(delay));
-        text_result(req.execution_id, ExecOutcome::Exited(0), &format!("done:{command}"))
+        text_result(req.execution_id, ExecOutcome::Exited(0), &format!("done:{}", req.command))
     });
     let mut session = shell_session(
         &cfg,
@@ -5688,7 +5671,31 @@ fn parallel_batch_executes_concurrently_and_preserves_invocation_order() {
         Some(executor.clone()),
     );
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
-    let outcomes = wait_turn_end(&mut session);
+    let release = |command: &str| {
+        let (lock, cv) = &*order;
+        lock_unpoisoned(lock).released.push(command.to_string());
+        cv.notify_all();
+    };
+    // Release call_2, call_1, call_0 in turn, each only after Session has
+    // observed the previous call's completion.
+    release("echo three");
+    let mut next_release = ["echo two", "echo one"].into_iter();
+    let mut completions = 0usize;
+    let outcomes = drive_until(&mut session, |outcomes| {
+        let observed = outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, Outcome::ExecutionCompleted { .. }))
+            .count();
+        while completions < observed {
+            completions += 1;
+            if let Some(command) = next_release.next() {
+                release(command);
+            }
+        }
+        outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, Outcome::TurnEnded))
+    });
     assert!(outcomes.iter().any(|outcome| matches!(
         outcome,
         Outcome::AnswerCompleted { disposition: AnswerDisposition::Final, .. }
