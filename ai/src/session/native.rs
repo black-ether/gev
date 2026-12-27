@@ -864,9 +864,13 @@ impl Session {
                 }
             } else if self.segments.collapse_triggered(window) {
                 let closed = self.segments.closed_segments().to_vec();
+                let protect = usize::try_from(policy.collapse_protect_recent_segments)
+                    .unwrap_or(usize::MAX);
+                let eligible_len = closed.len().saturating_sub(protect);
+                let eligible = &closed[..eligible_len];
                 let mut removed_from_anchor = 0usize;
                 if !self.segments.collapse_target_met(window, 0) {
-                    for segment in closed {
+                    for segment in eligible {
                         if collapsed.contains(&segment.segment_number) {
                             continue;
                         }

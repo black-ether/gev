@@ -4953,6 +4953,8 @@ fn intelligent_tool_result_trim_parse_is_strict_and_defaults_are_on_8192() {
         assert!(err.contains("intelligent_tool_result_trim"), "{invalid}: {err}");
     }
     let cfg = AiConfig::default();
+    assert_eq!(cfg.collapse_protect_recent_segments, DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS);
+    assert_eq!(cfg.collapse_protect_recent_segments, 1);
     assert_eq!(cfg.intelligent_tool_result_trim, IntelligentToolResultTrim::On);
     assert_eq!(cfg.intelligent_tool_result_trim_threshold_bytes, 8192);
     assert!(cfg.intelligent_tool_result_trim_bypass_extensions.is_empty());

@@ -4048,6 +4048,58 @@ mod tests {
     }
 
     #[test]
+    fn collapse_protect_recent_segments_resolves_on_daemon_dispatch_path() {
+        let root = gev_ai::temp::TestDir::new("gev-daemon-collapse-tail");
+        std::fs::create_dir_all(root.join("profiles")).unwrap();
+        std::fs::write(
+            root.join("ai.toml"),
+            "[[providers]]\nname = \"Fixture\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"model-a\"\nauth = \"none\"\n",
+        )
+        .unwrap();
+        let mut request = request_from_turn(
+            &Turn::bare("q"),
+            &Selection::NONE,
+            "",
+            LogSetting::Off,
+            None,
+            false,
+        );
+        request.selection.profile = Some("work".to_string());
+        let profile = root.join("profiles").join("work.toml");
+        std::fs::write(&profile, "provider = \"Fixture\"\n").unwrap();
+        let cfg = resolve(&root, &request).expect("omitted tail protection resolves");
+        assert_eq!(cfg.collapse_protect_recent_segments, 1);
+
+        for value in [0u64, 3] {
+            std::fs::write(
+                &profile,
+                format!(
+                    "provider = \"Fixture\"\ncollapse_protect_recent_segments = {value}\n"
+                ),
+            )
+            .unwrap();
+            let cfg = resolve(&root, &request).expect("tail protection resolves");
+            assert_eq!(cfg.collapse_protect_recent_segments, value);
+        }
+
+        for invalid in ["-1", "\"2\""] {
+            std::fs::write(
+                &profile,
+                format!(
+                    "provider = \"Fixture\"\ncollapse_protect_recent_segments = {invalid}\n"
+                ),
+            )
+            .unwrap();
+            let error = resolve(&root, &request).expect_err("invalid tail protection rejects");
+            assert!(
+                error.contains("collapse_protect_recent_segments"),
+                "{error}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn context_window_resolves_on_daemon_dispatch_path() {
         let root = gev_ai::temp::TestDir::new("gev-daemon-context-window");
         std::fs::create_dir_all(root.join("profiles")).unwrap();

@@ -255,6 +255,13 @@ fn show_profile(
                 .unwrap_or_else(|| "40 (profile default)".to_string())
         );
         println!(
+            "  collapse_protect_recent_segments: {}",
+            loaded
+                .collapse_protect_recent_segments
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "1 (profile default)".to_string())
+        );
+        println!(
             "  context_management: {}",
             loaded
                 .context_management
@@ -457,6 +464,7 @@ fn capture_effective(
         checkpoint_interval_rounds: Some(cfg.checkpoint_interval_rounds),
         collapse_trigger_percent: Some(cfg.collapse_trigger_percent),
         collapse_target_percent: Some(cfg.collapse_target_percent),
+        collapse_protect_recent_segments: Some(cfg.collapse_protect_recent_segments),
         context_management: Some(cfg.context_management),
         intelligent_tool_result_trim: Some(cfg.intelligent_tool_result_trim),
         intelligent_tool_result_trim_threshold_bytes: Some(
@@ -543,6 +551,7 @@ fn capture_from_profile(
         checkpoint_interval_rounds: Some(cfg.checkpoint_interval_rounds),
         collapse_trigger_percent: Some(cfg.collapse_trigger_percent),
         collapse_target_percent: Some(cfg.collapse_target_percent),
+        collapse_protect_recent_segments: Some(cfg.collapse_protect_recent_segments),
         context_management: Some(cfg.context_management),
         intelligent_tool_result_trim: Some(cfg.intelligent_tool_result_trim),
         intelligent_tool_result_trim_threshold_bytes: Some(
@@ -923,6 +932,36 @@ mod tests {
         let text = std::fs::read_to_string(home.paths().2.join("eff.toml")).unwrap();
         assert!(
             text.contains("context_management = \"checkpoint\""),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&home.root).ok();
+    }
+
+    #[test]
+    fn capture_and_show_carry_collapse_tail_protection() {
+        let home = Home::new("collapse-tail-protection");
+        std::fs::write(
+            home.paths().2.join("tail.toml"),
+            "provider = \"Alpha\"\ncollapse_protect_recent_segments = 2\n",
+        )
+        .unwrap();
+        assert_eq!(home.run(&["show", "tail"]).0, 0);
+        assert_eq!(home.run(&["create", "snap", "--from", "tail"]).0, 0);
+        let loaded = profile::load_profile(&home.paths().2, "snap").unwrap();
+        assert_eq!(loaded.collapse_protect_recent_segments, Some(2));
+        let text = std::fs::read_to_string(home.paths().2.join("snap.toml")).unwrap();
+        assert!(text.contains("collapse_protect_recent_segments = 2"), "{text}");
+
+        assert_eq!(home.run(&["create", "eff", "--from-effective"]).0, 0);
+        let loaded = profile::load_profile(&home.paths().2, "eff").unwrap();
+        assert_eq!(loaded.collapse_protect_recent_segments, Some(1));
+        let text = std::fs::read_to_string(home.paths().2.join("eff.toml")).unwrap();
+        assert!(text.contains("collapse_protect_recent_segments = 1"), "{text}");
+
+        assert_eq!(home.run(&["create", "templ"]).0, 0);
+        let text = std::fs::read_to_string(home.paths().2.join("templ.toml")).unwrap();
+        assert!(
+            text.contains("# collapse_protect_recent_segments = 1"),
             "{text}"
         );
         std::fs::remove_dir_all(&home.root).ok();

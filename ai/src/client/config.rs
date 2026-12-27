@@ -429,6 +429,8 @@ pub const DEFAULT_COLLAPSE_TRIGGER_PERCENT: u64 =
     crate::session::segments::COLLAPSE_TRIGGER_PERCENT;
 pub const DEFAULT_COLLAPSE_TARGET_PERCENT: u64 =
     crate::session::segments::COLLAPSE_TARGET_PERCENT;
+pub const DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS: u64 =
+    crate::session::segments::COLLAPSE_PROTECT_RECENT_SEGMENTS;
 
 /// Retention policy for segment files, parsed from the global
 /// `segment_retention` setting in `ai.toml`.
@@ -572,6 +574,10 @@ pub struct AiConfig {
     /// Collapse target percent of the declared window (resolved profile
     /// setting, 1..=99, always less than `collapse_trigger_percent`).
     pub collapse_target_percent: u64,
+    /// Number of newest closed segments proactively excluded from collapse
+    /// (resolved profile setting, non-negative, default 1). Reactive
+    /// recovery ignores this protection.
+    pub collapse_protect_recent_segments: u64,
     /// Context-management mode (resolved profile setting; `checkpoint`
     /// default, or `off` to stop the feature for the turn).
     pub context_management: ContextManagement,
@@ -632,6 +638,7 @@ impl Default for AiConfig {
             checkpoint_interval_rounds: DEFAULT_CHECKPOINT_INTERVAL_ROUNDS,
             collapse_trigger_percent: DEFAULT_COLLAPSE_TRIGGER_PERCENT,
             collapse_target_percent: DEFAULT_COLLAPSE_TARGET_PERCENT,
+            collapse_protect_recent_segments: DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS,
             context_management: DEFAULT_CONTEXT_MANAGEMENT,
             intelligent_tool_result_trim: DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
             intelligent_tool_result_trim_threshold_bytes:
@@ -1506,6 +1513,7 @@ pub fn config_for(
         checkpoint_interval_rounds: DEFAULT_CHECKPOINT_INTERVAL_ROUNDS,
         collapse_trigger_percent: DEFAULT_COLLAPSE_TRIGGER_PERCENT,
         collapse_target_percent: DEFAULT_COLLAPSE_TARGET_PERCENT,
+        collapse_protect_recent_segments: DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS,
         context_management: DEFAULT_CONTEXT_MANAGEMENT,
         intelligent_tool_result_trim: DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
         intelligent_tool_result_trim_threshold_bytes:

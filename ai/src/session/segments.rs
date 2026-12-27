@@ -35,6 +35,10 @@ pub const COLLAPSE_TRIGGER_PERCENT: u64 = 50;
 /// size lands at or below this percentage of the declared window.
 pub const COLLAPSE_TARGET_PERCENT: u64 = 40;
 
+/// Proactive collapse leaves this many newest closed segments protected by
+/// default (reactive recovery ignores tail protection).
+pub const COLLAPSE_PROTECT_RECENT_SEGMENTS: u64 = 1;
+
 /// The resolved context-management settings for one turn. The constants
 /// above define only the defaults; behavior reads these resolved values.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +48,7 @@ pub(crate) struct SegmentPolicy {
     pub interval_rounds: u64,
     pub collapse_trigger_percent: u64,
     pub collapse_target_percent: u64,
+    pub collapse_protect_recent_segments: u64,
     pub tool_result_trim: IntelligentToolResultTrim,
     pub tool_result_trim_threshold_bytes: usize,
     pub tool_result_trim_bypass_extensions: Vec<String>,
@@ -58,6 +63,7 @@ impl Default for SegmentPolicy {
             interval_rounds: SEGMENT_ROUNDS,
             collapse_trigger_percent: COLLAPSE_TRIGGER_PERCENT,
             collapse_target_percent: COLLAPSE_TARGET_PERCENT,
+            collapse_protect_recent_segments: COLLAPSE_PROTECT_RECENT_SEGMENTS,
             tool_result_trim: IntelligentToolResultTrim::On,
             tool_result_trim_threshold_bytes:
                 crate::client::DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES,
@@ -75,6 +81,7 @@ impl SegmentPolicy {
             interval_rounds: cfg.checkpoint_interval_rounds.max(1),
             collapse_trigger_percent: cfg.collapse_trigger_percent,
             collapse_target_percent: cfg.collapse_target_percent,
+            collapse_protect_recent_segments: cfg.collapse_protect_recent_segments,
             tool_result_trim: cfg.intelligent_tool_result_trim,
             tool_result_trim_threshold_bytes: cfg.intelligent_tool_result_trim_threshold_bytes,
             tool_result_trim_bypass_extensions: cfg

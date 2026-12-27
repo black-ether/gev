@@ -57,8 +57,9 @@ use crate::aistate::AiSlice;
 use crate::client::{
     config_for, AiConfig, AiProviders, Capabilities, ContextManagement, ContextPolicy,
     IntelligentToolResultTrim, DEFAULT_CHECKPOINT_ACTIVATION_PERCENT,
-    DEFAULT_CHECKPOINT_INTERVAL_ROUNDS, DEFAULT_COLLAPSE_TARGET_PERCENT,
-    DEFAULT_COLLAPSE_TRIGGER_PERCENT, DEFAULT_CONTEXT_MANAGEMENT,
+    DEFAULT_CHECKPOINT_INTERVAL_ROUNDS, DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS,
+    DEFAULT_COLLAPSE_TARGET_PERCENT, DEFAULT_COLLAPSE_TRIGGER_PERCENT,
+    DEFAULT_CONTEXT_MANAGEMENT,
     DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
     DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES, DEFAULT_MAX_INLINE_OUTPUT_BYTES,
     DEFAULT_MAX_INLINE_OUTPUT_LINES, DEFAULT_MAX_PARALLEL_SHELL_CALLS,
@@ -134,6 +135,9 @@ pub struct Profile {
     /// Collapse target percent; omitted means 40. Accepted range is
     /// 1..=99 and must be less than `collapse_trigger_percent`.
     pub collapse_target_percent: Option<u64>,
+    /// Newest closed segments proactively skipped by collapse; omitted
+    /// means 1. Non-negative integer; reactive recovery ignores it.
+    pub collapse_protect_recent_segments: Option<u64>,
     /// Context-management mode (`"checkpoint"` default, or `"off"`).
     pub context_management: Option<ContextManagement>,
     /// Model-directed tool-result trimming (`"on"` default, or `"off"`).
@@ -416,7 +420,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     let table = value
         .as_table()
         .ok_or_else(|| malformed("the file does not hold a TOML table".to_string()))?;
-    const KEYS: [&str; 17] = [
+    const KEYS: [&str; 18] = [
         "provider",
         "model",
         "system_prompt_extra",
@@ -428,6 +432,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         "checkpoint_interval_rounds",
         "collapse_trigger_percent",
         "collapse_target_percent",
+        "collapse_protect_recent_segments",
         "context_management",
         "intelligent_tool_result_trim",
         "intelligent_tool_result_trim_threshold_bytes",
@@ -438,7 +443,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     for key in table.keys() {
         if !KEYS.contains(&key.as_str()) {
             return Err(malformed(format!(
-                "unknown key '{key}' — a profile may only set provider, model, system_prompt_extra, context_policy, max_inline_output_bytes, max_inline_output_lines, max_parallel_shell_calls, checkpoint_activation_percent, checkpoint_interval_rounds, collapse_trigger_percent, collapse_target_percent, context_management, intelligent_tool_result_trim, intelligent_tool_result_trim_threshold_bytes, intelligent_tool_result_trim_bypass_extensions, intelligent_tool_result_trim_bypass_paths and [capabilities] (credentials and endpoints belong to provider definitions, never to a profile)"
+                "unknown key '{key}' — a profile may only set provider, model, system_prompt_extra, context_policy, max_inline_output_bytes, max_inline_output_lines, max_parallel_shell_calls, checkpoint_activation_percent, checkpoint_interval_rounds, collapse_trigger_percent, collapse_target_percent, collapse_protect_recent_segments, context_management, intelligent_tool_result_trim, intelligent_tool_result_trim_threshold_bytes, intelligent_tool_result_trim_bypass_extensions, intelligent_tool_result_trim_bypass_paths and [capabilities] (credentials and endpoints belong to provider definitions, never to a profile)"
             )));
         }
     }
@@ -573,6 +578,22 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     let checkpoint_interval_rounds = positive_rounds("checkpoint_interval_rounds")?;
     let collapse_trigger_percent = percent_field("collapse_trigger_percent")?;
     let collapse_target_percent = percent_field("collapse_target_percent")?;
+    let collapse_protect_recent_segments = match table.get("collapse_protect_recent_segments") {
+        None => None,
+        Some(value) => {
+            let number = value.as_integer().ok_or_else(|| {
+                malformed(
+                    "'collapse_protect_recent_segments' must be a non-negative integer".to_string(),
+                )
+            })?;
+            if number < 0 {
+                return Err(malformed(format!(
+                    "'collapse_protect_recent_segments' must be a non-negative integer (got {number})"
+                )));
+            }
+            Some(number as u64)
+        }
+    };
     let context_management = match table.get("context_management") {
         None => None,
         Some(value) => {
@@ -728,6 +749,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         checkpoint_interval_rounds,
         collapse_trigger_percent,
         collapse_target_percent,
+        collapse_protect_recent_segments,
         context_management,
         intelligent_tool_result_trim,
         intelligent_tool_result_trim_threshold_bytes,
@@ -962,6 +984,14 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
                 .unwrap_or(DEFAULT_COLLAPSE_TARGET_PERCENT)
         ));
     }
+    if explicit || profile.collapse_protect_recent_segments.is_some() {
+        text.push_str(&format!(
+            "collapse_protect_recent_segments = {}\n",
+            profile
+                .collapse_protect_recent_segments
+                .unwrap_or(DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS)
+        ));
+    }
     if explicit || profile.context_management.is_some() {
         text.push_str(&format!(
             "context_management = {}\n",
@@ -1051,6 +1081,7 @@ pub fn profile_template(name: &str) -> String {
          # checkpoint_interval_rounds = 5\n\
          # collapse_trigger_percent = 50\n\
          # collapse_target_percent = 40\n\
+         # collapse_protect_recent_segments = 1\n\
          # context_management = \"checkpoint\"\n\
          # intelligent_tool_result_trim = \"on\"\n\
          # intelligent_tool_result_trim_threshold_bytes = 8192\n\
@@ -1162,6 +1193,9 @@ pub struct ProfileChanges {
     pub checkpoint_interval_rounds: Option<Option<u64>>,
     pub collapse_trigger_percent: Option<Option<u64>>,
     pub collapse_target_percent: Option<Option<u64>>,
+    /// `Some(Some(n))` sets the tail protection count; `Some(None)` clears
+    /// it back to the intrinsic default of 1.
+    pub collapse_protect_recent_segments: Option<Option<u64>>,
     /// `Some(Some(mode))` sets the context-management mode; `Some(None)`
     /// clears it back to the intrinsic `"checkpoint"` default.
     pub context_management: Option<Option<ContextManagement>>,
@@ -1292,6 +1326,10 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
         ("checkpoint_interval_rounds", &changes.checkpoint_interval_rounds),
         ("collapse_trigger_percent", &changes.collapse_trigger_percent),
         ("collapse_target_percent", &changes.collapse_target_percent),
+        (
+            "collapse_protect_recent_segments",
+            &changes.collapse_protect_recent_segments,
+        ),
     ] {
         if let Some(value) = change {
             set_scalar_span(&mut out, key, value.as_ref().map(|n| n.to_string()));
@@ -2584,6 +2622,9 @@ fn apply_profile_limits(cfg: &mut AiConfig, profile: &Profile) {
     cfg.collapse_target_percent = profile
         .collapse_target_percent
         .unwrap_or(DEFAULT_COLLAPSE_TARGET_PERCENT);
+    cfg.collapse_protect_recent_segments = profile
+        .collapse_protect_recent_segments
+        .unwrap_or(DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS);
     cfg.context_management = profile
         .context_management
         .unwrap_or(DEFAULT_CONTEXT_MANAGEMENT);
@@ -4142,6 +4183,80 @@ mod nt1_step4_profile_tests {
             let err = parse_profile("x", text).unwrap_err().to_string();
             assert!(err.contains(target), "{text}: {err}");
             assert!(err.contains(trigger), "{text}: {err}");
+        }
+    }
+
+    #[test]
+    fn collapse_protect_recent_segments_profile_setting_validates_resolves_renders_and_edits() {
+        let slice = AiSlice::default();
+        let providers = providers();
+        let builtin =
+            resolve_profile_config(&providers, &slice, &Profile::builtin_default()).unwrap();
+        assert_eq!(builtin.collapse_protect_recent_segments, 1);
+        let omitted = parse_profile("r", "provider = \"Alpha\"\n").unwrap();
+        assert_eq!(omitted.collapse_protect_recent_segments, None);
+        let resolved = resolve_profile_config(&providers, &slice, &omitted).unwrap();
+        assert_eq!(resolved.collapse_protect_recent_segments, 1);
+
+        for value in [0u64, 3, 99] {
+            let text = format!(
+                "provider = \"Alpha\"\ncollapse_protect_recent_segments = {value}\n"
+            );
+            let profile = parse_profile("r", &text).unwrap();
+            assert_eq!(profile.collapse_protect_recent_segments, Some(value));
+            let cfg = resolve_profile_config(&providers, &slice, &profile).unwrap();
+            assert_eq!(cfg.collapse_protect_recent_segments, value);
+            let rendered = render_profile(&profile, None);
+            assert!(
+                rendered.contains(&format!("collapse_protect_recent_segments = {value}")),
+                "{rendered}"
+            );
+            assert_eq!(parse_profile("r", &rendered).unwrap(), profile);
+            let mut manual = AiConfig::default();
+            profile.apply_limits(&mut manual);
+            assert_eq!(manual.collapse_protect_recent_segments, value);
+        }
+        let capture = render_capture(&Profile::builtin_default(), None);
+        assert!(
+            capture.contains("collapse_protect_recent_segments = 1"),
+            "{capture}"
+        );
+        let template = profile_template("r");
+        assert!(
+            template.contains("# collapse_protect_recent_segments = 1"),
+            "{template}"
+        );
+        assert!(parse_profile("r", &template).is_ok());
+
+        let edited = edit_profile_text(
+            "provider = \"Alpha\" # keep\n",
+            &ProfileChanges {
+                collapse_protect_recent_segments: Some(Some(5)),
+                ..ProfileChanges::default()
+            },
+        );
+        assert!(edited.contains("# keep"), "{edited}");
+        let parsed = parse_profile("r", &edited).unwrap();
+        assert_eq!(parsed.collapse_protect_recent_segments, Some(5));
+        let cleared = edit_profile_text(
+            &edited,
+            &ProfileChanges {
+                collapse_protect_recent_segments: Some(None),
+                ..ProfileChanges::default()
+            },
+        );
+        let parsed = parse_profile("r", &cleared).unwrap();
+        assert_eq!(parsed.collapse_protect_recent_segments, None);
+
+        for invalid in ["-1", "\"1\"", "1.5", "true"] {
+            let err = parse_profile(
+                "x",
+                &format!("collapse_protect_recent_segments = {invalid}\n"),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("collapse_protect_recent_segments"), "{invalid}: {err}");
+            assert!(err.contains("non-negative integer"), "{invalid}: {err}");
         }
     }
 

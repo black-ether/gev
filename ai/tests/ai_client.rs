@@ -161,6 +161,7 @@ fn cfg(base_url: &str) -> AiConfig {
         checkpoint_interval_rounds: gev_ai::client::DEFAULT_CHECKPOINT_INTERVAL_ROUNDS,
         collapse_trigger_percent: gev_ai::client::DEFAULT_COLLAPSE_TRIGGER_PERCENT,
         collapse_target_percent: gev_ai::client::DEFAULT_COLLAPSE_TARGET_PERCENT,
+        collapse_protect_recent_segments: gev_ai::client::DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS,
         context_management: gev_ai::client::DEFAULT_CONTEXT_MANAGEMENT,
         intelligent_tool_result_trim: gev_ai::client::DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
         intelligent_tool_result_trim_threshold_bytes:

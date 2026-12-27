@@ -1159,6 +1159,8 @@ fn proactive_collapse_lands_at_target_oldest_first_and_is_monotonic() {
     let stub = start_stub(script);
     let mut cfg = config(&tmp, &stub.base_url);
     cfg.context_window = Some(1000);
+    // This fixture pins oldest-first target landing across both closed segments; tail protection has its own tests.
+    cfg.collapse_protect_recent_segments = 0;
     let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
     let mut session = Session::new();
     session.set_config(cfg.clone());
@@ -1284,6 +1286,407 @@ fn proactive_collapse_lands_at_target_oldest_first_and_is_monotonic() {
     assert!(first_file.contains("Finished segment one. Next."));
 }
 
+fn tail_protection_two_segment_script() -> Vec<String> {
+    let mut script = Vec::new();
+    for round in 1..=12 {
+        let reply = match round {
+            5 => format!(
+                "tail-seg-one-UNIQUE {} boundary one\ncheckpoint\nFirst tail segment. Next.",
+                "a".repeat(1200)
+            ),
+            10 => format!(
+                "tail-seg-two-UNIQUE {} boundary two\ncheckpoint\nSecond tail segment. Next.",
+                "b".repeat(1200)
+            ),
+            _ => format!("tail answer {round} {}", "d".repeat(200)),
+        };
+        let usage = match round {
+            4 => 70,
+            11 => 800,
+            _ => 10,
+        };
+        script.push(reply_one_usage(&reply, usage));
+    }
+    script
+}
+
+#[test]
+fn proactive_collapse_protects_newest_closed_segment_by_default() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("collapse-tail-default");
+    let stub = start_stub(tail_protection_two_segment_script());
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+
+    let mut round12 = Vec::new();
+    for round in 1..=12 {
+        assert_eq!(
+            send(&mut session, &cfg, &format!("tail question {round}")),
+            SendOutcome::Dispatched
+        );
+        let outcomes = wait_turn_end(&mut session);
+        if round == 12 {
+            round12 = outcomes;
+        }
+    }
+    let collapses = collapses_of(&round12);
+    assert_eq!(
+        collapses
+            .iter()
+            .map(|(first, last, _)| (*first, *last))
+            .collect::<Vec<_>>(),
+        vec![(1, 5)],
+        "only the oldest closed segment is eligible; newest stays protected"
+    );
+    let summary = summary_of(&round12).expect("turn summary");
+    assert_eq!(summary.trim_segments, 1);
+    let collapsed_events: Vec<serde_json::Value> = events(&logger)
+        .into_iter()
+        .filter(|row| row["kind"] == "collapsed")
+        .collect();
+    assert_eq!(collapsed_events.len(), 1, "{collapsed_events:?}");
+    assert_eq!(collapsed_events[0]["segment"], 1);
+    let removed = collapsed_events[0]["removed_bytes"].as_u64().unwrap() as u128;
+
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 12);
+    let request12 = outbound_text(&bodies[11]);
+    let first_file_text = std::fs::read_to_string(&collapses[0].2).unwrap();
+    let header = first_file_text.lines().next().unwrap();
+    assert!(request12.contains(header));
+    assert!(!request12.contains("tail-seg-one-UNIQUE"));
+    assert!(
+        request12.contains("tail-seg-two-UNIQUE"),
+        "newest closed segment remains in full"
+    );
+    assert!(!request12.contains("[rounds 6–10 · saved at"));
+    let anchor_bytes = bodies[10].len() as u128;
+    assert!(
+        800u128 * anchor_bytes.saturating_sub(removed) * 100
+            > 1000u128 * 40 * anchor_bytes,
+        "collapsing the oldest alone leaves the target unmet: removed={removed}, anchor={anchor_bytes}"
+    );
+    assert!(notices_of(&round12)
+        .iter()
+        .all(|notice| !notice.contains("could not be written")));
+}
+
+#[test]
+fn proactive_collapse_releases_protected_segment_once_newer_closes() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("collapse-tail-release");
+    let mut script = Vec::new();
+    for round in 1..=21 {
+        let reply = match round {
+            5 => format!(
+                "three-seg-one-UNIQUE {} boundary one\ncheckpoint\nFirst of three. Next.",
+                "a".repeat(1000)
+            ),
+            10 => format!(
+                "three-seg-two-UNIQUE {} boundary two\ncheckpoint\nSecond of three. Next.",
+                "b".repeat(1000)
+            ),
+            15 => format!(
+                "three-seg-three-UNIQUE {} boundary three\ncheckpoint\nThird of three. Next.",
+                "c".repeat(1000)
+            ),
+            20 => format!(
+                "three-seg-four-UNIQUE {} boundary four\ncheckpoint\nFourth of three. Next.",
+                "d".repeat(1000)
+            ),
+            _ => format!("three answer {round} {}", "e".repeat(200)),
+        };
+        let usage = match round {
+            4 => 70,
+            15..=20 => 800,
+            _ => 10,
+        };
+        script.push(reply_one_usage(&reply, usage));
+    }
+    let stub = start_stub(script);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+
+    let mut round16 = Vec::new();
+    let mut round21 = Vec::new();
+    for round in 1..=21 {
+        assert_eq!(
+            send(&mut session, &cfg, &format!("three question {round}")),
+            SendOutcome::Dispatched
+        );
+        let outcomes = wait_turn_end(&mut session);
+        match round {
+            16 => round16 = outcomes,
+            17..=20 => assert!(
+                collapses_of(&outcomes).is_empty(),
+                "no newly eligible segment before another closes: {round} {outcomes:?}"
+            ),
+            21 => round21 = outcomes,
+            _ => {}
+        }
+    }
+    let collapses16 = collapses_of(&round16);
+    assert_eq!(
+        collapses16
+            .iter()
+            .map(|(first, last, _)| (*first, *last))
+            .collect::<Vec<_>>(),
+        vec![(1, 5), (6, 10)],
+        "oldest two collapse; newest is exempt"
+    );
+    let collapses21 = collapses_of(&round21);
+    assert_eq!(
+        collapses21
+            .iter()
+            .map(|(first, last, _)| (*first, *last))
+            .collect::<Vec<_>>(),
+        vec![(11, 15)],
+        "previously protected segment becomes eligible once a newer segment closes"
+    );
+
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 21);
+    let request16 = outbound_text(&bodies[15]);
+    assert!(!request16.contains("three-seg-one-UNIQUE"));
+    assert!(!request16.contains("three-seg-two-UNIQUE"));
+    assert!(request16.contains("three-seg-three-UNIQUE"));
+    let second_header = std::fs::read_to_string(&collapses16[1].2)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(request16.contains(&second_header));
+
+    let request21 = outbound_text(&bodies[20]);
+    assert!(!request21.contains("three-seg-three-UNIQUE"));
+    assert!(request21.contains("three-seg-four-UNIQUE"));
+    let third_header = std::fs::read_to_string(&collapses21[0].2)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(request21.contains(&third_header));
+}
+
+#[test]
+fn proactive_collapse_with_zero_protection_collapses_newest_segment() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("collapse-tail-zero");
+    let stub = start_stub(tail_protection_two_segment_script());
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
+    cfg.collapse_protect_recent_segments = 0;
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+
+    let mut round12 = Vec::new();
+    for round in 1..=12 {
+        assert_eq!(
+            send(&mut session, &cfg, &format!("zero tail question {round}")),
+            SendOutcome::Dispatched
+        );
+        let outcomes = wait_turn_end(&mut session);
+        if round == 12 {
+            round12 = outcomes;
+        }
+    }
+    let collapses = collapses_of(&round12);
+    assert_eq!(
+        collapses
+            .iter()
+            .map(|(first, last, _)| (*first, *last))
+            .collect::<Vec<_>>(),
+        vec![(1, 5), (6, 10)],
+        "protection off restores proactive collapse through the newest segment"
+    );
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 12);
+    let request12 = outbound_text(&bodies[11]);
+    assert!(!request12.contains("tail-seg-one-UNIQUE"));
+    assert!(!request12.contains("tail-seg-two-UNIQUE"));
+    for collapse in &collapses {
+        let header = std::fs::read_to_string(&collapse.2)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(request12.contains(&header));
+    }
+}
+
+#[test]
+fn proactive_collapse_with_two_protection_skips_when_two_closed() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("collapse-tail-two");
+    let stub = start_stub(tail_protection_two_segment_script());
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
+    cfg.collapse_protect_recent_segments = 2;
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+
+    for round in 1..=12 {
+        assert_eq!(
+            send(&mut session, &cfg, &format!("two tail question {round}")),
+            SendOutcome::Dispatched
+        );
+        let outcomes = wait_turn_end(&mut session);
+        assert!(
+            collapses_of(&outcomes).is_empty(),
+            "both closed segments protected at round {round}: {outcomes:?}"
+        );
+    }
+    let collapsed_events: Vec<_> = events(&logger)
+        .into_iter()
+        .filter(|row| row["kind"] == "collapsed")
+        .collect();
+    assert!(collapsed_events.is_empty(), "{collapsed_events:?}");
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 12);
+    let request12 = outbound_text(&bodies[11]);
+    assert!(request12.contains("tail-seg-one-UNIQUE"));
+    assert!(request12.contains("tail-seg-two-UNIQUE"));
+    assert!(!request12.contains("[rounds "));
+}
+
+#[test]
+fn protected_fileless_segment_warns_only_once_eligible() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("collapse-tail-fileless");
+    let mut script = Vec::new();
+    for round in 1..=17 {
+        let reply = match round {
+            5 => format!(
+                "fileless-protected-UNIQUE {} boundary one\ncheckpoint\nFirst fileless protected. Next.",
+                "e".repeat(800)
+            ),
+            10 => format!(
+                "fileless-second-UNIQUE {} boundary two\ncheckpoint\nSecond fileless protected. Next.",
+                "f".repeat(800)
+            ),
+            15 => format!(
+                "fileless-third-UNIQUE {} boundary three\ncheckpoint\nThird fileless protected. Next.",
+                "g".repeat(800)
+            ),
+            _ => format!("fileless tail answer {round} {}", "h".repeat(200)),
+        };
+        let usage = match round {
+            4 => 70,
+            10 => 800,
+            15 => 800,
+            16 => 800,
+            _ => 10,
+        };
+        script.push(reply_one_usage(&reply, usage));
+    }
+    let stub = start_stub(script);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
+    cfg.collapse_protect_recent_segments = 2;
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+
+    for round in 1..=4 {
+        assert_eq!(
+            send(&mut session, &cfg, &format!("fileless tail q{round}")),
+            SendOutcome::Dispatched
+        );
+        let _ = wait_turn_end(&mut session);
+    }
+    let segments_path = logger.session_dir().join("segments");
+    std::fs::write(&segments_path, b"block segment directory").unwrap();
+    assert_eq!(
+        send(&mut session, &cfg, "fileless tail q5"),
+        SendOutcome::Dispatched
+    );
+    let outcomes = wait_turn_end(&mut session);
+    assert_eq!(
+        checkpoint_of(&outcomes),
+        Some((1, 5, Some("First fileless protected. Next.".to_string())))
+    );
+    assert!(segments_path.is_file(), "first segment write failed");
+    std::fs::remove_file(&segments_path).unwrap();
+
+    let fileless_warnings = |outcomes: &[Outcome]| -> Vec<String> {
+        notices_of(outcomes)
+            .into_iter()
+            .filter(|notice| notice.contains("could not be written"))
+            .collect()
+    };
+    let mut all_warnings = Vec::new();
+    for round in 6..=17 {
+        assert_eq!(
+            send(&mut session, &cfg, &format!("fileless tail q{round}")),
+            SendOutcome::Dispatched
+        );
+        let outcomes = wait_turn_end(&mut session);
+        let warnings = fileless_warnings(&outcomes);
+        assert!(
+            collapses_of(&outcomes).is_empty(),
+            "fileless segment never collapses at round {round}: {outcomes:?}"
+        );
+        match round {
+            10 => assert_eq!(
+                checkpoint_of(&outcomes),
+                Some((6, 10, Some("Second fileless protected. Next.".to_string())))
+            ),
+            11 => assert!(
+                warnings.is_empty(),
+                "protected fileless segment emits no warning at round 11: {warnings:?}"
+            ),
+            15 => assert_eq!(
+                checkpoint_of(&outcomes),
+                Some((11, 15, Some("Third fileless protected. Next.".to_string())))
+            ),
+            16 => {
+                assert_eq!(warnings.len(), 1, "{warnings:?}");
+                assert!(
+                    warnings[0].contains("rounds 1–5")
+                        && warnings[0].contains("kept in full")
+                        && warnings[0].contains("could not be written"),
+                    "{warnings:?}"
+                );
+            }
+            17 => assert!(
+                warnings.is_empty(),
+                "warning fires only once after eligibility: {warnings:?}"
+            ),
+            _ => {}
+        }
+        all_warnings.extend(warnings);
+    }
+    assert_eq!(all_warnings.len(), 1, "{all_warnings:?}");
+    let collapsed_events: Vec<_> = events(&logger)
+        .into_iter()
+        .filter(|row| row["kind"] == "collapsed")
+        .collect();
+    assert!(collapsed_events.is_empty(), "{collapsed_events:?}");
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 17);
+    let request17 = outbound_text(&bodies[16]);
+    assert!(request17.contains("fileless-protected-UNIQUE"));
+    assert!(request17.contains("fileless-second-UNIQUE"));
+    assert!(request17.contains("fileless-third-UNIQUE"));
+    assert!(!request17.contains("[rounds "));
+}
+
 #[test]
 fn fileless_segment_is_never_collapsed_and_warns_once_before_newer_collapses() {
     let _guard = lock_unpoisoned(&ENV_LOCK);
@@ -1312,6 +1715,8 @@ fn fileless_segment_is_never_collapsed_and_warns_once_before_newer_collapses() {
     let stub = start_stub(script);
     let mut cfg = config(&tmp, &stub.base_url);
     cfg.context_window = Some(1000);
+    // This fixture pins the fileless warning and the newer segment collapsing; tail protection has its own tests.
+    cfg.collapse_protect_recent_segments = 0;
     let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
     let mut session = Session::new();
     session.set_config(cfg.clone());
@@ -1462,6 +1867,8 @@ fn reactive_recovery_on_opening_request_collapses_shortens_and_retries_once() {
     let mut cfg = config(&tmp, &stub.base_url);
     cfg.capabilities = Capabilities { shell: true };
     cfg.context_window = Some(1000);
+    // Protection at the closed-segment count is ignored by reactive recovery.
+    cfg.collapse_protect_recent_segments = 2;
     let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
     let mock = Arc::new(MockExecutor::new());
     let long_output = format!("{}TAIL-MARKER", "K".repeat(5000));
@@ -1909,6 +2316,8 @@ fn first_segment_tool_results_stay_inline_when_first_segment_collapses() {
     let mut cfg = config(&tmp, &stub.base_url);
     cfg.capabilities = Capabilities { shell: true };
     cfg.context_window = Some(1000);
+    // This fixture pins first-segment tool results when that segment collapses proactively.
+    cfg.collapse_protect_recent_segments = 0;
     let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
     let mock = Arc::new(MockExecutor::new());
     mock.script_result_with(
@@ -2038,6 +2447,8 @@ fn fileless_overflow_warning_falls_through_to_the_emergency_ladder() {
     let stub = start_stub(script);
     let mut cfg = config(&tmp, &stub.base_url);
     cfg.context_window = Some(1000);
+    // This fixture pins the fileless warning path into the emergency ladder.
+    cfg.collapse_protect_recent_segments = 0;
     let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
     let mut session = Session::new();
     session.set_config(cfg.clone());
@@ -2254,6 +2665,8 @@ fn profile_settings_move_collapse_trigger_and_target_stop() {
     cfg.context_window = Some(1000);
     cfg.collapse_trigger_percent = 20;
     cfg.collapse_target_percent = 10;
+    // This fixture pins custom trigger/target across both closed segments.
+    cfg.collapse_protect_recent_segments = 0;
     let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
     let mut session = Session::new();
     session.set_config(cfg.clone());
@@ -2672,6 +3085,8 @@ fn context_management_flip_on_off_on_preserves_state_and_resumes_collapse_and_ch
     let stub = start_stub(script);
     let mut on_cfg = config(&tmp, &stub.base_url);
     on_cfg.context_window = Some(1000);
+    // This fixture pins state resume with the single closed segment collapsing.
+    on_cfg.collapse_protect_recent_segments = 0;
     on_cfg.context_management = ContextManagement::Checkpoint;
     let mut off_cfg = on_cfg.clone();
     off_cfg.context_management = ContextManagement::Off;
