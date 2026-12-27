@@ -153,12 +153,20 @@ fn se1_c4_attach_logger_during_live_execution_refused_without_mutation() {
             Outcome::ExecutionCompleted { execution_id, .. } if *execution_id == id
         )));
         let snaps = lock_unpoisoned(&received).clone();
+        // Progress forwarding is a latest-wins mailbox: the executor
+        // emits a partial then a final snapshot, and whether the
+        // partial survives to the sink depends on poll timing. The
+        // final snapshot must arrive last and every delivered
+        // snapshot must be raw; the count is not asserted.
         assert_eq!(
-            snaps,
-            vec![format!("complete {secret_a} {secret_b} tail")],
+            snaps.last().map(String::as_str),
+            Some(format!("complete {secret_a} {secret_b} tail").as_str()),
             "raw snapshot forwarded (existing={existing_logger}): {snaps:?}"
         );
-        assert!(!snaps[0].contains("[redacted]"));
+        assert!(
+            snaps.iter().all(|s| !s.contains("[redacted]")),
+            "raw snapshots forwarded (existing={existing_logger}): {snaps:?}"
+        );
         let obs = observations(&session);
         assert_eq!(obs.len(), 1);
         assert!(
