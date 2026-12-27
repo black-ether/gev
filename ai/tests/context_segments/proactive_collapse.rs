@@ -1,6 +1,6 @@
+use crate::support::*;
 use gev_ai::ailog::AiLogger;
 use gev_ai::session::{Outcome, SendOutcome, Session};
-use crate::support::*;
 
 #[test]
 fn proactive_collapse_lands_at_target_oldest_first_and_is_monotonic() {

@@ -1,13 +1,11 @@
+use crate::reactive_recovery::{large_reply_usage, send_maybe_cap};
+use crate::support::*;
 use gev_ai::ailog::AiLogger;
-use gev_ai::client::{
-    AiConfig, ContextManagement, SegmentRetention,
-};
+use gev_ai::client::{AiConfig, ContextManagement, SegmentRetention};
 use gev_ai::session::segments::SOLICITATION_NOTE;
 use gev_ai::session::{AnswerDisposition, Outcome, SendOutcome, Session};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use crate::reactive_recovery::{large_reply_usage, send_maybe_cap};
-use crate::support::*;
 
 #[cfg(unix)]
 pub(crate) fn set_directory_modified(path: &std::path::Path, time: SystemTime) {

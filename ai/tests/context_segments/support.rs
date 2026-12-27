@@ -2,15 +2,10 @@
 //! outbound note/strip behavior and recording-off directory resolution.
 
 use gev_ai::ailog::{AiLogger, TargetInfo};
-use gev_ai::client::{
-    AiConfig, AiProviders, ChatMessage,
-};
+use gev_ai::client::{AiConfig, AiProviders, ChatMessage};
 use gev_ai::context::system_content;
 use gev_ai::exec::mock::MockExecutor;
-use gev_ai::exec::{
-    CaptureStatus, ExecDialect, ExecScope, OutputExcerpt,
-    ResolvedShell,
-};
+use gev_ai::exec::{CaptureStatus, ExecDialect, ExecScope, OutputExcerpt, ResolvedShell};
 use gev_ai::session::segments::SOLICITATION_NOTE;
 use gev_ai::session::{Outcome, SendOutcome, Session};
 use std::ffi::OsString;

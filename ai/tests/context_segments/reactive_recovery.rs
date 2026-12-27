@@ -1,14 +1,10 @@
+use crate::support::*;
 use gev_ai::ailog::AiLogger;
-use gev_ai::client::{
-    AiConfig, Capabilities,
-};
+use gev_ai::client::{AiConfig, Capabilities};
 use gev_ai::exec::mock::MockExecutor;
-use gev_ai::exec::{
-    CleanupStatus, ExecOutcome,
-};
+use gev_ai::exec::{CleanupStatus, ExecOutcome};
 use gev_ai::session::{AnswerDisposition, Outcome, SendOutcome, Session};
 use std::sync::Arc;
-use crate::support::*;
 
 fn setup_rounds_script(script: &mut Vec<String>) {
     for round in 1..=10 {

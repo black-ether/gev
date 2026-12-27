@@ -1,16 +1,13 @@
+use crate::support::*;
 use gev_ai::ailog::AiLogger;
 use gev_ai::client::Capabilities;
 use gev_ai::exec::mock::MockExecutor;
-use gev_ai::exec::{
-    ExecDialect, ExecScope,
-    ResolvedShell,
-};
+use gev_ai::exec::{ExecDialect, ExecScope, ResolvedShell};
 use gev_ai::session::segments::SOLICITATION_NOTE;
 use gev_ai::session::{AnswerDisposition, Outcome, SendOutcome, Session};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use crate::support::*;
 
 #[test]
 fn two_boundaries_arm_only_selected_requests_write_files_and_strip_later_messages() {

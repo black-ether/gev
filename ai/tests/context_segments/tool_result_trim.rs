@@ -1,18 +1,14 @@
+use crate::lifecycle::{live_session_for_set_config, set_directory_modified};
+use crate::support::*;
 use gev_ai::ailog::AiLogger;
-use gev_ai::client::{
-    AiConfig, Capabilities, ContextManagement, SegmentRetention,
-};
+use gev_ai::client::{AiConfig, Capabilities, ContextManagement, SegmentRetention};
 use gev_ai::exec::mock::MockExecutor;
-use gev_ai::exec::{
-    CleanupStatus, ExecOutcome,
-};
+use gev_ai::exec::{CleanupStatus, ExecOutcome};
 use gev_ai::session::segments::SOLICITATION_NOTE;
 use gev_ai::session::{AnswerDisposition, Outcome, SendOutcome, Session};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
-use crate::lifecycle::{live_session_for_set_config, set_directory_modified};
-use crate::support::*;
 
 fn numbered_trim_output(lines: usize) -> String {
     (1..=lines)
