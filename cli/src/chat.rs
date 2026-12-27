@@ -182,8 +182,14 @@ pub(crate) fn run_plain_loop(
                 failure = Some(panic);
                 break;
             }
-            if let Ok(answer) = output.finish() {
-                let _ = write_answer(&answer);
+            match output.finish() {
+                Ok(answer) => {
+                    let _ = write_answer(&answer);
+                    crate::sfx::Sfx::new(cfg.sfx).finish(true, false);
+                }
+                Err(_) => {
+                    crate::sfx::Sfx::new(cfg.sfx).finish(false, false);
+                }
             }
         }
         match read() {

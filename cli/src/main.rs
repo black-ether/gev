@@ -134,6 +134,7 @@ mod document;
 mod embedded;
 mod extensions;
 mod help;
+mod sfx;
 mod model_cmd;
 mod model_picker;
 mod prepare;
@@ -363,6 +364,7 @@ fn text_args(args: &[OsString]) -> Vec<String> {
 struct AskArgs {
     log: bool,
     longer: bool,
+    sfx: Option<bool>,
     agent: bool,
     backend: Option<daemon::Backend>,
     file: Option<String>,
@@ -451,6 +453,7 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
     let mut parsed = AskArgs {
         log: false,
         longer: false,
+        sfx: None,
         agent: false,
         backend: None,
         file: None,
@@ -484,6 +487,14 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
             }
             "--longer" => {
                 parsed.longer = true;
+                i += 1;
+            }
+            "--sfx" => {
+                parsed.sfx = Some(true);
+                i += 1;
+            }
+            "--no-sfx" => {
+                parsed.sfx = Some(false);
                 i += 1;
             }
             "--detach" => {
@@ -704,6 +715,7 @@ fn ai_route(
         },
         log: parsed.log,
         longer: parsed.longer,
+        sfx: parsed.sfx,
         backend,
         session: parsed.session,
         detach: parsed.detach,

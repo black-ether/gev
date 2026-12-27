@@ -26,6 +26,9 @@ pub(super) struct AskSpec {
     pub(super) selection: Selection,
     pub(super) log: bool,
     pub(super) longer: bool,
+    /// `--sfx` / `--no-sfx`: applies this run and persists to
+    /// ai.toml. `None` leaves the configured setting alone.
+    pub(super) sfx: Option<bool>,
     pub(super) backend: daemon::Backend,
     /// The PG4 session selection as given on the
     /// command line (`new` or a session id); `None`
@@ -105,6 +108,7 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
             prepared,
             spec.log,
             spec.longer,
+            spec.sfx,
             &ai_path,
             state_path.as_deref(),
         )
@@ -236,6 +240,8 @@ pub(super) fn run_turn(
     ));
     let emit_display = display.clone();
     let capture_display = display;
+    let sfx = std::rc::Rc::new(std::cell::RefCell::new(crate::sfx::Sfx::new(cfg.sfx)));
+    let emit_sfx = sfx.clone();
     let driven = catch_unwind(AssertUnwindSafe(|| {
         driver.drive_embedded(
             &turn.question,
@@ -245,6 +251,7 @@ pub(super) fn run_turn(
             || false,
             |event| {
                 if let session_driver::Event::Engine(outcome) = &event {
+                    emit_sfx.borrow_mut().observe(outcome);
                     let lines = emit_display.borrow_mut().observe_outcome(outcome);
                     for line in lines {
                         eprintln!("{line}");
@@ -265,9 +272,13 @@ pub(super) fn run_turn(
     if let Err(panic) = driven.and(retired) {
         resume_unwind(panic);
     }
-    if kind == gev_ai::context::HostPromptKind::CliCommand {
+    let result = if kind == gev_ai::context::HostPromptKind::CliCommand {
         output.finish_command()
     } else {
         output.finish()
+    };
+    if kind != gev_ai::context::HostPromptKind::CliCommand {
+        sfx.borrow_mut().finish(result.is_ok(), false);
     }
+    result
 }

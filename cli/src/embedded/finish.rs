@@ -33,6 +33,7 @@ pub(super) struct Completion {
     pub flush: Duration,
     pub acknowledged: bool,
     pub recording: Option<gev_ai::ailog::RecordingStatus>,
+    pub sfx: crate::sfx::Sfx,
     #[cfg(test)]
     pub recording_wait: Duration,
 }
@@ -41,11 +42,13 @@ impl Completion {
     /// Consume the only delivery opportunity, including on a short write
     /// followed by failure. Neither the answer nor the original outcome
     /// depends on whether a warning reached stderr.
-    pub fn deliver(self, output: impl Write, interrupt: &AtomicBool) -> i32 {
-        super::deliver(
+    pub fn deliver(mut self, output: impl Write, interrupt: &AtomicBool) -> i32 {
+        let code = super::deliver(
             self.answer.as_deref(), self.original != 0, self.health.clean(),
             self.interrupted, interrupt, output,
-        )
+        );
+        self.sfx.finish(code == 0, self.interrupted);
+        code
     }
 }
 
@@ -162,6 +165,7 @@ impl EmbeddedOwner {
             flush: final_io.elapsed,
             acknowledged: final_io.diagnostics,
             recording: final_io.recording,
+            sfx: std::mem::replace(&mut self.turn.sfx, crate::sfx::Sfx::new(false)),
             #[cfg(test)]
             recording_wait: final_io.recording_wait,
         }
@@ -219,6 +223,7 @@ mod tests {
                 acknowledged: false,
                 recording: None,
                 recording_wait: Duration::ZERO,
+                sfx: crate::sfx::Sfx::new(false),
             };
             let mut partial = Broken::default();
             let latch = AtomicBool::new(false);
@@ -269,6 +274,7 @@ mod tests {
             acknowledged: false,
             recording: None,
             recording_wait: Duration::ZERO,
+                sfx: crate::sfx::Sfx::new(false),
         };
         assert_eq!(completion.deliver(InterruptOnWrite(&latch), &latch), 130);
     }
