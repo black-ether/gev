@@ -1,22 +1,5 @@
-use gev_ai::ailog::{AiLogger, TargetInfo};
-use gev_ai::client::{
-    AiConfig, AiProviders, Capabilities, ChatMessage, ContextManagement, SegmentRetention,
-};
-use gev_ai::context::system_content;
-use gev_ai::exec::mock::MockExecutor;
-use gev_ai::exec::{
-    CaptureStatus, CleanupStatus, ExecDialect, ExecOutcome, ExecScope, OutputExcerpt,
-    ResolvedShell,
-};
-use gev_ai::session::segments::SOLICITATION_NOTE;
-use gev_ai::session::{AnswerDisposition, Outcome, SendOutcome, Session};
-use std::ffi::OsString;
-use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use gev_ai::ailog::AiLogger;
+use gev_ai::session::{Outcome, SendOutcome, Session};
 use crate::support::*;
 
 #[test]

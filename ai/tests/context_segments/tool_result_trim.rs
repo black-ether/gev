@@ -1,23 +1,17 @@
-use gev_ai::ailog::{AiLogger, TargetInfo};
+use gev_ai::ailog::AiLogger;
 use gev_ai::client::{
-    AiConfig, AiProviders, Capabilities, ChatMessage, ContextManagement, SegmentRetention,
+    AiConfig, Capabilities, ContextManagement, SegmentRetention,
 };
-use gev_ai::context::system_content;
 use gev_ai::exec::mock::MockExecutor;
 use gev_ai::exec::{
-    CaptureStatus, CleanupStatus, ExecDialect, ExecOutcome, ExecScope, OutputExcerpt,
-    ResolvedShell,
+    CleanupStatus, ExecOutcome,
 };
 use gev_ai::session::segments::SOLICITATION_NOTE;
 use gev_ai::session::{AnswerDisposition, Outcome, SendOutcome, Session};
-use std::ffi::OsString;
-use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use crate::{live_session_for_set_config, set_directory_modified};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+use crate::lifecycle::{live_session_for_set_config, set_directory_modified};
 use crate::support::*;
 
 fn numbered_trim_output(lines: usize) -> String {
