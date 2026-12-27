@@ -495,6 +495,8 @@ fn ai_test_config(base_url: &str) -> ai::AiConfig {
         intelligent_tool_result_trim: gev_ai::client::DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
         intelligent_tool_result_trim_threshold_bytes:
             gev_ai::client::DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES,
+        intelligent_tool_result_trim_bypass_extensions: Vec::new(),
+        intelligent_tool_result_trim_bypass_paths: Vec::new(),
         segment_retention: gev_ai::client::SegmentRetention::Keep,
         log_dir: None,
         profile_name: "default".to_string(),

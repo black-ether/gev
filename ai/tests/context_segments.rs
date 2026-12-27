@@ -3118,6 +3118,50 @@ fn canonical_tool_output(session: &Session) -> String {
         .expect("canonical tool result")
 }
 
+fn assert_long_result_bypassed(
+    tag: &str,
+    command: &str,
+    adjust: impl FnOnce(&mut AiConfig),
+) {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new(tag);
+    let output = numbered_trim_output(100);
+    let arguments = serde_json::json!({"command": command}).to_string();
+    let script = vec![
+        tool_reply(
+            &[native_call(0, "call_bp", &arguments)],
+            "",
+            (10, 2),
+        ),
+        reply_one_usage("Done.", 10),
+    ];
+    let (cfg, stub, logger, _mock, mut session) =
+        start_trim_session(&tmp, script, std::slice::from_ref(&output), adjust);
+    assert_eq!(send(&mut session, &cfg, "q1 tool"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    assert!(trim_outcomes_of(&outcomes).is_empty(), "{tag}: {outcomes:?}");
+    let canonical = canonical_tool_output(&session);
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 2, "{tag}");
+    assert!(
+        trim_notes_of(&bodies[1]).is_empty(),
+        "{tag}: bypassed result was noted"
+    );
+    let tool = &tool_messages(&bodies[1])[0];
+    assert_eq!(tool, &canonical, "{tag}: bypassed result stays full");
+    assert!(!tool.contains("[tool result:"), "{tag}: {tool}");
+    assert_no_in_result_note(tool);
+    assert!(
+        !logger.session_dir().join("trimmed-results").exists(),
+        "{tag}: bypassed result wrote a saved file"
+    );
+    let rows = events(&logger);
+    assert!(
+        rows.iter().all(|row| row["kind"] != "tool_result_trim"),
+        "{tag}: {rows:?}"
+    );
+}
+
 #[test]
 fn tool_result_trim_ranges_keep_exact_numbered_lines_and_omit_rest() {
     let _guard = lock_unpoisoned(&ENV_LOCK);
@@ -4034,4 +4078,182 @@ fn segment_retention_sweeps_and_drops_trimmed_results_like_segments() {
     drop(session);
     assert!(!trimmed_file.exists(), "with-session removes trimmed-results after drop");
     assert!(logger.session_dir().join("events.jsonl").exists());
+}
+#[test]
+fn tool_result_trim_bypass_path_skips_noting_and_trimming() {
+    assert_long_result_bypassed("trim-bypass-path", "cat docs/A9-PLAN.md", |cfg| {
+        cfg.intelligent_tool_result_trim_bypass_paths =
+            vec!["docs/A9-PLAN.md".to_string()];
+    });
+}
+
+#[test]
+fn tool_result_trim_bypass_extension_covers_backslash_and_quoted_variants() {
+    for (tag, command) in [
+        ("trim-bypass-ext-plain", "cat src/notes.md"),
+        ("trim-bypass-ext-backslash", r"cat .\docs\A9-PLAN.md"),
+        ("trim-bypass-ext-quoted", r#"cat "docs/A9-PLAN.md""#),
+    ] {
+        assert_long_result_bypassed(tag, command, |cfg| {
+            cfg.intelligent_tool_result_trim_bypass_extensions = vec![".md".to_string()];
+        });
+    }
+}
+
+#[test]
+fn tool_result_trim_bypass_path_matches_absolute_separator_normalized_reference() {
+    assert_long_result_bypassed(
+        "trim-bypass-absolute",
+        r"cat C:\repo\docs\A9-PLAN.md",
+        |cfg| {
+            cfg.intelligent_tool_result_trim_bypass_paths =
+                vec!["docs/A9-PLAN.md".to_string()];
+        },
+    );
+}
+
+#[test]
+fn tool_result_trim_bypass_mixed_batch_keeps_bypassed_full_and_trims_sibling() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("trim-bypass-mixed");
+    let output = numbered_trim_output(100);
+    let script = vec![
+        tool_reply(
+            &[
+                native_call(0, "call_bypass", r#"{"command":"cat docs/A9-PLAN.md"}"#),
+                native_call(1, "call_sibling", r#"{"command":"cat src/main.rs"}"#),
+            ],
+            "",
+            (10, 2),
+        ),
+        reply_one_usage(
+            "<tool_result_sum call=\"call_sibling\">Sibling summary.</tool_result_sum>\nDone.",
+            10,
+        ),
+        reply_one_usage("later answer", 10),
+    ];
+    let (cfg, stub, logger, _mock, mut session) = start_trim_session(
+        &tmp,
+        script,
+        &[output.clone(), output.clone()],
+        |cfg| {
+            cfg.intelligent_tool_result_trim_bypass_paths =
+                vec!["docs/A9-PLAN.md".to_string()];
+        },
+    );
+    assert_eq!(send(&mut session, &cfg, "q1 mixed"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    let trims = trim_outcomes_of(&outcomes);
+    assert_eq!(trims.len(), 1, "{outcomes:?}");
+    assert_eq!(trims[0].0, "call_sibling");
+    assert_eq!(trims[0].2, "Sibling summary.");
+    let canonical = canonical_tool_output(&session);
+    assert_eq!(send(&mut session, &cfg, "q2 later"), SendOutcome::Dispatched);
+    let _ = wait_turn_end(&mut session);
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(trim_notes_of(&bodies[1]), vec![trim_note_for(&["call_sibling"])]);
+    assert!(trim_notes_of(&bodies[2]).is_empty());
+    let first = tool_messages(&bodies[1]);
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0], canonical, "bypassed result stays full in first follow-up");
+    assert!(first[1].starts_with("[tool result: call_sibling]\n"), "{}", first[1]);
+    assert_no_in_result_note(&first[1]);
+    let later = tool_messages(&bodies[2]);
+    assert_eq!(later[0], canonical, "bypassed result stays full after sibling replacement");
+    assert!(
+        later[1].starts_with("[tool result: call_sibling]\nSibling summary.\nFull output: "),
+        "{}",
+        later[1]
+    );
+    let files: Vec<_> = std::fs::read_dir(logger.session_dir().join("trimmed-results"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].file_name(), "call_sibling.txt");
+    let rows = events(&logger);
+    let trim_rows: Vec<_> = rows
+        .iter()
+        .filter(|row| row["kind"] == "tool_result_trim")
+        .collect();
+    assert_eq!(trim_rows.len(), 1, "{rows:?}");
+    assert_eq!(trim_rows[0]["call_id"], "call_sibling");
+}
+
+#[test]
+fn tool_result_trim_bypass_multi_file_command_bypasses_whole_result() {
+    assert_long_result_bypassed(
+        "trim-bypass-multi",
+        "cat docs/A9-PLAN.md src/main.rs",
+        |cfg| {
+            cfg.intelligent_tool_result_trim_bypass_paths =
+                vec!["docs/A9-PLAN.md".to_string()];
+        },
+    );
+}
+
+#[test]
+fn tool_result_trim_bypass_nonmatching_and_empty_lists_keep_part1_behaviour() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    for (tag, extensions, paths) in [
+        ("trim-bypass-empty", Vec::new(), Vec::new()),
+        (
+            "trim-bypass-nomatch",
+            vec![".md".to_string()],
+            vec!["docs/A9-PLAN.md".to_string()],
+        ),
+    ] {
+        let tmp = TempDir::new(tag);
+        let output = numbered_trim_output(100);
+        let script = vec![
+            tool_reply(
+                &[native_call(0, "call_n", r#"{"command":"cat src/main.rs"}"#)],
+                "",
+                (10, 2),
+            ),
+            reply_one_usage(
+                "<tool_result_sum call=\"call_n\">Normal summary.</tool_result_sum>\nDone.",
+                10,
+            ),
+            reply_one_usage("later answer", 10),
+        ];
+        let (cfg, stub, logger, _mock, mut session) = start_trim_session(
+            &tmp,
+            script,
+            std::slice::from_ref(&output),
+            |cfg| {
+                cfg.intelligent_tool_result_trim_bypass_extensions = extensions.clone();
+                cfg.intelligent_tool_result_trim_bypass_paths = paths.clone();
+            },
+        );
+        assert_eq!(send(&mut session, &cfg, "q1"), SendOutcome::Dispatched);
+        let outcomes = wait_turn_end(&mut session);
+        let trims = trim_outcomes_of(&outcomes);
+        assert_eq!(trims.len(), 1, "{tag}: {outcomes:?}");
+        assert_eq!(trims[0].0, "call_n");
+        assert_eq!(trims[0].2, "Normal summary.");
+        assert_eq!(send(&mut session, &cfg, "q2"), SendOutcome::Dispatched);
+        let _ = wait_turn_end(&mut session);
+        let bodies = lock_unpoisoned(&stub.bodies);
+        assert_eq!(bodies.len(), 3, "{tag}");
+        assert_eq!(
+            trim_notes_of(&bodies[1]),
+            vec![trim_note_for(&["call_n"])],
+            "{tag}"
+        );
+        assert!(trim_notes_of(&bodies[2]).is_empty(), "{tag}");
+        let first = &tool_messages(&bodies[1])[0];
+        assert!(first.starts_with("[tool result: call_n]\n"), "{tag}: {first}");
+        assert_no_in_result_note(first);
+        let later = &tool_messages(&bodies[2])[0];
+        assert!(
+            later.starts_with("[tool result: call_n]\nNormal summary.\nFull output: "),
+            "{tag}: {later}"
+        );
+        assert!(
+            logger.session_dir().join("trimmed-results").exists(),
+            "{tag}"
+        );
+    }
 }

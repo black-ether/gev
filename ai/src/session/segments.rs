@@ -37,7 +37,7 @@ pub const COLLAPSE_TARGET_PERCENT: u64 = 40;
 
 /// The resolved context-management settings for one turn. The constants
 /// above define only the defaults; behavior reads these resolved values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SegmentPolicy {
     pub management: ContextManagement,
     pub activation_percent: u64,
@@ -46,6 +46,8 @@ pub(crate) struct SegmentPolicy {
     pub collapse_target_percent: u64,
     pub tool_result_trim: IntelligentToolResultTrim,
     pub tool_result_trim_threshold_bytes: usize,
+    pub tool_result_trim_bypass_extensions: Vec<String>,
+    pub tool_result_trim_bypass_paths: Vec<String>,
 }
 
 impl Default for SegmentPolicy {
@@ -59,6 +61,8 @@ impl Default for SegmentPolicy {
             tool_result_trim: IntelligentToolResultTrim::On,
             tool_result_trim_threshold_bytes:
                 crate::client::DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES,
+            tool_result_trim_bypass_extensions: Vec::new(),
+            tool_result_trim_bypass_paths: Vec::new(),
         }
     }
 }
@@ -73,6 +77,10 @@ impl SegmentPolicy {
             collapse_target_percent: cfg.collapse_target_percent,
             tool_result_trim: cfg.intelligent_tool_result_trim,
             tool_result_trim_threshold_bytes: cfg.intelligent_tool_result_trim_threshold_bytes,
+            tool_result_trim_bypass_extensions: cfg
+                .intelligent_tool_result_trim_bypass_extensions
+                .clone(),
+            tool_result_trim_bypass_paths: cfg.intelligent_tool_result_trim_bypass_paths.clone(),
         }
     }
 

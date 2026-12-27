@@ -582,6 +582,14 @@ pub struct AiConfig {
     /// Minimum canonical tool-result byte length eligible for trimming
     /// (resolved profile setting, positive, default 8192).
     pub intelligent_tool_result_trim_threshold_bytes: usize,
+    /// File extensions (each beginning with `.`) whose producing command
+    /// exempts a tool result from trimming (resolved profile setting,
+    /// default empty). Compared case-insensitively.
+    pub intelligent_tool_result_trim_bypass_extensions: Vec<String>,
+    /// Repo-relative paths whose producing command exempts a tool result
+    /// from trimming (resolved profile setting, default empty). Compared
+    /// case-insensitively.
+    pub intelligent_tool_result_trim_bypass_paths: Vec<String>,
     /// Global `ai.toml` `segment_retention` setting carried with the
     /// resolved configuration so the shared Session setup can apply it.
     pub segment_retention: SegmentRetention,
@@ -628,6 +636,8 @@ impl Default for AiConfig {
             intelligent_tool_result_trim: DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
             intelligent_tool_result_trim_threshold_bytes:
                 DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES,
+            intelligent_tool_result_trim_bypass_extensions: Vec::new(),
+            intelligent_tool_result_trim_bypass_paths: Vec::new(),
             segment_retention: SegmentRetention::Keep,
             log_dir: None,
             profile_name: "default".to_string(),
@@ -1500,6 +1510,8 @@ pub fn config_for(
         intelligent_tool_result_trim: DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
         intelligent_tool_result_trim_threshold_bytes:
             DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES,
+        intelligent_tool_result_trim_bypass_extensions: Vec::new(),
+        intelligent_tool_result_trim_bypass_paths: Vec::new(),
         segment_retention: SegmentRetention::Keep,
         log_dir: None,
         profile_name: "default".to_string(),

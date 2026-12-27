@@ -275,6 +275,22 @@ fn show_profile(
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "8192 (profile default)".to_string())
         );
+        println!(
+            "  intelligent_tool_result_trim_bypass_extensions: {}",
+            loaded
+                .intelligent_tool_result_trim_bypass_extensions
+                .as_ref()
+                .map(|entries| entries.join(","))
+                .unwrap_or_else(|| "(profile default: empty)".to_string())
+        );
+        println!(
+            "  intelligent_tool_result_trim_bypass_paths: {}",
+            loaded
+                .intelligent_tool_result_trim_bypass_paths
+                .as_ref()
+                .map(|entries| entries.join(","))
+                .unwrap_or_else(|| "(profile default: empty)".to_string())
+        );
     }
     // The effective resolution, when a configuration
     // exists to resolve against.
@@ -446,6 +462,12 @@ fn capture_effective(
         intelligent_tool_result_trim_threshold_bytes: Some(
             cfg.intelligent_tool_result_trim_threshold_bytes,
         ),
+        intelligent_tool_result_trim_bypass_extensions: Some(
+            cfg.intelligent_tool_result_trim_bypass_extensions.clone(),
+        ),
+        intelligent_tool_result_trim_bypass_paths: Some(
+            cfg.intelligent_tool_result_trim_bypass_paths.clone(),
+        ),
         capabilities: cfg.capabilities,
     };
     let contents = profile::render_capture(&captured, disclosure.as_deref());
@@ -525,6 +547,12 @@ fn capture_from_profile(
         intelligent_tool_result_trim: Some(cfg.intelligent_tool_result_trim),
         intelligent_tool_result_trim_threshold_bytes: Some(
             cfg.intelligent_tool_result_trim_threshold_bytes,
+        ),
+        intelligent_tool_result_trim_bypass_extensions: Some(
+            cfg.intelligent_tool_result_trim_bypass_extensions.clone(),
+        ),
+        intelligent_tool_result_trim_bypass_paths: Some(
+            cfg.intelligent_tool_result_trim_bypass_paths.clone(),
         ),
         capabilities: cfg.capabilities,
     };
@@ -905,7 +933,7 @@ mod tests {
         let home = Home::new("tool-result-trim");
         std::fs::write(
             home.paths().2.join("quiet.toml"),
-            "provider = \"Alpha\"\nintelligent_tool_result_trim = \"off\"\nintelligent_tool_result_trim_threshold_bytes = 2048\n",
+            "provider = \"Alpha\"\nintelligent_tool_result_trim = \"off\"\nintelligent_tool_result_trim_threshold_bytes = 2048\nintelligent_tool_result_trim_bypass_extensions = \".md,.toml\"\nintelligent_tool_result_trim_bypass_paths = \"docs/A9-PLAN.md,AGENTS.md\"\n",
         )
         .unwrap();
         assert_eq!(home.run(&["show", "quiet"]).0, 0);
@@ -916,10 +944,28 @@ mod tests {
             Some(gev_ai::client::IntelligentToolResultTrim::Off)
         );
         assert_eq!(loaded.intelligent_tool_result_trim_threshold_bytes, Some(2048));
+        assert_eq!(
+            loaded.intelligent_tool_result_trim_bypass_extensions,
+            Some(vec![".md".to_string(), ".toml".to_string()])
+        );
+        assert_eq!(
+            loaded.intelligent_tool_result_trim_bypass_paths,
+            Some(vec!["docs/A9-PLAN.md".to_string(), "AGENTS.md".to_string()])
+        );
         let text = std::fs::read_to_string(home.paths().2.join("snap.toml")).unwrap();
         assert!(text.contains("intelligent_tool_result_trim = \"off\""), "{text}");
         assert!(
             text.contains("intelligent_tool_result_trim_threshold_bytes = 2048"),
+            "{text}"
+        );
+        assert!(
+            text.contains("intelligent_tool_result_trim_bypass_extensions = \".md,.toml\""),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "intelligent_tool_result_trim_bypass_paths = \"docs/A9-PLAN.md,AGENTS.md\""
+            ),
             "{text}"
         );
 
@@ -930,10 +976,23 @@ mod tests {
             Some(gev_ai::client::IntelligentToolResultTrim::On)
         );
         assert_eq!(loaded.intelligent_tool_result_trim_threshold_bytes, Some(8192));
+        assert_eq!(
+            loaded.intelligent_tool_result_trim_bypass_extensions,
+            Some(Vec::new())
+        );
+        assert_eq!(loaded.intelligent_tool_result_trim_bypass_paths, Some(Vec::new()));
         let text = std::fs::read_to_string(home.paths().2.join("eff.toml")).unwrap();
         assert!(text.contains("intelligent_tool_result_trim = \"on\""), "{text}");
         assert!(
             text.contains("intelligent_tool_result_trim_threshold_bytes = 8192"),
+            "{text}"
+        );
+        assert!(
+            text.contains("intelligent_tool_result_trim_bypass_extensions = \"\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("intelligent_tool_result_trim_bypass_paths = \"\""),
             "{text}"
         );
         std::fs::remove_dir_all(&home.root).ok();

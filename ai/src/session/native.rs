@@ -570,6 +570,39 @@ fn forced_recovery_shorten(mut projection: Projection) -> (Projection, TrimSumma
 }
 
 impl Session {
+    fn tool_result_is_trim_bypassed(
+        &self,
+        results_index: usize,
+        call_id: &str,
+        policy: &segments::SegmentPolicy,
+    ) -> bool {
+        if policy.tool_result_trim_bypass_extensions.is_empty()
+            && policy.tool_result_trim_bypass_paths.is_empty()
+        {
+            return false;
+        }
+        let Some(Message::Assistant { calls, .. }) = results_index
+            .checked_sub(1)
+            .and_then(|index| self.history.get(index))
+        else {
+            return false;
+        };
+        let Some(call) = calls
+            .iter()
+            .find(|call| call.provider_call_id == call_id)
+        else {
+            return false;
+        };
+        let Some(command) = tool_trims::command_from_arguments_json(&call.arguments_json) else {
+            return false;
+        };
+        tool_trims::command_bypasses(
+            &command,
+            &policy.tool_result_trim_bypass_extensions,
+            &policy.tool_result_trim_bypass_paths,
+        )
+    }
+
     fn trim_candidates(
         &self,
         policy: &segments::SegmentPolicy,
@@ -590,6 +623,7 @@ impl Session {
                     if result.bounded_text.len() >= policy.tool_result_trim_threshold_bytes
                         && self.tool_trims.is_unresolved(call_id)
                         && !expected.contains_key(call_id)
+                        && !self.tool_result_is_trim_bypassed(index, call_id, policy)
                     {
                         expected.insert(
                             call_id.clone(),
@@ -610,11 +644,12 @@ impl Session {
         armed: bool,
         collapsed: &HashSet<u64>,
         management_enabled: bool,
-        trim_enabled: bool,
+        trim_policy: &segments::SegmentPolicy,
         noted: &HashSet<String>,
         noted_order: &[String],
     ) -> Projection {
         let history = &self.history;
+        let trim_enabled = trim_policy.trim_enabled();
         let closed = self.segments.closed_segments();
         let first_end = self.segments.first_segment_end(history.len());
         let mut messages = vec![Message::system(system)];
@@ -670,6 +705,13 @@ impl Session {
             if trim_enabled && !(index < first_end) {
                 if let Message::ToolResults(results) = &mut projected {
                     for result in results.iter_mut() {
+                        if self.tool_result_is_trim_bypassed(
+                            index,
+                            &result.provider_call_id,
+                            trim_policy,
+                        ) {
+                            continue;
+                        }
                         match self.tool_trims.state(&result.provider_call_id) {
                             Some(tool_trims::State::Trimmed {
                                 summary,
@@ -733,10 +775,10 @@ impl Session {
         let policy = segments::SegmentPolicy::from_config(cfg);
         let management_enabled = policy.enabled();
         let trim_enabled = policy.trim_enabled();
-        self.segments.set_policy(policy);
+        self.segments.set_policy(policy.clone());
         let armed = management_enabled && self.segments.next_request_armed();
         let (expected_trims, noted_order) = if trim_enabled {
-            self.trim_candidates(&segments::SegmentPolicy::from_config(cfg))
+            self.trim_candidates(&policy)
         } else {
             (HashMap::new(), Vec::new())
         };
@@ -766,7 +808,7 @@ impl Session {
             armed,
             &collapsed,
             management_enabled,
-            trim_enabled,
+            &policy,
             &noted_trims,
             &noted_order,
         );
@@ -794,7 +836,7 @@ impl Session {
                             armed,
                             &next_set,
                             management_enabled,
-                            trim_enabled,
+                            &policy,
                             &noted_trims,
                             &noted_order,
                         );
@@ -839,7 +881,7 @@ impl Session {
                                 armed,
                                 &next_set,
                                 management_enabled,
-                                trim_enabled,
+                                &policy,
                                 &noted_trims,
                                 &noted_order,
                             );

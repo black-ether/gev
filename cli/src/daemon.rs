@@ -3992,6 +3992,62 @@ mod tests {
     }
 
     #[test]
+    fn trim_bypass_lists_resolve_on_daemon_dispatch_path() {
+        let root = gev_ai::temp::TestDir::new("gev-daemon-trim-bypass");
+        std::fs::create_dir_all(root.join("profiles")).unwrap();
+        std::fs::write(
+            root.join("ai.toml"),
+            "[[providers]]\nname = \"Fixture\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"model-a\"\nauth = \"none\"\n",
+        )
+        .unwrap();
+        let mut request = request_from_turn(
+            &Turn::bare("q"),
+            &Selection::NONE,
+            "",
+            LogSetting::Off,
+            None,
+            false,
+        );
+        request.selection.profile = Some("work".to_string());
+        let profile = root.join("profiles").join("work.toml");
+        std::fs::write(&profile, "provider = \"Fixture\"\n").unwrap();
+        let cfg = resolve(&root, &request).expect("omitted bypass lists resolve");
+        assert!(cfg.intelligent_tool_result_trim_bypass_extensions.is_empty());
+        assert!(cfg.intelligent_tool_result_trim_bypass_paths.is_empty());
+
+        std::fs::write(
+            &profile,
+            "provider = \"Fixture\"\nintelligent_tool_result_trim_bypass_extensions = \".md,.toml\"\nintelligent_tool_result_trim_bypass_paths = \"docs/A9-PLAN.md,AGENTS.md\"\n",
+        )
+        .unwrap();
+        let cfg = resolve(&root, &request).expect("bypass lists resolve");
+        assert_eq!(
+            cfg.intelligent_tool_result_trim_bypass_extensions,
+            vec![".md".to_string(), ".toml".to_string()]
+        );
+        assert_eq!(
+            cfg.intelligent_tool_result_trim_bypass_paths,
+            vec!["docs/A9-PLAN.md".to_string(), "AGENTS.md".to_string()]
+        );
+
+        for (field, invalid) in [
+            (
+                "intelligent_tool_result_trim_bypass_extensions",
+                "provider = \"Fixture\"\nintelligent_tool_result_trim_bypass_extensions = \"md\"\n",
+            ),
+            (
+                "intelligent_tool_result_trim_bypass_paths",
+                "provider = \"Fixture\"\nintelligent_tool_result_trim_bypass_paths = \"../docs/A9-PLAN.md\"\n",
+            ),
+        ] {
+            std::fs::write(&profile, invalid).unwrap();
+            let error = resolve(&root, &request).expect_err("invalid bypass list rejects");
+            assert!(error.contains(field), "{error}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn context_window_resolves_on_daemon_dispatch_path() {
         let root = gev_ai::temp::TestDir::new("gev-daemon-context-window");
         std::fs::create_dir_all(root.join("profiles")).unwrap();

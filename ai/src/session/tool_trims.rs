@@ -108,6 +108,100 @@ impl Tracker {
     }
 }
 
+/// Extract the producing command string from a native shell call's
+/// `arguments_json`. Returns `None` when the JSON is unreadable or lacks a
+/// string `command`, which leaves the result eligible for normal trimming.
+pub(crate) fn command_from_arguments_json(arguments_json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(arguments_json).ok()?;
+    value.get("command")?.as_str().map(str::to_string)
+}
+
+/// Split a shell command into tokens with basic quote awareness: single and
+/// double quotes group their contents into the current token (the quotes
+/// themselves are not kept), while whitespace and `| & ; ( ) < >` and
+/// backtick separate tokens.
+pub(crate) fn tokenize_command(command: &str) -> Vec<String> {
+    fn is_separator(ch: char) -> bool {
+        ch.is_whitespace() || matches!(ch, '|' | '&' | ';' | '(' | ')' | '<' | '>' | '`')
+    }
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in command.chars() {
+        if let Some(open) = quote {
+            if ch == open {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        } else if is_separator(ch) {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Normalise one command token: backslashes become `/`, and repeated leading
+/// `./` prefixes are stripped.
+pub(crate) fn normalize_token(token: &str) -> String {
+    let mut normalized = token.replace('\\', "/");
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest.to_string();
+    }
+    normalized
+}
+
+/// Whether the producing command references a listed bypass extension or
+/// repo-relative path. One matching file anywhere in a multi-file command
+/// bypasses the whole result.
+pub(crate) fn command_bypasses(
+    command: &str,
+    extensions: &[String],
+    paths: &[String],
+) -> bool {
+    if extensions.is_empty() && paths.is_empty() {
+        return false;
+    }
+    let extensions: Vec<String> = extensions
+        .iter()
+        .map(|entry| entry.trim().to_lowercase())
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    let paths: Vec<String> = paths
+        .iter()
+        .map(|entry| normalize_token(entry.trim()).to_lowercase())
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    if extensions.is_empty() && paths.is_empty() {
+        return false;
+    }
+    for token in tokenize_command(command) {
+        let normalized = normalize_token(&token);
+        if normalized.is_empty() {
+            continue;
+        }
+        let lower = normalized.to_lowercase();
+        if extensions.iter().any(|extension| lower.ends_with(extension)) {
+            return true;
+        }
+        for path in &paths {
+            if lower == *path || lower.ends_with(&format!("/{path}")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Canonical lines used by both numbering and keep-line extraction: LF line
 /// breaks are separators, CRLF's CR is part of the line ending, and a final
 /// trailing newline does not create an extra empty line.
@@ -620,5 +714,50 @@ mod tests {
         assert!(tracker.state("call_1").unwrap().is_resolved());
         tracker.mark_pending("call_1");
         assert_eq!(tracker.state("call_1"), Some(&State::KeptAll));
+    }
+
+    #[test]
+    fn tokenizer_groups_quotes_splits_operators_and_normalizes_paths() {
+        assert_eq!(
+            tokenize_command(r#"cat "docs/My File.md" 'a b' src/main.rs"#),
+            vec!["cat", "docs/My File.md", "a b", "src/main.rs"]
+        );
+        assert_eq!(
+            tokenize_command("cat a | grep x && cat b; (echo c) < in > out `echo d`"),
+            vec!["cat", "a", "grep", "x", "cat", "b", "echo", "c", "in", "out", "echo", "d"]
+        );
+        assert_eq!(
+            normalize_token(r".\docs\A9-PLAN.md"),
+            "docs/A9-PLAN.md"
+        );
+        assert_eq!(normalize_token("././src/x"), "src/x");
+        assert_eq!(
+            normalize_token(r"C:\repo\docs\A9-PLAN.md"),
+            "C:/repo/docs/A9-PLAN.md"
+        );
+        assert_eq!(
+            command_from_arguments_json(r#"{"command":"cat docs/A9-PLAN.md"}"#).as_deref(),
+            Some("cat docs/A9-PLAN.md")
+        );
+        assert_eq!(command_from_arguments_json("not json"), None);
+        assert_eq!(command_from_arguments_json(r#"{"cwd":"x"}"#), None);
+    }
+
+    #[test]
+    fn command_bypass_matches_extensions_paths_absolute_and_multi_file_commands() {
+        let extensions = vec![".MD".to_string()];
+        let paths = vec!["docs/A9-PLAN.md".to_string(), "AGENTS.md".to_string()];
+        assert!(command_bypasses("cat src/notes.md", &extensions, &[]));
+        assert!(command_bypasses(r"cat .\docs\A9-PLAN.md", &extensions, &[]));
+        assert!(command_bypasses(r#"cat "docs/A9-PLAN.md""#, &extensions, &[]));
+        assert!(!command_bypasses("cat src/main.rs", &extensions, &paths));
+        assert!(command_bypasses("cat docs/A9-PLAN.md", &[], &paths));
+        assert!(command_bypasses(r#"cat "docs/A9-PLAN.md""#, &[], &paths));
+        assert!(command_bypasses(r"cat .\docs\A9-PLAN.md", &[], &paths));
+        assert!(command_bypasses(r"cat C:\repo\docs\A9-PLAN.md", &[], &paths));
+        assert!(command_bypasses("cat docs/A9-PLAN.md src/main.rs", &[], &paths));
+        assert!(command_bypasses("cat AGENTS.md", &[], &paths));
+        assert!(!command_bypasses("cat src/main.rs", &[], &[]));
+        assert!(!command_bypasses("echo docs/A9-PLAN.md.bak", &[], &paths));
     }
 }

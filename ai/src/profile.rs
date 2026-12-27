@@ -142,6 +142,13 @@ pub struct Profile {
     /// Minimum canonical tool-result byte length eligible for trimming;
     /// omitted means the intrinsic 8,192-byte default. Positive integer.
     pub intelligent_tool_result_trim_threshold_bytes: Option<usize>,
+    /// Comma-separated file extensions whose producing command exempts a
+    /// tool result from trimming; each starts with `.` and contains no path
+    /// separator. Omitted means the empty list.
+    pub intelligent_tool_result_trim_bypass_extensions: Option<Vec<String>>,
+    /// Comma-separated repo-relative paths whose producing command exempts a
+    /// tool result from trimming. Omitted means the empty list.
+    pub intelligent_tool_result_trim_bypass_paths: Option<Vec<String>>,
     /// The `[capabilities]` section, typed. The
     /// default (an omitted section or omitted `shell`)
     /// leaves shell disabled. The retired `need` key is
@@ -409,7 +416,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     let table = value
         .as_table()
         .ok_or_else(|| malformed("the file does not hold a TOML table".to_string()))?;
-    const KEYS: [&str; 15] = [
+    const KEYS: [&str; 17] = [
         "provider",
         "model",
         "system_prompt_extra",
@@ -424,12 +431,14 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         "context_management",
         "intelligent_tool_result_trim",
         "intelligent_tool_result_trim_threshold_bytes",
+        "intelligent_tool_result_trim_bypass_extensions",
+        "intelligent_tool_result_trim_bypass_paths",
         "capabilities",
     ];
     for key in table.keys() {
         if !KEYS.contains(&key.as_str()) {
             return Err(malformed(format!(
-                "unknown key '{key}' — a profile may only set provider, model, system_prompt_extra, context_policy, max_inline_output_bytes, max_inline_output_lines, max_parallel_shell_calls, checkpoint_activation_percent, checkpoint_interval_rounds, collapse_trigger_percent, collapse_target_percent, context_management, intelligent_tool_result_trim, intelligent_tool_result_trim_threshold_bytes and [capabilities] (credentials and endpoints belong to provider definitions, never to a profile)"
+                "unknown key '{key}' — a profile may only set provider, model, system_prompt_extra, context_policy, max_inline_output_bytes, max_inline_output_lines, max_parallel_shell_calls, checkpoint_activation_percent, checkpoint_interval_rounds, collapse_trigger_percent, collapse_target_percent, context_management, intelligent_tool_result_trim, intelligent_tool_result_trim_threshold_bytes, intelligent_tool_result_trim_bypass_extensions, intelligent_tool_result_trim_bypass_paths and [capabilities] (credentials and endpoints belong to provider definitions, never to a profile)"
             )));
         }
     }
@@ -610,6 +619,93 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
                 Some(number)
             }
         };
+    let comma_list_field = |key: &str| -> Result<Option<String>, ProfileError> {
+        let Some(value) = table.get(key) else {
+            return Ok(None);
+        };
+        let raw = value.as_str().ok_or_else(|| {
+            malformed(format!("'{key}' must be a string (comma-separated list)"))
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Some(String::new()));
+        }
+        Ok(Some(trimmed.to_string()))
+    };
+    let intelligent_tool_result_trim_bypass_extensions =
+        match comma_list_field("intelligent_tool_result_trim_bypass_extensions")? {
+            None => None,
+            Some(raw) if raw.is_empty() => Some(Vec::new()),
+            Some(raw) => {
+                let mut entries = Vec::new();
+                for part in raw.split(',') {
+                    let entry = part.trim();
+                    if entry.is_empty() {
+                        return Err(malformed(
+                            "'intelligent_tool_result_trim_bypass_extensions' contains an empty entry"
+                                .to_string(),
+                        ));
+                    }
+                    if !entry.starts_with('.') {
+                        return Err(malformed(format!(
+                            "'intelligent_tool_result_trim_bypass_extensions' entry '{entry}' must start with '.'"
+                        )));
+                    }
+                    if entry.contains('/') || entry.contains('\\') {
+                        return Err(malformed(format!(
+                            "'intelligent_tool_result_trim_bypass_extensions' entry '{entry}' must not contain a path separator"
+                        )));
+                    }
+                    entries.push(entry.to_string());
+                }
+                Some(entries)
+            }
+        };
+    let intelligent_tool_result_trim_bypass_paths =
+        match comma_list_field("intelligent_tool_result_trim_bypass_paths")? {
+            None => None,
+            Some(raw) if raw.is_empty() => Some(Vec::new()),
+            Some(raw) => {
+                let mut entries = Vec::new();
+                for part in raw.split(',') {
+                    let entry = part.trim();
+                    if entry.is_empty() {
+                        return Err(malformed(
+                            "'intelligent_tool_result_trim_bypass_paths' contains an empty entry"
+                                .to_string(),
+                        ));
+                    }
+                    let normalized = entry.replace('\\', "/");
+                    let bytes = normalized.as_bytes();
+                    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                        return Err(malformed(format!(
+                            "'intelligent_tool_result_trim_bypass_paths' entry '{entry}' must be relative (no drive letter)"
+                        )));
+                    }
+                    if normalized.starts_with('/') {
+                        return Err(malformed(format!(
+                            "'intelligent_tool_result_trim_bypass_paths' entry '{entry}' must be relative (no leading '/' or '\\')"
+                        )));
+                    }
+                    let mut stripped = normalized.as_str();
+                    while let Some(rest) = stripped.strip_prefix("./") {
+                        stripped = rest;
+                    }
+                    if stripped.is_empty() {
+                        return Err(malformed(format!(
+                            "'intelligent_tool_result_trim_bypass_paths' entry '{entry}' must name a file"
+                        )));
+                    }
+                    if stripped.split('/').any(|component| component == "..") {
+                        return Err(malformed(format!(
+                            "'intelligent_tool_result_trim_bypass_paths' entry '{entry}' must not contain a '..' component"
+                        )));
+                    }
+                    entries.push(stripped.to_string());
+                }
+                Some(entries)
+            }
+        };
     let effective_trigger =
         collapse_trigger_percent.unwrap_or(DEFAULT_COLLAPSE_TRIGGER_PERCENT);
     let effective_target =
@@ -635,6 +731,8 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         context_management,
         intelligent_tool_result_trim,
         intelligent_tool_result_trim_threshold_bytes,
+        intelligent_tool_result_trim_bypass_extensions,
+        intelligent_tool_result_trim_bypass_paths,
         capabilities,
     })
 }
@@ -894,6 +992,28 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
                 .unwrap_or(DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES)
         ));
     }
+    if explicit || profile.intelligent_tool_result_trim_bypass_extensions.is_some() {
+        let extensions = profile
+            .intelligent_tool_result_trim_bypass_extensions
+            .as_deref()
+            .unwrap_or(&[])
+            .join(",");
+        text.push_str(&format!(
+            "intelligent_tool_result_trim_bypass_extensions = {}\n",
+            basic(&extensions)
+        ));
+    }
+    if explicit || profile.intelligent_tool_result_trim_bypass_paths.is_some() {
+        let paths = profile
+            .intelligent_tool_result_trim_bypass_paths
+            .as_deref()
+            .unwrap_or(&[])
+            .join(",");
+        text.push_str(&format!(
+            "intelligent_tool_result_trim_bypass_paths = {}\n",
+            basic(&paths)
+        ));
+    }
     // The capabilities section (SE1): a capture writes `shell`
     // explicitly at its resolved value; a plain render writes it
     // only when it departs from the intrinsic default (false), so
@@ -934,6 +1054,8 @@ pub fn profile_template(name: &str) -> String {
          # context_management = \"checkpoint\"\n\
          # intelligent_tool_result_trim = \"on\"\n\
          # intelligent_tool_result_trim_threshold_bytes = 8192\n\
+         # intelligent_tool_result_trim_bypass_extensions = \"\"\n\
+         # intelligent_tool_result_trim_bypass_paths = \"\"\n\
          \n\
          # [capabilities]\n\
          # shell = false\n"
@@ -1049,6 +1171,12 @@ pub struct ProfileChanges {
     /// `Some(Some(bytes))` sets the trim threshold; `Some(None)` clears it
     /// back to the intrinsic 8,192-byte default.
     pub intelligent_tool_result_trim_threshold_bytes: Option<Option<usize>>,
+    /// `Some(Some(entries))` sets the bypass extension list; `Some(None)`
+    /// clears it back to the intrinsic empty default.
+    pub intelligent_tool_result_trim_bypass_extensions: Option<Option<Vec<String>>>,
+    /// `Some(Some(entries))` sets the bypass path list; `Some(None)`
+    /// clears it back to the intrinsic empty default.
+    pub intelligent_tool_result_trim_bypass_paths: Option<Option<Vec<String>>>,
     /// The `[capabilities] shell` setting (SE1):
     /// `Some(Some(b))` sets it, `Some(None)` clears
     /// it (back to the intrinsic default, disabled).
@@ -1188,6 +1316,20 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
             &mut out,
             "intelligent_tool_result_trim_threshold_bytes",
             threshold.as_ref().map(|bytes| bytes.to_string()),
+        );
+    }
+    if let Some(extensions) = &changes.intelligent_tool_result_trim_bypass_extensions {
+        set_scalar_span(
+            &mut out,
+            "intelligent_tool_result_trim_bypass_extensions",
+            extensions.as_ref().map(|entries| basic(&entries.join(","))),
+        );
+    }
+    if let Some(paths) = &changes.intelligent_tool_result_trim_bypass_paths {
+        set_scalar_span(
+            &mut out,
+            "intelligent_tool_result_trim_bypass_paths",
+            paths.as_ref().map(|entries| basic(&entries.join(","))),
         );
     }
     if let Some(shell) = &changes.shell {
@@ -2451,6 +2593,14 @@ fn apply_profile_limits(cfg: &mut AiConfig, profile: &Profile) {
     cfg.intelligent_tool_result_trim_threshold_bytes = profile
         .intelligent_tool_result_trim_threshold_bytes
         .unwrap_or(DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES);
+    cfg.intelligent_tool_result_trim_bypass_extensions = profile
+        .intelligent_tool_result_trim_bypass_extensions
+        .clone()
+        .unwrap_or_default();
+    cfg.intelligent_tool_result_trim_bypass_paths = profile
+        .intelligent_tool_result_trim_bypass_paths
+        .clone()
+        .unwrap_or_default();
 }
 
 /// Resolve the effective configuration under a
@@ -4198,6 +4348,192 @@ mod nt1_step4_profile_tests {
             IntelligentToolResultTrim::On
         );
         assert_eq!(resolved.intelligent_tool_result_trim_threshold_bytes, 8192);
+    }
+
+    #[test]
+    fn intelligent_tool_result_trim_bypass_lists_validate_resolve_render_and_edit() {
+        let slice = AiSlice::default();
+        let providers = providers();
+        let builtin =
+            resolve_profile_config(&providers, &slice, &Profile::builtin_default()).unwrap();
+        assert!(builtin.intelligent_tool_result_trim_bypass_extensions.is_empty());
+        assert!(builtin.intelligent_tool_result_trim_bypass_paths.is_empty());
+        let omitted = parse_profile("r", "provider = \"Alpha\"\n").unwrap();
+        assert_eq!(omitted.intelligent_tool_result_trim_bypass_extensions, None);
+        assert_eq!(omitted.intelligent_tool_result_trim_bypass_paths, None);
+        let resolved = resolve_profile_config(&providers, &slice, &omitted).unwrap();
+        assert!(resolved.intelligent_tool_result_trim_bypass_extensions.is_empty());
+        assert!(resolved.intelligent_tool_result_trim_bypass_paths.is_empty());
+        let explicit_empty = parse_profile(
+            "r",
+            "provider = \"Alpha\"\nintelligent_tool_result_trim_bypass_extensions = \"\"\nintelligent_tool_result_trim_bypass_paths = \"  \"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            explicit_empty.intelligent_tool_result_trim_bypass_extensions,
+            Some(Vec::new())
+        );
+        assert_eq!(
+            explicit_empty.intelligent_tool_result_trim_bypass_paths,
+            Some(Vec::new())
+        );
+
+        let text = "provider = \"Alpha\"\n\
+                    intelligent_tool_result_trim_bypass_extensions = \".MD, .toml\"\n\
+                    intelligent_tool_result_trim_bypass_paths = 'docs\\A9-PLAN.md, ./AGENTS.md'\n";
+        let profile = parse_profile("r", text).unwrap();
+        assert_eq!(
+            profile.intelligent_tool_result_trim_bypass_extensions,
+            Some(vec![".MD".to_string(), ".toml".to_string()])
+        );
+        assert_eq!(
+            profile.intelligent_tool_result_trim_bypass_paths,
+            Some(vec!["docs/A9-PLAN.md".to_string(), "AGENTS.md".to_string()])
+        );
+        let cfg = resolve_profile_config(&providers, &slice, &profile).unwrap();
+        assert_eq!(
+            cfg.intelligent_tool_result_trim_bypass_extensions,
+            vec![".MD".to_string(), ".toml".to_string()]
+        );
+        assert_eq!(
+            cfg.intelligent_tool_result_trim_bypass_paths,
+            vec!["docs/A9-PLAN.md".to_string(), "AGENTS.md".to_string()]
+        );
+        let switched =
+            apply_profile_overrides(&providers, &slice, &profile, &cfg, Some("Beta"), None)
+                .unwrap();
+        assert_eq!(
+            switched.intelligent_tool_result_trim_bypass_extensions,
+            vec![".MD".to_string(), ".toml".to_string()]
+        );
+        assert_eq!(
+            switched.intelligent_tool_result_trim_bypass_paths,
+            vec!["docs/A9-PLAN.md".to_string(), "AGENTS.md".to_string()]
+        );
+        let mut applied = AiConfig::default();
+        profile.apply_limits(&mut applied);
+        assert_eq!(
+            applied.intelligent_tool_result_trim_bypass_extensions,
+            vec![".MD".to_string(), ".toml".to_string()]
+        );
+        assert_eq!(
+            applied.intelligent_tool_result_trim_bypass_paths,
+            vec!["docs/A9-PLAN.md".to_string(), "AGENTS.md".to_string()]
+        );
+
+        let rendered = render_profile(&profile, None);
+        assert!(
+            rendered.contains("intelligent_tool_result_trim_bypass_extensions = \".MD,.toml\""),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "intelligent_tool_result_trim_bypass_paths = \"docs/A9-PLAN.md,AGENTS.md\""
+            ),
+            "{rendered}"
+        );
+        assert_eq!(parse_profile("r", &rendered).unwrap(), profile);
+        let capture = render_capture(&Profile::builtin_default(), None);
+        assert!(
+            capture.contains("intelligent_tool_result_trim_bypass_extensions = \"\""),
+            "{capture}"
+        );
+        assert!(
+            capture.contains("intelligent_tool_result_trim_bypass_paths = \"\""),
+            "{capture}"
+        );
+        let template = profile_template("r");
+        assert!(
+            template.contains("# intelligent_tool_result_trim_bypass_extensions = \"\""),
+            "{template}"
+        );
+        assert!(
+            template.contains("# intelligent_tool_result_trim_bypass_paths = \"\""),
+            "{template}"
+        );
+        assert!(parse_profile("r", &template).is_ok());
+
+        for invalid in [
+            "intelligent_tool_result_trim_bypass_extensions = \"md\"\n",
+            "intelligent_tool_result_trim_bypass_extensions = \".md,.m/d\"\n",
+            "intelligent_tool_result_trim_bypass_extensions = '.md,.m\\d'\n",
+            "intelligent_tool_result_trim_bypass_extensions = 7\n",
+            "intelligent_tool_result_trim_bypass_extensions = \".md,\"\n",
+        ] {
+            let err = parse_profile("x", invalid).unwrap_err().to_string();
+            assert!(
+                err.contains("intelligent_tool_result_trim_bypass_extensions"),
+                "{invalid}: {err}"
+            );
+        }
+        for invalid in [
+            "intelligent_tool_result_trim_bypass_paths = \"/docs/A9-PLAN.md\"\n",
+            "intelligent_tool_result_trim_bypass_paths = '\\docs\\A9-PLAN.md'\n",
+            "intelligent_tool_result_trim_bypass_paths = 'C:\\repo\\docs\\A9-PLAN.md'\n",
+            "intelligent_tool_result_trim_bypass_paths = \"C:/repo/docs/A9-PLAN.md\"\n",
+            "intelligent_tool_result_trim_bypass_paths = \"../docs/A9-PLAN.md\"\n",
+            "intelligent_tool_result_trim_bypass_paths = \"docs/../A9-PLAN.md\"\n",
+            "intelligent_tool_result_trim_bypass_paths = 7\n",
+            "intelligent_tool_result_trim_bypass_paths = \"docs/A9-PLAN.md,\"\n",
+        ] {
+            let err = parse_profile("x", invalid).unwrap_err().to_string();
+            assert!(
+                err.contains("intelligent_tool_result_trim_bypass_paths"),
+                "{invalid}: {err}"
+            );
+        }
+        let dir = crate::temp::TestDir::new("trim-bypass-profile-load");
+        let profiles = dir.path().join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        for (field, body) in [
+            (
+                "intelligent_tool_result_trim_bypass_extensions",
+                "provider = \"Alpha\"\nintelligent_tool_result_trim_bypass_extensions = \"md\"\n",
+            ),
+            (
+                "intelligent_tool_result_trim_bypass_paths",
+                "provider = \"Alpha\"\nintelligent_tool_result_trim_bypass_paths = \"/docs/A9-PLAN.md\"\n",
+            ),
+        ] {
+            std::fs::write(profiles.join("bad.toml"), body).unwrap();
+            let err = load_profile(&profiles, "bad").unwrap_err().to_string();
+            assert!(err.contains(field), "{body}: {err}");
+        }
+
+        let edited = edit_profile_text(
+            "provider = \"Alpha\" # keep\n",
+            &ProfileChanges {
+                intelligent_tool_result_trim_bypass_extensions: Some(Some(vec![
+                    ".md".to_string(),
+                    ".toml".to_string(),
+                ])),
+                intelligent_tool_result_trim_bypass_paths: Some(Some(vec![
+                    "docs/A9-PLAN.md".to_string(),
+                ])),
+                ..ProfileChanges::default()
+            },
+        );
+        assert!(edited.contains("# keep"), "{edited}");
+        let parsed = parse_profile("r", &edited).unwrap();
+        assert_eq!(
+            parsed.intelligent_tool_result_trim_bypass_extensions,
+            Some(vec![".md".to_string(), ".toml".to_string()])
+        );
+        assert_eq!(
+            parsed.intelligent_tool_result_trim_bypass_paths,
+            Some(vec!["docs/A9-PLAN.md".to_string()])
+        );
+        let cleared = edit_profile_text(
+            &edited,
+            &ProfileChanges {
+                intelligent_tool_result_trim_bypass_extensions: Some(None),
+                intelligent_tool_result_trim_bypass_paths: Some(None),
+                ..ProfileChanges::default()
+            },
+        );
+        let parsed = parse_profile("r", &cleared).unwrap();
+        assert_eq!(parsed.intelligent_tool_result_trim_bypass_extensions, None);
+        assert_eq!(parsed.intelligent_tool_result_trim_bypass_paths, None);
     }
 
 }

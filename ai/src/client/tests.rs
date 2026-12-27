@@ -4955,4 +4955,6 @@ fn intelligent_tool_result_trim_parse_is_strict_and_defaults_are_on_8192() {
     let cfg = AiConfig::default();
     assert_eq!(cfg.intelligent_tool_result_trim, IntelligentToolResultTrim::On);
     assert_eq!(cfg.intelligent_tool_result_trim_threshold_bytes, 8192);
+    assert!(cfg.intelligent_tool_result_trim_bypass_extensions.is_empty());
+    assert!(cfg.intelligent_tool_result_trim_bypass_paths.is_empty());
 }
