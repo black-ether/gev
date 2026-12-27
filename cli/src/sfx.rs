@@ -248,6 +248,8 @@ fn error_wav() -> Vec<u8> {
 struct Player {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     child: Arc<Mutex<Option<std::process::Child>>>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    generation: Arc<AtomicU64>,
 }
 
 impl Player {
@@ -307,25 +309,56 @@ fn play(wav_bytes: &[u8], looping: bool, player: &Player) {
     if std::fs::write(&path, wav_bytes).is_err() {
         return;
     }
-    let mut command = std::process::Command::new("afplay");
-    if looping {
-        // No loop flag: a shell wrapper replays until killed.
-        command = std::process::Command::new("sh");
-        command
-            .arg("-c")
-            .arg("while afplay \"$1\"; do :; done")
-            .arg("gev-sfx")
-            .arg(&path);
-    } else {
-        command.arg(&path);
+    let spawn = |path: &std::path::Path| {
+        std::process::Command::new("afplay")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()
+    };
+    if !looping {
+        *player.child.lock().unwrap() = spawn(&path);
+        return;
     }
-    let child = command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok();
-    *player.child.lock().unwrap() = child;
+    // afplay has no loop flag: a thread replays it until stop()
+    // bumps the generation and kills the current child. No shell.
+    let generation = player.generation.load(Ordering::SeqCst);
+    let player = player.clone();
+    std::thread::spawn(move || loop {
+        if player.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let Some(child) = spawn(&path) else { return };
+        let child_id = child.id();
+        *player.child.lock().unwrap() = Some(child);
+        loop {
+            if player.generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            let exited = {
+                let mut slot = player.child.lock().unwrap();
+                match slot.as_mut() {
+                    Some(current) if current.id() == child_id => {
+                        matches!(current.try_wait(), Ok(Some(_)) | Err(_))
+                    }
+                    _ => return,
+                }
+            };
+            if exited {
+                let mut slot = player.child.lock().unwrap();
+                if slot
+                    .as_ref()
+                    .is_some_and(|current| current.id() == child_id)
+                {
+                    *slot = None;
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
 }
 
 #[cfg(target_os = "linux")]
@@ -363,6 +396,7 @@ fn play(wav_bytes: &[u8], looping: bool, player: &Player) {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn stop(player: &Player) {
+    player.generation.fetch_add(1, Ordering::SeqCst);
     if let Some(mut child) = player.child.lock().unwrap().take() {
         let _ = child.kill();
         let _ = child.wait();
