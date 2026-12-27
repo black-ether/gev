@@ -1,4 +1,4 @@
-//! Embedded-recorder bootstrap tests, split out of `se1_shell.rs`:
+//! Embedded-recorder bootstrap tests, split out of the original monolithic shell test file:
 //! these are the only tests that call the process-global
 //! `bootstrap_embedded_logger`, whose writer must be the process's
 //! sole embedded recording and must signal readiness within a
@@ -6,7 +6,7 @@
 //! unrelated tests could starve that start (the Windows CI failure
 //! this split answers). In this binary the five tests serialise on
 //! `EMBEDDED_BOOTSTRAP_TEST_LOCK` as before, with no unrelated load.
-//! Harness items are the subset of se1_shell's helpers these tests
+//! Harness items are the subset of the `se1_shell_*` helpers these tests
 //! use, moved verbatim.
 
 

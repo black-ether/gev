@@ -407,7 +407,7 @@ sidecars separately in E, including inline observations. No spool or raw output 
 ### D2 completion gate
 
 Extend `ai/src/ailog.rs`, `exec/collector.rs`, `exec/worker_custody.rs`, Session tests and
-`ai/tests/se1_shell.rs`. Parse every line and referenced sidecar. Gate worker entry,
+`ai/tests/se1_shell_*.rs`. Parse every line and referenced sidecar. Gate worker entry,
 send-before-return, poll ownership, waiter claim/join/publication and seal. Force each winner
 against cancel, reset, replacement and last drop, including the late start case. Count transfers,
 joins, claims, actual writes, amendments and releases. Check repeated identical commands,

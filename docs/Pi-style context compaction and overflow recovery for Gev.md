@@ -138,7 +138,7 @@
      - does not extend canonical history with the completed assistant/result exchange,
      - ends the turn with an error notice,
      - and refuses later sends until reset (native.rs:415-469). This is a hard stop and conflicts with
-       preserving complete execution history; the test pins it at ai/tests/se1_shell.rs:4591-4650.
+       preserving complete execution history; the test pins it at ai/tests/se1_shell_context_bound.rs.
  - SOFT_CAP_TOKENS = 8000 is only a one-Enter warning based on host ChatMessage text (session.rs:29-31,
    :1232-1236; context.rs:24-33). It neither sees structured native tool history nor enforces a model
    window.

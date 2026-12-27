@@ -269,7 +269,7 @@ snapshots](../ai/src/session/observation.rs)
   outcome and cleanup evidence. Check D's default and overrides with no command, plus loss/privacy
   and the shared flush window during real execution.
 - Run `cargo test --locked --manifest-path ai/Cargo.toml --all-targets` and the same CLI command
-  with `cli/Cargo.toml`. Include `se1_shell`, `se3_a_admission` with test-support, `se3_embedded`,
+  with `cli/Cargo.toml`. Include `se1_shell_*`, `se3_a_admission` with test-support, `se3_embedded`,
   the launcher detector and a normal CLI build without test-support. Run the relevant native Unix or
   Windows supervisor suites on available native hosts. Check the editor build and affected
   regression tests through its existing Session path. Compare failures with exact baseline evidence

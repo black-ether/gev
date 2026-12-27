@@ -190,7 +190,7 @@ mod native {
     pub(crate) use imp::*;
 }
 
-// ---- Blocking HTTP stub (same blocking-socket discipline as se1_shell) ----
+// ---- Blocking HTTP stub (same blocking-socket discipline as the se1_shell_* harness) ----
 
 fn scrub_proxy_env() {
     static ONCE: std::sync::Once = std::sync::Once::new();

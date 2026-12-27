@@ -361,7 +361,7 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
 - **Enforced by:** `ai/src/session.rs` (no fetch rounds or NEED
   dispositions), `ai/src/context.rs` (no NEED prompt instructions or
   fetch promises), and the inert-NEED regression tests in
-  `ai/tests/ai_session.rs`, `ai/tests/se1_shell.rs`,
+  `ai/tests/ai_session.rs`, `ai/tests/se1_shell_foundation.rs`,
   `cli/tests/cli_pipes.rs` and `tui/src/app/tests/ai_chat.rs`.
 
 ### Native SHELL batches commit as complete exchanges
