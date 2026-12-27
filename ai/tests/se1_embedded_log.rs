@@ -412,6 +412,31 @@ fn wait_until(what: &str, timeout: Duration, mut cond: impl FnMut() -> bool) {
     }
 }
 
+/// Close the embedded recording and require `Complete`, waiting for
+/// the drain worker to flush first. Production `close()` caps its
+/// wait at 100 ms by design; on a slow runner the worker can need
+/// longer than that to publish the queued units, which made these
+/// tests fail with `Timeout` on macos-15-intel despite every event
+/// arriving intact. Begin the close, poll for the flushed
+/// `session_end` row with a generous deadline, then collect the
+/// receipt — the expected-events assertions after each call are
+/// unchanged.
+fn close_complete(
+    close: gev_ai::ailog::RecordingClose,
+    logger: &AiLogger,
+) {
+    close.begin_close();
+    wait_until("recording flush (session_end row)", Duration::from_secs(20), || {
+        std::fs::read_to_string(logger.session_dir().join("events.jsonl"))
+            .map(|text| text.contains("\"kind\":\"session_end\"") || text.contains("\"kind\": \"session_end\""))
+            .unwrap_or(false)
+    });
+    assert_eq!(
+        close.close(Instant::now() + Duration::from_secs(2)),
+        gev_ai::ailog::RecordingStatus::Complete
+    );
+}
+
 fn observations(session: &Session) -> Vec<&str> {
     session
         .history()
@@ -444,7 +469,7 @@ mod d2_replay;
 #[test]
 fn d2_mixed_turn_links_only_the_inserted_message() {
     let _bootstrap_lock = lock_unpoisoned(&EMBEDDED_BOOTSTRAP_TEST_LOCK);
-    use gev_ai::ailog::{bootstrap_embedded_logger, RecordingStatus};
+    use gev_ai::ailog::bootstrap_embedded_logger;
     let tmp = TempDir::new("mixed");
     let proposal = shell_json("echo same", None, None);
     let stub = start_stub(vec![
@@ -498,10 +523,7 @@ fn d2_mixed_turn_links_only_the_inserted_message() {
     d2_replay::check_live(&logger);
     release.send(()).unwrap();
     wait_turn_end(&mut session);
-    assert_eq!(
-        close.close(Instant::now() + Duration::from_secs(1)),
-        RecordingStatus::Complete
-    );
+    close_complete(close, &logger);
     d2_replay::check(&logger);
     let rows = events(&logger);
     assert_eq!(
@@ -568,7 +590,7 @@ fn d2_mixed_turn_links_only_the_inserted_message() {
 #[test]
 fn native_embedded_recorder_retires_claims_past_fixed_capacity() {
     let _bootstrap_lock = lock_unpoisoned(&EMBEDDED_BOOTSTRAP_TEST_LOCK);
-    use gev_ai::ailog::{bootstrap_embedded_logger, RecordingStatus};
+    use gev_ai::ailog::bootstrap_embedded_logger;
     let tmp = TempDir::new("native-retire");
     let request = shell_json("echo hi", None, None);
     let mut script: Vec<_> = (0..25)
@@ -605,10 +627,7 @@ fn native_embedded_recorder_retires_claims_past_fixed_capacity() {
     assert!(outcomes.iter().any(|outcome| matches!(outcome,
         Outcome::AnswerCompleted { disposition: AnswerDisposition::Final, .. }
     )));
-    assert_eq!(
-        close.close(Instant::now() + Duration::from_secs(2)),
-        RecordingStatus::Complete
-    );
+    close_complete(close, &logger);
     let rows = events(&logger);
     assert_eq!(events_of(&rows, "request_start").len(), 26);
     assert_eq!(events_of(&rows, "request_end").len(), 26);
@@ -630,7 +649,7 @@ fn native_embedded_recorder_retires_claims_past_fixed_capacity() {
 #[test]
 fn native_recordings_scrub_provider_ids_and_arguments_while_linking_invocations() {
     let _bootstrap_lock = lock_unpoisoned(&EMBEDDED_BOOTSTRAP_TEST_LOCK);
-    use gev_ai::ailog::{bootstrap_embedded_logger, RecordingStatus};
+    use gev_ai::ailog::bootstrap_embedded_logger;
     for mode in ["sync", "embedded"] {
         let tmp = TempDir::new(&format!("native-sidecar-{mode}"));
         let secret = "SECRET_PROVIDER_AND_ARGS";
@@ -688,10 +707,7 @@ fn native_recordings_scrub_provider_ids_and_arguments_while_linking_invocations(
             Outcome::AnswerCompleted { disposition: AnswerDisposition::Final, .. }
         )));
         if let Some((_, close)) = close {
-            assert_eq!(
-                close.close(Instant::now() + Duration::from_secs(2)),
-                RecordingStatus::Complete
-            );
+            close_complete(close, &logger);
         } else {
             logger.session_end();
         }
@@ -868,7 +884,7 @@ fn artifact_path_from(observation: &str) -> Option<PathBuf> {
 #[test]
 fn nt1_step4_embedded_recording_carries_artifact_metadata() {
     let _bootstrap_lock = lock_unpoisoned(&EMBEDDED_BOOTSTRAP_TEST_LOCK);
-    use gev_ai::ailog::{bootstrap_embedded_logger, RecordingStatus};
+    use gev_ai::ailog::bootstrap_embedded_logger;
     let tmp = TempDir::new("step4-embedded");
     let stub = start_stub(vec![reply_shell(&shell_json("echo big", None, None)), reply_one("done")]);
     let mut cfg = config(&tmp, &stub.base_url, true);
@@ -892,10 +908,7 @@ fn nt1_step4_embedded_recording_carries_artifact_metadata() {
     session.add_secret(Some("z"));
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
     let _ = wait_turn_end(&mut session);
-    assert_eq!(
-        close.close(Instant::now() + Duration::from_secs(1)),
-        RecordingStatus::Complete
-    );
+    close_complete(close, &logger);
     let rows = events(&logger);
     let ends = events_of(&rows, "execution_end");
     assert_eq!(ends.len(), 1);
@@ -914,7 +927,7 @@ fn nt1_step4_embedded_recording_carries_artifact_metadata() {
 #[test]
 fn r4_configured_key_and_credential_shaped_output_stay_raw_inline_overflow_and_recording() {
     let _bootstrap_lock = lock_unpoisoned(&EMBEDDED_BOOTSTRAP_TEST_LOCK);
-    use gev_ai::ailog::{bootstrap_embedded_logger, RecordingStatus};
+    use gev_ai::ailog::bootstrap_embedded_logger;
     let tmp = TempDir::new("r4-raw-fidelity");
     let key = "r4-configured-key-0123456789";
     let credential_shape = "sk-credential-shaped-canary-9876543210";
@@ -1017,10 +1030,7 @@ fn r4_configured_key_and_credential_shaped_output_stay_raw_inline_overflow_and_r
     let follow = String::from_utf8_lossy(&bodies[1]);
     assert!(follow.contains(credential_shape) && follow.contains(key));
     drop(bodies);
-    assert_eq!(
-        close.close(Instant::now() + Duration::from_secs(2)),
-        RecordingStatus::Complete
-    );
+    close_complete(close, &logger);
     let rows = events(&logger);
     let end = events_of(&rows, "execution_end");
     assert_eq!(end.len(), 1, "{rows:?}");
