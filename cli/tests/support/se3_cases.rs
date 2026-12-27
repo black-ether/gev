@@ -128,6 +128,17 @@ fn watchdog(mut ready: impl FnMut() -> bool) {
     }
 }
 
+fn watchdog_until(mut ready: impl FnMut() -> bool, deadline: Duration, waiting: &str) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(
+            start.elapsed() < deadline,
+            "timed out after {deadline:?} waiting for {waiting}"
+        );
+        std::thread::yield_now();
+    }
+}
+
 fn recording_rows(root: &Path) -> Vec<serde_json::Value> {
     std::fs::read_dir(root).into_iter().flatten().flatten()
         .filter_map(|entry| std::fs::read(entry.path().join("events.jsonl")).ok())
@@ -663,10 +674,16 @@ fn d2_health_survives_recording_faults() {
                     s.send("q", vec![ChatMessage::user("q".into())], &target),
                     SendOutcome::Dispatched
                 );
-                watchdog(|| {
-                    s.poll();
-                    s.live_dispatch().is_some()
-                });
+                watchdog_until(
+                    || {
+                        s.poll();
+                        s.live_dispatch().is_some()
+                    },
+                    Duration::from_secs(60),
+                    &format!(
+                        "stage {stage} (unwind={unwind}, unresolved={unresolved}, transfer={transfer}) initial dispatch"
+                    ),
+                );
                 wait.recv_timeout(Duration::from_secs(5)).unwrap();
                 if let Some(r) = &mut recording {
                     r.fault(stage, unwind);
@@ -675,15 +692,22 @@ fn d2_health_survives_recording_faults() {
                     s.reset();
                 }
                 resume.send(()).unwrap();
-                watchdog(|| {
-                    if transfer {
-                        s.retirement_summary().is_some()
-                    } else {
-                        s.poll()
-                            .iter()
-                            .any(|o| matches!(o, Outcome::TurnEnded))
-                    }
-                });
+                watchdog_until(
+                    || {
+                        if transfer {
+                            s.retirement_summary().is_some()
+                        } else {
+                            s.poll()
+                                .iter()
+                                .any(|o| matches!(o, Outcome::TurnEnded))
+                        }
+                    },
+                    Duration::from_secs(60),
+                    &format!(
+                        "stage {stage} (unwind={unwind}, unresolved={unresolved}, transfer={transfer}) {}",
+                        if transfer { "retirement" } else { "turn end" }
+                    ),
+                );
                 let mut health = health::Health::default();
                 health.record(executor.shutdown(Duration::ZERO));
                 health.reconcile(health::Snapshot {
