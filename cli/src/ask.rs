@@ -26,6 +26,8 @@ pub(super) struct AskSpec {
     pub(super) selection: Selection,
     pub(super) log: bool,
     pub(super) longer: bool,
+    /// `--raw`: print committed answers unrendered.
+    pub(super) raw: bool,
     pub(super) backend: daemon::Backend,
     /// The PG4 session selection as given on the
     /// command line (`new` or a session id); `None`
@@ -80,7 +82,7 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
                 daemon::SessionSel::resume(value.clone())
             }
         });
-        deliver_plain(daemon::ask(
+        deliver_plain(spec.raw, daemon::ask(
             &turn,
             &spec.selection,
             CLI_SYSTEM_PROMPT,
@@ -105,15 +107,24 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
             prepared,
             spec.log,
             spec.longer,
+            spec.raw,
             &ai_path,
             state_path.as_deref(),
         )
     }
 }
 
-pub(super) fn deliver_plain(result: Result<String, i32>) -> i32 {
+pub(super) fn deliver_plain(raw: bool, result: Result<String, i32>) -> i32 {
     match result {
         Ok(answer) => {
+            let answer = crate::render::render_answer(
+                &answer,
+                &crate::render::Gate::from_env(if raw {
+                    crate::render::RenderMode::Never
+                } else {
+                    crate::render::RenderMode::Auto
+                }),
+            );
             let stdout = std::io::stdout();
             let mut lock = stdout.lock();
             let _ = lock.write_all(answer.as_bytes());

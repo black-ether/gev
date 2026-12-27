@@ -464,7 +464,7 @@ pub(crate) fn child(case: &str, outstanding: bool) -> i32 {
         _ => 1,
     };
     assert_eq!(completion.original, original);
-    completion.deliver(std::io::stdout().lock(), &stop)
+    completion.deliver(std::io::stdout().lock(), &stop, true)
 }
 
 pub(crate) fn shell_ask(case: &str) -> i32 {
@@ -481,6 +481,7 @@ pub(crate) fn shell_ask(case: &str) -> i32 {
             question: "question",
             message: "question".into(),
             target: &TargetInfo { kind: "document", ranges: vec![], breadcrumb: String::new() },
+            raw: true,
         },
         Some(scope()),
         diagnostics::Diagnostics::stderr(),

@@ -73,7 +73,15 @@ pub(crate) fn read_terminal_line(prompt: &str, latch: &AtomicBool) -> LineRead {
     }
 }
 
-pub(crate) fn write_answer(answer: &str) -> bool {
+pub(crate) fn write_answer(answer: &str, raw: bool) -> bool {
+    let answer = crate::render::render_answer(
+        answer,
+        &crate::render::Gate::from_env(if raw {
+            crate::render::RenderMode::Never
+        } else {
+            crate::render::RenderMode::Auto
+        }),
+    );
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
     if lock.write_all(answer.as_bytes()).is_err() {
@@ -114,6 +122,7 @@ pub(crate) fn run_plain_loop(
     setting: Setting,
     announce: Option<&str>,
     initial: Option<ChatTurn>,
+    raw: bool,
     latch: &AtomicBool,
     mut read: impl FnMut() -> LineRead,
 ) -> i32 {
@@ -183,7 +192,7 @@ pub(crate) fn run_plain_loop(
                 break;
             }
             if let Ok(answer) = output.finish() {
-                let _ = write_answer(&answer);
+                let _ = write_answer(&answer, raw);
             }
         }
         match read() {
@@ -214,6 +223,7 @@ pub(crate) fn run_shell_loop(
     scope: Option<gev_ai::exec::ExecScope>,
     announce: Option<&str>,
     initial: Option<ChatTurn>,
+    raw: bool,
     latch: &AtomicBool,
     mut read: impl FnMut() -> LineRead,
 ) -> i32 {
@@ -248,7 +258,7 @@ pub(crate) fn run_shell_loop(
             if let Some(turn) = pending.take() {
                 match chat.run_turn(&turn.question, turn.first_message, &turn.target, latch) {
                     Ok(Some(answer)) => {
-                        let _ = write_answer(&answer);
+                        let _ = write_answer(&answer, raw);
                     }
                     Ok(None) => {}
                     Err(reason) => {
@@ -277,10 +287,11 @@ pub(crate) fn run_ask_longer(
     prepared: PreparedAsk,
     ai_path: &Path,
     state_path: Option<&Path>,
+    raw: bool,
 ) -> i32 {
     let interrupt = LoopInterrupt::install();
     let latch = interrupt.latch();
-    run_ask_longer_with_reader(turn, prepared, ai_path, state_path, latch, || {
+    run_ask_longer_with_reader(turn, prepared, ai_path, state_path, raw, latch, || {
         read_terminal_line("> ", latch)
     })
 }
@@ -290,6 +301,7 @@ pub(crate) fn run_ask_longer_with_reader(
     prepared: PreparedAsk,
     ai_path: &Path,
     state_path: Option<&Path>,
+    raw: bool,
     latch: &AtomicBool,
     mut read: impl FnMut() -> LineRead,
 ) -> i32 {
@@ -326,6 +338,7 @@ pub(crate) fn run_ask_longer_with_reader(
             scope,
             Some(&announce),
             Some(initial),
+            raw,
             latch,
             &mut read,
         )
@@ -338,6 +351,7 @@ pub(crate) fn run_ask_longer_with_reader(
             setting,
             Some(&announce),
             Some(initial),
+            raw,
             latch,
             &mut read,
         )

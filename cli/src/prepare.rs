@@ -399,17 +399,18 @@ pub(super) fn dispatch_after_prepare(
     prepared: PreparedAsk,
     log: bool,
     longer: bool,
+    raw: bool,
     ai_path: &Path,
     state_path: Option<&Path>,
 ) -> i32 {
     use shell_scope::ShellPreparation;
 
     if longer {
-        return crate::chat::run_ask_longer(turn, prepared, ai_path, state_path);
+        return crate::chat::run_ask_longer(turn, prepared, ai_path, state_path, raw);
     }
     let scope = match shell_scope::prepare(&prepared, ai_path, state_path) {
         Ok(ShellPreparation::Disabled) => {
-            return deliver_plain(dispatch_plain_after_prepare(
+            return deliver_plain(raw, dispatch_plain_after_prepare(
                 turn, &prepared.config, prepared.store, prepared.log_dir.as_deref(), log,
             ));
         }
@@ -433,6 +434,7 @@ pub(super) fn dispatch_after_prepare(
             question: &turn.question,
             message,
             target: &turn.target,
+            raw,
         },
         scope,
         Diagnostics::stderr(),

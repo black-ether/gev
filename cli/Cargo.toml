@@ -21,6 +21,10 @@ path = "src/main.rs"
 # (Jojo, 2026-12-11 — session-wall route 4) and join
 # this manifest when the wall mode lands.
 gev-ai = { path = "../ai" }
+# Markdown answer rendering (2026-12-26, Jo): pulldown-cmark parses,
+# cli/src/render.rs is the hand-rolled ANSI skin + gate. Measured
+# ~+0.43 MB stripped as a prototype; mdcat was rejected at +20.9 MB.
+pulldown-cmark = { version = "=0.13.6", default-features = false }
 # Terminal raw mode (A8b, plan B3 — the
 # dependency decision deferred from A8a.1 and
 # exercised here): std has no terminal echo

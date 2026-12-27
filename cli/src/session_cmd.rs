@@ -329,6 +329,7 @@ fn session_resume(args: &[String]) -> i32 {
             scope,
             None,
             None,
+            false,
             latch,
             read,
         )
@@ -342,6 +343,7 @@ fn session_resume(args: &[String]) -> i32 {
             Setting::Off,
             None,
             None,
+            false,
             latch,
             read,
         )
@@ -384,7 +386,7 @@ fn print_resume_header(session: &Session, entry: &SessionEntry, prepared: &Prepa
         turns_phrase(session.turn_seq())
     );
     if let Some(answer) = session.last_answer() {
-        let _ = chat::write_answer(answer);
+        let _ = chat::write_answer(answer, false);
     }
     if let Some(summary) = session.last_turn_summary().cloned() {
         let mut display = PlainDisplay::new(&provider, &model, prepared.config.context_window);

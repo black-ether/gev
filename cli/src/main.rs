@@ -118,7 +118,9 @@
 //!
 //! Output contract: stdout carries ONLY the
 //! committed Final answer (buffered — no streamed
-//! deltas); progress,
+//! deltas), rendered as markdown on a terminal
+//! unless `--raw`; piped or redirected it is the
+//! raw markdown byte-for-byte. Progress,
 //! notices and errors go to stderr. Exit codes:
 //! 0 success, 1 runtime failure (refusals, network),
 //! 2 usage error, 3 unconfirmed shell shutdown, 130 interrupted.
@@ -139,6 +141,7 @@ mod prepare;
 mod profile_cmd;
 mod prompt;
 mod recording;
+mod render;
 mod session_cmd;
 mod session_driver;
 mod setup;
@@ -172,7 +175,7 @@ const HELP: &str = "\
 gev — ask a question, answered by your configured AI provider
 
 USAGE:
-    gev \"question\"             ask (gev --log \"question\": with research logging)
+    gev \"question\"             ask (gev --log \"question\": with research logging; --raw: answer unrendered)
     gev -a \"task\"              ask with autonomous SHELL execution (-a/--agent, this once)
     … | gev \"question\"         piped text is the document (no question: the question)
     gev -c \"instruction\"       print a shell command for it (--shell <name>: that dialect)
@@ -368,6 +371,7 @@ fn text_args(args: &[OsString]) -> Vec<String> {
 
 struct AskArgs {
     log: bool,
+    raw: bool,
     longer: bool,
     agent: bool,
     backend: Option<daemon::Backend>,
@@ -457,6 +461,7 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
     let mut parsed = AskArgs {
         log: false,
         longer: false,
+        raw: false,
         agent: false,
         backend: None,
         file: None,
@@ -490,6 +495,10 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
             }
             "--longer" => {
                 parsed.longer = true;
+                i += 1;
+            }
+            "--raw" => {
+                parsed.raw = true;
                 i += 1;
             }
             "--detach" => {
@@ -704,6 +713,7 @@ fn ai_route(
         },
         log: parsed.log,
         longer: parsed.longer,
+        raw: parsed.raw,
         backend,
         session: parsed.session,
         detach: parsed.detach,

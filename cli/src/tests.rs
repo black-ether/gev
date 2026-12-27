@@ -315,6 +315,11 @@ fn ask_flags_lead_and_the_question_follows() {
     let parsed = parse_ask_args(&tokens(&[])).unwrap();
     assert_eq!(parsed.question_tokens, None);
     assert!(!parsed.log && parsed.file.is_none());
+    assert!(!parsed.raw);
+
+    // --raw leads like --log and combines with it.
+    let parsed = parse_ask_args(&tokens(&["--raw", "--log", "hello"])).unwrap();
+    assert!(parsed.raw && parsed.log);
 }
 
 #[test]
@@ -4660,6 +4665,7 @@ fn longer_loop_runs_two_turns_in_one_recorded_session_and_ignores_empty_lines() 
         prepared,
         &home.ai(),
         Some(&home.state()),
+        true,
         &latch,
         read,
     );
@@ -4741,6 +4747,7 @@ fn longer_loop_works_with_agent_shell_enabled() {
         prepared,
         &home.ai(),
         Some(&home.state()),
+        true,
         &latch,
         read,
     );

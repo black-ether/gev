@@ -41,10 +41,10 @@ impl Completion {
     /// Consume the only delivery opportunity, including on a short write
     /// followed by failure. Neither the answer nor the original outcome
     /// depends on whether a warning reached stderr.
-    pub fn deliver(self, output: impl Write, interrupt: &AtomicBool) -> i32 {
+    pub fn deliver(self, output: impl Write, interrupt: &AtomicBool, raw: bool) -> i32 {
         super::deliver(
             self.answer.as_deref(), self.original != 0, self.health.clean(),
-            self.interrupted, interrupt, output,
+            self.interrupted, interrupt, output, raw,
         )
     }
 }
@@ -222,18 +222,18 @@ mod tests {
             };
             let mut partial = Broken::default();
             let latch = AtomicBool::new(false);
-            assert_eq!(make().deliver(&mut partial, &latch), expected);
+            assert_eq!(make().deliver(&mut partial, &latch, true), expected);
             assert_eq!(partial.writes, 2);
             assert_eq!(partial.bytes, b"an");
             let mut flush = Broken {
                 flush_failure: true,
                 ..Default::default()
             };
-            assert_eq!(make().deliver(&mut flush, &latch), expected);
+            assert_eq!(make().deliver(&mut flush, &latch, true), expected);
             assert_eq!(flush.bytes, b"answer\n");
             let mut ok = vec![];
             assert_eq!(
-                make().deliver(&mut ok, &latch),
+                make().deliver(&mut ok, &latch, true),
                 if expected == 1 { 0 } else { expected }
             );
             assert_eq!(ok, b"answer\n");
@@ -270,6 +270,6 @@ mod tests {
             recording: None,
             recording_wait: Duration::ZERO,
         };
-        assert_eq!(completion.deliver(InterruptOnWrite(&latch), &latch), 130);
+        assert_eq!(completion.deliver(InterruptOnWrite(&latch), &latch, true), 130);
     }
 }

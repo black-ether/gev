@@ -63,6 +63,7 @@ pub(crate) struct ShellAsk<'a> {
     pub question: &'a str,
     pub message: String,
     pub target: &'a TargetInfo,
+    pub raw: bool,
 }
 
 pub(crate) fn run_one_shot(
@@ -99,8 +100,9 @@ pub(crate) fn run_one_shot(
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
+        let raw = ask.raw;
         match EmbeddedOwner::run_one(ask, scope, interrupt, sink, live) {
-            Ok(completion) => return completion.deliver(output, interrupt),
+            Ok(completion) => return completion.deliver(output, interrupt, raw),
             Err((sink, live, reason)) => {
                 if let Some(live) = live {
                     live.finish();
@@ -139,7 +141,7 @@ pub(crate) fn run_one_shot(
             live.finish();
         }
         driver.finish_recording(sink, None, diagnostics::FlushWindow(Instant::now()));
-        deliver(turn.captured.answer.committed(), turn.failed, true, turn.interrupted, interrupt, output)
+        deliver(turn.captured.answer.committed(), turn.failed, true, turn.interrupted, interrupt, output, ask.raw)
     }
 }
 
@@ -223,8 +225,19 @@ fn deliver(
     interrupted: bool,
     interrupt: &AtomicBool,
     mut output: impl Write,
+    raw: bool,
 ) -> i32 {
-    let delivered = answer.is_some_and(|s| {
+    let rendered = answer.map(|s| {
+        crate::render::render_answer(
+            s,
+            &crate::render::Gate::from_env(if raw {
+                crate::render::RenderMode::Never
+            } else {
+                crate::render::RenderMode::Auto
+            }),
+        )
+    });
+    let delivered = rendered.as_deref().is_some_and(|s| {
         output.write_all(s.as_bytes()).is_ok()
             && (s.ends_with('\n') || output.write_all(b"\n").is_ok())
             && output.flush().is_ok()
