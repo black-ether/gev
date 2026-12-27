@@ -70,6 +70,7 @@ fn cfg(base_url: &str) -> AiConfig {
         intelligent_tool_result_trim_bypass_extensions: Vec::new(),
         intelligent_tool_result_trim_bypass_paths: Vec::new(),
         segment_retention: ai::SegmentRetention::Keep,
+        sfx: false,
         log_dir: None,
         profile_name: "default".to_string(),
         capabilities: ai::Capabilities::default(),
