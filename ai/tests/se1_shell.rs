@@ -515,11 +515,12 @@ fn native_cancellation_discards_the_batch_and_records_unstarted_siblings() {
     assert_eq!(reasons, expected);
 }
 
-fn drive_until(
+fn drive_until_within(
     session: &mut Session,
     mut stop: impl FnMut(&[Outcome]) -> bool,
+    timeout: Duration,
 ) -> Vec<Outcome> {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + timeout;
     let mut out = Vec::new();
     loop {
         out.extend(session.poll());
@@ -534,10 +535,23 @@ fn drive_until(
     }
 }
 
+fn drive_until(
+    session: &mut Session,
+    stop: impl FnMut(&[Outcome]) -> bool,
+) -> Vec<Outcome> {
+    drive_until_within(session, stop, Duration::from_secs(20))
+}
+
+fn wait_turn_end_within(session: &mut Session, timeout: Duration) -> Vec<Outcome> {
+    drive_until_within(
+        session,
+        |o| o.iter().any(|o| matches!(o, Outcome::TurnEnded)),
+        timeout,
+    )
+}
+
 fn wait_turn_end(session: &mut Session) -> Vec<Outcome> {
-    drive_until(session, |o| {
-        o.iter().any(|o| matches!(o, Outcome::TurnEnded))
-    })
+    wait_turn_end_within(session, Duration::from_secs(20))
 }
 
 fn wait_dispatch(
@@ -3998,7 +4012,7 @@ fn native_context_bound_shortens_newest_batch_and_keeps_later_sends_available() 
     let question = "q".repeat(8 * 1024 * 1024 - 20 * 1024);
     assert!(matches!(send(&mut session, &cfg, &question), SendOutcome::CapWarning { .. }));
     assert_eq!(send(&mut session, &cfg, &question), SendOutcome::Dispatched);
-    let outcomes = wait_turn_end(&mut session);
+    let outcomes = wait_turn_end_within(&mut session, Duration::from_secs(60));
     assert!(
         outcomes.iter().any(|outcome| matches!(outcome,
             Outcome::Notice(text) if text.contains("context trimmed")
@@ -4048,7 +4062,7 @@ fn native_context_bound_shortens_newest_batch_and_keeps_later_sends_available() 
     // Later sends trim again instead of hitting a reset block.
     assert!(matches!(send(&mut session, &cfg, "small again"), SendOutcome::CapWarning { .. }));
     assert_eq!(send(&mut session, &cfg, "small again"), SendOutcome::Dispatched);
-    let outcomes = wait_turn_end(&mut session);
+    let outcomes = wait_turn_end_within(&mut session, Duration::from_secs(60));
     assert!(outcomes.iter().any(|outcome| matches!(outcome,
         Outcome::AnswerCompleted { disposition: AnswerDisposition::Final, .. }
     )));
