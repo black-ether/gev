@@ -4702,7 +4702,12 @@ fn nt1_step4_quota_file_limit_deadline_and_cleanup() {
         Some(logger.clone()),
         Some(exec),
     );
-    session.test_set_spool_limits(200, 260, 4, Duration::from_millis(100));
+    // Generous writer deadline: this half asserts quota
+    // accounting, not settle timing — a short deadline
+    // degrades artifacts to inline-only on a loaded
+    // runner and breaks the quota assertions. Deadline
+    // behaviour is covered deterministically below.
+    session.test_set_spool_limits(200, 260, 4, Duration::from_secs(10));
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
     let (outs, _, _) = wait_dispatch(&mut session);
     assert!(outs.iter().any(|o| matches!(o, Outcome::AnswerCompleted { disposition: AnswerDisposition::ToolBatch, .. })));
