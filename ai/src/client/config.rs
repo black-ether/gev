@@ -476,6 +476,20 @@ impl SegmentRetention {
     }
 }
 
+fn parse_sfx_value(value: Option<&toml::Value>) -> Result<bool, String> {
+    match value {
+        None => Ok(false),
+        Some(toml::Value::String(raw)) => match raw.trim() {
+            "on" => Ok(true),
+            "off" => Ok(false),
+            other => Err(format!(
+                "'sfx' value '{other}' is not recognized — use \"on\" or \"off\""
+            )),
+        },
+        Some(_) => Err("'sfx' must be a string: \"on\" or \"off\"".to_string()),
+    }
+}
+
 fn parse_segment_retention_value(value: Option<&toml::Value>) -> Result<SegmentRetention, String> {
     let Some(value) = value else {
         return Ok(SegmentRetention::Keep);
@@ -596,6 +610,9 @@ pub struct AiConfig {
     /// from trimming (resolved profile setting, default empty). Compared
     /// case-insensitively.
     pub intelligent_tool_result_trim_bypass_paths: Vec<String>,
+    /// CLI sound effects (global `ai.toml` `sfx` setting; off by
+    /// default). Hosts gate playback on a terminal.
+    pub sfx: bool,
     /// Global `ai.toml` `segment_retention` setting carried with the
     /// resolved configuration so the shared Session setup can apply it.
     pub segment_retention: SegmentRetention,
@@ -645,6 +662,7 @@ impl Default for AiConfig {
                 DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES,
             intelligent_tool_result_trim_bypass_extensions: Vec::new(),
             intelligent_tool_result_trim_bypass_paths: Vec::new(),
+            sfx: false,
             segment_retention: SegmentRetention::Keep,
             log_dir: None,
             profile_name: "default".to_string(),
@@ -679,6 +697,9 @@ struct AiFile {
     /// Segment-file retention policy; kept as raw TOML so the strict
     /// loader reports malformed values and unknown spellings clearly.
     segment_retention: Option<toml::Value>,
+    /// CLI sound effects; raw TOML so the strict loader reports
+    /// malformed values clearly. `"on"` or `"off"`, default off.
+    sfx: Option<toml::Value>,
 }
 
 /// One `[[providers]]` entry as written in `ai.toml`.
@@ -827,6 +848,8 @@ pub struct AiProviders {
     pub log_dir: Option<String>,
     /// The global `segment_retention` policy from `ai.toml`.
     pub segment_retention: SegmentRetention,
+    /// The global `sfx` setting from `ai.toml` (default off).
+    pub sfx: bool,
     /// The initial-context policy from `ai.toml`'s
     /// `context_policy` key (see `ContextPolicy`);
     /// `Folded` when the key is absent or invalid.
@@ -886,6 +909,7 @@ impl Default for AiProviders {
             system_prompt_extra: String::new(),
             log_dir: None,
             segment_retention: SegmentRetention::Keep,
+            sfx: false,
             context_policy: ContextPolicy::default(),
             models: Vec::new(),
             model_errors: Vec::new(),
@@ -1018,7 +1042,9 @@ impl AiProviders {
             .map_err(|error| format!("ai.toml is not valid TOML: {error}"))?;
         let models = parse_model_metadata(file.models.as_ref())?;
         let retention = parse_segment_retention_value(file.segment_retention.as_ref())?;
+        let sfx = parse_sfx_value(file.sfx.as_ref())?;
         let mut out = Self::from_file(file);
+        out.sfx = sfx;
         out.models = models;
         out.model_errors.clear();
         out.segment_retention = retention;
@@ -1048,6 +1074,7 @@ impl AiProviders {
         let segment_retention =
             parse_segment_retention_value(file.segment_retention.as_ref())
                 .unwrap_or(SegmentRetention::Keep);
+        let sfx = parse_sfx_value(file.sfx.as_ref()).unwrap_or(false);
         let mut out = AiProviders {
             list: Vec::new(),
             preferred: file
@@ -1068,6 +1095,7 @@ impl AiProviders {
             // no custom destination and no disable were set).
             log_dir: file.log_dir.as_deref().map(|s| s.trim().to_string()),
             segment_retention,
+            sfx,
             context_policy: file
                 .context_policy
                 .as_deref()
@@ -1427,6 +1455,7 @@ impl AiProviders {
                 cfg.context_window =
                     self.context_window_for(&cfg.provider_name, &cfg.model);
                 cfg.segment_retention = self.segment_retention;
+                cfg.sfx = self.sfx;
                 cfg.log_dir = self.log_dir.clone();
                 return Ok(cfg);
             }
@@ -1470,6 +1499,7 @@ impl AiProviders {
         );
         cfg.context_window = self.context_window_for(&cfg.provider_name, &cfg.model);
         cfg.segment_retention = self.segment_retention;
+                cfg.sfx = self.sfx;
         cfg.log_dir = self.log_dir.clone();
         Ok(cfg)
     }
@@ -1520,6 +1550,7 @@ pub fn config_for(
             DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES,
         intelligent_tool_result_trim_bypass_extensions: Vec::new(),
         intelligent_tool_result_trim_bypass_paths: Vec::new(),
+            sfx: false,
         segment_retention: SegmentRetention::Keep,
         log_dir: None,
         profile_name: "default".to_string(),

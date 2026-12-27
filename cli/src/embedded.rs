@@ -115,11 +115,13 @@ pub(crate) fn run_one_shot(
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = scope;
+        let sfx_on = ask.config.sfx;
         let mut driver = Driver::new_embedded(
             ask.config, ask.store, ask.prompt, gev_ai::context::HostPromptKind::Cli, ask.logging,
         );
         let mut turn = Turn::default();
-        let Turn { captured, failed, interrupted } = &mut turn;
+        turn.sfx = crate::sfx::Sfx::new(sfx_on);
+        let Turn { captured, failed, interrupted, sfx: turn_sfx } = &mut turn;
         let result = catch_unwind(AssertUnwindSafe(|| {
             driver.drive_shell(
                 ask.question,
@@ -132,7 +134,12 @@ pub(crate) fn run_one_shot(
                     note_event(sink.as_ref(), &event)
                 },
                 |_| {},
-                |batch, session| captured.apply(batch, session, sink.as_ref(), None, None),
+                |batch, session| {
+                    for outcome in batch {
+                        turn_sfx.observe(outcome);
+                    }
+                    captured.apply(batch, session, sink.as_ref(), None, None)
+                },
             );
         }));
         let retired = catch_unwind(AssertUnwindSafe(|| driver.cancel()));
@@ -141,7 +148,9 @@ pub(crate) fn run_one_shot(
             live.finish();
         }
         driver.finish_recording(sink, None, diagnostics::FlushWindow(Instant::now()));
-        deliver(turn.captured.answer.committed(), turn.failed, true, turn.interrupted, interrupt, output, ask.raw)
+        let code = deliver(turn.captured.answer.committed(), turn.failed, true, turn.interrupted, interrupt, output, ask.raw);
+        turn.sfx.finish(code == 0, turn.interrupted, true);
+        code
     }
 }
 
@@ -158,11 +167,22 @@ fn note_event(sink: Option<&diagnostics::Diagnostics>, event: &Event) -> bool {
     true
 }
 
-#[derive(Default)]
 struct Turn {
     captured: Captured,
     failed: bool,
     interrupted: bool,
+    sfx: crate::sfx::Sfx,
+}
+
+impl Default for Turn {
+    fn default() -> Self {
+        Turn {
+            captured: Captured::default(),
+            failed: false,
+            interrupted: false,
+            sfx: crate::sfx::Sfx::new(false),
+        }
+    }
 }
 
 fn note_status(event: &Event, failed: &mut bool, interrupted: &mut bool) {
@@ -265,6 +285,7 @@ pub(crate) struct EmbeddedOwner {
     live: Option<live::Live>,
     plain: live::PlainDisplay,
     report: bool,
+    sfx_on: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -292,6 +313,7 @@ impl EmbeddedOwner {
             &config.model,
             config.context_window,
         );
+        let sfx_on = config.sfx;
         let driver = match session {
             Some(session) => Driver::new_embedded_with_session(
                 session,
@@ -330,6 +352,7 @@ impl EmbeddedOwner {
             live: None,
             plain,
             report: false,
+            sfx_on,
         })
     }
 
@@ -490,7 +513,8 @@ impl EmbeddedOwner {
                 epoch.set(epoch.get().saturating_add(1));
             }
         };
-        let Turn { captured, failed, interrupted } = &mut self.turn;
+        self.turn.sfx = crate::sfx::Sfx::new(self.sfx_on);
+        let Turn { captured, failed, interrupted, sfx: turn_sfx } = &mut self.turn;
         let sink = self.diagnostics.as_ref();
         let report = sink.filter(|_| self.report);
         let live = self.live.as_ref();
@@ -521,7 +545,12 @@ impl EmbeddedOwner {
                 delivered
             },
             observe,
-            |batch, session| captured.apply(batch, session, report, live, plain.as_deref_mut()),
+            |batch, session| {
+                for outcome in batch {
+                    turn_sfx.observe(outcome);
+                }
+                captured.apply(batch, session, report, live, plain.as_deref_mut())
+            },
         );
         if self.retiring {
             self.driver.cancel();
@@ -629,6 +658,10 @@ impl ShellChat {
             |_| {},
         );
         result?;
+        let answered = owner.turn.captured.answer.committed().is_some();
+        let success = answered && !owner.turn.failed;
+        let interrupted = owner.turn.interrupted;
+        owner.turn.sfx.finish(success, interrupted, false);
         Ok(owner.turn.captured.answer.committed().map(str::to_owned))
     }
 

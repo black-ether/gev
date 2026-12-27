@@ -396,15 +396,20 @@ pub(super) fn prepare_for_backend(
 /// document construction. Only effective SHELL can request a process owner.
 pub(super) fn dispatch_after_prepare(
     turn: &Turn,
-    prepared: PreparedAsk,
+    mut prepared: PreparedAsk,
     log: bool,
     longer: bool,
     raw: bool,
+    sfx: Option<bool>,
     ai_path: &Path,
     state_path: Option<&Path>,
 ) -> i32 {
     use shell_scope::ShellPreparation;
 
+    if let Some(on) = sfx {
+        prepared.config.sfx = on;
+        crate::sfx::persist(ai_path, on);
+    }
     if longer {
         return crate::chat::run_ask_longer(turn, prepared, ai_path, state_path, raw);
     }

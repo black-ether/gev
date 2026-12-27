@@ -136,6 +136,7 @@ mod document;
 mod embedded;
 mod extensions;
 mod help;
+mod sfx;
 mod model_cmd;
 mod model_picker;
 mod prepare;
@@ -367,6 +368,7 @@ struct AskArgs {
     log: bool,
     raw: bool,
     longer: bool,
+    sfx: Option<bool>,
     agent: bool,
     backend: Option<daemon::Backend>,
     file: Option<String>,
@@ -456,6 +458,7 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
         log: false,
         longer: false,
         raw: false,
+        sfx: None,
         agent: false,
         backend: None,
         file: None,
@@ -493,6 +496,14 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
             }
             "--raw" => {
                 parsed.raw = true;
+                i += 1;
+            }
+            "--sfx" => {
+                parsed.sfx = Some(true);
+                i += 1;
+            }
+            "--no-sfx" => {
+                parsed.sfx = Some(false);
                 i += 1;
             }
             "--detach" => {
@@ -714,6 +725,7 @@ fn ai_route(
         log: parsed.log,
         longer: parsed.longer,
         raw: parsed.raw,
+        sfx: parsed.sfx,
         backend,
         session: parsed.session,
         detach: parsed.detach,

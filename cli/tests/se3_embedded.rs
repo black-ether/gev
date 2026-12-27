@@ -9,6 +9,8 @@ mod diagnostics;
 mod recording;
 #[path = "../src/render.rs"]
 mod render;
+#[path = "../src/sfx.rs"]
+mod sfx;
 #[path = "../src/session_driver.rs"]
 mod session_driver;
 
