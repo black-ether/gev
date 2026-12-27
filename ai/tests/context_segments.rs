@@ -312,6 +312,43 @@ fn note_count(request: &serde_json::Value) -> usize {
         .count()
 }
 
+fn trim_note_for(ids: &[&str]) -> String {
+    let first = ids.first().copied().unwrap_or("");
+    format!(
+        "[system note] The tool result(s) above are long: {}. For each, first add a summary in this format:\n<tool_result_sum call=\"{first}\">short summary</tool_result_sum>\nOptionally add keep=\"line ranges\" to keep exact lines. Or reply \"keep all\" for a result. If a result is irrelevant, say why. Then continue your task.",
+        ids.join(", ")
+    )
+}
+
+fn trim_notes_of(body: &[u8]) -> Vec<String> {
+    let request: serde_json::Value = serde_json::from_slice(body).unwrap();
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .filter(|content| content.starts_with("[system note] The tool result(s) above are long:"))
+        .map(str::to_string)
+        .collect()
+}
+
+fn assert_no_in_result_note(content: &str) {
+    assert!(!content.contains("[gev note:"), "in-result note text: {content}");
+    assert!(
+        !content.contains("[system note]"),
+        "solicitation note inside result: {content}"
+    );
+    assert!(
+        !content.contains("The tool result(s) above are long"),
+        "note text inside result: {content}"
+    );
+    assert!(
+        !content.contains("<tool_result_sum"),
+        "summary grammar inside result: {content}"
+    );
+}
+
 fn assert_no_checkpoint_activity(logger: &AiLogger, bodies: &[Vec<u8>], rounds: usize) {
     assert_eq!(bodies.len(), rounds);
     for (index, body) in bodies.iter().enumerate() {
@@ -2876,19 +2913,17 @@ fn long_tool_result_first_presentation_then_summary_replacement_and_saved_full_o
     assert_eq!(first.len(), 1);
     let canonical_lines: Vec<&str> = canonical_output.lines().collect();
     let width = canonical_lines.len().to_string().len();
-    let expected_first = format!(
-        "[tool result: call_3]\n{:>width$}| {}\n{:>width$}| {}",
-        1,
-        canonical_lines[0],
-        2,
-        canonical_lines[1],
-        width = width
-    );
-    assert!(first[0].starts_with(&expected_first), "{}", first[0]);
-    assert!(first[0].contains(&format!("\n{}| {}", canonical_lines.len(), canonical_lines[canonical_lines.len() - 1])));
-    assert!(first[0].contains(
-        "\n\n[gev note: long result. Reply with\n<tool_result_sum call=\"call_3\">short summary</tool_result_sum>\nOptionally add keep=\"line ranges\" to keep exact lines.\nOr reply \"keep all\". If the result is irrelevant, say why.\nThen continue your task.]"
-    ));
+    let mut expected_presentation = "[tool result: call_3]".to_string();
+    for (index, line) in canonical_lines.iter().enumerate() {
+        expected_presentation.push_str(&format!(
+            "\n{:>width$}| {line}",
+            index + 1,
+            width = width
+        ));
+    }
+    assert_eq!(first[0], expected_presentation);
+    assert_no_in_result_note(&first[0]);
+    assert_eq!(trim_notes_of(&bodies[1]), vec![trim_note_for(&["call_3"])]);
     drop(bodies);
 
     assert_eq!(send(&mut session, &cfg, "continue"), SendOutcome::Dispatched);
@@ -2896,6 +2931,7 @@ fn long_tool_result_first_presentation_then_summary_replacement_and_saved_full_o
     assert!(trim_outcomes_of(&outcomes).is_empty());
     let bodies = lock_unpoisoned(&stub.bodies);
     assert_eq!(bodies.len(), 3);
+    assert!(trim_notes_of(&bodies[2]).is_empty());
     let second = tool_messages(&bodies[2]);
     assert_eq!(
         second[0],
@@ -2956,6 +2992,95 @@ fn long_tool_result_first_presentation_then_summary_replacement_and_saved_full_o
     assert_eq!(trim_events[0]["path"], saved.display().to_string());
 }
 
+
+#[test]
+fn tool_result_trim_note_precedes_checkpoint_note_and_both_extractions_resolve() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("trim-both-notes");
+    let output = numbered_trim_output(100);
+    let script = vec![
+        tool_reply(
+            &[native_call(0, "call_both", r#"{"command":"echo both"}"#)],
+            "",
+            (70, 2),
+        ),
+        reply_one_usage(
+            "<tool_result_sum call=\"call_both\">Both resolved.</tool_result_sum>\nDone.\ncheckpoint\nBoth notes handled. Next.",
+            10,
+        ),
+        reply_one_usage("final later answer", 10),
+    ];
+    let (cfg, stub, logger, _mock, mut session) = start_trim_session(
+        &tmp,
+        script,
+        std::slice::from_ref(&output),
+        |cfg| {
+            cfg.context_window = Some(1000);
+        },
+    );
+    assert_eq!(send(&mut session, &cfg, "q1 both"), SendOutcome::Dispatched);
+    let outcomes = wait_turn_end(&mut session);
+    let trims = trim_outcomes_of(&outcomes);
+    assert_eq!(trims.len(), 1, "{outcomes:?}");
+    assert_eq!(trims[0].0, "call_both");
+    assert_eq!(trims[0].2, "Both resolved.");
+    assert!(trims[0].1.is_file());
+    assert_eq!(
+        checkpoint_of(&outcomes),
+        Some((1, 2, Some("Both notes handled. Next.".to_string())))
+    );
+    let canonical = canonical_tool_output(&session);
+    assert_eq!(std::fs::read_to_string(&trims[0].1).unwrap(), canonical);
+    {
+        let bodies = lock_unpoisoned(&stub.bodies);
+        assert_eq!(bodies.len(), 2, "tool batch plus armed follow-up");
+        let request: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+        let messages = request["messages"].as_array().unwrap();
+        assert!(messages.len() >= 2);
+        let previous = &messages[messages.len() - 2];
+        let last = messages.last().unwrap();
+        assert_eq!(previous["role"], "user");
+        assert_eq!(previous["content"], trim_note_for(&["call_both"]));
+        assert_eq!(last["role"], "user");
+        assert_eq!(last["content"], SOLICITATION_NOTE);
+        let tool = &tool_messages(&bodies[1])[0];
+        assert!(tool.starts_with("[tool result: call_both]\n"));
+        assert_no_in_result_note(tool);
+    }
+    assert_eq!(send(&mut session, &cfg, "q2 later"), SendOutcome::Dispatched);
+    let _ = wait_turn_end(&mut session);
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 3);
+    assert!(trim_notes_of(&bodies[2]).is_empty());
+    let request: serde_json::Value = serde_json::from_slice(&bodies[2]).unwrap();
+    let assistant_contents: Vec<&str> = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "assistant")
+        .filter_map(|message| message["content"].as_str())
+        .collect();
+    assert!(
+        assistant_contents.iter().any(|text| text.contains("Done.")),
+        "{assistant_contents:?}"
+    );
+    assert!(
+        assistant_contents
+            .iter()
+            .all(|text| !text.contains("<tool_result_sum") && !text.contains("checkpoint")),
+        "{assistant_contents:?}"
+    );
+    assert!(!outbound_text(&bodies[2]).contains("Both notes handled."));
+    assert_eq!(
+        tool_messages(&bodies[2])[0],
+        canonical,
+        "closed segment pins result full"
+    );
+    let rows = events(&logger);
+    assert!(rows.iter().any(|row| row["kind"] == "tool_result_trim"));
+    assert!(rows.iter().any(|row| row["kind"] == "checkpoint"));
+    assert!(std::fs::read_to_string(&trims[0].1).unwrap() == canonical);
+}
 
 fn start_trim_session(
     tmp: &TempDir,
@@ -3106,11 +3231,17 @@ fn tool_result_trim_keep_all_tagged_and_standalone_project_unmodified_never_reno
         let _ = wait_turn_end(&mut session);
         let bodies = lock_unpoisoned(&stub.bodies);
         assert_eq!(bodies.len(), 4);
+        let first_presentation = &tool_messages(&bodies[1])[0];
+        assert!(first_presentation.starts_with("[tool result: call_k]\n"), "{tag}");
+        assert_no_in_result_note(first_presentation);
+        assert_eq!(trim_notes_of(&bodies[1]), vec![trim_note_for(&["call_k"])], "{tag}");
+        assert!(trim_notes_of(&bodies[2]).is_empty(), "{tag}");
+        assert!(trim_notes_of(&bodies[3]).is_empty(), "{tag}");
         for index in [2usize, 3] {
             let tool = &tool_messages(&bodies[index])[0];
             assert_eq!(tool, &canonical, "{tag} request {} unmodified", index + 1);
             assert!(!tool.contains("[tool result:"), "{tag}");
-            assert!(!tool.contains("[gev note:"), "{tag}");
+            assert_no_in_result_note(tool);
         }
         let request: serde_json::Value = serde_json::from_slice(&bodies[3]).unwrap();
         let assistant_contents: Vec<&str> = request["messages"]
@@ -3186,10 +3317,12 @@ fn tool_result_trim_missing_block_declines_and_never_renotes() {
     assert_eq!(send(&mut session, &cfg, "continue"), SendOutcome::Dispatched);
     let _ = wait_turn_end(&mut session);
     let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(trim_notes_of(&bodies[1]), vec![trim_note_for(&["call_m"])]);
+    assert!(trim_notes_of(&bodies[2]).is_empty());
     let tool = &tool_messages(&bodies[2])[0];
     assert_eq!(tool, &canonical);
     assert!(!tool.contains("[tool result:"));
-    assert!(!tool.contains("[gev note:"));
+    assert_no_in_result_note(tool);
     assert!(!logger.session_dir().join("trimmed-results").exists());
 }
 
@@ -3230,6 +3363,18 @@ fn tool_result_trim_invalid_ranges_decline_only_that_call_and_sibling_resolves()
         assert_eq!(send(&mut session, &cfg, "continue"), SendOutcome::Dispatched);
         let _ = wait_turn_end(&mut session);
         let bodies = lock_unpoisoned(&stub.bodies);
+        assert_eq!(
+            trim_notes_of(&bodies[1]),
+            vec![trim_note_for(&["call_bad", "call_good"])],
+            "{invalid_keep}"
+        );
+        assert!(trim_notes_of(&bodies[2]).is_empty(), "{invalid_keep}");
+        let first_presentations = tool_messages(&bodies[1]);
+        assert_eq!(first_presentations.len(), 2);
+        for tool in &first_presentations {
+            assert!(tool.starts_with("[tool result: "), "{invalid_keep}: {tool}");
+            assert_no_in_result_note(tool);
+        }
         let tools = tool_messages(&bodies[2]);
         assert_eq!(tools.len(), 2);
         assert!(tools[0].contains("line 001 exact payload"), "{invalid_keep}: {}", tools[0]);
@@ -3271,6 +3416,11 @@ fn tool_result_trim_save_failure_declines_without_outcome_or_replacement() {
     assert_eq!(send(&mut session, &cfg, "continue"), SendOutcome::Dispatched);
     let _ = wait_turn_end(&mut session);
     let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(trim_notes_of(&bodies[1]), vec![trim_note_for(&["call_f"])]);
+    assert!(trim_notes_of(&bodies[2]).is_empty());
+    let first_presentation = &tool_messages(&bodies[1])[0];
+    assert!(first_presentation.starts_with("[tool result: call_f]\n"));
+    assert_no_in_result_note(first_presentation);
     assert_eq!(tool_messages(&bodies[2])[0], canonical);
     assert!(blocker.is_file());
     let rows = events(&logger);
@@ -3305,6 +3455,10 @@ fn tool_result_trim_foreign_block_stays_prose_while_consumed_block_is_stripped()
     assert_eq!(send(&mut session, &cfg, "continue"), SendOutcome::Dispatched);
     let _ = wait_turn_end(&mut session);
     let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(trim_notes_of(&bodies[1]), vec![trim_note_for(&["call_fg"])]);
+    assert!(trim_notes_of(&bodies[2]).is_empty());
+    let first_presentation = &tool_messages(&bodies[1])[0];
+    assert_no_in_result_note(first_presentation);
     let request: serde_json::Value = serde_json::from_slice(&bodies[2]).unwrap();
     let assistant_contents: Vec<&str> = request["messages"]
         .as_array()
@@ -3364,10 +3518,11 @@ fn tool_result_trim_long_result_in_closed_segment_is_never_noted() {
     let canonical = canonical_tool_output(&session);
     let bodies = lock_unpoisoned(&stub.bodies);
     assert_eq!(bodies.len(), 6);
+    assert!(trim_notes_of(&bodies[5]).is_empty());
     let tool = &tool_messages(&bodies[5])[0];
     assert_eq!(tool, &canonical);
     assert!(!tool.contains("[tool result:"));
-    assert!(!tool.contains("[gev note:"));
+    assert_no_in_result_note(tool);
     assert!(!logger.session_dir().join("trimmed-results").exists());
 }
 
@@ -3409,6 +3564,11 @@ fn tool_result_trim_before_segment_close_projects_full_again_once_pinned() {
     {
         let bodies = lock_unpoisoned(&stub.bodies);
         assert_eq!(bodies.len(), 3);
+        assert_eq!(trim_notes_of(&bodies[1]), vec![trim_note_for(&["call_pt"])]);
+        assert!(trim_notes_of(&bodies[2]).is_empty());
+        let first_presentation = &tool_messages(&bodies[1])[0];
+        assert!(first_presentation.starts_with("[tool result: call_pt]\n"));
+        assert_no_in_result_note(first_presentation);
         let tool = &tool_messages(&bodies[2])[0];
         assert_eq!(
             tool,
@@ -3428,6 +3588,7 @@ fn tool_result_trim_before_segment_close_projects_full_again_once_pinned() {
     let _ = wait_turn_end(&mut session);
     let bodies = lock_unpoisoned(&stub.bodies);
     assert_eq!(bodies.len(), 5);
+    assert!(trim_notes_of(&bodies[4]).is_empty());
     let tool = &tool_messages(&bodies[4])[0];
     assert_eq!(tool, &canonical, "pinned result projects full again after close");
     assert!(!tool.contains("Trimmed before close."));
@@ -3504,11 +3665,14 @@ fn tool_result_trim_cancelled_batch_resolves_nothing_and_pending_survives() {
     let _ = wait_turn_end(&mut session);
     let bodies = lock_unpoisoned(&stub.bodies);
     assert_eq!(bodies.len(), 4);
+    assert_eq!(trim_notes_of(&bodies[1]), vec![trim_note_for(&["call_ca"])]);
+    assert_eq!(trim_notes_of(&bodies[2]), vec![trim_note_for(&["call_ca"])]);
     let before = &tool_messages(&bodies[2])[0];
-    assert!(before.starts_with("[tool result: call_ca]"));
-    assert!(before.contains("<tool_result_sum call=\"call_ca\">short summary</tool_result_sum>"));
+    assert!(before.starts_with("[tool result: call_ca]\n"));
+    assert_no_in_result_note(before);
     let after = &tool_messages(&bodies[3])[0];
     assert!(after.starts_with("[tool result: call_ca]\nRecovered summary.\nFull output: "));
+    assert!(trim_notes_of(&bodies[3]).is_empty());
     assert_eq!(std::fs::read_to_string(&trims[0].1).unwrap(), canonical);
 }
 
@@ -3550,13 +3714,17 @@ fn tool_result_trim_length_rejected_first_presentation_renotes_on_retry() {
     assert_eq!(bodies.len(), 3, "initial, rejected first presentation, retry");
     let first = &tool_messages(&bodies[1])[0];
     let retry = &tool_messages(&bodies[2])[0];
-    assert!(first.contains("[tool result: call_lr]"));
-    assert!(retry.starts_with("[tool result: call_lr]"));
-    assert!(retry.contains("<tool_result_sum call=\"call_lr\">short summary</tool_result_sum>"));
+    assert!(first.starts_with("[tool result: call_lr]\n"));
+    assert_no_in_result_note(first);
+    assert!(retry.starts_with("[tool result: call_lr]\n"));
+    assert_no_in_result_note(retry);
+    assert_eq!(trim_notes_of(&bodies[1]), vec![trim_note_for(&["call_lr"])]);
+    assert_eq!(trim_notes_of(&bodies[2]), vec![trim_note_for(&["call_lr"])]);
     drop(bodies);
     assert_eq!(send(&mut session, &cfg, "q2 later"), SendOutcome::Dispatched);
     let _ = wait_turn_end(&mut session);
     let bodies = lock_unpoisoned(&stub.bodies);
+    assert!(trim_notes_of(&bodies[3]).is_empty());
     assert_eq!(
         tool_messages(&bodies[3])[0],
         format!(
@@ -3578,18 +3746,22 @@ fn tool_result_trim_stubbed_first_presentation_does_not_decline_pending() {
             (10, 2),
         ),
         openai_length_reply(),
-        reply_one_usage("No block on capped retry.", 10),
+        reply_one_usage(
+            "<tool_result_sum call=\"call_st\">Ignored while capped.</tool_result_sum>",
+            10,
+        ),
         reply_one_usage(
             "<tool_result_sum call=\"call_st\">Late summary.</tool_result_sum>\nDone.",
             10,
         ),
         reply_one_usage("later answer", 10),
     ];
-    let (cfg, stub, _logger, _mock, mut session) =
+    let (cfg, stub, logger, _mock, mut session) =
         start_trim_session(&tmp, script, std::slice::from_ref(&output), |_| {});
     assert_eq!(send(&mut session, &cfg, "q1 tool"), SendOutcome::Dispatched);
     let outcomes = wait_turn_end(&mut session);
     assert!(trim_outcomes_of(&outcomes).is_empty());
+    assert!(!logger.session_dir().join("trimmed-results").exists());
     assert_eq!(send(&mut session, &cfg, "q2 retry later"), SendOutcome::Dispatched);
     let outcomes = wait_turn_end(&mut session);
     let trims = trim_outcomes_of(&outcomes);
@@ -3601,12 +3773,31 @@ fn tool_result_trim_stubbed_first_presentation_does_not_decline_pending() {
     assert_eq!(bodies.len(), 5);
     let capped = &tool_messages(&bodies[2])[0];
     assert!(capped.contains("[output shortened]"), "{capped}");
-    assert!(!capped.contains("[gev note:"), "{capped}");
+    assert!(!capped.contains("line 100 exact payload"), "{capped}");
+    assert_no_in_result_note(capped);
+    assert_eq!(trim_notes_of(&bodies[2]), vec![trim_note_for(&["call_st"])]);
     let renoted = &tool_messages(&bodies[3])[0];
-    assert!(renoted.starts_with("[tool result: call_st]"), "{renoted}");
-    assert!(renoted.contains("<tool_result_sum call=\"call_st\">short summary</tool_result_sum>"));
+    assert!(renoted.starts_with("[tool result: call_st]\n"), "{renoted}");
+    assert!(renoted.contains("line 100 exact payload"), "{renoted}");
+    assert_no_in_result_note(renoted);
+    assert_eq!(trim_notes_of(&bodies[3]), vec![trim_note_for(&["call_st"])]);
     let replaced = &tool_messages(&bodies[4])[0];
     assert!(replaced.starts_with("[tool result: call_st]\nLate summary.\nFull output: "));
+    assert!(trim_notes_of(&bodies[4]).is_empty());
+    let last_request: serde_json::Value = serde_json::from_slice(&bodies[4]).unwrap();
+    let assistant_contents: Vec<&str> = last_request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "assistant")
+        .filter_map(|message| message["content"].as_str())
+        .collect();
+    assert!(
+        assistant_contents
+            .iter()
+            .any(|text| text.contains("Ignored while capped.")),
+        "block for stubbed call must not be consumed: {assistant_contents:?}"
+    );
 }
 
 #[test]
@@ -3643,7 +3834,8 @@ fn tool_result_trim_off_projects_raw_tool_result_and_writes_nothing() {
         let tool = &tool_messages(&bodies[index])[0];
         assert_eq!(tool, &canonical);
         assert!(!tool.contains("[tool result:"));
-        assert!(!tool.contains("[gev note:"));
+        assert_no_in_result_note(tool);
+        assert!(trim_notes_of(&bodies[index]).is_empty());
     }
     assert!(!logger.session_dir().join("trimmed-results").exists());
     let rows = events(&logger);
@@ -3686,6 +3878,11 @@ fn tool_result_trim_works_with_context_management_off_and_records_no_checkpoints
     assert_eq!(send(&mut session, &cfg, "q2"), SendOutcome::Dispatched);
     let _ = wait_turn_end(&mut session);
     let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(trim_notes_of(&bodies[1]), vec![trim_note_for(&["call_cm"])]);
+    assert!(trim_notes_of(&bodies[2]).is_empty());
+    let first_presentation = &tool_messages(&bodies[1])[0];
+    assert!(first_presentation.starts_with("[tool result: call_cm]\n"));
+    assert_no_in_result_note(first_presentation);
     let tool = &tool_messages(&bodies[2])[0];
     assert!(tool.starts_with("[tool result: call_cm]\nSummary while CM off.\nFull output: "));
     assert!(!logger.session_dir().join("segments").exists());
@@ -3731,6 +3928,7 @@ fn tool_result_trim_threshold_is_inclusive_at_exact_byte_length() {
     {
         let bodies = lock_unpoisoned(&probe_stub.bodies);
         assert_eq!(tool_messages(&bodies[1])[0], canonical_tool_output(&probe_session));
+        assert!(trim_notes_of(&bodies[1]).is_empty());
     }
     drop(probe_session);
 
@@ -3750,6 +3948,7 @@ fn tool_result_trim_threshold_is_inclusive_at_exact_byte_length() {
         let bodies = lock_unpoisoned(&below_stub.bodies);
         let tool = &tool_messages(&bodies[1])[0];
         assert!(!tool.contains("[tool result:"), "below threshold untouched");
+        assert!(trim_notes_of(&bodies[1]).is_empty());
     }
     drop(below_session);
 
@@ -3766,8 +3965,9 @@ fn tool_result_trim_threshold_is_inclusive_at_exact_byte_length() {
     let _ = wait_turn_end(&mut at_session);
     let bodies = lock_unpoisoned(&at_stub.bodies);
     let tool = &tool_messages(&bodies[1])[0];
-    assert!(tool.starts_with("[tool result: call_th]"), "at threshold noted: {tool}");
-    assert!(tool.contains("[gev note:"));
+    assert!(tool.starts_with("[tool result: call_th]\n"), "at threshold noted: {tool}");
+    assert_no_in_result_note(tool);
+    assert_eq!(trim_notes_of(&bodies[1]), vec![trim_note_for(&["call_th"])]);
 }
 
 #[test]

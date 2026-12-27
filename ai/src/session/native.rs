@@ -573,10 +573,11 @@ impl Session {
     fn trim_candidates(
         &self,
         policy: &segments::SegmentPolicy,
-    ) -> HashMap<String, String> {
+    ) -> (HashMap<String, String>, Vec<String>) {
         let mut expected = HashMap::new();
+        let mut noted_order = Vec::new();
         if !policy.trim_enabled() {
-            return expected;
+            return (expected, noted_order);
         }
         let first_end = self.segments.first_segment_end(self.history.len());
         for (index, message) in self.history.iter().enumerate() {
@@ -585,22 +586,21 @@ impl Session {
             }
             if let Message::ToolResults(results) = message {
                 for result in results {
+                    let call_id = &result.provider_call_id;
                     if result.bounded_text.len() >= policy.tool_result_trim_threshold_bytes
-                        && self.tool_trims.is_unresolved(&result.provider_call_id)
+                        && self.tool_trims.is_unresolved(call_id)
+                        && !expected.contains_key(call_id)
                     {
-                        expected
-                            .entry(result.provider_call_id.clone())
-                            .or_insert_with(|| {
-                                tool_trims::first_presentation(
-                                    &result.provider_call_id,
-                                    &result.bounded_text,
-                                )
-                            });
+                        expected.insert(
+                            call_id.clone(),
+                            tool_trims::first_presentation(call_id, &result.bounded_text),
+                        );
+                        noted_order.push(call_id.clone());
                     }
                 }
             }
         }
-        expected
+        (expected, noted_order)
     }
 
     fn project_messages(
@@ -612,6 +612,7 @@ impl Session {
         management_enabled: bool,
         trim_enabled: bool,
         noted: &HashSet<String>,
+        noted_order: &[String],
     ) -> Projection {
         let history = &self.history;
         let closed = self.segments.closed_segments();
@@ -710,6 +711,10 @@ impl Session {
             messages.push(message.clone());
             pinned.push(pin);
         }
+        if trim_enabled && !noted_order.is_empty() {
+            messages.push(Message::user(tool_trims::solicitation_note(noted_order)));
+            pinned.push(true);
+        }
         if armed {
             messages.push(Message::user(segments::SOLICITATION_NOTE));
             pinned.push(true);
@@ -730,12 +735,12 @@ impl Session {
         let trim_enabled = policy.trim_enabled();
         self.segments.set_policy(policy);
         let armed = management_enabled && self.segments.next_request_armed();
-        let expected_trims = if trim_enabled {
+        let (expected_trims, noted_order) = if trim_enabled {
             self.trim_candidates(&segments::SegmentPolicy::from_config(cfg))
         } else {
-            HashMap::new()
+            (HashMap::new(), Vec::new())
         };
-        let noted_trims: HashSet<String> = expected_trims.keys().cloned().collect();
+        let noted_trims: HashSet<String> = noted_order.iter().cloned().collect();
         let system = self.turn_system(cfg);
         let shell = if advertised {
             let scope = self.exec_scope.as_ref();
@@ -763,6 +768,7 @@ impl Session {
             management_enabled,
             trim_enabled,
             &noted_trims,
+            &noted_order,
         );
         let mut current_len = serialize_request(cfg, &current.messages, &shell).1.len();
         let mut new_collapsed: Vec<u64> = Vec::new();
@@ -790,6 +796,7 @@ impl Session {
                             management_enabled,
                             trim_enabled,
                             &noted_trims,
+                            &noted_order,
                         );
                         let next_len = serialize_request(cfg, &next.messages, &shell).1.len();
                         collapse_reports.push(CollapseReport {
@@ -834,6 +841,7 @@ impl Session {
                                 management_enabled,
                                 trim_enabled,
                                 &noted_trims,
+                                &noted_order,
                             );
                             let next_len = serialize_request(cfg, &next.messages, &shell).1.len();
                             let removed = current_len.saturating_sub(next_len);

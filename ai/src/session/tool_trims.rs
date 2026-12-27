@@ -122,9 +122,13 @@ pub(crate) fn output_lines(text: &str) -> Vec<&str> {
     lines
 }
 
-pub(crate) fn solicitation_note(call_id: &str) -> String {
+pub(crate) fn solicitation_note(call_ids: &[String]) -> String {
+    let Some(first) = call_ids.first() else {
+        return String::new();
+    };
+    let listed = call_ids.join(", ");
     format!(
-        "[gev note: long result. Reply with\n<tool_result_sum call=\"{call_id}\">short summary</tool_result_sum>\nOptionally add keep=\"line ranges\" to keep exact lines.\nOr reply \"keep all\". If the result is irrelevant, say why.\nThen continue your task.]"
+        "[system note] The tool result(s) above are long: {listed}. For each, first add a summary in this format:\n<tool_result_sum call=\"{first}\">short summary</tool_result_sum>\nOptionally add keep=\"line ranges\" to keep exact lines. Or reply \"keep all\" for a result. If a result is irrelevant, say why. Then continue your task."
     )
 }
 
@@ -136,8 +140,6 @@ pub(crate) fn first_presentation(call_id: &str, text: &str) -> String {
         out.push('\n');
         out.push_str(&format!("{:>width$}| {line}", index + 1, width = width));
     }
-    out.push_str("\n\n");
-    out.push_str(&solicitation_note(call_id));
     out
 }
 
@@ -501,23 +503,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_presentation_numbers_right_aligned_and_appends_verbatim_note() {
+    fn first_presentation_numbers_right_aligned_without_in_result_note() {
         let text = "first\nsecond\nthird";
         let rendered = first_presentation("call_3", text);
         assert_eq!(
             rendered,
-            format!(
-                "[tool result: call_3]\n1| first\n2| second\n3| third\n\n{}",
-                solicitation_note("call_3")
-            )
+            "[tool result: call_3]\n1| first\n2| second\n3| third"
         );
+        assert!(!rendered.contains("[gev note:"));
+        assert!(!rendered.contains("<tool_result_sum"));
         let many: String = (1..=12).map(|n| format!("line {n}\n")).collect();
         let rendered = first_presentation("call_42", &many);
         assert!(rendered.starts_with("[tool result: call_42]\n 1| line 1\n 2| line 2\n"));
-        assert!(rendered.contains("\n12| line 12\n\n[gev note:"));
-        assert!(rendered.contains(
-            "<tool_result_sum call=\"call_42\">short summary</tool_result_sum>"
-        ));
+        assert!(rendered.ends_with("\n12| line 12"));
+        assert!(!rendered.contains("[gev note:"));
+    }
+
+    #[test]
+    fn solicitation_note_names_calls_in_order_with_first_id_example() {
+        assert_eq!(
+            solicitation_note(&["call_1".to_string()]),
+            "[system note] The tool result(s) above are long: call_1. For each, first add a summary in this format:\n<tool_result_sum call=\"call_1\">short summary</tool_result_sum>\nOptionally add keep=\"line ranges\" to keep exact lines. Or reply \"keep all\" for a result. If a result is irrelevant, say why. Then continue your task."
+        );
+        assert_eq!(
+            solicitation_note(&["call_1".to_string(), "call_3".to_string()]),
+            "[system note] The tool result(s) above are long: call_1, call_3. For each, first add a summary in this format:\n<tool_result_sum call=\"call_1\">short summary</tool_result_sum>\nOptionally add keep=\"line ranges\" to keep exact lines. Or reply \"keep all\" for a result. If a result is irrelevant, say why. Then continue your task."
+        );
+        assert_eq!(solicitation_note(&[]), "");
     }
 
     #[test]
