@@ -7,6 +7,8 @@ mod embedded;
 mod diagnostics;
 #[path = "../src/recording.rs"]
 mod recording;
+#[path = "../src/render.rs"]
+mod render;
 #[path = "../src/session_driver.rs"]
 mod session_driver;
 
