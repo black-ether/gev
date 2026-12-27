@@ -4768,3 +4768,165 @@ fn session_retention_days_skips_state_dirs_and_sweeps_artifacts_otherwise() {
     assert!(stale.join("events.jsonl").is_file());
     assert!(stale.is_dir(), "days sweep never removes whole session directories");
 }
+
+#[test]
+fn resumed_session_continues_rounds_cadence_collapse_and_same_state_dir() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("resume-continuation");
+    let script = vec![
+        reply_one_usage("a1", 10),
+        reply_one_usage("a2", 70),
+        reply_one_usage("a3\ncheckpoint\nseg one", 10),
+        reply_one_usage("a4", 10),
+        reply_one_usage("a5\ncheckpoint\nseg two", 10),
+        reply_one_usage("a6", 600),
+        reply_one_usage("a7\ncheckpoint\nseg three", 10),
+        reply_one_usage("a8", 10),
+        reply_one_usage("a9\ncheckpoint\nseg four", 10),
+    ];
+    let stub = start_stub(script);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.context_window = Some(1000);
+    cfg.checkpoint_interval_rounds = 2;
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+    session.enable_state_persistence();
+    let dir = logger.session_dir().to_path_buf();
+
+    for round in 1..=7 {
+        assert_eq!(
+            send(&mut session, &cfg, &format!("question {round}")),
+            SendOutcome::Dispatched
+        );
+        let outcomes = wait_turn_end(&mut session);
+        if round == 7 {
+            let collapses = collapses_of(&outcomes);
+            assert_eq!(collapses.len(), 1, "round 7 collapses segment 1: {outcomes:?}");
+            assert_eq!((collapses[0].0, collapses[0].1), (1, 3));
+            assert_eq!(
+                checkpoint_of(&outcomes),
+                Some((6, 7, Some("seg three".to_string())))
+            );
+        }
+    }
+    let created = gev_ai::session::state::read_state(&dir).unwrap().created;
+    let state_before = gev_ai::session::state::read_state(&dir).unwrap();
+    assert_eq!(state_before.turns, 7);
+    assert_eq!(state_before.rounds, 7);
+    assert_eq!(state_before.segment_tracker.next_round, 8);
+    assert_eq!(state_before.segment_tracker.segment_start_round, 8);
+    assert!(state_before.segment_tracker.collapsed.contains(&1));
+    assert_eq!(state_before.segment_tracker.closed.len(), 3);
+    drop(session);
+    let state_before = gev_ai::session::state::read_state(&dir).unwrap();
+    assert_eq!(state_before.created, created);
+    let segment_files_before = std::fs::read_dir(dir.join("segments")).unwrap().count();
+
+    let mut resumed = Session::resume(&dir).unwrap();
+    assert!(resumed.logger().is_none());
+    assert!(resumed.config().is_none());
+    assert!(resumed.state_persistence_enabled());
+    assert_eq!(resumed.id(), state_before.session_id);
+    resumed.set_config(cfg.clone());
+
+    assert_eq!(
+        send(&mut resumed, &cfg, "question 8"),
+        SendOutcome::Dispatched
+    );
+    let outcomes8 = wait_turn_end(&mut resumed);
+    assert_eq!(checkpoint_of(&outcomes8), None);
+    assert_eq!(
+        send(&mut resumed, &cfg, "question 9"),
+        SendOutcome::Dispatched
+    );
+    let outcomes9 = wait_turn_end(&mut resumed);
+    assert_eq!(
+        checkpoint_of(&outcomes9),
+        Some((8, 9, Some("seg four".to_string())))
+    );
+
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 9);
+    let body8 = outbound_text(&bodies[7]);
+    let body9 = outbound_text(&bodies[8]);
+    assert!(
+        body8.contains("[rounds 1–3") && body8.contains("seg one"),
+        "collapsed segment 1 index entry persists after resume: {body8}"
+    );
+    assert!(
+        !body8.contains(SOLICITATION_NOTE),
+        "no re-activation checkpoint note on resumed round 8: {body8}"
+    );
+    assert!(
+        body9.contains(SOLICITATION_NOTE),
+        "checkpoint cadence continues on resumed round 9: {body9}"
+    );
+
+    let after = gev_ai::session::state::read_state(&dir).unwrap();
+    assert_eq!(after.created, created);
+    assert_eq!(after.turns, 9);
+    assert_eq!(after.rounds, 9);
+    assert_eq!(after.segment_tracker.next_round, 10);
+    assert_eq!(after.segment_tracker.closed.len(), 4);
+    assert_eq!(after.segment_tracker.closed[3].first_round, 8);
+    assert_eq!(after.segment_tracker.closed[3].last_round, 9);
+    assert!(after.segment_tracker.collapsed.contains(&1));
+    assert_eq!(after.last_answer.as_deref(), Some("a9\ncheckpoint\nseg four"));
+    let meta = gev_ai::session::state::read_meta(&dir).unwrap();
+    assert_eq!(meta.created, created);
+    assert_eq!(meta.turns, 9);
+    assert_eq!(meta.rounds, 9);
+    let segment_files_after = std::fs::read_dir(dir.join("segments")).unwrap().count();
+    assert_eq!(segment_files_after, segment_files_before + 1);
+}
+
+#[test]
+fn failed_turn_preserves_previous_display_data_in_saved_state() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("resume-failed-turn");
+    let stub = start_stub(vec![
+        reply_one_usage("completed answer", 10),
+        error_reply(500, "provider exploded"),
+    ]);
+    let mut cfg = config(&tmp, &stub.base_url);
+    cfg.segment_retention = SegmentRetention::Keep;
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger.clone()).unwrap();
+    session.enable_state_persistence();
+    let dir = logger.session_dir().to_path_buf();
+
+    assert_eq!(
+        send(&mut session, &cfg, "first question"),
+        SendOutcome::Dispatched
+    );
+    let _ = wait_turn_end(&mut session);
+    let first = gev_ai::session::state::read_state(&dir).unwrap();
+    assert_eq!(first.last_answer.as_deref(), Some("completed answer"));
+    let summary = first
+        .last_turn_summary
+        .clone()
+        .expect("first completed turn summary saved");
+    assert_eq!(summary.requests, 1);
+    assert_eq!(first.turns, 1);
+
+    assert_eq!(
+        send(&mut session, &cfg, "second question"),
+        SendOutcome::Dispatched
+    );
+    let outcomes = wait_turn_end(&mut session);
+    assert!(
+        outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, Outcome::Notice(text) if text.contains("error —"))),
+        "failed turn surfaces an error notice: {outcomes:?}"
+    );
+    let after = gev_ai::session::state::read_state(&dir).unwrap();
+    assert_eq!(after.turns, 2);
+    assert_eq!(after.history.len(), 3);
+    assert_eq!(after.last_answer.as_deref(), Some("completed answer"));
+    assert_eq!(after.last_turn_summary, Some(summary));
+}

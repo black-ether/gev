@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use super::config::{AiConfig, AuthMethod};
 use super::protocol::{
-    decode_shell_arguments, request_body_bytes, AiEvent, CallArgumentError, ChatMessage,
+    decode_native_call_arguments, request_body_bytes, AiEvent, ChatMessage,
     CompletedResponse, NativeCall, ReasoningReplay, Usage, MAX_NATIVE_ARGUMENTS_BYTES,
-    MAX_NATIVE_CALLS, MAX_NATIVE_ID_BYTES, MAX_NATIVE_NAME_BYTES, MAX_NATIVE_REASONING_BYTES, MAX_NATIVE_TEXT_BYTES, SHELL_TOOL_NAME,
+    MAX_NATIVE_CALLS, MAX_NATIVE_ID_BYTES, MAX_NATIVE_NAME_BYTES, MAX_NATIVE_REASONING_BYTES, MAX_NATIVE_TEXT_BYTES,
 };
 
 /// Native SSE line/frame and non-2xx error-body allocation bounds.
@@ -716,11 +716,8 @@ impl NativeAssembly {
                         "malformed tool call at index {index}: empty function name"
                     ));
                 }
-                let decoded_arguments = if name == SHELL_TOOL_NAME {
-                    decode_shell_arguments(&call.arguments_json).map_err(CallArgumentError::InvalidArguments)
-                } else {
-                    Err(CallArgumentError::UnknownTool(name.to_owned()))
-                };
+                let decoded_arguments =
+                    decode_native_call_arguments(name, &call.arguments_json);
                 calls.push(NativeCall {
                     provider_call_id: provider_call_id.to_string(),
                     name: name.to_string(),

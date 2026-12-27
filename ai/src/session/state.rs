@@ -11,7 +11,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -418,7 +418,255 @@ fn atomic_write_json(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let adjusted_month = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * adjusted_month + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Parse the exact UTC timestamp format written by `rfc3339_utc`
+/// (`YYYY-MM-DDTHH:MM:SS.mmmZ`; fractional digits 1..=9 are accepted).
+fn parse_rfc3339_utc(text: &str) -> Result<SystemTime, String> {
+    let invalid = || format!("invalid timestamp '{text}'");
+    let body = text.strip_suffix('Z').ok_or_else(invalid)?;
+    let (date, time) = body.split_once('T').ok_or_else(invalid)?;
+    let mut date_parts = date.split('-');
+    let year: i64 = date_parts
+        .next()
+        .and_then(|part| part.parse().ok())
+        .ok_or_else(invalid)?;
+    let month: u32 = date_parts
+        .next()
+        .and_then(|part| part.parse().ok())
+        .ok_or_else(invalid)?;
+    let day: u32 = date_parts
+        .next()
+        .and_then(|part| part.parse().ok())
+        .ok_or_else(invalid)?;
+    if date_parts.next().is_some()
+        || year < 0
+        || !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+    {
+        return Err(invalid());
+    }
+    let (clock, fraction) = match time.split_once('.') {
+        Some((clock, fraction)) => (clock, Some(fraction)),
+        None => (time, None),
+    };
+    let mut clock_parts = clock.split(':');
+    let hour: u32 = clock_parts
+        .next()
+        .and_then(|part| part.parse().ok())
+        .ok_or_else(invalid)?;
+    let minute: u32 = clock_parts
+        .next()
+        .and_then(|part| part.parse().ok())
+        .ok_or_else(invalid)?;
+    let second: u32 = clock_parts
+        .next()
+        .and_then(|part| part.parse().ok())
+        .ok_or_else(invalid)?;
+    if clock_parts.next().is_some() || hour > 23 || minute > 59 || second > 59 {
+        return Err(invalid());
+    }
+    let millis = match fraction {
+        None => 0u32,
+        Some(fraction) => {
+            if fraction.is_empty()
+                || fraction.len() > 9
+                || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return Err(invalid());
+            }
+            let mut digits = [b'0'; 3];
+            for (slot, byte) in digits.iter_mut().zip(fraction.bytes().take(3)) {
+                *slot = byte;
+            }
+            std::str::from_utf8(&digits)
+                .ok()
+                .and_then(|digits| digits.parse().ok())
+                .ok_or_else(invalid)?
+        }
+    };
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return Err(invalid());
+    }
+    let seconds = days as u64 * 86_400 + u64::from(hour) * 3_600 + u64::from(minute) * 60 + u64::from(second);
+    Ok(UNIX_EPOCH + Duration::from_secs(seconds) + Duration::from_millis(u64::from(millis)))
+}
+
+fn validate_state(state: &PersistedState) -> Result<(), String> {
+    if state.session_id.trim().is_empty() {
+        return Err("invalid session state: session id is empty".to_string());
+    }
+    parse_rfc3339_utc(&state.created)
+        .map_err(|error| format!("invalid session state: created: {error}"))?;
+    parse_rfc3339_utc(&state.last_active)
+        .map_err(|error| format!("invalid session state: last_active: {error}"))?;
+    let history_len = state.history.len();
+    for segment in &state.segment_tracker.closed {
+        if segment.history_start > segment.history_end || segment.history_end > history_len {
+            return Err(format!(
+                "invalid session state: closed segment {} history range {}..{} exceeds history length {}",
+                segment.segment_number,
+                segment.history_start,
+                segment.history_end,
+                history_len
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn restore_reasoning(replay: PersistedReasoningReplay) -> ReasoningReplay {
+    ReasoningReplay {
+        reasoning_content: replay.reasoning_content,
+        reasoning: replay.reasoning,
+        reasoning_details: replay.reasoning_details,
+        extras: replay.extras,
+    }
+}
+
+fn restore_call(call: PersistedNativeCall) -> NativeCall {
+    let decoded_arguments =
+        crate::client::decode_native_call_arguments(&call.name, &call.arguments_json);
+    NativeCall {
+        provider_call_id: call.provider_call_id,
+        name: call.name,
+        arguments_json: call.arguments_json,
+        ordinal: call.ordinal,
+        provider_index: call.provider_index,
+        extras: call.extras,
+        function_extras: call.function_extras,
+        decoded_arguments,
+    }
+}
+
+fn restore_message(message: PersistedMessage) -> Message {
+    match message {
+        PersistedMessage::System { content } => Message::System(content),
+        PersistedMessage::User { content } => Message::User(content),
+        PersistedMessage::Assistant {
+            text,
+            reasoning_replay,
+            calls,
+        } => Message::Assistant {
+            text,
+            reasoning_replay: reasoning_replay.map(restore_reasoning),
+            calls: calls.into_iter().map(restore_call).collect(),
+        },
+        PersistedMessage::ToolResults { results } => Message::ToolResults(
+            results
+                .into_iter()
+                .map(|result| ToolResult {
+                    provider_call_id: result.provider_call_id,
+                    invocation_id: result.invocation_id,
+                    status: result.status,
+                    error: result.error,
+                    bounded_text: result.bounded_text,
+                    artifact: result.artifact,
+                })
+                .collect(),
+        ),
+    }
+}
+
 impl Session {
+    /// Resume a saved session from its directory. Reads and validates
+    /// `state.json`, acquires the session's OS file lock, restores the
+    /// canonical history, trackers and display fields, pins the directory,
+    /// and enables state persistence. The current configuration is not
+    /// restored; the host supplies it with [`Session::set_config`].
+    pub fn resume(session_dir: &Path) -> Result<Session, String> {
+        let dir = session_dir.to_path_buf();
+        let state_path = dir.join("state.json");
+        if !state_path.is_file() {
+            return Err(format!(
+                "could not resume session from {}: state.json is missing",
+                dir.display()
+            ));
+        }
+        let initial = read_state(&state_path)
+            .map_err(|error| format!("could not resume session from {}: {error}", dir.display()))?;
+        validate_state(&initial)
+            .map_err(|error| format!("could not resume session from {}: {error}", dir.display()))?;
+
+        let lock_path = dir.join("session.lock");
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        let lock_file = crate::temp::private_file_mode(&mut options)
+            .open(&lock_path)
+            .map_err(|error| {
+                format!(
+                    "could not open session lock for {} in {}: {error}",
+                    initial.session_id,
+                    dir.display()
+                )
+            })?;
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(format!(
+                    "session {} is already open in another session (locked in {})",
+                    initial.session_id,
+                    dir.display()
+                ));
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(format!(
+                    "could not lock session {}: {error}",
+                    initial.session_id
+                ));
+            }
+        }
+
+        let state = read_state(&state_path)
+            .map_err(|error| format!("could not resume session from {}: {error}", dir.display()))?;
+        validate_state(&state)
+            .map_err(|error| format!("could not resume session from {}: {error}", dir.display()))?;
+        let created = parse_rfc3339_utc(&state.created)
+            .map_err(|error| format!("could not resume session from {}: {error}", dir.display()))?;
+        let last_active = parse_rfc3339_utc(&state.last_active)
+            .map_err(|error| format!("could not resume session from {}: {error}", dir.display()))?;
+        let history = state.history.into_iter().map(restore_message).collect();
+        let segments = super::segments::Tracker::from_persisted(state.segment_tracker);
+        let tool_trims = super::tool_trims::Tracker::from_persisted(state.trim_tracker);
+
+        let mut session = Session::with_id(state.session_id);
+        session.started_at = created;
+        session.last_active = last_active;
+        session.title = state.title;
+        session.turn_seq = state.turns;
+        session.history = history;
+        session.segments = segments;
+        session.tool_trims = tool_trims;
+        session.last_turn_summary = state.last_turn_summary;
+        session.last_answer = state.last_answer;
+        session.last_turn_provider = state.last_provider;
+        session.last_turn_model = state.last_model;
+        session.pinned_session_dir = Some(dir);
+        session.state_persistence = true;
+        session._session_lock = Some(lock_file);
+        Ok(session)
+    }
+
     /// Enable full session-state persistence for this recorded embedded
     /// session. Hosts that do not record (editor, daemon, unrecorded asks)
     /// never call this.
@@ -498,8 +746,12 @@ mod tests {
     use crate::ailog::AiLogger;
     use crate::client::{AiConfig, ContextManagement, SegmentRetention, ShellToolArguments};
     use crate::exec::ArtifactStatus;
-    use crate::session::segments::{ClosedSegment, SegmentPolicy};
+    use crate::client::CallArgumentError;
+    use crate::session::segments::{ClosedSegment, SegmentClose, SegmentPolicy};
     use crate::session::tool_trims::State as TrimState;
+    use crate::session::Outcome;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn sample_config(tmp: &crate::temp::TestDir) -> AiConfig {
@@ -950,4 +1202,583 @@ mod tests {
             _ => unreachable!(),
         }
     }
+    fn resume_error(dir: &Path) -> String {
+        match Session::resume(dir) {
+            Ok(_) => panic!("resume unexpectedly succeeded for {}", dir.display()),
+            Err(error) => error,
+        }
+    }
+
+    fn shell_call(call_id: &str, command: &str) -> NativeCall {
+        let arguments_json = format!("{{\"command\":\"{command}\"}}");
+        let decoded_arguments = crate::client::decode_native_call_arguments("shell", &arguments_json);
+        NativeCall {
+            provider_call_id: call_id.to_string(),
+            name: "shell".to_string(),
+            arguments_json,
+            ordinal: 0,
+            provider_index: 0,
+            extras: Map::new(),
+            function_extras: Map::new(),
+            decoded_arguments,
+        }
+    }
+
+    fn build_projection_fixture(tmp: &crate::temp::TestDir) -> (Session, PathBuf, AiConfig) {
+        let logger = AiLogger::create(&tmp.join("logs-projection")).unwrap();
+        let dir = logger.session_dir().to_path_buf();
+        let mut cfg = sample_config(tmp);
+        cfg.capabilities.shell = true;
+        cfg.context_window = Some(1000);
+        cfg.intelligent_tool_result_trim_threshold_bytes = 32;
+        let mut session = Session::new();
+        session.set_config(cfg.clone());
+        session.attach_logger(logger.clone()).unwrap();
+        session.enable_state_persistence();
+        session.title = Some("Projection fixture".into());
+        session.turn_seq = 3;
+        session.last_turn_provider = Some("Stub".into());
+        session.last_turn_model = Some("stub/model".into());
+        session.last_answer = Some("third answer".into());
+        let mut usage = crate::usage::UsageSums::default();
+        usage.input = Some(42);
+        usage.output = Some(7);
+        session.last_turn_summary = Some(TurnSummary {
+            usage,
+            requests: 2,
+            tool_calls: 1,
+            tool_failures: 0,
+            peak_prompt_tokens: 42,
+            trim_count: 1,
+            trim_segments: 1,
+            trim_bytes: 9,
+            duration_ms: 55,
+        });
+
+        // Segment 1: closed at round 2 with a checkpoint, collapsed, and a
+        // pending First arm after reaching the cadence boundary again.
+        let mut policy = SegmentPolicy::default();
+        policy.management = ContextManagement::Checkpoint;
+        policy.interval_rounds = 5;
+        session.segments.set_policy(policy);
+        assert_eq!(session.segments.begin_dispatch(), 1);
+        assert!(session
+            .segments
+            .on_response("plain", Some(70), Some(1000))
+            .is_none());
+        assert_eq!(session.segments.begin_dispatch(), 2);
+        let close = session
+            .segments
+            .on_response(
+                "boundary\ncheckpoint\nFirst segment summary.",
+                Some(10),
+                Some(1000),
+            )
+            .unwrap();
+        let content = session.segments.begin_close(close, Some(3), 4);
+        let segment_file = dir.join("segments").join("0000_first.md");
+        std::fs::create_dir_all(segment_file.parent().unwrap()).unwrap();
+        std::fs::write(&segment_file, b"segment file").unwrap();
+        let index = super::super::segments::index_entry(&segment_file, &content);
+        session.segments.record_closed(ClosedSegment {
+            segment_number: content.segment_number,
+            first_round: content.first_round,
+            last_round: content.last_round,
+            text: content.text,
+            file: Some(segment_file),
+            error: None,
+            bytes: 12,
+            boundary_index: Some(3),
+            history_start: 0,
+            history_end: 4,
+            index_entry: Some(index),
+        });
+        session.segments.apply_projection(&[1], &[]);
+        for _ in 0..5 {
+            let round = session.segments.begin_dispatch();
+            assert!(round >= 3);
+            session.segments.fail_dispatch();
+        }
+
+        let saved_trim = dir.join("trimmed-results").join("call_trimmed.txt");
+        std::fs::create_dir_all(saved_trim.parent().unwrap()).unwrap();
+        std::fs::write(&saved_trim, b"full trimmed output").unwrap();
+        let long_trimmed = (1..=12)
+            .map(|line| format!("trimmed line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let long_pending = (1..=12)
+            .map(|line| format!("pending line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let pinned_text = (1..=6)
+            .map(|line| format!("pinned line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let marker = "CONSUMED_BLOCK_MARKER";
+        let consumed_text = format!("Before marker.\n{marker}\nAfter marker.");
+        let consumed_start = consumed_text.find(marker).unwrap();
+        let consumed_end = consumed_start + marker.len();
+        session.history = vec![
+            Message::User("first question".into()),
+            Message::Assistant {
+                text: Some("pinned call".into()),
+                reasoning_replay: None,
+                calls: vec![shell_call("call_pinned", "echo pinned")],
+            },
+            Message::ToolResults(vec![ToolResult {
+                provider_call_id: "call_pinned".into(),
+                invocation_id: InvocationId(1),
+                status: ToolStatus::Succeeded,
+                error: None,
+                bounded_text: pinned_text,
+                artifact: None,
+            }]),
+            Message::Assistant {
+                text: Some("first final answer".into()),
+                reasoning_replay: None,
+                calls: Vec::new(),
+            },
+            Message::User("second question".into()),
+            Message::Assistant {
+                text: Some("trimmed call".into()),
+                reasoning_replay: None,
+                calls: vec![shell_call("call_trimmed", "echo trimmed")],
+            },
+            Message::ToolResults(vec![ToolResult {
+                provider_call_id: "call_trimmed".into(),
+                invocation_id: InvocationId(2),
+                status: ToolStatus::Succeeded,
+                error: None,
+                bounded_text: long_trimmed,
+                artifact: None,
+            }]),
+            Message::Assistant {
+                text: Some(consumed_text),
+                reasoning_replay: None,
+                calls: Vec::new(),
+            },
+            Message::User("third question".into()),
+            Message::Assistant {
+                text: Some("pending call".into()),
+                reasoning_replay: None,
+                calls: vec![shell_call("call_pending", "echo pending")],
+            },
+            Message::ToolResults(vec![ToolResult {
+                provider_call_id: "call_pending".into(),
+                invocation_id: InvocationId(3),
+                status: ToolStatus::Succeeded,
+                error: None,
+                bounded_text: long_pending,
+                artifact: None,
+            }]),
+        ];
+        session.tool_trims.set_state(
+            "call_trimmed",
+            TrimState::Trimmed {
+                summary: "Trimmed summary.".into(),
+                keep: vec![(1, 2)],
+                saved: saved_trim,
+            },
+        );
+        session.tool_trims.set_state("call_pending", TrimState::Pending);
+        session.tool_trims
+            .record_consumed(7, vec![consumed_start..consumed_end]);
+        (session, dir, cfg)
+    }
+
+    #[test]
+    fn resume_restores_trackers_and_projection_byte_identically() {
+        let tmp = crate::temp::TestDir::new("state-resume-projection");
+        let (mut session, dir, cfg) = build_projection_fixture(&tmp);
+        let outbound_before = session
+            .build_outbound(
+                &cfg,
+                session.shell_available(&cfg),
+                [],
+                super::super::native::ProjectionMode::Normal,
+            )
+            .unwrap();
+        session.save_state_at(SystemTime::now()).unwrap();
+        drop(session);
+        let saved = read_state(&dir).unwrap();
+
+        let mut resumed = Session::resume(&dir).unwrap();
+        assert!(resumed.config().is_none());
+        assert!(resumed.logger().is_none());
+        assert!(resumed.state_persistence_enabled());
+        assert_eq!(resumed.id(), saved.session_id);
+        assert_eq!(resumed.title(), saved.title.as_deref());
+        assert_eq!(resumed.turn_seq(), saved.turns);
+        assert_eq!(resumed.last_answer, saved.last_answer);
+        assert_eq!(resumed.last_turn_summary, saved.last_turn_summary);
+        assert_eq!(resumed.last_turn_provider, saved.last_provider);
+        assert_eq!(resumed.last_turn_model, saved.last_model);
+        assert_eq!(crate::ailog::rfc3339_utc(resumed.started_at), saved.created);
+        assert_eq!(crate::ailog::rfc3339_utc(resumed.last_active), saved.last_active);
+        assert_eq!(resumed.segments.persisted_snapshot(), saved.segment_tracker);
+        assert_eq!(resumed.tool_trims.persisted_snapshot(), saved.trim_tracker);
+        assert!(resumed.tool_trims.take_presented().is_none());
+
+        resumed.set_config(cfg.clone());
+        let outbound_after = resumed
+            .build_outbound(
+                &cfg,
+                resumed.shell_available(&cfg),
+                [],
+                super::super::native::ProjectionMode::Normal,
+            )
+            .unwrap();
+        assert_eq!(outbound_after.body, outbound_before.body);
+        assert_eq!(outbound_after.typed, outbound_before.typed);
+        assert_eq!(outbound_after.trim.notice(), outbound_before.trim.notice());
+        assert_eq!(outbound_after.collapses, outbound_before.collapses);
+        assert_eq!(
+            outbound_after.fileless_warnings,
+            outbound_before.fileless_warnings
+        );
+        let joined = outbound_before.typed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("First segment summary."));
+        assert!(joined.contains("pinned line 1"));
+        assert!(joined.contains("Trimmed summary."));
+        assert!(joined.contains(&dir.join("trimmed-results").join("call_trimmed.txt").display().to_string()));
+        assert!(joined.contains("[tool result: call_pending]\n"));
+        assert!(joined.contains(super::super::segments::SOLICITATION_NOTE));
+        assert!(joined.contains(&super::super::tool_trims::solicitation_note(&[
+            "call_pending".to_string()
+        ])));
+        assert!(!joined.contains("CONSUMED_BLOCK_MARKER"));
+    }
+
+    #[test]
+    fn resume_re_derives_native_call_arguments_and_keeps_error_variants() {
+        let tmp = crate::temp::TestDir::new("state-resume-decode");
+        let logger = AiLogger::create(&tmp.join("logs-decode")).unwrap();
+        let cfg = sample_config(&tmp);
+        let mut session = Session::new();
+        session.set_config(cfg);
+        session.attach_logger(logger.clone()).unwrap();
+        session.enable_state_persistence();
+        let valid_json = r#"{"command":"echo hi","cwd":"work","timeout_s":5}"#;
+        let invalid_json = r#"{"command":"echo","extra":true}"#;
+        let replay = ReasoningReplay {
+            reasoning_content: Some("reasoning content".into()),
+            reasoning: Some("reasoning".into()),
+            reasoning_details: Some(vec![Value::String("detail".into())]),
+            extras: {
+                let mut extras = Map::new();
+                extras.insert("k".into(), Value::Bool(true));
+                extras
+            },
+        };
+        let calls = vec![
+            NativeCall {
+                provider_call_id: "valid".into(),
+                name: "shell".into(),
+                arguments_json: valid_json.into(),
+                ordinal: 0,
+                provider_index: 0,
+                extras: Map::new(),
+                function_extras: Map::new(),
+                decoded_arguments: Ok(ShellToolArguments {
+                    command: "echo hi".into(),
+                    cwd: Some("work".into()),
+                    timeout_s: Some(5),
+                }),
+            },
+            NativeCall {
+                provider_call_id: "invalid".into(),
+                name: "shell".into(),
+                arguments_json: invalid_json.into(),
+                ordinal: 1,
+                provider_index: 1,
+                extras: Map::new(),
+                function_extras: Map::new(),
+                decoded_arguments: Err(CallArgumentError::InvalidArguments("fixture".into())),
+            },
+            NativeCall {
+                provider_call_id: "unknown".into(),
+                name: "other".into(),
+                arguments_json: "{}".into(),
+                ordinal: 2,
+                provider_index: 2,
+                extras: Map::new(),
+                function_extras: Map::new(),
+                decoded_arguments: Err(CallArgumentError::UnknownTool("other".into())),
+            },
+        ];
+        session.history = vec![Message::Assistant {
+            text: Some("calls".into()),
+            reasoning_replay: Some(replay),
+            calls,
+        }];
+        session.save_state().unwrap();
+        let dir = logger.session_dir().to_path_buf();
+        drop(session);
+        let resumed = Session::resume(&dir).unwrap();
+        match &resumed.history[0] {
+            Message::Assistant {
+                reasoning_replay,
+                calls,
+                ..
+            } => {
+                assert_eq!(reasoning_replay.as_ref().unwrap().reasoning_content.as_deref(), Some("reasoning content"));
+                assert_eq!(reasoning_replay.as_ref().unwrap().extras["k"], Value::Bool(true));
+                assert_eq!(calls.len(), 3);
+                assert_eq!(
+                    calls[0].decoded_arguments,
+                    crate::client::decode_native_call_arguments("shell", valid_json)
+                );
+                assert_eq!(
+                    calls[1].decoded_arguments,
+                    crate::client::decode_native_call_arguments("shell", invalid_json)
+                );
+                assert!(matches!(
+                    &calls[1].decoded_arguments,
+                    Err(CallArgumentError::InvalidArguments(_))
+                ));
+                assert_eq!(
+                    calls[2].decoded_arguments,
+                    crate::client::decode_native_call_arguments("other", "{}")
+                );
+                assert!(matches!(
+                    &calls[2].decoded_arguments,
+                    Err(CallArgumentError::UnknownTool(name)) if name == "other"
+                ));
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resume_refuses_missing_corrupt_and_unsupported_state() {
+        let tmp = crate::temp::TestDir::new("state-resume-refusals");
+        let missing = tmp.join("missing-session");
+        std::fs::create_dir_all(&missing).unwrap();
+        let error = resume_error(&missing);
+        assert!(error.contains("state.json") && error.contains("missing"), "{error}");
+        assert!(!missing.join("session.lock").exists());
+
+        let corrupt = tmp.join("corrupt-session");
+        std::fs::create_dir_all(&corrupt).unwrap();
+        std::fs::write(corrupt.join("state.json"), b"{ not valid json").unwrap();
+        let error = resume_error(&corrupt);
+        assert!(error.contains("invalid state JSON"), "{error}");
+        assert!(!corrupt.join("session.lock").exists());
+
+        let (mut session, dir, _) = build_full_session(&tmp);
+        session.save_state().unwrap();
+        drop(session);
+        let bytes = std::fs::read(dir.join("state.json")).unwrap();
+        let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+        value["schema_version"] = Value::from(2);
+        let schema = tmp.join("schema-session");
+        std::fs::create_dir_all(&schema).unwrap();
+        std::fs::write(
+            schema.join("state.json"),
+            serde_json::to_vec_pretty(&value).unwrap(),
+        )
+        .unwrap();
+        let error = resume_error(&schema);
+        assert!(
+            error.contains("unsupported session state schema version 2"),
+            "{error}"
+        );
+        assert!(!schema.join("session.lock").exists());
+    }
+
+    #[test]
+    fn resume_lock_refuses_second_and_releases_on_drop() {
+        let tmp = crate::temp::TestDir::new("state-resume-lock");
+        let (mut session, dir, _) = build_full_session(&tmp);
+        session.save_state().unwrap();
+        let id = session.id().to_string();
+        drop(session);
+        let first = Session::resume(&dir).unwrap();
+        assert_eq!(first.id(), id);
+        let error = resume_error(&dir);
+        assert!(error.contains(&id), "lock error names session: {error}");
+        assert!(error.contains("already open"), "{error}");
+        drop(first);
+        let second = Session::resume(&dir).unwrap();
+        assert_eq!(second.id(), id);
+    }
+
+    #[test]
+    fn resumed_session_pins_all_writes_to_its_directory() {
+        let tmp = crate::temp::TestDir::new("state-resume-pinned");
+        let logger = AiLogger::create(&tmp.join("logs-pinned")).unwrap();
+        let cfg = sample_config(&tmp);
+        let mut original = Session::new();
+        original.set_config(cfg.clone());
+        original.attach_logger(logger.clone()).unwrap();
+        original.enable_state_persistence();
+        original.save_state().unwrap();
+        let dir = logger.session_dir().to_path_buf();
+        drop(original);
+
+        let other_log_dir = tmp.join("other-logs");
+        let mut resumed = Session::resume(&dir).unwrap();
+        let mut pinned_cfg = cfg.clone();
+        pinned_cfg.log_dir = Some(other_log_dir.display().to_string());
+        resumed.set_config(pinned_cfg);
+
+        resumed.save_state().unwrap();
+        assert!(dir.join("state.json").is_file());
+        assert!(!other_log_dir.exists());
+
+        let mut outcomes = Vec::new();
+        resumed.finish_segment_close(
+            SegmentClose {
+                first_round: 1,
+                last_round: 1,
+                text: Some("Pinned segment.".into()),
+            },
+            None,
+            &mut outcomes,
+        );
+        let segment_files: Vec<PathBuf> = std::fs::read_dir(dir.join("segments"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(segment_files.len(), 1);
+        assert!(!other_log_dir.exists());
+
+        let call_id = "call_pinned_trim";
+        let bounded = (1..=50)
+            .map(|line| format!("pinned line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        resumed.history.push(Message::Assistant {
+            text: None,
+            reasoning_replay: None,
+            calls: vec![shell_call(call_id, "echo long")],
+        });
+        resumed.history.push(Message::tool_results(vec![ToolResult {
+            provider_call_id: call_id.into(),
+            invocation_id: InvocationId(1),
+            status: ToolStatus::Succeeded,
+            error: None,
+            bounded_text: bounded,
+            artifact: None,
+        }]));
+        resumed.tool_trims.begin_dispatch(vec![call_id.to_string()]);
+        let mut trim_outcomes = Vec::new();
+        let trim_response =
+            format!("<tool_result_sum call=\"{call_id}\" keep=\"1-2\">Pinned trim summary.</tool_result_sum>");
+        resumed.resolve_tool_result_trims(&trim_response, Some(1), &mut trim_outcomes);
+        let trim_path = trim_outcomes
+            .iter()
+            .find_map(|outcome| match outcome {
+                Outcome::ToolResultTrim { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .expect("trimmed result written");
+        assert!(trim_path.starts_with(dir.join("trimmed-results")));
+        assert!(trim_path.is_file());
+        assert!(!other_log_dir.exists());
+
+        let source = tmp.join("pinned-artifact-source.txt");
+        std::fs::write(&source, b"artifact bytes").unwrap();
+        let artifact = ArtifactReference {
+            path: source.clone(),
+            status: ArtifactStatus::Available,
+            persisted_bytes: 14,
+            persisted_lines: 1,
+            available_start_line: 1,
+            available_end_line: 1,
+            last_line_partial: false,
+            omitted_start_line: None,
+            omitted_end_line: None,
+            omitted_bytes: 0,
+            omitted_lines: 0,
+            total_bytes: 14,
+            total_lines: 1,
+        };
+        resumed.history.push(Message::tool_results(vec![ToolResult {
+            provider_call_id: "call_pinned_artifact".into(),
+            invocation_id: InvocationId(2),
+            status: ToolStatus::Succeeded,
+            error: None,
+            bounded_text: format!(
+                "[output artifact: {}; available lines: 1-1; omitted lines: none]",
+                source.display()
+            ),
+            artifact: Some(artifact),
+        }]));
+        resumed.save_state().unwrap();
+        let copied = dir.join("artifacts").join("pinned-artifact-source.txt");
+        assert_eq!(std::fs::read(&copied).unwrap(), b"artifact bytes");
+        let state = read_state(&dir).unwrap();
+        let saved_path = state
+            .history
+            .iter()
+            .find_map(|message| match message {
+                PersistedMessage::ToolResults { results } => results
+                    .iter()
+                    .find(|result| result.provider_call_id == "call_pinned_artifact")
+                    .and_then(|result| result.artifact.as_ref())
+                    .map(|artifact| artifact.path.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(saved_path.parent().unwrap(), dir.join("artifacts"));
+        assert!(!other_log_dir.exists());
+    }
+
+    #[test]
+    fn cancelled_turn_preserves_previous_display_data_in_saved_state() {
+        let tmp = crate::temp::TestDir::new("state-resume-cancel-preserve");
+        let logger = AiLogger::create(&tmp.join("logs-cancel")).unwrap();
+        let cfg = sample_config(&tmp);
+        let mut session = Session::new();
+        session.set_config(cfg);
+        session.attach_logger(logger.clone()).unwrap();
+        session.enable_state_persistence();
+        let summary = TurnSummary {
+            usage: crate::usage::UsageSums::default(),
+            requests: 1,
+            tool_calls: 0,
+            tool_failures: 0,
+            peak_prompt_tokens: 10,
+            trim_count: 0,
+            trim_segments: 0,
+            trim_bytes: 0,
+            duration_ms: 123,
+        };
+        session.history = vec![
+            Message::User("done".into()),
+            Message::assistant(Some("completed answer".into()), None, Vec::new()),
+        ];
+        session.turn_seq = 1;
+        session.last_answer = Some("completed answer".into());
+        session.last_turn_summary = Some(summary.clone());
+        session.last_turn_provider = Some("Stub".into());
+        session.last_turn_model = Some("stub/model".into());
+
+        session.begin_turn_summary();
+        session.turn_seq = 2;
+        session.active_turn = Some(2);
+        session.history.push(Message::user("cancelled question"));
+        let (_tx, rx) = std::sync::mpsc::channel();
+        session.rx = Some(rx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        session.cancel = Some(cancel.clone());
+        let _ = session.cancel();
+        assert!(cancel.load(Ordering::SeqCst));
+        session.save_state().unwrap();
+
+        let state = read_state(logger.session_dir()).unwrap();
+        assert_eq!(state.last_answer.as_deref(), Some("completed answer"));
+        assert_eq!(state.last_turn_summary, Some(summary));
+        assert_eq!(state.turns, 2);
+    }
+
 }

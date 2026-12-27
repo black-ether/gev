@@ -640,6 +640,13 @@ pub struct Session {
     state_persistence: bool,
     /// Last time the session persisted state (or was created).
     last_active: SystemTime,
+    /// Resumed sessions pin their directory here so state saves, segment
+    /// files, trimmed results and artifacts stay under the resumed dir even
+    /// when the current config points `log_dir` elsewhere.
+    pinned_session_dir: Option<PathBuf>,
+    /// OS lock held for the lifetime of a resumed session; dropping the file
+    /// releases it (and process exit releases it automatically).
+    _session_lock: Option<std::fs::File>,
     /// Configured global `log_dir` carried in the resolved config, for the
     /// shared retention setup's sessions-root resolution.
     log_dir_cfg: Option<String>,
@@ -724,8 +731,6 @@ pub struct Session {
     last_turn_summary: Option<TurnSummary>,
     /// Last committed final answer text.
     last_answer: Option<String>,
-    /// Whether this turn already recorded its summary into last_turn_summary.
-    turn_summary_updated: bool,
     pending_notice: Option<String>,
     /// Outcomes produced while building an outbound projection before the
     /// host next polls (segment collapses and file-less warnings).
@@ -880,6 +885,8 @@ impl Session {
             segment_retention: SegmentRetention::Keep,
             state_persistence: false,
             last_active: started_at,
+            pinned_session_dir: None,
+            _session_lock: None,
             log_dir_cfg: None,
             title: None,
             turn_seq: 0,
@@ -906,7 +913,6 @@ impl Session {
             last_turn_model: None,
             last_turn_summary: None,
             last_answer: None,
-            turn_summary_updated: false,
             pending_notice: None,
             pending_outcomes: Vec::new(),
             cap_warned: false,
@@ -1456,16 +1462,12 @@ impl Session {
         self.turn_summary = TurnSummary::default();
         self.turn_summary_started = None;
         self.turn_summary_active = true;
-        self.last_turn_summary = None;
-        self.last_answer = None;
-        self.turn_summary_updated = false;
     }
 
     fn reset_turn_summary(&mut self) {
         self.turn_summary = TurnSummary::default();
         self.turn_summary_started = None;
         self.turn_summary_active = false;
-        self.turn_summary_updated = false;
     }
 
     fn completed_turn_summary(&self) -> TurnSummary {
@@ -1525,6 +1527,9 @@ impl Session {
     }
 
     fn session_base_dir(&self) -> Result<PathBuf, String> {
+        if let Some(dir) = &self.pinned_session_dir {
+            return Ok(dir.clone());
+        }
         let base = if let Some(log) = &self.log {
             log.session_dir().to_path_buf()
         } else {
@@ -2099,7 +2104,6 @@ impl Session {
         self.last_turn_model = None;
         self.last_turn_summary = None;
         self.last_answer = None;
-        self.turn_summary_updated = false;
         self.pending_notice = None;
         self.pending_outcomes.clear();
         self.request_projected_bytes = None;
@@ -2172,9 +2176,6 @@ impl Session {
         self.active_turn = None;
         self.turn_config = None;
         self.shell_advertised = false;
-        if self.turn_summary_active {
-            self.last_turn_summary = Some(self.completed_turn_summary());
-        }
         if let (Some(log), Some(tid)) = (self.log.clone(), self.log_turn.take()) {
             log.turn_end(tid, "cancelled");
         }
@@ -3145,9 +3146,6 @@ impl Session {
         self.inflight_consumes.clear();
         self.cur_answer.clear();
         self.cur_reasoning.clear();
-        if !self.turn_summary_updated && self.turn_summary_active {
-            self.last_turn_summary = Some(self.completed_turn_summary());
-        }
         if let (Some(log), Some(tid)) = (&self.log, self.log_turn.take()) {
             log.turn_end(tid, if self.log_turn_error { "error" } else { "answered" });
         }
@@ -3207,7 +3205,6 @@ impl Session {
         if self.turn_summary_active {
             let summary = self.completed_turn_summary();
             self.last_turn_summary = Some(summary.clone());
-            self.turn_summary_updated = true;
             outcomes.push(Outcome::TurnSummary(summary));
         }
         PollEnd::Finished

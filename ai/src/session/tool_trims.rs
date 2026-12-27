@@ -148,6 +148,52 @@ impl Tracker {
             .collect();
         PersistedTrimTracker { states, consumed }
     }
+
+    /// Rebuild the tracker from a persisted snapshot. The exact inverse of
+    /// [`Self::persisted_snapshot`]; the transient presented-call list starts
+    /// empty.
+    pub(crate) fn from_persisted(snapshot: super::state::PersistedTrimTracker) -> Self {
+        use super::state::{PersistedSpan, PersistedTrimState, PersistedTrimTracker};
+        let PersistedTrimTracker { states, consumed } = snapshot;
+        let states = states
+            .into_iter()
+            .map(|(call_id, state)| {
+                let restored = match state {
+                    PersistedTrimState::Pending => State::Pending,
+                    PersistedTrimState::Trimmed {
+                        summary,
+                        keep,
+                        saved,
+                    } => State::Trimmed {
+                        summary,
+                        keep,
+                        saved,
+                    },
+                    PersistedTrimState::KeptAll => State::KeptAll,
+                    PersistedTrimState::Declined => State::Declined,
+                };
+                (call_id, restored)
+            })
+            .collect();
+        let consumed = consumed
+            .into_iter()
+            .map(|(index, spans)| {
+                let ranges = spans
+                    .into_iter()
+                    .map(|span| {
+                        let PersistedSpan { start, end } = span;
+                        start..end
+                    })
+                    .collect();
+                (index, ranges)
+            })
+            .collect();
+        Self {
+            states,
+            consumed,
+            presented: None,
+        }
+    }
 }
 
 /// Extract the producing command string from a native shell call's

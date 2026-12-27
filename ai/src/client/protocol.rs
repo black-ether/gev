@@ -181,6 +181,19 @@ impl std::fmt::Display for CallArgumentError {
     }
 }
 
+/// Decode one native call's arguments through the single live parse path.
+/// The persisted call keeps the original error variant when decoding fails.
+pub(crate) fn decode_native_call_arguments(
+    name: &str,
+    arguments_json: &str,
+) -> Result<ShellToolArguments, CallArgumentError> {
+    if name == SHELL_TOOL_NAME {
+        decode_shell_arguments(arguments_json).map_err(CallArgumentError::InvalidArguments)
+    } else {
+        Err(CallArgumentError::UnknownTool(name.to_owned()))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolResultError {

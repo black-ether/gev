@@ -499,6 +499,91 @@ impl Tracker {
             warned_fileless,
         }
     }
+
+    /// Rebuild the tracker from a persisted snapshot. The exact inverse of
+    /// [`Self::persisted_snapshot`]: policy is not restored (the current
+    /// config's policy governs from the next turn) and in-flight state is
+    /// empty.
+    pub(crate) fn from_persisted(snapshot: super::state::PersistedSegmentTracker) -> Self {
+        use super::state::{
+            PersistedArmPhase, PersistedClosedSegment, PersistedSegmentTracker,
+            PersistedUsageAnchor,
+        };
+        let PersistedSegmentTracker {
+            next_round,
+            segment_start_round,
+            segments_closed,
+            activation_pending,
+            arm,
+            history_start,
+            commands,
+            file_batches,
+            strip_boundaries,
+            closed,
+            usage_anchor,
+            collapsed,
+            warned_fileless,
+        } = snapshot;
+        Self {
+            policy: SegmentPolicy::default(),
+            next_round,
+            segment_start_round,
+            segments_closed,
+            activation_pending,
+            arm: arm.map(|phase| match phase {
+                PersistedArmPhase::First => ArmPhase::First,
+                PersistedArmPhase::Reask => ArmPhase::Reask,
+            }),
+            in_flight: None,
+            history_start,
+            commands,
+            file_batches,
+            strip_boundaries: strip_boundaries.into_iter().collect(),
+            closed: closed
+                .into_iter()
+                .map(|segment| {
+                    let PersistedClosedSegment {
+                        segment_number,
+                        first_round,
+                        last_round,
+                        text,
+                        file,
+                        error,
+                        bytes,
+                        boundary_index,
+                        history_start,
+                        history_end,
+                        index_entry,
+                    } = segment;
+                    ClosedSegment {
+                        segment_number,
+                        first_round,
+                        last_round,
+                        text,
+                        file,
+                        error,
+                        bytes,
+                        boundary_index,
+                        history_start,
+                        history_end,
+                        index_entry,
+                    }
+                })
+                .collect(),
+            usage_anchor: usage_anchor.map(|anchor| {
+                let PersistedUsageAnchor {
+                    prompt_tokens,
+                    request_bytes,
+                } = anchor;
+                UsageAnchor {
+                    prompt_tokens,
+                    request_bytes,
+                }
+            }),
+            collapsed: collapsed.into_iter().collect(),
+            warned_fileless: warned_fileless.into_iter().collect(),
+        }
+    }
 }
 
 /// Session directory names currently live in this process. A sweep never
