@@ -1,8 +1,7 @@
 //! A8f — binary-level tests for pipes and document
 //! context in the lightweight `gev`: stdin as the
 //! question, stdin as document context, `--file`
-//! document context with the rrg outline companion
-//! (the A8F contract), and the
+//! document context as plain text, and the
 //! invocation-local `--provider`/`--model`
 //! overrides. The real binary (or a layout copy of
 //! it, where a companion must be planted beside
@@ -15,11 +14,9 @@
 //! connection that dies before a complete request
 //! is read is COUNTED, never silently swallowed.
 //! The fake rrg is a small rustc-compiled program
-//! in the A8c stand-in style: it records its argv
-//! and the content hash of the file it was handed,
-//! derives its sections from the bytes it actually
-//! read, and can mutate the live file, fail, or
-//! emit garbage, as the test directs.
+//! that records an invocation and can fail or emit
+//! garbage; tests plant it beside gev or on PATH to
+//! prove the CLI never invokes it.
 
 use gev_ai::client::{AuthMethod, CredentialEnvelope, Provider};
 use gev_ai::gevcard::{PlaintextConsent, SetupOutcome};
@@ -325,7 +322,7 @@ impl TempHome {
         cmd.args(args)
             .current_dir(&workdir)
             .env("PATH", path_dir);
-        for var in ["FAKE_RRG_MODE", "FAKE_RRG_RECORD", "FAKE_RRG_MUTATE_LIVE", "FAKE_RRG_MUTATE_TO"] {
+        for var in ["FAKE_RRG_MODE", "FAKE_RRG_RECORD"] {
             cmd.env_remove(var);
         }
         for (name, value) in extra_env {
@@ -464,70 +461,6 @@ fn exe_name(stem: &str) -> String {
     format!("{stem}{}", std::env::consts::EXE_SUFFIX)
 }
 
-fn canonical_path(path: &Path) -> String {
-    path.canonicalize()
-        .unwrap_or_else(|_| path.to_path_buf())
-        .display()
-        .to_string()
-}
-
-#[cfg(windows)]
-struct InheritableEvent(usize);
-
-#[cfg(windows)]
-impl InheritableEvent {
-    fn new() -> Self {
-        type HANDLE = *mut core::ffi::c_void;
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn CreateEventW(
-                attrs: *const core::ffi::c_void,
-                manual: i32,
-                initial: i32,
-                name: *const u16,
-            ) -> HANDLE;
-            fn DuplicateHandle(
-                source_process: HANDLE,
-                source_handle: HANDLE,
-                target_process: HANDLE,
-                target_handle: *mut HANDLE,
-                desired_access: u32,
-                inherit: i32,
-                options: u32,
-            ) -> i32;
-            fn GetCurrentProcess() -> HANDLE;
-            fn CloseHandle(handle: HANDLE) -> i32;
-        }
-        let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-        assert!(!raw.is_null(), "CreateEventW failed");
-        let process = unsafe { GetCurrentProcess() };
-        let mut inherited = std::ptr::null_mut();
-        assert_ne!(
-            unsafe { DuplicateHandle(process, raw, process, &mut inherited, 0, 1, 0x2) },
-            0,
-            "DuplicateHandle failed"
-        );
-        unsafe { CloseHandle(raw) };
-        Self(inherited as usize)
-    }
-
-    fn raw(&self) -> usize {
-        self.0
-    }
-}
-
-#[cfg(windows)]
-impl Drop for InheritableEvent {
-    fn drop(&mut self) {
-        type HANDLE = *mut core::ffi::c_void;
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn CloseHandle(handle: HANDLE) -> i32;
-        }
-        unsafe { CloseHandle(self.0 as HANDLE) };
-    }
-}
-
 struct Layout {
     root: gev_ai::temp::TestDir,
     bin: PathBuf,
@@ -573,171 +506,20 @@ impl Drop for Layout {
 // ---- The fake rrg companion ----------------------
 
 const FAKE_RRG_SOURCE: &str = r#"
-use std::io::Write;
-
-#[cfg(windows)]
-fn event_leaked() -> Option<bool> {
-    let raw = std::env::var("FAKE_RRG_EVENT_HANDLE").ok()?;
-    let value: usize = raw.parse().ok()?;
-    type HANDLE = *mut core::ffi::c_void;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn SetEvent(handle: HANDLE) -> i32;
-    }
-    Some(unsafe { SetEvent(value as HANDLE) } != 0)
-}
-
-#[cfg(not(windows))]
-fn event_leaked() -> Option<bool> {
-    None
-}
-
-fn fnv1a(bytes: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    let full = format!("{hash:016x}");
-    full[..6].to_string()
-}
-
-fn esc(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-struct Sec {
-    title: String,
-    start: usize,
-    end: usize,
-    children: Vec<Sec>,
-}
-
-fn render(sec: &Sec) -> String {
-    let mut kids = String::new();
-    for (i, child) in sec.children.iter().enumerate() {
-        if i > 0 {
-            kids.push(',');
-        }
-        kids.push_str(&render(child));
-    }
-    format!(
-        "{{\"description\":\"{}\",\"kind\":\"function\",\"start_line\":{},\"end_line\":{},\"children\":[{}]}}",
-        esc(&sec.title),
-        sec.start,
-        sec.end,
-        kids
-    )
-}
-
 fn main() {
-    let argv0 = std::env::args().next().unwrap_or_default();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mode = std::env::var("FAKE_RRG_MODE").unwrap_or_else(|_| "outline".to_string());
+    if let Ok(record) = std::env::var("FAKE_RRG_RECORD") {
+        let _ = std::fs::write(&record, "invoked\n");
+    }
+    let mode = std::env::var("FAKE_RRG_MODE").unwrap_or_else(|_| "fail".to_string());
     if mode == "fail" {
         eprintln!("fake rrg: boom");
         std::process::exit(3);
-    }
-    if mode == "flood" {
-        let chunk = vec![b'E'; 8192];
-        let mut stderr = std::io::stderr().lock();
-        for _ in 0..32 {
-            stderr.write_all(&chunk).unwrap();
-        }
-        stderr.flush().unwrap();
-    }
-    // The mutation interposition: rewrite the LIVE
-    // file before reading anything, so a gev that
-    // (wrongly) handed rrg the live path would
-    // outline the mutated bytes.
-    if let (Ok(live), Ok(to)) = (
-        std::env::var("FAKE_RRG_MUTATE_LIVE"),
-        std::env::var("FAKE_RRG_MUTATE_TO"),
-    ) {
-        let _ = std::fs::write(&live, to);
-    }
-    let path = args.last().cloned().unwrap_or_default();
-    let bytes = std::fs::read(&path).unwrap_or_default();
-    if let Ok(record) = std::env::var("FAKE_RRG_RECORD") {
-        let mut text = format!("argc={}\n", args.len());
-        for a in &args {
-            text.push_str(a);
-            text.push('\n');
-        }
-        text.push_str(&format!("hash={}\n", fnv1a(&bytes)));
-        text.push_str(&format!("argv0={argv0}\n"));
-        if let Ok(cwd) = std::env::current_dir() {
-            text.push_str(&format!("cwd={}\n", cwd.display()));
-        }
-        if let Some(leaked) = event_leaked() {
-            text.push_str(&format!("event_leaked={leaked}\n"));
-        }
-        let _ = std::fs::write(&record, text);
     }
     if mode == "garbage" {
         println!("this is not json");
         return;
     }
-    let content = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
-    let lines: Vec<&str> = content.lines().collect();
-    // Sections from `fn ` lines, nested by
-    // indentation; a section ends just before the
-    // next fn of its own or a shallower indent, or
-    // at the last line.
-    let mut fns: Vec<(usize, String, usize)> = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("fn ") {
-            fns.push((line.len() - trimmed.len(), trimmed.to_string(), i + 1));
-        }
-    }
-    fn build(
-        fns: &[(usize, String, usize)],
-        from: usize,
-        indent: usize,
-        total: usize,
-    ) -> (Vec<Sec>, usize) {
-        let mut out: Vec<Sec> = Vec::new();
-        let mut i = from;
-        while i < fns.len() {
-            let (ind, title, start) = &fns[i];
-            if *ind < indent {
-                break;
-            }
-            let mut end = total;
-            for (ind2, _, start2) in &fns[i + 1..] {
-                if *ind2 <= *ind {
-                    end = start2 - 1;
-                    break;
-                }
-            }
-            let (children, consumed) = build(fns, i + 1, ind + 1, total);
-            out.push(Sec {
-                title: title.clone(),
-                start: *start,
-                end,
-                children,
-            });
-            i = consumed;
-        }
-        (out, i)
-    }
-    let (sections, _) = build(&fns, 0, 0, lines.len());
-    let mut secs = String::new();
-    for (i, sec) in sections.iter().enumerate() {
-        if i > 0 {
-            secs.push(',');
-        }
-        secs.push_str(&render(sec));
-    }
-    let _ = writeln!(
-        std::io::stdout(),
-        "{{\"path\":\"{}\",\"hash\":\"{}\",\"lang\":\"rust\",\"total_lines\":{},\"sections\":[{}]}}",
-        esc(&path),
-        fnv1a(&bytes),
-        lines.len(),
-        secs
-    );
+    println!("this is not json");
 }
 "#;
 
@@ -782,21 +564,7 @@ fn fake_rrg_master() -> Arc<MasterFixture> {
     master
 }
 
-/// FNV-1a (rrg's `fnv1a_hex` shape), for asserting
-/// what the fake rrg reported about the bytes it
-/// was handed.
-fn fnv1a_hex(bytes: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    let full = format!("{hash:016x}");
-    full[..6].to_string()
-}
-
 const ALPHA_DOC: &str = "fn alpha() {\n    alpha_body_marker();\n    fn beta() {\n        beta_body_marker();\n    }\n}\n";
-const OMEGA_DOC: &str = "fn omega() {\n    omega_body_marker();\n    fn psi() {\n        psi_body_marker();\n    }\n}\n";
 
 // ---- Stdin modes ---------------------------------
 
@@ -905,84 +673,66 @@ fn effective_shell_records_file_and_piped_asks() {
     assert_eq!(stub.dropped(), 0);
 }
 
-// ---- --file and the rrg contract -----------------
+// ---- --file plain-document context ----------------
 
 #[test]
-fn file_context_serves_outline_from_the_snapshot() {
-    // The same-bytes pin (contract C4, Jojo's bar
-    // 2): the fake rrg rewrites the LIVE file with
-    // different content BEFORE reading whatever it
-    // was handed. If gev handed rrg the live path,
-    // the outline would describe the mutated bytes;
-    // gev hands it the snapshot temp file, so the
-    // outline serves the captured bytes.
-    let stub = start_scripted_stub(&[REPLY]);
-    let home = stored_home("snap", &stub);
-    let layout = Layout::new("snap");
+fn a_source_file_asks_as_plain_text_without_invoking_rrg() {
+    // Decoupling pin: a fake rrg planted both beside
+    // the exe and on PATH — one that would fail and
+    // one that would emit garbage — is never invoked,
+    // produces no stderr note, and cannot change the
+    // plain-document ask.
+    let stub = start_scripted_stub(&[REPLY, REPLY]);
+    let home = stored_home("plaindecouple", &stub);
+    let layout = Layout::new("plaindecouple");
     layout.plant_rrg_sibling();
+    std::fs::copy(&**fake_rrg_master(), layout.path_dir.join(exe_name("rrg"))).unwrap();
     let doc = layout.root.join("doc.rs");
     std::fs::write(&doc, ALPHA_DOC).unwrap();
     let record = layout.root.join("rrg-record.txt");
-    let before = home.config_bytes();
-    let output = home.run_layout(
-        &layout,
-        &["--file", doc.to_str().unwrap(), "what does alpha do"],
-        &layout.path_dir,
-        &[
-            ("FAKE_RRG_RECORD", record.to_str().unwrap()),
-            ("FAKE_RRG_MUTATE_LIVE", doc.to_str().unwrap()),
-            ("FAKE_RRG_MUTATE_TO", OMEGA_DOC),
-        ],
-        b"",
-    );
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-    assert_eq!(stdout(&output), format!("{REPLY}\n"));
-    // The fake really did mutate the live file.
-    assert_eq!(std::fs::read_to_string(&doc).unwrap(), OMEGA_DOC);
-    // rrg was invoked per the contract: argv
-    // [--json, -d, 32, <snapshot temp path>], and
-    // the bytes it read hash to the ORIGINAL
-    // document's hash.
-    let record_text = std::fs::read_to_string(&record).unwrap();
-    let lines: Vec<&str> = record_text.lines().collect();
-    assert_eq!(lines[0], "argc=4");
-    assert_eq!(lines[1..4], ["--json", "-d", "32"]);
-    let snapshot_path = lines[4];
-    assert_ne!(snapshot_path, doc.to_str().unwrap(), "rrg never sees the live path");
-    assert!(snapshot_path.ends_with(".rs"), "the snapshot keeps the extension: {snapshot_path}");
-    assert_eq!(lines[5], format!("hash={}", fnv1a_hex(ALPHA_DOC.as_bytes())));
-    assert!(
-        !Path::new(snapshot_path).exists(),
-        "the snapshot temp file is cleaned up after the invocation"
-    );
-    let bodies = stub.bodies();
-    assert_eq!(bodies.len(), 1);
-    // First request, default View policy: the
-    // top-level header of the ORIGINAL outline, no
-    // mutated title, and NO section body (bar 1:
-    // the whole file does not ride along).
-    assert!(bodies[0].contains("1-6  fn alpha() {"), "the snapshot outline: {}", bodies[0]);
-    assert!(!bodies[0].contains("omega"), "no mutated content in the outline");
-    assert!(
-        !bodies[0].contains("alpha_body_marker"),
-        "the View policy attaches no source: {}",
-        bodies[0]
-    );
-    assert_eq!(home.config_bytes(), before, "asking changed no persisted state");
+    for (mode, fake_output) in [("fail", "fake rrg: boom"), ("garbage", "this is not json")] {
+        let _ = std::fs::remove_file(&record);
+        let output = home.run_layout(
+            &layout,
+            &["--file", doc.to_str().unwrap(), "what does alpha do"],
+            &layout.path_dir,
+            &[
+                ("FAKE_RRG_MODE", mode),
+                ("FAKE_RRG_RECORD", record.to_str().unwrap()),
+            ],
+            b"",
+        );
+        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+        assert_eq!(stdout(&output), format!("{REPLY}\n"));
+        let err = stderr(&output);
+        assert!(!err.contains("rrg"), "no rrg note for a plain document: {err}");
+        assert!(
+            !err.contains(fake_output),
+            "fake rrg output never reaches gev: {err}"
+        );
+        assert!(!record.exists(), "rrg was never invoked from beside gev or PATH");
+        let bodies = stub.bodies();
+        let body = bodies.last().expect("one request per ask");
+        assert!(body.contains("File:"), "the source file is framed as a document: {body}");
+        assert!(body.contains("doc.rs (rs)"), "the source extension is the language: {body}");
+        assert!(body.contains("View:"), "{body}");
+        assert!(body.contains("    1  fn alpha() {"), "{body}");
+        assert!(body.contains("    2      alpha_body_marker();"), "{body}");
+        assert!(!body.contains("1-6  fn alpha() {"), "no structural outline: {body}");
+    }
+    assert_eq!(stub.bodies().len(), 2);
     assert_eq!(stub.dropped(), 0);
 }
 
 #[test]
-fn the_full_policy_attaches_the_outline_and_the_source() {
-    // Bar 1's other side: under context_policy =
-    // "full" — and only there — the policy's own
-    // assembly sends the complete outline plus the
+fn the_full_policy_attaches_the_source_with_an_empty_outline() {
+    // Under context_policy = "full" the policy's own
+    // assembly sends an empty outline plus the
     // target's (the document's) source.
     let stub = start_scripted_stub(&[REPLY]);
     let home = stored_home("fullpol", &stub);
     home.set_top_level("context_policy = \"full\"");
     let layout = Layout::new("fullpol");
-    layout.plant_rrg_sibling();
     let doc = layout.root.join("doc.rs");
     std::fs::write(&doc, ALPHA_DOC).unwrap();
     let output = home.run_layout(
@@ -994,31 +744,31 @@ fn the_full_policy_attaches_the_outline_and_the_source() {
     );
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert!(!stderr(&output).contains("rrg"), "{}", stderr(&output));
     let bodies = stub.bodies();
     assert_eq!(bodies.len(), 1);
-    assert!(bodies[0].contains("Outline:"), "the Full outline rides: {}", bodies[0]);
-    assert!(
-        bodies[0].contains("      3-6  fn beta() {"),
-        "nested sections are in the Full outline: {}",
-        bodies[0]
-    );
+    assert!(bodies[0].contains(r"Outline:\n\nTarget:"), "empty outline: {}", bodies[0]);
     assert!(
         bodies[0].contains("beta_body_marker"),
         "the target's source is attached under Full: {}",
+        bodies[0]
+    );
+    assert!(
+        !bodies[0].contains("3-6  fn beta() {"),
+        "no structural outline: {}",
         bodies[0]
     );
     assert_eq!(stub.dropped(), 0);
 }
 
 #[test]
-fn the_folded_policy_references_the_document_without_source() {
-    // Under "folded": the view plus the document as
-    // a reference only — its source is NOT attached.
+fn the_folded_policy_references_the_plain_document_without_source() {
+    // Under "folded": the plain view plus the document
+    // as a reference only — no extra source attached.
     let stub = start_scripted_stub(&[REPLY]);
     let home = stored_home("foldpol", &stub);
     home.set_top_level("context_policy = \"folded\"");
     let layout = Layout::new("foldpol");
-    layout.plant_rrg_sibling();
     let doc = layout.root.join("doc.rs");
     std::fs::write(&doc, ALPHA_DOC).unwrap();
     let output = home.run_layout(
@@ -1036,20 +786,17 @@ fn the_folded_policy_references_the_document_without_source() {
         "the folded reference wording: {}",
         bodies[0]
     );
-    assert!(bodies[0].contains("1-6  fn alpha() {"));
-    assert!(
-        !bodies[0].contains("alpha_body_marker"),
-        "no source is attached under Folded: {}",
-        bodies[0]
-    );
+    assert!(bodies[0].contains("View:"), "{}", bodies[0]);
+    assert!(bodies[0].contains("    1  fn alpha() {"), "{}", bodies[0]);
+    assert!(bodies[0].contains("    2      alpha_body_marker();"), "{}", bodies[0]);
+    assert!(!bodies[0].contains("```"), "no extra source block is attached: {}", bodies[0]);
     assert_eq!(stub.dropped(), 0);
 }
 
 #[test]
-fn rrg_absent_degrades_with_the_not_found_note() {
-    // Failure class 1 (contract C7): no companion
-    // anywhere — the ask still answers, the note
-    // names the class, stdout stays clean.
+fn a_source_file_without_rrg_still_sends_the_plain_document() {
+    // No companion anywhere: the ask answers with
+    // the plain document and no structure note.
     let stub = start_scripted_stub(&[REPLY]);
     let home = stored_home("rrgabsent", &stub);
     let layout = Layout::new("rrgabsent");
@@ -1064,91 +811,27 @@ fn rrg_absent_degrades_with_the_not_found_note() {
     );
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert_eq!(stdout(&output), format!("{REPLY}\n"), "stdout is exactly the answer");
-    assert!(
-        stderr(&output).contains("rrg was not found beside gev or on PATH"),
-        "the not-found note: {}",
-        stderr(&output)
-    );
+    assert!(!stderr(&output).contains("rrg"), "no structure note: {}", stderr(&output));
     let bodies = stub.bodies();
     assert_eq!(bodies.len(), 1);
     assert!(
         bodies[0].contains("    1  fn alpha() {"),
-        "the plain document still rides as root lines: {}",
+        "the plain document rides as numbered lines: {}",
+        bodies[0]
+    );
+    assert!(
+        bodies[0].contains("    2      alpha_body_marker();"),
+        "all source lines ride in the plain view: {}",
         bodies[0]
     );
     assert_eq!(stub.dropped(), 0);
 }
 
 #[test]
-fn rrg_execution_failure_degrades_with_its_own_note() {
-    // Failure class 2: the companion exists but
-    // exits non-zero — a distinctly-worded
-    // degradation, never the not-found wording.
-    let stub = start_scripted_stub(&[REPLY]);
-    let home = stored_home("rrgfail", &stub);
-    let layout = Layout::new("rrgfail");
-    layout.plant_rrg_sibling();
-    let doc = layout.root.join("doc.rs");
-    std::fs::write(&doc, ALPHA_DOC).unwrap();
-    let output = home.run_layout(
-        &layout,
-        &["--file", doc.to_str().unwrap(), "what does alpha do"],
-        &layout.path_dir,
-        &[("FAKE_RRG_MODE", "fail")],
-        b"",
-    );
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-    assert_eq!(stdout(&output), format!("{REPLY}\n"));
-    let err = stderr(&output);
-    assert!(
-        err.contains("rrg could not produce an outline"),
-        "the execution-failure note: {err}"
-    );
-    assert!(!err.contains("was not found"), "the classes never share wording: {err}");
-    assert_eq!(stub.bodies().len(), 1, "the plain-document ask still went out");
-    assert_eq!(stub.dropped(), 0);
-}
-
-#[test]
-fn rrg_malformed_output_degrades_with_its_own_note() {
-    // Failure class 3: exit 0 with unparseable
-    // output — never treated as a good outline.
-    let stub = start_scripted_stub(&[REPLY]);
-    let home = stored_home("rrggarbage", &stub);
-    let layout = Layout::new("rrggarbage");
-    layout.plant_rrg_sibling();
-    let doc = layout.root.join("doc.rs");
-    std::fs::write(&doc, ALPHA_DOC).unwrap();
-    let output = home.run_layout(
-        &layout,
-        &["--file", doc.to_str().unwrap(), "what does alpha do"],
-        &layout.path_dir,
-        &[("FAKE_RRG_MODE", "garbage")],
-        b"",
-    );
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-    assert_eq!(stdout(&output), format!("{REPLY}\n"));
-    let err = stderr(&output);
-    assert!(
-        err.contains("rrg's outline") && err.contains("could not be understood"),
-        "the malformed-output note: {err}"
-    );
-    assert!(!err.contains("was not found"), "the classes never share wording: {err}");
-    let bodies = stub.bodies();
-    assert_eq!(bodies.len(), 1);
-    assert!(
-        bodies[0].contains("    1  fn alpha() {"),
-        "the turn degraded to the plain document: {}",
-        bodies[0]
-    );
-    assert_eq!(stub.dropped(), 0);
-}
-
-#[test]
-fn a_non_source_file_never_invokes_rrg() {
-    // Contract C6: a .txt document is plain from
-    // the start — the planted companion is never
-    // invoked and no note is printed.
+fn a_non_source_file_sends_plain_text_without_rrg() {
+    // A .txt document is plain from the start — the
+    // planted companion is never invoked and no note
+    // is printed.
     let stub = start_scripted_stub(&[REPLY]);
     let home = stored_home("txtdoc", &stub);
     let layout = Layout::new("txtdoc");
@@ -1217,111 +900,47 @@ fn a_missing_file_is_a_named_failure() {
     assert_eq!(stub.dropped(), 0);
 }
 
-    #[cfg(windows)]
-    #[test]
-    fn rrg_outline_does_not_inherit_parent_inheritable_handles() {
-        let stub = start_scripted_stub(&[REPLY]);
-        let home = stored_home("rrghandle", &stub);
-        let layout = Layout::new("rrghandle");
-        layout.plant_rrg_sibling();
-        let doc = layout.root.join("doc.rs");
-        std::fs::write(&doc, ALPHA_DOC).unwrap();
-        let control_record = layout.root.join("rrg-control-record.txt");
-        let record = layout.root.join("rrg-handle-record.txt");
-        let event = InheritableEvent::new();
-        let handle = event.raw().to_string();
-        let control = Command::new(&**fake_rrg_master())
-            .arg(&doc)
-            .env("FAKE_RRG_RECORD", &control_record)
-            .env("FAKE_RRG_EVENT_HANDLE", &handle)
-            .output_gated()
-            .unwrap();
-        assert!(control.status.success());
-        let control_text = std::fs::read_to_string(&control_record).unwrap();
-        assert!(
-            control_text.lines().any(|line| line == "event_leaked=true"),
-            "positive control did not inherit the event: {control_text}"
-        );
+#[test]
+fn a_binary_file_is_a_named_failure() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = stored_home("binaryfile", &stub);
+    let doc = home.root.join("blob.rs");
+    std::fs::write(&doc, b"fn main() {\0}\n").unwrap();
+    let output = home.run_stdin(
+        &["--file", doc.to_str().unwrap(), "what does it do"],
+        b"",
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("looks like a binary file"), "the failure is named: {err}");
+    assert!(err.contains("NUL bytes"), "the binary class is named: {err}");
+    assert!(err.contains("nothing was sent"), "{err}");
+    assert_eq!(stdout(&output), "");
+    assert!(stub.heads().is_empty(), "nothing was sent");
+    assert_eq!(stub.dropped(), 0);
+}
 
-        let output = home.run_layout(
-            &layout,
-            &["--file", doc.to_str().unwrap(), "what does alpha do"],
-            &layout.path_dir,
-            &[
-                ("FAKE_RRG_RECORD", record.to_str().unwrap()),
-                ("FAKE_RRG_EVENT_HANDLE", handle.as_str()),
-            ],
-            b"",
-        );
-        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-        assert_eq!(stdout(&output), format!("{REPLY}\n"));
-        let record_text = std::fs::read_to_string(&record).unwrap();
-        assert!(
-            record_text.lines().any(|line| line == "event_leaked=false"),
-            "restricted caller inherited the event: {record_text}"
-        );
-        assert_eq!(stub.dropped(), 0);
-    }
-
-    #[test]
-    fn rrg_outline_captures_drains_stderr_and_preserves_cwd_and_selection() {
-        let stub = start_scripted_stub(&[REPLY]);
-        let home = stored_home("rrgflood", &stub);
-        let layout = Layout::new("rrgflood");
-        layout.plant_rrg_sibling();
-        for decoy in [
-            layout.path_dir.join(exe_name("rrg")),
-            layout.root.join(exe_name("rrg")),
-            layout.path_dir.join("rrg"),
-        ] {
-            std::fs::copy(&**fake_rrg_master(), decoy).unwrap();
-        }
-        let doc = layout.root.join("doc.rs");
-        std::fs::write(&doc, ALPHA_DOC).unwrap();
-        let record = layout.root.join("rrg-record.txt");
-        let output = home.run_layout(
-            &layout,
-            &["--file", doc.to_str().unwrap(), "what does alpha do"],
-            &layout.path_dir,
-            &[
-                ("FAKE_RRG_MODE", "flood"),
-                ("FAKE_RRG_RECORD", record.to_str().unwrap()),
-            ],
-            b"",
-        );
-        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-        assert_eq!(stdout(&output), format!("{REPLY}\n"));
-        assert!(
-            !stderr(&output).contains("EEEEEEEE"),
-            "captured stderr leaked into gev: {}",
-            stderr(&output)
-        );
-        let bodies = stub.bodies();
-        assert_eq!(bodies.len(), 1);
-        assert!(
-            bodies[0].contains("1-6  fn alpha() {"),
-            "outline was not captured: {}",
-            bodies[0]
-        );
-        let record_text = std::fs::read_to_string(&record).unwrap();
-        let selected = layout.bin.join(exe_name("rrg"));
-        assert!(
-            record_text.lines().any(|line| {
-                line.strip_prefix("argv0=")
-                    .is_some_and(|value| canonical_path(Path::new(value)) == canonical_path(&selected))
-            }),
-            "selected executable was not preserved: {record_text}"
-        );
-        let work = home.root.join("work");
-        assert!(
-            record_text.lines().any(|line| {
-                line.strip_prefix("cwd=")
-                    .is_some_and(|value| canonical_path(Path::new(value)) == canonical_path(&work))
-            }),
-            "working directory was not inherited: {record_text}"
-        );
-        assert_eq!(stub.dropped(), 0);
-    }
+#[test]
+fn an_invalid_utf8_file_is_a_named_failure() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = stored_home("badutf8", &stub);
+    let doc = home.root.join("bad.rs");
+    std::fs::write(&doc, b"fn main() {\n    \xff\n}\n").unwrap();
+    let output = home.run_stdin(
+        &["--file", doc.to_str().unwrap(), "what does it do"],
+        b"",
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("is not a text file"), "the failure is named: {err}");
+    assert!(err.contains("not valid UTF-8"), "the UTF-8 class is named: {err}");
+    assert!(err.contains("nothing was sent"), "{err}");
+    assert_eq!(stdout(&output), "");
+    assert!(stub.heads().is_empty(), "nothing was sent");
+    assert_eq!(stub.dropped(), 0);
+}
 
 // ---- Invocation-local overrides ------------------
 
@@ -1399,24 +1018,19 @@ fn daemon_reuses_gev_with_identical_snapshot_requests_and_logs() {
     let stub = start_scripted_stub(&[REPLY, REPLY, REPLY]);
     let home = daemon_fixture("daemon-equivalence", &stub, "auth = \"none\"");
     let layout = Layout::new("daemon-equivalence");
-    layout.plant_rrg_sibling();
     let doc = layout.root.join("doc.rs");
+    std::fs::write(&doc, ALPHA_DOC).unwrap();
     let embedded = ["--log", "--file", doc.to_str().unwrap(), "explain alpha"];
     let remote = ["--backend", "daemon"].into_iter().chain(embedded).collect::<Vec<_>>();
     let logs = home.root.join("work").join("relative-logs");
-    let vars = [
-        ("GEV_AI_LOG_DIR", "relative-logs"),
-        ("FAKE_RRG_MUTATE_LIVE", doc.to_str().unwrap()),
-        ("FAKE_RRG_MUTATE_TO", OMEGA_DOC),
-    ];
+    let vars = [("GEV_AI_LOG_DIR", "relative-logs")];
     let before = home.config_bytes();
     let mut daemon = DaemonChild::start(&home, &layout.gev());
     for args in [embedded.as_slice(), remote.as_slice()] {
-        std::fs::write(&doc, ALPHA_DOC).unwrap();
         let output = home.run_layout(&layout, args, &layout.path_dir, &vars, b"");
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
         assert_eq!(stdout(&output), format!("{REPLY}\n"));
-        assert_eq!(std::fs::read_to_string(&doc).unwrap(), OMEGA_DOC);
+        assert_eq!(std::fs::read_to_string(&doc).unwrap(), ALPHA_DOC);
     }
     let bare = home.run(&["--backend", "daemon", "ordinary question"]);
     assert_eq!(bare.status.code(), Some(0), "{}", stderr(&bare));
@@ -1424,8 +1038,9 @@ fn daemon_reuses_gev_with_identical_snapshot_requests_and_logs() {
     let bodies = stub.bodies();
     assert_eq!(bodies.len(), 3);
     assert_eq!(bodies[0], bodies[1]);
-    assert!(bodies[0].contains("1-6  fn alpha() {"));
-    assert!(!bodies[0].contains("alpha_body_marker") && !bodies[0].contains("omega"));
+    assert!(bodies[0].contains("    1  fn alpha() {"));
+    assert!(bodies[0].contains("    2      alpha_body_marker();"));
+    assert!(!bodies[0].contains("1-6  fn alpha() {"));
     assert!(!bodies[2].contains("alpha_body_marker") && !bodies[2].contains("explain alpha"));
     assert_eq!(stub.dropped(), 0);
     assert_eq!(home.config_bytes(), before);

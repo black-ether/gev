@@ -494,41 +494,22 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
 ### One snapshot per document turn (A8f)
 
 - **Invariant:** For a `--file` (or piped) document, gev reads the
-  bytes **exactly once** into an invocation-owned snapshot. The
-  snapshot bytes are written to a private temp file and **rrg runs
-  on that temp file**; context products are built from the same
-  snapshot bytes in-process. The original path is never re-read
-  during the turn, so a file changing on disk mid-turn cannot leak
-  into the turn. A hash
-  alone was **not** accepted as identity — identity is same bytes by
-  construction. rrg's reported `hash` and `total_lines` are
-  contract-checked against the snapshot; a mismatch is the
-  *malformed* class.
-- **Why:** Hash-only identity would let rrg outline one version of
-  the file while context assembly uses another, and section line
-  ranges from two different texts are one coordinate system only if
-  the bytes are the same bytes.
-- **Enforced by:** `build_file_document`, `write_snapshot_temp` /
-  `SnapshotTemp`, `run_rrg_outline`, `SnapshotDoc` in
-  `cli/src/document.rs`.
-
-### Three rrg failure classes, three wordings, one degradation
-
-- **Invariant:** rrg failing to help has exactly three classes —
-  **missing** (not found beside gev or on PATH), **execution
-  failure** (could not run / non-zero exit, including snapshot-temp
-  failure), and **malformed** (output unparsable, or hash /
-  total-lines mismatch). Each degrades to asking with the plain
-  document, each with its **own** stderr wording naming the class.
-  None of them aborts the ask; none is silently upgraded to
-  structure.
-- **Why:** "rrg didn't work" is not one fact. Missing is an install
-  question, execution failure is an environment question, malformed
-  is a contract question — the wording is the diagnostic.
-- **Enforced by:** the `RrgOutcome` enum and the three note texts in
-  `build_file_document` (`cli/src/main.rs`); the piped-input and
-  non-source paths never invoke rrg at all
-  (`a_non_source_file_never_invokes_rrg`, `cli/tests/cli_pipes.rs`).
+  bytes **exactly once** into an invocation-owned snapshot. Every
+  context product is built from those snapshot bytes in-process;
+  the original path is never re-read during the turn, so a file
+  changing on disk mid-turn cannot leak into the turn. The CLI
+  `--file` path is plain text: the snapshot is served with the
+  header plus every line numbered, no structural outline, and no
+  rrg subprocess. A missing, failing, or malformed `rrg` binary has
+  no effect and produces no note. Language is the file extension or
+  `text`; NUL bytes and invalid UTF-8 are named failures, exit 1,
+  before any resolution or network use.
+- **Why:** Same bytes by construction keeps the turn on one
+  snapshot; the CLI stays lightweight and decoupled from rrg, while
+  the editor's rrg outline is untouched.
+- **Enforced by:** `build_file_document`, `SnapshotDoc` and
+  `normalize_lines` in `cli/src/document.rs`; plain-document,
+  rejection and rrg-decoupling tests in `cli/tests/cli_pipes.rs`.
 
 ### Subprocess delegation uses argv and preserves child status
 
@@ -536,12 +517,10 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
   executable lookup and argv launcher as `gev ext run`. The launcher
   inherits the working directory and stdio, waits, and propagates the
   status, using `128 + signal` on Unix when applicable. Shell interpretation
-  is prohibited. `rrg` remains an independent subprocess with sibling-first,
-  then ordered PATH discovery and snapshot-specific I/O.
+  is prohibited.
 - **Why** · Native argument and status forwarding preserves paths with
   spaces and metacharacters and keeps terminal behavior and scripting intact.
-- **Enforced by** · `cli/src/extensions.rs` and `locate_rrg_from`
-  in `cli/src/main.rs`. Tests
+- **Enforced by** · `cli/src/extensions.rs`. Tests
   (`cli/tests/cli_delegate.rs`):
   `open_forwards_argv_verbatim_including_spaces`,
   `registered_editor_wins_over_sibling_and_path`,
@@ -549,7 +528,7 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
   `exit_codes_propagate_exactly`,
   `the_cli_source_never_invokes_a_shell` (a source-level pin).
   
-  - **Subprocess I/O:** Replacing `Command::output()` with `spawn()` and `wait_with_output()` must preserve the implicit stdio configuration explicitly. rrg uses null stdin and separate piped stdout/stderr; extension delegation inherits stdio. `wait_with_output()` does not establish capture retroactively. SE2-H3b-M-R1 demonstrated that losing these settings leaks outline JSON into CLI stdout and silently breaks document structural outlines.
+  - **Subprocess I/O:** Replacing `Command::output()` with `spawn()` and `wait_with_output()` must preserve the implicit stdio configuration explicitly. Extension delegation inherits stdio, and `wait_with_output()` does not establish capture retroactively.
 
 
 ### Darwin extension staging and launch
@@ -599,7 +578,7 @@ AI engine library), `gev-editor` (`tui/`, the editor), and `gev`
   `ratatui-core` and `ratatui-crossterm`, the split crates the
   facade itself is built from, so a wall widget written once
   against ratatui-core can render in both binaries. gev links no
-  part of rrg; structure comes from the rrg *subprocess* (above).
+  part of rrg and invokes no rrg subprocess; `--file` sends plain text.
 - **Why** · The core runs on its own. Keeping the editor stack in the
   extension keeps the CLI binary small and the two releases independent.
   The ratatui-core allowance was measured before it was granted

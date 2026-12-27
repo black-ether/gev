@@ -150,7 +150,6 @@ mod tests;
 
 pub(crate) use ask::Turn;
 pub(crate) use recording::attach_cli_logger;
-pub(crate) use document::render_outline_text;
 #[cfg(test)]
 pub(crate) use document::SnapshotDoc;
 pub(crate) use model_cmd::checked_slice;
