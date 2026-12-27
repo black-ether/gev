@@ -3829,6 +3829,34 @@ fn daemon_executes_the_request_system_prompt() {
     assert_eq!(stub.dropped(), 0);
 }
 
+/// Clients that disconnect during admission must not
+/// kill the daemon: after several aborted asks the
+/// daemon is still alive and answers the next one.
+#[test]
+fn daemon_survives_early_client_disconnects() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-early-disconnect", &stub, "auth = \"none\"");
+    let exe = Path::new(env!("CARGO_BIN_EXE_gev"));
+    let mut daemon = DaemonChild::start(&home, exe);
+    for _ in 0..5 {
+        let mut client = home
+            .base_command(exe)
+            .args(["--backend", "daemon", "aborted question"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn_gated()
+            .unwrap();
+        let _ = client.kill();
+        let _ = client.wait();
+    }
+    assert!(daemon.0.try_wait().unwrap().is_none(), "daemon still running");
+    let output = home.run(&["--backend", "daemon", "ordinary question"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert!(daemon.0.try_wait().unwrap().is_none(), "daemon still running");
+}
+
 #[test]
 fn daemon_refuses_concurrent_asks_and_cancels_on_client_exit() {
     let (partial_tx, partial_rx) = std::sync::mpsc::channel();

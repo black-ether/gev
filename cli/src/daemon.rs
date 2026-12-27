@@ -918,6 +918,88 @@ fn read_frame_bytes(stream: &mut impl Read) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Arm the IO timeouts on a freshly connected stream,
+/// best-effort. macOS rejects SO_RCVTIMEO/SO_SNDTIMEO
+/// on a peer-closed socket with EINVAL, and the daemon
+/// answers Busy then closes immediately — so a client
+/// that loses that race must still read the Busy frame
+/// already in its buffer instead of failing with
+/// "Invalid argument (os error 22)". Returns whether
+/// the read timeout is armed; when it is not, the
+/// admission read falls back to a deadline poll so the
+/// wait stays bounded either way.
+fn arm_io_timeouts(stream: &mut local::Stream) -> bool {
+    let read_armed = stream.set_read_timeout(Some(IO_TIMEOUT)).is_ok();
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    read_armed
+}
+
+/// Read the admission frame with a bounded wait even
+/// when arming the socket read timeout failed.
+fn read_admission(stream: &mut local::Stream, read_armed: bool) -> io::Result<Admission> {
+    read_admission_within(stream, read_armed, IO_TIMEOUT)
+}
+
+fn read_admission_within(
+    stream: &mut local::Stream,
+    read_armed: bool,
+    timeout: Duration,
+) -> io::Result<Admission> {
+    if read_armed {
+        return read_frame(stream);
+    }
+    #[cfg(unix)]
+    {
+        // Deadline poll over a nonblocking socket: the
+        // peer has usually already sent Busy and closed,
+        // so this returns at once; a silent peer times
+        // out at IO_TIMEOUT instead of hanging forever.
+        stream.set_nonblocking(true)?;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let result = loop {
+            if buffer.len() >= 4 {
+                let length = u32::from_be_bytes(buffer[..4].try_into().unwrap()) as usize;
+                if length == 0 || length > MAX_FRAME {
+                    break Err(invalid("invalid AI daemon frame length"));
+                }
+                if buffer.len() >= 4 + length {
+                    break serde_json::from_slice(&buffer[4..4 + length]).map_err(io::Error::from);
+                }
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => {
+                    break Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "AI daemon closed before admission",
+                    ))
+                }
+                Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        break Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "AI daemon did not answer admission",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => break Err(error),
+            }
+        };
+        let _ = stream.set_nonblocking(false);
+        result
+    }
+    #[cfg(not(unix))]
+    {
+        // The Windows stream stores timeouts on the
+        // handle wrapper; arming cannot fail there.
+        let _ = timeout;
+        read_frame(stream)
+    }
+}
+
 fn invalid(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
@@ -1847,9 +1929,8 @@ fn ask_over_ipc(
             ),
         )
     })?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    match read_frame(&mut stream)? {
+    let read_armed = arm_io_timeouts(&mut stream);
+    match read_admission(&mut stream, read_armed)? {
         Admission::Ready { version: VERSION } => {}
         Admission::Ready { .. } => {
             return Err(invalid(
@@ -2020,9 +2101,8 @@ fn close_session_over_ipc(id: &str) -> io::Result<()> {
                 ),
             )
         })?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    match read_frame(&mut stream)? {
+    let read_armed = arm_io_timeouts(&mut stream);
+    match read_admission(&mut stream, read_armed)? {
         Admission::Ready { version: VERSION } => {}
         Admission::Ready { .. } => {
             return Err(invalid(
@@ -2299,7 +2379,12 @@ pub(crate) fn serve() -> io::Result<()> {
         // dropped — an execution can never be admitted
         // once shutdown has committed, by construction.
         let Some(permit) = lifecycle.try_admit() else {
-            stream.set_write_timeout(Some(IO_TIMEOUT))?;
+            // Best-effort: a client that already
+            // disconnected must not kill the daemon —
+            // macOS rejects the timeout set on a
+            // peer-closed socket with EINVAL, and the
+            // Busy write is already best-effort.
+            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
             let _ = write_frame(&mut stream, &Admission::Busy);
             continue;
         };
@@ -3474,6 +3559,31 @@ mod tests {
     /// shutdown refuse without changing the state, a
     /// claimed shutdown admits nothing, and a second
     /// claim reports Already.
+    /// Admission read with the socket timeout unarmed
+    /// (the macOS peer-closed EINVAL race): a Busy frame
+    /// already in the buffer is still read, and a silent
+    /// peer times out instead of hanging forever.
+    #[cfg(unix)]
+    #[test]
+    fn unarmed_admission_read_is_bounded_and_reads_busy() {
+        use std::os::unix::net::UnixStream;
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        write_frame(&mut server, &Admission::Busy).unwrap();
+        drop(server);
+        let admission =
+            read_admission_within(&mut client, false, Duration::from_secs(2)).unwrap();
+        assert!(matches!(admission, Admission::Busy));
+
+        let (mut client, _server) = UnixStream::pair().unwrap();
+        let started = std::time::Instant::now();
+        let error = match read_admission_within(&mut client, false, Duration::from_millis(200)) {
+            Ok(_) => panic!("silent peer must time out"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
     #[test]
     fn lifecycle_state_makes_dispatch_and_shutdown_mutually_exclusive() {
         let lifecycle = Arc::new(Lifecycle::new());
