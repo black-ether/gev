@@ -314,10 +314,20 @@ fn production_embedded_shell_runs_repeat_commands_and_feeds_results_back() {
         assert_eq!(link["message_index"], index + 3);
         assert_eq!(link["origin_request"], 1);
         assert_eq!(link["invocation_id"], invokes[index]["invocation_id"]);
-        assert_eq!(link["invocation_id"], results[index]["invocation_id"]);
         assert_eq!(link["provider_call_id"], invokes[index]["provider_call_id"]);
+        // native_result rows are recorded in settlement order (NT6 parallel
+        // execution), so correlate by invocation_id, never by position.
+        let result = results
+            .iter()
+            .find(|row| row["invocation_id"] == link["invocation_id"])
+            .expect("every consumed invocation has a native_result row");
+        assert_eq!(result["provider_call_id"], link["provider_call_id"]);
     }
-    assert_eq!(results[1]["status"], "refused");
+    let refused = results
+        .iter()
+        .find(|row| row["provider_call_id"] == "call_refused")
+        .expect("refused call has a native_result row");
+    assert_eq!(refused["status"], "refused");
     assert_eq!(rows.last().unwrap()["kind"], "session_end");
 }
 
