@@ -4,6 +4,7 @@ use crate::ask::*;
 use crate::clipboard::*;
 use crate::command::*;
 use crate::document::*;
+use crate::help::{self, Page};
 use crate::model_cmd::*;
 use crate::model_picker::*;
 use crate::prepare::*;
@@ -1415,57 +1416,158 @@ fn config_is_gone_and_model_shapes_route_as_usage_errors() {
 #[test]
 fn help_and_version_are_zero() {
     assert_eq!(run(&tokens(&["--help"])), 0);
+    assert_eq!(run(&tokens(&["-h"])), 0);
+    assert_eq!(run(&tokens(&["--help-all"])), 0);
+    assert_eq!(run(&tokens(&["--no-color", "--help"])), 0);
+    assert_eq!(run(&tokens(&["--help-all", "--no-color"])), 0);
     assert_eq!(run(&tokens(&["--version"])), 0);
 }
 
 #[test]
-fn help_is_terse_and_does_not_advertise_the_delimiter() {
-    // Jojo's correction (A8b): --help is a terse
-    // usage block — command lines with short
-    // labels, no explanatory paragraphs, and no
-    // `gev -- "question"` line. (The `--`
-    // delimiter mechanism itself was removed
-    // entirely by Jojo's later A8b decision;
-    // the guard has no override.)
-    assert!(HELP.contains("gev \"question\""));
-    assert!(HELP.contains("gev -c \"instruction\""), "the -c form is listed since A8h: {HELP}");
-    assert!(HELP.contains("gev -a \"task\""), "agent activation is documented: {HELP}");
-    assert!(HELP.contains("--agent"), "the long agent flag is listed: {HELP}");
-    assert!(HELP.contains("--shell <name>"), "the shell flag is listed since A8h: {HELP}");
-    assert!(HELP.contains("gev --log \"question\""), "the one flag is listed: {HELP}");
-    assert!(HELP.contains("gev --file <path>"), "file is listed since A8f: {HELP}");
-    assert!(HELP.contains("gev --provider <name>"), "provider is listed since A8f: {HELP}");
-    assert!(HELP.contains("gev --model <id>"), "model flag is listed since A8f: {HELP}");
-    assert!(HELP.contains("gev open <path>"), "open is listed since A8c: {HELP}");
-    assert!(HELP.contains("gev new <path>"), "new is listed since A8c: {HELP}");
-    assert!(HELP.contains("gev --session"), "sessions are listed since PG4: {HELP}");
-    assert!(HELP.contains("gev daemon"), "daemon management is listed since PG6: {HELP}");
-    assert!(HELP.contains("gev --close-session"), "session closure is listed since PG4: {HELP}");
-    assert!(HELP.contains("gev --detach"), "detached asks are listed since PG5: {HELP}");
-    assert!(HELP.contains("--attach"), "attach is listed since PG5: {HELP}");
-    assert!(HELP.contains("--cancel-turn"), "cancel-turn is listed since PG5: {HELP}");
-    assert!(HELP.contains("gev --update"), "the update command is listed: {HELP}");
-    assert!(HELP.contains("gev model"), "model is listed since A8e: {HELP}");
-    assert!(
-        HELP.contains("gev ext"),
-        "extensions are listed since A8j, with their own help: {HELP}"
+fn help_routes_accept_no_color_forms_and_never_route_a_help_subcommand() {
+    let os = |parts: &[&str]| {
+        parts
+            .iter()
+            .map(|part| std::ffi::OsString::from(*part))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(parse_help_invocation(&os(&["--help"])), Some((Page::Main, false)));
+    assert_eq!(parse_help_invocation(&os(&["-h"])), Some((Page::Main, false)));
+    assert_eq!(parse_help_invocation(&os(&["--help-all"])), Some((Page::All, false)));
+    assert_eq!(
+        parse_help_invocation(&os(&["--no-color", "--help"])),
+        Some((Page::Main, true))
     );
-    assert!(
-        HELP.contains("… | gev \"question\""),
-        "the stdin behaviour is listed since A8g: {HELP}"
+    assert_eq!(
+        parse_help_invocation(&os(&["--help-all", "--no-color"])),
+        Some((Page::All, true))
     );
-    assert!(!HELP.contains("gev config"), "config is not advertised since A8e: {HELP}");
-    assert!(!HELP.contains("gev -- "), "the delimiter line is not advertised: {HELP}");
-    assert!(!HELP.contains("bypass"), "no per-form descriptions: {HELP}");
-    assert!(
-        HELP.split("RESEARCH LOGS").next().unwrap().lines().count() <= 20,
-        "the usage block stays terse: {HELP}"
-    );
-    assert!(HELP.contains("only with effective SHELL"));
-    assert!(HELP.contains("Empty GEV_AI_LOG_DIR or log_dir values count as unset"));
-    assert!(!HELP.contains("disable recording"));
-    assert!(!HELP.contains("NEED"));
+    assert_eq!(parse_help_invocation(&os(&["help"])), None);
+    assert_eq!(parse_help_invocation(&os(&["--help", "extra"])), None);
+    assert_eq!(parse_help_invocation(&os(&["--help", "--help-all"])), None);
 }
+
+#[test]
+fn main_help_is_the_one_screen_layout() {
+    let main = help::render(Page::Main, false);
+    assert!(main.starts_with("gev — AI, right in your terminal\n"));
+    for header in ["USAGE", "EDIT", "CONFIGURE", "OPTIONS"] {
+        assert!(main.contains(&format!("\n{header}\n")), "missing {header}: {main}");
+    }
+    assert_eq!(
+        main.lines().filter(|line| line.starts_with("    ")).count(),
+        16,
+        "the main page lists 16 items: {main}"
+    );
+    for item in [
+        "gev \"question\"",
+        "gev -a \"task\"",
+        "gev -c \"instruction\"",
+        "gev --file <path> \"…\"",
+        "… | gev \"question\"",
+        "gev \"question\" --longer",
+        "gev open <path>",
+        "gev new <path>",
+        "gev model",
+        "gev profile",
+        "gev ext",
+        "--provider <name>",
+        "--model <id>",
+        "--profile <name>",
+        "--version",
+        "--update",
+        "Config:  ~/.config/gev/ai.toml",
+        "More:    gev --help-all",
+    ] {
+        assert!(main.contains(item), "missing {item}: {main}");
+    }
+    for moved in [
+        "--detach",
+        "--attach",
+        "--cancel-turn",
+        "--serve-ai",
+        "gev daemon",
+        "gev --session",
+        "--close-session",
+        "--rollback",
+        "--log",
+        "--shell",
+        "EXIT CODES",
+        "RESEARCH LOGS",
+        "gev config",
+        "gev -- ",
+        "bypass",
+        "NEED",
+        "Empty GEV_AI_LOG_DIR",
+    ] {
+        assert!(!main.contains(moved), "{moved} belongs off the main page: {main}");
+    }
+    assert!(main.lines().count() <= 30, "main help fits one screen: {main}");
+    assert!(
+        main.lines().all(|line| line.chars().count() <= 80),
+        "main help fits 80 columns: {main}"
+    );
+}
+
+#[test]
+fn advanced_help_groups_the_moved_machinery() {
+    let all = help::render(Page::All, false);
+    assert!(all.starts_with("gev — advanced\n"));
+    for header in [
+        "SESSIONS",
+        "DAEMON",
+        "SHELL EXECUTION",
+        "LOGGING",
+        "CONFIG",
+        "MAINTENANCE",
+        "EXIT CODES",
+    ] {
+        assert!(all.contains(&format!("\n{header}\n")), "missing {header}: {all}");
+    }
+    for item in [
+        "gev \"question\" --longer",
+        "gev session list",
+        "gev session resume <id>",
+        "gev session delete <id>",
+        "gev --session new \"…\"",
+        "gev --session <id> \"…\"",
+        "gev --close-session <id>",
+        "gev daemon start|stop|restart|status|logs",
+        "gev --serve-ai",
+        "gev --detach \"…\"",
+        "gev --attach <turn>",
+        "gev --cancel-turn <turn>",
+        "gev -a \"task\"",
+        "gev --agent \"task\"",
+        "gev -c \"instruction\"",
+        "gev -c --shell <name> \"…\"",
+        "gev --log \"question\"",
+        "~/.config/gev/ai.toml",
+        "~/.config/gev/profiles/",
+        "GEV_CONFIG_DIR",
+        "gev --update",
+        "gev --rollback",
+        "gev --version",
+        "0 success · 1 failure · 2 usage error",
+        "3 unconfirmed shell shutdown · 130 interrupted",
+    ] {
+        assert!(all.contains(item), "missing {item}: {all}");
+    }
+    assert!(all.contains("The daemon uses its own proxy environment and config."));
+    assert!(all.contains("Restart it to pick up new settings."));
+    assert!(all.contains("Shell execution is off by default."));
+    assert!(all.contains("-a cannot combine with -c,"));
+    assert!(all.contains("Asks with shell execution record by default; -c does not."));
+    assert!(all.contains("Recordings: ~/.gev/sessions (GEV_AI_LOG_DIR overrides)."));
+    assert!(!all.contains("Empty GEV_AI_LOG_DIR"), "logging fine print lives in docs");
+    assert!(!all.contains("leading --log"), "logging fine print lives in docs");
+    assert!(!all.contains("gev config"), "config is not advertised");
+    assert!(
+        all.lines().all(|line| line.chars().count() <= 80),
+        "advanced help fits 80 columns: {all}"
+    );
+}
+
 // ---- A8b setup-flow tests ---------------------
 //
 // The flow driven end-to-end in-process: a
@@ -4515,8 +4617,13 @@ fn longer_flag_parses_and_rejects_incompatible_forms() {
 
 #[test]
 fn help_advertises_sessions_and_longer() {
-    assert!(HELP.contains("--longer"), "{HELP}");
-    assert!(HELP.contains("gev session list|resume|delete"), "{HELP}");
+    let main = help::render(Page::Main, false);
+    let all = help::render(Page::All, false);
+    assert!(main.contains("--longer"), "{main}");
+    assert!(all.contains("--longer"), "{all}");
+    assert!(all.contains("gev session list"), "{all}");
+    assert!(all.contains("gev session resume <id>"), "{all}");
+    assert!(all.contains("gev session delete <id>"), "{all}");
 }
 
 #[test]

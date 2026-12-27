@@ -1544,7 +1544,18 @@ fn help_and_version_at_binary_level() {
     assert_eq!(stdout(&output), "gev 0.1.0\n");
     let output = home.run(&["--help"]);
     assert_eq!(output.status.code(), Some(0));
-    assert!(stdout(&output).contains("USAGE"));
+    let main = stdout(&output);
+    assert!(main.contains("USAGE"));
+    assert!(!main.contains('\x1b'), "piped help is plain text");
+    let output = home.run(&["--help-all"]);
+    assert_eq!(output.status.code(), Some(0));
+    let all = stdout(&output);
+    assert!(all.contains("SESSIONS"));
+    assert!(all.contains("EXIT CODES"));
+    assert!(!all.contains('\x1b'), "piped help-all is plain text");
+    let output = home.run(&["--no-color", "--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), main);
 }
 
 // ---- A8g: logging parity + redaction verification ---

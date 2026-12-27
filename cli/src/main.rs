@@ -133,6 +133,7 @@ mod diagnostics;
 mod document;
 mod embedded;
 mod extensions;
+mod help;
 mod model_cmd;
 mod model_picker;
 mod prepare;
@@ -166,42 +167,6 @@ use model_cmd::model;
 use shell::SUPPORTED_SHELLS;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-const HELP: &str = "\
-gev — ask a question, answered by your configured AI provider
-
-USAGE:
-    gev \"question\"             ask (gev --log \"question\": with research logging)
-    gev -a \"task\"              ask with autonomous SHELL execution (-a/--agent, this once)
-    … | gev \"question\"         piped text is the document (no question: the question)
-    gev -c \"instruction\"       print a shell command for it (--shell <name>: that dialect)
-    gev --detach \"…\"           ask as a daemon-owned execution (gev --attach / --cancel-turn <turn> follow or end it)
-    gev --file <path> \"…\"      ask about a file
-    gev --provider <name> \"…\"  ask via one provider, this once
-    gev --model <id> \"…\"       ask with one model, this once
-    gev \"question\" --longer     keep asking in one session; gev session list|resume|delete manage recordings
-    gev --serve-ai               serve daemon asks in the foreground (the daemon uses its OWN proxy env and config — restart it to pick up new settings; gev daemon start|stop|restart|status|logs manages the background daemon)
-    gev --session new|<id> \"…\"  ask in a daemon-retained conversation (id on stderr; gev --close-session <id> ends it)
-    gev open <path>            open in the editor; gev new <path> creates and edits a new file
-    gev model                  provider and model settings (profiles: gev profile, --profile <name>)
-    gev ext                    extensions (see gev ext --help)
-    gev --help | gev --version  show help or version
-    gev --update | --rollback  install a verified release or restore the previous version
-
-RESEARCH LOGS
-    Embedded asks record by default only with effective SHELL; -c defaults to off.
-    A leading --log records prompts, document context, requests, responses and usage.
-    GEV_AI_LOG_DIR overrides ai.toml log_dir. The default destination is ~/.gev/sessions.
-    Empty GEV_AI_LOG_DIR or log_dir values count as unset and fall through to that default.
-
-SHELL EXECUTION
-    Use -a/--agent on an ordinary embedded ask to enable autonomous SHELL execution for that
-    invocation without editing a profile; it inherits the effective provider, model, credentials
-    and other configuration. SHELL remains off by default; profiles may also opt in.
-    -a cannot be combined with -c, --backend daemon, --session or --detach.
-
-EXIT CODES: 0 success · 1 failure · 2 usage error · 3 unconfirmed shell shutdown · 130 interrupted
-";
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -242,16 +207,46 @@ fn run_with_stdin(args: &[String], piped: Option<&str>) -> i32 {
     run_invocation(&args, || Ok(piped.map(str::to_owned)))
 }
 
+fn parse_help_invocation(args: &[OsString]) -> Option<(help::Page, bool)> {
+    let mut page = None;
+    let mut no_color = false;
+    for arg in args {
+        match arg.to_str()? {
+            "--help" | "-h" => {
+                if page.is_some() {
+                    return None;
+                }
+                page = Some(help::Page::Main);
+            }
+            "--help-all" => {
+                if page.is_some() {
+                    return None;
+                }
+                page = Some(help::Page::All);
+            }
+            "--no-color" => no_color = true,
+            _ => return None,
+        }
+    }
+    page.map(|page| (page, no_color))
+}
+
 fn run_invocation(
     args: &[OsString],
     read_stdin: impl FnOnce() -> Result<Option<String>, i32>,
 ) -> i32 {
+    if let Some((page, no_color)) = parse_help_invocation(args) {
+        use std::io::IsTerminal as _;
+        let color = help::color_enabled(
+            no_color,
+            std::io::stdout().is_terminal(),
+            std::env::var_os("NO_COLOR").as_deref(),
+        );
+        print!("{}", help::render(page, color));
+        return 0;
+    }
     let first = args.first().and_then(|arg| arg.to_str());
     match first {
-        Some("--help" | "-h") if args.len() == 1 => {
-            print!("{HELP}");
-            return 0;
-        }
         Some("--version") if args.len() == 1 => {
             println!("gev {VERSION}");
             return 0;
@@ -687,7 +682,13 @@ fn ai_route(
         (Some(tokens), _) => (tokens.join(" "), piped_text.map(|t| t.to_string())),
         (None, Some(text)) => (text.trim().to_string(), None),
         (None, None) => {
-            eprint!("{HELP}");
+            use std::io::IsTerminal as _;
+            let color = help::color_enabled(
+                false,
+                std::io::stderr().is_terminal(),
+                std::env::var_os("NO_COLOR").as_deref(),
+            );
+            eprint!("{}", help::render(help::Page::Main, color));
             return 2;
         }
     };
