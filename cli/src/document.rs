@@ -44,8 +44,14 @@ pub(super) fn path_like_input(tokens: &[String]) -> Option<String> {
     match tokens.len() {
         0 => None,
         1 => {
-            if token_is_path_like(&tokens[0]) {
-                Some(tokens[0].clone())
+            let token = &tokens[0];
+            let path_like = if token.chars().any(char::is_whitespace) {
+                Path::new(token).is_file()
+            } else {
+                token_is_path_like(token)
+            };
+            if path_like {
+                Some(token.clone())
             } else {
                 None
             }

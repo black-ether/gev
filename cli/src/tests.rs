@@ -204,6 +204,28 @@ fn a_single_token_naming_an_existing_file_is_path_like() {
 }
 
 #[test]
+fn a_quoted_question_containing_a_separator_is_not_path_like() {
+    assert_eq!(
+        path_like_input(&tokens(&["what does src/main.rs do"])),
+        None
+    );
+    let windows_ask = r"write the finding to C:\Users\ncode\.gev\tmp\ci-run-finding.md";
+    assert_eq!(path_like_input(&tokens(&[windows_ask])), None);
+}
+
+#[test]
+fn a_spaced_existing_filename_is_still_path_like() {
+    let dir = gev_ai::temp::TestDir::new("gev-path-like-spaced");
+    let file = dir.path().join("my notes.md");
+    std::fs::write(&file, b"notes").unwrap();
+    let input = file.to_string_lossy().to_string();
+    assert_eq!(path_like_input(&tokens(&[&input])), Some(input.clone()));
+    let missing = dir.path().join("my missing notes.md").to_string_lossy().to_string();
+    assert_eq!(path_like_input(&tokens(&[&missing])), None);
+    assert_eq!(path_like_input(&tokens(&["my notes.md"])), None);
+}
+
+#[test]
 fn two_path_tokens_are_path_like_but_a_sentence_is_not() {
     assert_eq!(
         path_like_input(&tokens(&["src/a.rs", "src/b.rs"])),
