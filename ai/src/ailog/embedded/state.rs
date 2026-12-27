@@ -16,9 +16,16 @@ pub struct RecordingClose {
     logger: Weak<AiLogger>,
     done: Receiver<bool>,
     errors: Arc<AtomicU64>,
+    first_error: super::FirstError,
 }
 
 impl RecordingClose {
+    /// The first recording error's operation/kind/path, when one
+    /// was recorded. Diagnosis only; contains no file contents.
+    pub fn first_error(&self) -> Option<String> {
+        self.first_error.lock().ok().and_then(|held| held.clone())
+    }
+
     pub fn begin_close(&self) {
         if let Some(logger) = self.logger.upgrade() {
             logger.session_end()
@@ -71,19 +78,22 @@ pub(super) fn bootstrap(
     let name = format!("{}-{id}", dir_stamp(SystemTime::now()));
     let errors = Arc::new(AtomicU64::new(0));
     let sink_errors = errors.clone();
+    let first_error: super::FirstError = Arc::new(Mutex::new(None));
+    let sink_first_error = first_error.clone();
     let pipe = launch(
         busy,
         budget,
         move || Files::open(&base, &name).ok(),
-        move |files, rx| drain(files, rx, &sink_errors),
+        move |files, rx| drain(files, rx, &sink_errors, &sink_first_error),
     )?;
-    attach(id, pipe, errors, produce)
+    attach(id, pipe, errors, first_error, produce)
 }
 
 pub(super) fn attach(
     id: &str,
     pipe: Pipe<Unit>,
     errors: Arc<AtomicU64>,
+    first_error: super::FirstError,
     produce: impl FnOnce() -> Option<(Vec<Option<String>>, serde_json::Value)>,
 ) -> Option<(Arc<AiLogger>, RecordingClose)> {
     let (keys, start) = catch_unwind(AssertUnwindSafe(produce)).ok()??;
@@ -114,6 +124,7 @@ pub(super) fn attach(
             ..Default::default()
         }),
         errors: errors.clone(),
+        first_error: first_error.clone(),
         ledger,
         secrets: secrets.clone(),
         id: id.into(),
@@ -131,6 +142,7 @@ pub(super) fn attach(
         logger: Arc::downgrade(&logger),
         done: pipe.done,
         errors,
+        first_error,
     };
     Some((logger, receipt))
 }
@@ -186,6 +198,7 @@ pub(in crate::ailog) struct Producer {
     pub(super) fault: Mutex<(&'static str, bool)>,
     state: Mutex<State>,
     pub(in crate::ailog) errors: Arc<AtomicU64>,
+    first_error: super::FirstError,
     pub(super) ledger: Credits,
     secrets: SecretSet,
     id: String,
@@ -246,8 +259,12 @@ impl Producer {
         Some(())
     }
 
-    fn loss(&self) {
+    fn loss(&self, site: &'static str) {
         self.errors.fetch_add(1, Ordering::Relaxed);
+        super::record_first_error(
+            &self.first_error,
+            format!("producer event loss: {site}"),
+        );
     }
     pub(super) fn submit(
         &self,
@@ -358,7 +375,7 @@ impl Producer {
                             // Reject the new turn, retaining late terminal rights.
                             progress.advance();
                             progress.drop_event(false);
-                            self.loss();
+                            self.loss("turn capacity reached with unfinished turn");
                             return Some(false);
                         }
                         turns.pop_front();
@@ -383,7 +400,7 @@ impl Producer {
                     let Some(t) = turns.iter_mut().find(|t| t.id == id) else {
                         progress.advance();
                         progress.drop_event(false);
-                        self.loss();
+                        self.loss("finish for unknown turn");
                         return Some(false);
                     };
                     if t.closed {
@@ -406,7 +423,7 @@ impl Producer {
                     let Some(t) = turns.iter_mut().find(|t| t.id == id) else {
                         progress.advance();
                         progress.drop_event(false);
-                        self.loss();
+                        self.loss("claim for unknown turn");
                         return Some(false);
                     };
                     allowed &= t.published;
@@ -441,7 +458,7 @@ impl Producer {
                                 } else {
                                     progress.advance();
                                     progress.drop_event(false);
-                                    self.loss();
+                                    self.loss("claim capacity reached with no ended claim to retire");
                                     return Some(false);
                                 }
                             }
@@ -465,7 +482,7 @@ impl Producer {
                                 }
                                 progress.advance();
                                 progress.drop_event(false);
-                                self.loss();
+                                self.loss("answer for unknown request claim");
                                 return Some(false);
                             };
                             if claim.ended {
@@ -487,7 +504,7 @@ impl Producer {
                                 }
                                 progress.advance();
                                 progress.drop_event(false);
-                                self.loss();
+                                self.loss("end for unknown execution claim");
                                 return Some(false);
                             };
                             if claim.ended {
@@ -519,7 +536,7 @@ impl Producer {
             if overflow {
                 progress.lost();
                 progress.details += 1;
-                self.loss();
+                self.loss("usage totals overflow");
             }
             let mut sent = false;
             if let Some((revision, mut u, reduced, update)) = prepared.filter(|_| allowed) {
@@ -539,7 +556,7 @@ impl Producer {
                             } else {
                                 progress.details += 1;
                             }
-                            self.loss();
+                            self.loss("event details reduced to fit recording credits");
                         }
                         let mut next = *progress;
                         match action {
@@ -576,13 +593,13 @@ impl Producer {
                 progress
                     .drop_event(!allowed && matches!(action, End(..) | Answer(..) | Finish(..)));
                 progress.shutdown_losses += u64::from(matches!(action, Shutdown));
-                self.loss()
+                self.loss("event not submitted (channel full or not allowed)")
             }
             if let Some((id, a)) = amendment {
                 progress.advance();
                 if !self.amend(&channel.as_ref()?.0, id, kind, &a, *progress) {
                     progress.drop_event(false);
-                    self.loss()
+                    self.loss("amendment not submitted")
                 }
             }
             Some(if kind == "session_start" || matches!(action, Shutdown) {
@@ -594,7 +611,7 @@ impl Producer {
         match result {
             Ok(Some(answer)) => answer,
             _ => {
-                self.loss();
+                self.loss("submit panicked or state unavailable");
                 self.state
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -708,7 +725,7 @@ impl Producer {
         }
         s.progress.drop_event(false);
         s.progress.shutdown_losses += 1;
-        self.loss();
+        self.loss("shutdown summary not submitted");
         false
     }
 
@@ -767,14 +784,14 @@ impl Producer {
                 progress.advance();
                 progress.lost();
                 health.progress = progress;
-                self.loss();
+                self.loss("unfinished recording at seal");
                 header(&mut health, &self.id, "recording_health")?;
                 health.write_all(b",\"unfinished\":true}\n")?;
                 health.failure = health.data.len();
                 if tx.try_send(health).is_err() {
                     progress.drop_event(false);
                     progress.shutdown_losses += 1;
-                    self.loss()
+                    self.loss("recording_health row not submitted")
                 }
             }
             progress.advance();
@@ -786,12 +803,12 @@ impl Producer {
             writeln!(end, "{:20}}}", self.errors.load(Ordering::Acquire))?;
             end.failure = end.data.len();
             if tx.try_send(end).is_err() {
-                self.loss()
+                self.loss("session_end row not submitted")
             }
             Ok(())
         }));
         if !matches!(result, Ok(Ok(()))) {
-            self.loss()
+            self.loss("seal panicked or failed")
         }
     }
 }

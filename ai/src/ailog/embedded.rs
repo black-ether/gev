@@ -332,23 +332,52 @@ struct DiskLoss {
     failed: u64,
 }
 
+/// First recording error, for diagnosis: operation, error kind and
+/// path only — never file contents. Shared by producer, drain
+/// worker and the close receipt so a `Degraded` result can say
+/// which operation produced it.
+pub(super) type FirstError = Arc<Mutex<Option<String>>>;
+
+pub(super) fn record_first_error(slot: &FirstError, detail: String) {
+    if let Ok(mut held) = slot.lock() {
+        if held.is_none() {
+            *held = Some(detail);
+        }
+    }
+}
+
 fn publish(
     storage: &mut impl Destination,
     u: &Unit,
     errors: &AtomicU64,
+    first_error: &FirstError,
     disk: &mut DiskLoss,
 ) -> io::Result<()> {
     let bytes = &u.data;
-    let failed = u.name != 0
-        && storage
-            .payload(
-                std::str::from_utf8(&bytes[..u.name]).map_err(|_| io::ErrorKind::InvalidData)?,
-                &bytes[u.name..u.payload],
-            )
-            .is_err();
+    let payload_result = if u.name != 0 {
+        let name = std::str::from_utf8(&bytes[..u.name])
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData));
+        match name {
+            Ok(name) => storage
+                .payload(name, &bytes[u.name..u.payload])
+                .map_err(|error| (name.to_string(), error)),
+            Err(error) => Err(("<invalid payload name>".to_string(), error)),
+        }
+    } else {
+        Ok(())
+    };
+    let failed = payload_result.is_err();
     let out = storage.events();
-    if failed {
+    if let Err((name, error)) = payload_result {
         errors.fetch_add(1, Ordering::Relaxed);
+        record_first_error(
+            first_error,
+            format!(
+                "payload write failed: kind={:?} os_error={:?} path=payloads/{name}",
+                error.kind(),
+                error.raw_os_error()
+            ),
+        );
         out.write_all(&bytes[u.payload..u.success])?;
         disk.first.get_or_insert(u.progress.seq);
         disk.failed += 1;
@@ -360,7 +389,12 @@ fn publish(
     out.flush()
 }
 
-fn drain(mut storage: impl Destination, rx: Receiver<Unit>, errors: &AtomicU64) -> bool {
+fn drain(
+    mut storage: impl Destination,
+    rx: Receiver<Unit>,
+    errors: &AtomicU64,
+    first_error: &FirstError,
+) -> bool {
     let mut disk = DiskLoss::default();
     for mut unit in rx {
         // Sidecars can fail after seal. Fill the producer's fixed-width
@@ -369,16 +403,36 @@ fn drain(mut storage: impl Destination, rx: Receiver<Unit>, errors: &AtomicU64) 
             let field = &mut unit.data[offset..offset + 20];
             if write!(&mut &mut field[..], "{:20}", errors.load(Ordering::Acquire)).is_err() {
                 errors.fetch_add(1, Ordering::Relaxed);
+                record_first_error(
+                    first_error,
+                    "error-count field format failed".to_string(),
+                );
                 return false;
             }
         }
-        if publish(&mut storage, &unit, errors, &mut disk).is_err() {
+        if let Err(error) = publish(&mut storage, &unit, errors, first_error, &mut disk) {
             errors.fetch_add(1, Ordering::Relaxed);
+            record_first_error(
+                first_error,
+                format!(
+                    "events write failed: kind={:?} os_error={:?} path=events.jsonl",
+                    error.kind(),
+                    error.raw_os_error()
+                ),
+            );
             return false;
         }
     }
-    if storage.finish().is_err() {
+    if let Err(error) = storage.finish() {
         errors.fetch_add(1, Ordering::Relaxed);
+        record_first_error(
+            first_error,
+            format!(
+                "events close failed: kind={:?} os_error={:?} path=events.jsonl",
+                error.kind(),
+                error.raw_os_error()
+            ),
+        );
         return false;
     }
     true
@@ -902,7 +956,7 @@ fn queued() -> (Arc<AiLogger>, RecordingClose, Receiver<Unit>) {
         dir: PathBuf::new(),
         done,
     };
-    let (log, close) = state::attach(&new_session_id(), pipe, Arc::default(), || {
+    let (log, close) = state::attach(&new_session_id(), pipe, Arc::default(), Arc::default(), || {
         Some((vec![Some("key-canary-123".into())], serde_json::json!({})))
     })
     .unwrap();

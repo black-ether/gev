@@ -354,7 +354,7 @@ fn seeded_metadata_and_pending_claims_stay_bounded() {
         dir: PathBuf::new(),
         done,
     };
-    let (log, close) = state::attach(&new_session_id(), pipe, Arc::default(), || {
+    let (log, close) = state::attach(&new_session_id(), pipe, Arc::default(), Arc::default(), || {
         Some((
             vec![Some("key-canary-123".into())],
             json!({"title":"original","repository":{"name":"origin"}}),

@@ -123,6 +123,8 @@ pub fn bootstrap_recording_fixture(
     let name = format!("{}-{id}", dir_stamp(SystemTime::now()));
     let errors = Arc::new(AtomicU64::new(0));
     let sink_errors = errors.clone();
+    let first_error: super::FirstError = Arc::new(Mutex::new(None));
+    let sink_first_error = first_error.clone();
     let pipe = launch(
         &BUSY,
         READY,
@@ -140,7 +142,7 @@ pub fn bootstrap_recording_fixture(
                 },
             ))
         },
-        move |files, rx| drain(files, rx, &sink_errors),
+        move |files, rx| drain(files, rx, &sink_errors, &sink_first_error),
     )?;
-    state::attach(id, pipe, errors, produce)
+    state::attach(id, pipe, errors, first_error, produce)
 }

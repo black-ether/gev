@@ -431,9 +431,11 @@ fn close_complete(
             .map(|text| text.contains("\"kind\":\"session_end\"") || text.contains("\"kind\": \"session_end\""))
             .unwrap_or(false)
     });
+    let first_error = close.first_error();
     assert_eq!(
         close.close(Instant::now() + Duration::from_secs(2)),
-        gev_ai::ailog::RecordingStatus::Complete
+        gev_ai::ailog::RecordingStatus::Complete,
+        "first recording error: {first_error:?}"
     );
 }
 

@@ -136,7 +136,7 @@ fn exercise(at: Point, busy: &'static AtomicBool) {
         busy,
         WAIT,
         move || Some(("fixture".into(), storage)),
-        move |s, rx| drain(s, rx, &count),
+        move |s, rx| drain(s, rx, &count, &Arc::default()),
         |b, f| {
             b.spawn(move || {
                 let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_ok();
@@ -147,7 +147,7 @@ fn exercise(at: Point, busy: &'static AtomicBool) {
         Instant::elapsed,
     )
     .unwrap();
-    let (log, receipt) = state::attach(&new_session_id(), pipe, errors, || {
+    let (log, receipt) = state::attach(&new_session_id(), pipe, errors, Arc::default(), || {
         Some((vec![], json!({})))
     })
     .unwrap();
