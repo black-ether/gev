@@ -25,6 +25,9 @@ gev-ai = { path = "../ai" }
 # cli/src/render.rs is the hand-rolled ANSI skin + gate. Measured
 # ~+0.43 MB stripped as a prototype; mdcat was rejected at +20.9 MB.
 pulldown-cmark = { version = "=0.13.6", default-features = false }
+# Display width for the renderer (CJK/emoji = 2, combining = 0);
+# same pin as tui/Cargo.toml.
+unicode-width = "=0.2.3"
 # Terminal raw mode (A8b, plan B3 — the
 # dependency decision deferred from A8a.1 and
 # exercised here): std has no terminal echo

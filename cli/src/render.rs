@@ -8,6 +8,13 @@
 //! inside code blocks (that is the Full/syntect tier, not Lite).
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use unicode_width::UnicodeWidthChar;
+
+/// Terminal cells a char occupies: CJK/emoji 2, combining marks
+/// and control chars 0, everything else 1.
+fn char_width(c: char) -> usize {
+    UnicodeWidthChar::width(c).unwrap_or(0)
+}
 
 /// Prose cap for readability on wide terminals; narrower terminals win.
 const MAX_WIDTH: usize = 100;
@@ -67,13 +74,13 @@ fn visible_len(s: &str) -> usize {
                 _ => {}
             }
         } else {
-            n += 1;
+            n += char_width(c);
         }
     }
     n
 }
 
-/// Split a styled word into chunks of at most `max` visible chars,
+/// Split a styled word into chunks of at most `max` visible cells,
 /// re-emitting its escape sequences at the start of each chunk so
 /// styling survives the break (long URLs, paths, inline code).
 fn split_styled(word: &str, max: usize) -> Vec<String> {
@@ -116,13 +123,14 @@ fn split_styled(word: &str, max: usize) -> Vec<String> {
             cur.push_str(&seq);
             continue;
         }
-        if cur_w == max {
+        let w = char_width(c);
+        if cur_w > 0 && cur_w + w > max {
             chunks.push(format!("{cur}{RESET}"));
             cur = escapes.clone();
             cur_w = 0;
         }
         cur.push(c);
-        cur_w += 1;
+        cur_w += w;
     }
     if cur_w > 0 || chunks.is_empty() {
         chunks.push(cur);
@@ -257,15 +265,20 @@ impl Renderer {
         let avail = self.width.saturating_sub(4).max(10);
         let mut display: Vec<String> = Vec::new();
         for line in body.lines() {
-            if line.chars().count() <= avail {
+            let line = &line.replace('\t', "    ");
+            if visible_len(line) <= avail {
                 display.push(line.to_string());
             } else {
                 let indent: String = line.chars().take_while(|c| *c == ' ').collect();
-                let mut rest = line;
-                while rest.chars().count() > avail {
+                let mut rest = line.as_str();
+                while visible_len(rest) > avail {
+                    let mut acc = 0;
                     let cut = rest
                         .char_indices()
-                        .nth(avail)
+                        .find(|(_, c)| {
+                            acc += char_width(*c);
+                            acc > avail
+                        })
                         .map(|(i, _)| i)
                         .unwrap_or(rest.len());
                     // Prefer breaking at the last space in range.
@@ -278,12 +291,12 @@ impl Renderer {
         }
         let w = display
             .iter()
-            .map(|l| l.chars().count())
+            .map(|l| visible_len(l))
             .max()
             .unwrap_or(0)
             .min(avail);
         for line in &display {
-            let pad = w.saturating_sub(line.chars().count());
+            let pad = w.saturating_sub(visible_len(line));
             self.out
                 .push(format!("  {CODE_BG} {line}{} {RESET}", " ".repeat(pad)));
         }
@@ -702,6 +715,25 @@ mod tests {
         for line in out.lines() {
             assert!(visible_len(line) <= 80, "line too wide: {line:?}");
         }
+    }
+
+    #[test]
+    fn wide_glyphs_count_two_cells() {
+        assert_eq!(visible_len("中文ab"), 6);
+        assert_eq!(visible_len("e\u{301}"), 1); // combining accent
+        assert_eq!(visible_len("🦀x"), 3);
+    }
+
+    #[test]
+    fn cjk_table_and_paragraph_fit_width() {
+        let a = "## 标题\n\n| 名称 | 说明 |\n|---|---|\n| 终端渲染 | 这是一个很长的中文单元格需要换行处理继续添加汉字让它超过可用宽度从而触发单元格内部换行 |\n\n这是一段很长的中文段落用来验证换行不会超出终端宽度限制继续添加更多汉字直到超过八十列为止啊啊啊";
+        let out = render_answer(a, &gate(RenderMode::Auto, true));
+        for line in out.lines() {
+            assert!(visible_len(line) <= 80, "line too wide ({}): {line:?}", visible_len(line));
+        }
+        // Table borders align: every │ line has the same visible width.
+        let widths: Vec<usize> = out.lines().filter(|l| l.contains('│')).map(visible_len).collect();
+        assert!(widths.len() > 2 && widths.iter().all(|w| *w == widths[0]), "{widths:?}");
     }
 
     #[test]
