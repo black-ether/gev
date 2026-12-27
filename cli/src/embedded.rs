@@ -22,7 +22,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 #[path = "embedded/interrupt.rs"]
-mod interrupt;
+pub(crate) mod interrupt;
 #[path = "embedded/live.rs"]
 pub(crate) mod live;
 
@@ -264,12 +264,38 @@ impl EmbeddedOwner {
         prompt: &str,
         logging: Setting,
     ) -> Result<Self, String> {
+        Self::bind_session(None, config, store, prompt, logging)
+    }
+
+    fn bind_session(
+        session: Option<Session>,
+        config: gev_ai::client::AiConfig,
+        store: Option<crate::Store>,
+        prompt: &str,
+        logging: Setting,
+    ) -> Result<Self, String> {
         let plain = live::PlainDisplay::new(
             &config.provider_name,
             &config.model,
             config.context_window,
         );
-        let driver = Driver::new_embedded(config, store, prompt, gev_ai::context::HostPromptKind::Cli, logging);
+        let driver = match session {
+            Some(session) => Driver::new_embedded_with_session(
+                session,
+                config,
+                store,
+                prompt,
+                gev_ai::context::HostPromptKind::Cli,
+                logging,
+            ),
+            None => Driver::new_embedded(
+                config,
+                store,
+                prompt,
+                gev_ai::context::HostPromptKind::Cli,
+                logging,
+            ),
+        };
         // Unix registries are instance-local. A second factory invocation
         // would silently reopen admission after process shutdown.
         #[cfg(unix)]
@@ -500,6 +526,102 @@ impl EmbeddedOwner {
 
     pub(crate) fn pending_deposit_authorities(&self) -> Result<usize, String> {
         self.executor.pending_deposit_authorities()
+    }
+}
+
+/// Reusable process owner for the continuous-chat loop (`--longer` and
+/// `gev session resume`). One owner, one executor and one Session span
+/// every turn; only the final `finish` shuts the executor down and seals
+/// recording. Per-turn output is written synchronously so prompts follow
+/// each turn's rendered summary.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) struct ShellChat {
+    owner: EmbeddedOwner,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+impl ShellChat {
+    pub(crate) fn start(
+        session: Option<Session>,
+        config: gev_ai::client::AiConfig,
+        store: Option<crate::Store>,
+        prompt: &str,
+        logging: Setting,
+        scope: Option<ExecScope>,
+    ) -> Result<Self, String> {
+        let mut owner = EmbeddedOwner::bind_session(session, config, store, prompt, logging)?;
+        owner.report = true;
+        owner.diagnostics = None;
+        owner.live = None;
+        let attached: Arc<dyn ShellExecutor> = owner.executor.clone();
+        owner
+            .driver
+            .attach_shell_executor(attached)
+            .map_err(|_| "embedded shell executor attachment refused".to_string())?;
+        owner.attached = true;
+        if let Some(scope) = scope {
+            owner
+                .driver
+                .attach_exec_scope(scope)
+                .map_err(|_| "embedded shell scope attachment refused".to_string())?;
+        }
+        Ok(Self { owner })
+    }
+
+    pub(crate) fn run_turn(
+        &mut self,
+        question: &str,
+        message: String,
+        target: &TargetInfo,
+        interrupt: &AtomicBool,
+    ) -> Result<Option<String>, &'static str> {
+        if self.owner.retiring {
+            let clear = !self.owner.driver.active_turn()
+                && self.owner.driver.hold().is_none()
+                && !self.owner.driver.retirement_pending()
+                && self.owner.pending_deposit_authorities() == Ok(0)
+                && !self.owner.resources().iter().any(|resource| resource.charged);
+            if clear {
+                self.owner.retiring = false;
+            } else {
+                return Err("embedded session unavailable after cancellation");
+            }
+        }
+        self.owner.turn = Turn::default();
+        let owner = &mut self.owner;
+        let generation = owner.generation;
+        let result = owner.drive(
+            generation,
+            question,
+            message,
+            target,
+            interrupt,
+            |_, event| {
+                match event {
+                    Event::Engine(Outcome::Notice(text)) => eprintln!("gev: {text}"),
+                    Event::Diagnostic(text) => eprintln!("{text}"),
+                    Event::Failed(text) => eprintln!("gev: {text}"),
+                    Event::Cancelled => eprintln!("gev: cancelled"),
+                    Event::TimedOut => eprintln!("gev: the non-execution time limit was reached"),
+                    Event::Engine(Outcome::Disconnected) => {
+                        eprintln!("gev: the provider request ended unexpectedly")
+                    }
+                    Event::Engine(Outcome::ExecutionRefused { execution_id, reason }) => {
+                        eprintln!("gev: shell execution {} refused: {reason}", execution_id.0)
+                    }
+                    _ => {}
+                }
+                true
+            },
+            |_| {},
+        );
+        result?;
+        Ok(owner.turn.captured.answer.committed().map(str::to_owned))
+    }
+
+    pub(crate) fn finish(self, interrupt: &AtomicBool) -> i32 {
+        let _ = self.owner.finish(interrupt, Instant::now());
+        0
     }
 }
 

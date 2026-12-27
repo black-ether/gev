@@ -196,6 +196,7 @@ pub(super) struct CommandArgs {
 /// the usage error it failed with.
 pub(super) fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, AskParseError>> {
     let mut log = false;
+    let mut longer = false;
     let mut has_file = false;
     let mut has_agent = false;
     let mut shell: Option<String> = None;
@@ -209,6 +210,9 @@ pub(super) fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, 
             "-c" => {
                 if has_agent {
                     return Some(Err(AskParseError::NotWithCommand("-a/--agent")));
+                }
+                if longer {
+                    return Some(Err(AskParseError::LongerConflict("-c")));
                 }
                 if has_file {
                     return Some(Err(AskParseError::NotWithCommand("--file")));
@@ -230,6 +234,10 @@ pub(super) fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, 
             }
             "--log" => {
                 log = true;
+                i += 1;
+            }
+            "--longer" => {
+                longer = true;
                 i += 1;
             }
             "--provider" | "--model" | "--shell" | "--profile" => {
@@ -269,6 +277,9 @@ pub(super) fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, 
             "--log" => {
                 log = true;
                 j += 1;
+            }
+            "--longer" => {
+                return Some(Err(AskParseError::LongerConflict("-c")));
             }
             "--provider" | "--model" | "--shell" | "--profile" => {
                 let flag: &'static str = match arg {

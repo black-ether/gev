@@ -907,6 +907,61 @@ impl AiLogger {
         }))
     }
 
+    /// Open an existing session directory's log for appending: resume
+    /// continuation records into the same `events.jsonl` and `payloads/`
+    /// instead of minting a fresh stamped directory. `None` when the
+    /// directory or event file cannot be opened.
+    pub fn open_existing(session_dir: &Path, session_id: &str) -> Option<Arc<AiLogger>> {
+        Self::open_existing_with_title(session_dir, session_id, None)
+    }
+
+    /// Like [`Self::open_existing`], seeding the logger's recorded title so
+    /// attaching the resumed Session does not emit a redundant
+    /// `metadata_update` for an unchanged title.
+    pub fn open_existing_with_title(
+        session_dir: &Path,
+        session_id: &str,
+        title: Option<&str>,
+    ) -> Option<Arc<AiLogger>> {
+        if !session_dir.is_dir() {
+            return None;
+        }
+        let dir = session_dir.to_path_buf();
+        crate::temp::create_dir_all_private(&dir.join("payloads")).ok()?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        let file = crate::temp::private_file_mode(&mut options)
+            .open(dir.join("events.jsonl"))
+            .ok()?;
+        let secrets = SecretSet::new();
+        Some(Arc::new(AiLogger {
+            secrets: secrets.clone(),
+            dir,
+            session_id: session_id.to_string(),
+            storage: Storage::Sync(Mutex::new(Inner {
+                file: Some(file),
+                secrets,
+                errors: 0,
+                turns: HashMap::new(),
+                finalized: HashMap::new(),
+                ended_requests: HashSet::new(),
+                ended_executions: HashSet::new(),
+                attempted_executions: HashSet::new(),
+                session_turns: 0,
+                session_requests: 0,
+                session_need_rounds: 0,
+                session_usage: UsageSums::default(),
+                session_end_written: false,
+                recorded_title: Some(
+                    title
+                        .filter(|title| !title.is_empty())
+                        .map(str::to_string),
+                ),
+                recorded_repository: None,
+            })),
+        }))
+    }
+
     /// The session directory (`<log_dir>/<stamp>-<id>`).
     pub fn session_dir(&self) -> &Path {
         &self.dir
@@ -1079,6 +1134,23 @@ impl AiLogger {
     /// start (string, or null when none is established)
     /// and seeds the log's recorded-title state so a
     /// later attach does not duplicate it.
+    /// Record that an existing session was reopened for continued
+    /// interaction. The envelope carries the session id on every event;
+    /// no fields beyond the lifecycle marker are required.
+    pub fn session_resumed(&self) {
+        if let Storage::Embedded(p) = &self.storage {
+            p.session_resumed();
+            return;
+        }
+        let mut inner = self.synchronous().lock().unwrap();
+        Self::write_event(
+            &mut inner,
+            &self.session_id,
+            "session_resumed",
+            serde_json::json!({}),
+        );
+    }
+
     pub fn session_start(&self, fields: serde_json::Value) {
         if self.is_embedded() {
             return; // Already admitted by bootstrap.
@@ -2868,5 +2940,47 @@ mod tests {
         assert!(req["payload"].is_null(), "{req}");
         let all = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
         assert!(!all.contains("SECRET_TOKEN_99"), "secret leaked: {all}");
+    }
+}
+
+#[cfg(test)]
+mod existing_log_tests {
+    use super::*;
+
+    #[test]
+    fn open_existing_appends_session_resumed_to_the_same_directory() {
+        let tmp = crate::temp::TestDir::new("existing-log");
+        let base = tmp.path().join("logs");
+        let logger = AiLogger::create_with_id(&base, "0123456789abcdef").unwrap();
+        let dir = logger.session_dir().to_path_buf();
+        logger.session_start(serde_json::json!({"title": "Kept title"}));
+        logger.session_end();
+        drop(logger);
+        let before = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(before.contains("session_start"));
+        assert!(before.contains("session_end"));
+
+        let reopened =
+            AiLogger::open_existing_with_title(&dir, "0123456789abcdef", Some("Kept title"))
+                .expect("existing log opens");
+        assert_eq!(reopened.session_dir(), dir);
+        assert_eq!(reopened.session_id(), "0123456789abcdef");
+        // Attaching with the unchanged title emits no redundant update.
+        reopened.metadata_update(Some("Kept title"));
+        reopened.session_resumed();
+        reopened.session_end();
+        drop(reopened);
+
+        let after = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(after.starts_with(&before), "existing events remain in place");
+        let rows: Vec<serde_json::Value> = after
+            .lines()
+            .skip(before.lines().count())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows[0]["kind"], "session_resumed");
+        assert_eq!(rows[0]["session_id"], "0123456789abcdef");
+        assert_eq!(rows.last().unwrap()["kind"], "session_end");
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 1);
     }
 }

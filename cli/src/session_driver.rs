@@ -168,6 +168,22 @@ impl Driver {
         driver
     }
 
+    /// A driver over an existing (resumed or retained) Session for the
+    /// continuous chat loop, with a resolved recording setting or Off when
+    /// the caller already attached a logger to the session directory.
+    pub(crate) fn new_embedded_with_session(
+        session: Session,
+        cfg: AiConfig,
+        store: Option<Store>,
+        system_prompt: &str,
+        kind: gev_ai::context::HostPromptKind,
+        setting: Setting,
+    ) -> Self {
+        let mut driver = Self::with_session(session, cfg, store, system_prompt, kind);
+        driver.recording = Recording::new(setting);
+        driver
+    }
+
     pub(crate) fn finish_recording(
         &mut self,
         sink: Option<Diagnostics>,

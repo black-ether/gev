@@ -1717,3 +1717,465 @@ fn a8g_log_redaction_verified_across_ask_document_and_model_flows() {
     }
     assert_eq!(stub.dropped(), 0);
 }
+
+// ---- Session list/resume/delete + --longer -------------------------------
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn write_session_meta(
+    dir: &std::path::Path,
+    id: &str,
+    title: Option<&str>,
+    rounds: u64,
+    turns: u64,
+    last_active: &str,
+) {
+    std::fs::create_dir_all(dir).unwrap();
+    let meta = serde_json::json!({
+        "session_id": id,
+        "title": title,
+        "rounds": rounds,
+        "turns": turns,
+        "created": "2026-12-27T00:00:00.000Z",
+        "last_active": last_active,
+        "last_provider": "Cli Alpha",
+        "last_model": "stub/alpha-1",
+    });
+    std::fs::write(dir.join("meta.json"), serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn session_list_orders_formats_truncates_skips_corrupt_and_handles_empty_root() {
+    let home = TempHome::new("session-list");
+    let root = home.root.join("fixture-sessions");
+    let long_title = "a".repeat(200);
+    write_session_meta(
+        &root.join("1111-abcd"),
+        "abcdef1234567890",
+        Some(&long_title),
+        2,
+        2,
+        "2026-12-27T09:00:00.000Z",
+    );
+    // Listing reads only meta.json: a corrupt state beside a valid meta
+    // must not break the listing.
+    std::fs::write(root.join("1111-abcd").join("state.json"), b"not json").unwrap();
+    write_session_meta(
+        &root.join("2222-18f5"),
+        "18f502fb00000000",
+        Some("what's anthropic stock price now"),
+        1,
+        1,
+        "2026-12-27T10:30:00.000Z",
+    );
+    write_session_meta(
+        &root.join("3333-2222"),
+        "2222222233333333",
+        None,
+        2,
+        2,
+        "2026-12-27T11:00:00.000Z",
+    );
+    let corrupt = root.join("4444-deadbeef");
+    std::fs::create_dir_all(&corrupt).unwrap();
+    std::fs::write(corrupt.join("meta.json"), b"{not valid json").unwrap();
+    let no_meta = root.join("5555-nometa");
+    std::fs::create_dir_all(&no_meta).unwrap();
+    std::fs::write(no_meta.join("events.jsonl"), b"{}\n").unwrap();
+
+    let output = home.run_with_env(&["session", "list"], &[("GEV_AI_LOG_DIR", &root)]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert_eq!(
+        lines[0],
+        "[1] 22222222 • (untitled) • 2 rounds"
+    );
+    assert_eq!(
+        lines[1],
+        "[2] 18f502fb • what's anthropic stock price now • 1 round"
+    );
+    assert!(lines[2].starts_with("[3] abcdef12 • "), "{}", lines[2]);
+    assert!(lines[2].ends_with(" • 2 rounds"), "{}", lines[2]);
+    assert_eq!(lines[2].chars().count(), 80, "truncated to one terminal line: {}", lines[2]);
+    assert!(lines[2].contains('…'), "truncation uses an ellipsis: {}", lines[2]);
+    let err = stderr(&output);
+    assert!(
+        err.contains("warning") && err.contains("4444-deadbeef"),
+        "corrupt meta is skipped with a warning naming its dir: {err}"
+    );
+    assert!(!err.contains("5555-nometa"), "dir without meta is skipped quietly: {err}");
+    assert!(!text.contains("4444-deadbeef"));
+
+    let empty = TempHome::new("session-list-empty");
+    let empty_root = empty.root.join("does-not-exist");
+    let output = empty.run_with_env(&["session", "list"], &[("GEV_AI_LOG_DIR", &empty_root)]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "");
+    assert!(stderr(&output).contains("no recorded sessions"), "{}", stderr(&output));
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn session_selector_index_prefix_ambiguity_and_delete_whole_dir() {
+    let home = TempHome::new("session-delete");
+    let root = home.root.join("fixture-sessions");
+    write_session_meta(
+        &root.join("a-18f5"),
+        "18f502fb00000000",
+        Some("Delete me by index"),
+        1,
+        1,
+        "2026-12-27T12:00:00.000Z",
+    );
+    write_session_meta(
+        &root.join("b-abcd11"),
+        "abcd111100000000",
+        Some("Delete me by prefix"),
+        1,
+        1,
+        "2026-12-27T11:00:00.000Z",
+    );
+    write_session_meta(
+        &root.join("c-abcd22"),
+        "abcd222200000000",
+        Some("Keep ambiguous sibling"),
+        2,
+        2,
+        "2026-12-27T10:00:00.000Z",
+    );
+    write_session_meta(
+        &root.join("d-ffff"),
+        "ffff999900000000",
+        Some("Keep other"),
+        1,
+        1,
+        "2026-12-27T09:00:00.000Z",
+    );
+    let deleted_dir = root.join("a-18f5");
+    for relative in ["segments/s.md", "trimmed-results/t.txt", "artifacts/a.txt"] {
+        let path = deleted_dir.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"marker").unwrap();
+    }
+
+    let env = [("GEV_AI_LOG_DIR", root.as_path())];
+    for (args, fragment) in [
+        (&["session", "delete", "99"][..], "out of range"),
+        (&["session", "delete", "abcd"][..], "ambiguous"),
+        (&["session", "delete", "eeee"][..], "no recorded session"),
+    ] {
+        let output = home.run_with_env(args, &env);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {}", stderr(&output));
+        assert!(stderr(&output).contains(fragment), "{args:?}: {}", stderr(&output));
+    }
+
+    let output = home.run_with_env(&["session", "delete", "1"], &env);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stderr(&output).contains("18f502fb") && stderr(&output).contains("Delete me by index"));
+    assert!(!deleted_dir.exists(), "the whole selected directory is removed");
+
+    let output = home.run_with_env(&["session", "delete", "abcd11"], &env);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stderr(&output).contains("abcd1111") && stderr(&output).contains("Delete me by prefix"));
+    assert!(!root.join("b-abcd11").exists());
+    assert!(root.join("c-abcd22").exists(), "the ambiguous sibling stays");
+
+    let output = home.run_with_env(&["session", "list"], &env);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let listing = stdout(&output);
+    assert!(!listing.contains("18f502fb"));
+    assert!(!listing.contains("abcd1111"));
+    assert!(listing.contains("abcd2222"));
+    assert!(listing.contains("ffff9999"));
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn resume_end_to_end_appends_same_log_updates_state_and_uses_current_config() {
+    use std::process::Stdio;
+    let stub = shell_stub(vec![
+        sse_reply("seed answer"),
+        sse_reply("follow-up answer"),
+    ]);
+    let home = stored_home("session-resume-e2e", &stub);
+    let logs = home.root.join("logs");
+    let env = [("GEV_AI_LOG_DIR", logs.as_path())];
+    let output = home.run_with_env(&["--log", "Seed question"], &env);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "seed answer\n");
+    let dirs = session_dirs(&logs);
+    assert_eq!(dirs.len(), 1);
+    let dir = dirs[0].clone();
+    let events_path = dir.join("events.jsonl");
+    let before_rows = std::fs::read_to_string(&events_path)
+        .unwrap()
+        .lines()
+        .count();
+    let state_before: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+    let id = state_before["session_id"].as_str().unwrap().to_string();
+
+    // Current config resolves fresh; the saved provider/model stay display-only.
+    let ai = std::fs::read_to_string(home.ai()).unwrap();
+    assert!(ai.contains("stub/alpha-1"));
+    std::fs::write(home.ai(), ai.replace("stub/alpha-1", "stub/alpha-2")).unwrap();
+
+    let mut child = home
+        .command(&["session", "resume", "1"], &env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"follow-up question\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert_eq!(out, "seed answer\nfollow-up answer\n");
+    let err = stderr(&output);
+    assert!(err.contains("Seed question"), "header title: {err}");
+    assert!(err.contains("Cli Alpha | stub/alpha-1"), "last provider/model header: {err}");
+    assert!(err.contains("1 round") && err.contains("1 turn"), "rounds/turns header: {err}");
+    assert!(err.contains("turn summary"), "last turn summary shown: {err}");
+    assert!(err.contains("> "), "loop prompt shown on stderr: {err}");
+
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2, "seed + follow-up");
+    assert!(bodies[0].contains("stub/alpha-1"));
+    let follow: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+    assert!(bodies[1].contains("stub/alpha-2"), "follow-up resolves current model");
+    let messages = follow["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|m| m["role"] == "user" && m["content"] == "Seed question"));
+    assert!(messages.iter().any(|m| m["role"] == "assistant" && m["content"] == "seed answer"));
+    assert!(messages.iter().any(|m| m["role"] == "user" && m["content"] == "follow-up question"));
+
+    assert_eq!(session_dirs(&logs).len(), 1);
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(&events_path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(rows.len() > before_rows);
+    let resumed = rows
+        .iter()
+        .find(|row| row["kind"] == "session_resumed")
+        .expect("session_resumed appended to the existing events.jsonl");
+    assert_eq!(resumed["session_id"], id);
+    let state_after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(state_after["session_id"], id);
+    assert_eq!(state_after["created"], state_before["created"]);
+    assert_eq!(state_after["turns"], 2);
+    assert_eq!(state_after["last_answer"], "follow-up answer");
+    assert_eq!(state_after["last_model"], "stub/alpha-2");
+    let meta_after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta_after["turns"], 2);
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn resume_and_delete_refuse_a_locked_session_then_delete_removes_it() {
+    use std::process::Stdio;
+    let stub = shell_stub(vec![sse_reply("seed answer")]);
+    let home = stored_home("session-lock-delete", &stub);
+    let logs = home.root.join("logs");
+    let env = [("GEV_AI_LOG_DIR", logs.as_path())];
+    let output = home.run_with_env(&["--log", "Locked question"], &env);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let dir = session_dirs(&logs)[0].clone();
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+    let id = state["session_id"].as_str().unwrap().to_string();
+
+    let mut holder = home
+        .command(&["session", "resume", "1"], &env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match gev_ai::session::state::probe_session_lock(&dir, &id) {
+            Err(error) if error.contains("already open") => break,
+            _ => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "resumed child acquired the session lock"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    let output = home.run_with_env(&["session", "resume", "1"], &env);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("already open") && stderr(&output).contains(&id),
+        "lock refusal names the session: {}",
+        stderr(&output)
+    );
+    let output = home.run_with_env(&["session", "delete", "1"], &env);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("already open") && stderr(&output).contains(&id),
+        "delete refuses the locked session: {}",
+        stderr(&output)
+    );
+    assert!(dir.exists());
+
+    drop(holder.stdin.take());
+    let output = holder.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stdout(&output).contains("seed answer"));
+
+    // Markers prove the whole directory goes away, not just metadata.
+    for relative in ["segments/s.md", "trimmed-results/t.txt", "artifacts/a.txt"] {
+        let path = dir.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"marker").unwrap();
+    }
+    let output = home.run_with_env(&["session", "delete", "1"], &env);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("18f") || err.contains(&id[..8]), "deleted short id: {err}");
+    assert!(err.contains("Locked question"), "deleted title: {err}");
+    assert!(!dir.exists(), "whole session dir removed");
+    let output = home.run_with_env(&["session", "list"], &env);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stderr(&output).contains("no recorded sessions"), "{}", stderr(&output));
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn longer_usage_errors_and_piped_stdin_exit_two_without_requests() {
+    use std::process::Stdio;
+    let stub = start_stub(REPLY);
+    let home = stored_home("longer-usage", &stub);
+    let mut child = home
+        .command(&["--longer", "question"], &[])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"piped document\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stderr(&output).contains("--longer"), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "");
+
+    for args in [
+        &["-c", "instruction", "--longer"][..],
+        &["--longer", "-c", "instruction"][..],
+        &["--longer", "--session", "new", "question"][..],
+        &["--longer", "--detach", "question"][..],
+        &["--longer", "--backend", "daemon", "question"][..],
+        &["--longer"][..],
+    ] {
+        let output = home.run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {}", stderr(&output));
+        assert!(stderr(&output).contains("--longer") || stderr(&output).contains("-c"), "{args:?}: {}", stderr(&output));
+        assert_eq!(stdout(&output), "", "{args:?}");
+    }
+    assert!(stub.heads().is_empty(), "usage errors send nothing");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn resume_warns_and_continues_when_the_existing_log_cannot_be_opened() {
+    use std::process::Stdio;
+    let stub = shell_stub(vec![
+        sse_reply("seed answer"),
+        sse_reply("follow-up answer"),
+    ]);
+    let home = stored_home("session-resume-log-failure", &stub);
+    let logs = home.root.join("logs");
+    let env = [("GEV_AI_LOG_DIR", logs.as_path())];
+    let output = home.run_with_env(&["--log", "Seed question"], &env);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let dir = session_dirs(&logs)[0].clone();
+    let events = dir.join("events.jsonl");
+    std::fs::remove_file(&events).unwrap();
+    std::fs::create_dir(&events).unwrap();
+
+    let mut child = home
+        .command(&["session", "resume", "1"], &env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"follow-up question\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "seed answer\nfollow-up answer\n");
+    let err = stderr(&output);
+    assert!(err.contains("could not be opened"), "warns about the log: {err}");
+    assert!(err.contains("resuming without logging"), "continues unrecorded: {err}");
+    assert_eq!(session_dirs(&logs).len(), 1, "no new session directory created");
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(state["turns"], 2, "state saving still works in the pinned dir");
+    assert_eq!(state["last_answer"], "follow-up answer");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn resume_with_agent_flag_uses_the_shell_loop_and_saves_state() {
+    use std::process::Stdio;
+    let stub = shell_stub(vec![sse_reply("seed answer"), sse_reply("shell follow-up")]);
+    let home = stored_home("session-resume-agent", &stub);
+    let logs = home.root.join("logs");
+    let env = [("GEV_AI_LOG_DIR", logs.as_path())];
+    let output = home.run_with_env(&["--log", "Seed question"], &env);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let dir = session_dirs(&logs)[0].clone();
+
+    let mut child = home
+        .command(&["session", "resume", "1", "-a"], &env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"agent follow-up\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "seed answer\nshell follow-up\n");
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[1].contains("\"tools\""), "shell advertised on resume -a");
+    assert!(bodies[1].contains("agent follow-up"));
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(state["turns"], 2);
+    assert_eq!(state["last_answer"], "shell follow-up");
+    assert_eq!(stub.dropped(), 0);
+}

@@ -500,6 +500,11 @@ impl Tracker {
         }
     }
 
+    /// Completed rounds recorded in the tracker.
+    pub(crate) fn round_count(&self) -> u64 {
+        self.next_round.saturating_sub(1)
+    }
+
     /// Rebuild the tracker from a persisted snapshot. The exact inverse of
     /// [`Self::persisted_snapshot`]: policy is not restored (the current
     /// config's policy governs from the next turn) and in-flight state is

@@ -212,6 +212,7 @@ pub(super) enum Action<'a> {
     Attempt(u64, u64),
     Native(u64),
     End(u64, u64, u64, Option<(u64, u64)>),
+    Resumed,
     Shutdown,
 }
 
@@ -341,7 +342,7 @@ impl Producer {
             match action {
                 #[cfg(test)]
                 Plain => {}
-                Title(_) | Repository(_) | Shutdown => {}
+                Title(_) | Repository(_) | Resumed | Shutdown => {}
                 Seed(v) => {
                     progress.shell =
                         v.pointer("/capabilities/shell").and_then(Value::as_bool) == Some(true)

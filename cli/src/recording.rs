@@ -20,6 +20,21 @@ pub(crate) enum Setting {
     Directory { path: PathBuf, explicit: bool },
 }
 
+/// The sessions root recording resolves: `GEV_AI_LOG_DIR` → configured
+/// `log_dir` → `~/.gev/sessions`; an explicitly empty `log_dir` falls
+/// through for CLI requested recording.
+pub(crate) fn sessions_root_with(
+    configured: Option<&str>,
+    get: &dyn Fn(&str) -> Option<OsString>,
+) -> Option<PathBuf> {
+    match ailog::configured_log_dir_with(configured, get) {
+        ConfiguredLogDir::Override(path) => Some(path),
+        ConfiguredLogDir::Disabled | ConfiguredLogDir::Unspecified => {
+            gev_ai::paths::sessions_dir_with(get)
+        }
+    }
+}
+
 impl Setting {
     pub(crate) fn resolve(
         cfg: &AiConfig,
@@ -31,15 +46,7 @@ impl Setting {
         if !explicit && !(kind == HostPromptKind::Cli && cfg.capabilities.shell) {
             return Self::Off;
         }
-        let path = match ailog::configured_log_dir_with(configured, get) {
-            ConfiguredLogDir::Override(path) => Some(path),
-            // An empty configuration value counts as unset for the CLI's
-            // requested recording and falls through to the sessions root.
-            ConfiguredLogDir::Disabled | ConfiguredLogDir::Unspecified => {
-                gev_ai::paths::sessions_dir_with(get)
-            }
-        };
-        match path {
+        match sessions_root_with(configured, get) {
             Some(path) => Self::Directory { path, explicit },
             None => Self::MissingDirectory { explicit },
         }
@@ -181,6 +188,31 @@ fn logging_key(session: &Session) -> KeyResolution {
         session.config().expect("the driver installs a config"),
         session.credential_store().map(|store| &**store),
     )
+}
+
+/// Append to an existing session directory's recording (resume): the
+/// logger opens the same `events.jsonl` and emits `session_resumed`.
+/// Returns `None` after warning on stderr when the log cannot be opened,
+/// so state saving still continues in the pinned session dir.
+pub(crate) fn attach_existing(session: &mut Session, dir: &std::path::Path) -> Option<std::sync::Arc<ailog::AiLogger>> {
+    let Some(logger) = ailog::AiLogger::open_existing_with_title(dir, session.id(), session.title()) else {
+        eprintln!(
+            "gev: recording: the session log in {} could not be opened — resuming without logging",
+            dir.display()
+        );
+        return None;
+    };
+    if let KeyResolution::Key(key) = logging_key(session) {
+        logger.add_secret(Some(&key));
+    }
+    if let Err(refusal) = session.attach_logger(logger.clone()) {
+        eprintln!(
+            "gev: recording: the session log could not be attached ({refusal}) — resuming without logging"
+        );
+        return None;
+    }
+    logger.session_resumed();
+    Some(logger)
 }
 
 fn start_record(

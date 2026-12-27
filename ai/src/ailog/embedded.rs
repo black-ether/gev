@@ -702,6 +702,10 @@ impl Producer {
         self.submit(kind, Lifecycle, Action::Native(turn), None, |e, _| e.members(fields, 0));
     }
 
+    pub(super) fn session_resumed(&self) {
+        self.submit("session_resumed", Lifecycle, Action::Resumed, None, |_, _| Ok(()));
+    }
+
     pub(super) fn answer(&self, end: &BorrowedEnd, native: Option<&NativeResponseRecord>) -> bool {
         let t = end.turn_id;
         let r = end.request_id;

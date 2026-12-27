@@ -3,20 +3,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
-pub(super) struct Interrupt {
+pub(crate) struct Interrupt {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     previous: libc::sigaction,
 }
 
 impl Interrupt {
-    pub(super) fn install() -> Result<Self, &'static str> {
+    pub(crate) fn install() -> Result<Self, &'static str> {
         INTERRUPTED.store(false, Ordering::SeqCst);
         Self::register()
     }
 
-    pub(super) fn latch(&self) -> &'static AtomicBool {
+    pub(crate) fn latch(&self) -> &'static AtomicBool {
         &INTERRUPTED
     }
+}
+
+/// Clear the latch before each interactive prompt; returns to the prompt
+/// after a cancelled turn without immediately cancelling the next one.
+pub(crate) fn clear() {
+    INTERRUPTED.store(false, Ordering::SeqCst);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -56,7 +62,7 @@ impl Interrupt {
         let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
         let mut previous = unsafe { std::mem::zeroed::<libc::sigaction>() };
         action.sa_sigaction = on_interrupt as *const () as usize;
-        action.sa_flags = libc::SA_RESTART;
+        action.sa_flags = 0;
         if unsafe {
             libc::sigemptyset(&mut action.sa_mask) != 0
                 || libc::sigaction(libc::SIGINT, &action, &mut previous) != 0

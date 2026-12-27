@@ -124,6 +124,7 @@
 //! 2 usage error, 3 unconfirmed shell shutdown, 130 interrupted.
 
 mod ask;
+mod chat;
 mod clipboard;
 mod command;
 mod daemon;
@@ -138,6 +139,7 @@ mod prepare;
 mod profile_cmd;
 mod prompt;
 mod recording;
+mod session_cmd;
 mod session_driver;
 mod setup;
 mod shell;
@@ -178,10 +180,10 @@ USAGE:
     gev --file <path> \"…\"      ask about a file
     gev --provider <name> \"…\"  ask via one provider, this once
     gev --model <id> \"…\"       ask with one model, this once
+    gev \"question\" --longer     keep asking in one session; gev session list|resume|delete manage recordings
     gev --serve-ai               serve daemon asks in the foreground (the daemon uses its OWN proxy env and config — restart it to pick up new settings; gev daemon start|stop|restart|status|logs manages the background daemon)
     gev --session new|<id> \"…\"  ask in a daemon-retained conversation (id on stderr; gev --close-session <id> ends it)
-    gev open <path>            open in the editor
-    gev new <path>             create and edit a new file
+    gev open <path>            open in the editor; gev new <path> creates and edits a new file
     gev model                  provider and model settings (profiles: gev profile, --profile <name>)
     gev ext                    extensions (see gev ext --help)
     gev --help | gev --version  show help or version
@@ -323,6 +325,7 @@ fn run_invocation(
             return extensions::run_registered("gev-editor", command, &args[1..]);
         }
         Some("daemon") => return daemon::daemon_command(&args[1..]),
+        Some("session") => return session_cmd::session_command(&text_args(&args[1..])),
         Some("model") => return model(&text_args(&args[1..])),
         Some("profile") => return profile_cmd::profile_command_route(&text_args(&args[1..])),
         Some("config") => {
@@ -365,6 +368,7 @@ fn text_args(args: &[OsString]) -> Vec<String> {
 
 struct AskArgs {
     log: bool,
+    longer: bool,
     agent: bool,
     backend: Option<daemon::Backend>,
     file: Option<String>,
@@ -410,6 +414,8 @@ enum AskParseError {
     /// A leading `--backend` value that is not
     /// `embedded` or `daemon`.
     InvalidBackend,
+    /// `--longer` combined with an incompatible form.
+    LongerConflict(&'static str),
 }
 
 impl AskParseError {
@@ -439,6 +445,10 @@ impl AskParseError {
             AskParseError::InvalidBackend => {
                 "gev: --backend expects embedded or daemon\n".to_string()
             }
+            AskParseError::LongerConflict(conflict) => format!(
+                "gev: --longer cannot be combined with {conflict} — continuous chat is \
+                 available for ordinary embedded asks only (see `gev --help`)\n"
+            ),
         }
     }
 }
@@ -446,6 +456,7 @@ impl AskParseError {
 fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
     let mut parsed = AskArgs {
         log: false,
+        longer: false,
         agent: false,
         backend: None,
         file: None,
@@ -475,6 +486,10 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
             }
             "--log" => {
                 parsed.log = true;
+                i += 1;
+            }
+            "--longer" => {
+                parsed.longer = true;
                 i += 1;
             }
             "--detach" => {
@@ -601,6 +616,28 @@ fn ai_route(
     // it contradicts (a usage error, never a silent
     // choice between the two). PG5: `--detach` is a
     // daemon feature the same way, with the same rule.
+    if parsed.longer {
+        let conflict = if backend == daemon::Backend::Daemon {
+            Some("--backend daemon")
+        } else if parsed.session.is_some() {
+            Some("--session")
+        } else if parsed.detach {
+            Some("--detach")
+        } else {
+            None
+        };
+        if let Some(conflict) = conflict {
+            eprintln!(
+                "gev: --longer cannot be combined with {conflict} — continuous chat \
+                 is available for ordinary embedded asks only"
+            );
+            return 2;
+        }
+        if parsed.question_tokens.is_none() {
+            eprintln!("gev: --longer needs a question (see `gev --help`)");
+            return 2;
+        }
+    }
     let needs_daemon = parsed.session.is_some() || parsed.detach;
     let backend = match (needs_daemon, backend, backend_explicit) {
         (true, daemon::Backend::Embedded, true) => {
@@ -631,6 +668,13 @@ fn ai_route(
         Ok(piped) => piped,
         Err(code) => return code,
     };
+    if parsed.longer && piped.is_some() {
+        eprintln!(
+            "gev: --longer needs a terminal stdin — a piped document and the \
+             continuous chat cannot both own stdin (see `gev --help`)"
+        );
+        return 2;
+    }
     let piped = piped.as_deref();
     let piped_text = piped.filter(|text| !text.trim().is_empty());
     if parsed.file.is_some() && piped_text.is_some() {
@@ -659,6 +703,7 @@ fn ai_route(
             agent: parsed.agent,
         },
         log: parsed.log,
+        longer: parsed.longer,
         backend,
         session: parsed.session,
         detach: parsed.detach,

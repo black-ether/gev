@@ -588,6 +588,38 @@ fn restore_message(message: PersistedMessage) -> Message {
     }
 }
 
+fn acquire_session_lock(session_dir: &Path, session_id: &str) -> Result<std::fs::File, String> {
+    let lock_path = session_dir.join("session.lock");
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    let lock_file = crate::temp::private_file_mode(&mut options)
+        .open(&lock_path)
+        .map_err(|error| {
+            format!(
+                "could not open session lock for {} in {}: {error}",
+                session_id,
+                session_dir.display()
+            )
+        })?;
+    match lock_file.try_lock() {
+        Ok(()) => Ok(lock_file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "session {session_id} is already open in another session (locked in {})",
+            session_dir.display()
+        )),
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(format!("could not lock session {session_id}: {error}"))
+        }
+    }
+}
+
+/// Probe a session directory's lock without keeping it held. Used by
+/// deletion to refuse a session some live Session has open.
+pub fn probe_session_lock(session_dir: &Path, session_id: &str) -> Result<(), String> {
+    let _lock = acquire_session_lock(session_dir, session_id)?;
+    Ok(())
+}
+
 impl Session {
     /// Resume a saved session from its directory. Reads and validates
     /// `state.json`, acquires the session's OS file lock, restores the
@@ -608,34 +640,7 @@ impl Session {
         validate_state(&initial)
             .map_err(|error| format!("could not resume session from {}: {error}", dir.display()))?;
 
-        let lock_path = dir.join("session.lock");
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        let lock_file = crate::temp::private_file_mode(&mut options)
-            .open(&lock_path)
-            .map_err(|error| {
-                format!(
-                    "could not open session lock for {} in {}: {error}",
-                    initial.session_id,
-                    dir.display()
-                )
-            })?;
-        match lock_file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(format!(
-                    "session {} is already open in another session (locked in {})",
-                    initial.session_id,
-                    dir.display()
-                ));
-            }
-            Err(std::fs::TryLockError::Error(error)) => {
-                return Err(format!(
-                    "could not lock session {}: {error}",
-                    initial.session_id
-                ));
-            }
-        }
+        let lock_file = acquire_session_lock(&dir, &initial.session_id)?;
 
         let state = read_state(&state_path)
             .map_err(|error| format!("could not resume session from {}: {error}", dir.display()))?;

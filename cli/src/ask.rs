@@ -25,6 +25,7 @@ pub(super) struct AskSpec {
     pub(super) file: Option<String>,
     pub(super) selection: Selection,
     pub(super) log: bool,
+    pub(super) longer: bool,
     pub(super) backend: daemon::Backend,
     /// The PG4 session selection as given on the
     /// command line (`new` or a session id); `None`
@@ -103,6 +104,7 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
             &turn,
             prepared,
             spec.log,
+            spec.longer,
             &ai_path,
             state_path.as_deref(),
         )

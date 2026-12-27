@@ -789,6 +789,12 @@ fn resolve_width(terminal_width: Option<usize>) -> usize {
         .unwrap_or(FALLBACK_WIDTH)
 }
 
+/// Current terminal width in columns, falling back to 80 when stderr is
+/// not a terminal (or the width cannot be queried).
+pub(crate) fn terminal_width() -> usize {
+    resolve_width(query_terminal_width())
+}
+
 fn compact_tokens(tokens: u64) -> String {
     if tokens >= 1_000_000 {
         let value = tokens as f64 / 1_000_000.0;

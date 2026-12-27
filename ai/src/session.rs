@@ -969,6 +969,31 @@ impl Session {
         &self.id
     }
 
+    /// The last committed final answer text, when one exists.
+    pub fn last_answer(&self) -> Option<&str> {
+        self.last_answer.as_deref()
+    }
+
+    /// The last completed turn's summary, when one exists.
+    pub fn last_turn_summary(&self) -> Option<&TurnSummary> {
+        self.last_turn_summary.as_ref()
+    }
+
+    /// The provider recorded with the last committed turn (display data).
+    pub fn last_provider(&self) -> Option<&str> {
+        self.last_turn_provider.as_deref()
+    }
+
+    /// The model recorded with the last committed turn (display data).
+    pub fn last_model(&self) -> Option<&str> {
+        self.last_turn_model.as_deref()
+    }
+
+    /// Number of context rounds completed in the session's tracker.
+    pub fn rounds(&self) -> u64 {
+        self.segments.round_count()
+    }
+
     /// The conversation title, when one is established:
     /// the first meaningful non-empty line of the first
     /// accepted user question, independent of display

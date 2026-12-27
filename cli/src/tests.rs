@@ -24,6 +24,14 @@ fn tokens(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|s| s.to_string()).collect()
 }
 
+/// The embedded async logger admits one writer per process; bin tests that
+/// attach it in-process serialize here so parallel test threads do not make
+/// each other's logger creation fail.
+fn embedded_log_serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 /// A credential store that counts its reads and
 /// hands out one fixed secret (E1 regression seam).
 /// The counter is shared with the test through an
@@ -107,6 +115,7 @@ fn logger_creation_failure_resolves_no_credentials() {
 
 #[test]
 fn logger_creation_success_resolves_once_and_redacts() {
+    let _serial = embedded_log_serial();
     let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let store: Store = std::sync::Arc::new(CountingStore {
         reads: reads.clone(),
@@ -4574,4 +4583,182 @@ auth = \"none\"
         .err(),
         Some(1)
     );
+}
+
+// ---- Session list/resume/delete + --longer -------------------------------
+
+#[test]
+fn longer_flag_parses_and_rejects_incompatible_forms() {
+    let parsed = parse_ask_args(&tokens(&["--longer", "hello"])).unwrap();
+    assert!(parsed.longer);
+    assert_eq!(parsed.question_tokens.as_deref(), Some(&["hello".to_string()][..]));
+    let parsed = parse_ask_args(&tokens(&["-a", "--longer", "task"])).unwrap();
+    assert!(parsed.agent && parsed.longer);
+    assert!(parse_ask_args(&tokens(&["task", "--longer"])).is_err());
+
+    assert_eq!(run(&tokens(&["-c", "instruction", "--longer"])), 2);
+    assert_eq!(run(&tokens(&["--longer", "-c", "instruction"])), 2);
+    assert_eq!(run(&tokens(&["--longer", "--session", "new", "q"])), 2);
+    assert_eq!(run(&tokens(&["--longer", "--detach", "q"])), 2);
+    assert_eq!(run(&tokens(&["--longer", "--backend", "daemon", "q"])), 2);
+    assert_eq!(run(&tokens(&["--longer"])), 2);
+    assert_eq!(
+        run_with_stdin(&tokens(&["--longer", "question"]), Some("piped document")),
+        2
+    );
+
+    assert_eq!(run(&tokens(&["session"])), 2);
+    assert_eq!(run(&tokens(&["session", "bogus"])), 2);
+    assert_eq!(run(&tokens(&["session", "resume"])), 2);
+    assert_eq!(run(&tokens(&["session", "resume", "1", "follow-up"])), 2);
+    assert_eq!(run(&tokens(&["session", "delete"])), 2);
+}
+
+#[test]
+fn help_advertises_sessions_and_longer() {
+    assert!(HELP.contains("--longer"), "{HELP}");
+    assert!(HELP.contains("gev session list|resume|delete"), "{HELP}");
+}
+
+#[test]
+fn longer_loop_runs_two_turns_in_one_recorded_session_and_ignores_empty_lines() {
+    let _serial = embedded_log_serial();
+    let stub = start_flow_replies(
+        false,
+        vec![FlowReply::Text("first answer"), FlowReply::Text("second answer")],
+    );
+    let home = FlowHome::new("longer-loop");
+    let logs = home.root.join("logs");
+    std::fs::write(
+        home.ai(),
+        format!(
+            "log_dir = {:?}\n[[providers]]\nname = \"Flow Alpha\"\nbase_url = {:?}\nmodel = \"stub/alpha-1\"\nauth = \"none\"\n",
+            logs.to_string_lossy(),
+            stub.base_url
+        ),
+    )
+    .unwrap();
+    std::fs::write(home.state(), "ai_provider = \"Flow Alpha\"\n").unwrap();
+    let mut prompt = ScriptedPrompt::new();
+    let prepared = prepare_for_backend(
+        &mut prompt,
+        &home.ai(),
+        Some(&home.state()),
+        &Selection::NONE,
+    )
+    .unwrap();
+    let mut lines = VecDeque::from(vec![String::new(), "second question".to_string()]);
+    let latch = AtomicBool::new(false);
+    let read = move || {
+        lines
+            .pop_front()
+            .map(crate::chat::LineRead::Line)
+            .unwrap_or(crate::chat::LineRead::Eof)
+    };
+    let code = crate::chat::run_ask_longer_with_reader(
+        &Turn::bare("first question"),
+        prepared,
+        &home.ai(),
+        Some(&home.state()),
+        &latch,
+        read,
+    );
+    assert_eq!(code, 0);
+
+    let dirs: Vec<PathBuf> = std::fs::read_dir(&logs)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(dirs.len(), 1, "two turns occupy one session directory");
+    let dir = &dirs[0];
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(state["turns"], 2);
+    assert_eq!(
+        state["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .count(),
+        2,
+        "empty line made no turn"
+    );
+    let meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["turns"], 2);
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].contains("first question"));
+    assert!(bodies[1].contains("first question"));
+    assert!(bodies[1].contains("first answer"));
+    assert!(bodies[1].contains("second question"));
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn longer_loop_works_with_agent_shell_enabled() {
+    let _serial = embedded_log_serial();
+    let stub = start_flow_replies(
+        false,
+        vec![FlowReply::Text("first answer"), FlowReply::Text("second answer")],
+    );
+    let home = FlowHome::new("longer-shell-loop");
+    let logs = home.root.join("logs");
+    std::fs::write(
+        home.ai(),
+        format!(
+            "log_dir = {:?}\n[[providers]]\nname = \"Flow Alpha\"\nbase_url = {:?}\nmodel = \"stub/alpha-1\"\nauth = \"none\"\n",
+            logs.to_string_lossy(),
+            stub.base_url
+        ),
+    )
+    .unwrap();
+    std::fs::write(home.state(), "ai_provider = \"Flow Alpha\"\n").unwrap();
+    let mut prompt = ScriptedPrompt::new();
+    let selection = Selection {
+        agent: true,
+        ..Selection::NONE
+    };
+    let prepared = prepare_for_backend(
+        &mut prompt,
+        &home.ai(),
+        Some(&home.state()),
+        &selection,
+    )
+    .unwrap();
+    let mut lines = VecDeque::from(vec![String::new(), "second question".to_string()]);
+    let latch = AtomicBool::new(false);
+    let read = move || {
+        lines
+            .pop_front()
+            .map(crate::chat::LineRead::Line)
+            .unwrap_or(crate::chat::LineRead::Eof)
+    };
+    let code = crate::chat::run_ask_longer_with_reader(
+        &Turn::bare("first question"),
+        prepared,
+        &home.ai(),
+        Some(&home.state()),
+        &latch,
+        read,
+    );
+    assert_eq!(code, 0);
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].contains("\"tools\""), "shell advertised: {}", bodies[0]);
+    assert!(bodies[1].contains("first question"));
+    assert!(bodies[1].contains("first answer"));
+    assert!(bodies[1].contains("second question"));
+    let dirs: Vec<PathBuf> = std::fs::read_dir(&logs)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(dirs.len(), 1);
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dirs[0].join("state.json")).unwrap()).unwrap();
+    assert_eq!(state["turns"], 2);
+    assert_eq!(stub.dropped(), 0);
 }
