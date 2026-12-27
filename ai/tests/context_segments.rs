@@ -4672,3 +4672,99 @@ fn tool_result_trim_bypass_nonmatching_and_empty_lists_keep_part1_behaviour() {
         );
     }
 }
+
+#[test]
+fn with_session_retention_keeps_files_when_state_was_saved_and_cleans_unsaved() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("state-retention-with-session");
+    let logger = AiLogger::create(&tmp.0.join("logs")).unwrap();
+    let mut cfg = config(&tmp, "http://127.0.0.1:1/v1");
+    cfg.segment_retention = SegmentRetention::WithSession;
+    let mut session = Session::new();
+    session.set_config(cfg);
+    session.attach_logger(logger.clone()).unwrap();
+    session.enable_state_persistence();
+    let base = logger.session_dir().to_path_buf();
+    let files = [
+        base.join("segments").join("kept.md"),
+        base.join("trimmed-results").join("kept.txt"),
+        base.join("artifacts").join("kept.txt"),
+    ];
+    for file in &files {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, b"retained").unwrap();
+    }
+    session.save_state().unwrap();
+    assert!(base.join("state.json").is_file());
+    assert!(base.join("meta.json").is_file());
+    drop(session);
+    for file in &files {
+        assert!(file.is_file(), "saved session retains {}", file.display());
+    }
+    assert!(base.join("state.json").is_file());
+    assert!(base.join("events.jsonl").is_file());
+
+    let tmp2 = TempDir::new("state-retention-unsaved");
+    let logger2 = AiLogger::create(&tmp2.0.join("logs")).unwrap();
+    let mut cfg2 = config(&tmp2, "http://127.0.0.1:1/v1");
+    cfg2.segment_retention = SegmentRetention::WithSession;
+    let mut unsaved = Session::new();
+    unsaved.set_config(cfg2);
+    unsaved.attach_logger(logger2.clone()).unwrap();
+    let base2 = logger2.session_dir().to_path_buf();
+    let unsaved_files = [
+        base2.join("segments").join("drop.md"),
+        base2.join("trimmed-results").join("drop.txt"),
+        base2.join("artifacts").join("drop.txt"),
+    ];
+    for file in &unsaved_files {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, b"cleanup").unwrap();
+    }
+    drop(unsaved);
+    for file in &unsaved_files {
+        assert!(!file.exists(), "unsaved session cleans {}", file.display());
+    }
+    assert!(base2.join("events.jsonl").is_file());
+}
+
+#[test]
+fn session_retention_days_skips_state_dirs_and_sweeps_artifacts_otherwise() {
+    let _guard = lock_unpoisoned(&ENV_LOCK);
+    let tmp = TempDir::new("state-retention-days");
+    let root = tmp.0.join("sessions");
+    std::fs::create_dir_all(&root).unwrap();
+    let resumable = root.join("20260101-010101-resumable0000000");
+    let stale = root.join("20260101-020202-stale0000000000");
+    for (dir, names) in [
+        (&resumable, ["segments/keep.md", "trimmed-results/keep.txt", "artifacts/keep.txt"]),
+        (&stale, ["segments/gone.md", "trimmed-results/gone.txt", "artifacts/gone.txt"]),
+    ] {
+        for name in names {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"content").unwrap();
+        }
+        std::fs::write(dir.join("events.jsonl"), b"{}\n").unwrap();
+    }
+    std::fs::write(resumable.join("state.json"), b"{\"schema_version\":1}\n").unwrap();
+    let old = SystemTime::now() - Duration::from_secs(10 * 24 * 60 * 60);
+    set_directory_modified(&resumable, old);
+    set_directory_modified(&stale, old);
+
+    let mut cfg = config(&tmp, "http://127.0.0.1:1/v1");
+    cfg.log_dir = Some(root.display().to_string());
+    cfg.segment_retention = SegmentRetention::Days(7);
+    let mut session = Session::new();
+    session.set_config(cfg);
+    drop(session);
+
+    for name in ["segments/keep.md", "trimmed-results/keep.txt", "artifacts/keep.txt", "state.json"] {
+        assert!(resumable.join(name).is_file(), "resumable keeps {name}");
+    }
+    for name in ["segments/gone.md", "trimmed-results/gone.txt", "artifacts/gone.txt"] {
+        assert!(!stale.join(name).exists(), "stale without state sweeps {name}");
+    }
+    assert!(stale.join("events.jsonl").is_file());
+    assert!(stale.is_dir(), "days sweep never removes whole session directories");
+}

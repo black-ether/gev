@@ -1125,6 +1125,135 @@ fn a_default_ask_writes_no_log_files() {
 }
 
 #[test]
+fn recorded_embedded_ask_persists_state_and_meta_and_unrecorded_writes_neither() {
+    let stub = start_stub(REPLY);
+    let home = stored_home("state-persist", &stub);
+    let logs = home.root.join("logs");
+    let output = home.run_with_env(
+        &["--log", "What does alpha do?"],
+        &[("GEV_AI_LOG_DIR", &logs)],
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    let dirs = session_dirs(&logs);
+    assert_eq!(dirs.len(), 1);
+    let dir = &dirs[0];
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(state["schema_version"], 1);
+    assert_eq!(state["session_id"].as_str().unwrap().len() > 0, true);
+    assert_eq!(state["title"], "What does alpha do?");
+    assert_eq!(state["turns"], 1);
+    assert_eq!(state["rounds"], 1);
+    assert_eq!(state["last_provider"], "Cli Alpha");
+    assert_eq!(state["last_model"], "stub/alpha-1");
+    assert_eq!(state["last_answer"], REPLY);
+    assert!(state["created"].as_str().unwrap().ends_with('Z'));
+    assert!(state["last_active"].as_str().unwrap().ends_with('Z'));
+    let history = state["history"].as_array().unwrap();
+    assert!(history.iter().any(|message| {
+        message["role"] == "user" && message["content"] == "What does alpha do?"
+    }));
+    assert!(history.iter().any(|message| {
+        message["role"] == "assistant" && message["text"] == REPLY
+    }));
+    let turned = state["segment_tracker"]["next_round"].as_u64().unwrap();
+    assert_eq!(turned, 2);
+
+    let meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("meta.json")).unwrap()).unwrap();
+    let mut keys: Vec<&str> = meta.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "created",
+            "last_active",
+            "last_model",
+            "last_provider",
+            "rounds",
+            "session_id",
+            "title",
+            "turns",
+        ]
+    );
+    for field in [
+        "session_id",
+        "title",
+        "rounds",
+        "turns",
+        "created",
+        "last_active",
+        "last_provider",
+        "last_model",
+    ] {
+        assert_eq!(meta[field], state[field], "meta field {field} matches state");
+    }
+
+    // An unrecorded ask in the same home writes no session state or metadata.
+    let output = home.run_with_env(&["Another question"], &[("GEV_AI_LOG_DIR", &logs)]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert_eq!(session_dirs(&logs).len(), 1, "unrecorded ask creates no session");
+    let persisted: Vec<PathBuf> = walk_files(&home.root)
+        .into_iter()
+        .filter(|path| {
+            matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("state.json" | "meta.json")
+            )
+        })
+        .collect();
+    assert_eq!(persisted.len(), 2, "only the recorded session's files exist: {persisted:?}");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn session_state_write_failure_warns_and_the_turn_still_succeeds() {
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    let (seen, request) = mpsc::sync_channel(1);
+    let (release, gate) = mpsc::channel();
+    let stub = start_gated_stub(REPLY, move || {
+        seen.send(()).unwrap();
+        let _ = gate.recv_timeout(Duration::from_secs(15));
+    });
+    let home = stored_home("state-write-failure", &stub);
+    let logs = home.root.join("logs");
+    let child = home
+        .command(&["--log", "What does alpha do?"], &[("GEV_AI_LOG_DIR", &logs)])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    request.recv_timeout(Duration::from_secs(10)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let dir = loop {
+        if let Some(dir) = session_dirs(&logs).into_iter().next() {
+            break dir;
+        }
+        assert!(std::time::Instant::now() < deadline, "session directory created");
+        std::thread::yield_now();
+    };
+    // A directory at the target path makes the atomic rename fail on every
+    // supported platform.
+    std::fs::create_dir(dir.join("state.json")).unwrap();
+    release.send(()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert!(
+        stderr(&output).contains("gev: session state:"),
+        "write failure warns on stderr: {}",
+        stderr(&output)
+    );
+    assert!(!dir.join("meta.json").exists(), "meta is not written without state");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
 fn shell_profile_records_before_the_first_response_without_a_tool_call() {
     use std::process::Stdio;
     use std::sync::mpsc;
@@ -1163,11 +1292,19 @@ fn shell_profile_records_before_the_first_response_without_a_tool_call() {
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(stdout(&output), format!("{REPLY}\n"));
-    let rows: Vec<serde_json::Value> = std::fs::read_to_string(events).unwrap().lines()
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(&events).unwrap().lines()
         .map(|line| serde_json::from_str(line).unwrap()).collect();
     assert_eq!(rows[0]["kind"], "session_start");
     assert_eq!(rows.last().unwrap()["kind"], "session_end");
     assert!(!rows.iter().any(|row| row["kind"] == "execution_start"));
+    let session_dir = events.parent().unwrap();
+    assert!(session_dir.join("state.json").is_file());
+    assert!(session_dir.join("meta.json").is_file());
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(session_dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(state["schema_version"], 1);
+    assert_eq!(state["turns"], 1);
+    assert_eq!(state["rounds"], 1);
     assert_eq!(stub.dropped(), 0);
 }
 
@@ -1232,7 +1369,9 @@ fn concurrent_embedded_processes_publish_distinct_sessions_in_one_root() {
         assert_eq!(end["kind"], "session_end");
         assert_eq!(start["session_id"], end["session_id"]);
         assert!(identities.insert(start["session_id"].as_str().unwrap().to_owned()));
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        assert!(dir.join("state.json").is_file());
+        assert!(dir.join("meta.json").is_file());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
     }
     assert_eq!(stub.dropped(), 0);
 }
@@ -1527,6 +1666,12 @@ fn a8g_log_redaction_verified_across_ask_document_and_model_flows() {
     );
     let mut saw_redaction = false;
     for relative in &files {
+        // state.json/meta.json are resumable-session files, not research-log
+        // artifacts: the canonical history and title round-trip verbatim.
+        let name = relative.file_name().and_then(|name| name.to_str());
+        if matches!(name, Some("state.json" | "meta.json")) {
+            continue;
+        }
         let bytes = std::fs::read(logs.join(relative)).unwrap();
         assert!(
             !bytes.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()),
@@ -1537,6 +1682,12 @@ fn a8g_log_redaction_verified_across_ask_document_and_model_flows() {
             saw_redaction = true;
         }
     }
+    assert!(
+        session_dirs(&logs)
+            .iter()
+            .all(|dir| dir.join("state.json").is_file() && dir.join("meta.json").is_file()),
+        "recorded embedded sessions persisted resumable state and metadata"
+    );
     assert!(
         saw_redaction,
         "the scrub visibly acted: the embedded canary was replaced, not just absent"

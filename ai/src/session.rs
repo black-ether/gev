@@ -6,6 +6,7 @@ mod native;
 use native::PendingBatch;
 mod file_tracking;
 pub mod segments;
+pub mod state;
 pub mod tool_trims;
 pub use file_tracking::{FileChange, FileChangeClassification, FileChangeKind};
 pub use crate::usage::UsageSums;
@@ -633,6 +634,12 @@ pub struct Session {
     tool_trims: tool_trims::Tracker,
     /// Global segment-file retention in force for this session.
     segment_retention: SegmentRetention,
+    /// Whether this recorded embedded session persists state.json/meta.json
+    /// at turn end and clean exit. Off for unrecorded, editor and daemon
+    /// sessions.
+    state_persistence: bool,
+    /// Last time the session persisted state (or was created).
+    last_active: SystemTime,
     /// Configured global `log_dir` carried in the resolved config, for the
     /// shared retention setup's sessions-root resolution.
     log_dir_cfg: Option<String>,
@@ -711,6 +718,14 @@ pub struct Session {
     /// Provider of the most recent committed turn in this
     /// conversation, used to warn once when it changes.
     last_turn_provider: Option<String>,
+    /// Model name of the most recent committed turn (display only).
+    last_turn_model: Option<String>,
+    /// Last completed turn's emitted statistics.
+    last_turn_summary: Option<TurnSummary>,
+    /// Last committed final answer text.
+    last_answer: Option<String>,
+    /// Whether this turn already recorded its summary into last_turn_summary.
+    turn_summary_updated: bool,
     pending_notice: Option<String>,
     /// Outcomes produced while building an outbound projection before the
     /// host next polls (segment collapses and file-less warnings).
@@ -856,12 +871,15 @@ impl Session {
         fn assert_send<T: Send>() {}
         assert_send::<Session>();
         segments::register_live_session(&id);
+        let started_at = SystemTime::now();
         Session {
             id,
-            started_at: SystemTime::now(),
+            started_at,
             segments: segments::Tracker::new(),
             tool_trims: tool_trims::Tracker::new(),
             segment_retention: SegmentRetention::Keep,
+            state_persistence: false,
+            last_active: started_at,
             log_dir_cfg: None,
             title: None,
             turn_seq: 0,
@@ -885,6 +903,10 @@ impl Session {
             replay_blocked: false,
             sent_invalid_arguments: false,
             last_turn_provider: None,
+            last_turn_model: None,
+            last_turn_summary: None,
+            last_answer: None,
+            turn_summary_updated: false,
             pending_notice: None,
             pending_outcomes: Vec::new(),
             cap_warned: false,
@@ -1410,6 +1432,7 @@ impl Session {
             }
         }
         self.last_turn_provider = Some(cfg.provider_name.clone());
+        self.last_turn_model = Some(cfg.model.clone());
         let mut projection_outcomes = Vec::new();
         self.record_projection(&outbound, &mut projection_outcomes);
         let trim_notice = (!outbound.trim.is_empty()).then(|| outbound.trim.notice());
@@ -1433,12 +1456,25 @@ impl Session {
         self.turn_summary = TurnSummary::default();
         self.turn_summary_started = None;
         self.turn_summary_active = true;
+        self.last_turn_summary = None;
+        self.last_answer = None;
+        self.turn_summary_updated = false;
     }
 
     fn reset_turn_summary(&mut self) {
         self.turn_summary = TurnSummary::default();
         self.turn_summary_started = None;
         self.turn_summary_active = false;
+        self.turn_summary_updated = false;
+    }
+
+    fn completed_turn_summary(&self) -> TurnSummary {
+        let mut summary = self.turn_summary.clone();
+        summary.duration_ms = self
+            .turn_summary_started
+            .map(|started| started.elapsed().as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or(0);
+        summary
     }
 
     fn record_trim(&mut self, trim: &native::TrimSummary) {
@@ -2060,6 +2096,10 @@ impl Session {
         self.tool_trims.reset();
         self.replay_blocked = false;
         self.last_turn_provider = None;
+        self.last_turn_model = None;
+        self.last_turn_summary = None;
+        self.last_answer = None;
+        self.turn_summary_updated = false;
         self.pending_notice = None;
         self.pending_outcomes.clear();
         self.request_projected_bytes = None;
@@ -2132,6 +2172,9 @@ impl Session {
         self.active_turn = None;
         self.turn_config = None;
         self.shell_advertised = false;
+        if self.turn_summary_active {
+            self.last_turn_summary = Some(self.completed_turn_summary());
+        }
         if let (Some(log), Some(tid)) = (self.log.clone(), self.log_turn.take()) {
             log.turn_end(tid, "cancelled");
         }
@@ -3102,11 +3145,17 @@ impl Session {
         self.inflight_consumes.clear();
         self.cur_answer.clear();
         self.cur_reasoning.clear();
+        if !self.turn_summary_updated && self.turn_summary_active {
+            self.last_turn_summary = Some(self.completed_turn_summary());
+        }
         if let (Some(log), Some(tid)) = (&self.log, self.log_turn.take()) {
             log.turn_end(tid, if self.log_turn_error { "error" } else { "answered" });
         }
         self.log_turn_error = false;
         self.reset_turn_summary();
+        if self.state_persistence {
+            self.save_state_best_effort();
+        }
         outcomes.push(Outcome::TurnEnded);
     }
 
@@ -3144,6 +3193,7 @@ impl Session {
             return PollEnd::Finished;
         }
         let trim_text = text.clone();
+        self.last_answer = Some(text.clone());
         self.history.push(Message::assistant(Some(text), replay, Vec::new()));
         let boundary_index = self.history.len().saturating_sub(1);
         outcomes.push(Outcome::AnswerCompleted {
@@ -3155,11 +3205,9 @@ impl Session {
         }
         self.resolve_tool_result_trims(&trim_text, Some(boundary_index), outcomes);
         if self.turn_summary_active {
-            let mut summary = self.turn_summary.clone();
-            summary.duration_ms = self
-                .turn_summary_started
-                .map(|started| started.elapsed().as_millis().min(u64::MAX as u128) as u64)
-                .unwrap_or(0);
+            let summary = self.completed_turn_summary();
+            self.last_turn_summary = Some(summary.clone());
+            self.turn_summary_updated = true;
             outcomes.push(Outcome::TurnSummary(summary));
         }
         PollEnd::Finished
@@ -3211,10 +3259,16 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if self.state_persistence && self.active_turn.is_none() && self.rx.is_none() {
+            self.save_state_best_effort();
+        }
         if self.segment_retention == SegmentRetention::WithSession {
             if let Ok(base) = self.session_base_dir() {
-                segments::remove_segment_files_in(&base.join("segments"));
-                segments::remove_segment_files_in(&base.join("trimmed-results"));
+                if !base.join("state.json").is_file() {
+                    segments::remove_segment_files_in(&base.join("segments"));
+                    segments::remove_segment_files_in(&base.join("trimmed-results"));
+                    segments::remove_segment_files_in(&base.join("artifacts"));
+                }
             }
         }
         self.signal_and_disconnect();

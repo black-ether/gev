@@ -101,6 +101,8 @@ impl Recording {
                 if session.attach_logger(log.clone()).is_err() {
                     self.warn(sink, "the research logger could not be attached");
                     close.begin_close();
+                } else {
+                    session.enable_state_persistence();
                 }
                 self.close = Some(close);
             }

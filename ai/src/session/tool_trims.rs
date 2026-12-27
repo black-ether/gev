@@ -106,6 +106,48 @@ impl Tracker {
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
+
+    pub(crate) fn persisted_snapshot(&self) -> super::state::PersistedTrimTracker {
+        use super::state::{PersistedSpan, PersistedTrimState, PersistedTrimTracker};
+        let states = self
+            .states
+            .iter()
+            .map(|(call_id, state)| {
+                let persisted = match state {
+                    State::Pending => PersistedTrimState::Pending,
+                    State::Trimmed {
+                        summary,
+                        keep,
+                        saved,
+                    } => PersistedTrimState::Trimmed {
+                        summary: summary.clone(),
+                        keep: keep.clone(),
+                        saved: saved.clone(),
+                    },
+                    State::KeptAll => PersistedTrimState::KeptAll,
+                    State::Declined => PersistedTrimState::Declined,
+                };
+                (call_id.clone(), persisted)
+            })
+            .collect();
+        let consumed = self
+            .consumed
+            .iter()
+            .map(|(index, spans)| {
+                (
+                    *index,
+                    spans
+                        .iter()
+                        .map(|span| PersistedSpan {
+                            start: span.start,
+                            end: span.end,
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        PersistedTrimTracker { states, consumed }
+    }
 }
 
 /// Extract the producing command string from a native shell call's

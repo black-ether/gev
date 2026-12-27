@@ -449,6 +449,56 @@ impl Tracker {
             .map(|segment| segment.history_end.min(history_len))
             .unwrap_or(0)
     }
+
+    pub(crate) fn persisted_snapshot(&self) -> super::state::PersistedSegmentTracker {
+        use super::state::{
+            PersistedArmPhase, PersistedClosedSegment, PersistedSegmentTracker,
+            PersistedUsageAnchor,
+        };
+        let mut strip_boundaries: Vec<usize> = self.strip_boundaries.iter().copied().collect();
+        strip_boundaries.sort_unstable();
+        let mut collapsed: Vec<u64> = self.collapsed.iter().copied().collect();
+        collapsed.sort_unstable();
+        let mut warned_fileless: Vec<u64> = self.warned_fileless.iter().copied().collect();
+        warned_fileless.sort_unstable();
+        PersistedSegmentTracker {
+            next_round: self.next_round,
+            segment_start_round: self.segment_start_round,
+            segments_closed: self.segments_closed,
+            activation_pending: self.activation_pending,
+            arm: self.arm.map(|phase| match phase {
+                ArmPhase::First => PersistedArmPhase::First,
+                ArmPhase::Reask => PersistedArmPhase::Reask,
+            }),
+            history_start: self.history_start,
+            commands: self.commands.clone(),
+            file_batches: self.file_batches.clone(),
+            strip_boundaries,
+            closed: self
+                .closed
+                .iter()
+                .map(|segment| PersistedClosedSegment {
+                    segment_number: segment.segment_number,
+                    first_round: segment.first_round,
+                    last_round: segment.last_round,
+                    text: segment.text.clone(),
+                    file: segment.file.clone(),
+                    error: segment.error.clone(),
+                    bytes: segment.bytes,
+                    boundary_index: segment.boundary_index,
+                    history_start: segment.history_start,
+                    history_end: segment.history_end,
+                    index_entry: segment.index_entry.clone(),
+                })
+                .collect(),
+            usage_anchor: self.usage_anchor.map(|anchor| PersistedUsageAnchor {
+                prompt_tokens: anchor.prompt_tokens,
+                request_bytes: anchor.request_bytes,
+            }),
+            collapsed,
+            warned_fileless,
+        }
+    }
 }
 
 /// Session directory names currently live in this process. A sweep never
@@ -520,10 +570,11 @@ pub(crate) fn remove_segment_files_in(dir: &Path) -> usize {
     removed
 }
 
-/// Remove segment and trimmed-result files from session directories under
-/// `root` whose own last-modified time is older than `days` relative to
-/// `now`, exempting live sessions in this process. Only those files are
-/// deleted; logs and payloads survive.
+/// Remove segment, trimmed-result and artifact files from session directories
+/// under `root` whose own last-modified time is older than `days` relative to
+/// `now`, exempting live sessions in this process and resumable sessions that
+/// contain `state.json`. Only those files are deleted; logs and payloads
+/// survive.
 pub fn sweep_old_segment_files(root: &Path, days: u64, now: SystemTime) -> usize {
     let limit = days
         .checked_mul(24 * 60 * 60)
@@ -554,9 +605,13 @@ pub fn sweep_old_segment_files(root: &Path, days: u64, now: SystemTime) -> usize
         let Ok(inactive) = now.duration_since(modified) else {
             continue;
         };
+        if path.join("state.json").is_file() {
+            continue;
+        }
         if inactive > limit {
             removed = removed.saturating_add(remove_segment_files_in(&path.join("segments")));
             removed = removed.saturating_add(remove_segment_files_in(&path.join("trimmed-results")));
+            removed = removed.saturating_add(remove_segment_files_in(&path.join("artifacts")));
         }
     }
     removed
