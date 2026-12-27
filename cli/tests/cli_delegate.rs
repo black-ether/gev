@@ -120,6 +120,32 @@ fn exe_name(stem: &str) -> String {
     format!("{stem}{}", std::env::consts::EXE_SUFFIX)
 }
 
+/// Spawn a copied `gev` binary, retrying only transient Linux ETXTBSY.
+fn spawn_gev(command: &mut Command) -> std::io::Result<std::process::Child> {
+    let mut retries = 0;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && retries < 10 =>
+            {
+                retries += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn output_gev(command: &mut Command) -> std::io::Result<Output> {
+    use std::process::Stdio;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    spawn_gev(command)?.wait_with_output()
+}
+
 /// The fake companion binary, compiled under the owned
 /// fixture root and kept only while a layout needs to copy it.
 struct MasterFixture {
@@ -274,7 +300,7 @@ impl Layout {
         for (name, value) in extra_env {
             cmd.env(name, value);
         }
-        cmd.output().expect("the gev copy runs")
+        output_gev(&mut cmd).expect("the gev copy runs")
     }
 
     /// `run`, with piped stdin (the A8f shapes):
@@ -314,7 +340,7 @@ impl Layout {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().expect("the gev copy spawns");
+        let mut child = spawn_gev(&mut cmd).expect("the gev copy spawns");
         child
             .stdin
             .as_mut()
@@ -506,10 +532,10 @@ mod extension_tests {
         std::fs::write(source.join(".inherit-environment"), "inherit\n").unwrap();
         std::fs::write(source.join("undeclared.txt"), "do not copy").unwrap();
         let record = layout.record_path("must-not-run-during-install.txt");
-        let result = install(&layout, relative, false)
-            .env("FAKE_EDITOR_RECORD", &record)
-            .output()
-            .unwrap();
+        let result = output_gev(
+            install(&layout, relative, false).env("FAKE_EDITOR_RECORD", &record),
+        )
+        .unwrap();
         assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
         assert!(result.stdout.is_empty());
         assert!(!record.exists());
@@ -525,7 +551,7 @@ mod extension_tests {
         );
 
         std::fs::write(source.join("data/defaults.txt"), "changed").unwrap();
-        let result = install(&layout, relative, true).output().unwrap();
+        let result = output_gev(&mut install(&layout, relative, true)).unwrap();
         assert_eq!(result.status.code(), Some(1));
         assert!(stderr(&result).contains("already installed"));
         assert!(!installed.join(".inherit-environment").exists());
@@ -533,10 +559,10 @@ mod extension_tests {
             std::fs::read(installed.join("package/data/defaults.txt")).unwrap(),
             b"fixture-data"
         );
-        let restricted = extension_command(&layout)
-            .args(["ext", "run", "example", "read"])
-            .output()
-            .unwrap();
+        let restricted = output_gev(
+            extension_command(&layout).args(["ext", "run", "example", "read"]),
+        )
+        .unwrap();
         assert_eq!(
             restricted.status.code(),
             Some(if cfg!(windows) { 513 } else { 37 }),
@@ -550,7 +576,7 @@ mod extension_tests {
             extension_manifest("approved"),
         )
         .unwrap();
-        let result = install(&layout, relative, true).output().unwrap();
+        let result = output_gev(&mut install(&layout, relative, true)).unwrap();
         assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
         let approved = layout.root.join(".config/gev/extensions/approved");
         assert_eq!(
@@ -558,10 +584,10 @@ mod extension_tests {
             b"inherit\n"
         );
         assert!(!approved.join("package/.inherit-environment").exists());
-        let inherited = extension_command(&layout)
-            .args(["ext", "run", "approved", "read"])
-            .output()
-            .unwrap();
+        let inherited = output_gev(
+            extension_command(&layout).args(["ext", "run", "approved", "read"]),
+        )
+        .unwrap();
         assert_eq!(
             inherited.status.code(),
             Some(if cfg!(windows) { 513 } else { 37 }),
@@ -597,7 +623,7 @@ mod extension_tests {
             ),
         ] {
             std::fs::write(&path, bad).unwrap();
-            let result = install(&layout, &source, false).output().unwrap();
+            let result = output_gev(&mut install(&layout, &source, false)).unwrap();
             assert_eq!(result.status.code(), Some(1));
             assert!(stderr(&result).contains(diagnostic), "{}", stderr(&result));
             assert!(!layout.root.join(".config/gev/extensions").exists());
@@ -605,7 +631,7 @@ mod extension_tests {
         std::fs::write(&path, &manifest).unwrap();
         let resource = source.join("data/defaults.txt");
         std::fs::remove_file(&resource).unwrap();
-        let result = install(&layout, &source, false).output().unwrap();
+        let result = output_gev(&mut install(&layout, &source, false)).unwrap();
         assert_eq!(result.status.code(), Some(1));
         assert!(stderr(&result).contains("data/defaults.txt"));
         assert_registry_entries(&layout, &[".registry.lock"]);
@@ -613,7 +639,7 @@ mod extension_tests {
         let outside = layout.root.join("outside.txt");
         std::fs::write(&outside, "outside package").unwrap();
         std::fs::hard_link(&outside, &resource).unwrap();
-        let result = install(&layout, &source, false).output().unwrap();
+        let result = output_gev(&mut install(&layout, &source, false)).unwrap();
         assert_eq!(result.status.code(), Some(1));
         assert!(stderr(&result).contains("hard-linked file"));
         assert_registry_entries(&layout, &[".registry.lock"]);
@@ -624,14 +650,14 @@ mod extension_tests {
         let multi_target =
             manifest.replace("[commands]", "foreign-target = 'bin/foreign'\n\n[commands]");
         std::fs::write(&path, multi_target).unwrap();
-        let result = install(&layout, &source, false).output().unwrap();
+        let result = output_gev(&mut install(&layout, &source, false)).unwrap();
         assert_eq!(result.status.code(), Some(1));
         assert!(stderr(&result).contains("bin/foreign"));
         assert_registry_entries(&layout, &[".registry.lock"]);
         std::fs::write(&path, manifest).unwrap();
         let executable = source.join("bin").join(exe_name("fixture"));
         std::fs::write(&executable, "not a native executable").unwrap();
-        let result = install(&layout, &source, false).output().unwrap();
+        let result = output_gev(&mut install(&layout, &source, false)).unwrap();
         assert_eq!(result.status.code(), Some(1));
         assert!(stderr(&result).contains("executable is invalid"));
         assert_registry_entries(&layout, &[".registry.lock"]);
@@ -644,11 +670,12 @@ mod extension_tests {
         let source = layout.root.join("source");
         write_extension_package(&source, "example");
         let start = |inherit| {
-            install(&layout, &source, inherit)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap()
+            spawn_gev(
+                install(&layout, &source, inherit)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped()),
+            )
+            .unwrap()
         };
         let restricted = start(false);
         let approved = start(true);
@@ -692,7 +719,7 @@ mod extension_tests {
             .open(&sidecar)
             .unwrap();
         lock.lock().unwrap();
-        let blocked = install(&layout, &source, false).output().unwrap();
+        let blocked = output_gev(&mut install(&layout, &source, false)).unwrap();
         assert_eq!(blocked.status.code(), Some(1));
         assert!(
             stderr(&blocked).contains("another gev process"),
@@ -701,7 +728,7 @@ mod extension_tests {
         );
         assert_registry_entries(&layout, &[".registry.lock"]);
         drop(lock);
-        let result = install(&layout, &source, false).output().unwrap();
+        let result = output_gev(&mut install(&layout, &source, false)).unwrap();
         assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
         assert_registry_entries(&layout, &[".registry.lock", "example"]);
     }
@@ -717,7 +744,7 @@ mod extension_tests {
         let outside = layout.root.join("outside");
         std::fs::rename(&data, &outside).unwrap();
         symlink(&outside, &data).unwrap();
-        let result = install(&layout, &source, false).output().unwrap();
+        let result = output_gev(&mut install(&layout, &source, false)).unwrap();
         assert_eq!(result.status.code(), Some(1));
         assert!(stderr(&result).contains("data/defaults.txt"));
         assert_registry_entries(&layout, &[".registry.lock"]);
@@ -729,12 +756,12 @@ mod extension_tests {
         let outside_lock = layout.root.join("outside.lock");
         std::fs::write(&outside_lock, "unchanged").unwrap();
         symlink(&outside_lock, registry.join(".registry.lock")).unwrap();
-        let result = install(&layout, &source, false).output().unwrap();
+        let result = output_gev(&mut install(&layout, &source, false)).unwrap();
         assert_eq!(result.status.code(), Some(1));
         assert!(stderr(&result).contains("extension registry lock"));
         assert_eq!(std::fs::read(&outside_lock).unwrap(), b"unchanged");
         std::fs::remove_file(registry.join(".registry.lock")).unwrap();
-        let result = install(&layout, &source, false).output().unwrap();
+        let result = output_gev(&mut install(&layout, &source, false)).unwrap();
         assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
         assert_eq!(
             std::fs::metadata(registry.join("example"))
@@ -755,7 +782,7 @@ mod extension_tests {
     }
 
     fn list(layout: &Layout) -> Output {
-        extension_command(layout).args(["ext", "list"]).output().unwrap()
+        output_gev(extension_command(layout).args(["ext", "list"])).unwrap()
     }
 
     #[test]
@@ -872,7 +899,7 @@ mod extension_tests {
     fn extension_help_lists_the_full_lifecycle_and_malformed_forms_fail() {
         let layout = Layout::new("extension-help");
         for args in [&["ext", "--help"][..], &["ext", "-h"][..]] {
-            let result = extension_command(&layout).args(args).output().unwrap();
+            let result = output_gev(extension_command(&layout).args(args)).unwrap();
             assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
             let out = stdout(&result);
             for form in [
@@ -890,7 +917,7 @@ mod extension_tests {
             &["ext", "list", "extra"][..],
             &["ext", "bogus"][..],
         ] {
-            let result = extension_command(&layout).args(args).output().unwrap();
+            let result = output_gev(extension_command(&layout).args(args)).unwrap();
             assert_eq!(result.status.code(), Some(2), "{args:?}");
             assert!(result.stdout.is_empty(), "{}", stdout(&result));
             assert!(
@@ -934,9 +961,12 @@ mod extension_tests {
         std::os::unix::fs::symlink(&source, package.join("points-outside")).unwrap();
 
         for id in ["nul", "../outside", "EXAMPLE"] {
-            assert_eq!(remove(&layout, id).output().unwrap().status.code(), Some(2));
+            assert_eq!(
+                output_gev(&mut remove(&layout, id)).unwrap().status.code(),
+                Some(2)
+            );
         }
-        let result = remove(&layout, "example").output().unwrap();
+        let result = output_gev(&mut remove(&layout, "example")).unwrap();
         assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
         assert_registry_entries(&layout, &[".registry.lock", "other"]);
         assert_eq!(
@@ -956,10 +986,10 @@ mod extension_tests {
             "fixture-data"
         );
 
-        let stale = extension_command(&layout).arg("kept").output().unwrap();
+        let stale = output_gev(extension_command(&layout).arg("kept")).unwrap();
         assert_eq!(stale.status.code(), Some(1));
         assert!(stderr(&stale).contains("extension 'example' is not installed"));
-        let missing = remove(&layout, "example").output().unwrap();
+        let missing = output_gev(&mut remove(&layout, "example")).unwrap();
         assert_eq!(missing.status.code(), Some(1));
         assert!(stderr(&missing).contains("could not be unregistered"));
     }
@@ -973,10 +1003,10 @@ mod extension_tests {
         let guard = std::fs::File::create(sidecar).unwrap();
         guard.lock().unwrap();
 
-        let run = extension_command(&layout)
-            .args(["ext", "run", "example", "probe"])
-            .output()
-            .unwrap();
+        let run = output_gev(
+            extension_command(&layout).args(["ext", "run", "example", "probe"]),
+        )
+        .unwrap();
         assert_eq!(run.status.code(), Some(1));
         assert!(
             stderr(&run).contains("extension registry lock"),
@@ -984,7 +1014,7 @@ mod extension_tests {
             stderr(&run)
         );
         assert!(stderr(&run).contains("another gev process"));
-        let blocked_remove = remove(&layout, "example").output().unwrap();
+        let blocked_remove = output_gev(&mut remove(&layout, "example")).unwrap();
         assert_eq!(blocked_remove.status.code(), Some(1));
         assert!(stderr(&blocked_remove).contains("extension registry lock"));
         assert_registry_entries(&layout, &[".registry.lock", "example"]);
@@ -996,10 +1026,7 @@ mod extension_tests {
         let layout = Layout::new("extension-remove-race");
         stage_extension(&layout, "example");
         let start = || {
-            remove(&layout, "example")
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap()
+            spawn_gev(remove(&layout, "example").stderr(Stdio::piped())).unwrap()
         };
         let first = start();
         let second = start();
@@ -1039,13 +1066,14 @@ mod extension_tests {
                 .open(installation)
                 .unwrap()
         };
-        let mut launch = extension_command(&layout)
-            .args(["ext", "run", "example", "hold"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut launch = spawn_gev(
+            extension_command(&layout)
+                .args(["ext", "run", "example", "hold"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap();
         let stdout = launch.stdout.take().unwrap();
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -1072,7 +1100,7 @@ mod extension_tests {
             .unwrap();
         let probe_result = probe.try_lock();
         drop(probe);
-        let during_child = remove(&layout, "example").output().unwrap();
+        let during_child = output_gev(&mut remove(&layout, "example")).unwrap();
         let remained_registered = installation.is_dir();
         launch.stdin.take().unwrap().write_all(b"x").unwrap();
         let child_result = launch.wait_with_output().unwrap();
@@ -1106,20 +1134,21 @@ mod extension_tests {
             );
             assert!(remained_registered);
             drop(deny_delete);
-            let retry = remove(&layout, "example").output().unwrap();
+            let retry = output_gev(&mut remove(&layout, "example")).unwrap();
             assert_eq!(retry.status.code(), Some(0), "{}", stderr(&retry));
         }
         assert_registry_entries(&layout, &[".registry.lock"]);
     }
 
-    fn output_with_open_input(mut command: Command) -> Output {
+    fn output_with_open_input(command: &mut Command) -> Output {
         use std::process::Stdio;
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = spawn_gev(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap();
         let input = child.stdin.take().unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while child.try_wait().unwrap().is_none() {
@@ -1155,14 +1184,15 @@ mod extension_tests {
         assert_eq!(control.status.code(), Some(77), "{}", stdout(&control));
         assert!(stdout(&control).contains("event_leaked=true"));
 
-        let result = extension_command(&layout)
-            .env("PATH", &layout.path_dir)
-            .env("PATHEXT", ".EXE")
-            .env_remove("GEV_EXTENSION_DATA_DIR")
-            .env("gev_extension_data_dir", "caller-cannot-replace-managed-path")
-            .args(["ext", "run", "example", "probe", &handle])
-            .output()
-            .unwrap();
+        let result = output_gev(
+            extension_command(&layout)
+                .env("PATH", &layout.path_dir)
+                .env("PATHEXT", ".EXE")
+                .env_remove("GEV_EXTENSION_DATA_DIR")
+                .env("gev_extension_data_dir", "caller-cannot-replace-managed-path")
+                .args(["ext", "run", "example", "probe", &handle]),
+        )
+        .unwrap();
         assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
         assert!(
             stdout(&result).contains("event_leaked=false"),
@@ -1175,13 +1205,14 @@ mod extension_tests {
             "inherit\n",
         )
         .unwrap();
-        let inherited = extension_command(&layout)
-            .env("PATH", &layout.path_dir)
-            .env_remove("GEV_EXTENSION_DATA_DIR")
-            .env("gev_extension_data_dir", "caller-cannot-replace-managed-path")
-            .args(["ext", "run", "example", "read", "a b"])
-            .output()
-            .unwrap();
+        let inherited = output_gev(
+            extension_command(&layout)
+                .env("PATH", &layout.path_dir)
+                .env_remove("GEV_EXTENSION_DATA_DIR")
+                .env("gev_extension_data_dir", "caller-cannot-replace-managed-path")
+                .args(["ext", "run", "example", "read", "a b"]),
+        )
+        .unwrap();
         assert_eq!(
             inherited.status.code(),
             Some(513),
@@ -1220,14 +1251,15 @@ mod extension_tests {
                 OsString::from_wide(&[0xd800, b'x' as u16])
             }
         };
-        let mut child = extension_command(&layout)
-            .args(["ext", "run", "example", "read", "a b", "--", ""])
-            .arg(&unusual)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = spawn_gev(
+            extension_command(&layout)
+                .args(["ext", "run", "example", "read", "a b", "--", ""])
+                .arg(&unusual)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap();
         child
             .stdin
             .take()
@@ -1319,7 +1351,7 @@ mod extension_tests {
         ] {
             let mut command = extension_command(&layout);
             command.args(args);
-            let result = output_with_open_input(command);
+            let result = output_with_open_input(&mut command);
             assert_eq!(
                 result.status.code(),
                 Some(code),
@@ -1374,10 +1406,10 @@ mod extension_tests {
             ),
         ] {
             std::fs::write(package.join("extension.toml"), content).unwrap();
-            let result = extension_command(&layout)
-                .args(["ext", "run", "example", "probe"])
-                .output()
-                .unwrap();
+            let result = output_gev(
+                extension_command(&layout).args(["ext", "run", "example", "probe"]),
+            )
+            .unwrap();
             assert_eq!(result.status.code(), Some(1));
             assert!(stderr(&result).contains(expected), "{}", stderr(&result));
         }
@@ -1386,10 +1418,10 @@ mod extension_tests {
             package.parent().unwrap().join(".inherit-environment"),
             "inherit\n",
         ).unwrap();
-        let result = extension_command(&layout)
-            .args(["ext", "run", "example", "read"])
-            .output()
-            .unwrap();
+        let result = output_gev(
+            extension_command(&layout).args(["ext", "run", "example", "read"]),
+        )
+        .unwrap();
         assert_eq!(
             result.status.code(),
             Some(if cfg!(windows) { 513 } else { 37 })
@@ -1404,10 +1436,7 @@ mod extension_tests {
         let layout = Layout::new("extension-unix");
         let package = stage_extension(&layout, "example");
         let run = |name| {
-            extension_command(&layout)
-                .args(["ext", "run", "example", name])
-                .output()
-                .unwrap()
+            output_gev(extension_command(&layout).args(["ext", "run", "example", name])).unwrap()
         };
         assert_eq!(run("stop").status.code(), Some(143));
         let resource = package.join("data/defaults.txt");
@@ -1454,7 +1483,7 @@ mod extension_tests {
             assert!(result.status.success(), "{}", stderr(&result));
         };
         let reject = || {
-            let result = install(&layout, &source, false).output().unwrap();
+            let result = output_gev(&mut install(&layout, &source, false)).unwrap();
             assert_eq!(result.status.code(), Some(1), "{}", stderr(&result));
             assert!(stderr(&result).contains("expected a native executable"));
             assert_registry_entries(&layout, &[".registry.lock"]);
@@ -1490,7 +1519,7 @@ mod extension_tests {
             .status()
             .unwrap()
             .success());
-        let installed = install(&layout, &source, false).output().unwrap();
+        let installed = output_gev(&mut install(&layout, &source, false)).unwrap();
         assert_eq!(installed.status.code(), Some(0), "{}", stderr(&installed));
         let resource = layout
             .root
@@ -1502,10 +1531,10 @@ mod extension_tests {
             .unwrap();
         assert!(copied.status.success(), "{}", stderr(&copied));
         assert_eq!(String::from_utf8_lossy(&copied.stdout).trim(), value);
-        let output = extension_command(&layout)
-            .args(["ext", "run", "example", "probe"])
-            .output()
-            .unwrap();
+        let output = output_gev(
+            extension_command(&layout).args(["ext", "run", "example", "probe"]),
+        )
+        .unwrap();
         assert_eq!(output.status.code(), Some(41), "{}", stderr(&output));
     }
 
@@ -1516,17 +1545,14 @@ mod extension_tests {
         let config = layout.root.join(".config/gev");
         let foreign = config.join("extensions/Example/package");
         write_extension_package(&foreign, "example");
-        let list = extension_command(&layout)
-            .args(["ext", "list"])
-            .output()
-            .unwrap();
+        let list = output_gev(extension_command(&layout).args(["ext", "list"])).unwrap();
         assert_eq!(list.status.code(), Some(0), "{}", stderr(&list));
         assert!(list.stdout.is_empty());
         for args in [
             &["ext", "run", "example", "probe"][..],
             &["ext", "remove", "example"][..],
         ] {
-            let result = extension_command(&layout).args(args).output().unwrap();
+            let result = output_gev(extension_command(&layout).args(args)).unwrap();
             assert_eq!(result.status.code(), Some(1));
             assert!(stderr(&result).contains("extension 'example' is not installed"));
         }
@@ -1538,10 +1564,7 @@ mod extension_tests {
         let definition = "id = 'other'\ncommand = 'probe'\n";
         std::fs::write(aliases.join("Shortcut.toml"), definition).unwrap();
         let shortcut = || {
-            extension_command(&layout)
-                .args(["shortcut", "--unexpected-option"])
-                .output()
-                .unwrap()
+            output_gev(extension_command(&layout).args(["shortcut", "--unexpected-option"])).unwrap()
         };
         let ignored = shortcut();
         assert_eq!(ignored.status.code(), Some(2), "{}", stderr(&ignored));
