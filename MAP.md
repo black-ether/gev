@@ -17,7 +17,6 @@ gev-editor ──links──▶ rrg        (outline engine: lib + binary)
     └──links──▶ gev-ai ◀──links── gev
                   (shared AI engine, library only)
 
-gev ──subprocess──▶ rrg binary   (snapshot outline for --file)
 gev ──registry dispatch──▶ gev-editor (and other extensions)
 gev ──IPC──▶ gev daemon          (a mode of the gev binary itself)
 ```
@@ -109,12 +108,12 @@ src/detect.rs    language detection (+ rules.rs, lines.rs)
   the repo; the CLI depends only on gev-ai; the editor alone
   links rrg + gev-ai. CI checks the resolved dependency closure
   of gev-cli and gev-ai against the boundary in [ENGINEERING.md](docs/ENGINEERING.md#gev-the-cli-stays-lightweight).
-- **gev ↔ rrg is a subprocess contract, never a link.** For
-  `--file`, the CLI snapshots the file, runs the rrg binary, and
-  trusts the outline only after verifying its hash and line
-  count against the snapshot; any failure degrades the turn to
-  plain text. The hash/normalization rules are mirrored in
-  `cli/src/main.rs` because the CLI cannot link rrg.
+- **gev has no rrg contract; `--file` is plain text.** The CLI
+  reads a `--file` document once into an invocation-owned snapshot
+  and serves it as a plain-text document (the view is the header
+  plus every line numbered; Full sends an empty outline plus the
+  source). It never invokes `rrg` and has no structural outline
+  path; only the editor links rrg for outlines.
 - **The daemon is the executing runtime and sole configuration
   authority.** `gev --backend daemon` sends selection names, the
   question and the document snapshot; the daemon resolves the

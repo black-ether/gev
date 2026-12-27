@@ -13,9 +13,9 @@ Cargo packages:
   labelled by the exact source lines it spans.
 
 `gev` works on its own. Register `gev-editor` to open and edit
-documents from `gev`. Install `rrg` separately to add structural
-outline context over source files. Building all three places their
-binaries side by side in `target/release/`.
+documents from `gev`. Install `rrg` separately for the standalone
+outline CLI; the editor links its outline library. Building all
+three places their binaries side by side in `target/release/`.
 
 ## gev — ask, generate, manage
 
@@ -49,10 +49,9 @@ invocation cannot attach the executor, gev reports why and continues
 the ask without execution. Ctrl+C cancels an active turn.
 
 **Document context.** Pipe text in, or point at a file, and the
-question is asked about that document. When an `rrg` binary is
-available, gev reads the file once into a snapshot and uses rrg's
-outline of those exact bytes to build the context; without rrg, the
-document is sent as plain text.
+question is asked about that document. A `--file` document is read
+once into a snapshot and sent as plain text, with the file extension
+(or `text`) as the language; the CLI never invokes `rrg`.
 
 ```sh
 git log --oneline -20 | gev "summarise these commits"

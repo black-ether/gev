@@ -815,17 +815,16 @@ fn sweep_executions(registry: &ExecRegistry, ttl: Duration) {
 
 /// The document acquisition outputs the executing runtime needs to
 /// assemble the first message under its own resolved context policy:
-/// the document's identity fields and the two rendered texts the
-/// client derived from its snapshot (folded view and outline). The
-/// policy choice itself — which builder, which combination — happens
-/// in the daemon; no pre-assembled message crosses IPC.
+/// the document's identity fields and the rendered view the client
+/// derived from its snapshot. The policy choice itself — which builder,
+/// which combination — happens in the daemon; no pre-assembled message
+/// crosses IPC.
 #[derive(Serialize, Deserialize)]
 struct Assembly {
     name: String,
     lang: String,
     header: String,
     view_text: String,
-    outline_text: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1987,7 +1986,6 @@ fn request_from_turn(
             lang: doc.lang.clone(),
             header: doc.header.clone(),
             view_text: doc.view_text(),
-            outline_text: crate::render_outline_text(&doc.tree),
         }),
         logging,
         session,
@@ -2386,7 +2384,7 @@ fn assemble_first_message(request: &Request, cfg: &AiConfig) -> String {
         ContextPolicy::Full => gev_ai::context::context_message(
             &assembly.name,
             &assembly.lang,
-            &assembly.outline_text,
+            "",
             &whole_target(assembly, &request.document.lines),
             &request.question,
         ),
