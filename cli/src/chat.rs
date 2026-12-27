@@ -185,10 +185,10 @@ pub(crate) fn run_plain_loop(
             match output.finish() {
                 Ok(answer) => {
                     let _ = write_answer(&answer);
-                    crate::sfx::Sfx::new(cfg.sfx).finish(true, false);
+                    crate::sfx::Sfx::new(cfg.sfx).finish(true, false, false);
                 }
                 Err(_) => {
-                    crate::sfx::Sfx::new(cfg.sfx).finish(false, false);
+                    crate::sfx::Sfx::new(cfg.sfx).finish(false, false, false);
                 }
             }
         }

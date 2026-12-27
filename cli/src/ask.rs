@@ -278,7 +278,7 @@ pub(super) fn run_turn(
         output.finish()
     };
     if kind != gev_ai::context::HostPromptKind::CliCommand {
-        sfx.borrow_mut().finish(result.is_ok(), false);
+        sfx.borrow_mut().finish(result.is_ok(), false, true);
     }
     result
 }

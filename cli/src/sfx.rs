@@ -5,22 +5,47 @@
 //! No audio dependency: playback is platform-native (Windows
 //! `PlaySoundW` via direct FFI, `afplay` on macOS, `paplay`/`aplay`
 //! on Linux) and every failure is silent. SFX never blocks or
-//! fails a turn.
+//! fails a turn, except the deliberate end-of-turn wait in
+//! one-shot mode so the tada is not cut off by process exit.
+//!
+//! Playback is single-channel (a `PlaySoundW` property): sounds
+//! never overlap; starting one replaces whatever is playing.
 
 use gev_ai::session::Outcome;
 use std::io::IsTerminal as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-/// Jojo's typing loop: 16 kHz mono 16-bit WAV, 3.0 s.
-const TYPING_WAV: &[u8] = include_bytes!("../assets/sfx/typing-real-loop.wav");
+/// Jojo's typing clips: 16 kHz mono 16-bit WAV. One is picked at
+/// random each time typing starts; it loops while commands run and
+/// always plays through at least once, even for a fast command.
+const TYPING_CLIPS: &[(&[u8], Duration)] = &[
+    (
+        include_bytes!("../assets/sfx/typing-real-loop.wav"),
+        Duration::from_millis(3000),
+    ),
+    (
+        include_bytes!("../assets/sfx/typing-real-editing.wav"),
+        Duration::from_millis(2200),
+    ),
+    (
+        include_bytes!("../assets/sfx/typing-real-burst.wav"),
+        Duration::from_millis(1700),
+    ),
+];
 
 const SAMPLE_RATE: u32 = 16_000;
+const TADA_LEN: Duration = Duration::from_millis(850);
+const ERROR_LEN: Duration = Duration::from_millis(380);
 
 /// One turn's sound state. Construct with the resolved setting;
 /// disabled or non-terminal means every method is a no-op.
 pub(crate) struct Sfx {
     enabled: bool,
     running: usize,
-    typing_on: bool,
+    typing_since: Option<(Instant, Duration)>,
+    generation: Arc<AtomicU64>,
     player: Player,
 }
 
@@ -29,7 +54,8 @@ impl Sfx {
         Sfx {
             enabled: setting_on && std::io::stderr().is_terminal(),
             running: 0,
-            typing_on: false,
+            typing_since: None,
+            generation: Arc::new(AtomicU64::new(0)),
             player: Player::default(),
         }
     }
@@ -40,7 +66,8 @@ impl Sfx {
         Sfx {
             enabled,
             running: 0,
-            typing_on: false,
+            typing_since: None,
+            generation: Arc::new(AtomicU64::new(0)),
             player: Player::default(),
         }
     }
@@ -52,48 +79,113 @@ impl Sfx {
         match outcome {
             Outcome::ExecutionStarted { .. } => {
                 self.running += 1;
-                if !self.typing_on {
-                    self.typing_on = true;
-                    self.player.play_loop(TYPING_WAV);
+                if self.typing_since.is_none() {
+                    let (clip, len) = pick_clip();
+                    self.typing_since = Some((Instant::now(), len));
+                    self.generation.fetch_add(1, Ordering::SeqCst);
+                    self.player.play_loop(clip);
                 }
             }
             Outcome::ExecutionCompleted { .. } | Outcome::ExecutionRefused { .. } => {
                 self.running = self.running.saturating_sub(1);
-                if self.running == 0 && self.typing_on {
-                    self.typing_on = false;
-                    self.player.stop();
+                if self.running == 0 {
+                    self.stop_typing_deferred();
                 }
             }
             _ => {}
         }
     }
 
-    /// Turn over: stop typing, then tada on success, error tone on
-    /// failure. Interrupted turns get neither.
-    pub(crate) fn finish(&mut self, success: bool, interrupted: bool) {
+    /// Stop typing, but let the current clip play through once: a
+    /// command that finishes in 200 ms still gets a full clip. The
+    /// deferred stop is cancelled if typing restarts meanwhile.
+    fn stop_typing_deferred(&mut self) {
+        let Some((since, len)) = self.typing_since.take() else {
+            return;
+        };
+        let elapsed = since.elapsed();
+        if elapsed >= len {
+            self.player.stop();
+            return;
+        }
+        let generation = self.generation.load(Ordering::SeqCst);
+        let counter = self.generation.clone();
+        let player = self.player.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(len - elapsed);
+            if counter.load(Ordering::SeqCst) == generation {
+                player.stop();
+            }
+        });
+    }
+
+    fn typing_remaining(&self) -> Duration {
+        match self.typing_since {
+            Some((since, len)) => len.saturating_sub(since.elapsed()),
+            None => Duration::ZERO,
+        }
+    }
+
+    /// Turn over. Success: typing plays through its clip, then the
+    /// tada. Failure: error tone immediately. Interrupted: silence.
+    /// `wait` blocks until the sequence has played — required in
+    /// one-shot mode, where process exit would otherwise cut the
+    /// tada off; chat loops pass `false` and a thread sequences it.
+    pub(crate) fn finish(&mut self, success: bool, interrupted: bool, wait: bool) {
         if !self.enabled {
             return;
         }
         self.running = 0;
-        self.typing_on = false;
-        self.player.stop();
+        let remaining = self.typing_remaining();
+        self.typing_since = None;
+        self.generation.fetch_add(1, Ordering::SeqCst);
         if interrupted {
+            self.player.stop();
             return;
         }
-        if success {
-            self.player.play_once(&tada_wav());
-        } else {
+        if !success {
             self.player.play_once(&error_wav());
+            if wait {
+                std::thread::sleep(ERROR_LEN);
+            }
+            return;
+        }
+        if remaining.is_zero() {
+            self.player.play_once(&tada_wav());
+            if wait {
+                std::thread::sleep(TADA_LEN);
+            }
+            return;
+        }
+        // Typing clip still playing: tada follows it.
+        let player = self.player.clone();
+        let sequence = move || {
+            std::thread::sleep(remaining);
+            player.play_once(&tada_wav());
+            std::thread::sleep(TADA_LEN);
+        };
+        if wait {
+            sequence();
+        } else {
+            std::thread::spawn(sequence);
         }
     }
 }
 
 impl Drop for Sfx {
     fn drop(&mut self) {
-        if self.typing_on {
+        if self.typing_since.is_some() {
             self.player.stop();
         }
     }
+}
+
+fn pick_clip() -> (&'static [u8], Duration) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as usize)
+        .unwrap_or(0);
+    TYPING_CLIPS[nanos % TYPING_CLIPS.len()]
 }
 
 // ---- Synthesized tones ---------------------------------------------
@@ -142,7 +234,7 @@ fn tada_wav() -> Vec<u8> {
     wav(&samples)
 }
 
-/// Error: descending A3→E3, ~0.35 s.
+/// Error: descending A3→E3, ~0.38 s.
 fn error_wav() -> Vec<u8> {
     let mut samples = Vec::new();
     note(&mut samples, 220.00, 0.16, 0.5);
@@ -152,34 +244,34 @@ fn error_wav() -> Vec<u8> {
 
 // ---- Playback --------------------------------------------------------
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Player {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    child: Option<std::process::Child>,
+    child: Arc<Mutex<Option<std::process::Child>>>,
 }
 
 impl Player {
-    fn play_once(&mut self, wav_bytes: &[u8]) {
+    fn play_once(&self, wav_bytes: &[u8]) {
         self.stop();
         play(wav_bytes, false, self);
     }
 
-    fn play_loop(&mut self, wav_bytes: &[u8]) {
+    fn play_loop(&self, wav_bytes: &[u8]) {
         self.stop();
         play(wav_bytes, true, self);
     }
 
-    fn stop(&mut self) {
+    fn stop(&self) {
         stop(self);
     }
 }
 
 #[cfg(windows)]
-fn play(wav_bytes: &[u8], looping: bool, _player: &mut Player) {
+fn play(wav_bytes: &[u8], looping: bool, _player: &Player) {
     // PlaySoundW is single-channel and asynchronous with SND_MEMORY;
     // the buffer must stay alive while playing, so tones are leaked
     // deliberately (a few tens of KB per turn at most) and the
-    // typing loop is 'static.
+    // typing clips are 'static.
     const SND_ASYNC: u32 = 0x0001;
     const SND_LOOP: u32 = 0x0008;
     const SND_MEMORY: u32 = 0x0004;
@@ -187,10 +279,9 @@ fn play(wav_bytes: &[u8], looping: bool, _player: &mut Player) {
     extern "system" {
         fn PlaySoundW(psz_sound: *const u16, hmod: *mut std::ffi::c_void, fdw_sound: u32) -> i32;
     }
-    let leaked: &'static [u8] = if std::ptr::eq(wav_bytes, TYPING_WAV) {
-        TYPING_WAV
-    } else {
-        Box::leak(wav_bytes.to_vec().into_boxed_slice())
+    let leaked: &'static [u8] = match TYPING_CLIPS.iter().find(|(clip, _)| std::ptr::eq(*clip, wav_bytes)) {
+        Some((clip, _)) => clip,
+        None => Box::leak(wav_bytes.to_vec().into_boxed_slice()),
     };
     let flags = SND_ASYNC | SND_MEMORY | if looping { SND_LOOP } else { 0 };
     unsafe {
@@ -199,7 +290,7 @@ fn play(wav_bytes: &[u8], looping: bool, _player: &mut Player) {
 }
 
 #[cfg(windows)]
-fn stop(_player: &mut Player) {
+fn stop(_player: &Player) {
     #[link(name = "winmm")]
     extern "system" {
         fn PlaySoundW(psz_sound: *const u16, hmod: *mut std::ffi::c_void, fdw_sound: u32) -> i32;
@@ -210,7 +301,7 @@ fn stop(_player: &mut Player) {
 }
 
 #[cfg(target_os = "macos")]
-fn play(wav_bytes: &[u8], looping: bool, player: &mut Player) {
+fn play(wav_bytes: &[u8], looping: bool, player: &Player) {
     // afplay needs a file; one temp path reused for every sound.
     let path = std::env::temp_dir().join("gev-sfx.wav");
     if std::fs::write(&path, wav_bytes).is_err() {
@@ -228,16 +319,17 @@ fn play(wav_bytes: &[u8], looping: bool, player: &mut Player) {
     } else {
         command.arg(&path);
     }
-    player.child = command
+    let child = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok();
+    *player.child.lock().unwrap() = child;
 }
 
 #[cfg(target_os = "linux")]
-fn play(wav_bytes: &[u8], looping: bool, player: &mut Player) {
+fn play(wav_bytes: &[u8], looping: bool, player: &Player) {
     use std::io::Write as _;
     for program in ["paplay", "aplay"] {
         let mut command = std::process::Command::new(program);
@@ -263,85 +355,25 @@ fn play(wav_bytes: &[u8], looping: bool, player: &mut Player) {
                     }
                 });
             }
-            player.child = Some(child);
+            *player.child.lock().unwrap() = Some(child);
             return;
         }
     }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn stop(player: &mut Player) {
-    if let Some(mut child) = player.child.take() {
+fn stop(player: &Player) {
+    if let Some(mut child) = player.child.lock().unwrap().take() {
         let _ = child.kill();
         let _ = child.wait();
     }
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-fn play(_wav_bytes: &[u8], _looping: bool, _player: &mut Player) {}
+fn play(_wav_bytes: &[u8], _looping: bool, _player: &Player) {}
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-fn stop(_player: &mut Player) {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn peak(wav_bytes: &[u8]) -> i32 {
-        wav_bytes[44..]
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]) as i32)
-            .map(i32::abs)
-            .max()
-            .unwrap_or(0)
-    }
-
-    #[test]
-    fn synthesized_tones_are_valid_non_silent_wavs() {
-        for (name, bytes) in [("tada", tada_wav()), ("error", error_wav())] {
-            assert_eq!(&bytes[0..4], b"RIFF", "{name}");
-            assert_eq!(&bytes[8..12], b"WAVE", "{name}");
-            assert!(bytes.len() > 44, "{name} has samples");
-            assert!(peak(&bytes) > 5_000, "{name} is audible");
-            assert!(peak(&bytes) <= i16::MAX as i32, "{name} does not clip");
-        }
-        assert_ne!(tada_wav(), error_wav());
-    }
-
-    #[test]
-    fn typing_asset_is_the_embedded_loop() {
-        assert_eq!(TYPING_WAV.len(), 96_044);
-        assert_eq!(&TYPING_WAV[0..4], b"RIFF");
-    }
-
-    #[test]
-    fn persist_writes_and_replaces_the_top_level_key() {
-        let dir = std::env::temp_dir().join(format!("gev-sfx-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("ai.toml");
-        std::fs::write(&path, "provider = \"x\"\n\n[[providers]]\nname = \"x\"\n").unwrap();
-        persist(&path, true);
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.starts_with("sfx = \"on\"\n"), "{text}");
-        assert!(text.contains("[[providers]]"), "{text}");
-        persist(&path, false);
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.starts_with("sfx = \"off\"\n"), "{text}");
-        assert_eq!(text.matches("sfx =").count(), 1, "{text}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn disabled_sfx_never_starts_typing() {
-        let mut sfx = Sfx::with_gate(false);
-        sfx.observe(&Outcome::ExecutionStarted {
-            execution_id: gev_ai::exec::ExecutionId(1),
-            command: "true".to_string(),
-        });
-        assert!(!sfx.typing_on);
-        assert_eq!(sfx.running, 0);
-    }
-}
+fn stop(_player: &Player) {}
 
 /// Persist the `--sfx` / `--no-sfx` choice into ai.toml's top-level
 /// `sfx` key, preserving the rest of the file. Best-effort: a write
@@ -375,5 +407,68 @@ pub(crate) fn persist(ai_path: &std::path::Path, on: bool) {
     text.push('\n');
     if let Err(error) = std::fs::write(ai_path, text) {
         eprintln!("gev: could not persist the sfx setting to {}: {error}", ai_path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peak(wav_bytes: &[u8]) -> i32 {
+        wav_bytes[44..]
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]) as i32)
+            .map(i32::abs)
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn synthesized_tones_are_valid_non_silent_wavs() {
+        for (name, bytes) in [("tada", tada_wav()), ("error", error_wav())] {
+            assert_eq!(&bytes[0..4], b"RIFF", "{name}");
+            assert_eq!(&bytes[8..12], b"WAVE", "{name}");
+            assert!(bytes.len() > 44, "{name} has samples");
+            assert!(peak(&bytes) > 5_000, "{name} is audible");
+            assert!(peak(&bytes) <= i16::MAX as i32, "{name} does not clip");
+        }
+        assert_ne!(tada_wav(), error_wav());
+    }
+
+    #[test]
+    fn typing_clips_are_embedded() {
+        let sizes: Vec<usize> = TYPING_CLIPS.iter().map(|(clip, _)| clip.len()).collect();
+        assert_eq!(sizes, vec![96_044, 70_444, 54_444]);
+        for (clip, _) in TYPING_CLIPS {
+            assert_eq!(&clip[0..4], b"RIFF");
+        }
+    }
+
+    #[test]
+    fn persist_writes_and_replaces_the_top_level_key() {
+        let dir = std::env::temp_dir().join(format!("gev-sfx-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ai.toml");
+        std::fs::write(&path, "provider = \"x\"\n\n[[providers]]\nname = \"x\"\n").unwrap();
+        persist(&path, true);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("sfx = \"on\"\n"), "{text}");
+        assert!(text.contains("[[providers]]"), "{text}");
+        persist(&path, false);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("sfx = \"off\"\n"), "{text}");
+        assert_eq!(text.matches("sfx =").count(), 1, "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabled_sfx_never_starts_typing() {
+        let mut sfx = Sfx::with_gate(false);
+        sfx.observe(&Outcome::ExecutionStarted {
+            execution_id: gev_ai::exec::ExecutionId(1),
+            command: "true".to_string(),
+        });
+        assert!(sfx.typing_since.is_none());
+        assert_eq!(sfx.running, 0);
     }
 }

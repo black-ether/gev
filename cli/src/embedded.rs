@@ -147,7 +147,7 @@ pub(crate) fn run_one_shot(
         }
         driver.finish_recording(sink, None, diagnostics::FlushWindow(Instant::now()));
         let code = deliver(turn.captured.answer.committed(), turn.failed, true, turn.interrupted, interrupt, output);
-        turn.sfx.finish(code == 0, turn.interrupted);
+        turn.sfx.finish(code == 0, turn.interrupted, true);
         code
     }
 }
@@ -648,7 +648,7 @@ impl ShellChat {
         let answered = owner.turn.captured.answer.committed().is_some();
         let success = answered && !owner.turn.failed;
         let interrupted = owner.turn.interrupted;
-        owner.turn.sfx.finish(success, interrupted);
+        owner.turn.sfx.finish(success, interrupted, false);
         Ok(owner.turn.captured.answer.committed().map(str::to_owned))
     }
 

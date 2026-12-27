@@ -47,7 +47,7 @@ impl Completion {
             self.answer.as_deref(), self.original != 0, self.health.clean(),
             self.interrupted, interrupt, output,
         );
-        self.sfx.finish(code == 0, self.interrupted);
+        self.sfx.finish(code == 0, self.interrupted, true);
         code
     }
 }
