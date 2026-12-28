@@ -1715,8 +1715,20 @@ fn validate_cwd(raw: Option<&str>, base: &Path, resolved: &Path) -> Result<(), S
     } else {
         format!("cwd '{raw}' does not exist")
     };
+    // A simple relative path gets the concrete repair spelled
+    // out: small models do not derive "create it first" from the
+    // abstract instruction (Ollama 0.8B study, 2026-12-28).
+    let repair = if !resolved.exists()
+        && !raw.starts_with(['/', '\\', '~'])
+        && !raw.contains("..")
+        && !raw.contains(':')
+    {
+        format!(" To create it first, run `mkdir -p {raw}` without cwd, then retry.")
+    } else {
+        String::new()
+    };
     Err(format!(
-        "{fault} (resolved to {}). Omit cwd to run in {}, or pass an existing directory relative to it. Do not repeat the folder in both cwd and the command path.",
+        "{fault} (resolved to {}). Omit cwd to run in {}, or pass an existing directory relative to it. Do not repeat the folder in both cwd and the command path.{repair}",
         resolved.display(),
         base.display()
     ))
@@ -1738,6 +1750,11 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("cwd '/home/user/code' does not exist"), "{err}");
         assert!(err.contains("Omit cwd to run in"), "{err}");
+        assert!(!err.contains("mkdir"), "{err}");
+        let resolved = base.join("demo_project");
+        let err = super::validate_cwd(Some("demo_project"), &base, &resolved)
+            .unwrap_err();
+        assert!(err.contains("run `mkdir -p demo_project` without cwd"), "{err}");
         // A file is not a directory.
         let file = base.join(format!("gev-cwd-test-{}", std::process::id()));
         std::fs::write(&file, b"x").unwrap();
