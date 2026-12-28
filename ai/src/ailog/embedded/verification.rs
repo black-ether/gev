@@ -77,6 +77,23 @@ fn stored_bytes_and_late_totals_in_both_capability_modes() {
             assert!(log.request_end(end(r)));
             assert!(!log.request_end(end(r)));
         }
+        // Production close() caps its wait at 100 ms; on a slow
+        // runner the drain worker can need longer to flush, which
+        // failed this assert with Timeout on macos-15-intel despite
+        // every event arriving. Begin close, wait for the flushed
+        // session_end row, then collect the receipt.
+        receipt.begin_close();
+        let events_path = log.session_dir().join("events.jsonl");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let flushed = std::fs::read_to_string(&events_path)
+                .map(|text| text.contains("\"kind\":\"session_end\""))
+                .unwrap_or(false);
+            if flushed || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(
             receipt.close(Instant::now() + WAIT),
             RecordingStatus::Complete

@@ -150,6 +150,21 @@ fn logger_creation_success_resolves_once_and_redacts() {
     recording.attach(&mut embedded, None);
     assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
     let close = recording.take_close().expect("embedded receipt held by host");
+    // Production close() caps its wait at 100 ms; wait for the drain
+    // worker to flush session_end before asserting Complete, or a
+    // slow runner fails this with Timeout despite intact events.
+    close.begin_close();
+    let events_path = embedded.logger().unwrap().session_dir().join("events.jsonl");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let flushed = std::fs::read_to_string(&events_path)
+            .map(|text| text.contains("\"session_end\""))
+            .unwrap_or(false);
+        if flushed || std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(
         close.close(std::time::Instant::now() + Duration::from_millis(100)),
         gev_ai::ailog::RecordingStatus::Complete,
@@ -4679,11 +4694,18 @@ fn longer_loop_runs_two_turns_in_one_recorded_session_and_ignores_empty_lines() 
     .unwrap();
     std::fs::write(home.state(), "ai_provider = \"Flow Alpha\"\n").unwrap();
     let mut prompt = ScriptedPrompt::new();
+    // Plain loop explicitly: shell is on by default now, and the
+    // embedded shell owner binds once per process — that bind belongs
+    // to longer_loop_works_with_agent_shell_enabled below.
+    let selection = Selection {
+        shell: Some(false),
+        ..Selection::NONE
+    };
     let prepared = prepare_for_backend(
         &mut prompt,
         &home.ai(),
         Some(&home.state()),
-        &Selection::NONE,
+        &selection,
     )
     .unwrap();
     let mut lines = VecDeque::from(vec![String::new(), "second question".to_string()]);
