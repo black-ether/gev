@@ -262,6 +262,13 @@ fn show_profile(
                 .unwrap_or_else(|| "1 (profile default)".to_string())
         );
         println!(
+            "  reasoning_lines: {}",
+            loaded
+                .reasoning_lines
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "0 (profile default)".to_string())
+        );
+        println!(
             "  context_management: {}",
             loaded
                 .context_management
@@ -465,6 +472,7 @@ fn capture_effective(
         collapse_trigger_percent: Some(cfg.collapse_trigger_percent),
         collapse_target_percent: Some(cfg.collapse_target_percent),
         collapse_protect_recent_segments: Some(cfg.collapse_protect_recent_segments),
+        reasoning_lines: Some(cfg.reasoning_lines),
         context_management: Some(cfg.context_management),
         intelligent_tool_result_trim: Some(cfg.intelligent_tool_result_trim),
         intelligent_tool_result_trim_threshold_bytes: Some(
@@ -553,6 +561,7 @@ fn capture_from_profile(
         collapse_trigger_percent: Some(cfg.collapse_trigger_percent),
         collapse_target_percent: Some(cfg.collapse_target_percent),
         collapse_protect_recent_segments: Some(cfg.collapse_protect_recent_segments),
+        reasoning_lines: Some(cfg.reasoning_lines),
         context_management: Some(cfg.context_management),
         intelligent_tool_result_trim: Some(cfg.intelligent_tool_result_trim),
         intelligent_tool_result_trim_threshold_bytes: Some(

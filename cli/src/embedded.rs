@@ -88,6 +88,7 @@ pub(crate) fn run_one_shot(
             &ask.config.provider_name,
             &ask.config.model,
             ask.config.context_window,
+            ask.config.reasoning_lines,
         );
     } else if ask.quiet {
         // No announce: the turn receipt is the only stderr line.
@@ -630,6 +631,7 @@ pub(crate) struct ShellChat {
     provider: String,
     model: String,
     context_window: Option<u64>,
+    reasoning_lines: u64,
     next_turn: u64,
     quiet: bool,
 }
@@ -654,6 +656,7 @@ impl ShellChat {
         let provider = config.provider_name.clone();
         let model = config.model.clone();
         let context_window = config.context_window;
+        let reasoning_lines = config.reasoning_lines;
         let next_turn = next_display_turn(session.as_ref().map_or(0, Session::turn_seq));
         let mut owner = EmbeddedOwner::bind_session(session, config, store, prompt, logging)?;
         owner.report = true;
@@ -677,6 +680,7 @@ impl ShellChat {
             provider,
             model,
             context_window,
+            reasoning_lines,
             next_turn,
             quiet,
         })
@@ -714,6 +718,7 @@ impl ShellChat {
                 &self.provider,
                 &self.model,
                 self.context_window,
+                self.reasoning_lines,
             );
             self.owner.diagnostics = diagnostics::Diagnostics::start(live.writer()).ok();
         }

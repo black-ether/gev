@@ -58,6 +58,7 @@ use crate::client::{
     config_for, AiConfig, AiProviders, Capabilities, ContextManagement, ContextPolicy,
     IntelligentToolResultTrim, DEFAULT_CHECKPOINT_ACTIVATION_PERCENT,
     DEFAULT_CHECKPOINT_INTERVAL_ROUNDS, DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS,
+    DEFAULT_REASONING_LINES, MAX_REASONING_LINES,
     DEFAULT_COLLAPSE_TARGET_PERCENT, DEFAULT_COLLAPSE_TRIGGER_PERCENT,
     DEFAULT_CONTEXT_MANAGEMENT,
     DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
@@ -138,6 +139,9 @@ pub struct Profile {
     /// Newest closed segments proactively skipped by collapse; omitted
     /// means 1. Non-negative integer; reactive recovery ignores it.
     pub collapse_protect_recent_segments: Option<u64>,
+    /// Live reasoning lines shown while streaming; omitted means 0
+    /// (off). Accepted range is 0..=11, where 11 means uncapped.
+    pub reasoning_lines: Option<u64>,
     /// Context-management mode (`"checkpoint"` default, or `"off"`).
     pub context_management: Option<ContextManagement>,
     /// Model-directed tool-result trimming (`"on"` default, or `"off"`).
@@ -424,7 +428,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     let table = value
         .as_table()
         .ok_or_else(|| malformed("the file does not hold a TOML table".to_string()))?;
-    const KEYS: [&str; 18] = [
+    const KEYS: [&str; 19] = [
         "provider",
         "model",
         "system_prompt_extra",
@@ -437,6 +441,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         "collapse_trigger_percent",
         "collapse_target_percent",
         "collapse_protect_recent_segments",
+        "reasoning_lines",
         "context_management",
         "intelligent_tool_result_trim",
         "intelligent_tool_result_trim_threshold_bytes",
@@ -447,7 +452,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     for key in table.keys() {
         if !KEYS.contains(&key.as_str()) {
             return Err(malformed(format!(
-                "unknown key '{key}' — a profile may only set provider, model, system_prompt_extra, context_policy, max_inline_output_bytes, max_inline_output_lines, max_parallel_shell_calls, checkpoint_activation_percent, checkpoint_interval_rounds, collapse_trigger_percent, collapse_target_percent, collapse_protect_recent_segments, context_management, intelligent_tool_result_trim, intelligent_tool_result_trim_threshold_bytes, intelligent_tool_result_trim_bypass_extensions, intelligent_tool_result_trim_bypass_paths and [capabilities] (credentials and endpoints belong to provider definitions, never to a profile)"
+                "unknown key '{key}' — a profile may only set provider, model, system_prompt_extra, context_policy, max_inline_output_bytes, max_inline_output_lines, max_parallel_shell_calls, checkpoint_activation_percent, checkpoint_interval_rounds, collapse_trigger_percent, collapse_target_percent, collapse_protect_recent_segments, reasoning_lines, context_management, intelligent_tool_result_trim, intelligent_tool_result_trim_threshold_bytes, intelligent_tool_result_trim_bypass_extensions, intelligent_tool_result_trim_bypass_paths and [capabilities] (credentials and endpoints belong to provider definitions, never to a profile)"
             )));
         }
     }
@@ -598,6 +603,23 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
             if number < 0 {
                 return Err(malformed(format!(
                     "'collapse_protect_recent_segments' must be a non-negative integer (got {number})"
+                )));
+            }
+            Some(number as u64)
+        }
+    };
+    let reasoning_lines = match table.get("reasoning_lines") {
+        None => None,
+        Some(value) => {
+            let number = value.as_integer().ok_or_else(|| {
+                malformed(
+                    "'reasoning_lines' must be an integer from 0 to 11 (11 means uncapped)"
+                        .to_string(),
+                )
+            })?;
+            if !(0..=MAX_REASONING_LINES as i64).contains(&number) {
+                return Err(malformed(format!(
+                    "'reasoning_lines' must be an integer from 0 to 11 (11 means uncapped; got {number})"
                 )));
             }
             Some(number as u64)
@@ -759,6 +781,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         collapse_trigger_percent,
         collapse_target_percent,
         collapse_protect_recent_segments,
+        reasoning_lines,
         context_management,
         intelligent_tool_result_trim,
         intelligent_tool_result_trim_threshold_bytes,
@@ -1002,6 +1025,12 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
                 .unwrap_or(DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS)
         ));
     }
+    if explicit || profile.reasoning_lines.is_some() {
+        text.push_str(&format!(
+            "reasoning_lines = {}\n",
+            profile.reasoning_lines.unwrap_or(DEFAULT_REASONING_LINES)
+        ));
+    }
     if explicit || profile.context_management.is_some() {
         text.push_str(&format!(
             "context_management = {}\n",
@@ -1092,6 +1121,7 @@ pub fn profile_template(name: &str) -> String {
          # collapse_trigger_percent = 50\n\
          # collapse_target_percent = 40\n\
          # collapse_protect_recent_segments = 1\n\
+         # reasoning_lines = 0\n\
          # context_management = \"checkpoint\"\n\
          # intelligent_tool_result_trim = \"on\"\n\
          # intelligent_tool_result_trim_threshold_bytes = 8192\n\
@@ -1206,6 +1236,9 @@ pub struct ProfileChanges {
     /// `Some(Some(n))` sets the tail protection count; `Some(None)` clears
     /// it back to the intrinsic default of 1.
     pub collapse_protect_recent_segments: Option<Option<u64>>,
+    /// `Some(Some(n))` sets live reasoning lines (0..=11, 11 uncapped);
+    /// `Some(None)` clears it back to the intrinsic default of 0.
+    pub reasoning_lines: Option<Option<u64>>,
     /// `Some(Some(mode))` sets the context-management mode; `Some(None)`
     /// clears it back to the intrinsic `"checkpoint"` default.
     pub context_management: Option<Option<ContextManagement>>,
@@ -1340,6 +1373,7 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
             "collapse_protect_recent_segments",
             &changes.collapse_protect_recent_segments,
         ),
+        ("reasoning_lines", &changes.reasoning_lines),
     ] {
         if let Some(value) = change {
             set_scalar_span(&mut out, key, value.as_ref().map(|n| n.to_string()));
@@ -2635,6 +2669,9 @@ fn apply_profile_limits(cfg: &mut AiConfig, profile: &Profile) {
     cfg.collapse_protect_recent_segments = profile
         .collapse_protect_recent_segments
         .unwrap_or(DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS);
+    cfg.reasoning_lines = profile
+        .reasoning_lines
+        .unwrap_or(DEFAULT_REASONING_LINES);
     cfg.context_management = profile
         .context_management
         .unwrap_or(DEFAULT_CONTEXT_MANAGEMENT);
@@ -4195,6 +4232,33 @@ mod nt1_step4_profile_tests {
             assert!(err.contains(target), "{text}: {err}");
             assert!(err.contains(trigger), "{text}: {err}");
         }
+    }
+
+    #[test]
+    fn reasoning_lines_profile_setting_validates_and_resolves() {
+        let slice = AiSlice::default();
+        let providers = providers();
+        let builtin =
+            resolve_profile_config(&providers, &slice, &Profile::builtin_default()).unwrap();
+        assert_eq!(builtin.reasoning_lines, 0);
+        for value in [0u64, 3, 11] {
+            let text = format!("provider = \"Alpha\"\nreasoning_lines = {value}\n");
+            let profile = parse_profile("r", &text).unwrap();
+            assert_eq!(profile.reasoning_lines, Some(value));
+            let cfg = resolve_profile_config(&providers, &slice, &profile).unwrap();
+            assert_eq!(cfg.reasoning_lines, value);
+            let rendered = render_profile(&profile, None);
+            assert!(rendered.contains(&format!("reasoning_lines = {value}")), "{rendered}");
+            assert_eq!(parse_profile("r", &rendered).unwrap(), profile);
+        }
+        for invalid in ["-1", "12", "\"3\"", "1.5", "true"] {
+            let text = format!("provider = \"Alpha\"\nreasoning_lines = {invalid}\n");
+            let err = parse_profile("r", &text).unwrap_err().to_string();
+            assert!(err.contains("reasoning_lines"), "{text}: {err}");
+        }
+        let template = profile_template("r");
+        assert!(template.contains("# reasoning_lines = 0"), "{template}");
+        assert!(parse_profile("r", &template).is_ok());
     }
 
     #[test]

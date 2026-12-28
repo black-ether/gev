@@ -431,6 +431,11 @@ pub const DEFAULT_COLLAPSE_TARGET_PERCENT: u64 =
     crate::session::segments::COLLAPSE_TARGET_PERCENT;
 pub const DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS: u64 =
     crate::session::segments::COLLAPSE_PROTECT_RECENT_SEGMENTS;
+/// Live reasoning display lines (profile setting `reasoning_lines`):
+/// 0 = off (the thinking line only), 1..=10 = show that many of the
+/// most recent reasoning lines, 11 = uncapped.
+pub const DEFAULT_REASONING_LINES: u64 = 0;
+pub const MAX_REASONING_LINES: u64 = 11;
 
 /// Retention policy for segment files, parsed from the global
 /// `segment_retention` setting in `ai.toml`.
@@ -592,6 +597,9 @@ pub struct AiConfig {
     /// (resolved profile setting, non-negative, default 1). Reactive
     /// recovery ignores this protection.
     pub collapse_protect_recent_segments: u64,
+    /// Live reasoning lines to show while a round streams (resolved
+    /// profile setting, 0..=11; 0 off, 11 uncapped).
+    pub reasoning_lines: u64,
     /// Context-management mode (resolved profile setting; `checkpoint`
     /// default, or `off` to stop the feature for the turn).
     pub context_management: ContextManagement,
@@ -656,6 +664,7 @@ impl Default for AiConfig {
             collapse_trigger_percent: DEFAULT_COLLAPSE_TRIGGER_PERCENT,
             collapse_target_percent: DEFAULT_COLLAPSE_TARGET_PERCENT,
             collapse_protect_recent_segments: DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS,
+            reasoning_lines: DEFAULT_REASONING_LINES,
             context_management: DEFAULT_CONTEXT_MANAGEMENT,
             intelligent_tool_result_trim: DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
             intelligent_tool_result_trim_threshold_bytes:
@@ -1544,6 +1553,7 @@ pub fn config_for(
         collapse_trigger_percent: DEFAULT_COLLAPSE_TRIGGER_PERCENT,
         collapse_target_percent: DEFAULT_COLLAPSE_TARGET_PERCENT,
         collapse_protect_recent_segments: DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS,
+        reasoning_lines: DEFAULT_REASONING_LINES,
         context_management: DEFAULT_CONTEXT_MANAGEMENT,
         intelligent_tool_result_trim: DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
         intelligent_tool_result_trim_threshold_bytes:

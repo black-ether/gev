@@ -467,6 +467,11 @@ pub(crate) struct LiveRenderer {
     thinking: Option<Thinking>,
     executions: Vec<Execution>,
     previous_usage: Option<TokenCounts>,
+    /// Live reasoning window size (profile `reasoning_lines`):
+    /// 0 = thinking line only, 1..=10 = last N lines, 11 = all.
+    reasoning_lines: u64,
+    /// Reasoning text streamed so far this round.
+    reasoning: String,
     /// Output tokens summed across this turn's rounds; the stats
     /// line's ↑ figure is the running total, not one round's count.
     accumulated_completion: Option<u64>,
@@ -485,6 +490,8 @@ impl LiveRenderer {
             thinking: None,
             executions: Vec::new(),
             previous_usage: None,
+            reasoning_lines: 0,
+            reasoning: String::new(),
             accumulated_completion: None,
             context_window: None,
             pending_stats: None,
@@ -495,6 +502,10 @@ impl LiveRenderer {
 
     fn set_log_path(&mut self, path: Option<PathBuf>) {
         self.display.set_log_path(path);
+    }
+
+    pub(crate) fn set_reasoning_lines(&mut self, lines: u64) {
+        self.reasoning_lines = lines;
     }
 
     fn commit_executions(&mut self, now: Instant) {
@@ -526,6 +537,7 @@ impl LiveRenderer {
         now: Instant,
     ) {
         self.turn = turn;
+        self.reasoning.clear();
         self.previous_usage = None;
         self.accumulated_completion = None;
         self.display.reset(provider, model, context_window);
@@ -560,6 +572,11 @@ impl LiveRenderer {
 
     pub(crate) fn apply_outcome(&mut self, outcome: &Outcome, now: Instant) {
         match outcome {
+            Outcome::ReasoningDelta(text) => {
+                if self.reasoning_lines > 0 {
+                    self.reasoning.push_str(text);
+                }
+            }
             Outcome::AnswerCompleted { usage, .. } => {
                 self.finish_thinking();
                 self.record_usage(usage.as_ref());
@@ -650,7 +667,11 @@ impl LiveRenderer {
     pub(crate) fn frame(&self, now: Instant, terminal_width: Option<usize>) -> Frame {
         let width = resolve_width(terminal_width);
         let mut dynamic = Vec::new();
-        if let Some(thinking) = &self.thinking {
+        if self.reasoning_lines > 0 && !self.reasoning.is_empty() {
+            for line in reasoning_window(&self.reasoning, width, self.reasoning_lines) {
+                dynamic.push(format!("{GRAY}{line}{RESET}"));
+            }
+        } else if let Some(thinking) = &self.thinking {
             let ticks = now
                 .saturating_duration_since(thinking.started)
                 .as_millis()
@@ -670,6 +691,9 @@ impl LiveRenderer {
     }
 
     fn finish_thinking(&mut self) {
+        // The reasoning window collapses with the thinking line;
+        // scrollback keeps the one committed line, not the stream.
+        self.reasoning.clear();
         if let Some(thinking) = self.thinking.take() {
             self.committed
                 .push(format!("{GRAY}{}...{RESET}", thinking.word));
@@ -894,6 +918,40 @@ fn compact_window(tokens: u64) -> String {
 
 fn percentage_color(percentage: f64) -> &'static str {
     if percentage >= 10.0 { YELLOW } else { GREEN }
+}
+
+/// The visible reasoning window: the streamed text wrapped to the
+/// terminal width, keeping only the last `cap` lines (cap 11 keeps
+/// everything). New lines shift the window up one line at a time.
+fn reasoning_window(text: &str, width: usize, cap: u64) -> Vec<String> {
+    let width = resolve_width(Some(width)).max(1);
+    let mut lines: Vec<String> = Vec::new();
+    for segment in text.split('\n') {
+        let segment = segment.trim_end_matches('\r').replace('\t', "    ");
+        if segment.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut current_width = 0usize;
+        for ch in segment.chars() {
+            if current_width == width {
+                lines.push(std::mem::take(&mut current));
+                current_width = 0;
+            }
+            current.push(ch);
+            current_width += 1;
+        }
+        lines.push(current);
+    }
+    // A trailing newline ends the last line; it does not add one.
+    if text.ends_with('\n') && lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    if cap < 11 && lines.len() > cap as usize {
+        lines.drain(..lines.len() - cap as usize);
+    }
+    lines
 }
 
 fn stats_part(
@@ -1206,9 +1264,11 @@ impl Live {
         provider: &str,
         model: &str,
         context_window: Option<u64>,
+        reasoning_lines: u64,
     ) {
         let now = Instant::now();
         let mut shared = self.lock();
+        shared.renderer.set_reasoning_lines(reasoning_lines);
         shared
             .renderer
             .start_ask(turn, provider, model, context_window, now);
@@ -1402,6 +1462,74 @@ mod tests {
             frame.dynamic[0],
             format!("{GREEN}$ slow measured ✓{RESET} · 4.2s")
         );
+    }
+
+    #[test]
+    fn reasoning_window_shifts_up_and_caps() {
+        let mut renderer = LiveRenderer::new();
+        let start = Instant::now();
+        renderer.set_reasoning_lines(3);
+        renderer.start_ask(1, "Provider", "model", None, start);
+        renderer.apply_outcome(
+            &Outcome::ReasoningDelta("line1\nline2\nline3\n".into()),
+            start,
+        );
+        let frame = renderer.frame(start, Some(80));
+        assert_eq!(
+            frame.dynamic,
+            vec![
+                format!("{GRAY}line1{RESET}"),
+                format!("{GRAY}line2{RESET}"),
+                format!("{GRAY}line3{RESET}"),
+            ]
+        );
+        renderer.apply_outcome(&Outcome::ReasoningDelta("line4\n".into()), start);
+        let frame = renderer.frame(start, Some(80));
+        assert_eq!(
+            frame.dynamic,
+            vec![
+                format!("{GRAY}line2{RESET}"),
+                format!("{GRAY}line3{RESET}"),
+                format!("{GRAY}line4{RESET}"),
+            ]
+        );
+        // The window collapses when the answer completes; scrollback
+        // keeps only the committed thinking line.
+        renderer.apply_outcome(&answered(Some(usage(100, 10))), start);
+        renderer.apply_outcome(&Outcome::TurnEnded, start);
+        let frame = renderer.frame(start, Some(80));
+        assert!(frame.dynamic.is_empty());
+        assert!(frame.committed.iter().all(|line| !line.contains("line4")));
+        assert!(frame
+            .committed
+            .iter()
+            .any(|line| line.contains("thinking...") || line.contains("pondering...") || line.contains("...")));
+    }
+
+    #[test]
+    fn reasoning_window_wraps_and_uncapped_shows_all() {
+        assert_eq!(
+            reasoning_window("abcdefghij", 4, 11),
+            vec!["abcd", "efgh", "ij"]
+        );
+        assert_eq!(reasoning_window("abcdefghij", 4, 2), vec!["efgh", "ij"]);
+        let many = (1..=15)
+            .map(|n| format!("l{n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(reasoning_window(&many, 80, 11).len(), 15);
+        assert_eq!(reasoning_window(&many, 80, 10).len(), 10);
+    }
+
+    #[test]
+    fn reasoning_off_keeps_thinking_line() {
+        let mut renderer = LiveRenderer::new();
+        let start = Instant::now();
+        renderer.start_ask(1, "Provider", "model", None, start);
+        renderer.apply_outcome(&Outcome::ReasoningDelta("secret\n".into()), start);
+        let frame = renderer.frame(start, Some(80));
+        assert_eq!(frame.dynamic.len(), 1);
+        assert!(!frame.dynamic[0].contains("secret"));
     }
 
     #[test]
