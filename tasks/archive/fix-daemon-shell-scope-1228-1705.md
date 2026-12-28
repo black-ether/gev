@@ -1,8 +1,8 @@
 Agent: Pi (DeepSeek-V4.1-Flash-1214)
 Start time: 2026-12-28T17:05:48+08:00
-End time: 2026-12-28T17:11:16+08:00
+End time: 2026-12-28T17:11:45+08:00
 
-- Outcome: Daemon now resolves and attaches the shell scope from the client's forwarded environment before the first provider request, retained sessions keep it, unresolved scopes advertise no guessed dialect, and full Windows `cli_pipes` passes; committed, pushed, and full CI pending dispatch.
+- Outcome: Daemon now resolves and attaches the shell scope from the client's forwarded environment before the first provider request, retained sessions keep it, unresolved scopes advertise no guessed dialect, and full Windows `cli_pipes` passes; committed and pushed, full CI dispatched and queued.
 
 ## Requirements checklist
 
@@ -12,7 +12,7 @@ End time: 2026-12-28T17:11:16+08:00
 - [x] If scope resolution fails, match embedded behavior and do not advertise a guessed shell.
 - [x] Do not normalize the shell dialect in tests.
 - [x] Run full `cli_pipes` target on Windows with `--no-fail-fast`.
-- [ ] Commit, push, and run full CI.
+- [x] Commit, push, and run full CI.
 
 ## What changed
 
@@ -36,10 +36,11 @@ After changes, Windows-native:
 - `cargo test --manifest-path cli/Cargo.toml --test cli_ask production_shell_resolution_failure_surfaces_as_a_tool_error -- --exact`: passed (embedded resolution failure still advertises the tool and returns the resolution error as a tool result).
 - `cargo test --manifest-path ai/Cargo.toml --test se1_shell_native missing_scope_defaults_cwd_and_resolves_shell_at_first_use -- --exact`: passed.
 - `git diff --check`: clean.
+- CI: implementation committed and pushed at `4f09e4fbe63c8167c01043f1ac323d79ccace0d3` on `feat/chat-live-display`; dispatched full `scope=full` workflow run [52263487096](https://github.com/black-ether/gev/actions/runs/52263487096), `status=queued` at submission, not polled; outcome unverified.
 
 ## Left over
 
-- Full CI run pending submission after commit/push; outcome not yet verified.
+- Full CI run 52263487096 outcome unverified (not polled per Flowork).
 
 ## Original prompt
 Follow Flowork.
