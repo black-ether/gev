@@ -2,7 +2,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use gev_ai::client::{shell_credential_names, AiProviders};
+use gev_ai::client::{shell_credential_names, AiConfig, AiProviders};
 use gev_ai::exec::{ExecScope, DETERMINISTIC_ENV_ADDITIONS};
 
 use super::PreparedAsk;
@@ -20,6 +20,22 @@ pub(crate) fn prepare(
     if !prepared.config.capabilities.shell {
         return Ok(ShellPreparation::Disabled);
     }
+    let names = credential_names(ai_path, state_path, &prepared.config)?;
+    let scope = std::env::current_dir().ok().and_then(|cwd| {
+        let source = std::env::vars_os().collect();
+        pin(cwd, source, names, &prepared.config.api_key_env).ok()
+    });
+    Ok(ShellPreparation::Enabled(scope))
+}
+
+/// Enumerate the provider credential environment names excluded from
+/// shell preparation. Embedded and daemon hosts share this check so
+/// their pinned scopes use the same exclusions.
+pub(crate) fn credential_names(
+    ai_path: &Path,
+    state_path: Option<&Path>,
+    config: &AiConfig,
+) -> Result<Vec<OsString>, String> {
     let state = match state_path {
         Some(path) => gev_ai::aistate::read_document_checked(path).map_err(|reason| {
             format!(
@@ -43,16 +59,9 @@ pub(crate) fn prepare(
             || (AiProviders::default(), None),
             |(providers, names)| (providers, Some(names)),
         );
-    let names = file_names
-        .and_then(|names| {
-            shell_credential_names(&names, state.as_ref(), &slice, &prepared.config)
-        })
-        .ok_or_else(|| "provider definitions could not be checked. Nothing was sent.".to_string())?;
-    let scope = std::env::current_dir().ok().and_then(|cwd| {
-        let source = std::env::vars_os().collect();
-        pin(cwd, source, names, &prepared.config.api_key_env).ok()
-    });
-    Ok(ShellPreparation::Enabled(scope))
+    file_names
+        .and_then(|names| shell_credential_names(&names, state.as_ref(), &slice, config))
+        .ok_or_else(|| "provider definitions could not be checked. Nothing was sent.".to_string())
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -79,7 +88,7 @@ pub(crate) fn pin(
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn pin(
+pub(crate) fn pin(
     _: PathBuf,
     _: Vec<(OsString, OsString)>,
     _: Vec<OsString>,

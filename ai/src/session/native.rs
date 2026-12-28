@@ -792,7 +792,7 @@ impl Session {
             let scope = self.exec_scope.as_ref();
             let dialect = scope
                 .map(|scope| scope.shell.dialect.as_str())
-                .unwrap_or(if cfg!(windows) { "powershell7" } else { "bash" });
+                .unwrap_or("unavailable");
             let cwd = scope
                 .map(|scope| scope.base_cwd.clone())
                 .unwrap_or_else(|| self.start_cwd.clone());

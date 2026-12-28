@@ -3331,6 +3331,33 @@ fn serve_client(
             return refuse_before_dispatch(&mut stream, &mut events, permit, reason);
         }
     };
+    let shell_scope = if taken.is_none() && cfg.capabilities.shell {
+        let names = match crate::prepare::shell_scope::credential_names(
+            &root.join("ai.toml"),
+            Some(&root.join("state.toml")),
+            &cfg,
+        ) {
+            Ok(names) => names,
+            Err(reason) => {
+                return refuse_before_dispatch(&mut stream, &mut events, permit, reason);
+            }
+        };
+        let source: Vec<(std::ffi::OsString, std::ffi::OsString)> = match &environment {
+            Some(env) => env.clone(),
+            None => std::env::vars_os().collect(),
+        };
+        std::env::current_dir().ok().and_then(|cwd| {
+            crate::prepare::shell_scope::pin(
+                cwd,
+                source,
+                names,
+                &cfg.api_key_env,
+            )
+            .ok()
+        })
+    } else {
+        None
+    };
     let initial_message = assemble_first_message(&request, &cfg);
     let target = TargetInfo {
         kind: "document",
@@ -3376,6 +3403,11 @@ fn serve_client(
             );
             if let Some(environment) = environment {
                 driver.set_execution_environment(environment);
+            }
+            if let Some(scope) = shell_scope {
+                driver
+                    .attach_exec_scope(scope)
+                    .map_err(|_| invalid("the daemon shell scope could not be attached"))?;
             }
             driver
                 .attach_shell_executor(Arc::clone(executor))

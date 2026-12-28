@@ -989,6 +989,18 @@ impl DaemonChild {
         for (name, value) in vars {
             cmd.env(name, value);
         }
+        Self::spawn(cmd)
+    }
+
+    fn start_without_env(home: &TempHome, exe: &Path, removed: &[&str]) -> Self {
+        let mut cmd = home.base_command(exe);
+        for name in removed {
+            cmd.env_remove(name);
+        }
+        Self::spawn(cmd)
+    }
+
+    fn spawn(mut cmd: Command) -> Self {
         let mut child = Self(cmd.arg("--serve-ai").stdin(Stdio::null())
             .stdout(Stdio::piped()).spawn_gated().unwrap());
         let mut line = String::new();
@@ -1025,6 +1037,102 @@ fn normalize_tool_cwd(body: &str) -> String {
         return body.to_string();
     };
     format!("{}<cwd>{}", &body[..start + marker.len()], &rest[end..])
+}
+
+/// The shell search environment used on all three platform resolvers:
+/// removing these leaves automatic resolution with nothing to find.
+const SHELL_DISCOVERY_VARS: &[&str] = &[
+    "PATH",
+    "Path",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "LOCALAPPDATA",
+];
+
+fn run_without_shell_discovery(home: &TempHome, args: &[&str]) -> Output {
+    let workdir = home.root.join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let mut cmd = home.base_command(Path::new(env!("CARGO_BIN_EXE_gev")));
+    cmd.args(args).current_dir(&workdir);
+    for name in SHELL_DISCOVERY_VARS {
+        cmd.env_remove(name);
+    }
+    spawn_with_stdin(&mut cmd, b"")
+}
+
+#[test]
+fn daemon_shell_resolution_failure_matches_embedded_without_a_guessed_dialect() {
+    let stub = start_scripted_stub(&[REPLY, REPLY]);
+    let home = daemon_fixture("daemon-unresolved-shell", &stub, "auth = \"none\"");
+    // The daemon process keeps a resolvable shell; the client's forwarded
+    // environment does not. The daemon must resolve from the forwarded
+    // environment and, on failure, neither guess a dialect nor diverge from
+    // embedded's tool-error path.
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let embedded = run_without_shell_discovery(&home, &["explain alpha"]);
+    assert_eq!(embedded.status.code(), Some(0), "{}", stderr(&embedded));
+    let remote = run_without_shell_discovery(&home, &["--backend", "daemon", "explain alpha"]);
+    assert_eq!(remote.status.code(), Some(0), "{}", stderr(&remote));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(normalize_tool_cwd(&bodies[0]), normalize_tool_cwd(&bodies[1]));
+    let body: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert_eq!(body["tools"][0]["function"]["name"], "shell");
+    let description = body["tools"][0]["function"]["description"].as_str().unwrap();
+    assert!(
+        description.contains("Resolved shell: unavailable"),
+        "unresolved shell must not claim a dialect: {description}"
+    );
+    for guessed in ["bash", "powershell7"] {
+        assert!(!description.contains(guessed), "guessed {guessed}: {description}");
+    }
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn daemon_retained_session_keeps_its_resolved_shell_scope() {
+    let stub = start_scripted_stub(&[REPLY]);
+    let home = daemon_fixture("daemon-retained-scope", &stub, "auth = \"none\"");
+    // Give the daemon itself no shell to resolve so creation must use the
+    // forwarded environment, then resume with a stripped client environment;
+    // the retained session must still advertise the originally attached scope.
+    let _daemon = DaemonChild::start_without_env(
+        &home,
+        Path::new(env!("CARGO_BIN_EXE_gev")),
+        SHELL_DISCOVERY_VARS,
+    );
+    let created = home.run_stdin(
+        &["--backend", "daemon", "--session", "new", "first question"],
+        b"",
+        &[],
+    );
+    assert_eq!(created.status.code(), Some(0), "{}", stderr(&created));
+    assert_eq!(stdout(&created), format!("{REPLY}\n"));
+    let id = stderr(&created)
+        .lines()
+        .find_map(|line| line.strip_prefix("gev: session "))
+        .expect("the daemon-issued session id is printed to stderr")
+        .trim()
+        .to_string();
+    let resumed = run_without_shell_discovery(
+        &home,
+        &["--backend", "daemon", "--session", &id, "second question"],
+    );
+    assert_eq!(resumed.status.code(), Some(0), "{}", stderr(&resumed));
+    assert_eq!(stdout(&resumed), format!("{REPLY}\n"));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2);
+    let created_body: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    let resumed_body: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+    let created_description = created_body["tools"][0]["function"]["description"].as_str().unwrap();
+    let resumed_description = resumed_body["tools"][0]["function"]["description"].as_str().unwrap();
+    assert!(
+        !created_description.contains("Resolved shell: unavailable"),
+        "creation resolved the forwarded environment's shell: {created_description}"
+    );
+    assert_eq!(created_description, resumed_description);
+    assert_eq!(stub.dropped(), 0);
 }
 
 #[test]
