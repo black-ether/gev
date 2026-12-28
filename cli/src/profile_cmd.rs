@@ -37,12 +37,13 @@ USAGE:
 
 A profile sets provider/model selection, the user system prompt, the
 context policy and the [capabilities] section for the frontends
-assigned to it: shell = true/false enables autonomous SHELL execution
-(omitted/default false). For a one-invocation shell override without
-editing a profile, use `gev -a \"task\"` (or --agent) on an ordinary
-embedded ask; it inherits the effective provider, model, credentials
-and other configuration. Provider definitions and credentials are
-shared and stay under `gev model`. The built-in 'default' profile is
+assigned to it. Shell execution is on by default: an omitted
+capabilities.shell means enabled, shell = false is a standing
+opt-out, and shell = true states the default explicitly. For a
+one-invocation opt-out without editing a profile, use
+`gev --no-shell \"task\"`; -a/--agent is accepted and does nothing.
+Provider definitions and credentials
+are shared and stay under `gev model`. The built-in 'default' profile is
 gev's historical behavior and has no file.
 ";
 
@@ -166,6 +167,17 @@ fn list_profiles(prompt: &mut dyn Prompt, paths: Option<(&Path, Option<&Path>, O
     0
 }
 
+/// How `profile show` names the shell setting: the tri-state as
+/// written, with the omitted case stating the on-by-default rule
+/// instead of reading as disabled.
+fn shell_setting_label(profile: &Profile) -> &'static str {
+    match (profile.shell_explicit, profile.capabilities.shell) {
+        (true, true) => "enabled",
+        (true, false) => "disabled (standing opt-out)",
+        (false, _) => "enabled (default; omitted)",
+    }
+}
+
 fn show_profile(
     prompt: &mut dyn Prompt,
     ai_path: &Path,
@@ -203,7 +215,7 @@ fn show_profile(
         );
         println!(
             "  capabilities.shell: {}",
-            if loaded.capabilities.shell { "enabled" } else { "disabled" }
+            shell_setting_label(&loaded)
         );
         println!(
             "  max_inline_output_bytes: {}",
@@ -321,7 +333,14 @@ fn show_profile(
                     cfg.provider_name,
                     if cfg.model.is_empty() { "(no model)" } else { &cfg.model },
                     cfg.context_policy.as_str(),
-                    if cfg.capabilities.shell { "enabled" } else { "disabled" }
+                    // CLI asks default shell on; only an explicit
+                    // profile opt-out disables it (prepare::
+                    // resolve_selection applies the same rule).
+                    if loaded.shell_explicit && !cfg.capabilities.shell {
+                        "disabled"
+                    } else {
+                        "enabled"
+                    }
                 );
             }
             Err(e) => println!("  effective: {e}"),
@@ -732,6 +751,19 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    #[test]
+    fn shell_setting_label_states_the_tri_state() {
+        let mut profile = Profile::builtin_default();
+        assert_eq!(shell_setting_label(&profile), "enabled (default; omitted)");
+        profile.shell_explicit = true;
+        profile.capabilities.shell = false;
+        assert_eq!(shell_setting_label(&profile), "disabled (standing opt-out)");
+        profile.capabilities.shell = true;
+        assert_eq!(shell_setting_label(&profile), "enabled");
+        assert!(PROFILE_HELP.contains("Shell execution is on by default"));
+        assert!(!PROFILE_HELP.contains("omitted/default false"));
+    }
+
     struct NotePrompt {
         notes: Vec<String>,
     }
@@ -791,9 +823,10 @@ mod tests {
 
     #[test]
     fn profile_help_documents_shell_capability_and_agent_override() {
-        assert!(PROFILE_HELP.contains("shell = true/false"), "{PROFILE_HELP}");
-        assert!(PROFILE_HELP.contains("gev -a \"task\""), "{PROFILE_HELP}");
-        assert!(PROFILE_HELP.contains("--agent"), "{PROFILE_HELP}");
+        assert!(PROFILE_HELP.contains("Shell execution is on by default"), "{PROFILE_HELP}");
+        assert!(PROFILE_HELP.contains("shell = false is a standing"), "{PROFILE_HELP}");
+        assert!(PROFILE_HELP.contains("gev --no-shell"), "{PROFILE_HELP}");
+        assert!(PROFILE_HELP.contains("-a/--agent is accepted and does nothing"), "{PROFILE_HELP}");
     }
 
     #[test]

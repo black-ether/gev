@@ -561,6 +561,7 @@ impl EmbeddedOwner {
             }
         };
         self.turn.sfx = crate::sfx::Sfx::new(self.sfx_on);
+        self.quiet_display.begin_turn();
         let Turn { captured, failed, interrupted, sfx: turn_sfx } = &mut self.turn;
         let sink = self.diagnostics.as_ref();
         let report = sink.filter(|_| self.report && !self.quiet);

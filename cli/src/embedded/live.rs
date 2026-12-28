@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use gev_ai::client::Usage;
+use unicode_width::UnicodeWidthChar;
 use gev_ai::exec::ExecutionId;
 use gev_ai::session::{
     FileChange, FileChangeClassification, Outcome, Session, TurnSummary, UsageSums,
@@ -385,6 +386,13 @@ pub(crate) struct QuietDisplay {
 }
 
 impl QuietDisplay {
+    /// Start a turn: the receipt must never reuse the previous
+    /// turn's duration when this turn emits no summary (failed or
+    /// empty answers). The log path is the session's and stays.
+    pub(crate) fn begin_turn(&mut self) {
+        self.duration_ms = None;
+    }
+
     pub(crate) fn set_log_path_from_session(&mut self, session: &Session) {
         if let Some(log) = session.logger() {
             self.log_path = Some(log.session_dir().join("events.jsonl"));
@@ -907,11 +915,39 @@ fn percentage_color(percentage: f64) -> &'static str {
     if percentage >= 10.0 { YELLOW } else { GREEN }
 }
 
+/// Strip terminal control sequences and control characters from
+/// streamed reasoning text before it reaches the dynamic frame:
+/// provider text must not move the cursor, repaint, or break the
+/// redraw accounting. Newlines and tabs survive (tabs expand in
+/// the window); everything else below space, DEL, and C1 controls
+/// are dropped, as are whole ANSI escape sequences.
+fn sanitize_reasoning(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\x1b' {
+            index = ansi_sequence_len(&chars, index);
+            continue;
+        }
+        if ch == '\n' || ch == '\t' {
+            out.push(ch);
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+        index += 1;
+    }
+    out
+}
+
 /// The visible reasoning window: the streamed text wrapped to the
-/// terminal width, keeping only the last `cap` lines (cap 11 keeps
-/// everything). New lines shift the window up one line at a time.
+/// terminal width in display cells (wide CJK/emoji count 2), keeping
+/// only the last `cap` lines (cap 11 keeps everything). New lines
+/// shift the window up one line at a time.
 fn reasoning_window(text: &str, width: usize, cap: u64) -> Vec<String> {
     let width = resolve_width(Some(width)).max(1);
+    let text = sanitize_reasoning(text);
     let mut lines: Vec<String> = Vec::new();
     for segment in text.split('\n') {
         let segment = segment.trim_end_matches('\r').replace('\t', "    ");
@@ -922,12 +958,13 @@ fn reasoning_window(text: &str, width: usize, cap: u64) -> Vec<String> {
         let mut current = String::new();
         let mut current_width = 0usize;
         for ch in segment.chars() {
-            if current_width == width {
+            let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if current_width > 0 && current_width + char_width > width {
                 lines.push(std::mem::take(&mut current));
                 current_width = 0;
             }
             current.push(ch);
-            current_width += 1;
+            current_width += char_width;
         }
         lines.push(current);
     }
@@ -1362,6 +1399,11 @@ mod tests {
             "gev: completed 2026-01-01T00:00:00.000Z \u{b7} 12.3s \u{b7} log /tmp/sessions/x/events.jsonl"
         );
         assert!(quiet.receipt_line(false, now).starts_with("gev: failed "));
+        // A later turn with no summary must not reuse this duration.
+        quiet.begin_turn();
+        let line = quiet.receipt_line(false, now);
+        assert!(!line.contains("12.3s"), "{line}");
+        assert!(line.contains("log /tmp/sessions/x/events.jsonl"), "{line}");
     }
 
     #[test]
@@ -1491,6 +1533,22 @@ mod tests {
             .join("\n");
         assert_eq!(reasoning_window(&many, 80, 11).len(), 15);
         assert_eq!(reasoning_window(&many, 80, 10).len(), 10);
+    }
+
+    #[test]
+    fn reasoning_window_wraps_by_display_cells_and_sanitises() {
+        // Ten wide chars at width 10 wrap to two 5-char lines, not
+        // one 20-cell line the terminal would wrap itself.
+        let wide = "界".repeat(10);
+        assert_eq!(
+            reasoning_window(&wide, 10, 11),
+            vec!["界".repeat(5), "界".repeat(5)]
+        );
+        // Escape sequences and controls never reach the frame.
+        let hostile = "\x1b[2J\x1b[31mred\x07\x1b]8;;http://x\x07link\x1b]8;;\x07 done";
+        let lines = reasoning_window(hostile, 80, 11);
+        assert_eq!(lines, vec!["redlink done".to_string()]);
+        assert!(lines.iter().all(|line| !line.contains('\x1b')));
     }
 
     #[test]

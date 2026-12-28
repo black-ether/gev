@@ -162,6 +162,7 @@ pub(crate) fn run_plain_loop(
     let mut failure: Option<Box<dyn std::any::Any + Send>> = None;
     loop {
         if let Some(turn) = pending.take() {
+            quiet_display.borrow_mut().begin_turn();
             let mut output = Output::default();
             let display_event = display.clone();
             let capture = display.clone();
