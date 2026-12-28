@@ -891,19 +891,6 @@ fn compact_tokens(tokens: u64) -> String {
     }
 }
 
-fn percent_change(round: u64, previous: Option<u64>, current: Option<u64>) -> Option<i64> {
-    if round <= 1 {
-        return None;
-    }
-    let (current, previous) = (current?, previous?);
-    if previous == 0 {
-        return (current == 0).then_some(0);
-    }
-    Some(
-        (((current as f64 - previous as f64) / previous as f64) * 100.0).round() as i64,
-    )
-}
-
 fn compact_window(tokens: u64) -> String {
     if tokens >= 1_000_000 {
         format!("{:.1}M", tokens as f64 / 1_000_000.0)
@@ -954,37 +941,22 @@ fn reasoning_window(text: &str, width: usize, cap: u64) -> Vec<String> {
     lines
 }
 
-fn stats_part(
-    arrow: &str,
-    current: Option<u64>,
-    previous: Option<u64>,
-    round: u64,
-) -> String {
-    let tokens = current.map(compact_tokens).unwrap_or_else(|| "?".to_string());
-    let bump = percent_change(round, previous, current);
-    match bump {
-        Some(value) => {
-            let color = percentage_color(value as f64);
-            format!("[{arrow}{tokens}|{color}{value}%{GRAY}]")
-        }
-        None => format!("[{arrow}{tokens}]"),
-    }
-}
-
-/// Prompt growth as an absolute token change against the previous
-/// round: a percentage hides bursts behind a large base (a 5k tool
-/// result on a 30k system prompt reads as a mild 17%). Yellow at
-/// +5k or more; decreases (collapse, trim) show in green.
-fn prompt_part(current: Option<u64>, previous: Option<u64>) -> String {
+/// Growth as an absolute token change against the previous round:
+/// a percentage hides bursts behind a large base (a 5k tool result
+/// on a 30k system prompt reads as a mild 17%). Yellow at +5k or
+/// more; decreases (collapse, trim) show in green. For ↑ the total
+/// is the turn's accumulated output, so the delta is this round's
+/// output.
+fn delta_part(arrow: &str, current: Option<u64>, previous: Option<u64>) -> String {
     let tokens = current.map(compact_tokens).unwrap_or_else(|| "?".to_string());
     let (Some(current), Some(previous)) = (current, previous) else {
-        return format!("[↓{tokens}]");
+        return format!("[{arrow}{tokens}]");
     };
     let delta = current as i64 - previous as i64;
     let sign = if delta < 0 { "-" } else { "+" };
     let color = if delta >= 5_000 { YELLOW } else { GREEN };
     format!(
-        "[↓{tokens}|{color}{sign}{}{GRAY}]",
+        "[{arrow}{tokens}|{color}{sign}{}{GRAY}]",
         compact_tokens(delta.unsigned_abs())
     )
 }
@@ -1026,8 +998,8 @@ fn stats_line(
     } else {
         format!(
             "{GRAY}{}·{}",
-            prompt_part(current.prompt, previous_prompt),
-            stats_part("↑", current.completion, previous_completion, round)
+            delta_part("↓", current.prompt, previous_prompt),
+            delta_part("↑", current.completion, previous_completion)
         )
     };
     if let (Some(prompt), Some(window)) = (current.prompt, context_window) {
@@ -1565,7 +1537,7 @@ mod tests {
         assert_eq!(
             line,
             format!(
-                "{GRAY}[↓11k|{GREEN}+1k{GRAY}]·[↑5.5k|{GREEN}9%{GRAY}]{RESET}"
+                "{GRAY}[↓11k|{GREEN}+1k{GRAY}]·[↑5.5k|{GREEN}+450{GRAY}]{RESET}"
             )
         );
 
@@ -1583,27 +1555,27 @@ mod tests {
             .find(|line| line.contains("[↓11k|"))
             .expect("round-two stats line");
         assert!(stats.contains("+1k"));
-        assert!(stats.contains("9%"));
+        assert!(stats.contains("+450"));
         assert!(!stats.contains(YELLOW));
         assert!(stats.contains(GREEN));
     }
 
     #[test]
-    fn prompt_part_shows_absolute_growth_and_decreases() {
+    fn delta_part_shows_absolute_growth_and_decreases() {
         assert_eq!(
-            prompt_part(Some(35_000), Some(30_000)),
+            delta_part("↓", Some(35_000), Some(30_000)),
             format!("[↓35k|{YELLOW}+5k{GRAY}]")
         );
         assert_eq!(
-            prompt_part(Some(34_900), Some(30_000)),
+            delta_part("↓", Some(34_900), Some(30_000)),
             format!("[↓34.9k|{GREEN}+4.9k{GRAY}]")
         );
         assert_eq!(
-            prompt_part(Some(20_000), Some(35_000)),
+            delta_part("↓", Some(20_000), Some(35_000)),
             format!("[↓20k|{GREEN}-15k{GRAY}]")
         );
-        assert_eq!(prompt_part(Some(20_000), None), "[↓20k]");
-        assert_eq!(prompt_part(None, Some(20_000)), "[↓?]");
+        assert_eq!(delta_part("↓", Some(20_000), None), "[↓20k]");
+        assert_eq!(delta_part("↓", None, Some(20_000)), "[↓?]");
     }
 
     #[test]
@@ -1693,7 +1665,7 @@ mod tests {
         assert_eq!(
             round_two,
             &format!(
-                "{GRAY}[↓9.2k|{GREEN}+0{GRAY}]·[↑2k|{YELLOW}100%{GRAY}] · [{YELLOW}14.4%{GRAY}/64k]{RESET}"
+                "{GRAY}[↓9.2k|{GREEN}+0{GRAY}]·[↑2k|{GREEN}+1k{GRAY}] · [{YELLOW}14.4%{GRAY}/64k]{RESET}"
             )
         );
     }
