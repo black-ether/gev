@@ -400,6 +400,16 @@ fn print_resume_header(session: &Session, entry: &SessionEntry, prepared: &Prepa
         rounds_phrase(session.rounds()),
         turns_phrase(session.turn_seq())
     );
+    if let Some(line) = resuming_with_line(
+        &provider,
+        &model,
+        session.last_profile(),
+        &prepared.config.provider_name,
+        &prepared.config.model,
+        &prepared.config.profile_name,
+    ) {
+        eprintln!("{line}");
+    }
     if let Some(answer) = session.last_answer() {
         let _ = chat::write_answer(answer, false);
     }
@@ -409,6 +419,27 @@ fn print_resume_header(session: &Session, entry: &SessionEntry, prepared: &Prepa
             eprintln!("{line}");
         }
     }
+}
+
+/// The header names the session's last provider/model; when resume
+/// resolved something different (current assignment, an explicit
+/// override, a profile whose provider/model changed), say so up
+/// front instead of letting the first turn's announce surprise.
+fn resuming_with_line(
+    last_provider: &str,
+    last_model: &str,
+    last_profile: Option<&str>,
+    provider: &str,
+    model: &str,
+    profile: &str,
+) -> Option<String> {
+    let profile_differs = last_profile.is_some_and(|last| last != profile);
+    if last_provider == provider && last_model == model && !profile_differs {
+        return None;
+    }
+    Some(format!(
+        "resuming with {provider} | {model} (profile {profile})"
+    ))
 }
 
 fn session_delete(args: &[String]) -> i32 {
@@ -508,6 +539,35 @@ mod tests {
         assert_eq!(line.chars().count(), 60);
         assert!(line.contains('…'));
         assert!(line.ends_with(" • 1 round"));
+    }
+
+    #[test]
+    fn resuming_with_line_only_when_resolved_differs() {
+        assert_eq!(
+            resuming_with_line("Gemini", "m1", None, "Gemini", "m1", "default"),
+            None
+        );
+        assert_eq!(
+            resuming_with_line("Gemini", "m1", Some("quiet"), "Gemini", "m1", "quiet"),
+            None
+        );
+        assert_eq!(
+            resuming_with_line(
+                "Gemini",
+                "models/gemini-3.5-flash-lite",
+                None,
+                "OpenRouter",
+                "openrouter/free",
+                "default"
+            )
+            .as_deref(),
+            Some("resuming with OpenRouter | openrouter/free (profile default)")
+        );
+        assert_eq!(
+            resuming_with_line("Gemini", "m1", Some("quiet"), "Gemini", "m1", "default")
+                .as_deref(),
+            Some("resuming with Gemini | m1 (profile default)")
+        );
     }
 
     #[test]
