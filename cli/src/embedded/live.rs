@@ -781,10 +781,12 @@ fn dynamic_execution_line(execution: &Execution, now: Instant, width: usize) -> 
 
 // ---- ANSI-aware dynamic-line width handling ------------------------------
 
+/// Index just past the escape sequence starting at `start`
+/// (chars[start] is ESC). A lone trailing ESC consumes itself.
 fn ansi_sequence_len(chars: &[char], start: usize) -> usize {
     let mut index = start + 1;
     if index >= chars.len() {
-        return 1;
+        return start + 1;
     }
     match chars[index] {
         '[' => {
@@ -1549,6 +1551,10 @@ mod tests {
         let lines = reasoning_window(hostile, 80, 11);
         assert_eq!(lines, vec!["redlink done".to_string()]);
         assert!(lines.iter().all(|line| !line.contains('\x1b')));
+        // A lone trailing ESC (mid-stream chunk boundary) must not
+        // hang the sanitiser.
+        assert_eq!(reasoning_window("ab\x1b", 80, 11), vec!["ab".to_string()]);
+        assert_eq!(reasoning_window("\x1b", 80, 11), vec![String::new()]);
     }
 
     #[test]
