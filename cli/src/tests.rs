@@ -1582,7 +1582,8 @@ fn advanced_help_groups_the_moved_machinery() {
     assert!(all.contains("Restart it to pick up new settings."));
     assert!(all.contains("Shell execution is on by default;"));
     assert!(all.contains("-a/--agent is accepted and does nothing."));
-    assert!(all.contains("Asks with shell execution record by default; -c does not."));
+    assert!(all.contains("force recording this ask"));
+    assert!(all.contains("Asks record by default (shell is on); --log forces"));
     assert!(all.contains("Recordings: ~/.gev/sessions (GEV_AI_LOG_DIR overrides)."));
     assert!(!all.contains("Empty GEV_AI_LOG_DIR"), "logging fine print lives in docs");
     assert!(!all.contains("leading --log"), "logging fine print lives in docs");
