@@ -1007,10 +1007,43 @@ impl Session {
                     outcomes,
                 );
             }
-            if self.textual_tool_nudges < 2
-                && is_textual_shell_call(&response.text)
-            {
-                return self.nudge_textual_tool_call(response, outcomes);
+            if is_textual_shell_call(&response.text) {
+                let execute = self
+                    .turn_config
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.textual_tool_calls_execute);
+                if execute && self.textual_tool_executions < 10 {
+                    let mut response = response;
+                    self.textual_tool_executions += 1;
+                    let arguments = textual_shell_arguments(&response.text)
+                        .expect("detector validated the shape");
+                    response.calls = vec![NativeCall {
+                        ordinal: 0,
+                        provider_index: 0,
+                        provider_call_id: format!(
+                            "textual-{}",
+                            self.textual_tool_executions
+                        ),
+                        name: "shell".to_string(),
+                        decoded_arguments: crate::client::decode_native_call_arguments(
+                            "shell",
+                            &arguments,
+                        ),
+                        arguments_json: arguments,
+                        extras: serde_json::Map::new(),
+                        function_extras: serde_json::Map::new(),
+                    }];
+                    response.finish_reason = Some("tool_calls".to_string());
+                    response.text = String::new();
+                    outcomes.push(Outcome::Notice(
+                        "executing a shell call the model printed as text (textual_tool_calls = \"execute\")"
+                            .into(),
+                    ));
+                    return self.accept_native_response(response, outcomes);
+                }
+                if self.textual_tool_nudges < 2 {
+                    return self.nudge_textual_tool_call(response, outcomes);
+                }
             }
             return self.finish_done(
                 response.usage,
@@ -1784,6 +1817,12 @@ fn is_textual_shell_call(text: &str) -> bool {
         .get("command")
         .and_then(|v| v.as_str())
         .is_some_and(|command| !command.trim().is_empty())
+}
+
+/// The arguments object of a validated textual shell call, as JSON.
+fn textual_shell_arguments(text: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+    value.get("arguments").map(|arguments| arguments.to_string())
 }
 
 /// Loop breaker: three or more identical consecutive shell

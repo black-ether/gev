@@ -600,6 +600,9 @@ pub struct AiConfig {
     /// Live reasoning lines to show while a round streams (resolved
     /// profile setting, 0..=11; 0 off, 11 uncapped).
     pub reasoning_lines: u64,
+    /// Execute a shell call printed as exact JSON text (resolved
+    /// profile setting `textual_tool_calls = "execute"`; default off).
+    pub textual_tool_calls_execute: bool,
     /// Context-management mode (resolved profile setting; `checkpoint`
     /// default, or `off` to stop the feature for the turn).
     pub context_management: ContextManagement,
@@ -665,6 +668,7 @@ impl Default for AiConfig {
             collapse_target_percent: DEFAULT_COLLAPSE_TARGET_PERCENT,
             collapse_protect_recent_segments: DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS,
             reasoning_lines: DEFAULT_REASONING_LINES,
+            textual_tool_calls_execute: false,
             context_management: DEFAULT_CONTEXT_MANAGEMENT,
             intelligent_tool_result_trim: DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
             intelligent_tool_result_trim_threshold_bytes:
@@ -1554,6 +1558,7 @@ pub fn config_for(
         collapse_target_percent: DEFAULT_COLLAPSE_TARGET_PERCENT,
         collapse_protect_recent_segments: DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS,
         reasoning_lines: DEFAULT_REASONING_LINES,
+        textual_tool_calls_execute: false,
         context_management: DEFAULT_CONTEXT_MANAGEMENT,
         intelligent_tool_result_trim: DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
         intelligent_tool_result_trim_threshold_bytes:

@@ -142,6 +142,10 @@ pub struct Profile {
     /// Live reasoning lines shown while streaming; omitted means 0
     /// (off). Accepted range is 0..=11, where 11 means uncapped.
     pub reasoning_lines: Option<u64>,
+    /// Execute exact textual shell JSON (`"execute"`); omitted/`"off"`
+    /// means nudge only. For local models whose template cannot emit
+    /// native tool calls.
+    pub textual_tool_calls: Option<bool>,
     /// Context-management mode (`"checkpoint"` default, or `"off"`).
     pub context_management: Option<ContextManagement>,
     /// Model-directed tool-result trimming (`"on"` default, or `"off"`).
@@ -428,7 +432,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     let table = value
         .as_table()
         .ok_or_else(|| malformed("the file does not hold a TOML table".to_string()))?;
-    const KEYS: [&str; 19] = [
+    const KEYS: [&str; 20] = [
         "provider",
         "model",
         "system_prompt_extra",
@@ -442,6 +446,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         "collapse_target_percent",
         "collapse_protect_recent_segments",
         "reasoning_lines",
+        "textual_tool_calls",
         "context_management",
         "intelligent_tool_result_trim",
         "intelligent_tool_result_trim_threshold_bytes",
@@ -452,7 +457,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     for key in table.keys() {
         if !KEYS.contains(&key.as_str()) {
             return Err(malformed(format!(
-                "unknown key '{key}' — a profile may only set provider, model, system_prompt_extra, context_policy, max_inline_output_bytes, max_inline_output_lines, max_parallel_shell_calls, checkpoint_activation_percent, checkpoint_interval_rounds, collapse_trigger_percent, collapse_target_percent, collapse_protect_recent_segments, reasoning_lines, context_management, intelligent_tool_result_trim, intelligent_tool_result_trim_threshold_bytes, intelligent_tool_result_trim_bypass_extensions, intelligent_tool_result_trim_bypass_paths and [capabilities] (credentials and endpoints belong to provider definitions, never to a profile)"
+                "unknown key '{key}' — a profile may only set provider, model, system_prompt_extra, context_policy, max_inline_output_bytes, max_inline_output_lines, max_parallel_shell_calls, checkpoint_activation_percent, checkpoint_interval_rounds, collapse_trigger_percent, collapse_target_percent, collapse_protect_recent_segments, reasoning_lines, textual_tool_calls, context_management, intelligent_tool_result_trim, intelligent_tool_result_trim_threshold_bytes, intelligent_tool_result_trim_bypass_extensions, intelligent_tool_result_trim_bypass_paths and [capabilities] (credentials and endpoints belong to provider definitions, never to a profile)"
             )));
         }
     }
@@ -625,6 +630,18 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
             Some(number as u64)
         }
     };
+    let textual_tool_calls = match table.get("textual_tool_calls") {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some("execute") => Some(true),
+            Some("off") => Some(false),
+            _ => {
+                return Err(malformed(
+                    "'textual_tool_calls' must be \"execute\" or \"off\"".to_string(),
+                ))
+            }
+        },
+    };
     let context_management = match table.get("context_management") {
         None => None,
         Some(value) => {
@@ -782,6 +799,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         collapse_target_percent,
         collapse_protect_recent_segments,
         reasoning_lines,
+        textual_tool_calls,
         context_management,
         intelligent_tool_result_trim,
         intelligent_tool_result_trim_threshold_bytes,
@@ -1031,6 +1049,16 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
             profile.reasoning_lines.unwrap_or(DEFAULT_REASONING_LINES)
         ));
     }
+    if explicit || profile.textual_tool_calls.is_some() {
+        text.push_str(&format!(
+            "textual_tool_calls = {}\n",
+            basic(if profile.textual_tool_calls.unwrap_or(false) {
+                "execute"
+            } else {
+                "off"
+            })
+        ));
+    }
     if explicit || profile.context_management.is_some() {
         text.push_str(&format!(
             "context_management = {}\n",
@@ -1122,6 +1150,7 @@ pub fn profile_template(name: &str) -> String {
          # collapse_target_percent = 40\n\
          # collapse_protect_recent_segments = 1\n\
          # reasoning_lines = 0\n\
+         # textual_tool_calls = \"off\"\n\
          # context_management = \"checkpoint\"\n\
          # intelligent_tool_result_trim = \"on\"\n\
          # intelligent_tool_result_trim_threshold_bytes = 8192\n\
@@ -1239,6 +1268,9 @@ pub struct ProfileChanges {
     /// `Some(Some(n))` sets live reasoning lines (0..=11, 11 uncapped);
     /// `Some(None)` clears it back to the intrinsic default of 0.
     pub reasoning_lines: Option<Option<u64>>,
+    /// `Some(Some(true))` sets `textual_tool_calls = "execute"`;
+    /// `Some(None)` clears it back to off.
+    pub textual_tool_calls: Option<Option<bool>>,
     /// `Some(Some(mode))` sets the context-management mode; `Some(None)`
     /// clears it back to the intrinsic `"checkpoint"` default.
     pub context_management: Option<Option<ContextManagement>>,
@@ -1378,6 +1410,15 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
         if let Some(value) = change {
             set_scalar_span(&mut out, key, value.as_ref().map(|n| n.to_string()));
         }
+    }
+    if let Some(execute) = &changes.textual_tool_calls {
+        set_scalar_span(
+            &mut out,
+            "textual_tool_calls",
+            execute
+                .as_ref()
+                .map(|execute| basic(if *execute { "execute" } else { "off" })),
+        );
     }
     if let Some(mode) = &changes.context_management {
         set_scalar_span(
@@ -2672,6 +2713,7 @@ fn apply_profile_limits(cfg: &mut AiConfig, profile: &Profile) {
     cfg.reasoning_lines = profile
         .reasoning_lines
         .unwrap_or(DEFAULT_REASONING_LINES);
+    cfg.textual_tool_calls_execute = profile.textual_tool_calls.unwrap_or(false);
     cfg.context_management = profile
         .context_management
         .unwrap_or(DEFAULT_CONTEXT_MANAGEMENT);
@@ -4232,6 +4274,22 @@ mod nt1_step4_profile_tests {
             assert!(err.contains(target), "{text}: {err}");
             assert!(err.contains(trigger), "{text}: {err}");
         }
+    }
+
+    #[test]
+    fn textual_tool_calls_profile_setting_validates_and_resolves() {
+        let profile = parse_profile(
+            "t",
+            "provider = \"Alpha\"\ntextual_tool_calls = \"execute\"\n",
+        )
+        .unwrap();
+        assert_eq!(profile.textual_tool_calls, Some(true));
+        let rendered = render_profile(&profile, None);
+        assert!(rendered.contains("textual_tool_calls = \"execute\""), "{rendered}");
+        let err = parse_profile("t", "provider = \"Alpha\"\ntextual_tool_calls = \"yes\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("textual_tool_calls"), "{err}");
     }
 
     #[test]

@@ -170,6 +170,7 @@ fn cfg(base_url: &str) -> AiConfig {
         intelligent_tool_result_trim_bypass_paths: Vec::new(),
         segment_retention: gev_ai::client::SegmentRetention::Keep,
         reasoning_lines: 0,
+        textual_tool_calls_execute: false,
         sfx: false,
         log_dir: None,
         profile_name: "default".to_string(),
