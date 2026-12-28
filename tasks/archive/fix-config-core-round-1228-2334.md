@@ -1,8 +1,8 @@
 Agent: DeepSeek-V4.1-Flash-1214
 Start time: 2026-12-28 23:34 +0800
-End time:
+End time: 2026-12-29 00:04 +0800
 
-- Outcome:
+- Outcome: Fixed the config-core round blockers: detection is gated on a real host cache target (no loopback gating) with provider+model tagging and identity-change retry; page tiny-height rendering and terminal Drop restore are safe; inline edits protect dirty input on mouse actions and ignore wheel; model completion fetch is non-blocking with in-place failure/retry; profile picker can assign gev/editor and distinguishes assigned vs editing; named-only warnings cover provider/model/context_policy/system_prompt_extra; named profiles carry global sfx; CLI documents send one whole-file framing regardless of context_policy. All required Windows suites ran once; every target passed except the known pre-existing `se3_embedded::interrupt_guard_restores_the_previous_handler` timing failure. Committed on feat/config-core; not pushed/merged and no CI dispatched.
 
 ## Requirements checklist
 
@@ -14,8 +14,8 @@ End time:
 - [x] Profile switcher assign action (gev profile use semantics; editor if cheap) and distinguish assigned vs editing profile in title/page.
 - [x] Carry sfx setting through named-profile resolution (`resolve_profile_config` and `apply_profile_overrides`) with regression test.
 - [x] CLI documents feed whole file content in one framing ignoring context_policy; update old framing tests; daemon document path matches embedded bytes.
-- [ ] Windows-native verification once each: ai full (lib + all integration targets), cli bin + 8 named targets, tui lib + every target, root rrg package; report per-target counts and verbatim failures (except known se3 interrupt timing).
-- [ ] Commit on feat/config-core; do not push or dispatch CI unless authorized (stop for Ether verification).
+- [x] Windows-native verification once each: ai full (lib + all integration targets), cli bin + 8 named targets, tui lib + every target, root rrg package; report per-target counts and verbatim failures (except known se3 interrupt timing).
+- [x] Commit on feat/config-core; do not push or dispatch CI unless authorized (stop for Ether verification).
 
 ## What changed
 
@@ -33,7 +33,32 @@ Detection is gated by the host-supplied cache path, not by network address; its 
 
 ## Verification
 
+Windows-native full suites run once after the implementation commit `a7ff214`, default parallel harness, `--no-fail-fast` (shared repo target):
+
+- `cargo test --manifest-path ai/Cargo.toml --no-fail-fast` — exit 0:
+  - lib: **772 passed, 0 failed, 0 ignored**.
+  - ai_client: 13 passed; ai_host_proof: 5; ai_native_wire: 21; ai_real_provider: 2; ai_session: 11; ai_stored: 3; c1_downgrade_gate: 1; context_segments: 61; se1_collector_memory: 1; se1_collector_perf: 0 passed, 1 ignored; se1_embedded_log: 6; se1_shell_collector: 8; se1_shell_collector_native: 5; se1_shell_context_bound: 6; se1_shell_custody: 5; se1_shell_events: 3; se1_shell_file_tracking: 6; se1_shell_foundation: 15; se1_shell_limits: 9; se1_shell_logger_attachment: 5; se1_shell_native: 7; se1_shell_parallel: 10; se1_shell_parallel_spool: 4; se1_shell_raw_output: 5; se1_shell_recording: 2; se1_shell_turn_summary: 2; se1_shell_windows: 2; se2b3_windows: 5; se2a1_unix, se2a1_unix_probes, se2a1_unix_reclamation, se2a2_unix, se2a3_unix, se2h2_unix, se2h3a_macos_probes, se2h3b_linux, se2h3b_macos, se3_a_admission: 0 passed (platform-gated). All 0 failed.
+- `cargo test --manifest-path cli/Cargo.toml --no-fail-fast` — exit 101 only for the known se3 target failure:
+  - bin `gev`: **287 passed, 0 failed, 3 ignored**; cli_ask: 40 passed; cli_command: 11; cli_delegate: 26; cli_model: 6; cli_pipes: 54; cli_recovery: 1; cli_setup: 3; se3_embedded: **77 passed, 1 failed, 0 ignored**.
+  - Known pre-existing failure verbatim:
+    ```
+    ---- interrupt_guard_restores_the_previous_handler stdout ----
+
+    thread 'interrupt_guard_restores_the_previous_handler' (23564) panicked at tests\se3_embedded.rs:118:5:
+
+    thread 'child' (32684) panicked at tests\..\src\..\tests\support\se3_cases.rs:127:9:
+    assertion failed: start.elapsed() < Duration::from_secs(10)
+    ```
+- `cargo test --manifest-path tui/Cargo.toml --no-fail-fast` — exit 0: lib **715 passed, 0 failed, 0 ignored**; main bin 7 passed; ai_a7a 5; golden 2; highlight 9; state_cli 2. All 0 failed.
+- `cargo test --no-fail-fast` (root rrg package) — exit 0: lib **197 passed, 0 failed, 0 ignored**; main bin 0; cli 46 passed; extraction_comments 9; extraction_stats 3; property 4; snapshots 2. All 0 failed.
+
+No other failures; no WSL/Linux runs. `cargo check --manifest-path cli/Cargo.toml --all-targets` and `cargo check --manifest-path tui/Cargo.toml --all-targets` were clean. Dependency closure check showed only the approved `ratatui-core` and `ratatui-crossterm` ratatui-family crates in gev-cli (no rrg/tree-sitter/syntect).
+
 ## Left over
+
+- The known pre-existing `se3_embedded::interrupt_guard_restores_the_previous_handler` Windows timing failure remains (named above; not chased per prompt).
+- Out-of-scope items remain untouched: gev model retirement/key entry, thinking level, RAM/CPU caps, editor/gevh settings surfaces.
+- Work is committed on `feat/config-core` at `a7ff214` plus the closing record commit; not pushed, merged, or dispatched to CI (stopped for Ether verification).
 
 ## Original prompt
 Follow Flowork
