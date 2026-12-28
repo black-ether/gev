@@ -38,6 +38,18 @@ const TYPING_CLIPS: &[(&[u8], Duration)] = &[
     ),
 ];
 
+/// Git clips (freesound.org, optimized to 16 kHz mono like the
+/// typing clips): space-missile launch for `git push`, success
+/// chime for `git commit`. Played instead of a typing clip.
+const GIT_PUSH_CLIP: (&[u8], Duration) = (
+    include_bytes!("../assets/sfx/git-push-missile.wav"),
+    Duration::from_millis(1_700),
+);
+const GIT_COMMIT_CLIP: (&[u8], Duration) = (
+    include_bytes!("../assets/sfx/git-commit-success.wav"),
+    Duration::from_millis(420),
+);
+
 const SAMPLE_RATE: u32 = 16_000;
 const TADA_LEN: Duration = Duration::from_millis(850);
 const ERROR_LEN: Duration = Duration::from_millis(380);
@@ -91,12 +103,13 @@ impl Sfx {
             return;
         }
         match outcome {
-            Outcome::ExecutionStarted { .. } => {
+            Outcome::ExecutionStarted { command, .. } => {
                 // One clip per command, played once. A long
                 // command does not loop it; parallel starts
                 // replace the clip (single-channel playback).
+                // git push / git commit get their own clips.
                 self.running.fetch_add(1, Ordering::SeqCst);
-                let (clip, len) = pick_clip();
+                let (clip, len) = clip_for_command(command);
                 self.sound_until = Some(Instant::now() + len);
                 self.player.play_once(clip);
                 self.schedule_waiting_pings(len);
@@ -207,6 +220,100 @@ impl Drop for Sfx {
         if self.sound_until.is_some() {
             self.player.stop();
         }
+    }
+}
+
+/// The clip for one command execution: git push / git commit
+/// get their own, everything else a random typing clip.
+fn clip_for_command(command: &str) -> (&'static [u8], Duration) {
+    match git_subcommand(command) {
+        Some("push") => GIT_PUSH_CLIP,
+        Some("commit") => GIT_COMMIT_CLIP,
+        _ => pick_clip(),
+    }
+}
+
+/// Detect a `git push` / `git commit` invocation in a shell
+/// command string. `git` must sit at a command position (start
+/// of the string or after `;`, `&`, `|`, `(`, or a newline),
+/// optionally behind `VAR=value` assignments; git's global
+/// options (`-C dir`, `-c k=v`, `--git-dir=...`, flags) are
+/// skipped to reach the subcommand. Best-effort: a quoted
+/// string containing `&& git push` can false-positive.
+fn git_subcommand(command: &str) -> Option<&str> {
+    // Tokenize on whitespace and shell separators, remembering
+    // which tokens start a command.
+    let mut tokens: Vec<(&str, bool)> = Vec::new();
+    let mut command_position = true;
+    let mut start: Option<usize> = None;
+    for (i, c) in command.char_indices() {
+        if c.is_whitespace() || ";|&()".contains(c) {
+            if let Some(begin) = start.take() {
+                tokens.push((&command[begin..i], command_position));
+                command_position = false;
+            }
+            if ";|&(
+".contains(c) {
+                command_position = true;
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(begin) = start {
+        tokens.push((&command[begin..], command_position));
+    }
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let (token, at_command) = tokens[i];
+        i += 1;
+        if !at_command {
+            continue;
+        }
+        // Skip leading VAR=value assignments.
+        let mut token = token;
+        while is_env_assignment(token) && i < tokens.len() {
+            token = tokens[i].0;
+            i += 1;
+        }
+        let program = token
+            .trim_matches(|c| c == '"' || c == '\'')
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(token)
+            .to_ascii_lowercase();
+        if program != "git" && program != "git.exe" {
+            continue;
+        }
+        // Skip git global options to reach the subcommand.
+        while i < tokens.len() {
+            let arg = tokens[i].0;
+            i += 1;
+            if matches!(arg, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path") {
+                i += 1; // skip the option's value
+            } else if arg.starts_with('-') {
+                continue;
+            } else if arg == "push" || arg == "commit" {
+                return Some(if arg == "push" { "push" } else { "commit" });
+            } else {
+                break;
+            }
+        }
+    }
+    None
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    match token.split_once('=') {
+        Some((name, _)) => {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
+        }
+        None => false,
     }
 }
 
@@ -328,7 +435,11 @@ fn play(wav_bytes: &[u8], _player: &Player) {
     extern "system" {
         fn PlaySoundW(psz_sound: *const u16, hmod: *mut std::ffi::c_void, fdw_sound: u32) -> i32;
     }
-    let leaked: &'static [u8] = match TYPING_CLIPS.iter().find(|(clip, _)| std::ptr::eq(*clip, wav_bytes)) {
+    let leaked: &'static [u8] = match TYPING_CLIPS
+        .iter()
+        .chain([&GIT_PUSH_CLIP, &GIT_COMMIT_CLIP])
+        .find(|(clip, _)| *clip == wav_bytes)
+    {
         Some((clip, _)) => clip,
         None => Box::leak(wav_bytes.to_vec().into_boxed_slice()),
     };
@@ -500,6 +611,43 @@ mod tests {
         assert!(execution_failed("timed_out", None, "complete"));
         assert!(execution_failed("spawn_failed", None, "complete"));
         assert!(!execution_failed("cancelled", None, "complete"));
+    }
+
+    #[test]
+    fn git_subcommand_detects_push_and_commit() {
+        assert_eq!(git_subcommand("git push origin main"), Some("push"));
+        assert_eq!(git_subcommand("git commit -m fix"), Some("commit"));
+        assert_eq!(git_subcommand("git -C repo push"), Some("push"));
+        assert_eq!(git_subcommand("git -c user.name=x commit"), Some("commit"));
+        assert_eq!(git_subcommand("cd repo && git push"), Some("push"));
+        assert_eq!(git_subcommand("git status; git commit -am wip"), Some("commit"));
+        assert_eq!(git_subcommand("git.exe push"), Some("push"));
+        assert_eq!(git_subcommand("GIT_TRACE=1 git push"), Some("push"));
+        assert_eq!(git_subcommand("echo git push"), None);
+        assert_eq!(git_subcommand("git status"), None);
+        assert_eq!(git_subcommand("cargo test"), None);
+    }
+
+    #[test]
+    fn clip_for_command_picks_git_clips_without_running_git() {
+        // Selection is pure string matching at execution start,
+        // so it can be verified with no real commit or push.
+        let (clip, len) = clip_for_command("git push origin main");
+        assert_eq!(clip, GIT_PUSH_CLIP.0);
+        assert_eq!(len, Duration::from_millis(1_700));
+        let (clip, len) = clip_for_command("git commit -m fix");
+        assert_eq!(clip, GIT_COMMIT_CLIP.0);
+        assert_eq!(len, Duration::from_millis(420));
+        let (clip, _) = clip_for_command("cargo test");
+        assert!(TYPING_CLIPS.iter().any(|(typing, _)| clip == *typing));
+    }
+
+    #[test]
+    fn git_clips_are_embedded() {
+        for (clip, _) in [GIT_PUSH_CLIP, GIT_COMMIT_CLIP] {
+            assert_eq!(&clip[0..4], b"RIFF");
+            assert!(clip.len() > 44);
+        }
     }
 
     #[test]
