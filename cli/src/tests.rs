@@ -1969,7 +1969,7 @@ fn flow_ask(
             store,
             log_dir_cfg.as_deref(),
             false,
-            false,
+            true,
             false,
         ) {
             Ok(answer) => (0, Some(answer)),
@@ -2260,7 +2260,7 @@ fn a8b_cli_setup_is_usable_by_the_editor_surface() {
         Some(store),
         None,
         false,
-        false,
+        true,
         "Stub Interop | test",
         CLI_SYSTEM_PROMPT,
         gev_ai::context::HostPromptKind::Cli,
@@ -2327,7 +2327,7 @@ fn a8d_dispatch_proceeds_after_configuration_changed_since_prepare() {
         store,
         log_dir_cfg.as_deref(),
         false,
-        false,
+        true,
         false,
     )
     .expect("the operation keeps the prepared configuration and dispatches");
@@ -2643,7 +2643,7 @@ fn se3_c1_secret_service_does_not_gate_shell() {
             Ok(shell_scope::ShellPreparation::Enabled(Some(_)))
         ));
         let answer = dispatch_plain_after_prepare(
-            &Turn::bare("question"), &prepared.config, prepared.store, Some(""), false, false,
+            &Turn::bare("question"), &prepared.config, prepared.store, Some(""), false, true, false,
         ).unwrap();
         assert_eq!(answer, FLOW_REPLY);
         return;
@@ -2720,7 +2720,7 @@ fn se1_f_predispatch_accepts_equivalent_default_capabilities() {
         store,
         log_dir_cfg.as_deref(),
         false,
-        false,
+        true,
         false,
     )
     .expect("the prepared configuration still dispatches");
@@ -2754,7 +2754,7 @@ fn a8d_predispatch_ignores_an_unrelated_providers_change() {
         store,
         log_dir_cfg.as_deref(),
         false,
-        false,
+        true,
         false,
     )
     .expect("the turn dispatches under its prepared resolution");
@@ -2833,7 +2833,7 @@ fn a8d_predispatch_refuses_a_change_made_during_interactive_setup() {
         store,
         log_dir_cfg.as_deref(),
         false,
-        false,
+        true,
         false,
     );
     assert_eq!(result.as_deref(), Ok(FLOW_REPLY), "the prepared configuration dispatches");
@@ -2870,7 +2870,7 @@ fn flow_command(
             store,
             log_dir_cfg.as_deref(),
             false,
-            false,
+            true,
             dialect,
             basis,
         ) {
@@ -2958,12 +2958,12 @@ fn a8h_command_dispatch_proceeds_after_configuration_change() {
         store,
         log_dir_cfg.as_deref(),
         false,
-        false,
+        true,
         ShellDialect::Bash,
         ShellBasis::Explicit,
     );
     assert_eq!(result.as_deref(), Ok(FLOW_REPLY));
-    assert_eq!(stub.heads().len(), 1, "the prepared endpoint handled the request");
+    assert_eq!(stub.chat_heads().len(), 1, "the prepared endpoint handled the request");
     assert_eq!(stub.dropped(), 0);
 }
 

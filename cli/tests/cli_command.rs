@@ -73,14 +73,14 @@ fn serve_connection(
     let mut body_at = None;
     while body_at.is_none() {
         match stream.read(&mut chunk) {
-            Ok(0) => return false,
+            Ok(0) => return true,
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if let Some(pos) = find(&buf, b"\r\n\r\n") {
                     body_at = Some(pos + 4);
                 }
             }
-            Err(_) => return false,
+            Err(_) => return true,
         }
     }
     let body_at = body_at.unwrap();
@@ -99,6 +99,17 @@ fn serve_connection(
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
             Err(_) => return false,
         }
+    }
+    if head.lines().next().is_some_and(|line| line.contains("/models")) {
+        let body = "{\"data\":[]}";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        return true;
     }
     lock_unpoisoned(seen_heads).push(head);
     lock_unpoisoned(seen_bodies)
@@ -743,11 +754,7 @@ fn no_clipboard_sequence_reaches_captured_output() {
 }
 
 #[test]
-fn command_logging_is_opt_in_only() {
-    // The ask's contract, carried over: no --log,
-    // no log files — even with a log directory
-    // configured. With --log, the session log
-    // lands as the ask's does.
+fn command_recording_follows_profile_and_flags() {
     let stub = start_stub(COMMAND);
     let home = stored_home("logging", &stub);
     let profiles = home.ai().parent().unwrap().join("profiles");
@@ -756,33 +763,52 @@ fn command_logging_is_opt_in_only() {
         profiles.join("research.toml"),
         "provider = \"Cli Alpha\"\n[capabilities]\nshell = true\n",
     ).unwrap();
+    std::fs::write(
+        profiles.join("no-rec.toml"),
+        "provider = \"Cli Alpha\"\nrecording = \"off\"\n",
+    ).unwrap();
     let logs = home.root.join("logs");
+    let count_sessions = || -> usize {
+        let mut count = 0;
+        let mut stack = if logs.exists() { vec![logs.clone()] } else { Vec::new() };
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("the log tree reads") {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.ends_with("events.jsonl") {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    // Default recording is on, independent of shell capability or -c.
     let output = home.run_with_env(
         &["--profile", "research", "-c", "list files", "--shell", "bash"],
         &[("GEV_AI_LOG_DIR", logs.as_path())],
     );
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-    assert!(!logs.exists(), "a default -c run creates no log directory");
+    assert_eq!(count_sessions(), 1, "a default -c run records");
+    // --no-log overrides the profile default for this invocation.
     let output = home.run_with_env(
-        &["--log", "--profile", "research", "-c", "list files", "--shell", "bash"],
+        &["--no-log", "--profile", "research", "-c", "list files", "--shell", "bash"],
         &[("GEV_AI_LOG_DIR", logs.as_path())],
     );
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-    let mut found = Vec::new();
-    let mut stack = vec![logs.clone()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).expect("the log tree reads") {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                found.push(path);
-            }
-        }
-    }
-    assert!(
-        found.iter().any(|p| p.ends_with("events.jsonl")),
-        "the --log run wrote its session log: {found:?}"
+    assert_eq!(count_sessions(), 1, "--no-log wrote nothing");
+    // A profile recording=off suppresses recording; --log forces it on.
+    let output = home.run_with_env(
+        &["--profile", "no-rec", "-c", "list files", "--shell", "bash"],
+        &[("GEV_AI_LOG_DIR", logs.as_path())],
     );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(count_sessions(), 1, "profile recording=off wrote nothing");
+    let output = home.run_with_env(
+        &["--log", "--profile", "no-rec", "-c", "list files", "--shell", "bash"],
+        &[("GEV_AI_LOG_DIR", logs.as_path())],
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(count_sessions(), 2, "--log forced recording on");
     assert_eq!(stub.dropped(), 0);
 }

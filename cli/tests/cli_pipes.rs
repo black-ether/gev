@@ -75,20 +75,20 @@ fn serve_connection(
     seen_heads: &Mutex<Vec<String>>,
     seen_bodies: &Mutex<Vec<String>>,
     send: impl FnOnce(&mut std::net::TcpStream, &str) -> bool,
-) -> bool {
+) -> Option<bool> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut body_at = None;
     while body_at.is_none() {
         match stream.read(&mut chunk) {
-            Ok(0) => return false,
+            Ok(0) => return Some(true),
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if let Some(pos) = find(&buf, b"\r\n\r\n") {
                     body_at = Some(pos + 4);
                 }
             }
-            Err(_) => return false,
+            Err(_) => return Some(true),
         }
     }
     let body_at = body_at.unwrap();
@@ -103,15 +103,26 @@ fn serve_connection(
         .unwrap_or(0);
     while buf.len() < body_at + len {
         match stream.read(&mut chunk) {
-            Ok(0) => return false,
+            Ok(0) => return Some(false),
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(_) => return false,
+            Err(_) => return Some(false),
         }
+    }
+    if head.lines().next().is_some_and(|line| line.contains("/models")) {
+        let body = "{\"data\":[]}";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        return None;
     }
     lock_unpoisoned(seen_heads).push(head);
     lock_unpoisoned(seen_bodies)
         .push(String::from_utf8_lossy(&buf[body_at..body_at + len]).into_owned());
-    send(stream, chat_response)
+    Some(send(stream, chat_response))
 }
 
 /// A stub that answers each request with the next
@@ -159,12 +170,14 @@ fn start_response_stub(
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
             let response = &responses[served.min(responses.len() - 1)];
-            if !serve_connection(&mut stream, response, &seen_heads, &seen_bodies, |stream, response| {
+            if let Some(ok) = serve_connection(&mut stream, response, &seen_heads, &seen_bodies, |stream, response| {
                 send(served, stream, response)
             }) {
-                dropped_count.fetch_add(1, Ordering::SeqCst);
+                if !ok {
+                    dropped_count.fetch_add(1, Ordering::SeqCst);
+                }
+                served += 1;
             }
-            served += 1;
         }
     });
     Stub {
@@ -638,7 +651,7 @@ fn a_document_ask_writes_no_log_files_without_the_log_flag() {
     let home = stored_home("pipenolog", &stub);
     let logs = home.root.join("logs");
     let output = home.run_stdin(
-        &["--no-shell", "summarise this"],
+        &["--no-shell", "--no-log", "summarise this"],
         b"some piped document\n",
         &[("GEV_AI_LOG_DIR", &logs)],
     );
@@ -694,7 +707,7 @@ fn a_source_file_asks_as_plain_text_without_invoking_rrg() {
         let _ = std::fs::remove_file(&record);
         let output = home.run_layout(
             &layout,
-            &["--no-shell", "--file", doc.to_str().unwrap(), "what does alpha do"],
+            &["--no-shell", "--no-log", "--file", doc.to_str().unwrap(), "what does alpha do"],
             &layout.path_dir,
             &[
                 ("FAKE_RRG_MODE", mode),
@@ -804,7 +817,7 @@ fn a_source_file_without_rrg_still_sends_the_plain_document() {
     std::fs::write(&doc, ALPHA_DOC).unwrap();
     let output = home.run_layout(
         &layout,
-        &["--no-shell", "--file", doc.to_str().unwrap(), "what does alpha do"],
+        &["--no-shell", "--no-log", "--file", doc.to_str().unwrap(), "what does alpha do"],
         &layout.empty_dir,
         &[],
         b"",
@@ -1471,12 +1484,16 @@ fn daemon_executes_through_its_own_proxy_environment() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(stdout(&output), format!("{REPLY}\n"));
     let heads = lock_unpoisoned(&proxy.heads).clone();
-    assert_eq!(heads.len(), 1, "exactly one request traversed the proxy");
+    let chat: Vec<&String> = heads
+        .iter()
+        .filter(|head| head.starts_with("POST http://provider.test:"))
+        .collect();
+    assert_eq!(chat.len(), 1, "exactly one chat request traversed the proxy");
     assert!(
-        heads[0].starts_with("POST http://provider.test:"),
+        chat[0].starts_with("POST http://provider.test:"),
         "plain-http through a proxy is absolute-form under reqwest \
          (the recorded G7 delta from ureq's CONNECT): {}",
-        heads[0]
+        chat[0]
     );
     assert_eq!(stub.bodies().len(), 1, "the proxy forwarded to the stub");
     assert_eq!(stub.dropped(), 0);

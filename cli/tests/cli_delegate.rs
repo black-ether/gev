@@ -1806,14 +1806,14 @@ fn serve_connection(
     let mut body_at = None;
     while body_at.is_none() {
         match stream.read(&mut chunk) {
-            Ok(0) => return false,
+            Ok(0) => return true,
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if let Some(pos) = find(&buf, b"\r\n\r\n") {
                     body_at = Some(pos + 4);
                 }
             }
-            Err(_) => return false,
+            Err(_) => return true,
         }
     }
     let body_at = body_at.unwrap();
@@ -1832,6 +1832,17 @@ fn serve_connection(
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
             Err(_) => return false,
         }
+    }
+    if head.lines().next().is_some_and(|line| line.contains("/models")) {
+        let body = "{\"data\":[]}";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        return true;
     }
     lock_unpoisoned(seen_heads).push(head);
     stream.write_all(chat_response.as_bytes()).is_ok() && stream.flush().is_ok()

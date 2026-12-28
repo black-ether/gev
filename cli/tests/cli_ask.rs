@@ -82,14 +82,17 @@ fn serve_connection(
     let mut body_at = None;
     while body_at.is_none() {
         match stream.read(&mut chunk) {
-            Ok(0) => return false,
+            // A background context-window probe may be cancelled by process
+            // exit before sending a complete request; it is not a dropped
+            // provider connection.
+            Ok(0) => return true,
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if let Some(pos) = find(&buf, b"\r\n\r\n") {
                     body_at = Some(pos + 4);
                 }
             }
-            Err(_) => return false,
+            Err(_) => return true,
         }
     }
     let body_at = body_at.unwrap();
