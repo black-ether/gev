@@ -715,6 +715,10 @@ pub struct Session {
     request_projected_bytes: Option<usize>,
     /// One reactive length-rejection recovery is allowed per provider round.
     round_recovery_attempted: bool,
+    /// Textual tool-call nudges spent this turn (cap 2): a model
+    /// that prints the shell call as JSON text instead of emitting
+    /// it natively gets told to use the tool, not executed.
+    textual_tool_nudges: u32,
     /// Tool consumptions carried by the in-flight round, reused if a length
     /// rejection redispatches that round.
     inflight_consumes: Vec<ailog::ToolConsumption>,
@@ -905,6 +909,7 @@ impl Session {
             turn_config: None,
             request_projected_bytes: None,
             round_recovery_attempted: false,
+            textual_tool_nudges: 0,
             inflight_consumes: Vec::new(),
             shell_advertised: false,
             pending_batch: None,
@@ -1416,6 +1421,7 @@ impl Session {
             Err(refusal) => return SendOutcome::Refused(refusal),
         };
         self.cap_warned = false;
+        self.textual_tool_nudges = 0;
         // The send is committed: the turn starts here,
         // before the first request goes out. The turn
         // sequence advances whether or not a logger is

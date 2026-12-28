@@ -757,6 +757,10 @@ impl Session {
             messages.push(Message::user(tool_trims::solicitation_note(noted_order)));
             pinned.push(true);
         }
+        if let Some(note) = repeated_refusal_note(history) {
+            messages.push(Message::user(note));
+            pinned.push(true);
+        }
         if armed {
             messages.push(Message::user(segments::SOLICITATION_NOTE));
             pinned.push(true);
@@ -1003,6 +1007,11 @@ impl Session {
                     outcomes,
                 );
             }
+            if self.textual_tool_nudges < 2
+                && is_textual_shell_call(&response.text)
+            {
+                return self.nudge_textual_tool_call(response, outcomes);
+            }
             return self.finish_done(
                 response.usage,
                 response.reasoning_replay,
@@ -1090,6 +1099,59 @@ impl Session {
             disposition: AnswerDisposition::ToolBatch,
         });
         self.advance_native_batch(outcomes)
+    }
+
+    /// The model printed the shell call as JSON text instead of
+    /// emitting it through the tool channel (qwen2.5-coder via
+    /// Ollama, 2026-12-28). Do not execute prose: record the
+    /// assistant text, tell it to use the tool, and redispatch.
+    /// Capped at two nudges per turn by the caller.
+    fn nudge_textual_tool_call(
+        &mut self,
+        response: CompletedResponse,
+        outcomes: &mut Vec<Outcome>,
+    ) -> PollEnd {
+        self.textual_tool_nudges += 1;
+        self.cur_answer.clear();
+        self.cur_reasoning.clear();
+        self.cancel = None;
+        self.history.push(Message::assistant(
+            Some(response.text),
+            response.reasoning_replay,
+            Vec::new(),
+        ));
+        outcomes.push(Outcome::AnswerCompleted {
+            usage: response.usage,
+            disposition: AnswerDisposition::ToolBatch,
+        });
+        outcomes.push(Outcome::Notice(
+            "the model printed a tool call as text; asking it to use the shell tool".into(),
+        ));
+        let cfg = self.turn_config.clone().expect("committed turn");
+        let key = match self.resolve_request_key(&cfg) {
+            KeyResolution::Key(value) => {
+                self.secrets.add(Some(&value));
+                Some(value)
+            }
+            KeyResolution::NoKey => None,
+            outcome => return self.native_error(&mid_turn_refusal_text(refusal_for(&outcome)), outcomes),
+        };
+        let note = Message::user(
+            "[system note] That JSON was printed as text, so nothing ran. Emit the same call through the shell tool instead of printing it, then continue your task."
+                .to_string(),
+        );
+        let outbound = match self.build_outbound(&cfg, true, [&note], ProjectionMode::Normal) {
+            Ok(outbound) => outbound,
+            Err(_) => {
+                return self.native_error(
+                    "request exceeds the conversation context bound after trimming",
+                    outcomes,
+                )
+            }
+        };
+        self.record_projection(&outbound, outcomes);
+        self.dispatch_with(key, outbound, &[], false);
+        PollEnd::Redispatched
     }
 
     pub(super) fn advance_native_batch(&mut self, outcomes: &mut Vec<Outcome>) -> PollEnd {
@@ -1699,6 +1761,68 @@ fn bounded_result(text: String, limits: OutputLimits) -> String {
     }
 }
 
+
+/// True when the whole answer is one JSON object naming the shell
+/// tool with a command argument — a tool call printed as prose.
+/// Strict on purpose: legitimate answers that merely show JSON
+/// (extra keys, surrounding prose, other tool names) do not match.
+fn is_textual_shell_call(text: &str) -> bool {
+    let trimmed = text.trim();
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return false;
+    };
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if object.len() != 2 || object.get("name").and_then(|v| v.as_str()) != Some("shell") {
+        return false;
+    }
+    let Some(arguments) = object.get("arguments").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    arguments
+        .get("command")
+        .and_then(|v| v.as_str())
+        .is_some_and(|command| !command.trim().is_empty())
+}
+
+/// Loop breaker: three or more identical consecutive shell
+/// refusals at the history tail earn a trailing note naming the
+/// repetition. Derived from history, so it clears itself as soon
+/// as the model changes the call. (Ollama 0.8B sent the same
+/// refused cwd four times, 2026-12-28.)
+fn repeated_refusal_note(history: &[Message]) -> Option<String> {
+    let mut refusals: Vec<&str> = Vec::new();
+    for message in history.iter().rev() {
+        match message {
+            Message::ToolResults(results) => {
+                for result in results.iter().rev() {
+                    if result.bounded_text.starts_with("[gev shell: execution refused") {
+                        refusals.push(&result.bounded_text);
+                    } else {
+                        return refusal_note(&refusals);
+                    }
+                }
+            }
+            Message::Assistant { .. } => continue,
+            _ => break,
+        }
+    }
+    refusal_note(&refusals)
+}
+
+fn refusal_note(refusals: &[&str]) -> Option<String> {
+    let first = refusals.first()?;
+    let count = refusals.iter().take_while(|text| *text == first).count();
+    if count < 3 {
+        return None;
+    }
+    Some(format!(
+        "[system note] The same shell call has been refused {count} times for the same reason and nothing ran. Do not send it again unchanged: change the call to fix the reason above (for example omit cwd, or create the folder first), or stop and answer with what is blocking you."
+    ))
+}
+
+
 /// Refuse a model-supplied cwd that cannot run, with the fault and
 /// the fix named: an opaque spawn error (Win32 267) left a small
 /// model varying the command for 59 rounds while the broken
@@ -1737,6 +1861,48 @@ fn validate_cwd(raw: Option<&str>, base: &Path, resolved: &Path) -> Result<(), S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn textual_shell_call_detection_is_strict() {
+        // The qwen2.5-coder/Ollama shape: bare JSON, nothing else.
+        assert!(super::is_textual_shell_call(
+            "{\"name\": \"shell\", \"arguments\": {\"command\": \"mkdir demo_project\"}}"
+        ));
+        // Prose, fences, other tools and extra keys do not match.
+        assert!(!super::is_textual_shell_call("Here is the call: {\"name\": \"shell\"}"));
+        assert!(!super::is_textual_shell_call("```json\n{\"name\": \"shell\", \"arguments\": {\"command\": \"ls\"}}\n```"));
+        assert!(!super::is_textual_shell_call(
+            "{\"name\": \"other\", \"arguments\": {\"command\": \"ls\"}}"
+        ));
+        assert!(!super::is_textual_shell_call(
+            "{\"name\": \"shell\", \"arguments\": {\"command\": \"ls\"}, \"note\": \"hi\"}"
+        ));
+        assert!(!super::is_textual_shell_call("just an answer"));
+    }
+
+    #[test]
+    fn repeated_refusal_note_needs_three_identical() {
+        let refusal = "[gev shell: execution refused \u{2014} cwd 'x' does not exist; nothing ran]";
+        let mk = |text: &str| {
+            super::Message::tool_results(vec![super::ToolResult {
+                provider_call_id: "c".into(),
+                invocation_id: super::InvocationId(1),
+                bounded_text: text.into(),
+                artifact: None,
+                status: super::ToolStatus::Refused,
+                error: None,
+            }])
+        };
+        let two = vec![mk(refusal), mk(refusal)];
+        assert!(super::repeated_refusal_note(&two).is_none());
+        let three = vec![mk(refusal), mk(refusal), mk(refusal)];
+        let note = super::repeated_refusal_note(&three).unwrap();
+        assert!(note.contains("refused 3 times"), "{note}");
+        // A different latest result clears it.
+        let mut cleared = three.clone();
+        cleared.push(mk("[gev executed: bash, cwd /tmp, exited 0]"));
+        assert!(super::repeated_refusal_note(&cleared).is_none());
+    }
+
     #[test]
     fn validate_cwd_names_the_fault_and_the_fix() {
         let base = std::env::temp_dir();
