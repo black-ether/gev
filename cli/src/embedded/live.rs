@@ -467,6 +467,9 @@ pub(crate) struct LiveRenderer {
     thinking: Option<Thinking>,
     executions: Vec<Execution>,
     previous_usage: Option<TokenCounts>,
+    /// Output tokens summed across this turn's rounds; the stats
+    /// line's ↑ figure is the running total, not one round's count.
+    accumulated_completion: Option<u64>,
     context_window: Option<u64>,
     pending_stats: Option<String>,
     finished: bool,
@@ -482,6 +485,7 @@ impl LiveRenderer {
             thinking: None,
             executions: Vec::new(),
             previous_usage: None,
+            accumulated_completion: None,
             context_window: None,
             pending_stats: None,
             finished: false,
@@ -522,6 +526,8 @@ impl LiveRenderer {
         now: Instant,
     ) {
         self.turn = turn;
+        self.previous_usage = None;
+        self.accumulated_completion = None;
         self.display.reset(provider, model, context_window);
         self.begin_round(1, context_window, now);
         self.committed
@@ -671,7 +677,22 @@ impl LiveRenderer {
     }
 
     fn record_usage(&mut self, usage: Option<&Usage>) {
-        let current = usage.and_then(TokenCounts::from_usage);
+        let current = usage.and_then(TokenCounts::from_usage).map(|counts| {
+            // Prompt stays this round's size; completion accumulates
+            // across the turn so ↑ reads as total output so far.
+            let completion = counts.completion.map(|round| {
+                let total = self
+                    .accumulated_completion
+                    .unwrap_or(0)
+                    .saturating_add(round);
+                self.accumulated_completion = Some(total);
+                total
+            });
+            TokenCounts {
+                prompt: counts.prompt,
+                completion,
+            }
+        });
         self.pending_stats = current.and_then(|current| {
             let line = stats_line(
                 self.round,
@@ -1407,7 +1428,7 @@ mod tests {
         renderer.start_ask(1, "Provider", "model", None, start);
         renderer.apply_outcome(&answered(Some(usage(10_000, 5_000))), start);
         renderer.begin_round(2, None, start);
-        renderer.apply_outcome(&answered(Some(usage(11_000, 5_450))), start);
+        renderer.apply_outcome(&answered(Some(usage(11_000, 450))), start);
         renderer.apply_outcome(&Outcome::TurnEnded, start);
         let frame = renderer.frame(start, None);
         let stats = frame
@@ -1508,7 +1529,7 @@ mod tests {
         assert_eq!(
             round_two,
             &format!(
-                "{GRAY}[↓9.2k|{GREEN}0%{GRAY}]·[↑1k|{GREEN}0%{GRAY}] · [{YELLOW}14.4%{GRAY}/64k]{RESET}"
+                "{GRAY}[↓9.2k|{GREEN}0%{GRAY}]·[↑2k|{YELLOW}100%{GRAY}] · [{YELLOW}14.4%{GRAY}/64k]{RESET}"
             )
         );
     }
