@@ -198,7 +198,6 @@ pub(super) fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, 
     let mut log = false;
     let mut longer = false;
     let mut has_file = false;
-    let mut has_agent = false;
     let mut shell: Option<String> = None;
     let mut selection = Selection::default();
     // A question token or unknown flag ends the leading -c scan. Scan
@@ -208,9 +207,6 @@ pub(super) fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, 
         let arg = args.get(i)?.as_str();
         match arg {
             "-c" => {
-                if has_agent {
-                    return Some(Err(AskParseError::NotWithCommand("-a/--agent")));
-                }
                 if longer {
                     return Some(Err(AskParseError::LongerConflict("-c")));
                 }
@@ -228,8 +224,8 @@ pub(super) fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, 
                 has_file = true;
                 i += 2;
             }
-            "-a" | "--agent" => {
-                has_agent = true;
+            "-a" | "--agent" | "--no-shell" => {
+                // No-op: -c never executes, shell is on by default.
                 i += 1;
             }
             "--log" => {
@@ -300,8 +296,8 @@ pub(super) fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, 
                 }
                 j += 2;
             }
-            "-a" | "--agent" => {
-                return Some(Err(AskParseError::NotWithCommand("-a/--agent")));
+            "-a" | "--agent" | "--no-shell" => {
+                j += 1;
             }
             "--file" => return Some(Err(AskParseError::NotWithCommand("--file"))),
             _ if arg.starts_with("--") => {
@@ -320,6 +316,7 @@ pub(super) fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, 
         },
         None => None,
     };
+    selection.shell = Some(false);
     Some(Ok(CommandArgs {
         log,
         shell,

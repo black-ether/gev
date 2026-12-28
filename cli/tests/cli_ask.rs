@@ -357,7 +357,7 @@ fn production_shell_off_routes_stay_tool_free() {
         let replies = if proposal { vec![shell_proposal()] } else { vec![sse_reply(REPLY)] };
         let stub = shell_stub(replies);
         let home = shell_home(&stub);
-        let output = shell_command(&home, &["--provider", "C2 Fixture", "question"], &[])
+        let output = shell_command(&home, &["--no-shell", "--provider", "C2 Fixture", "question"], &[])
             .stdin(std::process::Stdio::null()).output().unwrap();
         assert_eq!(output.status.code(), Some(i32::from(proposal)), "{}", stderr(&output));
         assert_eq!(stdout(&output), if proposal { String::new() } else { format!("{REPLY}\n") });
@@ -590,22 +590,19 @@ fn production_agent_combines_with_provider_override_and_clean_success_output() {
 }
 
 #[test]
-fn production_agent_incompatible_combinations_are_rejected_before_sending() {
+fn production_no_shell_daemon_combinations_are_rejected_before_sending() {
     let stub = start_stub(REPLY);
     let home = agent_home("agent-conflicts", &stub);
     for (args, expected) in [
-        (&["-a", "-c", "instruction"][..], "-c"),
-        (&["-c", "instruction", "-a"][..], "-c"),
-        (&["--agent", "-c", "instruction"][..], "-c"),
-        (&["-a", "--backend", "daemon", "task"][..], "--backend daemon"),
-        (&["-a", "--session", "new", "task"][..], "--session"),
-        (&["-a", "--detach", "task"][..], "--detach"),
+        (&["--no-shell", "--backend", "daemon", "task"][..], "--backend daemon"),
+        (&["--no-shell", "--session", "new", "task"][..], "--session"),
+        (&["--no-shell", "--detach", "task"][..], "--detach"),
     ] {
         let output = home.run(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}: {}", stderr(&output));
         assert_eq!(stdout(&output), "", "{args:?}");
         let err = stderr(&output);
-        assert!(err.contains("-a/--agent") || err.contains("--agent"), "{args:?}: {err}");
+        assert!(err.contains("--no-shell"), "{args:?}: {err}");
         assert!(err.contains(expected), "{args:?}: {err}");
     }
     assert!(stub.heads().is_empty(), "usage errors send nothing");
@@ -720,8 +717,8 @@ fn production_empty_and_reasoning_only_responses_fail_without_execution() {
     let home = agent_home("empty-responses", &stub);
 
     for (tag, args) in [
-        ("empty", vec!["question"]),
-        ("whitespace", vec!["question"]),
+        ("empty", vec!["--no-shell", "question"]),
+        ("whitespace", vec!["--no-shell", "question"]),
     ] {
         let output = home.run(&args);
         assert_eq!(output.status.code(), Some(1), "{tag}: {}", stderr(&output));
@@ -1100,13 +1097,13 @@ fn is_log_artifact(relative: &std::path::Path) -> bool {
 }
 
 #[test]
-fn a_default_ask_writes_no_log_files() {
-    // The built-in default profile stays off even with a destination.
+fn a_no_shell_ask_writes_no_log_files() {
+    // A chat-only ask stays unrecorded even with a destination.
     let stub = start_stub(REPLY);
     let home = stored_home("nolog", &stub);
     let logs = home.root.join("logs");
     let output = home.run_with_env(
-        &["What does alpha do?"],
+        &["--no-shell", "What does alpha do?"],
         &[("GEV_AI_LOG_DIR", &logs)],
     );
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
@@ -1191,7 +1188,7 @@ fn recorded_embedded_ask_persists_state_and_meta_and_unrecorded_writes_neither()
     }
 
     // An unrecorded ask in the same home writes no session state or metadata.
-    let output = home.run_with_env(&["Another question"], &[("GEV_AI_LOG_DIR", &logs)]);
+    let output = home.run_with_env(&["--no-shell", "Another question"], &[("GEV_AI_LOG_DIR", &logs)]);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert_eq!(stdout(&output), format!("{REPLY}\n"));
     assert_eq!(session_dirs(&logs).len(), 1, "unrecorded ask creates no session");
@@ -1657,9 +1654,8 @@ fn a8g_log_redaction_verified_across_ask_document_and_model_flows() {
     assert_eq!(stdout(&output), format!("{REPLY}\n"));
     assert_eq!(session_dirs(&logs).len(), 2, "two logged sessions so far");
 
-    // A default ask afterwards: no third session —
-    // the opt-in rule held across every flow.
-    let output = home.run_with_env(&["What does alpha do?"], &log_env);
+    // A chat-only ask afterwards: no third session.
+    let output = home.run_with_env(&["--no-shell", "What does alpha do?"], &log_env);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert_eq!(session_dirs(&logs).len(), 2, "the unlogged ask added no session");
 

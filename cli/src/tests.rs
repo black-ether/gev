@@ -324,7 +324,7 @@ fn ask_flags_lead_and_the_question_follows() {
 
     // --quiet leads and combines with -a/--longer.
     let parsed = parse_ask_args(&tokens(&["--quiet", "-a", "--longer", "hello"])).unwrap();
-    assert!(parsed.quiet && parsed.agent && parsed.longer);
+    assert!(parsed.quiet && parsed.shell == Some(true) && parsed.longer);
 }
 
 #[test]
@@ -1093,7 +1093,7 @@ fn resolve_selection_applies_overrides_for_one_invocation() {
         provider: Some("Beta".to_string()),
         model: None,
         profile: None,
-        agent: false,
+        shell: None,
     };
     let cfg = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles")).unwrap();
     assert_eq!(cfg.provider_name, "Beta");
@@ -1103,7 +1103,7 @@ fn resolve_selection_applies_overrides_for_one_invocation() {
         provider: Some("Beta".to_string()),
         model: Some("stub/beta-9".to_string()),
         profile: None,
-        agent: false,
+        shell: None,
     };
     let cfg = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles")).unwrap();
     assert_eq!(cfg.model, "stub/beta-9");
@@ -1113,7 +1113,7 @@ fn resolve_selection_applies_overrides_for_one_invocation() {
         provider: None,
         model: Some("stub/alpha-9".to_string()),
         profile: None,
-        agent: false,
+        shell: None,
     };
     let cfg = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles")).unwrap();
     assert_eq!(cfg.provider_name, "Alpha");
@@ -1130,7 +1130,7 @@ fn resolve_selection_applies_overrides_for_one_invocation() {
         provider: Some("Beta".to_string()),
         model: None,
         profile: None,
-        agent: false,
+        shell: None,
     };
     let cfg = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles")).unwrap();
     assert_eq!(cfg.model, "stub/beta-7");
@@ -1251,7 +1251,7 @@ fn resolve_selection_refuses_unknown_and_blocked_names() {
         provider: Some("NeverExisted".to_string()),
         model: None,
         profile: None,
-        agent: false,
+        shell: None,
     };
     let err = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles"))
         .expect_err("an unknown provider is an error, not a fallthrough");
@@ -1271,7 +1271,7 @@ fn resolve_selection_refuses_unknown_and_blocked_names() {
         provider: Some("Beta".to_string()),
         model: None,
         profile: None,
-        agent: false,
+        shell: None,
     };
     let err = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles"))
         .expect_err("a blocked name is an ordinary configuration error");
@@ -1279,50 +1279,50 @@ fn resolve_selection_refuses_unknown_and_blocked_names() {
 }
 
 #[test]
-fn agent_flag_parses_and_rejects_incompatible_forms() {
+fn agent_flag_is_a_noop_alias_and_no_shell_opts_out() {
     let parsed = parse_ask_args(&tokens(&["-a", "task"])).unwrap();
-    assert!(parsed.agent);
+    assert_eq!(parsed.shell, Some(true));
     assert_eq!(parsed.question_tokens.as_deref(), Some(&["task".to_string()][..]));
 
     let parsed = parse_ask_args(&tokens(&[
         "-a", "--provider", "DeepSeek", "--model", "r1", "task",
     ]))
     .unwrap();
-    assert!(parsed.agent);
+    assert_eq!(parsed.shell, Some(true));
     assert_eq!(parsed.provider.as_deref(), Some("DeepSeek"));
     assert_eq!(parsed.model.as_deref(), Some("r1"));
-    assert_eq!(parsed.question_tokens.as_deref(), Some(&["task".to_string()][..]));
 
     let parsed = parse_ask_args(&tokens(&["--agent", "task"])).unwrap();
-    assert!(parsed.agent);
+    assert_eq!(parsed.shell, Some(true));
+    let parsed = parse_ask_args(&tokens(&["--no-shell", "task"])).unwrap();
+    assert_eq!(parsed.shell, Some(false));
+    let parsed = parse_ask_args(&tokens(&["task"])).unwrap();
+    assert_eq!(parsed.shell, None);
     assert!(parse_ask_args(&tokens(&["task", "-a"])).is_err());
     assert!(parse_ask_args(&tokens(&["task", "--agent"])).is_err());
 
+    // -a composes with -c as a no-op; -c never executes.
     for args in [
         &["-a", "-c", "instruction"][..],
         &["--agent", "-c", "instruction"][..],
         &["-c", "instruction", "-a"][..],
         &["-c", "instruction", "--agent"][..],
+        &["--no-shell", "-c", "instruction"][..],
     ] {
-        let err = match parse_command_args(&tokens(args)).expect("the -c form is recognised") {
-            Ok(_) => panic!("{args:?}: agent activation is incompatible with -c"),
-            Err(err) => err,
-        };
-        let rendered = err.render();
-        assert!(
-            rendered.contains("-a/--agent") && rendered.contains("does not apply"),
-            "{args:?}: {rendered}"
-        );
+        let parsed = parse_command_args(&tokens(args))
+            .expect("the -c form is recognised")
+            .unwrap_or_else(|err| panic!("{args:?}: {}", err.render()));
+        assert_eq!(parsed.selection.shell, Some(false));
     }
 
-    assert_eq!(run(&tokens(&["-a", "--backend", "daemon", "task"])), 2);
-    assert_eq!(run(&tokens(&["--agent", "--backend", "daemon", "task"])), 2);
-    assert_eq!(run(&tokens(&["-a", "--session", "new", "task"])), 2);
-    assert_eq!(run(&tokens(&["-a", "--detach", "task"])), 2);
+    // --no-shell cannot be honoured by the daemon route.
+    assert_eq!(run(&tokens(&["--no-shell", "--backend", "daemon", "task"])), 2);
+    assert_eq!(run(&tokens(&["--no-shell", "--session", "new", "task"])), 2);
+    assert_eq!(run(&tokens(&["--no-shell", "--detach", "task"])), 2);
 }
 
 #[test]
-fn agent_override_enables_shell_without_altering_other_configuration() {
+fn shell_is_on_by_default_and_profile_opt_out_is_respected() {
     let providers = AiProviders::from_toml_str(TWO_PROVIDERS);
     let slice = gev_ai::aistate::AiSlice::default();
     let dir = gev_ai::temp::TestDir::new("gev-agent-resolve");
@@ -1336,45 +1336,62 @@ fn agent_override_enables_shell_without_altering_other_configuration() {
         "provider = \"Alpha\"\n[capabilities]\nshell = true\n",
     )
     .unwrap();
+    std::fs::write(dir.join("plain.toml"), "provider = \"Alpha\"\n").unwrap();
 
-    // Agent activation inherits provider/model/capability and only enables SHELL.
+    // Default profile: shell on with no flag at all.
+    let cfg = resolve_selection(&providers, &slice, &Selection::NONE, &dir).unwrap();
+    assert!(cfg.capabilities.shell);
+
+    // --no-shell opts out for one ask.
+    let sel = Selection {
+        shell: Some(false),
+        ..Selection::NONE
+    };
+    let cfg = resolve_selection(&providers, &slice, &sel, &dir).unwrap();
+    assert!(!cfg.capabilities.shell);
+
+    // A profile that omits the setting takes the on default.
+    let sel = Selection {
+        profile: Some("plain".to_string()),
+        ..Selection::NONE
+    };
+    let cfg = resolve_selection(&providers, &slice, &sel, &dir).unwrap();
+    assert!(cfg.capabilities.shell);
+
+    // An explicit profile opt-out is a standing opt-out...
     let sel = Selection {
         provider: Some("Beta".to_string()),
         model: Some("override-model".to_string()),
         profile: Some("quiet".to_string()),
-        agent: true,
+        shell: None,
     };
     let cfg = resolve_selection(&providers, &slice, &sel, &dir).unwrap();
     assert_eq!(cfg.provider_name, "Beta");
     assert_eq!(cfg.model, "override-model");
     assert_eq!(cfg.profile_name, "quiet");
-    assert!(cfg.capabilities.shell);
-
-    // Without the flag the profile's disabled SHELL stays disabled.
-    let sel_off = Selection {
-        agent: false,
-        ..sel
-    };
-    let cfg = resolve_selection(&providers, &slice, &sel_off, &dir).unwrap();
     assert!(!cfg.capabilities.shell);
 
-    // Profile-based activation is preserved without the flag.
-    let sel_profile = Selection {
+    // ...which -a overrides for one ask.
+    let sel = Selection {
+        shell: Some(true),
+        ..sel
+    };
+    let cfg = resolve_selection(&providers, &slice, &sel, &dir).unwrap();
+    assert!(cfg.capabilities.shell);
+
+    // Explicit profile opt-in still works, and --no-shell beats it.
+    let sel = Selection {
         profile: Some("shell".to_string()),
         ..Selection::NONE
     };
-    let cfg = resolve_selection(&providers, &slice, &sel_profile, &dir).unwrap();
+    let cfg = resolve_selection(&providers, &slice, &sel, &dir).unwrap();
     assert!(cfg.capabilities.shell);
-
-    // Default profile SHELL remains off unless -a is given.
-    let cfg = resolve_selection(&providers, &slice, &Selection::NONE, &dir).unwrap();
-    assert!(!cfg.capabilities.shell);
-    let sel_agent = Selection {
-        agent: true,
-        ..Selection::NONE
+    let sel = Selection {
+        shell: Some(false),
+        ..sel
     };
-    let cfg = resolve_selection(&providers, &slice, &sel_agent, &dir).unwrap();
-    assert!(cfg.capabilities.shell);
+    let cfg = resolve_selection(&providers, &slice, &sel, &dir).unwrap();
+    assert!(!cfg.capabilities.shell);
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1546,8 +1563,7 @@ fn advanced_help_groups_the_moved_machinery() {
         "gev --detach \"…\"",
         "gev --attach <turn>",
         "gev --cancel-turn <turn>",
-        "gev -a \"task\"",
-        "gev --agent \"task\"",
+        "gev --no-shell \"question\"",
         "gev -c \"instruction\"",
         "gev -c --shell <name> \"…\"",
         "gev --log \"question\"",
@@ -1564,8 +1580,8 @@ fn advanced_help_groups_the_moved_machinery() {
     }
     assert!(all.contains("The daemon uses its own proxy environment and config."));
     assert!(all.contains("Restart it to pick up new settings."));
-    assert!(all.contains("Shell execution is off by default."));
-    assert!(all.contains("-a cannot combine with -c,"));
+    assert!(all.contains("Shell execution is on by default;"));
+    assert!(all.contains("-a/--agent is accepted and does nothing."));
     assert!(all.contains("Asks with shell execution record by default; -c does not."));
     assert!(all.contains("Recordings: ~/.gev/sessions (GEV_AI_LOG_DIR overrides)."));
     assert!(!all.contains("Empty GEV_AI_LOG_DIR"), "logging fine print lives in docs");
@@ -2362,7 +2378,7 @@ fn se3_c1_checked_exclusions_include_skipped_and_shadowed_definitions() {
         provider: Some("Flow Alpha".into()),
         model: Some("override".into()),
         profile: Some("work".into()),
-        agent: false,
+        shell: None,
     };
     let prepared = prepare_for_backend(&mut ScriptedPrompt::new(), &home.ai(), Some(&home.state()), &selection).unwrap();
     assert_eq!(prepared.config.model, "override");
@@ -2651,8 +2667,9 @@ fn se1_f_predispatch_accepts_equivalent_default_capabilities() {
     let (cfg, store, log_dir_cfg) =
         prepare(&mut prompt, &home.ai(), Some(&home.state()), &Selection::NONE)
             .expect("the staged profile prepares");
-    assert_eq!(cfg.capabilities, gev_ai::client::Capabilities::default());
-    // Rewrite omitted capabilities to their explicit default values.
+    assert!(cfg.capabilities.shell, "shell is on by default");
+    // Rewrite omitted capabilities to an explicit opt-out; the
+    // already-prepared config still dispatches as prepared.
     std::fs::write(
         &profile_path,
         "provider = \"Flow Alpha\"\n[capabilities]\nshell = false\n",
@@ -2927,7 +2944,7 @@ fn a8h_command_overrides_compose_and_write_no_state() {
         provider: Some("Flow Beta".to_string()),
         model: Some("stub/beta-9".to_string()),
         profile: None,
-        agent: false,
+        shell: None,
     };
     let mut prompt = ScriptedPrompt::new();
     let (code, answer) = flow_command(
@@ -4609,7 +4626,7 @@ fn longer_flag_parses_and_rejects_incompatible_forms() {
     assert!(parsed.longer);
     assert_eq!(parsed.question_tokens.as_deref(), Some(&["hello".to_string()][..]));
     let parsed = parse_ask_args(&tokens(&["-a", "--longer", "task"])).unwrap();
-    assert!(parsed.agent && parsed.longer);
+    assert!(parsed.shell == Some(true) && parsed.longer);
     assert!(parse_ask_args(&tokens(&["task", "--longer"])).is_err());
 
     assert_eq!(run(&tokens(&["-c", "instruction", "--longer"])), 2);
@@ -4741,7 +4758,7 @@ fn longer_loop_works_with_agent_shell_enabled() {
     std::fs::write(home.state(), "ai_provider = \"Flow Alpha\"\n").unwrap();
     let mut prompt = ScriptedPrompt::new();
     let selection = Selection {
-        agent: true,
+        shell: Some(true),
         ..Selection::NONE
     };
     let prepared = prepare_for_backend(

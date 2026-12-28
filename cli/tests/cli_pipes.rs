@@ -633,12 +633,12 @@ fn piped_text_with_an_argument_is_document_context() {
 
 #[test]
 fn a_document_ask_writes_no_log_files_without_the_log_flag() {
-    // The built-in default profile stays off even with a destination.
+    // A chat-only document ask stays unrecorded even with a destination.
     let stub = start_scripted_stub(&[REPLY]);
     let home = stored_home("pipenolog", &stub);
     let logs = home.root.join("logs");
     let output = home.run_stdin(
-        &["summarise this"],
+        &["--no-shell", "summarise this"],
         b"some piped document\n",
         &[("GEV_AI_LOG_DIR", &logs)],
     );
@@ -694,7 +694,7 @@ fn a_source_file_asks_as_plain_text_without_invoking_rrg() {
         let _ = std::fs::remove_file(&record);
         let output = home.run_layout(
             &layout,
-            &["--file", doc.to_str().unwrap(), "what does alpha do"],
+            &["--no-shell", "--file", doc.to_str().unwrap(), "what does alpha do"],
             &layout.path_dir,
             &[
                 ("FAKE_RRG_MODE", mode),
@@ -804,7 +804,7 @@ fn a_source_file_without_rrg_still_sends_the_plain_document() {
     std::fs::write(&doc, ALPHA_DOC).unwrap();
     let output = home.run_layout(
         &layout,
-        &["--file", doc.to_str().unwrap(), "what does alpha do"],
+        &["--no-shell", "--file", doc.to_str().unwrap(), "what does alpha do"],
         &layout.empty_dir,
         &[],
         b"",
@@ -1013,6 +1013,20 @@ fn logged_events(root: &Path) -> Vec<Vec<serde_json::Value>> {
     }).collect()
 }
 
+/// Replace the pinned cwd inside the shell tool declaration so
+/// embedded and daemon request bodies can be compared byte for byte.
+fn normalize_tool_cwd(body: &str) -> String {
+    let marker = "cwd defaults to the pinned invocation directory: ";
+    let Some(start) = body.find(marker) else {
+        return body.to_string();
+    };
+    let rest = &body[start + marker.len()..];
+    let Some(end) = rest.find(". Each command") else {
+        return body.to_string();
+    };
+    format!("{}<cwd>{}", &body[..start + marker.len()], &rest[end..])
+}
+
 #[test]
 fn daemon_reuses_gev_with_identical_snapshot_requests_and_logs() {
     let stub = start_scripted_stub(&[REPLY, REPLY, REPLY]);
@@ -1037,7 +1051,10 @@ fn daemon_reuses_gev_with_identical_snapshot_requests_and_logs() {
     assert!(daemon.0.try_wait().unwrap().is_none());
     let bodies = stub.bodies();
     assert_eq!(bodies.len(), 3);
-    assert_eq!(bodies[0], bodies[1]);
+    // The shell tool declaration names the pinned cwd, which is the
+    // client's workdir embedded and the daemon's own cwd remotely;
+    // everything else must be byte-identical.
+    assert_eq!(normalize_tool_cwd(&bodies[0]), normalize_tool_cwd(&bodies[1]));
     assert!(bodies[0].contains("    1  fn alpha() {"));
     assert!(bodies[0].contains("    2      alpha_body_marker();"));
     assert!(!bodies[0].contains("1-6  fn alpha() {"));
@@ -1051,7 +1068,18 @@ fn daemon_reuses_gev_with_identical_snapshot_requests_and_logs() {
     for events in &mut logs {
         assert_eq!(events.last().unwrap()["kind"], "session_end");
         for event in events {
-            for key in ["session_id", "ts", "duration_ms", "time_to_first_token_ms"] {
+            // record_seq is embedded-recorder only; bytes/sha256
+            // cover the request payload, whose tool declaration
+            // names the differing pinned cwd (see normalize_tool_cwd).
+            for key in [
+                "session_id",
+                "ts",
+                "duration_ms",
+                "time_to_first_token_ms",
+                "record_seq",
+                "bytes",
+                "sha256",
+            ] {
                 event.as_object_mut().unwrap().remove(key);
             }
         }
@@ -1127,7 +1155,11 @@ fn daemon_assembles_each_context_policy_like_embedded() {
         assert_eq!(stdout(&remote), format!("{REPLY}\n"));
         let bodies = stub.bodies();
         assert_eq!(bodies.len(), 2, "{policy}: one request per mode");
-        assert_eq!(bodies[0], bodies[1], "{policy}: daemon assembly == embedded");
+        assert_eq!(
+            normalize_tool_cwd(&bodies[0]),
+            normalize_tool_cwd(&bodies[1]),
+            "{policy}: daemon assembly == embedded"
+        );
         assert_eq!(stub.dropped(), 0);
     }
 }

@@ -477,6 +477,7 @@ fn capture_effective(
             cfg.intelligent_tool_result_trim_bypass_paths.clone(),
         ),
         capabilities: cfg.capabilities,
+        shell_explicit: true,
     };
     let contents = profile::render_capture(&captured, disclosure.as_deref());
     match profile::create_profile_file(profiles_dir, name, &contents) {
@@ -564,6 +565,7 @@ fn capture_from_profile(
             cfg.intelligent_tool_result_trim_bypass_paths.clone(),
         ),
         capabilities: cfg.capabilities,
+        shell_explicit: true,
     };
     let note = format!(
         "Captured from profile '{source_name}': the values are that profile's \
@@ -879,9 +881,9 @@ mod tests {
         // explicitly at its resolved value.
         assert_eq!(home.run(&["create", "eff", "--from-effective"]).0, 0);
         let loaded = profile::load_profile(&home.paths().2, "eff").unwrap();
-        assert!(!loaded.capabilities.shell);
+        assert!(loaded.capabilities.shell, "shell is on by default");
         let text = std::fs::read_to_string(home.paths().2.join("eff.toml")).unwrap();
-        assert!(text.contains("[capabilities]\nshell = false\n"), "{text}");
+        assert!(text.contains("[capabilities]\nshell = true\n"), "{text}");
         assert!(!text.contains("need"), "{text}");
         std::fs::remove_dir_all(&home.root).ok();
     }

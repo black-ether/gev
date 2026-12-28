@@ -153,11 +153,15 @@ pub struct Profile {
     /// Comma-separated repo-relative paths whose producing command exempts a
     /// tool result from trimming. Omitted means the empty list.
     pub intelligent_tool_result_trim_bypass_paths: Option<Vec<String>>,
-    /// The `[capabilities]` section, typed. The
-    /// default (an omitted section or omitted `shell`)
-    /// leaves shell disabled. The retired `need` key is
-    /// accepted on read and ignored.
+    /// The `[capabilities]` section, typed. The retired
+    /// `need` key is accepted on read and ignored.
     pub capabilities: Capabilities,
+    /// Whether the profile file explicitly set
+    /// `capabilities.shell`. Hosts whose intrinsic
+    /// default is shell-on (the CLI) respect an explicit
+    /// `shell = false` as a standing opt-out, while an
+    /// omitted setting takes the host default.
+    pub shell_explicit: bool,
 }
 
 impl Profile {
@@ -451,8 +455,8 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     // boolean. The retired `need` key is accepted and ignored so
     // old profile files keep loading; other unknown keys still
     // reject. Omitted section/key ⇒ shell disabled.
-    let capabilities = match table.get("capabilities") {
-        None => Capabilities::default(),
+    let (capabilities, shell_explicit) = match table.get("capabilities") {
+        None => (Capabilities::default(), false),
         Some(v) => {
             let caps = v.as_table().ok_or_else(|| {
                 malformed("'capabilities' must be a table (write [capabilities] with shell = true/false)".to_string())
@@ -472,12 +476,17 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
                 }
             }
             let shell = match caps.get("shell") {
-                None => false,
-                Some(v) => v.as_bool().ok_or_else(|| {
+                None => None,
+                Some(v) => Some(v.as_bool().ok_or_else(|| {
                     malformed("'capabilities.shell' must be a boolean (true or false)".to_string())
-                })?,
+                })?),
             };
-            Capabilities { shell }
+            (
+                Capabilities {
+                    shell: shell.unwrap_or(false),
+                },
+                shell.is_some(),
+            )
         }
     };
     let string_field = |key: &str| -> Result<Option<String>, ProfileError> {
@@ -756,6 +765,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         intelligent_tool_result_trim_bypass_extensions,
         intelligent_tool_result_trim_bypass_paths,
         capabilities,
+        shell_explicit,
     })
 }
 
@@ -1044,12 +1054,12 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
             basic(&paths)
         ));
     }
-    // The capabilities section (SE1): a capture writes `shell`
+    // The capabilities section: a capture writes `shell`
     // explicitly at its resolved value; a plain render writes it
-    // only when it departs from the intrinsic default (false), so
-    // an omitted section or key resolves to the same value. New
-    // writes never emit the retired `need` key.
-    let shell_explicit = explicit || profile.capabilities.shell;
+    // whenever the profile set it explicitly — an explicit
+    // `shell = false` is a standing opt-out and must survive a
+    // rewrite. New writes never emit the retired `need` key.
+    let shell_explicit = explicit || profile.shell_explicit;
     if shell_explicit {
         text.push_str("\n[capabilities]\n");
         text.push_str(&format!("shell = {}\n", profile.capabilities.shell));
@@ -2911,6 +2921,7 @@ mod tests {
         assert!(!capture.contains("need"), "{capture}");
         assert_eq!(parse_profile("r", &capture).unwrap().capabilities, profile.capabilities);
         profile.capabilities.shell = true;
+        profile.shell_explicit = true;
         let rendered = render_profile(&profile, None);
         assert!(rendered.contains("[capabilities]\nshell = true\n"), "{rendered}");
         assert!(!rendered.contains("need"), "{rendered}");

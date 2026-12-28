@@ -211,7 +211,12 @@ fn parse_resume_args(args: &[String]) -> Result<ResumeArgs, String> {
         let arg = args[i].as_str();
         match arg {
             "-a" | "--agent" => {
-                selection.agent = true;
+                // No-op alias: shell execution is on by default.
+                selection.shell = Some(true);
+                i += 1;
+            }
+            "--no-shell" => {
+                selection.shell = Some(false);
                 i += 1;
             }
             "--provider" | "--model" | "--profile" => {

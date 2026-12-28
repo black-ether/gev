@@ -370,7 +370,7 @@ struct AskArgs {
     quiet: bool,
     longer: bool,
     sfx: Option<bool>,
-    agent: bool,
+    shell: Option<bool>,
     backend: Option<daemon::Backend>,
     file: Option<String>,
     provider: Option<String>,
@@ -461,7 +461,7 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
         raw: false,
         quiet: false,
         sfx: None,
-        agent: false,
+        shell: None,
         backend: None,
         file: None,
         provider: None,
@@ -476,7 +476,12 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
         let arg = args[i].as_str();
         match arg {
             "-a" | "--agent" => {
-                parsed.agent = true;
+                // No-op alias: shell execution is on by default.
+                parsed.shell = Some(true);
+                i += 1;
+            }
+            "--no-shell" => {
+                parsed.shell = Some(false);
                 i += 1;
             }
             "--backend" => {
@@ -614,7 +619,7 @@ fn ai_route(
         backend = parsed_backend;
         backend_explicit = true;
     }
-    if parsed.agent
+    if parsed.shell == Some(false)
         && (backend == daemon::Backend::Daemon || parsed.session.is_some() || parsed.detach)
     {
         let conflict = if parsed.session.is_some() {
@@ -625,8 +630,8 @@ fn ai_route(
             "--backend daemon"
         };
         eprintln!(
-            "gev: -a/--agent cannot be combined with {conflict} — autonomous SHELL \
-             execution is available for ordinary embedded asks only"
+            "gev: --no-shell cannot be combined with {conflict} — the daemon \
+             resolves shell capability from the profile"
         );
         return 2;
     }
@@ -735,7 +740,7 @@ fn ai_route(
             provider: parsed.provider,
             model: parsed.model,
             profile: parsed.profile,
-            agent: parsed.agent,
+            shell: parsed.shell,
         },
         log: parsed.log,
         longer: parsed.longer,

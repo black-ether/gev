@@ -107,14 +107,15 @@ pub(super) struct Selection {
     /// daemon, protocol v8) — never a resolved config.
     #[serde(default)]
     pub(super) profile: Option<String>,
-    /// The invocation-level `-a`/`--agent` override. It
-    /// applies only to ordinary embedded asks (the route
-    /// rejects daemon/command combinations) and enables
-    /// effective SHELL without changing any profile or
-    /// persisted state. Skipped on the daemon wire so the
-    /// protocol shape is unchanged.
+    /// The invocation-level shell override: `-a`/`--agent`
+    /// (kept as a no-op alias; shell is on by default) sets
+    /// `Some(true)`, `--no-shell` sets `Some(false)`, and
+    /// `None` takes the default — on, unless the profile
+    /// explicitly sets `capabilities.shell = false`.
+    /// Skipped on the daemon wire so the protocol shape is
+    /// unchanged; the daemon resolves the same default.
     #[serde(skip, default)]
-    pub(super) agent: bool,
+    pub(super) shell: Option<bool>,
 }
 
 impl Selection {
@@ -125,7 +126,7 @@ pub(super)     const NONE: Selection = Selection {
         provider: None,
         model: None,
         profile: None,
-        agent: false,
+        shell: None,
     };
 
     fn active(&self) -> bool {
@@ -201,9 +202,11 @@ pub(super) fn resolve_selection(
         cfg.context_window = providers.context_window_for(&cfg.provider_name, &cfg.model);
         cfg
     };
-    if sel.agent {
-        cfg.capabilities.shell = true;
-    }
+    cfg.capabilities.shell = match sel.shell {
+        Some(on) => on,
+        None if profile.shell_explicit => profile.capabilities.shell,
+        None => true,
+    };
     Ok(cfg)
 }
 
