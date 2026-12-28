@@ -297,18 +297,47 @@ fn production_embedded_shell_runs_repeat_commands_and_feeds_results_back() {
     assert!(messages[4]["content"].as_str().unwrap().contains("execution refused"));
     assert!(messages[5]["content"].as_str().unwrap().contains("c2-shell-output"));
     assert_eq!(stub.dropped(), 0);
-    let rows: Vec<serde_json::Value> = std::fs::read_to_string(session_dirs(&logs)[0].join("events.jsonl"))
-        .unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    // Recording-tail diagnostics: this test has failed on Windows CI
+    // with events.jsonl truncated before session_end (recorder close
+    // family), so every recording assert below carries the last log
+    // rows and gev's stderr — that shows whether a recording-close
+    // warning/timeout was disclosed on stderr when the tail was lost.
+    let dirs = session_dirs(&logs);
+    assert_eq!(dirs.len(), 1, "one recorded session; gev stderr:\n{}", stderr(&output));
+    let events_path = dirs[0].join("events.jsonl");
+    let events_text = std::fs::read_to_string(&events_path).unwrap_or_else(|error| {
+        panic!(
+            "read {}: {error}; gev stderr:\n{}",
+            events_path.display(),
+            stderr(&output)
+        )
+    });
+    let rows: Vec<serde_json::Value> = events_text
+        .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let tail_start = rows.len().saturating_sub(8);
+    let diag = format!(
+        "last {} of {} log rows:\n{}\ngev stderr:\n{}",
+        rows.len() - tail_start,
+        rows.len(),
+        rows[tail_start..]
+            .iter()
+            .map(|row| row.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        stderr(&output)
+    );
     let ends: Vec<_> = rows.iter().filter(|row| row["kind"] == "execution_end").collect();
-    assert_eq!(ends.len(), 2);
+    assert_eq!(ends.len(), 2, "{diag}");
     assert_ne!(ends[0]["dispatch_id"], ends[1]["dispatch_id"]);
     assert_eq!(ends[0]["exit_code"], 7);
     assert_eq!(ends[1]["exit_code"], 7);
     let invokes: Vec<_> = rows.iter().filter(|row| row["kind"] == "native_invocation").collect();
     let results: Vec<_> = rows.iter().filter(|row| row["kind"] == "native_result").collect();
-    let follow = rows.iter().find(|row| row["kind"] == "request_start" && row["request_id"] == 2).unwrap();
-    assert_eq!(invokes.len(), 3);
-    assert_eq!(results.len(), 3);
+    let follow = rows.iter()
+        .find(|row| row["kind"] == "request_start" && row["request_id"] == 2)
+        .unwrap_or_else(|| panic!("second request_start row recorded; {diag}"));
+    assert_eq!(invokes.len(), 3, "{diag}");
+    assert_eq!(results.len(), 3, "{diag}");
     for index in 0..3 {
         let link = &follow["consumes"][index];
         assert_eq!(link["message_index"], index + 3);
@@ -320,15 +349,15 @@ fn production_embedded_shell_runs_repeat_commands_and_feeds_results_back() {
         let result = results
             .iter()
             .find(|row| row["invocation_id"] == link["invocation_id"])
-            .expect("every consumed invocation has a native_result row");
-        assert_eq!(result["provider_call_id"], link["provider_call_id"]);
+            .unwrap_or_else(|| panic!("every consumed invocation has a native_result row; {diag}"));
+        assert_eq!(result["provider_call_id"], link["provider_call_id"], "{diag}");
     }
     let refused = results
         .iter()
         .find(|row| row["provider_call_id"] == "call_refused")
-        .expect("refused call has a native_result row");
-    assert_eq!(refused["status"], "refused");
-    assert_eq!(rows.last().unwrap()["kind"], "session_end");
+        .unwrap_or_else(|| panic!("refused call has a native_result row; {diag}"));
+    assert_eq!(refused["status"], "refused", "{diag}");
+    assert_eq!(rows.last().unwrap()["kind"], "session_end", "{diag}");
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
