@@ -412,7 +412,12 @@ pub(super) fn dispatch_after_prepare(
 
     if let Some(on) = sfx {
         prepared.config.sfx = on;
-        crate::sfx::persist(ai_path, on);
+        if let Err(error) = gev_ai::settings::persist_sfx(ai_path, on) {
+            eprintln!(
+                "gev: could not persist the sfx setting to {}: {error}",
+                ai_path.display()
+            );
+        }
     }
     if longer {
         return crate::chat::run_ask_longer(turn, prepared, ai_path, state_path, raw, quiet);

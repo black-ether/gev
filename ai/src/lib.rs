@@ -151,6 +151,7 @@ pub mod gevcard;
 pub mod paths;
 pub mod persist;
 pub mod profile;
+pub mod settings;
 pub mod session;
 pub mod spanwrite;
 pub mod temp;

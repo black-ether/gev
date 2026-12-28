@@ -12,6 +12,7 @@ use gev_ai::client::AiProviders;
 use gev_ai::profile::{
     self, Frontend, Profile, ProfileEntry, DEFAULT_PROFILE,
 };
+use gev_ai::settings::{Scope, SettingsStore};
 
 use crate::{checked_slice, env_get, Prompt, TerminalPrompt};
 
@@ -167,17 +168,6 @@ fn list_profiles(prompt: &mut dyn Prompt, paths: Option<(&Path, Option<&Path>, O
     0
 }
 
-/// How `profile show` names the shell setting: the tri-state as
-/// written, with the omitted case stating the on-by-default rule
-/// instead of reading as disabled.
-fn shell_setting_label(profile: &Profile) -> &'static str {
-    match (profile.shell_explicit, profile.capabilities.shell) {
-        (true, true) => "enabled",
-        (true, false) => "disabled (standing opt-out)",
-        (false, _) => "enabled (default; omitted)",
-    }
-}
-
 fn show_profile(
     prompt: &mut dyn Prompt,
     ai_path: &Path,
@@ -185,146 +175,50 @@ fn show_profile(
     profiles_dir: &Path,
     name: &str,
 ) -> i32 {
-    let loaded = match profile::load_profile(profiles_dir, name) {
+    let store = SettingsStore::new(profiles_dir, ai_path);
+    let loaded = match store.load_profile(name) {
         Ok(p) => p,
         Err(e) => {
             prompt.note(&format!("gev: {e}"));
             return 1;
         }
     };
+    let states = match store.state(name) {
+        Ok(states) => states,
+        Err(e) => {
+            prompt.note(&format!("gev: {e}"));
+            return 1;
+        }
+    };
+    let default_file = profiles_dir.join("default.toml").exists();
     if loaded.is_default() {
-        println!("profile 'default' (built-in — gev's historical behavior, no file)");
+        if default_file {
+            println!(
+                "profile 'default' ({})",
+                profile::profile_path(profiles_dir, name).display()
+            );
+        } else {
+            println!("profile 'default' (built-in — gev's historical behavior, no file)");
+        }
     } else {
         println!(
             "profile '{}' ({})",
             loaded.name,
             profile::profile_path(profiles_dir, name).display()
         );
-        println!("  provider: {}", loaded.provider.as_deref().unwrap_or("(first defined provider)"));
-        println!("  model: {}", loaded.model.as_deref().unwrap_or("(the provider's own default)"));
-        println!(
-            "  system_prompt_extra: {}",
-            match &loaded.system_prompt_extra {
-                Some(extra) if !extra.is_empty() => format!("{} chars", extra.chars().count()),
-                _ => "(empty)".to_string(),
-            }
-        );
-        println!(
-            "  context_policy: {}",
-            loaded.context_policy.map(|p| p.as_str()).unwrap_or("view (profile default)")
-        );
-        println!(
-            "  capabilities.shell: {}",
-            shell_setting_label(&loaded)
-        );
-        println!(
-            "  max_inline_output_bytes: {}",
-            loaded
-                .max_inline_output_bytes
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "51200 (profile default)".to_string())
-        );
-        println!(
-            "  max_inline_output_lines: {}",
-            loaded
-                .max_inline_output_lines
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "2000 (profile default)".to_string())
-        );
-        println!(
-            "  max_parallel_shell_calls: {}",
-            loaded
-                .max_parallel_shell_calls
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "10 (profile default)".to_string())
-        );
-        println!(
-            "  checkpoint_activation_percent: {}",
-            loaded
-                .checkpoint_activation_percent
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "7 (profile default)".to_string())
-        );
-        println!(
-            "  checkpoint_interval_rounds: {}",
-            loaded
-                .checkpoint_interval_rounds
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "5 (profile default)".to_string())
-        );
-        println!(
-            "  collapse_trigger_percent: {}",
-            loaded
-                .collapse_trigger_percent
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "50 (profile default)".to_string())
-        );
-        println!(
-            "  collapse_target_percent: {}",
-            loaded
-                .collapse_target_percent
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "40 (profile default)".to_string())
-        );
-        println!(
-            "  collapse_protect_recent_segments: {}",
-            loaded
-                .collapse_protect_recent_segments
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "1 (profile default)".to_string())
-        );
-        println!(
-            "  reasoning_lines: {}",
-            loaded
-                .reasoning_lines
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "0 (profile default)".to_string())
-        );
-        println!(
-            "  textual_tool_calls: {}",
-            match loaded.textual_tool_calls {
-                Some(true) => "execute",
-                Some(false) => "off",
-                None => "off (profile default)",
-            }
-        );
-        println!(
-            "  context_management: {}",
-            loaded
-                .context_management
-                .map(|mode| mode.as_str())
-                .unwrap_or("checkpoint (profile default)")
-        );
-        println!(
-            "  intelligent_tool_result_trim: {}",
-            loaded
-                .intelligent_tool_result_trim
-                .map(|mode| mode.as_str())
-                .unwrap_or("on (profile default)")
-        );
-        println!(
-            "  intelligent_tool_result_trim_threshold_bytes: {}",
-            loaded
-                .intelligent_tool_result_trim_threshold_bytes
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "8192 (profile default)".to_string())
-        );
-        println!(
-            "  intelligent_tool_result_trim_bypass_extensions: {}",
-            loaded
-                .intelligent_tool_result_trim_bypass_extensions
-                .as_ref()
-                .map(|entries| entries.join(","))
-                .unwrap_or_else(|| "(profile default: empty)".to_string())
-        );
-        println!(
-            "  intelligent_tool_result_trim_bypass_paths: {}",
-            loaded
-                .intelligent_tool_result_trim_bypass_paths
-                .as_ref()
-                .map(|entries| entries.join(","))
-                .unwrap_or_else(|| "(profile default: empty)".to_string())
-        );
+    }
+    let show_rows = !loaded.is_default() || default_file;
+    if show_rows {
+        for state in states
+            .iter()
+            .filter(|state| state.def.scope == Scope::Profile)
+        {
+            println!(
+                "  {}: {}",
+                state.def.key,
+                crate::config_cmd::profile_show_value(state)
+            );
+        }
     }
     // The effective resolution, when a configuration
     // exists to resolve against.
@@ -763,15 +657,33 @@ mod tests {
 
     #[test]
     fn shell_setting_label_states_the_tri_state() {
-        let mut profile = Profile::builtin_default();
-        assert_eq!(shell_setting_label(&profile), "enabled (default; omitted)");
-        profile.shell_explicit = true;
-        profile.capabilities.shell = false;
-        assert_eq!(shell_setting_label(&profile), "disabled (standing opt-out)");
-        profile.capabilities.shell = true;
-        assert_eq!(shell_setting_label(&profile), "enabled");
+        let root = gev_ai::temp::TestDir::new("gev-profile-show-shell");
+        let profiles = root.join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        let ai = root.join("ai.toml");
+        let store = SettingsStore::new(&profiles, &ai);
+        let shell = |name: &str, text: &str| {
+            std::fs::write(profiles.join(format!("{name}.toml")), text).unwrap();
+            store
+                .state(name)
+                .unwrap()
+                .into_iter()
+                .find(|state| state.def.key == "capabilities.shell")
+                .unwrap()
+                .display
+        };
+        assert_eq!(shell("omitted", "provider = \"Alpha\"\n"), "on (default)");
+        assert_eq!(
+            shell("optout", "provider = \"Alpha\"\n[capabilities]\nshell = false\n"),
+            "off (standing opt-out)"
+        );
+        assert_eq!(
+            shell("explicit", "provider = \"Alpha\"\n[capabilities]\nshell = true\n"),
+            "on"
+        );
         assert!(PROFILE_HELP.contains("Shell execution is on by default"));
         assert!(!PROFILE_HELP.contains("omitted/default false"));
+        std::fs::remove_dir_all(&root).ok();
     }
 
     struct NotePrompt {

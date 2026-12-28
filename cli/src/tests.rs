@@ -1421,25 +1421,22 @@ fn there_is_no_ask_verb() {
 }
 
 #[test]
-fn config_is_gone_and_model_shapes_route_as_usage_errors() {
+fn config_and_model_shapes_route_as_usage_errors() {
     // `open`/`new` left this pin at A8c: they
     // delegate to a real companion process now,
     // so their routing is covered at binary
     // level (tests/cli_delegate.rs), not by an
     // in-process exit code.
     //
-    // `config` was REMOVED at A8e (Jojo's
-    // simplification — no alias): it stays a
-    // usage error, now because the word is not
-    // a command, with stderr pointing at
-    // `gev model`. The `model` shapes below are
-    // decided before any path is consulted, so
-    // they are safe to pin in-process with no
-    // home staged: help is 0; an unknown verb,
-    // the deliberately dropped `edit`/`test`
-    // verbs, and malformed arities are 2.
+    // Bare `gev config` prints usage (Part 2 will
+    // make it the interactive page); help is 0 and
+    // unknown verbs are 2. The `model` shapes below
+    // are decided before any path is consulted, so
+    // they are safe to pin in-process with no home
+    // staged.
     assert_eq!(run(&tokens(&["config"])), 2);
-    assert_eq!(run(&tokens(&["config", "list"])), 2);
+    assert_eq!(run(&tokens(&["config", "--help"])), 0);
+    assert_eq!(run(&tokens(&["config", "bogus"])), 2);
     assert_eq!(run(&tokens(&["--bogus"])), 2);
     assert_eq!(run(&tokens(&[])), 2);
     assert_eq!(run(&tokens(&["model", "--help"])), 0);
@@ -1497,8 +1494,8 @@ fn main_help_is_the_one_screen_layout() {
     }
     assert_eq!(
         main.lines().filter(|line| line.starts_with("    ")).count(),
-        16,
-        "the main page lists 16 items: {main}"
+        17,
+        "the main page lists 17 items: {main}"
     );
     for item in [
         "gev \"question\"",
@@ -1511,6 +1508,7 @@ fn main_help_is_the_one_screen_layout() {
         "gev new <path>",
         "gev model",
         "gev profile",
+        "gev config",
         "gev ext",
         "--provider <name>",
         "--model <id>",
@@ -1535,7 +1533,6 @@ fn main_help_is_the_one_screen_layout() {
         "--shell",
         "EXIT CODES",
         "RESEARCH LOGS",
-        "gev config",
         "gev -- ",
         "bypass",
         "NEED",
@@ -1582,6 +1579,9 @@ fn advanced_help_groups_the_moved_machinery() {
         "gev -c \"instruction\"",
         "gev -c --shell <name> \"…\"",
         "gev --log \"question\"",
+        "gev config list",
+        "gev config set <key> <value>",
+        "gev config unset <key>",
         "~/.config/gev/ai.toml",
         "~/.config/gev/profiles/",
         "GEV_CONFIG_DIR",
@@ -1602,7 +1602,7 @@ fn advanced_help_groups_the_moved_machinery() {
     assert!(all.contains("Recordings: ~/.gev/sessions (GEV_AI_LOG_DIR overrides)."));
     assert!(!all.contains("Empty GEV_AI_LOG_DIR"), "logging fine print lives in docs");
     assert!(!all.contains("leading --log"), "logging fine print lives in docs");
-    assert!(!all.contains("gev config"), "config is not advertised");
+    assert!(all.contains("gev config list"), "config verbs are advertised");
     assert!(
         all.lines().all(|line| line.chars().count() <= 80),
         "advanced help fits 80 columns: {all}"

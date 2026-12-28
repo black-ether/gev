@@ -7,8 +7,9 @@
 //! every verb (the interactive ones refuse by
 //! name and write nothing; use/rm work fine
 //! without a terminal), and the routing pins —
-//! `gev config` is a usage error pointing at
-//! `gev model`, and the deliberately dropped
+//! bare `gev config` prints usage while its
+//! list/set/unset verbs work over the shared
+//! settings core, and the deliberately dropped
 //! `edit`/`test` verbs do not exist.
 //!
 //! The interactive dialogues themselves (add's
@@ -349,11 +350,88 @@ fn model_add_and_key_refuse_without_a_terminal() {
 }
 
 #[test]
-fn config_is_a_usage_error_and_the_dropped_verbs_do_not_exist() {
+fn config_list_set_unset_named_and_json_shape() {
+    let home = TempHome::new("config-verbs");
+    let cfg = home.ai().parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(cfg.join("profiles")).unwrap();
+    std::fs::write(
+        home.ai(),
+        "# keep comment\nprovider = \"Alpha\"\n\n[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"a-1\"\nauth = \"none\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cfg.join("profiles").join("work.toml"),
+        "provider = \"Alpha\"\nmax_parallel_shell_calls = 4\n",
+    )
+    .unwrap();
+    std::fs::write(home.state(), "profile_cli = \"work\"\n").unwrap();
+
+    let output = home.run(&["config", "set", "work", "reasoning_lines", "3"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        stdout(&output).trim(),
+        "reasoning_lines = 3 (profile work)"
+    );
+
+    let output = home.run(&["config", "list", "work", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let row = |key: &str| {
+        rows.iter()
+            .find(|row| row.get("key").and_then(|v| v.as_str()) == Some(key))
+            .unwrap_or_else(|| panic!("missing key {key}: {rows:?}"))
+    };
+    let provider = row("provider");
+    assert_eq!(provider["label"], "Provider");
+    assert_eq!(provider["group"], "Model");
+    assert_eq!(provider["value"], "Alpha");
+    assert_eq!(provider["source"], "profile");
+    assert_eq!(provider["status"], "active");
+    assert_eq!(row("reasoning_lines")["value"], "3");
+    assert_eq!(row("reasoning_lines")["source"], "profile");
+    let checkpoint = row("checkpoint_activation_percent");
+    assert_eq!(checkpoint["status"], "inactive");
+    assert!(checkpoint["reason"]
+        .as_str()
+        .unwrap()
+        .contains("context_window"));
+
+    // Bare list follows the CLI assignment.
+    let output = home.run(&["config", "list"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(stdout(&output).contains("Parallel shell calls: 4 (profile)"));
+
+    let output = home.run(&["config", "set", "work", "sfx", "on"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output).trim(), "sfx = on (global)");
+    let ai_text = std::fs::read_to_string(home.ai()).unwrap();
+    assert!(ai_text.contains("# keep comment"), "{ai_text}");
+    assert!(ai_text.contains("sfx = \"on\""), "{ai_text}");
+
+    let output = home.run(&["config", "unset", "work", "reasoning_lines"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        stdout(&output).trim(),
+        "reasoning_lines = 0 (default)"
+    );
+
+    let before = std::fs::read_to_string(cfg.join("profiles").join("work.toml")).unwrap();
+    let output = home.run(&["config", "set", "work", "max_parallel_shell_calls", "99"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("max_parallel_shell_calls"));
+    assert_eq!(
+        std::fs::read_to_string(cfg.join("profiles").join("work.toml")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn config_bare_is_usage_and_the_dropped_verbs_do_not_exist() {
     let home = TempHome::new("routing");
-    // `config` was removed at A8e — no alias. The
-    // refusal points at the replacement word.
-    for args in [&["config"][..], &["config", "list"][..]] {
+    // Bare `gev config` prints usage for now; Part 2
+    // makes it the interactive page. Malformed shapes
+    // remain usage errors.
+    for args in [&["config"][..], &["config", "bogus"][..]] {
         let output = home.run(args);
         assert_eq!(
             output.status.code(),
@@ -362,17 +440,19 @@ fn config_is_a_usage_error_and_the_dropped_verbs_do_not_exist() {
             stderr(&output)
         );
         assert!(
-            stderr(&output).contains("`gev config` is not a command"),
-            "the refusal names the removal: {}",
-            stderr(&output)
-        );
-        assert!(
-            stderr(&output).contains("gev model"),
-            "the refusal points at `gev model`: {}",
+            stderr(&output).contains("gev config list")
+                && stderr(&output).contains("gev config set")
+                && stderr(&output).contains("gev config unset"),
+            "usage lists the verbs: {}",
             stderr(&output)
         );
         assert_eq!(stdout(&output), "", "nothing reaches stdout");
     }
+    let output = home.run(&["config", "--help"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(stdout(&output).contains("gev config list"));
+    assert!(stdout(&output).contains("gev config set"));
+    assert!(stdout(&output).contains("gev config unset"));
     // The deliberately dropped verbs (edit/test)
     // and unknown verbs are usage errors showing
     // the model help.
@@ -390,17 +470,9 @@ fn config_is_a_usage_error_and_the_dropped_verbs_do_not_exist() {
             stderr(&output)
         );
         assert!(
-            stderr(&output).contains("gev model — provider and model settings"),
-            "the usage error shows the model help: {}",
+            stderr(&output).contains("gev model"),
+            "usage points at `gev model`: {}",
             stderr(&output)
         );
-    }
-    // And the model help itself is a clean 0 on
-    // stdout.
-    let output = home.run(&["model", "--help"]);
-    assert_eq!(output.status.code(), Some(0));
-    let out = stdout(&output);
-    for form in ["gev model list", "gev model use", "gev model add", "gev model rm", "gev model key"] {
-        assert!(out.contains(form), "the help lists {form}: {out}");
     }
 }

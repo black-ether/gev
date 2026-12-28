@@ -432,32 +432,19 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     let table = value
         .as_table()
         .ok_or_else(|| malformed("the file does not hold a TOML table".to_string()))?;
-    const KEYS: [&str; 20] = [
-        "provider",
-        "model",
-        "system_prompt_extra",
-        "context_policy",
-        "max_inline_output_bytes",
-        "max_inline_output_lines",
-        "max_parallel_shell_calls",
-        "checkpoint_activation_percent",
-        "checkpoint_interval_rounds",
-        "collapse_trigger_percent",
-        "collapse_target_percent",
-        "collapse_protect_recent_segments",
-        "reasoning_lines",
-        "textual_tool_calls",
-        "context_management",
-        "intelligent_tool_result_trim",
-        "intelligent_tool_result_trim_threshold_bytes",
-        "intelligent_tool_result_trim_bypass_extensions",
-        "intelligent_tool_result_trim_bypass_paths",
-        "capabilities",
-    ];
+    let profile_keys = crate::settings::profile_keys();
+    let mut top_level_keys: Vec<&str> = Vec::new();
+    for key in &profile_keys {
+        let top = key.split('.').next().unwrap_or(key);
+        if !top_level_keys.contains(&top) {
+            top_level_keys.push(top);
+        }
+    }
     for key in table.keys() {
-        if !KEYS.contains(&key.as_str()) {
+        if !top_level_keys.contains(&key.as_str()) {
+            let listed = profile_keys.join(", ");
             return Err(malformed(format!(
-                "unknown key '{key}' — a profile may only set provider, model, system_prompt_extra, context_policy, max_inline_output_bytes, max_inline_output_lines, max_parallel_shell_calls, checkpoint_activation_percent, checkpoint_interval_rounds, collapse_trigger_percent, collapse_target_percent, collapse_protect_recent_segments, reasoning_lines, textual_tool_calls, context_management, intelligent_tool_result_trim, intelligent_tool_result_trim_threshold_bytes, intelligent_tool_result_trim_bypass_extensions, intelligent_tool_result_trim_bypass_paths and [capabilities] (credentials and endpoints belong to provider definitions, never to a profile)"
+                "unknown key '{key}' — a profile may only set {listed}, and [capabilities] (credentials and endpoints belong to provider definitions, never to a profile)"
             )));
         }
     }
@@ -1124,10 +1111,9 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
     text
 }
 
-/// The commented template a plain `create` writes: all
-/// fields present but commented out, so a hand-authored
-/// profile starts from the schema's own documentation.
-pub fn profile_template(name: &str) -> String {
+/// The header comment shared by the generated template and a
+/// materialised default profile file.
+fn profile_template_header(name: &str) -> String {
     format!(
         "# gev profile \"{name}\".\n\
          # Behavioral settings for this profile only. An omitted field does\n\
@@ -1135,31 +1121,33 @@ pub fn profile_template(name: &str) -> String {
          # profile's own default (first defined provider, that provider's\n\
          # own model, an empty prompt, the \"view\" context policy). A model\n\
          # requires an explicit provider in the same file. Credentials and\n\
-         # endpoints never belong in a profile.\n\
-         \n\
-         # provider = \"OpenRouter\"\n\
-         # model = \"\"\n\
-         # system_prompt_extra = \"\"\n\
-         # context_policy = \"view\"\n\
-         # max_inline_output_bytes = 51200\n\
-         # max_inline_output_lines = 2000\n\
-         # max_parallel_shell_calls = 10\n\
-         # checkpoint_activation_percent = 7\n\
-         # checkpoint_interval_rounds = 5\n\
-         # collapse_trigger_percent = 50\n\
-         # collapse_target_percent = 40\n\
-         # collapse_protect_recent_segments = 1\n\
-         # reasoning_lines = 0\n\
-         # textual_tool_calls = \"off\"\n\
-         # context_management = \"checkpoint\"\n\
-         # intelligent_tool_result_trim = \"on\"\n\
-         # intelligent_tool_result_trim_threshold_bytes = 8192\n\
-         # intelligent_tool_result_trim_bypass_extensions = \"\"\n\
-         # intelligent_tool_result_trim_bypass_paths = \"\"\n\
-         \n\
-         # [capabilities]\n\
-         # shell = false\n"
+         # endpoints never belong in a profile.\n"
     )
+}
+
+/// The commented template a plain `create` writes: all
+/// fields present but commented out, so a hand-authored
+/// profile starts from the schema's own documentation.
+/// Generated from the shared settings registry, so the template cannot
+/// drift from the schema; global settings are not profile fields.
+pub fn profile_template(name: &str) -> String {
+    let mut out = profile_template_header(name);
+    out.push('\n');
+    for def in crate::settings::registry()
+        .iter()
+        .filter(|def| def.scope == crate::settings::Scope::Profile)
+    {
+        if def.key == "capabilities.shell" {
+            continue;
+        }
+        out.push_str(&format!(
+            "# {} = {}\n",
+            def.key,
+            def.template_literal()
+        ));
+    }
+    out.push_str("\n# [capabilities]\n# shell = false\n");
+    out
 }
 
 /// Create a profile file with the given contents.
@@ -1330,6 +1318,125 @@ pub fn update_profile(
         Err(persist::PersistError::Aborted(e)) => Err(e),
         Err(e) => Err(ProfileError::Io(format!("profile '{name}': {e}"))),
     }
+}
+
+/// Load a profile for the settings core: named profiles use the normal
+/// loader; the built-in `default` reads a materialised `default.toml` when
+/// one exists and otherwise yields the built-in profile.
+pub(crate) fn load_profile_for_settings(
+    dir: &Path,
+    name: &str,
+) -> Result<Profile, ProfileError> {
+    validate_profile_name(name)?;
+    if name != DEFAULT_PROFILE {
+        return load_profile(dir, name);
+    }
+    guard_profiles_dir(dir)?;
+    let path = profile_path(dir, name);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Profile::builtin_default())
+        }
+        Err(e) => return Err(ProfileError::Io(format!("profile '{name}': {e}"))),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(ProfileError::Symlink {
+            name: name.to_string(),
+            path,
+        });
+    }
+    if !meta.is_file() {
+        return Err(ProfileError::Io(format!(
+            "profile '{name}' at {} is not a regular file",
+            path.display()
+        )));
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| ProfileError::Io(format!("profile '{name}': {e}")))?;
+    parse_profile(name, &text)
+}
+
+/// Settings-core profile update: named profiles go through
+/// [`update_profile`]; the built-in `default` is materialised on its
+/// first write (template header plus the key) and edited in place
+/// thereafter. With `create_if_absent == false`, an absent default file
+/// is a no-op (reset of an unset key).
+pub(crate) fn apply_profile_changes_for_settings(
+    dir: &Path,
+    name: &str,
+    changes: &ProfileChanges,
+    create_if_absent: bool,
+) -> Result<Profile, ProfileError> {
+    validate_profile_name(name)?;
+    if name != DEFAULT_PROFILE {
+        return update_profile(dir, name, changes);
+    }
+    guard_profiles_dir(dir)?;
+    let path = profile_path(dir, name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ProfileError::Symlink {
+                name: name.to_string(),
+                path,
+            })
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(ProfileError::Io(format!(
+                "profile '{name}' at {} is not a regular file",
+                path.display()
+            )))
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(ProfileError::Io(format!("profile '{name}': {e}"))),
+    }
+    let changes = changes.clone();
+    let name_owned = name.to_string();
+    let outcome = persist::transact(
+        &path,
+        &TransactOpts::default(),
+        |current: Option<&str>| -> Result<Option<String>, ProfileError> {
+            let base = match current {
+                Some(text) => {
+                    parse_profile(&name_owned, text)?;
+                    text.to_string()
+                }
+                None => {
+                    if !create_if_absent {
+                        return Ok(None);
+                    }
+                    profile_template_header(&name_owned)
+                }
+            };
+            let edited = edit_profile_text(&base, &changes);
+            parse_profile(&name_owned, &edited)?;
+            if current.is_some() && current == Some(edited.as_str()) {
+                Ok(None)
+            } else if current.is_none() && !create_if_absent {
+                Ok(None)
+            } else {
+                Ok(Some(edited))
+            }
+        },
+    );
+    match outcome {
+        Ok(_) => load_profile_for_settings(dir, name),
+        Err(persist::PersistError::Aborted(e)) => Err(e),
+        Err(e) => Err(ProfileError::Io(format!("profile '{name}': {e}"))),
+    }
+}
+
+/// Edit one top-level scalar in `ai.toml` text with the same
+/// comment-preserving span discipline as profile scalar edits.
+pub(crate) fn edit_top_level_scalar(
+    text: &str,
+    key: &str,
+    rendered: Option<String>,
+) -> String {
+    let mut out = text.to_string();
+    set_scalar_span(&mut out, key, rendered);
+    out
 }
 
 /// The span edit underneath [`update_profile`]:

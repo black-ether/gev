@@ -517,41 +517,6 @@ fn play(_wav_bytes: &[u8], _player: &Player) {}
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn stop(_player: &Player) {}
 
-/// Persist the `--sfx` / `--no-sfx` choice into ai.toml's top-level
-/// `sfx` key, preserving the rest of the file. Best-effort: a write
-/// failure warns on stderr and the run continues with the choice
-/// applied for this invocation only.
-pub(crate) fn persist(ai_path: &std::path::Path, on: bool) {
-    let line = format!("sfx = \"{}\"", if on { "on" } else { "off" });
-    let existing = std::fs::read_to_string(ai_path).unwrap_or_default();
-    let mut replaced = false;
-    let mut out: Vec<String> = Vec::new();
-    let mut in_table = false;
-    for raw in existing.lines() {
-        let trimmed = raw.trim_start();
-        if trimmed.starts_with('[') {
-            in_table = true;
-        }
-        if !in_table && !replaced && trimmed.starts_with("sfx") {
-            let after = trimmed[3..].trim_start();
-            if after.starts_with('=') {
-                out.push(line.clone());
-                replaced = true;
-                continue;
-            }
-        }
-        out.push(raw.to_string());
-    }
-    if !replaced {
-        out.insert(0, line);
-    }
-    let mut text = out.join("\n");
-    text.push('\n');
-    if let Err(error) = std::fs::write(ai_path, text) {
-        eprintln!("gev: could not persist the sfx setting to {}: {error}", ai_path.display());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,23 +549,6 @@ mod tests {
         for (clip, _) in TYPING_CLIPS {
             assert_eq!(&clip[0..4], b"RIFF");
         }
-    }
-
-    #[test]
-    fn persist_writes_and_replaces_the_top_level_key() {
-        let dir = std::env::temp_dir().join(format!("gev-sfx-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("ai.toml");
-        std::fs::write(&path, "provider = \"x\"\n\n[[providers]]\nname = \"x\"\n").unwrap();
-        persist(&path, true);
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.starts_with("sfx = \"on\"\n"), "{text}");
-        assert!(text.contains("[[providers]]"), "{text}");
-        persist(&path, false);
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.starts_with("sfx = \"off\"\n"), "{text}");
-        assert_eq!(text.matches("sfx =").count(), 1, "{text}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

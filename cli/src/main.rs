@@ -50,8 +50,10 @@
 //! use, add, rm, key — see the model section
 //! below), all presentation over the same gev-ai
 //! management operations the editor drives.
-//! `gev config` is REMOVED entirely (no alias):
-//! the route is a usage error pointing here.
+//! `gev config` returns as the non-interactive
+//! settings surface (`list` / `set` / `unset`) over
+//! the shared `gev_ai::settings` core; bare config
+//! prints usage until the interactive page lands.
 //! Pipes and `--file` are A8f — those routes are
 //! usage errors here that name their checkpoint,
 //! never silent stubs.
@@ -141,6 +143,7 @@ mod model_cmd;
 mod model_picker;
 mod prepare;
 mod profile_cmd;
+mod config_cmd;
 mod prompt;
 mod recording;
 mod render;
@@ -326,13 +329,7 @@ fn run_invocation(
         Some("session") => return session_cmd::session_command(&text_args(&args[1..])),
         Some("model") => return model(&text_args(&args[1..])),
         Some("profile") => return profile_cmd::profile_command_route(&text_args(&args[1..])),
-        Some("config") => {
-            eprintln!(
-                "gev: `gev config` is not a command — provider and model \
-                 settings live under `gev model` (see `gev model --help`)"
-            );
-            return 2;
-        }
+        Some("config") => return config_cmd::config_command_route(&text_args(&args[1..])),
         Some("ext") => return extensions::run(&args[1..]),
         _ => {}
     }
