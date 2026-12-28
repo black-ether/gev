@@ -1,8 +1,8 @@
 Agent: DeepSeek-V4.1-Flash-1214
 Start time: 2026-12-28 21:52 +0800
-End time:
+End time: 2026-12-28 22:09 +0800
 
-- Outcome:
+- Outcome: Implemented the interactive `gev config` settings page over the shared settings core with renderer-only state, mouse/keyboard editing, responsive ratatui-core rendering, and passing required Windows verification except the known pre-existing `se3_embedded` interrupt-guard timing failure at baseline.
 
 ## Requirements checklist
 
@@ -16,7 +16,7 @@ End time:
 - [x] Add ratatui-core + ratatui-crossterm (match versions), no other deps; measure release binary size before/after.
 - [x] Non-TTY bare config prints usage, no escapes.
 - [x] Tests: headless state machine, snapshots 120/80/50, refusal stays open, LongText paste newlines, immediate save temp profile dir, non-TTY usage.
-- [ ] Run Windows: ai lib, cli bin, all 8 cli test targets; report counts/failures/size delta.
+- [x] Run Windows: ai lib, cli bin, all 8 cli test targets; report counts/failures/size delta.
 
 ## What changed
 
@@ -34,7 +34,36 @@ End time:
 
 ## Verification
 
+Windows verification after commit `127d668` (default parallel harness, `--no-fail-fast`; each suite/target run once):
+
+- `cargo test --manifest-path ai/Cargo.toml --lib --no-fail-fast`: **768 passed, 0 failed, 0 ignored**.
+- `cargo test --manifest-path cli/Cargo.toml --bin gev --no-fail-fast`: **282 passed, 0 failed, 3 ignored** (includes the 14 new `config_ui` tests and core option/profile interactions through the binary tests).
+- `cargo test --manifest-path cli/Cargo.toml --test cli_ask --no-fail-fast`: **40 passed, 0 failed, 0 ignored**.
+- `cargo test --manifest-path cli/Cargo.toml --test cli_command --no-fail-fast`: **11 passed, 0 failed, 0 ignored**.
+- `cargo test --manifest-path cli/Cargo.toml --test cli_delegate --no-fail-fast`: **26 passed, 0 failed, 0 ignored**.
+- `cargo test --manifest-path cli/Cargo.toml --test cli_model --no-fail-fast`: **6 passed, 0 failed, 0 ignored**.
+- `cargo test --manifest-path cli/Cargo.toml --test cli_pipes --no-fail-fast`: **55 passed, 0 failed, 0 ignored**.
+- `cargo test --manifest-path cli/Cargo.toml --test cli_recovery --no-fail-fast`: **1 passed, 0 failed, 0 ignored**.
+- `cargo test --manifest-path cli/Cargo.toml --test cli_setup --no-fail-fast`: **3 passed, 0 failed, 0 ignored**.
+- `cargo test --manifest-path cli/Cargo.toml --test se3_embedded --no-fail-fast`: **77 passed, 1 failed, 0 ignored**.
+
+Failure verbatim from `se3_embedded` (the known pre-existing `interrupt_guard_restores_the_previous_handler` timing failure at baseline `05c10d5`, reproduced in the prior config follow-up record; the line shifted to `se3_cases.rs:127` due to the earlier fixture context-window line):
+
+```
+---- interrupt_guard_restores_the_previous_handler stdout ----
+
+thread 'interrupt_guard_restores_the_previous_handler' (22688) panicked at tests\se3_embedded.rs:118:5:
+
+thread 'child' (16336) panicked at tests\..\src\..\tests\support\se3_cases.rs:127:9:
+assertion failed: start.elapsed() < Duration::from_secs(10)
+```
+
+Other checks: `cargo check --manifest-path cli/Cargo.toml --all-targets` passed; `cargo tree -p gev-cli` resolved closure contains only the approved `ratatui-core` and `ratatui-crossterm` ratatui-family crates (no facade/widgets/rrg/tree-sitter/syntect). Release binary size measured with `cargo build --release --manifest-path cli/Cargo.toml` at baseline commit `0628cd1` before edits and at `127d668` after: **12,713,472 -> 12,839,936 bytes (+126,464; +0.995%)**. Non-TTY bare `gev config` binary test (`cli_model`) passed with the new no-escape assertion.
+
 ## Left over
+
+- The known pre-existing `se3_embedded::interrupt_guard_restores_the_previous_handler` Windows timing failure remains unfixed (baseline `05c10d5`; same failure in the prior config follow-up record).
+- Mouse capture disables terminal text selection while the interactive page is open, as recorded in the requirement; every mouse action has a keyboard equivalent.
 
 ## Original prompt
 Follow Flowork.
