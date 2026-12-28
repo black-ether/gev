@@ -233,7 +233,14 @@ pub(crate) fn run_shell_loop(
     latch: &AtomicBool,
     mut read: impl FnMut() -> LineRead,
 ) -> i32 {
-    if let Some(line) = announce {
+    // On a terminal each turn's live display prints the provider/model
+    // announce itself, as one-shot does; printing it here too would
+    // duplicate it on the first turn. Off-terminal the plain fallback
+    // keeps the one-time announce.
+    if let Some(line) = announce_before_loop(
+        announce,
+        std::io::IsTerminal::is_terminal(&std::io::stderr()),
+    ) {
         eprintln!("{line}");
     }
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -361,5 +368,25 @@ pub(crate) fn run_ask_longer_with_reader(
             latch,
             &mut read,
         )
+    }
+}
+
+fn announce_before_loop<'a>(announce: Option<&'a str>, stderr_is_terminal: bool) -> Option<&'a str> {
+    if stderr_is_terminal {
+        None
+    } else {
+        announce
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::announce_before_loop;
+
+    #[test]
+    fn shell_loop_announce_only_off_terminal() {
+        assert_eq!(announce_before_loop(Some("P | m"), true), None);
+        assert_eq!(announce_before_loop(Some("P | m"), false), Some("P | m"));
+        assert_eq!(announce_before_loop(None, false), None);
     }
 }

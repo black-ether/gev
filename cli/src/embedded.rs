@@ -579,6 +579,16 @@ impl EmbeddedOwner {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) struct ShellChat {
     owner: EmbeddedOwner,
+    provider: String,
+    model: String,
+    context_window: Option<u64>,
+    next_turn: u64,
+}
+
+/// Display number for the next chat turn: one past the last committed
+/// turn, so a resumed session continues its numbering.
+fn next_display_turn(committed_turns: u64) -> u64 {
+    committed_turns + 1
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -591,6 +601,10 @@ impl ShellChat {
         logging: Setting,
         scope: Option<ExecScope>,
     ) -> Result<Self, String> {
+        let provider = config.provider_name.clone();
+        let model = config.model.clone();
+        let context_window = config.context_window;
+        let next_turn = next_display_turn(session.as_ref().map_or(0, Session::turn_seq));
         let mut owner = EmbeddedOwner::bind_session(session, config, store, prompt, logging)?;
         owner.report = true;
         owner.diagnostics = None;
@@ -607,7 +621,13 @@ impl ShellChat {
                 .attach_exec_scope(scope)
                 .map_err(|_| "embedded shell scope attachment refused".to_string())?;
         }
-        Ok(Self { owner })
+        Ok(Self {
+            owner,
+            provider,
+            model,
+            context_window,
+            next_turn,
+        })
     }
 
     pub(crate) fn run_turn(
@@ -630,6 +650,22 @@ impl ShellChat {
             }
         }
         self.owner.turn = Turn::default();
+        // Mirror the one-shot display: a fresh Live per turn, finished
+        // before the answer and prompt return. On a non-terminal stderr
+        // Live::start is None and drive falls back to PlainDisplay.
+        let live = live::Live::start();
+        let live_active = live.is_some();
+        if let Some(live) = &live {
+            live.ask_started(
+                self.next_turn,
+                &self.provider,
+                &self.model,
+                self.context_window,
+            );
+            self.owner.diagnostics = diagnostics::Diagnostics::start(live.writer()).ok();
+        }
+        self.next_turn += 1;
+        self.owner.live = live;
         let owner = &mut self.owner;
         let generation = owner.generation;
         let result = owner.drive(
@@ -638,7 +674,13 @@ impl ShellChat {
             message,
             target,
             interrupt,
-            |_, event| {
+            |sink, event| {
+                if live_active {
+                    // Notices reach the live frame through diagnostics
+                    // (shell_batch) and note_event, as in one-shot;
+                    // direct eprintln would corrupt the dynamic lines.
+                    return note_event(sink, event);
+                }
                 match event {
                     Event::Engine(Outcome::Notice(text)) => eprintln!("gev: {text}"),
                     Event::Diagnostic(text) => eprintln!("{text}"),
@@ -657,6 +699,15 @@ impl ShellChat {
             },
             |_| {},
         );
+        if let Some(sink) = owner.diagnostics.take() {
+            let window = diagnostics::FlushWindow(Instant::now());
+            if let Some(receipt) = sink.begin_close(None) {
+                receipt.wait(window.remaining());
+            }
+        }
+        if let Some(live) = owner.live.take() {
+            live.finish();
+        }
         result?;
         let answered = owner.turn.captured.answer.committed().is_some();
         let success = answered && !owner.turn.failed;
@@ -678,6 +729,12 @@ pub(crate) mod cases;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn chat_display_turn_continues_resumed_numbering() {
+        assert_eq!(next_display_turn(0), 1);
+        assert_eq!(next_display_turn(3), 4);
+    }
     use gev_ai::client::AiConfig;
 
     pub(crate) fn replacement(
