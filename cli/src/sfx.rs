@@ -1,5 +1,6 @@
 //! CLI sound effects: one typing clip per command execution
-//! (played once, never looped), a synthesized "tada" fanfare on
+//! (played once, never looped), a soft ping on a cadence while
+//! a command outlasts its clip, a synthesized "tada" fanfare on
 //! the final answer, and a synthesized error tone on a failed
 //! command or a failed turn.
 //!
@@ -14,10 +15,10 @@
 
 use gev_ai::session::Outcome;
 use std::io::IsTerminal as _;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Jojo's typing clips: 16 kHz mono 16-bit WAV. One is picked at
@@ -40,11 +41,21 @@ const TYPING_CLIPS: &[(&[u8], Duration)] = &[
 const SAMPLE_RATE: u32 = 16_000;
 const TADA_LEN: Duration = Duration::from_millis(850);
 const ERROR_LEN: Duration = Duration::from_millis(380);
+/// Still-waiting ping: first one this long after the typing
+/// clip ends, then on this cadence while a command runs.
+const WAITING_PING_GAP: Duration = Duration::from_millis(400);
+const WAITING_PING_INTERVAL: Duration = Duration::from_millis(2_500);
 
 /// One turn's sound state. Construct with the resolved setting;
 /// disabled or non-terminal means every method is a no-op.
 pub(crate) struct Sfx {
     enabled: bool,
+    /// Commands currently executing; shared with the waiting-
+    /// ping thread, which stops when this reaches zero.
+    running: Arc<AtomicUsize>,
+    /// Bumped to cancel a waiting-ping thread (new clip, batch
+    /// drained, turn over).
+    generation: Arc<AtomicU64>,
     /// When the currently playing sound (typing clip or error
     /// tone) ends, so the tada can wait for it instead of
     /// cutting it off.
@@ -56,6 +67,8 @@ impl Sfx {
     pub(crate) fn new(setting_on: bool) -> Sfx {
         Sfx {
             enabled: setting_on && std::io::stderr().is_terminal(),
+            running: Arc::new(AtomicUsize::new(0)),
+            generation: Arc::new(AtomicU64::new(0)),
             sound_until: None,
             player: Player::default(),
         }
@@ -66,6 +79,8 @@ impl Sfx {
     fn with_gate(enabled: bool) -> Sfx {
         Sfx {
             enabled,
+            running: Arc::new(AtomicUsize::new(0)),
+            generation: Arc::new(AtomicU64::new(0)),
             sound_until: None,
             player: Player::default(),
         }
@@ -80,11 +95,19 @@ impl Sfx {
                 // One clip per command, played once. A long
                 // command does not loop it; parallel starts
                 // replace the clip (single-channel playback).
+                self.running.fetch_add(1, Ordering::SeqCst);
                 let (clip, len) = pick_clip();
                 self.sound_until = Some(Instant::now() + len);
                 self.player.play_once(clip);
+                self.schedule_waiting_pings(len);
             }
             Outcome::ExecutionCompleted { result, .. } => {
+                let was_running = self.running.load(Ordering::SeqCst);
+                self.running.store(was_running.saturating_sub(1), Ordering::SeqCst);
+                if was_running <= 1 {
+                    // Batch drained: no more waiting pings.
+                    self.generation.fetch_add(1, Ordering::SeqCst);
+                }
                 if execution_failed(&result.outcome, result.exit_code, &result.cleanup) {
                     self.play_error();
                 }
@@ -94,6 +117,29 @@ impl Sfx {
             }
             _ => {}
         }
+    }
+
+    /// After the typing clip ends, ping softly every
+    /// WAITING_PING_INTERVAL while any command is still
+    /// running. A new clip, a drained batch, or the turn
+    /// ending bumps the generation and cancels this thread.
+    fn schedule_waiting_pings(&mut self, clip_len: Duration) {
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let counter = self.generation.clone();
+        let running = self.running.clone();
+        let player = self.player.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(clip_len + WAITING_PING_GAP);
+            loop {
+                if counter.load(Ordering::SeqCst) != generation
+                    || running.load(Ordering::SeqCst) == 0
+                {
+                    return;
+                }
+                player.play_once(&ping_wav());
+                std::thread::sleep(WAITING_PING_INTERVAL);
+            }
+        });
     }
 
     fn play_error(&mut self) {
@@ -118,6 +164,8 @@ impl Sfx {
         if !self.enabled {
             return;
         }
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.running.store(0, Ordering::SeqCst);
         let remaining = self.sound_remaining();
         self.sound_until = None;
         if interrupted {
@@ -155,6 +203,7 @@ impl Sfx {
 
 impl Drop for Sfx {
     fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         if self.sound_until.is_some() {
             self.player.stop();
         }
@@ -228,6 +277,21 @@ fn error_wav() -> Vec<u8> {
     let mut samples = Vec::new();
     note(&mut samples, 220.00, 0.16, 0.5);
     note(&mut samples, 164.81, 0.22, 0.5);
+    wav(&samples)
+}
+
+/// Still-waiting ping: soft 880 Hz with a faint octave,
+/// fast decay, quieter than every other sound.
+fn ping_wav() -> Vec<u8> {
+    let count = (SAMPLE_RATE as f32 * 0.35) as usize;
+    let mut samples = Vec::with_capacity(count);
+    for i in 0..count {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let envelope = (-9.0 * t).exp();
+        let phase = std::f32::consts::TAU * 880.0 * t;
+        let value = phase.sin() + 0.29 * (2.0 * phase).sin();
+        samples.push((value / 1.29 * 0.20 * envelope * i16::MAX as f32) as i16);
+    }
     wav(&samples)
 }
 
@@ -392,7 +456,7 @@ mod tests {
 
     #[test]
     fn synthesized_tones_are_valid_non_silent_wavs() {
-        for (name, bytes) in [("tada", tada_wav()), ("error", error_wav())] {
+        for (name, bytes) in [("tada", tada_wav()), ("error", error_wav()), ("ping", ping_wav())] {
             assert_eq!(&bytes[0..4], b"RIFF", "{name}");
             assert_eq!(&bytes[8..12], b"WAVE", "{name}");
             assert!(bytes.len() > 44, "{name} has samples");
