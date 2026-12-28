@@ -447,6 +447,10 @@ fn config_bare_is_usage_and_the_dropped_verbs_do_not_exist() {
             stderr(&output)
         );
         assert_eq!(stdout(&output), "", "nothing reaches stdout");
+        assert!(
+            !stdout(&output).contains('\x1b') && !stderr(&output).contains('\x1b'),
+            "non-TTY bare config prints usage, never terminal escapes"
+        );
     }
     let output = home.run(&["config", "--help"]);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));

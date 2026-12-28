@@ -1,7 +1,6 @@
-//! `gev config` — the non-interactive settings surface over
-//! `gev_ai::settings`. Part 2 turns bare `gev config` into the interactive
-//! page; here bare config prints usage and list/set/unset work over the
-//! shared core.
+//! `gev config` — the settings surface over `gev_ai::settings`. Bare
+//! config on a terminal opens the interactive page (config_ui); otherwise
+//! it prints usage, and list/set/unset work over the shared core.
 
 use std::path::Path;
 
@@ -15,6 +14,7 @@ const CONFIG_HELP: &str = "\
 gev config — view and change settings
 
 USAGE:
+    gev config                    open the interactive settings page (TTY)
     gev config list [profile] [--json]
                                   list settings in groups
     gev config set [profile] <key> <value>
@@ -30,12 +30,23 @@ profiles and `gev model` for provider definitions.
 
 /// Route entry: resolve configuration paths and run the verb.
 pub fn config_command_route(args: &[String]) -> i32 {
+    use std::io::IsTerminal as _;
     let mut prompt = TerminalPrompt::new();
     let paths = gev_ai::paths::config_file_path_with(&env_get, "ai.toml").map(|ai| {
         let state = gev_ai::paths::config_file_path_with(&env_get, "state.toml");
         let profiles = gev_ai::paths::profiles_dir_with(&env_get);
         (ai, state, profiles)
     });
+    if args.is_empty()
+        && std::io::stdout().is_terminal()
+        && std::io::stdin().is_terminal()
+    {
+        if let Some((ai, state, profiles)) = paths.as_ref() {
+            if let Some(profiles) = profiles.as_deref() {
+                return crate::config_ui::run_config_page(ai.as_path(), state.as_deref(), profiles);
+            }
+        }
+    }
     config_command(
         args,
         &mut prompt,
@@ -91,7 +102,7 @@ fn resolve_paths<'a>(
     Ok((ai_path, state_path, profiles_dir))
 }
 
-fn resolve_profile_argument(
+pub(crate) fn resolve_profile_argument(
     prompt: &mut dyn Prompt,
     state_path: Option<&Path>,
     explicit: Option<String>,

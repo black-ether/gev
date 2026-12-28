@@ -50,10 +50,11 @@
 //! use, add, rm, key — see the model section
 //! below), all presentation over the same gev-ai
 //! management operations the editor drives.
-//! `gev config` returns as the non-interactive
-//! settings surface (`list` / `set` / `unset`) over
-//! the shared `gev_ai::settings` core; bare config
-//! prints usage until the interactive page lands.
+//! `gev config` returns as the settings surface
+//! (`list` / `set` / `unset`) over the shared
+//! `gev_ai::settings` core; bare config on a terminal
+//! opens the interactive settings page, and on a
+//! non-TTY prints usage.
 //! Pipes and `--file` are A8f — those routes are
 //! usage errors here that name their checkpoint,
 //! never silent stubs.
@@ -144,6 +145,7 @@ mod model_picker;
 mod prepare;
 mod profile_cmd;
 mod config_cmd;
+mod config_ui;
 mod prompt;
 mod recording;
 mod render;

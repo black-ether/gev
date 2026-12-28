@@ -223,6 +223,14 @@ impl Drop for Sfx {
     }
 }
 
+/// Play one preview clip immediately (used when the settings page turns
+/// sound effects on). Every playback failure stays silent like the rest
+/// of this module.
+pub(crate) fn preview_clip() {
+    let (clip, _) = pick_clip();
+    Player::default().play_once(clip);
+}
+
 /// The clip for one command execution: git push / git commit
 /// get their own, everything else a random typing clip.
 fn clip_for_command(command: &str) -> (&'static [u8], Duration) {

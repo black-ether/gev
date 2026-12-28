@@ -40,6 +40,10 @@ unicode-width = "=0.2.3"
 # and plain line rendering over stderr — no
 # widget library, no new dependency.
 crossterm = "=0.29.0"
+# The interactive `gev config` settings page renders with the split
+# crates the editor's facade is built from (same pins as tui/Cargo.toml).
+ratatui-core = "=0.1.2"
+ratatui-crossterm = { version = "=0.1.2", features = ["crossterm_0_29"] }
 # The research logger's session_start record takes
 # a serde_json::Value (A8b follow-up, the --log
 # flag): the editor builds that value with the

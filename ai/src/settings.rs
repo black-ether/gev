@@ -551,6 +551,52 @@ impl SettingState {
     pub fn context_status(&self) -> &SettingStatus {
         &self.status
     }
+
+    /// A one-line preview for a long-text setting: `(empty)`, or the
+    /// first line plus a ` · N lines` suffix when the text has more than
+    /// one line. Returns `None` for other kinds.
+    pub fn long_text_preview(&self) -> Option<(String, Option<String>)> {
+        if !matches!(self.def.kind, Kind::LongText) {
+            return None;
+        }
+        match &self.value {
+            SettingValue::Text(text) if text.is_empty() => {
+                Some(("(empty)".to_string(), None))
+            }
+            SettingValue::Text(text) => {
+                let first = text.split('\n').next().unwrap_or("").to_string();
+                let lines = text.split('\n').count();
+                let suffix = (lines > 1).then(|| format!(" · {lines} lines"));
+                Some((first, suffix))
+            }
+            SettingValue::Unset => Some(("(empty)".to_string(), None)),
+            _ => Some(("(empty)".to_string(), None)),
+        }
+    }
+
+    /// Up to `max_lines` lines of a long-text setting for the selected-row
+    /// preview. Empty or non-long-text states have no preview lines.
+    pub fn long_text_excerpt(&self, max_lines: usize) -> Vec<String> {
+        if !matches!(self.def.kind, Kind::LongText) {
+            return Vec::new();
+        }
+        match &self.value {
+            SettingValue::Text(text) if !text.is_empty() => text
+                .lines()
+                .take(max_lines)
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The named-only warning that applies when editing this setting under
+    /// the built-in default profile, if any.
+    pub fn default_profile_warning(&self) -> Option<&'static str> {
+        (self.def.key == "system_prompt_extra").then_some(
+            "system_prompt_extra only takes effect in a named profile; the default profile ignores it.",
+        )
+    }
 }
 
 /// The one group-level status note a frontend should render once for a
@@ -561,6 +607,16 @@ pub fn group_status_note(states: &[SettingState], group: Group) -> Option<Settin
         .iter()
         .filter(|state| state.def.group == group && state.def.uses_context_window())
         .find_map(|state| (!state.status.is_active()).then(|| state.status.clone()))
+}
+
+/// One selectable option for a picker, with its display label and the
+/// typed value handed back to [`SettingsStore::set`]. Keeping the labels
+/// here makes the frontends render core wording rather than defining
+/// choices or formatting of their own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingOption {
+    pub label: String,
+    pub value: SettingValue,
 }
 
 /// One provider choice for a frontend picker.
@@ -660,6 +716,67 @@ impl SettingDef {
             return "on (default)".to_string();
         }
         format_value(self, &self.default_value())
+    }
+
+    /// Selectable options for picker-style kinds (`Pick`, `Bool`,
+    /// `Retention`). The labels are the core's own display strings; values
+    /// are handed straight to [`SettingsStore::set`]. Other kinds are
+    /// edited as text.
+    pub fn options(&self, state: &SettingState) -> Option<Vec<SettingOption>> {
+        match self.kind {
+            Kind::Pick(choices) => Some(
+                choices
+                    .iter()
+                    .map(|choice| SettingOption {
+                        label: (*choice).to_string(),
+                        value: SettingValue::Pick((*choice).to_string()),
+                    })
+                    .collect(),
+            ),
+            Kind::Retention => {
+                let mut labels = vec!["keep".to_string(), "with-session".to_string()];
+                if let Some(days) = state.value.retention_days() {
+                    labels.push(retention_days_choice(days));
+                }
+                labels.push("days:<number>".to_string());
+                Some(
+                    labels
+                        .into_iter()
+                        .map(|label| SettingOption {
+                            value: SettingValue::Pick(label.clone()),
+                            label,
+                        })
+                        .collect(),
+                )
+            }
+            Kind::Bool => {
+                let off_label = if self.key == "capabilities.shell" {
+                    "off (standing opt-out)"
+                } else {
+                    "off"
+                };
+                Some(vec![
+                    SettingOption {
+                        label: "on".to_string(),
+                        value: SettingValue::Bool(true),
+                    },
+                    SettingOption {
+                        label: off_label.to_string(),
+                        value: SettingValue::Bool(false),
+                    },
+                    SettingOption {
+                        label: self.default_display(),
+                        value: SettingValue::Unset,
+                    },
+                ])
+            }
+            _ => None,
+        }
+    }
+
+    /// Valid identifier of the dynamic retention-days option label.
+    pub fn is_retention_days_placeholder(&self, label: &str) -> bool {
+        matches!(self.kind, Kind::Retention) && label == "days:<number>"
     }
 
     /// Validate and canonicalize a typed value for this definition.
@@ -1879,6 +1996,15 @@ impl SettingsStore {
         }
     }
 
+    /// Profile names discovered under this store's profiles directory,
+    /// built-in `default` first, for a frontend profile picker.
+    pub fn profile_names(&self) -> Vec<String> {
+        profile::list_profiles(&self.profiles_dir)
+            .into_iter()
+            .map(|entry| entry.name().to_string())
+            .collect()
+    }
+
     /// Provider choices from `ai.toml` for pickers.
     pub fn providers(&self) -> Vec<ProviderChoice> {
         AiProviders::load_from(&self.ai_path)
@@ -2802,6 +2928,38 @@ mod tests {
         assert!(!text4.contains("context_window = 32000"), "{text4}");
         let reset_again = store.reset("r", "context_window").unwrap();
         assert_eq!(reset_again.source, Source::NotDeclared);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn picker_options_expose_core_labels_and_profile_names() {
+        let (dir, store) = make_store("gev-settings-options");
+        write_named(&store, "r", "provider = \"Alpha\"\n");
+        let states = store.state("r").unwrap();
+        let shell = find_state(&states, "capabilities.shell");
+        let options = shell.def.options(shell).unwrap();
+        let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(labels, vec!["on", "off (standing opt-out)", "on (default)"]);
+        assert_eq!(options[0].value, SettingValue::Bool(true));
+        assert_eq!(options[1].value, SettingValue::Bool(false));
+        assert_eq!(options[2].value, SettingValue::Unset);
+        let policy = find_state(&states, "context_policy");
+        let labels: Vec<String> = policy
+            .def
+            .options(policy)
+            .unwrap()
+            .into_iter()
+            .map(|o| o.label)
+            .collect();
+        assert_eq!(labels, vec!["view", "folded", "full"]);
+        let retention = find_state(&states, "segment_retention");
+        let placeholder = retention.def.options(retention).unwrap();
+        assert!(placeholder
+            .iter()
+            .any(|o| retention.def.is_retention_days_placeholder(&o.label)));
+        let names = store.profile_names();
+        assert_eq!(names.first().map(String::as_str), Some("default"));
+        assert!(names.contains(&"r".to_string()));
         std::fs::remove_dir_all(&dir).ok();
     }
 
