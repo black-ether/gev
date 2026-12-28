@@ -253,10 +253,11 @@ fn real_recording_and_writer_faults_preserve_native_execution() {
             let bytes = std::fs::read(fixture.join(format!("request-{i}.json"))).unwrap();
             let mut request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             if i == 1 {
+                // The observation header carries no elapsed-ms field
+                // (removed with the observation slimming), so request
+                // bodies compare across recording modes as-is.
                 let text = request["messages"][3]["content"].as_str().unwrap();
-                let (status, timing) = text.rsplit_once(", ").unwrap();
-                assert!(timing.strip_suffix("ms]").unwrap().parse::<u64>().is_ok());
-                request["messages"][3]["content"] = format!("{status}, <elapsed>ms]").into();
+                assert!(text.contains("[gev executed:"), "{text}");
             }
             gev_ai::ailog::sha256_hex(&serde_json::to_vec(&request).unwrap())
         });
