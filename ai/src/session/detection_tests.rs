@@ -8,6 +8,8 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
+type Gate = Arc<(Mutex<bool>, Condvar)>;
+
 struct Stub {
     base_url: String,
     heads: Arc<Mutex<Vec<String>>>,
@@ -20,6 +22,14 @@ impl Stub {
     fn start(
         models: Arc<dyn Fn(usize) -> (u16, String) + Send + Sync>,
         chats: Vec<String>,
+    ) -> Stub {
+        Stub::start_with_chat_gate(models, chats, None)
+    }
+
+    fn start_with_chat_gate(
+        models: Arc<dyn Fn(usize) -> (u16, String) + Send + Sync>,
+        chats: Vec<String>,
+        chat_gate: Option<Gate>,
     ) -> Stub {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -35,12 +45,13 @@ impl Stub {
                 if s.load(Ordering::SeqCst) {
                     break;
                 }
-                let (heads, bodies, chats, models, models_count) = (
+                let (heads, bodies, chats, models, models_count, chat_gate) = (
                     h.clone(),
                     b.clone(),
                     chats.clone(),
                     models.clone(),
                     models_count.clone(),
+                    chat_gate.clone(),
                 );
                 std::thread::spawn(move || {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
@@ -83,6 +94,13 @@ impl Stub {
                         let (status, body) = models(idx);
                         json_response(status, &body)
                     } else {
+                        if let Some(gate) = &chat_gate {
+                            let (lock, cv) = &**gate;
+                            let mut released = lock.lock().unwrap();
+                            while !*released {
+                                released = cv.wait(released).unwrap();
+                            }
+                        }
                         let reply = chats
                             .lock()
                             .unwrap()
@@ -199,9 +217,12 @@ fn target() -> TargetInfo {
     }
 }
 
-fn drive_turn(session: &mut Session, question: &str) -> Vec<Outcome> {
+fn start_turn(session: &mut Session, question: &str) {
     let outcome = session.send(question, vec![ChatMessage::user(question.into())], &target());
     assert!(matches!(outcome, SendOutcome::Dispatched), "{outcome:?}");
+}
+
+fn drive_started_turn(session: &mut Session) -> Vec<Outcome> {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut all = Vec::new();
     loop {
@@ -217,6 +238,32 @@ fn drive_turn(session: &mut Session, question: &str) -> Vec<Outcome> {
         std::thread::sleep(Duration::from_millis(5));
     }
     all
+}
+
+fn drive_turn(session: &mut Session, question: &str) -> Vec<Outcome> {
+    start_turn(session, question);
+    drive_started_turn(session)
+}
+
+fn release_gate(gate: &Gate) {
+    let (lock, cv) = &**gate;
+    *lock.lock().unwrap() = true;
+    cv.notify_all();
+}
+
+fn poll_until<F>(session: &mut Session, failure: &str, mut ready: F)
+where
+    F: FnMut(&mut Session) -> bool,
+{
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let _ = session.poll();
+        if ready(session) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{failure}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn attach_mock(session: &mut Session) {
@@ -240,7 +287,8 @@ fn attach_mock(session: &mut Session) {
 fn detected_window_arms_from_round_two_and_caches_with_detected_comment() {
     let dir = crate::temp::TestDir::new("gev-detect-arms");
     let ai_path = dir.join("ai.toml");
-    let stub = Stub::start(
+    let gate: Gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let stub = Stub::start_with_chat_gate(
         Arc::new(|_| {
             (
                 200,
@@ -251,12 +299,20 @@ fn detected_window_arms_from_round_two_and_caches_with_detected_comment() {
             sse_shell_call("echo hi", Some(100)),
             sse_text("done", Some(100)),
         ],
+        Some(gate.clone()),
     );
     let cfg = stubbed_config(&stub, &ai_path);
     let mut session = Session::new();
     attach_mock(&mut session);
     session.set_config(cfg);
-    let outcomes = drive_turn(&mut session, "run it");
+    start_turn(&mut session, "run it");
+    poll_until(
+        &mut session,
+        "detected window did not arrive before round one completed",
+        |session| session.config().and_then(|c| c.context_window) == Some(1000),
+    );
+    release_gate(&gate);
+    let outcomes = drive_started_turn(&mut session);
     assert!(
         outcomes
             .iter()
@@ -287,14 +343,28 @@ fn detected_window_arms_from_round_two_and_caches_with_detected_comment() {
 fn detection_failure_notes_once_in_stats_line_and_does_not_fail_ask() {
     let dir = crate::temp::TestDir::new("gev-detect-fail");
     let ai_path = dir.join("ai.toml");
-    let stub = Stub::start(
+    let gate: Gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let stub = Stub::start_with_chat_gate(
         Arc::new(|_| (500, r#"{"error":"no models"}"#.to_string())),
         vec![sse_text("first", None), sse_text("second", None)],
+        Some(gate.clone()),
     );
     let cfg = stubbed_config(&stub, &ai_path);
     let mut session = Session::new();
     session.set_config(cfg);
-    let outcomes = drive_turn(&mut session, "one");
+    start_turn(&mut session, "one");
+    poll_until(
+        &mut session,
+        "failure note did not arrive",
+        |session| {
+            session
+                .pending_context_note
+                .as_deref()
+                .is_some_and(|note| note.contains("context window not detected"))
+        },
+    );
+    release_gate(&gate);
+    let outcomes = drive_started_turn(&mut session);
     assert!(outcomes.iter().any(|o| matches!(o, Outcome::TurnEnded)));
     let first = session.last_turn_summary().cloned().expect("first summary");
     let note = first.context_note.expect("failure note in first stats line");
@@ -338,21 +408,17 @@ fn detection_never_blocks_the_first_answer() {
     let outcomes = drive_turn(&mut session, "hello");
     assert!(outcomes.iter().any(|o| matches!(o, Outcome::TurnEnded)));
     assert_eq!(session.last_answer(), Some("fast answer"));
-    // Release the detection response; it finishes and caches without
-    // disturbing the already-completed answer.
-    {
-        let (lock, cv) = &*gate;
-        *lock.lock().unwrap() = true;
-        cv.notify_all();
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !std::fs::read_to_string(&ai_path)
-        .unwrap_or_default()
-        .contains("# detected ")
-    {
-        assert!(Instant::now() < deadline, "detection did not finish after release");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    // Release the detection response; it finishes, reaches the session and
+    // caches without disturbing the already-completed answer.
+    release_gate(&gate);
+    poll_until(
+        &mut session,
+        "detection did not apply after release",
+        |session| session.config().and_then(|c| c.context_window) == Some(2048),
+    );
+    assert_eq!(session.last_answer(), Some("fast answer"));
+    let text = std::fs::read_to_string(&ai_path).unwrap();
+    assert!(text.contains("# detected "), "{text}");
 }
 
 
@@ -394,25 +460,14 @@ fn detected_window_is_tagged_and_ignored_after_model_switch() {
     let mut next = cfg.clone();
     next.model = "n".into();
     session.set_config(next);
-    {
-        let (lock, cv) = &*gate;
-        *lock.lock().unwrap() = true;
-        cv.notify_all();
-    }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !std::fs::read_to_string(&ai_path)
-        .unwrap_or_default()
-        .contains("context_window = 1000 # detected ")
-    {
-        assert!(Instant::now() < deadline, "old detection did not finish");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    // Let the worker's result reach the session and be absorbed; it must
-    // not land on the new model.
-    for _ in 0..20 {
-        let _ = session.poll();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    release_gate(&gate);
+    poll_until(
+        &mut session,
+        "old detection result was not absorbed",
+        |session| session.context_detection.is_none(),
+    );
+    let text = std::fs::read_to_string(&ai_path).unwrap();
+    assert!(text.contains("context_window = 1000 # detected "), "{text}");
     assert_eq!(
         session.config().and_then(|c| c.context_window),
         None,
@@ -422,15 +477,11 @@ fn detected_window_is_tagged_and_ignored_after_model_switch() {
     // The new model gets its own detection attempt.
     let outcomes = drive_turn(&mut session, "two");
     assert!(outcomes.iter().any(|o| matches!(o, Outcome::TurnEnded)));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let _ = session.poll();
-        if session.config().and_then(|c| c.context_window) == Some(2000) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "new model detection did not apply");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    poll_until(
+        &mut session,
+        "new model detection did not apply",
+        |session| session.config().and_then(|c| c.context_window) == Some(2000),
+    );
     assert_eq!(stub.models_requests(), 2, "one attempt per config identity");
     let text = std::fs::read_to_string(&ai_path).unwrap();
     assert!(text.contains("context_window = 2000 # detected "), "{text}");
@@ -440,7 +491,8 @@ fn detected_window_is_tagged_and_ignored_after_model_switch() {
 fn failed_detection_retries_after_config_identity_change() {
     let dir = crate::temp::TestDir::new("gev-detect-switch-fail");
     let ai_path = dir.join("ai.toml");
-    let stub = Stub::start(
+    let gate: Gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let stub = Stub::start_with_chat_gate(
         Arc::new(|idx| {
             if idx == 0 {
                 (500, r#"{"error":"no models"}"#.to_string())
@@ -452,11 +504,24 @@ fn failed_detection_retries_after_config_identity_change() {
             }
         }),
         vec![sse_text("first", None), sse_text("second", None)],
+        Some(gate.clone()),
     );
     let cfg = stubbed_config(&stub, &ai_path);
     let mut session = Session::new();
     session.set_config(cfg.clone());
-    let outcomes = drive_turn(&mut session, "one");
+    start_turn(&mut session, "one");
+    poll_until(
+        &mut session,
+        "failure note did not arrive",
+        |session| {
+            session
+                .pending_context_note
+                .as_deref()
+                .is_some_and(|note| note.contains("context window not detected"))
+        },
+    );
+    release_gate(&gate);
+    let outcomes = drive_started_turn(&mut session);
     assert!(outcomes.iter().any(|o| matches!(o, Outcome::TurnEnded)));
     let first = session.last_turn_summary().cloned().expect("first summary");
     assert!(
@@ -467,21 +532,23 @@ fn failed_detection_retries_after_config_identity_change() {
         "{:?}",
         first.context_note
     );
+    assert_eq!(session.last_answer(), Some("first"));
 
     let mut next = cfg.clone();
     next.model = "n".into();
     session.set_config(next);
     let outcomes = drive_turn(&mut session, "two");
     assert!(outcomes.iter().any(|o| matches!(o, Outcome::TurnEnded)));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let _ = session.poll();
-        if session.config().and_then(|c| c.context_window) == Some(3000) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "new model detection did not apply");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    poll_until(
+        &mut session,
+        "new identity did not retry detection",
+        |_| stub.models_requests() >= 2,
+    );
+    poll_until(
+        &mut session,
+        "new model detection did not apply",
+        |session| session.config().and_then(|c| c.context_window) == Some(3000),
+    );
     assert_eq!(stub.models_requests(), 2, "new identity retries detection");
     let text = std::fs::read_to_string(&ai_path).unwrap();
     assert!(text.contains("context_window = 3000 # detected "), "{text}");
@@ -506,7 +573,7 @@ fn no_cache_target_skips_detection_entirely() {
     session.set_config(cfg);
     let outcomes = drive_turn(&mut session, "hello");
     assert!(outcomes.iter().any(|o| matches!(o, Outcome::TurnEnded)));
-    std::thread::sleep(Duration::from_millis(50));
+    assert!(session.context_detection.is_none(), "no cache target, no detection worker");
     assert_eq!(stub.models_requests(), 0, "no cache target, no /models fetch");
     assert_eq!(session.config().and_then(|c| c.context_window), None);
 }
