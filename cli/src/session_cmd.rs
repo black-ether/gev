@@ -267,7 +267,7 @@ fn parse_resume_args(args: &[String]) -> Result<ResumeArgs, String> {
 }
 
 fn session_resume(args: &[String]) -> i32 {
-    let parsed = match parse_resume_args(args) {
+    let mut parsed = match parse_resume_args(args) {
         Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("gev: {error}");
@@ -297,6 +297,14 @@ fn session_resume(args: &[String]) -> i32 {
         );
         return 1;
     };
+    // Continue under the profile the session was built with,
+    // unless the user explicitly selects another one. Provider and
+    // model overrides still apply on top of that profile.
+    if parsed.selection.profile.is_none() {
+        if let Some(profile) = session.last_profile() {
+            parsed.selection.profile = Some(profile.to_string());
+        }
+    }
     let state_path = gev_ai::paths::config_file_path_with(&env_get, "state.toml");
     let mut prompt = TerminalPrompt::new();
     let prepared = match prepare_for_backend(

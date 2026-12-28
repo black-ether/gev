@@ -727,6 +727,7 @@ pub struct Session {
     last_turn_provider: Option<String>,
     /// Model name of the most recent committed turn (display only).
     last_turn_model: Option<String>,
+    last_turn_profile: Option<String>,
     /// Last completed turn's emitted statistics.
     last_turn_summary: Option<TurnSummary>,
     /// Last committed final answer text.
@@ -911,6 +912,7 @@ impl Session {
             sent_invalid_arguments: false,
             last_turn_provider: None,
             last_turn_model: None,
+            last_turn_profile: None,
             last_turn_summary: None,
             last_answer: None,
             pending_notice: None,
@@ -987,6 +989,13 @@ impl Session {
     /// The model recorded with the last committed turn (display data).
     pub fn last_model(&self) -> Option<&str> {
         self.last_turn_model.as_deref()
+    }
+
+    /// The profile recorded with the last committed turn, when one
+    /// was resolved. Resume re-selects it so the session continues
+    /// under the profile it was built with.
+    pub fn last_profile(&self) -> Option<&str> {
+        self.last_turn_profile.as_deref()
     }
 
     /// Number of context rounds completed in the session's tracker.
@@ -1464,6 +1473,7 @@ impl Session {
         }
         self.last_turn_provider = Some(cfg.provider_name.clone());
         self.last_turn_model = Some(cfg.model.clone());
+        self.last_turn_profile = Some(cfg.profile_name.clone());
         let mut projection_outcomes = Vec::new();
         self.record_projection(&outbound, &mut projection_outcomes);
         let trim_notice = (!outbound.trim.is_empty()).then(|| outbound.trim.notice());
@@ -2127,6 +2137,7 @@ impl Session {
         self.replay_blocked = false;
         self.last_turn_provider = None;
         self.last_turn_model = None;
+        self.last_turn_profile = None;
         self.last_turn_summary = None;
         self.last_answer = None;
         self.pending_notice = None;

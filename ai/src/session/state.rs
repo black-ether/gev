@@ -42,6 +42,10 @@ pub struct PersistedState {
     pub last_answer: Option<String>,
     pub last_provider: Option<String>,
     pub last_model: Option<String>,
+    /// Profile the last turn resolved under; resume re-selects it.
+    /// Absent in state written before this field existed.
+    #[serde(default)]
+    pub last_profile: Option<String>,
 }
 
 /// Listing sidecar (`meta.json`) with only the summary fields.
@@ -666,6 +670,7 @@ impl Session {
         session.last_answer = state.last_answer;
         session.last_turn_provider = state.last_provider;
         session.last_turn_model = state.last_model;
+        session.last_turn_profile = state.last_profile;
         session.pinned_session_dir = Some(dir);
         session.state_persistence = true;
         session._session_lock = Some(lock_file);
@@ -710,6 +715,7 @@ impl Session {
             last_answer: self.last_answer.clone(),
             last_provider: self.last_turn_provider.clone(),
             last_model: self.last_turn_model.clone(),
+            last_profile: self.last_turn_profile.clone(),
         }
     }
 
@@ -1244,6 +1250,7 @@ mod tests {
         session.turn_seq = 3;
         session.last_turn_provider = Some("Stub".into());
         session.last_turn_model = Some("stub/model".into());
+        session.last_turn_profile = Some("quiet".into());
         session.last_answer = Some("third answer".into());
         let mut usage = crate::usage::UsageSums::default();
         usage.input = Some(42);
@@ -1419,6 +1426,7 @@ mod tests {
         assert_eq!(resumed.last_turn_summary, saved.last_turn_summary);
         assert_eq!(resumed.last_turn_provider, saved.last_provider);
         assert_eq!(resumed.last_turn_model, saved.last_model);
+        assert_eq!(resumed.last_profile(), Some("quiet"));
         assert_eq!(crate::ailog::rfc3339_utc(resumed.started_at), saved.created);
         assert_eq!(crate::ailog::rfc3339_utc(resumed.last_active), saved.last_active);
         assert_eq!(resumed.segments.persisted_snapshot(), saved.segment_tracker);
