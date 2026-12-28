@@ -400,6 +400,7 @@ pub(super) fn dispatch_after_prepare(
     log: bool,
     longer: bool,
     raw: bool,
+    quiet: bool,
     sfx: Option<bool>,
     ai_path: &Path,
     state_path: Option<&Path>,
@@ -411,12 +412,12 @@ pub(super) fn dispatch_after_prepare(
         crate::sfx::persist(ai_path, on);
     }
     if longer {
-        return crate::chat::run_ask_longer(turn, prepared, ai_path, state_path, raw);
+        return crate::chat::run_ask_longer(turn, prepared, ai_path, state_path, raw, quiet);
     }
     let scope = match shell_scope::prepare(&prepared, ai_path, state_path) {
         Ok(ShellPreparation::Disabled) => {
             return deliver_plain(raw, dispatch_plain_after_prepare(
-                turn, &prepared.config, prepared.store, prepared.log_dir.as_deref(), log,
+                turn, &prepared.config, prepared.store, prepared.log_dir.as_deref(), log, quiet,
             ));
         }
         Ok(ShellPreparation::Enabled(scope)) => scope,
@@ -440,6 +441,7 @@ pub(super) fn dispatch_after_prepare(
             message,
             target: &turn.target,
             raw,
+            quiet,
         },
         scope,
         Diagnostics::stderr(),
@@ -453,6 +455,7 @@ pub(super) fn dispatch_plain_after_prepare(
     store: Option<Store>,
     log_dir_cfg: Option<&str>,
     log: bool,
+    quiet: bool,
 ) -> Result<String, i32> {
     let announce = format!("{} | {}", cfg.provider_name, cfg.model);
     run_turn(
@@ -464,5 +467,6 @@ pub(super) fn dispatch_plain_after_prepare(
         &announce,
         CLI_SYSTEM_PROMPT,
         gev_ai::context::HostPromptKind::Cli,
+        quiet,
     )
 }

@@ -64,6 +64,7 @@ pub(crate) struct ShellAsk<'a> {
     pub message: String,
     pub target: &'a TargetInfo,
     pub raw: bool,
+    pub quiet: bool,
 }
 
 pub(crate) fn run_one_shot(
@@ -72,7 +73,7 @@ pub(crate) fn run_one_shot(
     sink: Option<diagnostics::Diagnostics>,
     output: impl Write,
 ) -> i32 {
-    let live = live::Live::start();
+    let live = if ask.quiet { None } else { live::Live::start() };
     let sink = match &live {
         Some(live) => diagnostics::Diagnostics::start(live.writer()).ok(),
         None => sink,
@@ -88,6 +89,8 @@ pub(crate) fn run_one_shot(
             &ask.config.model,
             ask.config.context_window,
         );
+    } else if ask.quiet {
+        // No announce: the turn receipt is the only stderr line.
     } else if let Some(sink) = &sink {
         sink.submit(&announce);
     } else {
@@ -121,6 +124,8 @@ pub(crate) fn run_one_shot(
         );
         let mut turn = Turn::default();
         turn.sfx = crate::sfx::Sfx::new(sfx_on);
+        let mut quiet_display = live::QuietDisplay::default();
+        let quiet = ask.quiet;
         let Turn { captured, failed, interrupted, sfx: turn_sfx } = &mut turn;
         let result = catch_unwind(AssertUnwindSafe(|| {
             driver.drive_shell(
@@ -131,14 +136,18 @@ pub(crate) fn run_one_shot(
                 || interrupt.load(Ordering::SeqCst),
                 |event| {
                     note_status(&event, failed, interrupted);
-                    note_event(sink.as_ref(), &event)
+                    if quiet {
+                        note_quiet_event(&event)
+                    } else {
+                        note_event(sink.as_ref(), &event)
+                    }
                 },
                 |_| {},
                 |batch, session| {
                     for outcome in batch {
                         turn_sfx.observe(outcome);
                     }
-                    captured.apply(batch, session, sink.as_ref(), None, None)
+                    captured.apply(batch, session, if quiet { None } else { sink.as_ref() }, None, None, quiet.then_some(&mut quiet_display))
                 },
             );
         }));
@@ -149,6 +158,9 @@ pub(crate) fn run_one_shot(
         }
         driver.finish_recording(sink, None, diagnostics::FlushWindow(Instant::now()));
         let code = deliver(turn.captured.answer.committed(), turn.failed, true, turn.interrupted, interrupt, output, ask.raw);
+        if quiet {
+            eprintln!("{}", quiet_display.receipt_line(code == 0, std::time::SystemTime::now()));
+        }
         turn.sfx.finish(code == 0, turn.interrupted, true);
         code
     }
@@ -163,6 +175,21 @@ fn note_event(sink: Option<&diagnostics::Diagnostics>, event: &Event) -> bool {
             Event::TimedOut => sink.submit("gev: the non-execution time limit was reached\n"),
             _ => {}
         }
+    }
+    true
+}
+
+/// Quiet mode keeps only failures on stderr; progress, notices and
+/// diagnostics are suppressed and the receipt line closes the turn.
+fn note_quiet_event(event: &Event) -> bool {
+    match event {
+        Event::Failed(text) => eprintln!("gev: {text}"),
+        Event::Cancelled => eprintln!("gev: cancelled"),
+        Event::TimedOut => eprintln!("gev: the non-execution time limit was reached"),
+        Event::Engine(Outcome::Disconnected) => {
+            eprintln!("gev: the provider request ended unexpectedly")
+        }
+        _ => {}
     }
     true
 }
@@ -204,6 +231,7 @@ impl Captured {
         sink: Option<&diagnostics::Diagnostics>,
         live: Option<&live::Live>,
         mut plain: Option<&mut live::PlainDisplay>,
+        mut quiet: Option<&mut live::QuietDisplay>,
     ) {
         for outcome in batch {
             self.answer.apply(outcome);
@@ -213,7 +241,12 @@ impl Captured {
                 }
             }
         }
-        if let Some(live) = live {
+        if let Some(quiet) = quiet.as_deref_mut() {
+            quiet.set_log_path_from_session(session);
+            for outcome in batch {
+                quiet.observe_outcome(outcome);
+            }
+        } else if let Some(live) = live {
             live.apply_batch(batch, session);
         } else if let Some(plain) = plain.as_deref_mut() {
             plain.set_log_path_from_session(session);
@@ -284,6 +317,8 @@ pub(crate) struct EmbeddedOwner {
     diagnostics: Option<diagnostics::Diagnostics>,
     live: Option<live::Live>,
     plain: live::PlainDisplay,
+    quiet: bool,
+    quiet_display: live::QuietDisplay,
     report: bool,
     sfx_on: bool,
 }
@@ -351,6 +386,8 @@ impl EmbeddedOwner {
             diagnostics: None,
             live: None,
             plain,
+            quiet: false,
+            quiet_display: live::QuietDisplay::default(),
             report: false,
             sfx_on,
         })
@@ -369,7 +406,9 @@ impl EmbeddedOwner {
             Err(reason) => return Err((sink, live, format!("gev: could not bind the embedded shell owner: {reason}\n"))),
         };
         owner.live = live;
+        owner.quiet = ask.quiet;
         owner.report = true;
+        let quiet = ask.quiet;
         Ok(owner.run_bound(interrupt, sink, |owner| {
             if let Some(scope) = &scope {
                 owner.driver.attach_exec_scope(scope.clone())
@@ -377,7 +416,14 @@ impl EmbeddedOwner {
             }
             owner.drive(
                 owner.generation, ask.question, ask.message, ask.target, interrupt,
-                note_event, |_| {},
+                |sink, event| {
+                    if quiet {
+                        note_quiet_event(event)
+                    } else {
+                        note_event(sink, event)
+                    }
+                },
+                |_| {},
             )
         }))
     }
@@ -516,9 +562,11 @@ impl EmbeddedOwner {
         self.turn.sfx = crate::sfx::Sfx::new(self.sfx_on);
         let Turn { captured, failed, interrupted, sfx: turn_sfx } = &mut self.turn;
         let sink = self.diagnostics.as_ref();
-        let report = sink.filter(|_| self.report);
+        let report = sink.filter(|_| self.report && !self.quiet);
         let live = self.live.as_ref();
-        let mut plain = (self.report && live.is_none()).then_some(&mut self.plain);
+        let mut plain =
+            (self.report && live.is_none() && !self.quiet).then_some(&mut self.plain);
+        let mut quiet = self.quiet.then_some(&mut self.quiet_display);
         self.driver.drive_shell(
             question,
             message,
@@ -549,7 +597,7 @@ impl EmbeddedOwner {
                 for outcome in batch {
                     turn_sfx.observe(outcome);
                 }
-                captured.apply(batch, session, report, live, plain.as_deref_mut())
+                captured.apply(batch, session, report, live, plain.as_deref_mut(), quiet.as_deref_mut())
             },
         );
         if self.retiring {
@@ -583,6 +631,7 @@ pub(crate) struct ShellChat {
     model: String,
     context_window: Option<u64>,
     next_turn: u64,
+    quiet: bool,
 }
 
 /// Display number for the next chat turn: one past the last committed
@@ -600,6 +649,7 @@ impl ShellChat {
         prompt: &str,
         logging: Setting,
         scope: Option<ExecScope>,
+        quiet: bool,
     ) -> Result<Self, String> {
         let provider = config.provider_name.clone();
         let model = config.model.clone();
@@ -607,6 +657,7 @@ impl ShellChat {
         let next_turn = next_display_turn(session.as_ref().map_or(0, Session::turn_seq));
         let mut owner = EmbeddedOwner::bind_session(session, config, store, prompt, logging)?;
         owner.report = true;
+        owner.quiet = quiet;
         owner.diagnostics = None;
         owner.live = None;
         let attached: Arc<dyn ShellExecutor> = owner.executor.clone();
@@ -627,6 +678,7 @@ impl ShellChat {
             model,
             context_window,
             next_turn,
+            quiet,
         })
     }
 
@@ -653,8 +705,9 @@ impl ShellChat {
         // Mirror the one-shot display: a fresh Live per turn, finished
         // before the answer and prompt return. On a non-terminal stderr
         // Live::start is None and drive falls back to PlainDisplay.
-        let live = live::Live::start();
+        let live = if self.quiet { None } else { live::Live::start() };
         let live_active = live.is_some();
+        let quiet = self.quiet;
         if let Some(live) = &live {
             live.ask_started(
                 self.next_turn,
@@ -675,6 +728,9 @@ impl ShellChat {
             target,
             interrupt,
             |sink, event| {
+                if quiet {
+                    return note_quiet_event(event);
+                }
                 if live_active {
                     // Notices reach the live frame through diagnostics
                     // (shell_batch) and note_event, as in one-shot;
@@ -707,6 +763,17 @@ impl ShellChat {
         }
         if let Some(live) = owner.live.take() {
             live.finish();
+        }
+        if quiet {
+            let success = result.is_ok()
+                && owner.turn.captured.answer.committed().is_some()
+                && !owner.turn.failed;
+            eprintln!(
+                "{}",
+                owner
+                    .quiet_display
+                    .receipt_line(success, std::time::SystemTime::now())
+            );
         }
         result?;
         let answered = owner.turn.captured.answer.committed().is_some();

@@ -28,6 +28,8 @@ pub(super) struct AskSpec {
     pub(super) longer: bool,
     /// `--raw`: print committed answers unrendered.
     pub(super) raw: bool,
+    /// `--quiet`: answer on stdout, one receipt line on stderr.
+    pub(super) quiet: bool,
     /// `--sfx` / `--no-sfx`: applies this run and persists to
     /// ai.toml. `None` leaves the configured setting alone.
     pub(super) sfx: Option<bool>,
@@ -111,6 +113,7 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
             spec.log,
             spec.longer,
             spec.raw,
+            spec.quiet,
             spec.sfx,
             &ai_path,
             state_path.as_deref(),
@@ -236,8 +239,11 @@ pub(super) fn run_turn(
     announce: &str,
     system_prompt: &str,
     kind: gev_ai::context::HostPromptKind,
+    quiet: bool,
 ) -> Result<String, i32> {
-    eprintln!("{announce}");
+    if !quiet {
+        eprintln!("{announce}");
+    }
     let setting = Setting::resolve(cfg, kind, log, log_dir_cfg, &env_get);
     let sink = (setting != Setting::Off).then(Diagnostics::stderr).flatten();
     let mut driver = session_driver::Driver::new_embedded(cfg.clone(), store, system_prompt, kind, setting);
@@ -251,6 +257,11 @@ pub(super) fn run_turn(
     ));
     let emit_display = display.clone();
     let capture_display = display;
+    let quiet_display = std::rc::Rc::new(std::cell::RefCell::new(
+        crate::embedded::live::QuietDisplay::default(),
+    ));
+    let emit_quiet = quiet_display.clone();
+    let capture_quiet = quiet_display.clone();
     let sfx = std::rc::Rc::new(std::cell::RefCell::new(crate::sfx::Sfx::new(cfg.sfx)));
     let emit_sfx = sfx.clone();
     let driven = catch_unwind(AssertUnwindSafe(|| {
@@ -263,9 +274,13 @@ pub(super) fn run_turn(
             |event| {
                 if let session_driver::Event::Engine(outcome) = &event {
                     emit_sfx.borrow_mut().observe(outcome);
-                    let lines = emit_display.borrow_mut().observe_outcome(outcome);
-                    for line in lines {
-                        eprintln!("{line}");
+                    if quiet {
+                        emit_quiet.borrow_mut().observe_outcome(outcome);
+                    } else {
+                        let lines = emit_display.borrow_mut().observe_outcome(outcome);
+                        for line in lines {
+                            eprintln!("{line}");
+                        }
                     }
                 }
                 output.apply(event);
@@ -274,6 +289,9 @@ pub(super) fn run_turn(
             |_| {},
             |_, session| {
                 capture_display.borrow_mut().set_log_path_from_session(session);
+                capture_quiet
+                    .borrow_mut()
+                    .set_log_path_from_session(session);
             },
         );
     }));
@@ -288,6 +306,14 @@ pub(super) fn run_turn(
     } else {
         output.finish()
     };
+    if quiet {
+        eprintln!(
+            "{}",
+            quiet_display
+                .borrow()
+                .receipt_line(result.is_ok(), std::time::SystemTime::now())
+        );
+    }
     if kind != gev_ai::context::HostPromptKind::CliCommand {
         sfx.borrow_mut().finish(result.is_ok(), false, true);
     }

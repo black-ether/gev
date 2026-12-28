@@ -321,6 +321,10 @@ fn ask_flags_lead_and_the_question_follows() {
     // --raw leads like --log and combines with it.
     let parsed = parse_ask_args(&tokens(&["--raw", "--log", "hello"])).unwrap();
     assert!(parsed.raw && parsed.log);
+
+    // --quiet leads and combines with -a/--longer.
+    let parsed = parse_ask_args(&tokens(&["--quiet", "-a", "--longer", "hello"])).unwrap();
+    assert!(parsed.quiet && parsed.agent && parsed.longer);
 }
 
 #[test]
@@ -1913,6 +1917,7 @@ fn flow_ask(
             store,
             log_dir_cfg.as_deref(),
             false,
+            false,
         ) {
             Ok(answer) => (0, Some(answer)),
             Err(code) => (code, None),
@@ -2205,6 +2210,7 @@ fn a8b_cli_setup_is_usable_by_the_editor_surface() {
         "Stub Interop | test",
         CLI_SYSTEM_PROMPT,
         gev_ai::context::HostPromptKind::Cli,
+        false,
     ) {
         Ok(answer) => (0, Some(answer)),
         Err(code) => (code, None),
@@ -2266,6 +2272,7 @@ fn a8d_dispatch_proceeds_after_configuration_changed_since_prepare() {
         &cfg,
         store,
         log_dir_cfg.as_deref(),
+        false,
         false,
     )
     .expect("the operation keeps the prepared configuration and dispatches");
@@ -2581,7 +2588,7 @@ fn se3_c1_secret_service_does_not_gate_shell() {
             Ok(shell_scope::ShellPreparation::Enabled(Some(_)))
         ));
         let answer = dispatch_plain_after_prepare(
-            &Turn::bare("question"), &prepared.config, prepared.store, Some(""), false,
+            &Turn::bare("question"), &prepared.config, prepared.store, Some(""), false, false,
         ).unwrap();
         assert_eq!(answer, FLOW_REPLY);
         return;
@@ -2657,6 +2664,7 @@ fn se1_f_predispatch_accepts_equivalent_default_capabilities() {
         store,
         log_dir_cfg.as_deref(),
         false,
+        false,
     )
     .expect("the prepared configuration still dispatches");
     assert_eq!(answer, FLOW_REPLY);
@@ -2688,6 +2696,7 @@ fn a8d_predispatch_ignores_an_unrelated_providers_change() {
         &cfg,
         store,
         log_dir_cfg.as_deref(),
+        false,
         false,
     )
     .expect("the turn dispatches under its prepared resolution");
@@ -2765,6 +2774,7 @@ fn a8d_predispatch_refuses_a_change_made_during_interactive_setup() {
         &cfg,
         store,
         log_dir_cfg.as_deref(),
+        false,
         false,
     );
     assert_eq!(result.as_deref(), Ok(FLOW_REPLY), "the prepared configuration dispatches");
@@ -4672,6 +4682,7 @@ fn longer_loop_runs_two_turns_in_one_recorded_session_and_ignores_empty_lines() 
         &home.ai(),
         Some(&home.state()),
         true,
+        false,
         &latch,
         read,
     );
@@ -4754,6 +4765,7 @@ fn longer_loop_works_with_agent_shell_enabled() {
         &home.ai(),
         Some(&home.state()),
         true,
+        false,
         &latch,
         read,
     );

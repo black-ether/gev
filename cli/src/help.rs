@@ -96,6 +96,7 @@ const ALL: &[Line] = &[
     Blank,
     Header("OUTPUT"),
     Row { prefix: "    ", left: "gev --raw \"…\"", desc: Some("print the answer unrendered"), bold: true },
+    Row { prefix: "    ", left: "gev --quiet \"…\"", desc: Some("answer only, one receipt line on stderr"), bold: true },
     Blank,
     Plain("    Answers render as markdown on a terminal;"),
     Plain("    piped or redirected output is always raw."),

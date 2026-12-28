@@ -376,6 +376,43 @@ impl PlainDisplay {
     }
 }
 
+/// Agent-friendly display: captures only what the one-line turn
+/// receipt needs and renders nothing during the turn.
+#[derive(Default)]
+pub(crate) struct QuietDisplay {
+    duration_ms: Option<u64>,
+    log_path: Option<PathBuf>,
+}
+
+impl QuietDisplay {
+    pub(crate) fn set_log_path_from_session(&mut self, session: &Session) {
+        if let Some(log) = session.logger() {
+            self.log_path = Some(log.session_dir().join("events.jsonl"));
+        }
+    }
+
+    pub(crate) fn observe_outcome(&mut self, outcome: &Outcome) {
+        if let Outcome::TurnSummary(summary) = outcome {
+            self.duration_ms = Some(summary.duration_ms);
+        }
+    }
+
+    pub(crate) fn receipt_line(&self, success: bool, now: std::time::SystemTime) -> String {
+        let status = if success { "completed" } else { "failed" };
+        let mut line = format!(
+            "gev: {status} {}",
+            gev_ai::ailog::rfc3339_utc(now)
+        );
+        if let Some(duration_ms) = self.duration_ms {
+            line.push_str(&format!(" \u{b7} {:.1}s", duration_ms as f64 / 1000.0));
+        }
+        if let Some(path) = &self.log_path {
+            line.push_str(&format!(" \u{b7} log {}", path.display()));
+        }
+        line
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Frame {
     pub(crate) committed: Vec<String>,
@@ -1241,6 +1278,19 @@ mod tests {
             usage,
             disposition: AnswerDisposition::ToolBatch,
         }
+    }
+
+    #[test]
+    fn quiet_receipt_carries_status_timestamp_duration_and_log() {
+        let mut quiet = QuietDisplay::default();
+        quiet.duration_ms = Some(12_340);
+        quiet.log_path = Some(PathBuf::from("/tmp/sessions/x/events.jsonl"));
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1_767_225_600);
+        assert_eq!(
+            quiet.receipt_line(true, now),
+            "gev: completed 2026-01-01T00:00:00.000Z \u{b7} 12.3s \u{b7} log /tmp/sessions/x/events.jsonl"
+        );
+        assert!(quiet.receipt_line(false, now).starts_with("gev: failed "));
     }
 
     #[test]

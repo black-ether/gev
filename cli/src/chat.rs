@@ -123,11 +123,14 @@ pub(crate) fn run_plain_loop(
     announce: Option<&str>,
     initial: Option<ChatTurn>,
     raw: bool,
+    quiet: bool,
     latch: &AtomicBool,
     mut read: impl FnMut() -> LineRead,
 ) -> i32 {
-    if let Some(line) = announce {
-        eprintln!("{line}");
+    if !quiet {
+        if let Some(line) = announce {
+            eprintln!("{line}");
+        }
     }
     let sink = (setting != Setting::Off).then(Diagnostics::stderr).flatten();
     let mut driver = match session {
@@ -152,6 +155,9 @@ pub(crate) fn run_plain_loop(
         &cfg.model,
         cfg.context_window,
     )));
+    let quiet_display = std::rc::Rc::new(std::cell::RefCell::new(
+        crate::embedded::live::QuietDisplay::default(),
+    ));
     let mut pending = initial;
     let mut failure: Option<Box<dyn std::any::Any + Send>> = None;
     loop {
@@ -159,6 +165,8 @@ pub(crate) fn run_plain_loop(
             let mut output = Output::default();
             let display_event = display.clone();
             let capture = display.clone();
+            let quiet_event = quiet_display.clone();
+            let quiet_capture = quiet_display.clone();
             let driven = catch_unwind(AssertUnwindSafe(|| {
                 driver.drive_embedded(
                     &turn.question,
@@ -168,9 +176,14 @@ pub(crate) fn run_plain_loop(
                     || latch.load(Ordering::SeqCst),
                     |event| {
                         if let Event::Engine(outcome) = &event {
-                            let lines = display_event.borrow_mut().observe_outcome(outcome);
-                            for line in lines {
-                                eprintln!("{line}");
+                            if quiet {
+                                quiet_event.borrow_mut().observe_outcome(outcome);
+                            } else {
+                                let lines =
+                                    display_event.borrow_mut().observe_outcome(outcome);
+                                for line in lines {
+                                    eprintln!("{line}");
+                                }
                             }
                         }
                         output.apply(event);
@@ -179,6 +192,9 @@ pub(crate) fn run_plain_loop(
                     |_| {},
                     |_, session| {
                         capture.borrow_mut().set_log_path_from_session(session);
+                        quiet_capture
+                            .borrow_mut()
+                            .set_log_path_from_session(session);
                     },
                 );
             }));
@@ -194,9 +210,25 @@ pub(crate) fn run_plain_loop(
             match output.finish() {
                 Ok(answer) => {
                     let _ = write_answer(&answer, raw);
+                    if quiet {
+                        eprintln!(
+                            "{}",
+                            quiet_display
+                                .borrow()
+                                .receipt_line(true, std::time::SystemTime::now())
+                        );
+                    }
                     crate::sfx::Sfx::new(cfg.sfx).finish(true, false, false);
                 }
                 Err(_) => {
+                    if quiet {
+                        eprintln!(
+                            "{}",
+                            quiet_display
+                                .borrow()
+                                .receipt_line(false, std::time::SystemTime::now())
+                        );
+                    }
                     crate::sfx::Sfx::new(cfg.sfx).finish(false, false, false);
                 }
             }
@@ -230,6 +262,7 @@ pub(crate) fn run_shell_loop(
     announce: Option<&str>,
     initial: Option<ChatTurn>,
     raw: bool,
+    quiet: bool,
     latch: &AtomicBool,
     mut read: impl FnMut() -> LineRead,
 ) -> i32 {
@@ -238,7 +271,7 @@ pub(crate) fn run_shell_loop(
     // duplicate it on the first turn. Off-terminal the plain fallback
     // keeps the one-time announce.
     if let Some(line) = announce_before_loop(
-        announce,
+        if quiet { None } else { announce },
         std::io::IsTerminal::is_terminal(&std::io::stderr()),
     ) {
         eprintln!("{line}");
@@ -251,6 +284,7 @@ pub(crate) fn run_shell_loop(
         system_prompt,
         setting,
         scope,
+        quiet,
     ) {
         Ok(chat) => chat,
         Err(error) => {
@@ -260,7 +294,7 @@ pub(crate) fn run_shell_loop(
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        let _ = (session, cfg, store, system_prompt, setting, scope, announce, initial, latch, read);
+        let _ = (session, cfg, store, system_prompt, setting, scope, announce, initial, quiet, latch, read);
         eprintln!("gev: shell execution is unavailable on this platform");
         return 1;
     }
@@ -301,10 +335,11 @@ pub(crate) fn run_ask_longer(
     ai_path: &Path,
     state_path: Option<&Path>,
     raw: bool,
+    quiet: bool,
 ) -> i32 {
     let interrupt = LoopInterrupt::install();
     let latch = interrupt.latch();
-    run_ask_longer_with_reader(turn, prepared, ai_path, state_path, raw, latch, || {
+    run_ask_longer_with_reader(turn, prepared, ai_path, state_path, raw, quiet, latch, || {
         read_terminal_line("> ", latch)
     })
 }
@@ -315,6 +350,7 @@ pub(crate) fn run_ask_longer_with_reader(
     ai_path: &Path,
     state_path: Option<&Path>,
     raw: bool,
+    quiet: bool,
     latch: &AtomicBool,
     mut read: impl FnMut() -> LineRead,
 ) -> i32 {
@@ -352,6 +388,7 @@ pub(crate) fn run_ask_longer_with_reader(
             Some(&announce),
             Some(initial),
             raw,
+            quiet,
             latch,
             &mut read,
         )
@@ -365,6 +402,7 @@ pub(crate) fn run_ask_longer_with_reader(
             Some(&announce),
             Some(initial),
             raw,
+            quiet,
             latch,
             &mut read,
         )

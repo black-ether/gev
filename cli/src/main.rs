@@ -367,6 +367,7 @@ fn text_args(args: &[OsString]) -> Vec<String> {
 struct AskArgs {
     log: bool,
     raw: bool,
+    quiet: bool,
     longer: bool,
     sfx: Option<bool>,
     agent: bool,
@@ -458,6 +459,7 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
         log: false,
         longer: false,
         raw: false,
+        quiet: false,
         sfx: None,
         agent: false,
         backend: None,
@@ -496,6 +498,10 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
             }
             "--raw" => {
                 parsed.raw = true;
+                i += 1;
+            }
+            "--quiet" => {
+                parsed.quiet = true;
                 i += 1;
             }
             "--sfx" => {
@@ -630,6 +636,15 @@ fn ai_route(
     // it contradicts (a usage error, never a silent
     // choice between the two). PG5: `--detach` is a
     // daemon feature the same way, with the same rule.
+    if parsed.quiet
+        && (backend == daemon::Backend::Daemon || parsed.session.is_some() || parsed.detach)
+    {
+        eprintln!(
+            "gev: --quiet cannot be combined with the daemon backend, --session or --detach \
+             — quiet output is available for ordinary embedded asks only"
+        );
+        return 2;
+    }
     if parsed.longer {
         let conflict = if backend == daemon::Backend::Daemon {
             Some("--backend daemon")
@@ -725,6 +740,7 @@ fn ai_route(
         log: parsed.log,
         longer: parsed.longer,
         raw: parsed.raw,
+        quiet: parsed.quiet,
         sfx: parsed.sfx,
         backend,
         session: parsed.session,

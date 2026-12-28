@@ -33,6 +33,7 @@ pub(super) struct Completion {
     pub flush: Duration,
     pub acknowledged: bool,
     pub recording: Option<gev_ai::ailog::RecordingStatus>,
+    pub quiet_line: Option<String>,
     pub sfx: crate::sfx::Sfx,
     #[cfg(test)]
     pub recording_wait: Duration,
@@ -47,6 +48,9 @@ impl Completion {
             self.answer.as_deref(), self.original != 0, self.health.clean(),
             self.interrupted, interrupt, output, raw,
         );
+        if let Some(line) = &self.quiet_line {
+            eprintln!("{line}");
+        }
         self.sfx.finish(code == 0, self.interrupted, true);
         code
     }
@@ -165,6 +169,10 @@ impl EmbeddedOwner {
             flush: final_io.elapsed,
             acknowledged: final_io.diagnostics,
             recording: final_io.recording,
+            quiet_line: self.quiet.then(|| {
+                self.quiet_display
+                    .receipt_line(original == 0, std::time::SystemTime::now())
+            }),
             sfx: std::mem::replace(&mut self.turn.sfx, crate::sfx::Sfx::new(false)),
             #[cfg(test)]
             recording_wait: final_io.recording_wait,
@@ -222,6 +230,7 @@ mod tests {
                 flush: Duration::ZERO,
                 acknowledged: false,
                 recording: None,
+                quiet_line: None,
                 recording_wait: Duration::ZERO,
                 sfx: crate::sfx::Sfx::new(false),
             };
@@ -273,6 +282,7 @@ mod tests {
             flush: Duration::ZERO,
             acknowledged: false,
             recording: None,
+            quiet_line: None,
             recording_wait: Duration::ZERO,
                 sfx: crate::sfx::Sfx::new(false),
         };

@@ -493,6 +493,7 @@ pub(crate) fn shell_ask(case: &str) -> i32 {
             message: "question".into(),
             target: &TargetInfo { kind: "document", ranges: vec![], breadcrumb: String::new() },
             raw: true,
+            quiet: false,
         },
         Some(scope()),
         diagnostics::Diagnostics::stderr(),

@@ -330,6 +330,7 @@ fn session_resume(args: &[String]) -> i32 {
             None,
             None,
             false,
+            false,
             latch,
             read,
         )
@@ -343,6 +344,7 @@ fn session_resume(args: &[String]) -> i32 {
             Setting::Off,
             None,
             None,
+            false,
             false,
             latch,
             read,

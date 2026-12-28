@@ -490,5 +490,6 @@ pub(super) fn dispatch_command_after_prepare(
         &announce,
         &command_system_prompt(dialect, basis),
         gev_ai::context::HostPromptKind::CliCommand,
+        false,
     )
 }
