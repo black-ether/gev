@@ -738,72 +738,50 @@ fn a_source_file_asks_as_plain_text_without_invoking_rrg() {
 }
 
 #[test]
-fn the_full_policy_attaches_the_source_with_an_empty_outline() {
-    // Under context_policy = "full" the policy's own
-    // assembly sends an empty outline plus the
-    // target's (the document's) source.
-    let stub = start_scripted_stub(&[REPLY]);
-    let home = stored_home("fullpol", &stub);
-    home.set_top_level("context_policy = \"full\"");
-    let layout = Layout::new("fullpol");
-    let doc = layout.root.join("doc.rs");
-    std::fs::write(&doc, ALPHA_DOC).unwrap();
-    let output = home.run_layout(
-        &layout,
-        &["--file", doc.to_str().unwrap(), "what does beta do"],
-        &layout.path_dir,
-        &[],
-        b"",
-    );
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-    assert_eq!(stdout(&output), format!("{REPLY}\n"));
-    assert!(!stderr(&output).contains("rrg"), "{}", stderr(&output));
-    let bodies = stub.bodies();
-    assert_eq!(bodies.len(), 1);
-    assert!(bodies[0].contains(r"Outline:\n\nTarget:"), "empty outline: {}", bodies[0]);
-    assert!(
-        bodies[0].contains("beta_body_marker"),
-        "the target's source is attached under Full: {}",
-        bodies[0]
-    );
-    assert!(
-        !bodies[0].contains("3-6  fn beta() {"),
-        "no structural outline: {}",
-        bodies[0]
-    );
-    assert_eq!(stub.dropped(), 0);
-}
-
-#[test]
-fn the_folded_policy_references_the_plain_document_without_source() {
-    // Under "folded": the plain view plus the document
-    // as a reference only — no extra source attached.
-    let stub = start_scripted_stub(&[REPLY]);
-    let home = stored_home("foldpol", &stub);
-    home.set_top_level("context_policy = \"folded\"");
-    let layout = Layout::new("foldpol");
-    let doc = layout.root.join("doc.rs");
-    std::fs::write(&doc, ALPHA_DOC).unwrap();
-    let output = home.run_layout(
-        &layout,
-        &["--file", doc.to_str().unwrap(), "what does alpha do"],
-        &layout.path_dir,
-        &[],
-        b"",
-    );
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-    let bodies = stub.bodies();
-    assert_eq!(bodies.len(), 1);
-    assert!(
-        bodies[0].contains("reference only: no source is attached"),
-        "the folded reference wording: {}",
-        bodies[0]
-    );
-    assert!(bodies[0].contains("View:"), "{}", bodies[0]);
-    assert!(bodies[0].contains("    1  fn alpha() {"), "{}", bodies[0]);
-    assert!(bodies[0].contains("    2      alpha_body_marker();"), "{}", bodies[0]);
-    assert!(!bodies[0].contains("```"), "no extra source block is attached: {}", bodies[0]);
-    assert_eq!(stub.dropped(), 0);
+fn cli_documents_ignore_context_policy_and_send_one_whole_file_framing() {
+    // context_policy is editor-only (real folds + cursor target); CLI
+    // documents send the whole file content in one plain-view framing
+    // under every policy.
+    for policy in ["view", "folded", "full"] {
+        let stub = start_scripted_stub(&[REPLY]);
+        let home = stored_home("docpol", &stub);
+        home.set_top_level(&format!("context_policy = \"{policy}\""));
+        let layout = Layout::new("docpol");
+        let doc = layout.root.join("doc.rs");
+        std::fs::write(&doc, ALPHA_DOC).unwrap();
+        let output = home.run_layout(
+            &layout,
+            &["--file", doc.to_str().unwrap(), "what does beta do"],
+            &layout.path_dir,
+            &[],
+            b"",
+        );
+        assert_eq!(output.status.code(), Some(0), "{policy}: {}", stderr(&output));
+        assert_eq!(stdout(&output), format!("{REPLY}\n"));
+        assert!(!stderr(&output).contains("rrg"), "{policy}: {}", stderr(&output));
+        let bodies = stub.bodies();
+        assert_eq!(bodies.len(), 1, "{policy}");
+        assert!(bodies[0].contains("View:"), "{policy}: {}", bodies[0]);
+        assert!(bodies[0].contains("    1  fn alpha() {"), "{policy}: {}", bodies[0]);
+        assert!(
+            bodies[0].contains("    3      fn beta() {")
+                && bodies[0].contains("beta_body_marker();"),
+            "{policy}: the whole file rides in the numbered view: {}",
+            bodies[0]
+        );
+        assert!(
+            !bodies[0].contains("reference only"),
+            "{policy}: no reference-only note: {}",
+            bodies[0]
+        );
+        assert!(
+            !bodies[0].contains("Outline:") && !bodies[0].contains("Target:"),
+            "{policy}: no target/outline framing: {}",
+            bodies[0]
+        );
+        assert!(!bodies[0].contains("```"), "{policy}: no extra source fence: {}", bodies[0]);
+        assert_eq!(stub.dropped(), 0, "{policy}");
+    }
 }
 
 #[test]

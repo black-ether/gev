@@ -194,6 +194,7 @@ fn main() -> ExitCode {
     // never overwriting an existing ai.toml. The config
     // itself is only read when the `a` key is pressed.
     let _ = gev::ai::ensure_template();
+    model.set_ai_cache_path(gev::ai::ai_path());
     let stored = state::load();
     model.attach_state(state::path(), stored, compact);
     match app::run(model) {

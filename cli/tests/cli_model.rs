@@ -554,24 +554,33 @@ fn config_context_window_sources_inactive_note_and_default_prompt_warning() {
     assert_eq!(context["value"], "64000");
     assert_eq!(context["source"], "detected");
 
-    // Default profile system_prompt_extra warning on list and set.
+    // Named-only settings materialised under default warn on list and set.
     std::fs::write(
         cfg.join("profiles").join("default.toml"),
-        "# materialised\nsystem_prompt_extra = \"hello\"\n",
+        "# materialised\nprovider = \"Alpha\"\nmodel = \"a-1\"\ncontext_policy = \"folded\"\nsystem_prompt_extra = \"hello\"\n",
     )
     .unwrap();
     let output = home.run(&["config", "list", "default"]);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-    assert!(
-        stderr(&output).contains("only takes effect in a named profile"),
-        "list warns under default: {}",
-        stderr(&output)
-    );
-    let output = home.run(&["config", "set", "default", "system_prompt_extra", "bye"]);
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-    assert!(
-        stderr(&output).contains("only takes effect in a named profile"),
-        "set warns under default: {}",
-        stderr(&output)
-    );
+    for key in ["provider", "model", "context_policy", "system_prompt_extra"] {
+        assert!(
+            stderr(&output).contains(&format!("{key} only takes effect in a named profile")),
+            "list warns for {key} under default: {}",
+            stderr(&output)
+        );
+    }
+    for (key, value) in [
+        ("provider", "Alpha"),
+        ("model", "a-1"),
+        ("context_policy", "folded"),
+        ("system_prompt_extra", "bye"),
+    ] {
+        let output = home.run(&["config", "set", "default", key, value]);
+        assert_eq!(output.status.code(), Some(0), "{key}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains(&format!("{key} only takes effect in a named profile")),
+            "set warns for {key} under default: {}",
+            stderr(&output)
+        );
+    }
 }

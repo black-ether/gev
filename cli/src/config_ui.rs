@@ -15,7 +15,8 @@
 //! has a keyboard equivalent.
 
 use std::io::IsTerminal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gev_ai::profile::DEFAULT_PROFILE;
@@ -92,17 +93,47 @@ enum PickerKind {
     Profile {
         options: Vec<String>,
         assigned: String,
+        editor_assigned: String,
         current_profile: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlinePendingAction {
+    SelectRow { index: usize, double: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CompletionStatus {
+    Idle,
+    Loading,
+    Loaded,
+    Failed(String),
 }
 
 #[derive(Debug, Clone)]
 struct InlineEditState {
     key: &'static str,
     input: String,
+    original: String,
     retention_days: bool,
     completions: Vec<String>,
-    completion_attempted: bool,
+    completion_status: CompletionStatus,
+    fetch_id: Option<u64>,
+    confirming_discard: bool,
+    pending_action: Option<InlinePendingAction>,
+}
+
+impl InlineEditState {
+    fn dirty(&self) -> bool {
+        self.input != self.original
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModelFetchRequest {
+    token: u64,
+    provider: String,
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +168,8 @@ struct Layout {
     title_y: u16,
     tabs_y: u16,
     rule_y: u16,
+    note_y: Option<u16>,
+    warning_y: Option<u16>,
     list_top: u16,
     rows_top: u16,
     list_bottom: u16,
@@ -145,10 +178,16 @@ struct Layout {
     legend_y: u16,
 }
 
+const MIN_WIDTH: u16 = 24;
+const MIN_HEIGHT: u16 = 10;
+
 /// The interactive page state. Tests drive it directly without a terminal.
 pub struct ConfigPage {
     store: SettingsStore,
     assigned_profile: String,
+    editor_assigned_profile: String,
+    state_path: Option<PathBuf>,
+    next_fetch_id: u64,
     profile: String,
     states: Vec<SettingState>,
     groups: Vec<Group>,
@@ -184,6 +223,9 @@ impl ConfigPage {
             store,
             profile: assigned_profile.clone(),
             assigned_profile,
+            editor_assigned_profile: DEFAULT_PROFILE.to_string(),
+            state_path: None,
+            next_fetch_id: 0,
             states,
             groups,
             active_tab: 0,
@@ -199,6 +241,23 @@ impl ConfigPage {
         })
     }
 
+    pub fn with_state_path(mut self, state_path: Option<&Path>) -> Self {
+        self.state_path = state_path.map(Path::to_path_buf);
+        if let Some(path) = &self.state_path {
+            let slice = gev_ai::aistate::load_from_path(path);
+            if let Some(name) = gev_ai::profile::assignment(&slice, gev_ai::profile::Frontend::Editor)
+            {
+                self.editor_assigned_profile = name.to_string();
+            }
+            if let Some(name) = gev_ai::profile::assignment(&slice, gev_ai::profile::Frontend::Cli)
+            {
+                self.assigned_profile = name.to_string();
+            }
+        }
+        self
+    }
+
+    #[allow(dead_code)]
     pub fn profile(&self) -> &str {
         &self.profile
     }
@@ -343,17 +402,16 @@ impl ConfigPage {
         std::mem::take(&mut self.sfx_preview_requested)
     }
 
-    pub fn take_model_fetch_request(&mut self) -> Option<String> {
+    pub(crate) fn take_model_fetch_request(&mut self) -> Option<ModelFetchRequest> {
         let Mode::InlineEdit(edit) = &mut self.mode else {
             return None;
         };
         let Some(def) = settings::setting_def(edit.key) else {
             return None;
         };
-        if !matches!(def.kind, Kind::Model) || edit.completion_attempted {
+        if !matches!(def.kind, Kind::Model) || edit.completion_status != CompletionStatus::Idle {
             return None;
         }
-        edit.completion_attempted = true;
         let provider = self
             .states
             .iter()
@@ -363,15 +421,35 @@ impl ConfigPage {
                 _ => state.display.clone(),
             })
             .unwrap_or_default();
-        (!provider.is_empty()).then_some(provider)
+        if provider.is_empty() {
+            edit.completion_status = CompletionStatus::Failed("no provider selected".to_string());
+            return None;
+        }
+        self.next_fetch_id = self.next_fetch_id.saturating_add(1);
+        let token = self.next_fetch_id;
+        edit.fetch_id = Some(token);
+        edit.completion_status = CompletionStatus::Loading;
+        Some(ModelFetchRequest { token, provider })
     }
 
-    pub fn set_model_completions(&mut self, completions: Vec<String>) {
+    pub fn apply_model_fetch_result(&mut self, token: u64, result: Result<Vec<String>, String>) {
         if let Mode::InlineEdit(edit) = &mut self.mode {
-            if settings::setting_def(edit.key)
-                .is_some_and(|def| matches!(def.kind, Kind::Model))
+            if edit.fetch_id != Some(token)
+                || edit.completion_status != CompletionStatus::Loading
+                || !settings::setting_def(edit.key)
+                    .is_some_and(|def| matches!(def.kind, Kind::Model))
             {
-                edit.completions = completions;
+                return;
+            }
+            match result {
+                Ok(completions) => {
+                    edit.completions = completions;
+                    edit.completion_status = CompletionStatus::Loaded;
+                }
+                Err(reason) => {
+                    edit.completions.clear();
+                    edit.completion_status = CompletionStatus::Failed(reason);
+                }
             }
         }
     }
@@ -442,10 +520,14 @@ impl ConfigPage {
                 };
                 Mode::InlineEdit(InlineEditState {
                     key: def.key,
+                    original: input.clone(),
                     input,
                     retention_days: false,
                     completions: Vec::new(),
-                    completion_attempted: false,
+                    completion_status: CompletionStatus::Idle,
+                    fetch_id: None,
+                    confirming_discard: false,
+                    pending_action: None,
                 })
             }
         }
@@ -462,6 +544,7 @@ impl ConfigPage {
             kind: PickerKind::Profile {
                 options,
                 assigned: self.assigned_profile.clone(),
+                editor_assigned: self.editor_assigned_profile.clone(),
                 current_profile: current,
             },
             selected,
@@ -482,6 +565,45 @@ impl ConfigPage {
             }
             Err(error) => {
                 self.error = Some(error.to_string());
+                false
+            }
+        }
+    }
+
+    fn assign_profile(&mut self, frontend: gev_ai::profile::Frontend, target: &str) -> bool {
+        if let Err(error) = self.store.load_profile(target) {
+            self.error = Some(error.to_string());
+            return false;
+        }
+        let Some(path) = self.state_path.clone() else {
+            self.error = Some(
+                "no state file location is available, so the assignment was not saved".to_string(),
+            );
+            return false;
+        };
+        let ops = [gev_ai::aistate::AiStateOp::SetProfileAssignment {
+            frontend,
+            name: Some(target.to_string()),
+        }];
+        match gev_ai::aistate::transact_state(
+            &path,
+            &gev_ai::persist::TransactOpts::default(),
+            &ops,
+        ) {
+            Ok(_) => {
+                match frontend {
+                    gev_ai::profile::Frontend::Cli => {
+                        self.assigned_profile = target.to_string();
+                    }
+                    gev_ai::profile::Frontend::Editor => {
+                        self.editor_assigned_profile = target.to_string();
+                    }
+                }
+                self.error = None;
+                true
+            }
+            Err(error) => {
+                self.error = Some(format!("the assignment could not be saved: {error}"));
                 false
             }
         }
@@ -509,10 +631,14 @@ impl ConfigPage {
                         .unwrap_or_default();
                     return Mode::InlineEdit(InlineEditState {
                         key,
+                        original: days.clone(),
                         input: days,
                         retention_days: true,
                         completions: Vec::new(),
-                        completion_attempted: false,
+                        completion_status: CompletionStatus::Idle,
+                        fetch_id: None,
+                        confirming_discard: false,
+                        pending_action: None,
                     });
                 }
                 if self.apply_value(key, option.value) {
@@ -678,6 +804,31 @@ impl ConfigPage {
             }
             PageKey::Home => picker.selected = 0,
             PageKey::End => picker.selected = count.saturating_sub(1),
+            PageKey::Char('u') | PageKey::Char('U') => {
+                if let PickerKind::Profile { options, .. } = &picker.kind {
+                    if let Some(target) = options.get(picker.selected).cloned() {
+                        if self.assign_profile(gev_ai::profile::Frontend::Cli, &target) {
+                            if let PickerKind::Profile { assigned, .. } = &mut picker.kind {
+                                *assigned = target;
+                            }
+                        }
+                    }
+                }
+            }
+            PageKey::Char('e') | PageKey::Char('E') => {
+                if let PickerKind::Profile { options, .. } = &picker.kind {
+                    if let Some(target) = options.get(picker.selected).cloned() {
+                        if self.assign_profile(gev_ai::profile::Frontend::Editor, &target) {
+                            if let PickerKind::Profile {
+                                editor_assigned, ..
+                            } = &mut picker.kind
+                            {
+                                *editor_assigned = target;
+                            }
+                        }
+                    }
+                }
+            }
             PageKey::Enter => return self.apply_picker(picker),
             PageKey::Esc | PageKey::Ctrl('c') => return Mode::Browse,
             PageKey::F5 => {
@@ -701,7 +852,52 @@ impl ConfigPage {
             .collect()
     }
 
+    fn inline_status_lines(&self, edit: &InlineEditState) -> Vec<String> {
+        let is_model = settings::setting_def(edit.key)
+            .is_some_and(|def| matches!(def.kind, Kind::Model));
+        if !is_model {
+            return Vec::new();
+        }
+        match &edit.completion_status {
+            CompletionStatus::Idle => Vec::new(),
+            CompletionStatus::Loading => vec!["↳ loading models…".to_string()],
+            CompletionStatus::Failed(reason) => {
+                vec![format!("! models unavailable: {reason} (ctrl+r retry)")]
+            }
+            CompletionStatus::Loaded => self
+                .inline_suggestions(edit)
+                .into_iter()
+                .map(|text| format!("↳ {text}"))
+                .collect(),
+        }
+    }
+
+    fn finish_inline_discard(&mut self, edit: InlineEditState) -> Mode {
+        match edit.pending_action {
+            Some(InlinePendingAction::SelectRow { index, double }) => {
+                self.selected = index;
+                if double {
+                    self.open_selected_editor()
+                } else {
+                    Mode::Browse
+                }
+            }
+            None => Mode::Browse,
+        }
+    }
+
     fn handle_inline(&mut self, key: PageKey, mut edit: InlineEditState) -> Mode {
+        if edit.confirming_discard {
+            match key {
+                PageKey::Char('y') | PageKey::Char('Y') => return self.finish_inline_discard(edit),
+                PageKey::Char('n') | PageKey::Char('N') | PageKey::Esc | PageKey::Ctrl('c') => {
+                    edit.confirming_discard = false;
+                    edit.pending_action = None;
+                }
+                _ => {}
+            }
+            return Mode::InlineEdit(edit);
+        }
         match key {
             PageKey::Char(c) => edit.input.push(c),
             PageKey::Paste(text) => {
@@ -713,6 +909,15 @@ impl ConfigPage {
             }
             PageKey::Delete => {}
             PageKey::Esc | PageKey::Ctrl('c') => return Mode::Browse,
+            PageKey::Ctrl('r') => {
+                if settings::setting_def(edit.key)
+                    .is_some_and(|def| matches!(def.kind, Kind::Model))
+                {
+                    edit.completions.clear();
+                    edit.completion_status = CompletionStatus::Idle;
+                    edit.fetch_id = None;
+                }
+            }
             PageKey::Tab => {
                 let suggestions = self.inline_suggestions(&edit);
                 if let Some(first) = suggestions.first() {
@@ -877,18 +1082,57 @@ impl ConfigPage {
                 }
                 let line = self.scroll + (y - layout.rows_top) as usize;
                 let indices = self.visible_state_indices();
+                let inline = matches!(self.mode, Mode::InlineEdit(_));
+                let inline_dirty = match &self.mode {
+                    Mode::InlineEdit(edit) => edit.dirty(),
+                    _ => false,
+                };
                 let mut cursor = 0usize;
                 for (vi, &si) in indices.iter().enumerate() {
                     let state = &self.states[si];
                     let height = 1 + self.row_extra_lines(state, vi == self.selected);
                     if line >= cursor && line < cursor + height {
-                        if !matches!(self.mode, Mode::InlineEdit(_)) || vi != self.selected {
-                            self.mode = Mode::Browse;
-                            if self.selected != vi {
-                                self.error = None;
+                        if inline {
+                            if vi == self.selected {
+                                if double {
+                                    if inline_dirty {
+                                        if let Mode::InlineEdit(edit) = &mut self.mode {
+                                            edit.confirming_discard = true;
+                                            edit.pending_action =
+                                                Some(InlinePendingAction::SelectRow {
+                                                    index: vi,
+                                                    double: true,
+                                                });
+                                        }
+                                    } else {
+                                        self.mode = self.open_selected_editor();
+                                    }
+                                }
+                                return true;
                             }
-                            self.selected = vi;
+                            if inline_dirty {
+                                if let Mode::InlineEdit(edit) = &mut self.mode {
+                                    edit.confirming_discard = true;
+                                    edit.pending_action = Some(InlinePendingAction::SelectRow {
+                                        index: vi,
+                                        double,
+                                    });
+                                }
+                            } else {
+                                self.selected = vi;
+                                self.mode = if double {
+                                    self.open_selected_editor()
+                                } else {
+                                    Mode::Browse
+                                };
+                            }
+                            return true;
                         }
+                        if self.selected != vi {
+                            self.error = None;
+                        }
+                        self.selected = vi;
+                        self.mode = Mode::Browse;
                         if double {
                             self.mode = self.open_selected_editor();
                         }
@@ -924,10 +1168,11 @@ impl ConfigPage {
 
     pub fn mouse_scroll(&mut self, delta: isize) -> bool {
         match &mut self.mode {
-            Mode::Browse | Mode::Filter | Mode::InlineEdit(_) => {
+            Mode::Browse | Mode::Filter => {
                 self.move_selection(delta);
                 true
             }
+            Mode::InlineEdit(_) => false,
             Mode::Picker(picker) => {
                 let count = match &picker.kind {
                     PickerKind::Setting { options, .. } => options.len(),
@@ -976,19 +1221,31 @@ impl ConfigPage {
         let hints_y = bottom.saturating_sub(3);
         let desc_y = bottom.saturating_sub(2);
         let legend_y = bottom.saturating_sub(1);
-        let list_top = rule_y.saturating_add(1);
-        let rows_top = if self.content_note().is_some() {
-            list_top.saturating_add(1)
+        let mut top = rule_y.saturating_add(1).min(hints_y);
+        let note_y = if self.content_note().is_some() && top < hints_y {
+            let y = top;
+            top = top.saturating_add(1);
+            Some(y)
         } else {
-            list_top
+            None
         };
+        let warning_y = if self.mode_warning().is_some() && top < hints_y {
+            let y = top;
+            top = top.saturating_add(1);
+            Some(y)
+        } else {
+            None
+        };
+        let list_top = top;
         Layout {
             inner,
             title_y,
             tabs_y,
             rule_y,
+            note_y,
+            warning_y,
             list_top,
-            rows_top,
+            rows_top: list_top,
             list_bottom: hints_y,
             hints_y,
             desc_y,
@@ -1006,17 +1263,13 @@ impl ConfigPage {
         }
         if let Mode::InlineEdit(edit) = &self.mode {
             if edit.key == state.def.key {
-                extra += self.inline_suggestions(edit).len();
+                extra += self.inline_status_lines(edit).len();
             }
         }
         extra
     }
 
     fn prepare_scroll(&mut self, layout: Layout) {
-        let warning = match &self.mode {
-            Mode::LongText(editor) => self.editor_warning(editor.key).is_some() as usize,
-            _ => 0,
-        };
         match &mut self.mode {
             Mode::Browse | Mode::Filter | Mode::InlineEdit(_) => {
                 let list_height = layout.list_bottom.saturating_sub(layout.rows_top) as usize;
@@ -1069,10 +1322,7 @@ impl ConfigPage {
                 picker.scroll = picker.scroll.min(max_scroll);
             }
             Mode::LongText(editor) => {
-                let list_height = layout
-                    .list_bottom
-                    .saturating_sub(layout.list_top)
-                    .saturating_sub(warning as u16) as usize;
+                let list_height = layout.list_bottom.saturating_sub(layout.list_top) as usize;
                 if list_height == 0 {
                     editor.scroll = 0;
                     return;
@@ -1103,6 +1353,19 @@ impl ConfigPage {
             .and_then(|state| state.default_profile_warning())
     }
 
+    fn mode_warning(&self) -> Option<&'static str> {
+        let key = match &self.mode {
+            Mode::Picker(picker) => match &picker.kind {
+                PickerKind::Setting { key, .. } | PickerKind::Provider { key, .. } => Some(*key),
+                PickerKind::Profile { .. } => None,
+            },
+            Mode::InlineEdit(edit) => Some(edit.key),
+            Mode::LongText(editor) => Some(editor.key),
+            Mode::Browse | Mode::Filter => None,
+        };
+        key.and_then(|key| self.editor_warning(key))
+    }
+
     fn tab_spans(&self, layout: &Layout) -> Vec<(usize, u16, u16)> {
         let mut spans = Vec::new();
         let mut x = layout.inner.x;
@@ -1121,26 +1384,56 @@ impl ConfigPage {
     }
 
     pub fn render(&mut self, buf: &mut Buffer, area: Rect) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+            let message = format!(
+                "terminal too small (need {MIN_WIDTH}x{MIN_HEIGHT}; resize to use settings)"
+            );
+            let fitted = fit_text(&message, area.width as usize);
+            let _ = buf.set_stringn(area.x, area.y, fitted, area.width as usize, Style::default());
+            return;
+        }
         let layout = self.layout(area);
         self.prepare_scroll(layout);
         draw_frame(buf, area, self.color);
         self.draw_title(buf, layout);
         self.draw_tabs(buf, layout);
         self.draw_rule(buf, layout);
-        if let Some(note) = self.content_note() {
-            let style = if self.color {
-                Style::default().fg(Color::Yellow)
-            } else {
-                Style::default().add_modifier(Modifier::DIM)
-            };
-            write_clipped(
-                buf,
-                layout.inner.x,
-                layout.list_top,
-                &format!(" [{note}]"),
-                style,
-                layout.inner.width,
-            );
+        if let Some(y) = layout.note_y {
+            if let Some(note) = self.content_note() {
+                let style = if self.color {
+                    Style::default().fg(Color::Yellow)
+                } else {
+                    Style::default().add_modifier(Modifier::DIM)
+                };
+                write_clipped(
+                    buf,
+                    layout.inner.x,
+                    y,
+                    &format!(" [{note}]"),
+                    style,
+                    layout.inner.width,
+                );
+            }
+        }
+        if let Some(y) = layout.warning_y {
+            if let Some(warning) = self.mode_warning() {
+                let style = if self.color {
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().add_modifier(Modifier::BOLD)
+                };
+                write_clipped(
+                    buf,
+                    layout.inner.x,
+                    y,
+                    &format!(" ! {warning}"),
+                    style,
+                    layout.inner.width,
+                );
+            }
         }
         match &self.mode {
             Mode::Picker(picker) => self.draw_picker(buf, layout, picker),
@@ -1154,6 +1447,7 @@ impl ConfigPage {
         let mut title = format!(" settings ─ profile: {}", self.profile);
         if self.profile != self.assigned_profile {
             title.push_str(" (not assigned)");
+            title.push_str(&format!(" ─ gev assigned: {}", self.assigned_profile));
         }
         if !self.filter.is_empty() || matches!(self.mode, Mode::Filter) {
             title.push_str(&format!(" ─ filter: {}", self.filter));
@@ -1353,9 +1647,15 @@ impl ConfigPage {
                                 inner_w.saturating_sub(label_x.saturating_sub(inner_x)),
                             );
                         } else if let Mode::InlineEdit(edit) = &self.mode {
-                            let suggestions = self.inline_suggestions(edit);
-                            if let Some(text) = suggestions.get(extra_index - long_excerpt.len()) {
-                                let muted = if self.color {
+                            let lines = self.inline_status_lines(edit);
+                            if let Some(text) = lines.get(extra_index - long_excerpt.len()) {
+                                let style = if text.starts_with('!') {
+                                    if self.color {
+                                        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                                    } else {
+                                        Style::default().add_modifier(Modifier::BOLD)
+                                    }
+                                } else if self.color {
                                     Style::default().fg(Color::DarkGray)
                                 } else {
                                     Style::default().add_modifier(Modifier::DIM)
@@ -1364,8 +1664,8 @@ impl ConfigPage {
                                     buf,
                                     label_x,
                                     y,
-                                    &format!("↳ {text}"),
-                                    muted,
+                                    text,
+                                    style,
                                     inner_w.saturating_sub(2),
                                 );
                             }
@@ -1478,13 +1778,26 @@ impl ConfigPage {
                 PickerKind::Profile {
                     options,
                     assigned,
+                    editor_assigned,
                     current_profile,
                 } => (
                     options.clone(),
                     options.iter().position(|name| name == current_profile),
                     options
                         .iter()
-                        .map(|name| (name == assigned).then(|| " (assigned)".to_string()))
+                        .map(|name| {
+                            let mut suffix = String::new();
+                            if name == assigned {
+                                suffix.push_str(" (assigned)");
+                            }
+                            if name == editor_assigned && editor_assigned != assigned {
+                                suffix.push_str(" (editor assigned)");
+                            }
+                            if name == current_profile {
+                                suffix.push_str(" (editing)");
+                            }
+                            (!suffix.is_empty()).then(|| suffix)
+                        })
                         .collect(),
                 ),
             };
@@ -1528,25 +1841,8 @@ impl ConfigPage {
     fn draw_editor(&self, buf: &mut Buffer, layout: Layout, editor: &LongTextEditor) {
         let inner_x = layout.inner.x;
         let inner_w = layout.inner.width;
-        let mut top = layout.list_top;
-        if let Some(warning) = self.editor_warning(editor.key) {
-            let style = if self.color {
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().add_modifier(Modifier::BOLD)
-            };
-            write_clipped(
-                buf,
-                inner_x,
-                top,
-                &format!(" ! {warning}"),
-                style,
-                inner_w,
-            );
-            top = top.saturating_add(1);
-        }
         let lines: Vec<&str> = editor.draft.split('\n').collect();
-        let mut y = top;
+        let mut y = layout.list_top;
         for line in lines.iter().skip(editor.scroll) {
             if y >= layout.list_bottom {
                 break;
@@ -1573,12 +1869,24 @@ impl ConfigPage {
                 }
             }
             Mode::Filter => "type to filter  backspace delete  enter apply  esc clear",
-            Mode::Picker(_) => "↑↓ move  enter apply  esc cancel",
+            Mode::Picker(picker) => match &picker.kind {
+                PickerKind::Profile { .. } => {
+                    "↑↓ move  enter edit  u assign gev  e assign editor  esc cancel"
+                }
+                _ => "↑↓ move  enter apply  esc cancel",
+            },
             Mode::InlineEdit(edit) => {
-                if edit.completions.is_empty() {
-                    "enter save  esc cancel"
+                if edit.confirming_discard {
+                    "discard unsaved changes?  y yes  n/esc keep editing"
                 } else {
-                    "enter save  tab complete  esc cancel"
+                    match &edit.completion_status {
+                        CompletionStatus::Failed(_) => "enter save  ctrl+r retry models  esc cancel",
+                        CompletionStatus::Loading => "enter save  loading models…  esc cancel",
+                        CompletionStatus::Loaded if !edit.completions.is_empty() => {
+                            "enter save  tab complete  esc cancel"
+                        }
+                        _ => "enter save  esc cancel",
+                    }
                 }
             }
             Mode::LongText(editor) => {
@@ -1617,7 +1925,9 @@ impl ConfigPage {
                 style,
                 layout.inner.width,
             );
-        } else if matches!(&self.mode, Mode::LongText(editor) if editor.confirming_discard) {
+        } else if matches!(&self.mode, Mode::LongText(editor) if editor.confirming_discard)
+            || matches!(&self.mode, Mode::InlineEdit(edit) if edit.confirming_discard)
+        {
             write_clipped(
                 buf,
                 layout.inner.x,
@@ -1705,10 +2015,12 @@ impl ConfigPage {
     }
 
     pub fn cursor_position(&self, area: Rect) -> Option<(u16, u16)> {
+        if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+            return None;
+        }
         let layout = self.layout(area);
         if let Mode::LongText(editor) = &self.mode {
-            let warning = self.editor_warning(editor.key).is_some() as u16;
-            let top = layout.list_top.saturating_add(warning);
+            let top = layout.list_top;
             let cursor = editor.cursor.min(editor.draft.len());
             let line = editor.draft[..cursor].matches('\n').count();
             let start = editor.draft[..cursor]
@@ -1917,6 +2229,40 @@ fn terminal_color_enabled() -> bool {
     !no_color && !term_dumb && std::io::stdout().is_terminal()
 }
 
+/// Restores the terminal in Drop, including during a panic unwind: raw mode
+/// off, mouse capture / bracketed paste / focus events off, alternate screen
+/// left, cursor shown. Every fallible command is best-effort; one failure
+/// does not skip the rest.
+struct TerminalRestore;
+
+impl Drop for TerminalRestore {
+    fn drop(&mut self) {
+        let _ = ratatui_crossterm::crossterm::execute!(
+            std::io::stdout(),
+            DisableFocusChange,
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            LeaveAlternateScreen,
+            ratatui_crossterm::crossterm::cursor::Show
+        );
+        let _ = disable_raw_mode();
+    }
+}
+
+fn spawn_model_fetch(
+    store: SettingsStore,
+    request: ModelFetchRequest,
+) -> mpsc::Receiver<(u64, Result<Vec<String>, String>)> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = store
+            .models(&request.provider)
+            .map(|models| models.into_iter().map(|model| model.id).collect());
+        let _ = tx.send((request.token, result));
+    });
+    rx
+}
+
 /// Open the interactive page over the resolved configuration paths.
 pub fn run_config_page(
     ai_path: &Path,
@@ -1932,7 +2278,7 @@ pub fn run_config_page(
     let store = SettingsStore::new(profiles_dir, ai_path);
     let color = terminal_color_enabled();
     let mut page = match ConfigPage::new(store, assigned, color) {
-        Ok(page) => page,
+        Ok(page) => page.with_state_path(state_path),
         Err(error) => {
             eprintln!("gev: {error}");
             return 1;
@@ -1943,6 +2289,7 @@ pub fn run_config_page(
         eprintln!("gev: the interactive settings page needs a terminal");
         return 1;
     }
+    let restore = TerminalRestore;
     let mut stdout = std::io::stdout();
     let _ = ratatui_crossterm::crossterm::execute!(
         stdout,
@@ -1956,43 +2303,28 @@ pub fn run_config_page(
     let mut terminal = match Terminal::new(backend) {
         Ok(terminal) => terminal,
         Err(error) => {
-            let _ = ratatui_crossterm::crossterm::execute!(
-                std::io::stdout(),
-                DisableFocusChange,
-                DisableBracketedPaste,
-                DisableMouseCapture,
-                LeaveAlternateScreen,
-                ratatui_crossterm::crossterm::cursor::Show
-            );
-            let _ = disable_raw_mode();
+            drop(restore);
             eprintln!("gev: the settings page could not start: {error}");
             return 1;
         }
     };
-    let code = match page_loop(&mut terminal, &mut page) {
+    let result = page_loop(&mut terminal, &mut page);
+    drop(terminal);
+    drop(restore);
+    match result {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("gev: the settings page ended with an error: {error}");
             1
         }
-    };
-    drop(terminal);
-    let _ = ratatui_crossterm::crossterm::execute!(
-        std::io::stdout(),
-        DisableFocusChange,
-        DisableBracketedPaste,
-        DisableMouseCapture,
-        LeaveAlternateScreen,
-        ratatui_crossterm::crossterm::cursor::Show
-    );
-    let _ = disable_raw_mode();
-    code
+    }
 }
 
 fn page_loop(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     page: &mut ConfigPage,
 ) -> std::io::Result<()> {
+    let mut model_fetch: Option<(u64, mpsc::Receiver<(u64, Result<Vec<String>, String>)>)> = None;
     loop {
         terminal.draw(|frame| {
             let area = frame.area();
@@ -2004,17 +2336,37 @@ fn page_loop(
         if page.take_sfx_preview() {
             crate::sfx::preview_clip();
         }
-        if let Some(provider) = page.take_model_fetch_request() {
-            let ids = page
-                .store
-                .models(&provider)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|model| model.id)
-                .collect();
-            page.set_model_completions(ids);
+        if let Some((token, rx)) = model_fetch.as_ref() {
+            match rx.try_recv() {
+                Ok((result_token, result)) => {
+                    page.apply_model_fetch_result(result_token, result);
+                    model_fetch = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    page.apply_model_fetch_result(
+                        *token,
+                        Err("model fetch worker stopped".to_string()),
+                    );
+                    model_fetch = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
         }
-        let event = match event::read() {
+        if let Some(request) = page.take_model_fetch_request() {
+            let token = request.token;
+            let rx = spawn_model_fetch(page.store.clone(), request);
+            model_fetch = Some((token, rx));
+        }
+        let event = if model_fetch.is_some() {
+            match event::poll(Duration::from_millis(50)) {
+                Ok(true) => event::read(),
+                Ok(false) => continue,
+                Err(_) => return Ok(()),
+            }
+        } else {
+            event::read()
+        };
+        let event = match event {
             Ok(event) => event,
             Err(_) => return Ok(()),
         };
@@ -2070,7 +2422,7 @@ fn translate_key(key: event::KeyEvent) -> Option<PageKey> {
     if mods.contains(KeyModifiers::CONTROL) {
         if let KeyCode::Char(c) = key.code {
             let c = c.to_ascii_lowercase();
-            if c == 'c' || c == 's' {
+            if c == 'c' || c == 's' || c == 'r' {
                 return Some(PageKey::Ctrl(c));
             }
         }
@@ -2446,9 +2798,13 @@ mod tests {
         page.on_key(PageKey::Char('1'));
         page.select_key(Some("model"));
         page.on_key(PageKey::Enter);
-        let provider = page.take_model_fetch_request().unwrap();
-        assert_eq!(provider, "Alpha");
-        page.set_model_completions(vec!["a-1".to_string(), "a-long".to_string()]);
+        let request = page.take_model_fetch_request().unwrap();
+        assert_eq!(request.provider, "Alpha");
+        assert!(page.take_model_fetch_request().is_none(), "fetch is already in flight");
+        page.apply_model_fetch_result(
+            request.token,
+            Ok(vec!["a-1".to_string(), "a-long".to_string()]),
+        );
         // Initial input is the current model "a-1"; clear it, then type a prefix.
         for _ in 0..3 {
             page.on_key(PageKey::Backspace);
@@ -2546,6 +2902,222 @@ mod tests {
         );
         assert!(lines.iter().any(|l| l.contains("▸")), "{lines:#?}");
     }
+
+    #[test]
+    fn tiny_height_render_is_safe_without_panic() {
+        let (_dir, mut page) = page_with("gev-config-ui-tiny", true);
+        for (width, height) in [(40u16, 3u16), (40, 1), (20, 2), (8, 8)] {
+            let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
+            page.render(&mut buf, Rect::new(0, 0, width, height));
+            if width == 40 && height == 3 {
+                let first: String = (0..width)
+                    .map(|x| buf[(x, 0)].symbol().to_string())
+                    .collect();
+                assert!(first.contains("too small"), "{first:?}");
+            }
+            assert_eq!(page.cursor_position(Rect::new(0, 0, width, height)), None);
+        }
+        // A height that still fits the page renders the frame cleanly.
+        let lines = render_lines(&mut page, 40, MIN_HEIGHT);
+        assert!(lines[0].starts_with('┌'), "{lines:#?}");
+    }
+
+    #[test]
+    fn inline_mouse_dirty_protection_and_wheel_ignored() {
+        let (_dir, mut page) = page_with("gev-config-ui-inline-mouse", true);
+        let area = Rect::new(0, 0, 100, 24);
+        page.select_key(Some("model"));
+        page.on_key(PageKey::Enter);
+        assert_eq!(page.mode_variant(), "InlineEdit");
+        page.on_key(PageKey::Char('x'));
+        let typed = page.inline_input().to_string();
+        assert!(typed.ends_with('x'));
+        let layout = page.layout(area);
+        let provider_y = layout.rows_top;
+        // Clicking another row with dirty input asks before discarding.
+        assert!(page.mouse_click(4, provider_y, area, false));
+        assert_eq!(page.mode_variant(), "InlineEdit");
+        assert!(page.inline_confirming());
+        let lines = render_lines(&mut page, 100, 24);
+        assert!(
+            lines.iter().any(|l| l.contains("discard unsaved changes")),
+            "{lines:#?}"
+        );
+        assert_eq!(page.inline_input(), typed, "typed input is preserved");
+        assert_eq!(page.selected, 1, "selection did not move yet");
+        // n keeps editing and discards nothing.
+        page.on_key(PageKey::Char('n'));
+        assert_eq!(page.mode_variant(), "InlineEdit");
+        assert!(!page.inline_confirming());
+        assert_eq!(page.inline_input(), typed);
+        // Click again and confirm y: the pending row selection lands.
+        assert!(page.mouse_click(4, provider_y, area, false));
+        page.on_key(PageKey::Char('y'));
+        assert_eq!(page.mode_variant(), "Browse");
+        assert_eq!(page.selected, 0);
+
+        // Double-clicking the edited row with dirty input also confirms,
+        // then rebuilds from the stored value.
+        page.select_key(Some("model"));
+        page.on_key(PageKey::Enter);
+        page.on_key(PageKey::Char('z'));
+        let model_y = page.layout(area).rows_top + 1;
+        assert!(page.mouse_click(4, model_y, area, true));
+        assert_eq!(page.mode_variant(), "InlineEdit");
+        assert!(page.inline_confirming());
+        page.on_key(PageKey::Char('y'));
+        assert_eq!(page.mode_variant(), "InlineEdit");
+        assert_eq!(page.inline_input(), "a-1", "rebuilt from stored value");
+
+        // Wheel scrolling is ignored while inline editing.
+        let selected = page.selected;
+        assert!(!page.mouse_scroll(3));
+        assert_eq!(page.selected, selected);
+        assert_eq!(page.mode_variant(), "InlineEdit");
+    }
+
+    #[test]
+    fn model_completion_fetch_is_nonblocking_surfaces_failure_and_retries() {
+        let (_dir, mut page) = page_with("gev-config-ui-model-fail", true);
+        page.select_key(Some("model"));
+        page.on_key(PageKey::Enter);
+        let first = page.take_model_fetch_request().unwrap();
+        assert_eq!(first.provider, "Alpha");
+        assert_eq!(page.mode_variant(), "InlineEdit");
+        // The page stays responsive while the fetch is pending.
+        page.on_key(PageKey::Char('x'));
+        assert!(page.inline_input().ends_with('x'));
+        let lines = render_lines(&mut page, 100, 24);
+        assert!(lines.iter().any(|l| l.contains("loading models")), "{lines:#?}");
+        assert_eq!(page.take_model_fetch_request(), None, "already loading");
+
+        page.apply_model_fetch_result(first.token, Err("offline".to_string()));
+        let lines = render_lines(&mut page, 100, 24);
+        let joined = lines.join("\n");
+        assert!(joined.contains("models unavailable: offline"), "{joined}");
+        assert!(joined.contains("ctrl+r retry"), "{joined}");
+        assert_eq!(page.mode_variant(), "InlineEdit");
+
+        // Retry starts a fresh fetch; the stale token's late result is ignored.
+        page.on_key(PageKey::Ctrl('r'));
+        let second = page.take_model_fetch_request().unwrap();
+        assert_ne!(second.token, first.token);
+        page.apply_model_fetch_result(first.token, Ok(vec!["stale".to_string()]));
+        let lines = render_lines(&mut page, 100, 24);
+        assert!(!lines.join("\n").contains("stale"), "{lines:#?}");
+        page.apply_model_fetch_result(
+            second.token,
+            Ok(vec!["a-long".to_string(), "a-longer".to_string()]),
+        );
+        for _ in 0..page.inline_input().len() {
+            page.on_key(PageKey::Backspace);
+        }
+        for ch in "a-l".chars() {
+            page.on_key(PageKey::Char(ch));
+        }
+        let lines = render_lines(&mut page, 100, 24);
+        assert!(lines.iter().any(|l| l.contains("↳ a-long")), "{lines:#?}");
+        page.on_key(PageKey::Tab);
+        assert_eq!(page.inline_input(), "a-long");
+    }
+
+    #[test]
+    fn profile_switcher_assigns_and_marks_assigned_vs_editing() {
+        let dir = gev_ai::temp::TestDir::new("gev-config-ui-assign");
+        let profiles = dir.join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::fs::write(
+            dir.join("ai.toml"),
+            "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"a-1\"\nauth = \"none\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            profiles.join("agent.toml"),
+            "provider = \"Alpha\"\nmodel = \"a-1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            profiles.join("work.toml"),
+            "provider = \"Alpha\"\nmodel = \"a-1\"\n",
+        )
+        .unwrap();
+        let state_path = dir.join("state.toml");
+        std::fs::write(&state_path, "profile_cli = \"agent\"\n").unwrap();
+        let store = SettingsStore::new(&profiles, dir.join("ai.toml"));
+        let mut page = ConfigPage::new(store, "agent", true)
+            .unwrap()
+            .with_state_path(Some(&state_path));
+        page.on_key(PageKey::Char('p'));
+        let lines = render_lines(&mut page, 100, 24);
+        assert!(
+            lines.iter().any(|l| l.contains("agent") && l.contains("(assigned)") && l.contains("(editing)")),
+            "{lines:#?}"
+        );
+        page.on_key(PageKey::Down);
+        page.on_key(PageKey::Char('u'));
+        let slice = gev_ai::aistate::load_from_path(&state_path);
+        assert_eq!(slice.profile_cli.as_deref(), Some("work"));
+        assert_eq!(page.assigned_profile, "work");
+        assert_eq!(page.profile(), "agent", "assign does not silently retarget editing");
+        let lines = render_lines(&mut page, 100, 24);
+        assert!(
+            lines.iter().any(|l| l.contains("work") && l.contains("(assigned)")),
+            "{lines:#?}"
+        );
+        // Enter still chooses what this page edits; the title says the
+        // editing profile is not the assigned one, naming the assignment.
+        page.on_key(PageKey::Enter);
+        assert_eq!(page.profile(), "work");
+        let lines = render_lines(&mut page, 120, 24);
+        let title = lines.iter().find(|l| l.contains("settings")).unwrap();
+        assert!(!title.contains("(not assigned)"), "{title}");
+        // Assign another profile from the picker, then edit a different one:
+        // the title keeps assigned and editing distinct.
+        page.on_key(PageKey::Char('p'));
+        page.on_key(PageKey::Esc);
+        page.on_key(PageKey::Char('p'));
+        page.on_key(PageKey::Down);
+        page.on_key(PageKey::Char('e'));
+        let slice = gev_ai::aistate::load_from_path(&state_path);
+        assert_eq!(slice.profile_editor.as_deref(), Some("work"));
+        page.on_key(PageKey::Esc);
+    }
+
+    #[test]
+    fn default_profile_warns_for_all_named_only_settings_in_page() {
+        let dir = gev_ai::temp::TestDir::new("gev-config-ui-warn-all");
+        let profiles = dir.join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::fs::write(
+            dir.join("ai.toml"),
+            "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"a-1\"\nauth = \"none\"\n",
+        )
+        .unwrap();
+        let store = SettingsStore::new(&profiles, dir.join("ai.toml"));
+        let mut page = ConfigPage::new(store, "default", true).unwrap();
+        for (key, picker) in [
+            ("provider", true),
+            ("model", false),
+            ("context_policy", true),
+        ] {
+            page.on_key(PageKey::Char('1'));
+            page.select_key(Some(key));
+            page.on_key(PageKey::Enter);
+            let lines = render_lines(&mut page, 120, 24);
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("only takes effect in a named profile") && l.contains(key)),
+                "{key}: {lines:#?}"
+            );
+            if picker {
+                assert_eq!(page.mode_variant(), "Picker");
+            } else {
+                assert_eq!(page.mode_variant(), "InlineEdit");
+            }
+            page.on_key(PageKey::Esc);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2570,6 +3142,13 @@ impl ConfigPage {
     fn inline_input(&self) -> &str {
         match &self.mode {
             Mode::InlineEdit(edit) => &edit.input,
+            _ => panic!("not in inline edit"),
+        }
+    }
+
+    fn inline_confirming(&self) -> bool {
+        match &self.mode {
+            Mode::InlineEdit(edit) => edit.confirming_discard,
             _ => panic!("not in inline edit"),
         }
     }

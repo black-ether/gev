@@ -175,6 +175,10 @@ pub struct Model {
     /// config, conversation, transcript, in-flight
     /// request. Per-file, in-memory only.
     pub ai: ai_panel::AiPanel,
+    /// The real `ai.toml` cache target for lazy context-window
+    /// detection. Attached by `main` for interactive runs; tests and
+    /// `--dump` leave it unset so they carry no detection target.
+    ai_cache_path: Option<PathBuf>,
     /// The full-viewport keyboard shortcut grid overlay
     /// (C3.3B), when open. Modal: owns keys/mouse while
     /// present; removing it restores the view underneath.
@@ -445,6 +449,7 @@ impl Model {
             status: None,
             search: SearchState::default(),
             ai: ai_panel::AiPanel::default(),
+            ai_cache_path: None,
             shortcut_grid: None,
             keybindings: keybindings::Keymap::default(),
             keybinding_issues: Vec::new(),

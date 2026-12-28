@@ -1022,26 +1022,21 @@ fn a_snapshot_doc_builds_context_from_its_lines() {
             "fn alpha() {\n    needle(); needle();\n}\n\nfn beta() {\n    needle();\n}\n",
         ),
     };
-    // The context message under Full: the
-    // shared builder's shape, an empty outline,
-    // whole document as the target.
-    let message = doc.context_message(
-        gev_ai::client::ContextPolicy::Full,
-        "what does beta do?",
-    );
-    assert!(message.contains("File: sample.rs (rust)"));
-    assert!(message.contains("Outline:\n\nTarget: sample.rs (lines 1-7)"));
-    assert!(message.contains("fn beta() {"));
-    assert!(message.ends_with("Question: what does beta do?"));
-    // Under View (the default): no target at
-    // all — the plain view and the question.
-    let message = doc.context_message(
+    // Every policy uses the same whole-file plain-view framing.
+    for policy in [
         gev_ai::client::ContextPolicy::View,
-        "what does beta do?",
-    );
-    assert!(message.contains("View:\nsample.rs\n    1  fn alpha() {"));
-    assert!(message.contains("    5  fn beta() {"));
-    assert!(!message.contains("Target:"));
+        gev_ai::client::ContextPolicy::Folded,
+        gev_ai::client::ContextPolicy::Full,
+    ] {
+        let message = doc.context_message(policy, "what does beta do?");
+        assert!(message.contains("File: sample.rs (rust)"));
+        assert!(message.contains("View:\nsample.rs\n    1  fn alpha() {"));
+        assert!(message.contains("    5  fn beta() {"));
+        assert!(message.contains("fn beta() {"));
+        assert!(message.ends_with("Question: what does beta do?"));
+        assert!(!message.contains("Target:"));
+        assert!(!message.contains("Outline:"));
+    }
 }
 
 #[test]
@@ -1058,24 +1053,20 @@ fn a_plain_document_view_numbers_every_line() {
         doc.view_text(),
         "nested.rs\n    1  struct App {\n    2      count: u32,\n    3  }\n    4  \n    5  impl App {\n    6      fn new() -> App {\n    7          App { count: 0 }\n    8      }\n    9  \n    10      fn bump(&mut self) {\n    11          self.count += 1;\n    12      }\n    13  }\n"
     );
-    // Folded: the view plus the document as a
-    // reference only — no extra source is attached.
-    let message = doc.context_message(
+    // Every policy sends the same one-framing whole-file view; no
+    // target/reference-only note and no extra source block.
+    for policy in [
+        gev_ai::client::ContextPolicy::View,
         gev_ai::client::ContextPolicy::Folded,
-        "how does bump work?",
-    );
-    assert!(message.contains(
-        "Target: nested.rs (the whole file, 13 lines) — reference \
-         only: no source is attached"
-    ));
-    assert!(!message.contains("```"));
-    // Full: empty outline plus the target source.
-    let message = doc.context_message(
         gev_ai::client::ContextPolicy::Full,
-        "how does bump work?",
-    );
-    assert!(message.contains("Outline:\n\nTarget: nested.rs (lines 1-13)"));
-    assert!(message.contains("        self.count += 1;"));
+    ] {
+        let message = doc.context_message(policy, "how does bump work?");
+        assert!(message.contains("View:\nnested.rs\n    1  struct App {"));
+        assert!(message.contains("        self.count += 1;"));
+        assert!(!message.contains("Target:"));
+        assert!(!message.contains("reference only"));
+        assert!(!message.contains("```"));
+    }
 }
 
 // ---- A8f invocation-local selection ----------

@@ -599,9 +599,7 @@ impl Model {
                 };
                 cfg.segment_retention = self.ai.segment_retention;
                 cfg.log_dir = self.ai.log_dir_cfg.clone();
-                if let Some(path) = ai::ai_path() {
-                    cfg.config_path = Some(path);
-                }
+                self.ai_stamp_cache_path(&mut cfg);
                 self.ai.profile.apply_limits(&mut cfg);
                 if cfg.context_window.is_none() {
                     cfg.context_window = ai::load_providers()

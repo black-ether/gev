@@ -593,9 +593,30 @@ impl SettingState {
     /// The named-only warning that applies when editing this setting under
     /// the built-in default profile, if any.
     pub fn default_profile_warning(&self) -> Option<&'static str> {
-        (self.def.key == "system_prompt_extra").then_some(
+        default_profile_warning_for_key(self.def.key)
+    }
+}
+
+/// The named-only warning for a setting key under the built-in default
+/// profile. Provider, model, system_prompt_extra and context_policy are
+/// materialised into `profiles/default.toml` by the settings core but the
+/// default profile's resolution ignores those four legacy fields; limits,
+/// recording, temperature, markdown, quiet and explicit shell apply.
+pub fn default_profile_warning_for_key(key: &str) -> Option<&'static str> {
+    match key {
+        "provider" => Some(
+            "provider only takes effect in a named profile; the default profile ignores it.",
+        ),
+        "model" => Some(
+            "model only takes effect in a named profile; the default profile ignores it.",
+        ),
+        "system_prompt_extra" => Some(
             "system_prompt_extra only takes effect in a named profile; the default profile ignores it.",
-        )
+        ),
+        "context_policy" => Some(
+            "context_policy only takes effect in a named profile; the default profile ignores it.",
+        ),
+        _ => None,
     }
 }
 

@@ -2437,66 +2437,21 @@ fn resolve(root: &Path, request: &Request) -> Result<AiConfig, String> {
 }
 
 /// Assemble the first user message from the request's acquisition
-/// outputs under the daemon-resolved context policy — the same
-/// gev-ai builders, in the same combinations, as the client's own
+/// outputs. CLI documents ignore `context_policy` and send one whole-file
+/// plain view, the same bytes as the client's own
 /// `SnapshotDoc::context_message`, so the provider request bytes are
-/// identical whichever runtime executes. A document-free ask sends
-/// the bare question.
-fn assemble_first_message(request: &Request, cfg: &AiConfig) -> String {
-    use gev_ai::client::ContextPolicy;
+/// identical whichever runtime executes. A document-free ask sends the
+/// bare question.
+fn assemble_first_message(request: &Request) -> String {
     let Some(assembly) = &request.assembly else {
         return request.question.clone();
     };
-    match cfg.context_policy {
-        ContextPolicy::View => gev_ai::context::view_context_message(
-            &assembly.name,
-            &assembly.lang,
-            &assembly.view_text,
-            &request.question,
-        ),
-        ContextPolicy::Folded => gev_ai::context::folded_context_message(
-            &assembly.name,
-            &assembly.lang,
-            &assembly.view_text,
-            &format!(
-                "{} (the whole file, {} lines) — reference only: \
-                 no source is attached",
-                assembly.header,
-                request.document.lines.len()
-            ),
-            &[],
-            &request.question,
-        ),
-        ContextPolicy::Full => gev_ai::context::context_message(
-            &assembly.name,
-            &assembly.lang,
-            "",
-            &whole_target(assembly, &request.document.lines),
-            &request.question,
-        ),
-    }
-}
-
-/// The document itself as the context target, mirroring the client's
-/// `SnapshotDoc::whole_target` from the shipped lines and name.
-fn whole_target(assembly: &Assembly, lines: &[String]) -> gev_ai::context::Target {
-    let source = lines.join("\n");
-    let end = lines.len().max(1);
-    gev_ai::context::Target {
-        title: assembly.name.clone(),
-        breadcrumb: assembly.name.clone(),
-        start_line: 1,
-        end_line: end,
-        source: source.clone(),
-        gap: false,
-        selection: false,
-        blocks: vec![gev_ai::context::TargetBlock {
-            start_line: 1,
-            end_line: end,
-            source,
-        }],
-        container: None,
-    }
+    gev_ai::context::view_context_message(
+        &assembly.name,
+        &assembly.lang,
+        &assembly.view_text,
+        &request.question,
+    )
 }
 
 /// Refuse an admitted connection that submitted a
@@ -3359,7 +3314,7 @@ fn serve_client(
     } else {
         None
     };
-    let initial_message = assemble_first_message(&request, &cfg);
+    let initial_message = assemble_first_message(&request);
     let target = TargetInfo {
         kind: "document",
         ranges: request.ranges.clone(),
@@ -3707,8 +3662,8 @@ mod tests {
     #[test]
     fn daemon_assembly_matches_client_assembly_for_every_policy() {
         // The runtime-assembled first message must equal the client's
-        // own assembly byte for byte, under every context policy —
-        // for a piped document (no structure) and for the bare ask.
+        // own assembly byte for byte, and ignore context_policy for CLI
+        // documents — for piped input and for the bare ask.
         use gev_ai::client::ContextPolicy;
         let doc = crate::SnapshotDoc::from_piped("fn alpha() {\n    alpha_body_marker\n}\n");
         let turn = Turn::with_doc("explain alpha", doc);
@@ -3718,18 +3673,15 @@ mod tests {
             ContextPolicy::Folded,
             ContextPolicy::Full,
         ] {
-            let mut cfg = AiConfig::default();
-            cfg.context_policy = policy;
             assert_eq!(
-                assemble_first_message(&request, &cfg),
+                assemble_first_message(&request),
                 turn.first_message(policy),
                 "policy {policy:?}"
             );
         }
         let bare = Turn::bare("ordinary question");
         let request = request_from_turn(&bare, &Selection::NONE, "host prompt", LogSetting::Off, None, false);
-        let cfg = AiConfig::default();
-        assert_eq!(assemble_first_message(&request, &cfg), "ordinary question");
+        assert_eq!(assemble_first_message(&request), "ordinary question");
     }
 
     #[test]

@@ -94,18 +94,38 @@ fn link_inputs() -> (PathBuf, Vec<PathBuf>) {
 
 fn compile_fixture(source: &Path, target: &Path, rlib: &Path, deps: &[PathBuf]) {
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
-    let mut command = Command::new(rustc);
-    command
-        .arg("--edition=2021")
-        .arg(source)
-        .arg("-o")
-        .arg(target)
-        .arg("--extern")
-        .arg(format!("gev_ai={}", rlib.display()));
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "--edition=2021".into(),
+        source.as_os_str().to_os_string(),
+        "-o".into(),
+        target.as_os_str().to_os_string(),
+        "--extern".into(),
+        format!("gev_ai={}", rlib.display()).into(),
+    ];
     for dep in deps {
-        command
-            .arg("-L")
-            .arg(format!("dependency={}", dep.display()));
+        args.push("-L".into());
+        args.push(format!("dependency={}", dep.display()).into());
+    }
+    let command_line_len: usize = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().len() + 3)
+        .sum();
+    let mut command = Command::new(rustc);
+    // The shared repository target accumulates build-script output
+    // directories from every package; passing them all on a Windows
+    // command line eventually exceeds the ~32 KiB CreateProcess limit.
+    // Hand rustc a response file when the command line grows large.
+    if command_line_len > 24_000 {
+        let rsp = target.with_extension("rsp");
+        let mut text = String::new();
+        for arg in &args {
+            text.push_str(&arg.to_string_lossy());
+            text.push('\n');
+        }
+        std::fs::write(&rsp, text).expect("write rustc response file");
+        command.arg(format!("@{}", rsp.display()));
+    } else {
+        command.args(&args);
     }
     let output = command.output().unwrap();
     assert!(

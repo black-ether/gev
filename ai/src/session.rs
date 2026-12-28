@@ -619,6 +619,12 @@ impl UnconfirmedCustody {
 /// One AI conversation's engine-owned state. Exactly
 /// one authoritative copy of each field lives here;
 /// the host keeps no shadow of any of them.
+struct PendingContextDetection {
+    provider: String,
+    model: String,
+    rx: Receiver<Result<u64, String>>,
+}
+
 pub struct Session {
     /// The session identity (PG3): minted at
     /// construction — or supplied by a host that must
@@ -714,9 +720,12 @@ pub struct Session {
     cur_answer: String,
     /// The committed turn's provider and capability authority.
     turn_config: Option<AiConfig>,
-    /// Lazy context-window detection worker result channel (one attempt
-    /// per Session; failures retry next Session).
-    context_detection: Option<Receiver<Result<u64, String>>>,
+    /// Lazy context-window detection worker result channel. The pending
+    /// result is tagged with the provider+model it was fetched for, and
+    /// one attempt is made per config identity (switching provider/model
+    /// resets the attempt).
+    context_detection: Option<PendingContextDetection>,
+    context_detection_identity: Option<(String, String)>,
     context_detection_attempted: bool,
     pending_context_note: Option<String>,
     context_note_reported: bool,
@@ -921,6 +930,7 @@ impl Session {
             cur_answer: String::new(),
             turn_config: None,
             context_detection: None,
+            context_detection_identity: None,
             context_detection_attempted: false,
             pending_context_note: None,
             context_note_reported: false,
@@ -1101,6 +1111,11 @@ impl Session {
     /// panel assigned its config field: panel open and
     /// every provider / model switch.
     pub fn set_config(&mut self, cfg: AiConfig) {
+        let identity = (cfg.provider_name.clone(), cfg.model.clone());
+        if self.context_detection_identity.as_ref() != Some(&identity) {
+            self.context_detection_identity = Some(identity);
+            self.context_detection_attempted = false;
+        }
         self.segment_retention = cfg.segment_retention;
         self.log_dir_cfg = cfg.log_dir.clone();
         segments::setup_segment_retention(self.segment_retention, self.log_dir_cfg.as_deref());
@@ -1117,6 +1132,9 @@ impl Session {
     /// no send can use a configuration that failed to resolve.
     pub fn clear_config(&mut self) {
         self.config = None;
+        self.context_detection = None;
+        self.context_detection_identity = None;
+        self.context_detection_attempted = false;
     }
 
     /// Attach the host-created research logger (the
@@ -1522,11 +1540,23 @@ impl Session {
     }
 
     fn start_context_detection_if_needed(&mut self, cfg: &AiConfig, key: Option<String>) {
-        if self.context_detection_attempted || cfg.context_window.is_some() {
+        // No cache target means no lazily detected window to keep: hosts
+        // hand in config_path only for file-backed configurations, while
+        // in-memory/test configs leave it unset.
+        if cfg.context_window.is_some() || cfg.config_path.is_none() {
+            return;
+        }
+        let identity = (cfg.provider_name.clone(), cfg.model.clone());
+        if self.context_detection_identity.as_ref() != Some(&identity) {
+            self.context_detection_identity = Some(identity.clone());
+            self.context_detection_attempted = false;
+        }
+        if self.context_detection_attempted {
             return;
         }
         self.context_detection_attempted = true;
         let cfg = cfg.clone();
+        let (provider, model) = identity;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let result = crate::context_window::detect_context_window(&cfg, key.as_deref());
@@ -1540,47 +1570,66 @@ impl Session {
                 let _ = tx.send(result);
             }
         });
-        self.context_detection = Some(rx);
+        self.context_detection = Some(PendingContextDetection {
+            provider,
+            model,
+            rx,
+        });
     }
 
     /// Non-blocking delivery of the lazy context-window detection result.
-    /// Success updates the session's effective window and lets the segment
-    /// tracker arm from the next round; failure records one stats note and
-    /// leaves the window inactive (no retry until the next Session).
+    /// The result is tagged with the provider+model it was fetched for and
+    /// applies only while the current config still names that pair. Success
+    /// updates the session's effective window and lets the segment tracker
+    /// arm from the next round; failure records one stats note and leaves
+    /// the window inactive (no retry until the config identity changes).
     fn absorb_context_detection(&mut self) {
-        let Some(rx) = self.context_detection.as_ref() else {
+        let Some(pending) = self.context_detection.as_ref() else {
             return;
         };
-        match rx.try_recv() {
-            Ok(Ok(window)) => {
-                self.context_detection = None;
+        let provider = pending.provider.clone();
+        let model = pending.model.clone();
+        let received = match pending.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                Some(Err("detection worker stopped".to_string()))
+            }
+        };
+        let Some(result) = received else {
+            return;
+        };
+        self.context_detection = None;
+        let matches = |cfg: &AiConfig| cfg.provider_name == provider && cfg.model == model;
+        let current_matches = self.config.as_ref().is_some_and(matches)
+            || self.turn_config.as_ref().is_some_and(matches);
+        match result {
+            Ok(window) => {
+                let mut matched = false;
                 if let Some(cfg) = self.config.as_mut() {
-                    if cfg.context_window.is_none() {
+                    if matches(cfg) && cfg.context_window.is_none() {
                         cfg.context_window = Some(window);
+                        matched = true;
                     }
                 }
                 if let Some(cfg) = self.turn_config.as_mut() {
-                    if cfg.context_window.is_none() {
+                    if matches(cfg) && cfg.context_window.is_none() {
                         cfg.context_window = Some(window);
+                        matched = true;
                     }
                 }
-                let effective = self.context_window().or(Some(window));
-                self.segments.observe_detected_window(effective);
+                if matched {
+                    self.segments.observe_detected_window(self.context_window());
+                }
             }
-            Ok(Err(reason)) => {
-                self.context_detection = None;
-                if !self.context_note_reported && self.pending_context_note.is_none() {
+            Err(reason) => {
+                if current_matches
+                    && !self.context_note_reported
+                    && self.pending_context_note.is_none()
+                {
                     self.pending_context_note = Some(format!(
                         "context window not detected: {reason}"
                     ));
-                }
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
-                self.context_detection = None;
-                if !self.context_note_reported && self.pending_context_note.is_none() {
-                    self.pending_context_note =
-                        Some("context window not detected: detection worker stopped".to_string());
                 }
             }
         }

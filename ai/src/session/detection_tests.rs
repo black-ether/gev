@@ -354,3 +354,159 @@ fn detection_never_blocks_the_first_answer() {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+
+#[test]
+fn detected_window_is_tagged_and_ignored_after_model_switch() {
+    let dir = crate::temp::TestDir::new("gev-detect-switch-tag");
+    let ai_path = dir.join("ai.toml");
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate_for_models = gate.clone();
+    let stub = Stub::start(
+        Arc::new(move |idx| {
+            if idx == 0 {
+                let (lock, cv) = &*gate_for_models;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+                (
+                    200,
+                    r#"{"data":[{"id":"m","context_length":1000}]}"#.to_string(),
+                )
+            } else {
+                (
+                    200,
+                    r#"{"data":[{"id":"n","context_length":2000}]}"#.to_string(),
+                )
+            }
+        }),
+        vec![sse_text("first", None), sse_text("second", None)],
+    );
+    let cfg = stubbed_config(&stub, &ai_path);
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    let outcomes = drive_turn(&mut session, "one");
+    assert!(outcomes.iter().any(|o| matches!(o, Outcome::TurnEnded)));
+    assert_eq!(session.last_answer(), Some("first"));
+
+    // Switch models while the old detection worker is still in flight.
+    let mut next = cfg.clone();
+    next.model = "n".into();
+    session.set_config(next);
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(&ai_path)
+        .unwrap_or_default()
+        .contains("context_window = 1000 # detected ")
+    {
+        assert!(Instant::now() < deadline, "old detection did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Let the worker's result reach the session and be absorbed; it must
+    // not land on the new model.
+    for _ in 0..20 {
+        let _ = session.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        session.config().and_then(|c| c.context_window),
+        None,
+        "stale result for m must not apply to n"
+    );
+
+    // The new model gets its own detection attempt.
+    let outcomes = drive_turn(&mut session, "two");
+    assert!(outcomes.iter().any(|o| matches!(o, Outcome::TurnEnded)));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let _ = session.poll();
+        if session.config().and_then(|c| c.context_window) == Some(2000) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "new model detection did not apply");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(stub.models_requests(), 2, "one attempt per config identity");
+    let text = std::fs::read_to_string(&ai_path).unwrap();
+    assert!(text.contains("context_window = 2000 # detected "), "{text}");
+}
+
+#[test]
+fn failed_detection_retries_after_config_identity_change() {
+    let dir = crate::temp::TestDir::new("gev-detect-switch-fail");
+    let ai_path = dir.join("ai.toml");
+    let stub = Stub::start(
+        Arc::new(|idx| {
+            if idx == 0 {
+                (500, r#"{"error":"no models"}"#.to_string())
+            } else {
+                (
+                    200,
+                    r#"{"data":[{"id":"n","context_length":3000}]}"#.to_string(),
+                )
+            }
+        }),
+        vec![sse_text("first", None), sse_text("second", None)],
+    );
+    let cfg = stubbed_config(&stub, &ai_path);
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    let outcomes = drive_turn(&mut session, "one");
+    assert!(outcomes.iter().any(|o| matches!(o, Outcome::TurnEnded)));
+    let first = session.last_turn_summary().cloned().expect("first summary");
+    assert!(
+        first
+            .context_note
+            .as_deref()
+            .is_some_and(|note| note.contains("context window not detected")),
+        "{:?}",
+        first.context_note
+    );
+
+    let mut next = cfg.clone();
+    next.model = "n".into();
+    session.set_config(next);
+    let outcomes = drive_turn(&mut session, "two");
+    assert!(outcomes.iter().any(|o| matches!(o, Outcome::TurnEnded)));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let _ = session.poll();
+        if session.config().and_then(|c| c.context_window) == Some(3000) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "new model detection did not apply");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(stub.models_requests(), 2, "new identity retries detection");
+    let text = std::fs::read_to_string(&ai_path).unwrap();
+    assert!(text.contains("context_window = 3000 # detected "), "{text}");
+}
+
+#[test]
+fn no_cache_target_skips_detection_entirely() {
+    let dir = crate::temp::TestDir::new("gev-detect-no-target");
+    let ai_path = dir.join("ai.toml");
+    let stub = Stub::start(
+        Arc::new(|_| {
+            (
+                200,
+                r#"{"data":[{"id":"m","context_length":4096}]}"#.to_string(),
+            )
+        }),
+        vec![sse_text("answer", None)],
+    );
+    let mut cfg = stubbed_config(&stub, &ai_path);
+    cfg.config_path = None;
+    let mut session = Session::new();
+    session.set_config(cfg);
+    let outcomes = drive_turn(&mut session, "hello");
+    assert!(outcomes.iter().any(|o| matches!(o, Outcome::TurnEnded)));
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(stub.models_requests(), 0, "no cache target, no /models fetch");
+    assert_eq!(session.config().and_then(|c| c.context_window), None);
+}

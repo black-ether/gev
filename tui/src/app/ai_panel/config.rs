@@ -56,6 +56,19 @@ pub(super) fn ai_setup_notice(cfg: &ai::AiConfig) -> String {
 }
 
 impl Model {
+    /// Set the real `ai.toml` cache target used by lazy context-window
+    /// detection. Only the interactive host entry attaches it; unit tests
+    /// and `--dump` runs leave it unset.
+    pub fn set_ai_cache_path(&mut self, path: Option<std::path::PathBuf>) {
+        self.ai_cache_path = path;
+    }
+
+    /// Copy the host cache target onto a resolved config, when attached.
+    pub(super) fn ai_stamp_cache_path(&self, cfg: &mut ai::AiConfig) {
+        if let Some(path) = self.ai_cache_path.clone() {
+            cfg.config_path = Some(path);
+        }
+    }
     /// (Re)load the provider set from both homes,
     /// thread the state's removal blocks into it,
     /// resolve the effective config through the
@@ -168,9 +181,7 @@ impl Model {
                 &self.ai.profile,
             ) {
                 Ok(mut cfg) => {
-                    if let Some(path) = ai::ai_path() {
-                        cfg.config_path = Some(path);
-                    }
+                    self.ai_stamp_cache_path(&mut cfg);
                     self.ai.system_extra = cfg.system_prompt_extra.clone();
                     self.ai.context_policy = cfg.context_policy;
                     self.ai.config_error = None;
@@ -259,9 +270,7 @@ impl Model {
         cfg.capabilities.shell = true;
         cfg.segment_retention = self.ai.segment_retention;
         cfg.log_dir = self.ai.log_dir_cfg.clone();
-        if let Some(path) = ai::ai_path() {
-            cfg.config_path = Some(path);
-        }
+        self.ai_stamp_cache_path(&mut cfg);
         self.ai.profile.apply_limits(&mut cfg);
         cfg.context_window = self
             .ai
@@ -680,7 +689,10 @@ impl Model {
                     Some(&pname),
                     pmodel.as_deref(),
                 ) {
-                    Ok(cfg) => self.ai.session.set_config(cfg),
+                    Ok(mut cfg) => {
+                        self.ai_stamp_cache_path(&mut cfg);
+                        self.ai.session.set_config(cfg);
+                    }
                     Err(reason) => {
                         self.ai_notice(format!(
                             "the session-only pick of {pname} for this ask is no longer \

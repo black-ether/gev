@@ -133,30 +133,6 @@ pub(super)     fn from_piped(text: &str) -> SnapshotDoc {
         }
     }
 
-    /// The whole document as a context target:
-    /// the CLI's only target (no cursor exists in
-    /// CLI form, so no section target is
-    /// fabricated).
-    fn whole_target(&self) -> gev_ai::context::Target {
-        let source = self.lines.join("\n");
-        let end = self.lines.len().max(1);
-        gev_ai::context::Target {
-            title: self.name.clone(),
-            breadcrumb: self.name.clone(),
-            start_line: 1,
-            end_line: end,
-            source: source.clone(),
-            gap: false,
-            selection: false,
-            blocks: vec![gev_ai::context::TargetBlock {
-                start_line: 1,
-                end_line: end,
-                source,
-            }],
-            container: None,
-        }
-    }
-
     /// The plain document view: the header row, then
     /// every line in source order numbered
     /// `    {n}  {text}`.
@@ -170,53 +146,22 @@ pub(super)     fn view_text(&self) -> String {
         out
     }
 
-    /// The first user message of a document turn,
-    /// assembled by gev-ai's shared builders under
-    /// the configured context policy — the same
-    /// assembly the editor's document turns use
-    /// (contract C9): View sends the folded view
-    /// alone; Folded adds the document as a
-    /// reference only, in the editor's file-target
-    /// wording, with nothing attached; Full sends
-    /// an empty outline plus the target's source,
-    /// the CLI's target being the document itself,
-    /// since CLI documents carry no structural
-    /// outline. The document reaches the model only
-    /// inside this framing (contract C10).
+    /// The first user message of a CLI document turn. The CLI has no
+    /// cursor or structural folds, so `context_policy` (an editor-only
+    /// setting) is ignored: every policy sends one whole-file plain view
+    /// containing every numbered line and the question. The document
+    /// reaches the model only inside this framing (contract C10).
 pub(super)     fn context_message(
         &self,
-        policy: gev_ai::client::ContextPolicy,
+        _policy: gev_ai::client::ContextPolicy,
         question: &str,
     ) -> String {
-        use gev_ai::client::ContextPolicy;
-        match policy {
-            ContextPolicy::View => gev_ai::context::view_context_message(
-                &self.name,
-                &self.lang,
-                &self.view_text(),
-                question,
-            ),
-            ContextPolicy::Folded => gev_ai::context::folded_context_message(
-                &self.name,
-                &self.lang,
-                &self.view_text(),
-                &format!(
-                    "{} (the whole file, {} lines) — reference only: \
-                     no source is attached",
-                    self.header,
-                    self.lines.len()
-                ),
-                &[],
-                question,
-            ),
-            ContextPolicy::Full => gev_ai::context::context_message(
-                &self.name,
-                &self.lang,
-                "",
-                &self.whole_target(),
-                question,
-            ),
-        }
+        gev_ai::context::view_context_message(
+            &self.name,
+            &self.lang,
+            &self.view_text(),
+            question,
+        )
     }
 }
 

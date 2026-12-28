@@ -163,14 +163,18 @@ fn config_list(
         }
     };
     if profile == DEFAULT_PROFILE {
-        if states.iter().any(|state| {
-            state.def.key == "system_prompt_extra"
-                && state.source == Source::Profile
-                && matches!(&state.value, settings::SettingValue::Text(text) if !text.is_empty())
-        }) {
-            prompt.note(
-                "gev: system_prompt_extra only takes effect in a named profile;                  the default profile ignores it.",
-            );
+        for state in &states {
+            if state.source != Source::Profile {
+                continue;
+            }
+            if state.def.key == "system_prompt_extra"
+                && !matches!(&state.value, settings::SettingValue::Text(text) if !text.is_empty())
+            {
+                continue;
+            }
+            if let Some(warning) = settings::default_profile_warning_for_key(state.def.key) {
+                prompt.note(&format!("gev: {warning}"));
+            }
         }
     }
     if json {
@@ -288,11 +292,10 @@ fn config_set(
                 format!("(profile {profile})")
             };
             println!("{} = {} {}", key, state.display, marker);
-            if profile == DEFAULT_PROFILE && key == "system_prompt_extra" {
-                prompt.note(
-                    "gev: system_prompt_extra only takes effect in a named profile; \
-                     the default profile ignores it.",
-                );
+            if profile == DEFAULT_PROFILE {
+                if let Some(warning) = settings::default_profile_warning_for_key(key) {
+                    prompt.note(&format!("gev: {warning}"));
+                }
             }
             0
         }

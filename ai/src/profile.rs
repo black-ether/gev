@@ -3075,6 +3075,7 @@ pub fn resolve_profile_config(
     cfg.capabilities = profile.capabilities;
     cfg.context_window = merged.context_window_for(&cfg.provider_name, &cfg.model);
     cfg.segment_retention = merged.segment_retention;
+    cfg.sfx = merged.sfx;
     cfg.log_dir = merged.log_dir.clone();
     apply_profile_limits(&mut cfg, profile);
     Ok(cfg)
@@ -3149,6 +3150,7 @@ pub fn apply_profile_overrides(
     cfg.capabilities = profile.capabilities;
     cfg.context_window = merged.context_window_for(&cfg.provider_name, &cfg.model);
     cfg.segment_retention = merged.segment_retention;
+    cfg.sfx = merged.sfx;
     cfg.log_dir = merged.log_dir.clone();
     apply_profile_limits(&mut cfg, profile);
     Ok(cfg)
@@ -4401,6 +4403,30 @@ mod nt1_step4_profile_tests {
             apply_profile_overrides(&providers, &slice, &profile, &cfg, Some("Alpha"), Some("a-9"))
                 .unwrap();
         assert_eq!(unknown.context_window, None);
+    }
+
+    #[test]
+    fn named_profile_resolution_carries_global_sfx() {
+        let providers = AiProviders::from_toml_str(concat!(
+            "sfx = \"on\"\n",
+            "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://a/v1\"\nmodel = \"a-1\"\nauth = \"none\"\n\n",
+            "[[providers]]\nname = \"Beta\"\nbase_url = \"http://b/v1\"\nmodel = \"b-1\"\nauth = \"none\"\n",
+        ));
+        let slice = AiSlice::default();
+        let builtin = resolve_profile_config(&providers, &slice, &Profile::builtin_default())
+            .unwrap();
+        assert!(builtin.sfx, "default profile carries global sfx");
+        let profile = Profile {
+            name: "work".to_string(),
+            provider: Some("Alpha".to_string()),
+            ..Profile::default()
+        };
+        let cfg = resolve_profile_config(&providers, &slice, &profile).unwrap();
+        assert!(cfg.sfx, "named profile resolution copies global sfx");
+        let switched =
+            apply_profile_overrides(&providers, &slice, &profile, &cfg, Some("Beta"), None)
+                .unwrap();
+        assert!(switched.sfx, "named profile provider override copies global sfx");
     }
 
     #[test]
