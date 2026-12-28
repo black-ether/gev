@@ -24,6 +24,14 @@ impl Model {
         if self.ai.session.logger().is_some() {
             return;
         }
+        if self
+            .ai
+            .session
+            .config()
+            .is_some_and(|cfg| !cfg.recording)
+        {
+            return;
+        }
         let Some(dir) = ailog::resolve_explicit_log_dir(self.ai.log_dir_cfg.as_deref()) else {
             return;
         };

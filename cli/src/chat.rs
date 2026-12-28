@@ -337,12 +337,16 @@ pub(crate) fn run_ask_longer(
     state_path: Option<&Path>,
     raw: bool,
     quiet: bool,
+    log: bool,
+    no_log: bool,
 ) -> i32 {
     let interrupt = LoopInterrupt::install();
     let latch = interrupt.latch();
-    run_ask_longer_with_reader(turn, prepared, ai_path, state_path, raw, quiet, latch, || {
-        read_terminal_line("> ", latch)
-    })
+    run_ask_longer_with_reader(
+        turn, prepared, ai_path, state_path, raw, quiet, log, no_log, latch, || {
+            read_terminal_line("> ", latch)
+        },
+    )
 }
 
 pub(crate) fn run_ask_longer_with_reader(
@@ -352,6 +356,8 @@ pub(crate) fn run_ask_longer_with_reader(
     state_path: Option<&Path>,
     raw: bool,
     quiet: bool,
+    log: bool,
+    no_log: bool,
     latch: &AtomicBool,
     mut read: impl FnMut() -> LineRead,
 ) -> i32 {
@@ -360,7 +366,8 @@ pub(crate) fn run_ask_longer_with_reader(
     let setting = Setting::resolve(
         &cfg,
         HostPromptKind::Cli,
-        true,
+        log,
+        no_log,
         prepared.log_dir.as_deref(),
         &crate::prepare::env_get,
     );

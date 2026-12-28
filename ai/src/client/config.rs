@@ -436,6 +436,14 @@ pub const DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS: u64 =
 /// most recent reasoning lines, 11 = uncapped.
 pub const DEFAULT_REASONING_LINES: u64 = 0;
 pub const MAX_REASONING_LINES: u64 = 11;
+/// Default and accepted range for the profile shell-execution timeout.
+pub const DEFAULT_SHELL_TIMEOUT_SECONDS: u64 = 300;
+pub const MIN_SHELL_TIMEOUT_SECONDS: u64 = 1;
+pub const MAX_SHELL_TIMEOUT_SECONDS: u64 = 86_400;
+/// Profile display and recording defaults.
+pub const DEFAULT_RECORDING: bool = true;
+pub const DEFAULT_MARKDOWN: bool = true;
+pub const DEFAULT_QUIET: bool = false;
 
 /// Retention policy for segment files, parsed from the global
 /// `segment_retention` setting in `ai.toml`.
@@ -572,6 +580,21 @@ pub struct AiConfig {
     /// declared metadata only in this stage — the provider's
     /// `/models` listing is never consulted at ask time.
     pub context_window: Option<u64>,
+    /// Profile model sampling temperature (0.0..=2.0); `None` means the
+    /// request omits the field entirely (byte-identical to before).
+    pub temperature: Option<f64>,
+    /// Profile shell-execution timeout in seconds (1..=86400, default 300).
+    pub shell_timeout_seconds: u64,
+    /// Profile recording switch (`recording = "on"|"off"`, default on).
+    pub recording: bool,
+    /// Profile markdown rendering default (`markdown = "on"|"off"`, default on).
+    pub markdown: bool,
+    /// Profile quiet output default (`quiet = "on"|"off"`, default off).
+    pub quiet: bool,
+    /// The ai.toml location this configuration was resolved from, when a
+    /// host supplied it. Lazy context-window detection uses it to cache a
+    /// detected window under the same locked transaction as `config set`.
+    pub config_path: Option<std::path::PathBuf>,
     /// Maximum inline SHELL tool-result bytes (resolved profile
     /// limit, clamped to the independent hard safety bound at use).
     pub max_inline_output_bytes: usize,
@@ -659,6 +682,12 @@ impl Default for AiConfig {
             system_prompt_extra: String::new(),
             context_policy: ContextPolicy::default(),
             context_window: None,
+            temperature: None,
+            shell_timeout_seconds: DEFAULT_SHELL_TIMEOUT_SECONDS,
+            recording: DEFAULT_RECORDING,
+            markdown: DEFAULT_MARKDOWN,
+            quiet: DEFAULT_QUIET,
+            config_path: None,
             max_inline_output_bytes: DEFAULT_MAX_INLINE_OUTPUT_BYTES,
             max_inline_output_lines: DEFAULT_MAX_INLINE_OUTPUT_LINES,
             max_parallel_shell_calls: DEFAULT_MAX_PARALLEL_SHELL_CALLS,
@@ -736,6 +765,9 @@ pub struct ModelMetadata {
     pub provider: String,
     pub model: String,
     pub context_window: u64,
+    /// True when this entry was cached by lazy detection (the
+    /// `[[models]]` entry carries a `# detected <date>` comment).
+    pub detected: bool,
 }
 
 /// Format an entry label for validation errors: the index plus any
@@ -822,9 +854,79 @@ fn parse_model_metadata(value: Option<&toml::Value>) -> Result<Vec<ModelMetadata
             provider,
             model,
             context_window,
+            detected: false,
         });
     }
     Ok(out)
+}
+
+/// Mark entries whose `[[models]]` block carries a `# detected`
+/// comment outside a string, so the settings surface can distinguish a
+/// detected cache row from a hand-declared one. Line-oriented and
+/// comment-aware for the simple block shape the writer emits.
+fn mark_detected_model_entries(text: &str, models: &mut [ModelMetadata]) {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("[[models]]") {
+            if let Some(block) = current.take() {
+                blocks.push(block);
+            }
+            current = Some(format!("{line}\n"));
+        } else if trimmed.starts_with('[') && current.is_some() {
+            blocks.push(current.take().unwrap());
+        } else if let Some(block) = current.as_mut() {
+            block.push_str(line);
+            block.push('\n');
+        }
+    }
+    if let Some(block) = current.take() {
+        blocks.push(block);
+    }
+    for (index, block) in blocks.iter().enumerate() {
+        let Some(model) = models.get_mut(index) else { break };
+        let mut has_detected = false;
+        for line in block.lines() {
+            if let Some(comment) = comment_tail(line) {
+                if comment.trim_start().starts_with("# detected") {
+                    has_detected = true;
+                    break;
+                }
+            }
+        }
+        if has_detected {
+            model.detected = true;
+        }
+    }
+}
+
+/// The comment suffix of one TOML line, ignoring `#` inside strings.
+fn comment_tail(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut quote = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if q == b'"' && b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'#' => return Some(&line[i..]),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
 }
 
 /// One provider entry the parser rejected for an
@@ -1059,6 +1161,7 @@ impl AiProviders {
         let mut out = Self::from_file(file);
         out.sfx = sfx;
         out.models = models;
+        mark_detected_model_entries(text, &mut out.models);
         out.model_errors.clear();
         out.segment_retention = retention;
         Ok(out)
@@ -1276,10 +1379,22 @@ impl AiProviders {
     /// The declared context window for this exact provider + model
     /// pair, if an entry matches. Unmatched pairs have no known window.
     pub fn context_window_for(&self, provider: &str, model: &str) -> Option<u64> {
+        self.model_metadata_for(provider, model)
+            .map(|entry| entry.context_window)
+    }
+
+    /// The complete `[[models]]` metadata entry for an exact pair.
+    pub fn model_metadata_for(&self, provider: &str, model: &str) -> Option<&ModelMetadata> {
         self.models
             .iter()
             .find(|entry| entry.provider == provider && entry.model == model)
-            .map(|entry| entry.context_window)
+    }
+
+    /// Whether the matching metadata entry was lazily detected rather
+    /// than hand-declared.
+    pub fn context_window_detected(&self, provider: &str, model: &str) -> bool {
+        self.model_metadata_for(provider, model)
+            .is_some_and(|entry| entry.detected)
     }
 
     /// Merge host-side fallback providers into this
@@ -1549,6 +1664,12 @@ pub fn config_for(
         system_prompt_extra: system_prompt_extra.to_string(),
         context_policy,
         context_window: None,
+        temperature: None,
+        shell_timeout_seconds: DEFAULT_SHELL_TIMEOUT_SECONDS,
+        recording: DEFAULT_RECORDING,
+        markdown: DEFAULT_MARKDOWN,
+        quiet: DEFAULT_QUIET,
+        config_path: None,
         max_inline_output_bytes: DEFAULT_MAX_INLINE_OUTPUT_BYTES,
         max_inline_output_lines: DEFAULT_MAX_INLINE_OUTPUT_LINES,
         max_parallel_shell_calls: DEFAULT_MAX_PARALLEL_SHELL_CALLS,

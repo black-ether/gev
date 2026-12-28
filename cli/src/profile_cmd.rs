@@ -209,10 +209,19 @@ fn show_profile(
     }
     let show_rows = !loaded.is_default() || default_file;
     if show_rows {
+        let mut group: Option<gev_ai::settings::Group> = None;
         for state in states
             .iter()
             .filter(|state| state.def.scope == Scope::Profile)
         {
+            if group != Some(state.def.group) {
+                group = Some(state.def.group);
+                if let Some(note) =
+                    gev_ai::settings::group_status_note(&states, state.def.group)
+                {
+                    println!("  [{note}]");
+                }
+            }
             println!(
                 "  {}: {}",
                 state.def.key,
@@ -394,6 +403,11 @@ fn capture_effective(
         collapse_target_percent: Some(cfg.collapse_target_percent),
         collapse_protect_recent_segments: Some(cfg.collapse_protect_recent_segments),
         reasoning_lines: Some(cfg.reasoning_lines),
+        shell_timeout_seconds: Some(cfg.shell_timeout_seconds),
+        recording: Some(cfg.recording),
+        temperature: cfg.temperature,
+        markdown: Some(cfg.markdown),
+        quiet: Some(cfg.quiet),
         textual_tool_calls: Some(cfg.textual_tool_calls_execute),
         context_management: Some(cfg.context_management),
         intelligent_tool_result_trim: Some(cfg.intelligent_tool_result_trim),
@@ -484,6 +498,11 @@ fn capture_from_profile(
         collapse_target_percent: Some(cfg.collapse_target_percent),
         collapse_protect_recent_segments: Some(cfg.collapse_protect_recent_segments),
         reasoning_lines: Some(cfg.reasoning_lines),
+        shell_timeout_seconds: Some(cfg.shell_timeout_seconds),
+        recording: Some(cfg.recording),
+        temperature: cfg.temperature,
+        markdown: Some(cfg.markdown),
+        quiet: Some(cfg.quiet),
         textual_tool_calls: Some(cfg.textual_tool_calls_execute),
         context_management: Some(cfg.context_management),
         intelligent_tool_result_trim: Some(cfg.intelligent_tool_result_trim),

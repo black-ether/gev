@@ -805,6 +805,7 @@ mod tests {
             trim_segments: 1,
             trim_bytes: 42,
             duration_ms: 987,
+            context_note: None,
         });
 
         // Artifact file outside the session directory.
@@ -1265,6 +1266,7 @@ mod tests {
             trim_segments: 1,
             trim_bytes: 9,
             duration_ms: 55,
+            context_note: None,
         });
 
         // Segment 1: closed at round 2 with a checkpoint, collapsed, and a
@@ -1765,6 +1767,7 @@ mod tests {
             trim_segments: 0,
             trim_bytes: 0,
             duration_ms: 123,
+            context_note: None,
         };
         session.history = vec![
             Message::User("done".into()),

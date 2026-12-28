@@ -363,8 +363,11 @@ fn text_args(args: &[OsString]) -> Vec<String> {
 
 struct AskArgs {
     log: bool,
+    no_log: bool,
     raw: bool,
+    markdown: bool,
     quiet: bool,
+    no_quiet: bool,
     longer: bool,
     sfx: Option<bool>,
     shell: Option<bool>,
@@ -454,9 +457,12 @@ impl AskParseError {
 fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
     let mut parsed = AskArgs {
         log: false,
+        no_log: false,
         longer: false,
         raw: false,
+        markdown: false,
         quiet: false,
+        no_quiet: false,
         sfx: None,
         shell: None,
         backend: None,
@@ -492,6 +498,12 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
             }
             "--log" => {
                 parsed.log = true;
+                parsed.no_log = false;
+                i += 1;
+            }
+            "--no-log" => {
+                parsed.no_log = true;
+                parsed.log = false;
                 i += 1;
             }
             "--longer" => {
@@ -500,10 +512,22 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
             }
             "--raw" => {
                 parsed.raw = true;
+                parsed.markdown = false;
+                i += 1;
+            }
+            "--markdown" => {
+                parsed.markdown = true;
+                parsed.raw = false;
                 i += 1;
             }
             "--quiet" => {
                 parsed.quiet = true;
+                parsed.no_quiet = false;
+                i += 1;
+            }
+            "--no-quiet" => {
+                parsed.no_quiet = true;
+                parsed.quiet = false;
                 i += 1;
             }
             "--sfx" => {
@@ -740,9 +764,12 @@ fn ai_route(
             shell: parsed.shell,
         },
         log: parsed.log,
+        no_log: parsed.no_log,
         longer: parsed.longer,
         raw: parsed.raw,
+        markdown: parsed.markdown,
         quiet: parsed.quiet,
+        no_quiet: parsed.no_quiet,
         sfx: parsed.sfx,
         backend,
         session: parsed.session,

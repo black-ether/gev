@@ -476,3 +476,98 @@ fn config_bare_is_usage_and_the_dropped_verbs_do_not_exist() {
         );
     }
 }
+
+#[test]
+fn config_context_window_sources_inactive_note_and_default_prompt_warning() {
+    let home = TempHome::new("config-followup");
+    let cfg = home.ai().parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(cfg.join("profiles")).unwrap();
+    std::fs::write(
+        home.ai(),
+        "# keep comment\n[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"a-1\"\nauth = \"none\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cfg.join("profiles").join("work.toml"),
+        "provider = \"Alpha\"\nmodel = \"a-1\"\n",
+    )
+    .unwrap();
+
+    // Inactive note once at group level; Context rows stay clean.
+    let output = home.run(&["config", "list", "work"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let out = stdout(&output);
+    assert_eq!(
+        out.matches("[inactive: no declared context_window").count(),
+        1,
+        "context status is printed once at group level:\n{out}"
+    );
+    assert!(out.contains("Context window: (not declared)"), "{out}");
+    assert!(out.contains("[inactive: no declared context_window"), "{out}");
+    assert!(!out.lines().any(|line| {
+        line.contains("Context management:")
+            && line.contains("[inactive")
+    }), "Context rows stay clean:\n{out}");
+
+    // Context window set writes/updates [[models]] and shows declared;
+    // unset removes it and returns to not declared.
+    let output = home.run(&["config", "set", "work", "context_window", "128000"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output).trim(), "context_window = 128000 (profile work)");
+    let ai_text = std::fs::read_to_string(home.ai()).unwrap();
+    assert!(ai_text.contains("# keep comment"), "{ai_text}");
+    assert!(ai_text.contains("[[models]]"), "{ai_text}");
+    assert!(ai_text.contains("context_window = 128000"), "{ai_text}");
+    let output = home.run(&["config", "list", "work", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let row = |key: &str| {
+        rows.iter()
+            .find(|row| row.get("key").and_then(|v| v.as_str()) == Some(key))
+            .unwrap_or_else(|| panic!("missing key {key}: {rows:?}"))
+    };
+    assert_eq!(row("context_window")["value"], "128000");
+    assert_eq!(row("context_window")["source"], "declared");
+    assert_eq!(row("checkpoint_activation_percent")["status"], "active");
+    let output = home.run(&["config", "unset", "work", "context_window"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let ai_text = std::fs::read_to_string(home.ai()).unwrap();
+    assert!(!ai_text.contains("[[models]]"), "{ai_text}");
+    assert!(ai_text.contains("# keep comment"), "{ai_text}");
+
+    // A cached detected entry lists as detected.
+    let cached = format!(
+        "{ai_text}\n[[models]]\nprovider = \"Alpha\"\nmodel = \"a-1\"\ncontext_window = 64000 # detected 2026-12-28\n"
+    );
+    std::fs::write(home.ai(), cached).unwrap();
+    let output = home.run(&["config", "list", "work", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let context = rows
+        .iter()
+        .find(|row| row.get("key").and_then(|v| v.as_str()) == Some("context_window"))
+        .unwrap();
+    assert_eq!(context["value"], "64000");
+    assert_eq!(context["source"], "detected");
+
+    // Default profile system_prompt_extra warning on list and set.
+    std::fs::write(
+        cfg.join("profiles").join("default.toml"),
+        "# materialised\nsystem_prompt_extra = \"hello\"\n",
+    )
+    .unwrap();
+    let output = home.run(&["config", "list", "default"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("only takes effect in a named profile"),
+        "list warns under default: {}",
+        stderr(&output)
+    );
+    let output = home.run(&["config", "set", "default", "system_prompt_extra", "bye"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("only takes effect in a named profile"),
+        "set warns under default: {}",
+        stderr(&output)
+    );
+}

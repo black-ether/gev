@@ -184,6 +184,7 @@ pub(super) fn clean_command_output(answer: &str) -> String {
 /// parse), and the ask flags it composes with.
 pub(super) struct CommandArgs {
     pub(super) log: bool,
+    pub(super) no_log: bool,
     pub(super) shell: Option<ShellDialect>,
     pub(super) selection: Selection,
     pub(super) instruction: String,
@@ -196,6 +197,7 @@ pub(super) struct CommandArgs {
 /// the usage error it failed with.
 pub(super) fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, AskParseError>> {
     let mut log = false;
+    let mut no_log = false;
     let mut longer = false;
     let mut has_file = false;
     let mut shell: Option<String> = None;
@@ -230,6 +232,12 @@ pub(super) fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, 
             }
             "--log" => {
                 log = true;
+                no_log = false;
+                i += 1;
+            }
+            "--no-log" => {
+                no_log = true;
+                log = false;
                 i += 1;
             }
             "--longer" => {
@@ -272,6 +280,12 @@ pub(super) fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, 
         match arg {
             "--log" => {
                 log = true;
+                no_log = false;
+                j += 1;
+            }
+            "--no-log" => {
+                no_log = true;
+                log = false;
                 j += 1;
             }
             "--longer" => {
@@ -319,6 +333,7 @@ pub(super) fn parse_command_args(args: &[String]) -> Option<Result<CommandArgs, 
     selection.shell = Some(false);
     Some(Ok(CommandArgs {
         log,
+        no_log,
         shell,
         selection,
         instruction,
@@ -358,6 +373,7 @@ pub(super) fn command_route(parsed: CommandArgs, piped: Option<&str>) -> i32 {
         instruction: parsed.instruction,
         selection: parsed.selection,
         log: parsed.log,
+        no_log: parsed.no_log,
         dialect,
         basis,
     })
@@ -371,6 +387,7 @@ pub(super) struct CommandSpec {
     pub(super) instruction: String,
     pub(super) selection: Selection,
     pub(super) log: bool,
+    pub(super) no_log: bool,
     pub(super) dialect: ShellDialect,
     pub(super) basis: ShellBasis,
 }
@@ -412,6 +429,7 @@ fn command_with_prompt(spec: &CommandSpec, prompt: &mut dyn Prompt) -> i32 {
         store,
         log_dir_cfg.as_deref(),
         spec.log,
+        spec.no_log,
         spec.dialect,
         spec.basis,
     ) {
@@ -465,6 +483,7 @@ pub(super) fn dispatch_command_after_prepare(
     store: Option<Store>,
     log_dir_cfg: Option<&str>,
     log: bool,
+    no_log: bool,
     dialect: ShellDialect,
     basis: ShellBasis,
 ) -> Result<String, i32> {
@@ -484,6 +503,7 @@ pub(super) fn dispatch_command_after_prepare(
         store,
         log_dir_cfg,
         log,
+        no_log,
         &announce,
         &command_system_prompt(dialect, basis),
         gev_ai::context::HostPromptKind::CliCommand,

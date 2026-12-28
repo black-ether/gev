@@ -7,7 +7,7 @@ use std::path::Path;
 
 use gev_ai::aistate::AiSlice;
 use gev_ai::profile::{self, Frontend, DEFAULT_PROFILE};
-use gev_ai::settings::{self, Scope, SettingState, SettingStatus, SettingsStore, Source};
+use gev_ai::settings::{self, Scope, SettingState, SettingsStore, Source};
 
 use crate::{checked_slice, env_get, Prompt, TerminalPrompt};
 
@@ -151,6 +151,17 @@ fn config_list(
             return 1;
         }
     };
+    if profile == DEFAULT_PROFILE {
+        if states.iter().any(|state| {
+            state.def.key == "system_prompt_extra"
+                && state.source == Source::Profile
+                && matches!(&state.value, settings::SettingValue::Text(text) if !text.is_empty())
+        }) {
+            prompt.note(
+                "gev: system_prompt_extra only takes effect in a named profile;                  the default profile ignores it.",
+            );
+        }
+    }
     if json {
         let rows: Vec<serde_json::Value> = states
             .iter()
@@ -192,33 +203,26 @@ fn config_list(
         );
         return 0;
     }
-    let mut group: Option<&'static str> = None;
+    let mut group: Option<settings::Group> = None;
     for state in &states {
-        let current = state.def.group.as_str();
+        let current = state.def.group;
         if group != Some(current) {
-            println!("{current}");
+            println!("{}", current.as_str());
+            if let Some(note) = settings::group_status_note(&states, current) {
+                println!("  [{note}]");
+            }
             group = Some(current);
         }
-        let mut line = format!(
-            "  {}: {} ({})",
-            state.def.label,
-            state.display,
-            state.source.as_str()
-        );
-        match &state.status {
-            SettingStatus::Active => {
-                if state.def.uses_context_window() {
-                    line.push_str(" [active]");
-                }
-            }
-            SettingStatus::Inactive(reason) => {
-                line.push_str(&format!(" [inactive: {reason}]"));
-            }
-            SettingStatus::Unknown(reason) => {
-                line.push_str(&format!(" [unknown: {reason}]"));
-            }
+        if state.def.key == "context_window" && state.source == Source::NotDeclared {
+            println!("  {}: (not declared)", state.def.label);
+        } else {
+            println!(
+                "  {}: {} ({})",
+                state.def.label,
+                state.display,
+                state.source.as_str()
+            );
         }
-        println!("{line}");
     }
     0
 }
@@ -273,6 +277,12 @@ fn config_set(
                 format!("(profile {profile})")
             };
             println!("{} = {} {}", key, state.display, marker);
+            if profile == DEFAULT_PROFILE && key == "system_prompt_extra" {
+                prompt.note(
+                    "gev: system_prompt_extra only takes effect in a named profile; \
+                     the default profile ignores it.",
+                );
+            }
             0
         }
         Err(error) => {
@@ -332,7 +342,7 @@ fn config_unset(
 /// Present one state's value with its profile-show default suffix, keeping
 /// `gev profile show`'s wording while rendering from the shared state.
 pub(crate) fn profile_show_value(state: &SettingState) -> String {
-    let mut text = match state.def.key {
+    match state.def.key {
         "provider" if state.source != Source::Profile => "(first defined provider)".to_string(),
         "model" if state.source != Source::Profile => {
             "(the provider's own default)".to_string()
@@ -348,11 +358,7 @@ pub(crate) fn profile_show_value(state: &SettingState) -> String {
             }
         }
         _ => state.display.clone(),
-    };
-    if !state.status.is_active() {
-        text.push_str(&format!(" [{}]", state.status));
     }
-    text
 }
 
 #[cfg(test)]

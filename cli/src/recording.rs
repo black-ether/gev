@@ -36,14 +36,26 @@ pub(crate) fn sessions_root_with(
 }
 
 impl Setting {
+    /// Resolve whether this ask records. The profile's `recording`
+    /// setting decides by default; `--log` forces recording on and
+    /// `--no-log` forces it off for this invocation. Recording is
+    /// independent of the shell route.
     pub(crate) fn resolve(
         cfg: &AiConfig,
-        kind: HostPromptKind,
+        _kind: HostPromptKind,
         explicit: bool,
+        no_log: bool,
         configured: Option<&str>,
         get: &dyn Fn(&str) -> Option<OsString>,
     ) -> Self {
-        if !explicit && !(kind == HostPromptKind::Cli && cfg.capabilities.shell) {
+        let requested = if explicit {
+            true
+        } else if no_log {
+            false
+        } else {
+            cfg.recording
+        };
+        if !requested {
             return Self::Off;
         }
         match sessions_root_with(configured, get) {
@@ -262,138 +274,110 @@ mod tests {
     use super::*;
 
     #[test]
-    fn policy_uses_effective_shell_and_explicit_intent() {
+    fn policy_uses_recording_setting_and_explicit_intent() {
         let home = PathBuf::from("fixture-home");
         let default = home.join(".gev").join("sessions");
         let toml = PathBuf::from("toml");
         let env = PathBuf::from("environment");
         for kind in [HostPromptKind::Cli, HostPromptKind::CliCommand] {
             for shell in [false, true] {
-                {
+                for recording in [false, true] {
                     let mut cfg = AiConfig::default();
                     cfg.capabilities.shell = shell;
+                    cfg.recording = recording;
                     for explicit in [false, true] {
-                        for configured in [None, Some(" "), Some(" toml ")] {
-                            for override_dir in [None, Some(" "), Some(" environment ")] {
-                                let get = |name: &str| match name {
-                                    "HOME" | "USERPROFILE" => Some(home.as_os_str().into()),
-                                    "GEV_AI_LOG_DIR" => override_dir.map(Into::into),
-                                    "GEV_CONFIG_DIR" => {
-                                        panic!("recording uses the home, not config root")
-                                    }
-                                    _ => None,
-                                };
-                                let expected =
-                                    if !explicit && !(shell && kind == HostPromptKind::Cli) {
+                        for no_log in [false, true] {
+                            for configured in [None, Some(" "), Some(" toml ")] {
+                                for override_dir in [None, Some(" "), Some(" environment ")] {
+                                    let get = |name: &str| match name {
+                                        "HOME" | "USERPROFILE" => Some(home.as_os_str().into()),
+                                        "GEV_AI_LOG_DIR" => override_dir.map(Into::into),
+                                        "GEV_CONFIG_DIR" => {
+                                            panic!("recording uses the home, not config root")
+                                        }
+                                        _ => None,
+                                    };
+                                    let requested = explicit || (!no_log && recording);
+                                    let explicit_flag = explicit;
+                                    let expected = if !requested {
                                         Setting::Off
                                     } else if override_dir == Some(" environment ") {
                                         Setting::Directory {
                                             path: env.clone(),
-                                            explicit,
+                                            explicit: explicit_flag,
                                         }
                                     } else {
                                         match configured {
                                             None | Some(" ") => Setting::Directory {
                                                 path: default.clone(),
-                                                explicit,
+                                                explicit: explicit_flag,
                                             },
                                             Some(_) => Setting::Directory {
                                                 path: toml.clone(),
-                                                explicit,
+                                                explicit: explicit_flag,
                                             },
                                         }
                                     };
-                                assert_eq!(
-                                    Setting::resolve(&cfg, kind, explicit, configured, &get),
-                                    expected
-                                );
+                                    assert_eq!(
+                                        Setting::resolve(
+                                            &cfg,
+                                            kind,
+                                            explicit,
+                                            no_log,
+                                            configured,
+                                            &get,
+                                        ),
+                                        expected
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        assert_eq!(
-            Setting::resolve(
-                &AiConfig::default(),
-                HostPromptKind::Cli,
-                false,
-                None,
-                &|_| panic!("off must not look up a destination")
-            ),
-            Setting::Off,
-        );
-        assert_eq!(
-            Setting::resolve(
-                &AiConfig::default(),
-                HostPromptKind::Cli,
-                true,
-                None,
-                &|_| None
-            ),
-            Setting::MissingDirectory { explicit: true },
-        );
     }
 
     #[test]
-    fn shell_enabled_cli_ask_ignores_empty_config_and_env_and_falls_through() {
+    fn recording_defaults_on_and_no_log_or_profile_off_suppresses_it() {
         let home = PathBuf::from("fixture-home");
         let sessions = home.join(".gev").join("sessions");
-        let mut cfg = AiConfig::default();
-        cfg.capabilities.shell = true;
         let get = |name: &str| match name {
             "HOME" | "USERPROFILE" => Some(home.as_os_str().into()),
-            "GEV_AI_LOG_DIR" => Some(OsString::from("  ")),
+            "GEV_AI_LOG_DIR" => None,
             _ => None,
         };
+        let cfg = AiConfig::default();
+        assert!(cfg.recording);
         assert_eq!(
-            Setting::resolve(&cfg, HostPromptKind::Cli, false, Some(""), &get),
+            Setting::resolve(&cfg, HostPromptKind::Cli, false, false, Some(""), &get),
             Setting::Directory {
                 path: sessions.clone(),
                 explicit: false,
             },
         );
+        let mut off = cfg.clone();
+        off.recording = false;
         assert_eq!(
-            Setting::resolve(&cfg, HostPromptKind::Cli, false, Some("  "), &get),
-            Setting::Directory {
-                path: sessions.clone(),
-                explicit: false,
-            },
+            Setting::resolve(&off, HostPromptKind::Cli, false, false, Some(""), &get),
+            Setting::Off,
         );
-        // An explicit --log request falls through the same way.
         assert_eq!(
-            Setting::resolve(&cfg, HostPromptKind::Cli, true, Some(""), &get),
+            Setting::resolve(&off, HostPromptKind::Cli, true, false, Some(""), &get),
             Setting::Directory {
                 path: sessions.clone(),
                 explicit: true,
             },
         );
-        // Non-empty config and environment destinations still win.
-        let config = PathBuf::from("toml");
         assert_eq!(
-            Setting::resolve(&cfg, HostPromptKind::Cli, false, Some(" toml "), &get),
-            Setting::Directory {
-                path: config,
-                explicit: false,
-            },
-        );
-        let env = PathBuf::from("environment");
-        let env_get = |name: &str| match name {
-            "HOME" | "USERPROFILE" => Some(home.as_os_str().into()),
-            "GEV_AI_LOG_DIR" => Some(OsString::from(" environment ")),
-            _ => None,
-        };
-        assert_eq!(
-            Setting::resolve(&cfg, HostPromptKind::Cli, false, Some(" toml "), &env_get),
-            Setting::Directory {
-                path: env,
-                explicit: false,
-            },
+            Setting::resolve(&cfg, HostPromptKind::Cli, false, true, Some(""), &get),
+            Setting::Off,
         );
         // With no home directory, the default path warns instead of turning Off.
         assert_eq!(
-            Setting::resolve(&cfg, HostPromptKind::Cli, false, Some(""), &|_| None),
+            Setting::resolve(&cfg, HostPromptKind::Cli, false, false, Some(""), &|_| None),
             Setting::MissingDirectory { explicit: false },
         );
     }
+
 }

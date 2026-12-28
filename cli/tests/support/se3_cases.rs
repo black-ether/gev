@@ -16,6 +16,7 @@ fn config(case: &str) -> AiConfig {
     cfg.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     cfg.capabilities.shell = true;
     cfg.auth = AuthMethod::None;
+    cfg.context_window = Some(1_000_000);
     cfg.api_key_env.clear();
     if case == "send" {
         cfg.model.clear();
@@ -194,9 +195,9 @@ pub(crate) fn child(case: &str, outstanding: bool) -> i32 {
             .then(|| root.as_ref().unwrap().as_os_str().to_owned())
     };
     let logging = match (case, mode.as_str()) {
-        ("logger", _) => Setting::resolve(&cfg, gev_ai::context::HostPromptKind::Cli, true, Some(""), &|_| None),
+        ("logger", _) => Setting::resolve(&cfg, gev_ai::context::HostPromptKind::Cli, true, false, Some(""), &|_| None),
         (_, "" | "off") => Setting::Off,
-        _ => Setting::resolve(&cfg, gev_ai::context::HostPromptKind::Cli, false, None, &log_env),
+        _ => Setting::resolve(&cfg, gev_ai::context::HostPromptKind::Cli, false, false, None, &log_env),
     };
     let mut owner = EmbeddedOwner::bind(cfg, None, "", logging).unwrap();
     let mut writer_gate = None;

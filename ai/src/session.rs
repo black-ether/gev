@@ -289,6 +289,10 @@ pub struct TurnSummary {
     pub trim_bytes: u64,
     /// Wall-clock time from the turn's first request to its completion.
     pub duration_ms: u64,
+    /// One-time context-window detection note for this turn's stats line
+    /// (failure/absent report only; success produces no note).
+    #[serde(default)]
+    pub context_note: Option<String>,
 }
 
 /// One presentation effect of a `Session::poll`
@@ -710,6 +714,12 @@ pub struct Session {
     cur_answer: String,
     /// The committed turn's provider and capability authority.
     turn_config: Option<AiConfig>,
+    /// Lazy context-window detection worker result channel (one attempt
+    /// per Session; failures retry next Session).
+    context_detection: Option<Receiver<Result<u64, String>>>,
+    context_detection_attempted: bool,
+    pending_context_note: Option<String>,
+    context_note_reported: bool,
     /// Projected request byte size of the in-flight attempt; paired with a
     /// completed response's prompt tokens for collapse estimation.
     request_projected_bytes: Option<usize>,
@@ -910,6 +920,10 @@ impl Session {
             cur_reasoning: String::new(),
             cur_answer: String::new(),
             turn_config: None,
+            context_detection: None,
+            context_detection_attempted: false,
+            pending_context_note: None,
+            context_note_reported: false,
             request_projected_bytes: None,
             round_recovery_attempted: false,
             textual_tool_nudges: 0,
@@ -1365,6 +1379,7 @@ impl Session {
         messages: Vec<ChatMessage>,
         target: &TargetInfo,
     ) -> SendOutcome {
+        self.absorb_context_detection();
         let Some(cfg) = self.config.clone() else {
             return SendOutcome::Refused(Refusal::NoConfig);
         };
@@ -1497,11 +1512,78 @@ impl Session {
             }
         }
         self.history.extend(user);
+        let detection_cfg = cfg.clone();
         self.turn_config = Some(cfg);
         self.shell_advertised = shell_advertised;
         self.turn_request_seq = 0;
+        self.start_context_detection_if_needed(&detection_cfg, dispatch_key.clone());
         self.dispatch_with(dispatch_key, outbound, &[], false);
         SendOutcome::Dispatched
+    }
+
+    fn start_context_detection_if_needed(&mut self, cfg: &AiConfig, key: Option<String>) {
+        if self.context_detection_attempted || cfg.context_window.is_some() {
+            return;
+        }
+        self.context_detection_attempted = true;
+        let cfg = cfg.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = crate::context_window::detect_context_window(&cfg, key.as_deref());
+            if let Ok(window) = result {
+                if let Some(path) = cfg.config_path.as_deref() {
+                    let _ = crate::settings::SettingsStore::from_ai_path(path)
+                        .cache_detected_context_window(&cfg.provider_name, &cfg.model, window);
+                }
+                let _ = tx.send(Ok(window));
+            } else {
+                let _ = tx.send(result);
+            }
+        });
+        self.context_detection = Some(rx);
+    }
+
+    /// Non-blocking delivery of the lazy context-window detection result.
+    /// Success updates the session's effective window and lets the segment
+    /// tracker arm from the next round; failure records one stats note and
+    /// leaves the window inactive (no retry until the next Session).
+    fn absorb_context_detection(&mut self) {
+        let Some(rx) = self.context_detection.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(window)) => {
+                self.context_detection = None;
+                if let Some(cfg) = self.config.as_mut() {
+                    if cfg.context_window.is_none() {
+                        cfg.context_window = Some(window);
+                    }
+                }
+                if let Some(cfg) = self.turn_config.as_mut() {
+                    if cfg.context_window.is_none() {
+                        cfg.context_window = Some(window);
+                    }
+                }
+                let effective = self.context_window().or(Some(window));
+                self.segments.observe_detected_window(effective);
+            }
+            Ok(Err(reason)) => {
+                self.context_detection = None;
+                if !self.context_note_reported && self.pending_context_note.is_none() {
+                    self.pending_context_note = Some(format!(
+                        "context window not detected: {reason}"
+                    ));
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.context_detection = None;
+                if !self.context_note_reported && self.pending_context_note.is_none() {
+                    self.pending_context_note =
+                        Some("context window not detected: detection worker stopped".to_string());
+                }
+            }
+        }
     }
 
     fn begin_turn_summary(&mut self) {
@@ -3001,6 +3083,7 @@ impl Session {
     pub fn poll(&mut self) -> Vec<Outcome> {
         self.execution_transition = None;
         let mut outcomes = Vec::new();
+        self.absorb_context_detection();
         if let Some(text) = self.pending_notice.take() {
             outcomes.push(Outcome::Notice(text));
         }
@@ -3133,6 +3216,7 @@ impl Session {
     /// redispatch the same round. Returns true only when the retry is
     /// dispatched; the caller runs the ordinary error path otherwise.
     fn attempt_length_recovery(&mut self, error: &str, outcomes: &mut Vec<Outcome>) -> bool {
+        self.absorb_context_detection();
         let Some(cfg) = self.turn_config.clone() else {
             return false;
         };
@@ -3215,6 +3299,7 @@ impl Session {
         self.cur_reasoning.clear();
         let observed = response_text.as_deref().unwrap_or(&text);
         let prompt_tokens = Self::prompt_tokens(usage.as_ref());
+        self.absorb_context_detection();
         let policy = self.segment_policy();
         self.segments.set_policy(policy);
         self.segments
@@ -3250,7 +3335,14 @@ impl Session {
         }
         self.resolve_tool_result_trims(&trim_text, Some(boundary_index), outcomes);
         if self.turn_summary_active {
-            let summary = self.completed_turn_summary();
+            self.absorb_context_detection();
+            let mut summary = self.completed_turn_summary();
+            if let Some(note) = self.pending_context_note.take() {
+                if !self.context_note_reported {
+                    summary.context_note = Some(note);
+                    self.context_note_reported = true;
+                }
+            }
             self.last_turn_summary = Some(summary.clone());
             outcomes.push(Outcome::TurnSummary(summary));
         }
@@ -3858,3 +3950,5 @@ mod trim_tests {
 
 #[cfg(all(test, feature = "test-support"))]
 mod recording_tests;
+#[cfg(test)]
+mod detection_tests;

@@ -599,8 +599,13 @@ impl Model {
                 };
                 cfg.segment_retention = self.ai.segment_retention;
                 cfg.log_dir = self.ai.log_dir_cfg.clone();
-                if self.ai_named_profile() {
-                    self.ai.profile.apply_limits(&mut cfg);
+                if let Some(path) = ai::ai_path() {
+                    cfg.config_path = Some(path);
+                }
+                self.ai.profile.apply_limits(&mut cfg);
+                if cfg.context_window.is_none() {
+                    cfg.context_window = ai::load_providers()
+                        .context_window_for(&cfg.provider_name, &cfg.model);
                 }
                 if self.ai.config_error.is_none() {
                     self.ai.session.set_config(cfg);

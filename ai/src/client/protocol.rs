@@ -417,6 +417,9 @@ fn request_body_from_messages(
         "stream": true,
         "stream_options": { "include_usage": true },
     });
+    if let Some(temperature) = cfg.temperature {
+        body["temperature"] = serde_json::json!(temperature);
+    }
     if let Some((dialect, default_cwd)) = shell {
         body["tools"] = serde_json::json!([shell_tool_declaration(dialect, default_cwd)]);
     }

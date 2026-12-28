@@ -283,6 +283,9 @@ impl TurnDisplay {
                 percentage
             ));
         }
+        if let Some(note) = &summary.context_note {
+            context_parts.push(note.clone());
+        }
         if summary.trim_count > 0 || summary.trim_segments > 0 {
             let mut trimmed_parts = Vec::new();
             if summary.trim_count > 0 {
@@ -394,9 +397,9 @@ impl QuietDisplay {
     }
 
     pub(crate) fn set_log_path_from_session(&mut self, session: &Session) {
-        if let Some(log) = session.logger() {
-            self.log_path = Some(log.session_dir().join("events.jsonl"));
-        }
+        self.log_path = session
+            .logger()
+            .map(|log| log.session_dir().join("events.jsonl"));
     }
 
     pub(crate) fn observe_outcome(&mut self, outcome: &Outcome) {
@@ -1866,6 +1869,7 @@ mod tests {
             trim_segments: 0,
             trim_bytes: 0,
             duration_ms: 52_300,
+            context_note: None,
         }
     }
 
@@ -1960,6 +1964,7 @@ mod tests {
             trim_segments: 0,
             trim_bytes: 0,
             duration_ms: 1_250,
+            context_note: None,
         };
         let display = TurnDisplay::new("Provider", "model", None);
         let lines = display.summary_lines(&summary, Style::Plain);
@@ -2025,6 +2030,7 @@ mod tests {
             trim_segments: 0,
             trim_bytes: 0,
             duration_ms: 4_000,
+            context_note: None,
         };
         let lines = TurnDisplay::new("Provider", "model", None)
             .summary_lines(&summary, Style::Plain);

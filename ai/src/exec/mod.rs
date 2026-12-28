@@ -1167,9 +1167,6 @@ pub fn build_child_environment(
 }
 
 // -----------------------------------------------------
-/// Default model timeout when `timeout_s` is omitted.
-pub const DEFAULT_SHELL_TIMEOUT_S: u64 = 300;
-
 /// Reject duplicate JSON object keys during parsing, before any
 /// `serde_json::Value` map representation can erase them. Recurses
 /// through nested arrays/objects.

@@ -166,7 +166,7 @@ pub(super) fn resolve_selection(
         sel.profile.as_deref(),
     )
     .map_err(|e| e.to_string())?;
-    let profile = gev_ai::profile::load_profile(profiles_dir, &profile_name)
+    let profile = gev_ai::profile::load_profile_effective(profiles_dir, &profile_name)
         .map_err(|e| e.to_string())?;
     let mut cfg = if !profile.is_default() {
         let base = gev_ai::profile::resolve_profile_config(providers, slice, &profile)?;
@@ -202,6 +202,7 @@ pub(super) fn resolve_selection(
         cfg.context_window = providers.context_window_for(&cfg.provider_name, &cfg.model);
         cfg
     };
+    profile.apply_limits(&mut cfg);
     cfg.capabilities.shell = match sel.shell {
         Some(on) => on,
         None if profile.shell_explicit => profile.capabilities.shell,
@@ -282,7 +283,10 @@ pub(super) fn prepare_for_backend(
         .map(|d| d.join("profiles"))
         .unwrap_or_default();
     let mut cfg: AiConfig = match resolve_selection(&providers, &slice, sel, &profiles_dir) {
-        Ok(cfg) => cfg,
+        Ok(mut cfg) => {
+            cfg.config_path = Some(ai_path.to_path_buf());
+            cfg
+        }
         Err(message) => {
             eprintln!("gev: {message}");
             return Err(1);
@@ -401,6 +405,7 @@ pub(super) fn dispatch_after_prepare(
     turn: &Turn,
     mut prepared: PreparedAsk,
     log: bool,
+    no_log: bool,
     longer: bool,
     raw: bool,
     quiet: bool,
@@ -420,12 +425,20 @@ pub(super) fn dispatch_after_prepare(
         }
     }
     if longer {
-        return crate::chat::run_ask_longer(turn, prepared, ai_path, state_path, raw, quiet);
+        return crate::chat::run_ask_longer(
+            turn, prepared, ai_path, state_path, raw, quiet, log, no_log,
+        );
     }
     let scope = match shell_scope::prepare(&prepared, ai_path, state_path) {
         Ok(ShellPreparation::Disabled) => {
             return deliver_plain(raw, dispatch_plain_after_prepare(
-                turn, &prepared.config, prepared.store, prepared.log_dir.as_deref(), log, quiet,
+                turn,
+                &prepared.config,
+                prepared.store,
+                prepared.log_dir.as_deref(),
+                log,
+                no_log,
+                quiet,
             ));
         }
         Ok(ShellPreparation::Enabled(scope)) => scope,
@@ -435,7 +448,7 @@ pub(super) fn dispatch_after_prepare(
         }
     };
     let logging = Setting::resolve(
-        &prepared.config, gev_ai::context::HostPromptKind::Cli, log,
+        &prepared.config, gev_ai::context::HostPromptKind::Cli, log, no_log,
         prepared.log_dir.as_deref(), &env_get,
     );
     let message = turn.first_message(prepared.config.context_policy);
@@ -463,6 +476,7 @@ pub(super) fn dispatch_plain_after_prepare(
     store: Option<Store>,
     log_dir_cfg: Option<&str>,
     log: bool,
+    no_log: bool,
     quiet: bool,
 ) -> Result<String, i32> {
     let announce = format!("{} | {}", cfg.provider_name, cfg.model);
@@ -472,6 +486,7 @@ pub(super) fn dispatch_plain_after_prepare(
         store,
         log_dir_cfg,
         log,
+        no_log,
         &announce,
         CLI_SYSTEM_PROMPT,
         gev_ai::context::HostPromptKind::Cli,

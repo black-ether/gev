@@ -9,6 +9,7 @@
 //! settings through the same comment-preserving top-level scalar editor).
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::client::{
     self, AiProviders, AuthMethod, ContextManagement, ContextPolicy,
@@ -17,10 +18,13 @@ use crate::client::{
     DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS, DEFAULT_COLLAPSE_TARGET_PERCENT,
     DEFAULT_COLLAPSE_TRIGGER_PERCENT, DEFAULT_CONTEXT_MANAGEMENT,
     DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
-    DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES, DEFAULT_MAX_INLINE_OUTPUT_BYTES,
-    DEFAULT_MAX_INLINE_OUTPUT_LINES, DEFAULT_MAX_PARALLEL_SHELL_CALLS, DEFAULT_REASONING_LINES,
-    HARD_MAX_INLINE_OUTPUT_BYTES, HARD_MAX_INLINE_OUTPUT_LINES, HARD_MAX_PARALLEL_SHELL_CALLS,
-    MAX_REASONING_LINES,
+    DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES, DEFAULT_MARKDOWN,
+    DEFAULT_MAX_INLINE_OUTPUT_BYTES, DEFAULT_MAX_INLINE_OUTPUT_LINES,
+    DEFAULT_MAX_PARALLEL_SHELL_CALLS, DEFAULT_QUIET, DEFAULT_REASONING_LINES,
+    DEFAULT_RECORDING, DEFAULT_SHELL_TIMEOUT_SECONDS,
+    HARD_MAX_INLINE_OUTPUT_BYTES, HARD_MAX_INLINE_OUTPUT_LINES,
+    HARD_MAX_PARALLEL_SHELL_CALLS, MAX_REASONING_LINES, MAX_SHELL_TIMEOUT_SECONDS,
+    MIN_SHELL_TIMEOUT_SECONDS,
 };
 use crate::persist::{self, TransactOpts};
 use crate::profile::{self, Profile, ProfileChanges, ProfileError, DEFAULT_PROFILE};
@@ -60,6 +64,9 @@ impl std::fmt::Display for Group {
 pub enum Scope {
     Profile,
     Global,
+    /// A profile-facing setting stored against the profile's current
+    /// provider+model pair in `ai.toml` (the `[[models]]` table).
+    Model,
 }
 
 impl Scope {
@@ -67,6 +74,7 @@ impl Scope {
         match self {
             Scope::Profile => "profile",
             Scope::Global => "global",
+            Scope::Model => "model",
         }
     }
 }
@@ -83,6 +91,9 @@ pub enum Kind {
     Provider,
     Model,
     Retention,
+    /// A validated decimal number carried as canonical text, keeping
+    /// `SettingValue` equality simple (temperature is the first user).
+    Float,
 }
 
 pub const RETENTION_CHOICES: &[&str] = &["keep", "with-session", "days:<number>"];
@@ -116,8 +127,9 @@ const TEXTUAL_TOOL_CALL_CHOICES: &[&str] = &["off", "execute"];
 const CONTEXT_MANAGEMENT_CHOICES: &[&str] = &["checkpoint", "off"];
 const TRIM_CHOICES: &[&str] = &["on", "off"];
 const SFX_CHOICES: &[&str] = &["off", "on"];
+const ON_OFF_CHOICES: &[&str] = &["on", "off"];
 
-static REGISTRY: [SettingDef; 22] = [
+static REGISTRY: [SettingDef; 28] = [
     // Model
     SettingDef {
         key: "provider",
@@ -134,6 +146,22 @@ static REGISTRY: [SettingDef; 22] = [
         kind: Kind::Model,
         scope: Scope::Profile,
         description: "Model override bound to the profile's provider",
+    },
+    SettingDef {
+        key: "context_window",
+        label: "Context window",
+        group: Group::Model,
+        kind: Kind::Int { min: 1024, max: u64::MAX },
+        scope: Scope::Model,
+        description: "Declared or lazily detected context window for this profile's provider+model pair",
+    },
+    SettingDef {
+        key: "temperature",
+        label: "Temperature",
+        group: Group::Model,
+        kind: Kind::Float,
+        scope: Scope::Profile,
+        description: "Sampling temperature sent with chat requests (0–2; unset omits it)",
     },
     SettingDef {
         key: "system_prompt_extra",
@@ -181,6 +209,17 @@ static REGISTRY: [SettingDef; 22] = [
     },
     // Display
     SettingDef {
+        key: "shell_timeout_seconds",
+        label: "Shell timeout",
+        group: Group::Shell,
+        kind: Kind::Int {
+            min: MIN_SHELL_TIMEOUT_SECONDS,
+            max: MAX_SHELL_TIMEOUT_SECONDS,
+        },
+        scope: Scope::Profile,
+        description: "Shell execution timeout in seconds",
+    },
+    SettingDef {
         key: "reasoning_lines",
         label: "Reasoning lines",
         group: Group::Display,
@@ -190,6 +229,30 @@ static REGISTRY: [SettingDef; 22] = [
         },
         scope: Scope::Profile,
         description: "Live reasoning lines shown while streaming (0 off, 11 uncapped)",
+    },
+    SettingDef {
+        key: "recording",
+        label: "Recording",
+        group: Group::Display,
+        kind: Kind::Pick(ON_OFF_CHOICES),
+        scope: Scope::Profile,
+        description: "Write session research logs",
+    },
+    SettingDef {
+        key: "markdown",
+        label: "Markdown",
+        group: Group::Display,
+        kind: Kind::Pick(ON_OFF_CHOICES),
+        scope: Scope::Profile,
+        description: "Render answers as markdown on a terminal",
+    },
+    SettingDef {
+        key: "quiet",
+        label: "Quiet output",
+        group: Group::Display,
+        kind: Kind::Pick(ON_OFF_CHOICES),
+        scope: Scope::Profile,
+        description: "Answer only with one receipt line on stderr",
     },
     SettingDef {
         key: "sfx",
@@ -363,6 +426,14 @@ impl SettingValue {
         }
     }
 
+    /// The numeric value of a float-kind setting.
+    pub fn as_float(&self) -> Option<f64> {
+        match self {
+            SettingValue::Text(text) => text.trim().parse::<f64>().ok(),
+            _ => None,
+        }
+    }
+
     /// The day count for a `days:N` retention choice, when present.
     pub fn retention_days(&self) -> Option<u64> {
         match self.as_retention()? {
@@ -393,6 +464,9 @@ pub enum Source {
     Profile,
     Default,
     Global,
+    Declared,
+    Detected,
+    NotDeclared,
 }
 
 impl Source {
@@ -401,6 +475,9 @@ impl Source {
             Source::Profile => "profile",
             Source::Default => "default",
             Source::Global => "global",
+            Source::Declared => "declared",
+            Source::Detected => "detected",
+            Source::NotDeclared => "not declared",
         }
     }
 }
@@ -476,6 +553,16 @@ impl SettingState {
     }
 }
 
+/// The one group-level status note a frontend should render once for a
+/// group instead of repeating it on every row (the six Context rows share
+/// one context-window status). Rows stay clean.
+pub fn group_status_note(states: &[SettingState], group: Group) -> Option<SettingStatus> {
+    states
+        .iter()
+        .filter(|state| state.def.group == group && state.def.uses_context_window())
+        .find_map(|state| (!state.status.is_active()).then(|| state.status.clone()))
+}
+
 /// One provider choice for a frontend picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderChoice {
@@ -509,7 +596,9 @@ impl SettingDef {
     /// `Unset`; provider/model defaults are dynamic and also `Unset` here.
     pub fn default_value(&self) -> SettingValue {
         match self.key {
-            "provider" | "model" | "capabilities.shell" => SettingValue::Unset,
+            "provider" | "model" | "capabilities.shell" | "context_window" | "temperature" => {
+                SettingValue::Unset
+            }
             "system_prompt_extra" => SettingValue::Text(String::new()),
             "context_policy" => SettingValue::Pick("view".to_string()),
             "textual_tool_calls" => SettingValue::Pick("off".to_string()),
@@ -517,6 +606,16 @@ impl SettingDef {
                 SettingValue::Int(DEFAULT_MAX_PARALLEL_SHELL_CALLS as u64)
             }
             "reasoning_lines" => SettingValue::Int(DEFAULT_REASONING_LINES),
+            "shell_timeout_seconds" => SettingValue::Int(DEFAULT_SHELL_TIMEOUT_SECONDS),
+            "recording" => SettingValue::Pick(
+                if DEFAULT_RECORDING { "on" } else { "off" }.to_string(),
+            ),
+            "markdown" => SettingValue::Pick(
+                if DEFAULT_MARKDOWN { "on" } else { "off" }.to_string(),
+            ),
+            "quiet" => SettingValue::Pick(
+                if DEFAULT_QUIET { "on" } else { "off" }.to_string(),
+            ),
             "sfx" => SettingValue::Pick("off".to_string()),
             "context_management" => SettingValue::Pick(
                 DEFAULT_CONTEXT_MANAGEMENT.as_str().to_string(),
@@ -617,6 +716,20 @@ impl SettingDef {
                 SettingValue::Text(text) => Ok(SettingValue::Text(text.clone())),
                 _ => Err(format!("'{key}' must be text")),
             },
+            Kind::Float => match value {
+                SettingValue::Text(text) => {
+                    let n = text.trim().parse::<f64>().map_err(|_| {
+                        format!("'{key}' must be a number from 0 to 2 (got '{text}')")
+                    })?;
+                    if !n.is_finite() || !(0.0..=2.0).contains(&n) {
+                        return Err(format!(
+                            "'{key}' must be a number from 0 to 2 (got {n})"
+                        ));
+                    }
+                    Ok(SettingValue::Text(canonical_float(n)))
+                }
+                _ => Err(format!("'{key}' must be a number from 0 to 2")),
+            },
             Kind::List => match value {
                 SettingValue::List(entries) => {
                     validate_list(key, entries).map(SettingValue::List)
@@ -670,6 +783,7 @@ impl SettingDef {
                     .map_err(|_| format!("'{key}' must be a non-negative integer (got '{raw}')"))?;
                 self.validate(&SettingValue::Int(n))
             }
+            Kind::Float => self.validate(&SettingValue::Text(raw.to_string())),
             Kind::Bool => match raw.trim().to_ascii_lowercase().as_str() {
                 "true" | "on" | "yes" => Ok(SettingValue::Bool(true)),
                 "false" | "off" | "no" => Ok(SettingValue::Bool(false)),
@@ -719,6 +833,12 @@ impl SettingDef {
             "max_inline_output_lines" => DEFAULT_MAX_INLINE_OUTPUT_LINES.to_string(),
             "max_parallel_shell_calls" => DEFAULT_MAX_PARALLEL_SHELL_CALLS.to_string(),
             "reasoning_lines" => DEFAULT_REASONING_LINES.to_string(),
+            "shell_timeout_seconds" => DEFAULT_SHELL_TIMEOUT_SECONDS.to_string(),
+            "recording" => format!("\"{}\"", if DEFAULT_RECORDING { "on" } else { "off" }),
+            "temperature" => "0.7".to_string(),
+            "markdown" => format!("\"{}\"", if DEFAULT_MARKDOWN { "on" } else { "off" }),
+            "quiet" => format!("\"{}\"", if DEFAULT_QUIET { "on" } else { "off" }),
+            "context_window" => "128000".to_string(),
             "checkpoint_activation_percent" => {
                 DEFAULT_CHECKPOINT_ACTIVATION_PERCENT.to_string()
             }
@@ -822,12 +942,28 @@ fn validate_list(key: &str, entries: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn parse_on_off(raw: &str, key: &str) -> Result<bool, String> {
+    match raw.trim() {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        other => Err(format!("'{key}' value '{other}' is not recognized — use \"on\" or \"off\"")),
+    }
+}
+
 fn retention_to_string(retention: SegmentRetention) -> String {
     match retention {
         SegmentRetention::Keep => "keep".to_string(),
         SegmentRetention::WithSession => "with-session".to_string(),
         SegmentRetention::Days(days) => retention_days_choice(days),
     }
+}
+
+pub(crate) fn canonical_float(value: f64) -> String {
+    let mut text = format!("{value}");
+    if !text.contains('.') && !text.contains('e') && !text.contains('E') {
+        text.push_str(".0");
+    }
+    text
 }
 
 fn format_value(def: &SettingDef, value: &SettingValue) -> String {
@@ -858,6 +994,12 @@ fn format_value(def: &SettingDef, value: &SettingValue) -> String {
         },
         Kind::Int { .. } => match value {
             SettingValue::Int(n) => n.to_string(),
+            SettingValue::Unset => "(unset)".to_string(),
+            _ => String::new(),
+        },
+        Kind::Float => match value {
+            SettingValue::Text(text) if text.is_empty() => "(unset)".to_string(),
+            SettingValue::Text(text) => text.clone(),
             SettingValue::Unset => "(unset)".to_string(),
             _ => String::new(),
         },
@@ -1027,6 +1169,7 @@ impl SettingsStore {
         &self,
         def: &'static SettingDef,
         profile: &Profile,
+        providers: &AiProviders,
         effective_provider: Option<&str>,
         effective_model: Option<&str>,
         status: &SettingStatus,
@@ -1141,6 +1284,42 @@ impl SettingsStore {
             },
             "max_parallel_shell_calls" => {
                 numeric_option_state(def, profile.max_parallel_shell_calls.map(|n| n as u64))
+            }
+            "shell_timeout_seconds" => numeric_option_state(def, profile.shell_timeout_seconds),
+            "recording" => on_off_option_state(def, profile.recording),
+            "markdown" => on_off_option_state(def, profile.markdown),
+            "quiet" => on_off_option_state(def, profile.quiet),
+            "temperature" => match profile.temperature {
+                Some(value) => (
+                    SettingValue::Text(canonical_float(value)),
+                    Source::Profile,
+                    canonical_float(value),
+                ),
+                None => default_state(def),
+            },
+            "context_window" => {
+                let pair = effective_provider.zip(effective_model);
+                match pair.and_then(|(provider, model)| {
+                    providers.model_metadata_for(provider, model)
+                }) {
+                    Some(metadata) => {
+                        let value = SettingValue::Int(metadata.context_window);
+                        (
+                            value.clone(),
+                            if metadata.detected {
+                                Source::Detected
+                            } else {
+                                Source::Declared
+                            },
+                            format_value(def, &value),
+                        )
+                    }
+                    None => (
+                        SettingValue::Unset,
+                        Source::NotDeclared,
+                        "(not declared)".to_string(),
+                    ),
+                }
             }
             "reasoning_lines" => numeric_option_state(def, profile.reasoning_lines),
             "context_management" => match profile.context_management {
@@ -1277,9 +1456,10 @@ impl SettingsStore {
         let mut out = Vec::with_capacity(registry().len());
         for def in registry() {
             let state = match def.scope {
-                Scope::Profile => self.profile_state(
+                Scope::Profile | Scope::Model => self.profile_state(
                     def,
                     &profile_data,
+                    &snapshot.providers,
                     effective_provider.as_deref(),
                     effective_model.as_deref(),
                     &context_status,
@@ -1298,7 +1478,7 @@ impl SettingsStore {
                 let snapshot = self.ai_snapshot()?;
                 self.global_state(def, &snapshot)
             }
-            Scope::Profile => self
+            Scope::Profile | Scope::Model => self
                 .state(profile)?
                 .into_iter()
                 .find(|state| state.def.key == key)
@@ -1414,6 +1594,10 @@ impl SettingsStore {
                 )?;
                 self.state_for_key(profile, key)
             }
+            Scope::Model => {
+                self.set_context_window(profile, &canonical)?;
+                self.state_for_key(profile, key)
+            }
         }
     }
 
@@ -1440,6 +1624,258 @@ impl SettingsStore {
                 )?;
                 self.state_for_key(profile, key)
             }
+            Scope::Model => {
+                self.reset_context_window(profile)?;
+                self.state_for_key(profile, key)
+            }
+        }
+    }
+
+    fn effective_pair(
+        &self,
+        profile: &str,
+    ) -> Result<(Profile, AiSnapshot, String, String), ProfileError> {
+        let profile_data = self.load_profile(profile)?;
+        let snapshot = self.ai_snapshot()?;
+        let (provider, model) =
+            Self::effective_provider_model(&profile_data, &snapshot.providers);
+        let provider = provider.ok_or_else(|| {
+            ProfileError::Io(format!(
+                "'context_window' requires a known provider for profile '{profile}'"
+            ))
+        })?;
+        let model = model.ok_or_else(|| {
+            ProfileError::Io(format!(
+                "'context_window' requires a known model for profile '{profile}' (provider '{provider}')"
+            ))
+        })?;
+        Ok((profile_data, snapshot, provider, model))
+    }
+
+    fn set_context_window(
+        &self,
+        profile: &str,
+        value: &SettingValue,
+    ) -> Result<(), ProfileError> {
+        let SettingValue::Int(window) = value else {
+            return Err(ProfileError::Io(
+                "'context_window' must be an integer".to_string(),
+            ));
+        };
+        let (_profile_data, _snapshot, provider, model) = self.effective_pair(profile)?;
+        self.write_model_metadata(&provider, &model, Some(*window), None)
+    }
+
+    fn reset_context_window(&self, profile: &str) -> Result<(), ProfileError> {
+        let (_profile_data, _snapshot, provider, model) = self.effective_pair(profile)?;
+        self.remove_model_metadata(&provider, &model)
+    }
+
+    fn write_model_metadata(
+        &self,
+        provider: &str,
+        model: &str,
+        window: Option<u64>,
+        detected_comment: Option<&str>,
+    ) -> Result<(), ProfileError> {
+        let path = &self.ai_path;
+        let provider_owned = provider.to_string();
+        let model_owned = model.to_string();
+        let comment = detected_comment.map(str::to_string);
+        let outcome = persist::transact(
+            path,
+            &TransactOpts::default(),
+            |current: Option<&str>| -> Result<Option<String>, ProfileError> {
+                let Some(current) = current else {
+                    return Err(ProfileError::Io(format!(
+                        "ai.toml at {} does not exist",
+                        path.display()
+                    )));
+                };
+                let providers = AiProviders::from_toml_str_checked(current).map_err(|reason| {
+                    ProfileError::Io(format!(
+                        "ai.toml at {} is invalid: {reason}",
+                        path.display()
+                    ))
+                })?;
+                match (window, &comment) {
+                    (Some(window), Some(_)) => {
+                        // Manual entry (or an existing detected entry) always wins.
+                        if providers.context_window_for(&provider_owned, &model_owned).is_some() {
+                            return Ok(None);
+                        }
+                        let verdict = crate::spanwrite::upsert_model_metadata(
+                            current,
+                            &provider_owned,
+                            &model_owned,
+                            window,
+                            comment.as_deref(),
+                        );
+                        match verdict {
+                            crate::spanwrite::SpanVerdict::Applied(edited) => {
+                                let after = AiProviders::from_toml_str_checked(&edited)
+                                    .map_err(|reason| {
+                                        ProfileError::Io(format!(
+                                            "ai.toml at {} is invalid: {reason}",
+                                            path.display()
+                                        ))
+                                    })?;
+                                if after.context_window_for(&provider_owned, &model_owned)
+                                    != Some(window)
+                                {
+                                    return Err(ProfileError::Io(
+                                        "the context_window write could not be verified".into(),
+                                    ));
+                                }
+                                Ok(Some(edited))
+                            }
+                            crate::spanwrite::SpanVerdict::AlreadyApplied => Ok(None),
+                            crate::spanwrite::SpanVerdict::Unmanaged(reason) => {
+                                Err(ProfileError::Io(reason))
+                            }
+                        }
+                    }
+                    (Some(window), None) => {
+                        let verdict = crate::spanwrite::upsert_model_metadata(
+                            current,
+                            &provider_owned,
+                            &model_owned,
+                            window,
+                            None,
+                        );
+                        match verdict {
+                            crate::spanwrite::SpanVerdict::Applied(edited) => {
+                                let after = AiProviders::from_toml_str_checked(&edited)
+                                    .map_err(|reason| {
+                                        ProfileError::Io(format!(
+                                            "ai.toml at {} is invalid: {reason}",
+                                            path.display()
+                                        ))
+                                    })?;
+                                if after.context_window_for(&provider_owned, &model_owned)
+                                    != Some(window)
+                                {
+                                    return Err(ProfileError::Io(
+                                        "the context_window write could not be verified".into(),
+                                    ));
+                                }
+                                Ok(Some(edited))
+                            }
+                            crate::spanwrite::SpanVerdict::AlreadyApplied => Ok(None),
+                            crate::spanwrite::SpanVerdict::Unmanaged(reason) => {
+                                Err(ProfileError::Io(reason))
+                            }
+                        }
+                    }
+                    (None, _) => {
+                        if providers.context_window_for(&provider_owned, &model_owned).is_none() {
+                            return Ok(None);
+                        }
+                        let verdict = crate::spanwrite::remove_model_metadata(
+                            current,
+                            &provider_owned,
+                            &model_owned,
+                        );
+                        match verdict {
+                            crate::spanwrite::SpanVerdict::Applied(edited) => {
+                                AiProviders::from_toml_str_checked(&edited).map_err(|reason| {
+                                    ProfileError::Io(format!(
+                                        "ai.toml at {} is invalid: {reason}",
+                                        path.display()
+                                    ))
+                                })?;
+                                Ok(Some(edited))
+                            }
+                            crate::spanwrite::SpanVerdict::AlreadyApplied => Ok(None),
+                            crate::spanwrite::SpanVerdict::Unmanaged(reason) => {
+                                Err(ProfileError::Io(reason))
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        match outcome {
+            Ok(_) => Ok(()),
+            Err(persist::PersistError::Aborted(e)) => Err(e),
+            Err(e) => Err(ProfileError::Io(format!(
+                "ai.toml at {}: {e}",
+                path.display()
+            ))),
+        }
+    }
+
+    fn remove_model_metadata(&self, provider: &str, model: &str) -> Result<(), ProfileError> {
+        self.write_model_metadata(provider, model, None, None)
+    }
+
+    /// Cache a lazily detected context window in `ai.toml` under the same
+    /// locked transaction as `config set`. An existing entry always wins
+    /// and is never overwritten.
+    pub fn cache_detected_context_window(
+        &self,
+        provider: &str,
+        model: &str,
+        window: u64,
+    ) -> Result<bool, ProfileError> {
+        let now = crate::ailog::rfc3339_utc(SystemTime::now());
+        let date = now.split('T').next().unwrap_or(&now).to_string();
+        let comment = format!("detected {date}");
+        let path = &self.ai_path;
+        let provider_owned = provider.to_string();
+        let model_owned = model.to_string();
+        let outcome = persist::transact(
+            path,
+            &TransactOpts::default(),
+            |current: Option<&str>| -> Result<Option<String>, ProfileError> {
+                let Some(current) = current else {
+                    return Ok(None);
+                };
+                let providers = AiProviders::from_toml_str_checked(current).map_err(|reason| {
+                    ProfileError::Io(format!(
+                        "ai.toml at {} is invalid: {reason}",
+                        path.display()
+                    ))
+                })?;
+                if providers.context_window_for(&provider_owned, &model_owned).is_some() {
+                    return Ok(None);
+                }
+                match crate::spanwrite::upsert_model_metadata(
+                    current,
+                    &provider_owned,
+                    &model_owned,
+                    window,
+                    Some(&comment),
+                ) {
+                    crate::spanwrite::SpanVerdict::Applied(edited) => {
+                        let after = AiProviders::from_toml_str_checked(&edited).map_err(|reason| {
+                            ProfileError::Io(format!(
+                                "ai.toml at {} is invalid: {reason}",
+                                path.display()
+                            ))
+                        })?;
+                        if after.context_window_for(&provider_owned, &model_owned) != Some(window) {
+                            return Err(ProfileError::Io(
+                                "the detected context_window cache could not be verified".into(),
+                            ));
+                        }
+                        Ok(Some(edited))
+                    }
+                    crate::spanwrite::SpanVerdict::AlreadyApplied => Ok(None),
+                    crate::spanwrite::SpanVerdict::Unmanaged(reason) => {
+                        Err(ProfileError::Io(reason))
+                    }
+                }
+            },
+        );
+        match outcome {
+            Ok(persist::TransactOutcome::Written) => Ok(true),
+            Ok(persist::TransactOutcome::Unchanged) => Ok(false),
+            Err(persist::PersistError::Aborted(e)) => Err(e),
+            Err(e) => Err(ProfileError::Io(format!(
+                "ai.toml at {}: {e}",
+                path.display()
+            ))),
         }
     }
 
@@ -1529,6 +1965,23 @@ fn numeric_option_state(
     }
 }
 
+fn on_off_option_state(
+    def: &'static SettingDef,
+    value: Option<bool>,
+) -> (SettingValue, Source, String) {
+    match value {
+        Some(on) => {
+            let setting = SettingValue::Pick(if on { "on" } else { "off" }.to_string());
+            (
+                setting.clone(),
+                Source::Profile,
+                format_value(def, &setting),
+            )
+        }
+        None => default_state(def),
+    }
+}
+
 fn list_option_state(
     def: &'static SettingDef,
     value: Option<&[String]>,
@@ -1605,6 +2058,16 @@ fn profile_changes_for_set(
             changes.max_parallel_shell_calls = Some(Some(number()? as usize))
         }
         "reasoning_lines" => changes.reasoning_lines = Some(Some(number()?)),
+        "shell_timeout_seconds" => changes.shell_timeout_seconds = Some(Some(number()?)),
+        "recording" => changes.recording = Some(Some(parse_on_off(&text()?, "recording")?)),
+        "markdown" => changes.markdown = Some(Some(parse_on_off(&text()?, "markdown")?)),
+        "quiet" => changes.quiet = Some(Some(parse_on_off(&text()?, "quiet")?)),
+        "temperature" => {
+            let n = value
+                .as_float()
+                .ok_or_else(|| "'temperature' expects a number".to_string())?;
+            changes.temperature = Some(Some(n));
+        }
         "context_management" => {
             let mode = ContextManagement::parse(&text()?)?;
             changes.context_management = Some(Some(mode));
@@ -1672,6 +2135,11 @@ fn profile_changes_for_reset(def: &SettingDef) -> ProfileChanges {
         "textual_tool_calls" => changes.textual_tool_calls = Some(None),
         "max_parallel_shell_calls" => changes.max_parallel_shell_calls = Some(None),
         "reasoning_lines" => changes.reasoning_lines = Some(None),
+        "shell_timeout_seconds" => changes.shell_timeout_seconds = Some(None),
+        "recording" => changes.recording = Some(None),
+        "markdown" => changes.markdown = Some(None),
+        "quiet" => changes.quiet = Some(None),
+        "temperature" => changes.temperature = Some(None),
         "context_management" => changes.context_management = Some(None),
         "checkpoint_activation_percent" => {
             changes.checkpoint_activation_percent = Some(None)
@@ -1751,6 +2219,11 @@ mod tests {
             "collapse_target_percent",
             "collapse_protect_recent_segments",
             "reasoning_lines",
+            "shell_timeout_seconds",
+            "recording",
+            "temperature",
+            "markdown",
+            "quiet",
             "textual_tool_calls",
             "context_management",
             "intelligent_tool_result_trim",
@@ -1880,6 +2353,23 @@ mod tests {
                 .default_value(),
             SettingValue::List(cfg.intelligent_tool_result_trim_bypass_paths)
         );
+        assert_eq!(
+            setting_def("shell_timeout_seconds").unwrap().default_value(),
+            SettingValue::Int(cfg.shell_timeout_seconds)
+        );
+        assert_eq!(
+            setting_def("recording").unwrap().default_value(),
+            SettingValue::Pick(if cfg.recording { "on" } else { "off" }.to_string())
+        );
+        assert_eq!(setting_def("temperature").unwrap().default_value(), SettingValue::Unset);
+        assert_eq!(
+            setting_def("markdown").unwrap().default_value(),
+            SettingValue::Pick(if cfg.markdown { "on" } else { "off" }.to_string())
+        );
+        assert_eq!(
+            setting_def("quiet").unwrap().default_value(),
+            SettingValue::Pick(if cfg.quiet { "on" } else { "off" }.to_string())
+        );
     }
 
     #[test]
@@ -1939,6 +2429,11 @@ mod tests {
                 "system_prompt_extra",
                 SettingValue::Text("line one\nline two".to_string()),
             ),
+            ("shell_timeout_seconds", SettingValue::Int(45)),
+            ("recording", SettingValue::Pick("off".to_string())),
+            ("temperature", SettingValue::Text("0.7".to_string())),
+            ("markdown", SettingValue::Pick("off".to_string())),
+            ("quiet", SettingValue::Pick("on".to_string())),
         ];
         for (key, value) in cases {
             let set = store.set("r", key, value.clone()).unwrap_or_else(|e| {
@@ -2217,4 +2712,97 @@ mod tests {
         assert!(store.models("Missing").is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
+    #[test]
+    fn new_profile_settings_validate_round_trip_and_render() {
+        let def = setting_def("temperature").unwrap();
+        for bad in ["-0.1", "2.1", "NaN", "nope"] {
+            assert!(def.parse_input(bad).is_err(), "{bad}");
+        }
+        assert_eq!(def.parse_input("0.7").unwrap(), SettingValue::Text("0.7".to_string()));
+        assert_eq!(def.parse_input("1").unwrap(), SettingValue::Text("1.0".to_string()));
+        assert_eq!(
+            setting_def("shell_timeout_seconds").unwrap().parse_input("0").is_err(),
+            true
+        );
+        assert_eq!(
+            setting_def("shell_timeout_seconds").unwrap().parse_input("86401").is_err(),
+            true
+        );
+        let (_dir, store) = make_store("gev-settings-new-profile");
+        write_named(&store, "r", "provider = \"Alpha\"\n");
+        for (key, raw) in [
+            ("shell_timeout_seconds", "12"),
+            ("recording", "off"),
+            ("temperature", "0.7"),
+            ("markdown", "off"),
+            ("quiet", "on"),
+        ] {
+            let value = setting_def(key).unwrap().parse_input(raw).unwrap();
+            let set = store.set("r", key, value.clone()).unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert_eq!(set.source, Source::Profile, "{key}");
+            if key != "temperature" {
+                assert_eq!(set.value, value, "{key}");
+            }
+            let reread = find_state(&store.state("r").unwrap(), key).clone();
+            assert_eq!(reread.value, set.value, "re-read {key}");
+            let reset = store.reset("r", key).unwrap();
+            assert_eq!(reset.source, Source::Default, "reset {key}");
+        }
+    }
+
+    #[test]
+    fn context_window_set_updates_span_detection_cache_and_unset_removes_entry() {
+        let (dir, store) = make_store("gev-settings-window-edit");
+        write_named(&store, "r", "provider = \"Alpha\"\nmodel = \"a-1\"\n");
+        let ai = "# top comment\n[[providers]]\nname = \"Alpha\"\nbase_url = \"http://a/v1\"\nmodel = \"a-1\"\nauth = \"none\"\n\n[[models]]\nprovider = \"Alpha\"\nmodel = \"a-2\"\ncontext_window = 4096 # keep this comment\n";
+        std::fs::write(&store.ai_path, ai).unwrap();
+        let initial = find_state(&store.state("r").unwrap(), "context_window").clone();
+        assert_eq!(initial.source, Source::NotDeclared);
+        assert_eq!(initial.display, "(not declared)");
+        assert_eq!(store.set("r", "context_window", SettingValue::Int(1023)).is_err(), true);
+        let set = store
+            .set("r", "context_window", SettingValue::Int(64000))
+            .unwrap();
+        assert_eq!(set.value, SettingValue::Int(64000));
+        assert_eq!(set.source, Source::Declared);
+        let text = std::fs::read_to_string(&store.ai_path).unwrap();
+        assert!(text.contains("# top comment"), "{text}");
+        assert!(text.contains("# keep this comment"), "{text}");
+        assert!(text.contains("context_window = 64000"), "{text}");
+        // Updating the same pair replaces the value span and preserves comments.
+        let set = store
+            .set("r", "context_window", SettingValue::Int(32000))
+            .unwrap();
+        assert_eq!(set.value, SettingValue::Int(32000));
+        let text = std::fs::read_to_string(&store.ai_path).unwrap();
+        assert!(text.contains("context_window = 32000"), "{text}");
+        assert!(text.contains("# keep this comment"), "{text}");
+        assert_eq!(text.matches("model = \"a-1\"").count(), 2, "one provider line and one entry line");
+        assert_eq!(text.matches("[[models]]").count(), 2);
+
+        // Lazy detection cache on another pair writes a detected comment and
+        // is visible as the detected source.
+        assert!(store.cache_detected_context_window("Beta", "b-1", 99000).unwrap());
+        let text2 = std::fs::read_to_string(&store.ai_path).unwrap();
+        assert!(text2.contains("# detected "), "{text2}");
+        // A manual entry is never overwritten by detection.
+        assert!(!store.cache_detected_context_window("Alpha", "a-1", 12345).unwrap());
+        assert!(!store.cache_detected_context_window("Beta", "b-1", 12345).unwrap());
+        let text3 = std::fs::read_to_string(&store.ai_path).unwrap();
+        assert!(text3.contains("context_window = 32000"), "{text3}");
+        assert!(text3.contains("context_window = 99000"), "{text3}");
+        assert!(!text3.contains("12345"), "{text3}");
+
+        // Unset removes only the current profile pair's entry; comments stay.
+        let reset = store.reset("r", "context_window").unwrap();
+        assert_eq!(reset.source, Source::NotDeclared);
+        let text4 = std::fs::read_to_string(&store.ai_path).unwrap();
+        assert!(text4.contains("# top comment"), "{text4}");
+        assert!(text4.contains("# detected "), "other entry remains: {text4}");
+        assert!(!text4.contains("context_window = 32000"), "{text4}");
+        let reset_again = store.reset("r", "context_window").unwrap();
+        assert_eq!(reset_again.source, Source::NotDeclared);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
 }

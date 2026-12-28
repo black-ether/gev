@@ -318,6 +318,24 @@ impl Tracker {
         None
     }
 
+    /// A context window became known lazily: apply it to the current
+    /// segment's activation threshold using the usage already observed.
+    /// This arms checkpoint/collapse from the next round without changing
+    /// any already-sent request.
+    pub(crate) fn observe_detected_window(&mut self, window: Option<u64>) {
+        if !self.policy.enabled() || self.segments_closed > 0 {
+            return;
+        }
+        let (Some(anchor), Some(window)) = (self.usage_anchor, window.filter(|w| *w > 0)) else {
+            return;
+        };
+        if u128::from(anchor.prompt_tokens) * 100
+            >= u128::from(window) * u128::from(self.policy.activation_percent)
+        {
+            self.activation_pending = true;
+        }
+    }
+
     pub(crate) fn record_command(&mut self, command: String) {
         if self.policy.enabled() {
             self.commands.push(command);

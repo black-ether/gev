@@ -1180,6 +1180,305 @@ pub fn span_clear_selector(text: &str) -> SelectorVerdict {
     }
 }
 
+// ---- `[[models]]` metadata entries ----
+
+#[derive(Debug, Clone)]
+struct ModelFieldSpan {
+    line: usize,
+    value_start: usize,
+    value_end: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ModelEntrySpan {
+    provider: String,
+    model: String,
+    header_line: usize,
+    last_field_line: usize,
+    fields: Vec<(String, ModelFieldSpan)>,
+}
+
+impl ModelEntrySpan {
+    fn field(&self, key: &str) -> Option<&ModelFieldSpan> {
+        self.fields.iter().find(|(name, _)| name == key).map(|(_, span)| span)
+    }
+}
+
+fn model_fields_on_line(text: &str, line: &Line) -> Option<(String, ModelFieldSpan)> {
+    let content = line_text(text, line);
+    let key = field_key(content)?;
+    let trimmed = content.trim_start();
+    let eq = trimmed.find('=')?;
+    let value_rel_start = eq + 1 + trimmed[eq + 1..].len() - trimmed[eq + 1..].trim_start().len();
+    let prefix_len = content.len() - trimmed.len();
+    let value_start = line.start + prefix_len + value_rel_start;
+    let bytes = text.as_bytes();
+    let mut value_end = value_start;
+    while value_end < line.end - line.term_len
+        && !matches!(bytes[value_end], b' ' | b'\t' | b'#' | b'\r' | b'\n')
+    {
+        value_end += 1;
+    }
+    Some((
+        key,
+        ModelFieldSpan {
+            line: 0,
+            value_start,
+            value_end,
+        },
+    ))
+}
+
+fn scan_model_entries(text: &str) -> Result<Vec<ModelEntrySpan>, String> {
+    let lines = scan_lines(text);
+    let mut entries: Vec<ModelEntrySpan> = Vec::new();
+    let mut start_line: Option<usize> = None;
+    let finish = |start: usize, end: usize, out: &mut Vec<ModelEntrySpan>| -> Result<(), String> {
+        let block_start = lines[start].start;
+        let block_end = lines[end].end;
+        let block = &text[block_start..block_end];
+        let root: toml::Value = toml::from_str(block)
+            .map_err(|_| "a [[models]] entry is not valid TOML".to_string())?;
+        let parsed = root
+            .get("models")
+            .and_then(|v| v.as_array())
+            .and_then(|entries| entries.first())
+            .ok_or_else(|| "a [[models]] entry did not parse into the models array".to_string())?;
+        let provider = parsed
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "a [[models]] entry lacks a readable provider".to_string())?
+            .to_string();
+        let model = parsed
+            .get("model")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "a [[models]] entry lacks a readable model".to_string())?
+            .to_string();
+        if parsed
+            .get("context_window")
+            .and_then(|v| v.as_integer())
+            .is_none()
+        {
+            return Err("a [[models]] entry lacks a readable context_window".to_string());
+        }
+        let mut fields: Vec<(String, ModelFieldSpan)> = Vec::new();
+        for idx in start + 1..=end {
+            let line = &lines[idx];
+            if line.start_state != LexState::Normal || line.start_depth != 0 {
+                continue;
+            }
+            let Some((key, mut span)) = model_fields_on_line(text, line) else {
+                continue;
+            };
+            if key.starts_with("[[") || key.starts_with('[') {
+                continue;
+            }
+            span.line = idx;
+            if fields.iter().any(|(existing, _)| existing == &key) {
+                return Err(format!("a [[models]] entry repeats field `{key}`"));
+            }
+            fields.push((key, span));
+        }
+        for required in ["provider", "model", "context_window"] {
+            if !fields.iter().any(|(key, _)| key == required) {
+                return Err(format!(
+                    "a [[models]] entry's `{required}` field is not locatable as a bare-key line"
+                ));
+            }
+        }
+        let last_field_line = fields
+            .iter()
+            .map(|(_, span)| span.line)
+            .max()
+            .unwrap_or(start);
+        out.push(ModelEntrySpan {
+            provider,
+            model,
+            header_line: start,
+            last_field_line,
+            fields,
+        });
+        Ok(())
+    };
+    for (idx, line) in lines.iter().enumerate() {
+        let content = line_text(text, line);
+        let is_header_line = line.start_state == LexState::Normal
+            && line.start_depth == 0
+            && content.trim_start().starts_with('[');
+        if !is_header_line {
+            continue;
+        }
+        let trimmed = content.trim_start();
+        let is_models = trimmed
+            .strip_prefix("[[models]]")
+            .is_some_and(|rest| rest.trim_start().is_empty() || rest.trim_start().starts_with('#'));
+        if let Some(start) = start_line.take() {
+            finish(start, idx.saturating_sub(1), &mut entries)?;
+        }
+        if is_models {
+            start_line = Some(idx);
+        }
+    }
+    if let Some(start) = start_line {
+        let mut end = lines.len().saturating_sub(1);
+        // Trailing blank lines are not part of the entry's field span.
+        while end > start && line_text(text, &lines[end]).trim().is_empty() {
+            end -= 1;
+        }
+        finish(start, end, &mut entries)?;
+    }
+    Ok(entries)
+}
+
+/// Insert or update one `[[models]]` provider/model/context_window entry.
+/// `detected_comment` is the trailing comment body for a lazily detected
+/// entry (`detected YYYY-MM-DD`); with one, an existing entry always wins
+/// and is left untouched. With `None`, an existing entry is updated in
+/// place (its trailing detection marker is retired) and comments outside
+/// the value span are preserved.
+pub fn upsert_model_metadata(
+    text: &str,
+    provider: &str,
+    model: &str,
+    context_window: u64,
+    detected_comment: Option<&str>,
+) -> SpanVerdict {
+    let entries = match scan_model_entries(text) {
+        Ok(entries) => entries,
+        Err(reason) => return SpanVerdict::Unmanaged(reason),
+    };
+    let existing = entries
+        .iter()
+        .position(|entry| entry.provider == provider && entry.model == model);
+    if let Some(index) = existing {
+        if detected_comment.is_some() {
+            return SpanVerdict::AlreadyApplied;
+        }
+        let entry = &entries[index];
+        let lines = scan_lines(text);
+        let Some(field) = entry.field("context_window") else {
+            return SpanVerdict::Unmanaged(
+                "the existing [[models]] entry has no locatable context_window".to_string(),
+            );
+        };
+        let line = &lines[field.line];
+        let content_end = line.end - line.term_len;
+        let old = &text[field.value_start..field.value_end];
+        let same_value = old == context_window.to_string();
+        let tail = &text[field.value_end..content_end];
+        let comment_rel = tail.find('#');
+        let detected_comment_span = comment_rel.and_then(|rel| {
+            let start = field.value_end + rel;
+            let comment = &text[start..content_end];
+            comment.trim_start().starts_with("# detected").then_some((start, content_end))
+        });
+        if same_value && detected_comment_span.is_none() {
+            return SpanVerdict::AlreadyApplied;
+        }
+        let mut out = text.to_string();
+        if let Some((start, end)) = detected_comment_span {
+            out.replace_range(start..end, "");
+        }
+        out.replace_range(
+            field.value_start..field.value_end,
+            &context_window.to_string(),
+        );
+        return verify_model_upsert(out, provider, model, context_window, false);
+    }
+    let block = format!(
+        "[[models]]\nprovider = {}\nmodel = {}\ncontext_window = {}{}\n",
+        super::statefile::basic_string(provider),
+        super::statefile::basic_string(model),
+        context_window,
+        detected_comment
+            .map(|comment| format!(" # {comment}"))
+            .unwrap_or_default()
+    );
+    let mut out = text.to_string();
+    if !out.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+    }
+    out.push_str(&block);
+    verify_model_upsert(
+        out,
+        provider,
+        model,
+        context_window,
+        detected_comment.is_some(),
+    )
+}
+
+fn verify_model_upsert(
+    out: String,
+    provider: &str,
+    model: &str,
+    context_window: u64,
+    detected: bool,
+) -> SpanVerdict {
+    match AiProviders::from_toml_str_checked(&out) {
+        Ok(parsed) => {
+            if parsed.context_window_for(provider, model) == Some(context_window)
+                && (!detected || parsed.context_window_detected(provider, model))
+            {
+                SpanVerdict::Applied(out)
+            } else {
+                SpanVerdict::Unmanaged(
+                    "the post-write parse does not carry the intended [[models]] entry"
+                        .to_string(),
+                )
+            }
+        }
+        Err(reason) => SpanVerdict::Unmanaged(format!(
+            "the post-write config cannot be verified: {reason}"
+        )),
+    }
+}
+
+/// Remove the `[[models]]` entry for an exact provider+model pair.
+/// Removing an absent pair is already applied; comments outside the
+/// removed block are preserved.
+pub fn remove_model_metadata(text: &str, provider: &str, model: &str) -> SpanVerdict {
+    let entries = match scan_model_entries(text) {
+        Ok(entries) => entries,
+        Err(reason) => return SpanVerdict::Unmanaged(reason),
+    };
+    let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.provider == provider && entry.model == model)
+    else {
+        return SpanVerdict::AlreadyApplied;
+    };
+    let lines = scan_lines(text);
+    let start = entry.header_line;
+    let end = entry.last_field_line;
+    let mut remove_start = lines[start].start;
+    let mut remove_end = lines[end].end;
+    let is_blank = |idx: usize| line_text(text, &lines[idx]).trim().is_empty();
+    if start > 0 && is_blank(start - 1) && (end + 1 >= lines.len() || is_blank(end + 1)) {
+        remove_start = lines[start - 1].start;
+    } else if start == 0 && end + 1 < lines.len() && is_blank(end + 1) {
+        remove_end = lines[end + 1].end;
+    }
+    let mut out = text.to_string();
+    out.replace_range(remove_start..remove_end, "");
+    match AiProviders::from_toml_str_checked(&out) {
+        Ok(parsed) if parsed.context_window_for(provider, model).is_none() => {
+            SpanVerdict::Applied(out)
+        }
+        Ok(_) => SpanVerdict::Unmanaged(
+            "the post-write parse still carries the removed [[models]] entry".to_string(),
+        ),
+        Err(reason) => SpanVerdict::Unmanaged(format!(
+            "the post-write config cannot be verified: {reason}"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::client::AI_TEMPLATE;

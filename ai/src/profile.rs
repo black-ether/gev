@@ -64,8 +64,9 @@ use crate::client::{
     DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
     DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES, DEFAULT_MAX_INLINE_OUTPUT_BYTES,
     DEFAULT_MAX_INLINE_OUTPUT_LINES, DEFAULT_MAX_PARALLEL_SHELL_CALLS,
+    DEFAULT_MARKDOWN, DEFAULT_QUIET, DEFAULT_RECORDING, DEFAULT_SHELL_TIMEOUT_SECONDS,
     HARD_MAX_INLINE_OUTPUT_BYTES, HARD_MAX_INLINE_OUTPUT_LINES,
-    HARD_MAX_PARALLEL_SHELL_CALLS,
+    HARD_MAX_PARALLEL_SHELL_CALLS, MAX_SHELL_TIMEOUT_SECONDS, MIN_SHELL_TIMEOUT_SECONDS,
 };
 use crate::persist::{self, TransactOpts};
 
@@ -108,7 +109,7 @@ impl Frontend {
 /// [`resolve_profile_config`]), never a legacy value;
 /// an absent capability likewise takes its intrinsic
 /// default (enabled).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Profile {
     pub name: String,
     pub provider: Option<String>,
@@ -142,6 +143,18 @@ pub struct Profile {
     /// Live reasoning lines shown while streaming; omitted means 0
     /// (off). Accepted range is 0..=11, where 11 means uncapped.
     pub reasoning_lines: Option<u64>,
+    /// Shell-execution timeout in seconds; omitted means 300.
+    /// Accepted range is 1..=86400.
+    pub shell_timeout_seconds: Option<u64>,
+    /// Research recording switch; omitted means on.
+    pub recording: Option<bool>,
+    /// Model sampling temperature (0.0..=2.0); omitted means the request
+    /// carries no temperature field.
+    pub temperature: Option<f64>,
+    /// Markdown rendering default; omitted means on.
+    pub markdown: Option<bool>,
+    /// Quiet output default; omitted means off.
+    pub quiet: Option<bool>,
     /// Execute exact textual shell JSON (`"execute"`); omitted/`"off"`
     /// means nudge only. For local models whose template cannot emit
     /// native tool calls.
@@ -617,6 +630,54 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
             Some(number as u64)
         }
     };
+    let shell_timeout_seconds = match table.get("shell_timeout_seconds") {
+        None => None,
+        Some(value) => {
+            let number = value.as_integer().ok_or_else(|| {
+                malformed(format!(
+                    "'shell_timeout_seconds' must be an integer in {MIN_SHELL_TIMEOUT_SECONDS}..={MAX_SHELL_TIMEOUT_SECONDS}"
+                ))
+            })?;
+            if number < MIN_SHELL_TIMEOUT_SECONDS as i64 || number > MAX_SHELL_TIMEOUT_SECONDS as i64 {
+                return Err(malformed(format!(
+                    "'shell_timeout_seconds' must be an integer in {MIN_SHELL_TIMEOUT_SECONDS}..={MAX_SHELL_TIMEOUT_SECONDS} (got {number})"
+                )));
+            }
+            Some(number as u64)
+        }
+    };
+    let on_off_field = |key: &str| -> Result<Option<bool>, ProfileError> {
+        let Some(value) = table.get(key) else {
+            return Ok(None);
+        };
+        match value.as_str() {
+            Some("on") => Ok(Some(true)),
+            Some("off") => Ok(Some(false)),
+            _ => Err(malformed(format!(
+                "'{key}' must be \"on\" or \"off\""
+            ))),
+        }
+    };
+    let recording = on_off_field("recording")?;
+    let markdown = on_off_field("markdown")?;
+    let quiet = on_off_field("quiet")?;
+    let temperature = match table.get("temperature") {
+        None => None,
+        Some(value) => {
+            let number = value
+                .as_float()
+                .or_else(|| value.as_integer().map(|n| n as f64))
+                .ok_or_else(|| {
+                    malformed("'temperature' must be a number from 0 to 2".to_string())
+                })?;
+            if !number.is_finite() || !(0.0..=2.0).contains(&number) {
+                return Err(malformed(format!(
+                    "'temperature' must be a number from 0 to 2 (got {number})"
+                )));
+            }
+            Some(number)
+        }
+    };
     let textual_tool_calls = match table.get("textual_tool_calls") {
         None => None,
         Some(value) => match value.as_str() {
@@ -786,6 +847,11 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         collapse_target_percent,
         collapse_protect_recent_segments,
         reasoning_lines,
+        shell_timeout_seconds,
+        recording,
+        temperature,
+        markdown,
+        quiet,
         textual_tool_calls,
         context_management,
         intelligent_tool_result_trim,
@@ -1036,6 +1102,50 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
             profile.reasoning_lines.unwrap_or(DEFAULT_REASONING_LINES)
         ));
     }
+    if explicit || profile.shell_timeout_seconds.is_some() {
+        text.push_str(&format!(
+            "shell_timeout_seconds = {}\n",
+            profile
+                .shell_timeout_seconds
+                .unwrap_or(DEFAULT_SHELL_TIMEOUT_SECONDS)
+        ));
+    }
+    if explicit || profile.recording.is_some() {
+        text.push_str(&format!(
+            "recording = \"{}\"\n",
+            if profile.recording.unwrap_or(DEFAULT_RECORDING) {
+                "on"
+            } else {
+                "off"
+            }
+        ));
+    }
+    if profile.temperature.is_some() {
+        text.push_str(&format!(
+            "temperature = {}\n",
+            profile.temperature.unwrap()
+        ));
+    }
+    if explicit || profile.markdown.is_some() {
+        text.push_str(&format!(
+            "markdown = \"{}\"\n",
+            if profile.markdown.unwrap_or(DEFAULT_MARKDOWN) {
+                "on"
+            } else {
+                "off"
+            }
+        ));
+    }
+    if explicit || profile.quiet.is_some() {
+        text.push_str(&format!(
+            "quiet = \"{}\"\n",
+            if profile.quiet.unwrap_or(DEFAULT_QUIET) {
+                "on"
+            } else {
+                "off"
+            }
+        ));
+    }
     if explicit || profile.textual_tool_calls.is_some() {
         text.push_str(&format!(
             "textual_tool_calls = {}\n",
@@ -1256,6 +1366,18 @@ pub struct ProfileChanges {
     /// `Some(Some(n))` sets live reasoning lines (0..=11, 11 uncapped);
     /// `Some(None)` clears it back to the intrinsic default of 0.
     pub reasoning_lines: Option<Option<u64>>,
+    /// `Some(Some(n))` sets shell timeout seconds (1..=86400);
+    /// `Some(None)` clears it back to 300.
+    pub shell_timeout_seconds: Option<Option<u64>>,
+    /// `Some(Some(b))` sets recording on/off; `Some(None)` clears to on.
+    pub recording: Option<Option<bool>>,
+    /// `Some(Some(n))` sets sampling temperature (0..=2);
+    /// `Some(None)` clears it (the request omits temperature).
+    pub temperature: Option<Option<f64>>,
+    /// `Some(Some(b))` sets markdown default on/off; `Some(None)` clears to on.
+    pub markdown: Option<Option<bool>>,
+    /// `Some(Some(b))` sets quiet default on/off; `Some(None)` clears to off.
+    pub quiet: Option<Option<bool>>,
     /// `Some(Some(true))` sets `textual_tool_calls = "execute"`;
     /// `Some(None)` clears it back to off.
     pub textual_tool_calls: Option<Option<bool>>,
@@ -1318,6 +1440,14 @@ pub fn update_profile(
         Err(persist::PersistError::Aborted(e)) => Err(e),
         Err(e) => Err(ProfileError::Io(format!("profile '{name}': {e}"))),
     }
+}
+
+/// Load a profile for the settings core and runtime resolution: named
+/// profiles use the normal loader; the built-in `default` reads a
+/// materialised `default.toml` when one exists and otherwise yields the
+/// built-in profile.
+pub fn load_profile_effective(dir: &Path, name: &str) -> Result<Profile, ProfileError> {
+    load_profile_for_settings(dir, name)
 }
 
 /// Load a profile for the settings core: named profiles use the normal
@@ -1517,6 +1647,33 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
         if let Some(value) = change {
             set_scalar_span(&mut out, key, value.as_ref().map(|n| n.to_string()));
         }
+    }
+    if let Some(timeout) = &changes.shell_timeout_seconds {
+        set_scalar_span(
+            &mut out,
+            "shell_timeout_seconds",
+            timeout.as_ref().map(|n| n.to_string()),
+        );
+    }
+    for (key, change) in [
+        ("recording", &changes.recording),
+        ("markdown", &changes.markdown),
+        ("quiet", &changes.quiet),
+    ] {
+        if let Some(value) = change {
+            set_scalar_span(
+                &mut out,
+                key,
+                value.as_ref().map(|on| basic(if *on { "on" } else { "off" })),
+            );
+        }
+    }
+    if let Some(temperature) = &changes.temperature {
+        set_scalar_span(
+            &mut out,
+            "temperature",
+            temperature.as_ref().map(|n| n.to_string()),
+        );
     }
     if let Some(execute) = &changes.textual_tool_calls {
         set_scalar_span(
@@ -2820,6 +2977,13 @@ fn apply_profile_limits(cfg: &mut AiConfig, profile: &Profile) {
     cfg.reasoning_lines = profile
         .reasoning_lines
         .unwrap_or(DEFAULT_REASONING_LINES);
+    cfg.shell_timeout_seconds = profile
+        .shell_timeout_seconds
+        .unwrap_or(DEFAULT_SHELL_TIMEOUT_SECONDS);
+    cfg.recording = profile.recording.unwrap_or(DEFAULT_RECORDING);
+    cfg.temperature = profile.temperature;
+    cfg.markdown = profile.markdown.unwrap_or(DEFAULT_MARKDOWN);
+    cfg.quiet = profile.quiet.unwrap_or(DEFAULT_QUIET);
     cfg.textual_tool_calls_execute = profile.textual_tool_calls.unwrap_or(false);
     cfg.context_management = profile
         .context_management
@@ -4889,6 +5053,60 @@ mod nt1_step4_profile_tests {
         let parsed = parse_profile("r", &cleared).unwrap();
         assert_eq!(parsed.intelligent_tool_result_trim_bypass_extensions, None);
         assert_eq!(parsed.intelligent_tool_result_trim_bypass_paths, None);
+    }
+
+    #[test]
+    fn runtime_settings_resolve_and_apply_to_config() {
+        let parsed = parse_profile(
+            "r",
+            "provider = \"Alpha\"\nshell_timeout_seconds = 12\nrecording = \"off\"\ntemperature = 0.7\nmarkdown = \"off\"\nquiet = \"on\"\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.shell_timeout_seconds, Some(12));
+        assert_eq!(parsed.recording, Some(false));
+        assert_eq!(parsed.temperature, Some(0.7));
+        assert_eq!(parsed.markdown, Some(false));
+        assert_eq!(parsed.quiet, Some(true));
+        let slice = AiSlice::default();
+        let base = resolve_profile_config(&providers(), &slice, &parsed).unwrap();
+        assert_eq!(base.shell_timeout_seconds, 12);
+        assert!(!base.recording);
+        assert_eq!(base.temperature, Some(0.7));
+        assert!(!base.markdown);
+        assert!(base.quiet);
+        let rendered = render_profile(&parsed, None);
+        assert!(rendered.contains("shell_timeout_seconds = 12"), "{rendered}");
+        assert!(rendered.contains("recording = \"off\""), "{rendered}");
+        assert!(rendered.contains("temperature = 0.7"), "{rendered}");
+        assert!(rendered.contains("markdown = \"off\""), "{rendered}");
+        assert!(rendered.contains("quiet = \"on\""), "{rendered}");
+        let edited = edit_profile_text(
+            &rendered,
+            &ProfileChanges {
+                shell_timeout_seconds: Some(Some(9)),
+                recording: Some(Some(true)),
+                temperature: Some(None),
+                markdown: Some(Some(true)),
+                quiet: Some(None),
+                ..ProfileChanges::default()
+            },
+        );
+        let reparsed = parse_profile("r", &edited).unwrap();
+        assert_eq!(reparsed.shell_timeout_seconds, Some(9));
+        assert_eq!(reparsed.recording, Some(true));
+        assert_eq!(reparsed.temperature, None);
+        assert_eq!(reparsed.markdown, Some(true));
+        assert_eq!(reparsed.quiet, None);
+        for bad in [
+            "shell_timeout_seconds = 0\n",
+            "shell_timeout_seconds = 86401\n",
+            "recording = \"maybe\"\n",
+            "markdown = true\n",
+            "temperature = 2.5\n",
+            "temperature = \"hot\"\n",
+        ] {
+            assert!(parse_profile("r", bad).is_err(), "{bad}");
+        }
     }
 
 }

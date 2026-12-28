@@ -4749,6 +4749,7 @@ fn models_table_valid_entry_loads_and_resolves() {
             provider: "Alpha".to_string(),
             model: "alpha-1".to_string(),
             context_window: 128000,
+            detected: false,
         }]
     );
     assert_eq!(providers.context_window_for("Alpha", "alpha-1"), Some(128000));
@@ -4959,4 +4960,30 @@ fn intelligent_tool_result_trim_parse_is_strict_and_defaults_are_on_8192() {
     assert_eq!(cfg.intelligent_tool_result_trim_threshold_bytes, 8192);
     assert!(cfg.intelligent_tool_result_trim_bypass_extensions.is_empty());
     assert!(cfg.intelligent_tool_result_trim_bypass_paths.is_empty());
+}
+
+
+#[test]
+fn temperature_is_absent_by_default_and_present_when_set() {
+    use crate::client::{build_request_body, request_body_bytes};
+    let mut base = AiConfig::default();
+    base.model = "m".to_string();
+    let messages = vec![ChatMessage::user("hi".to_string())];
+    let mut default = AiConfig::default();
+    default.model = "m".to_string();
+    let base_body = build_request_body(&base, &messages);
+    assert!(base_body.get("temperature").is_none());
+    assert_eq!(
+        request_body_bytes(&base, &messages),
+        request_body_bytes(&default, &messages),
+        "default config bytes are unchanged by the new field"
+    );
+    let mut warm = base.clone();
+    warm.temperature = Some(0.7);
+    let body = build_request_body(&warm, &messages);
+    assert_eq!(body["temperature"], serde_json::json!(0.7));
+    let absent = String::from_utf8(request_body_bytes(&base, &messages)).unwrap();
+    assert!(!absent.contains("temperature"), "{absent}");
+    let present = String::from_utf8(request_body_bytes(&warm, &messages)).unwrap();
+    assert!(present.contains("\"temperature\":0.7"), "{present}");
 }

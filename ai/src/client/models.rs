@@ -116,12 +116,19 @@ pub fn parse_models(body: &str) -> Result<Vec<ModelInfo>, String> {
         // Capabilities, each read tolerantly: a field
         // of an unexpected shape yields None for THAT
         // field and never costs the model its row.
-        // Context: the first USABLE number wins —
-        // OpenRouter's `context_length`, then Groq's
-        // `context_window`.
+        // Context: the first USABLE number wins in the
+        // pinned order — OpenRouter's `context_length`,
+        // `max_model_len`, `top_provider.context_length`,
+        // then Groq's legacy `context_window`.
         let context_length = entry
             .get("context_length")
             .and_then(|c| c.as_u64())
+            .or_else(|| entry.get("max_model_len").and_then(|c| c.as_u64()))
+            .or_else(|| {
+                entry
+                    .pointer("/top_provider/context_length")
+                    .and_then(|c| c.as_u64())
+            })
             .or_else(|| entry.get("context_window").and_then(|c| c.as_u64()));
         // A reported list answers the question either
         // way (Some(true/false)); an absent or

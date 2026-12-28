@@ -2423,12 +2423,13 @@ fn resolve(root: &Path, request: &Request) -> Result<AiConfig, String> {
         })?;
     let providers = AiProviders::load_from_checked(&ai)
         .map_err(|error| format!("ai.toml is invalid: {error}"))?;
-    let cfg = crate::resolve_selection(
+    let mut cfg = crate::resolve_selection(
         &providers,
         &slice,
         &request.selection,
         &root.join("profiles"),
     )?;
+    cfg.config_path = Some(ai.clone());
     if cfg.auth != AuthMethod::None {
         return Err(KEYLESS_ONLY.into());
     }
@@ -4305,6 +4306,38 @@ auth = \"none\"
         let error = resolve(&root, &request).expect_err("invalid metadata rejects");
         assert!(error.contains("[[models]] entry 1"), "{error}");
         assert!(error.contains("context_window"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn profile_runtime_settings_resolve_on_daemon_dispatch_path() {
+        let root = gev_ai::temp::TestDir::new("gev-daemon-profile-runtime");
+        std::fs::create_dir_all(root.join("profiles")).unwrap();
+        std::fs::write(
+            root.join("ai.toml"),
+            "[[providers]]\nname = \"Fixture\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"model-a\"\nauth = \"none\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("profiles").join("work.toml"),
+            "provider = \"Fixture\"\ntemperature = 0.7\nshell_timeout_seconds = 17\nrecording = \"off\"\nmarkdown = \"off\"\nquiet = \"on\"\n",
+        )
+        .unwrap();
+        let mut request = request_from_turn(
+            &Turn::bare("q"),
+            &Selection::NONE,
+            "",
+            LogSetting::Off,
+            None,
+            false,
+        );
+        request.selection.profile = Some("work".to_string());
+        let cfg = resolve(&root, &request).expect("daemon resolves profile runtime settings");
+        assert_eq!(cfg.temperature, Some(0.7));
+        assert_eq!(cfg.shell_timeout_seconds, 17);
+        assert!(!cfg.recording);
+        assert!(!cfg.markdown);
+        assert!(cfg.quiet);
         let _ = std::fs::remove_dir_all(&root);
     }
 

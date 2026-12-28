@@ -1160,6 +1160,7 @@ impl Session {
         outcomes.push(Outcome::Notice(
             "the model printed a tool call as text; asking it to use the shell tool".into(),
         ));
+        self.absorb_context_detection();
         let cfg = self.turn_config.clone().expect("committed turn");
         let key = match self.resolve_request_key(&cfg) {
             KeyResolution::Key(value) => {
@@ -1429,7 +1430,12 @@ impl Session {
         let raw_cwd = Path::new(args.cwd.as_deref().unwrap_or_default());
         let cwd = exec::resolve_lexical_path(&scope.base_cwd, raw_cwd);
         validate_cwd(args.cwd.as_deref(), &scope.base_cwd, &cwd)?;
-        let timeout = args.timeout_s.unwrap_or(exec::DEFAULT_SHELL_TIMEOUT_S);
+        let timeout = args.timeout_s.unwrap_or(
+            self.turn_config
+                .as_ref()
+                .map(|cfg| cfg.shell_timeout_seconds)
+                .unwrap_or(crate::client::DEFAULT_SHELL_TIMEOUT_SECONDS),
+        );
         let env = scope.child_environment(
             self.turn_config
                 .as_ref()
@@ -1690,6 +1696,7 @@ impl Session {
             _ => String::new(),
         };
         self.resolve_tool_result_trims(&assistant_text, Some(assistant_index), outcomes);
+        self.absorb_context_detection();
         let cfg = self
             .turn_config
             .clone()

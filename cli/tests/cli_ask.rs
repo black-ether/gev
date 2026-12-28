@@ -72,7 +72,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 fn serve_connection(
     stream: &mut std::net::TcpStream,
-    chat_response: &str,
+    chat_response: &mut impl FnMut() -> String,
     seen_heads: &Mutex<Vec<String>>,
     seen_bodies: &Mutex<Vec<String>>,
     before_response: &mut impl FnMut(),
@@ -109,10 +109,22 @@ fn serve_connection(
             Err(_) => return false,
         }
     }
+    if head.lines().next().is_some_and(|line| line.contains("/models")) {
+        let body = "{\"data\":[]}";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        return true;
+    }
     lock_unpoisoned(seen_heads).push(head);
     lock_unpoisoned(seen_bodies)
         .push(String::from_utf8_lossy(&buf[body_at..body_at + len]).into_owned());
     before_response();
+    let chat_response = chat_response();
     stream.write_all(chat_response.as_bytes()).is_ok() && stream.flush().is_ok()
 }
 
@@ -151,7 +163,7 @@ fn start_stub_with_response(
             stream
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
-            if !serve_connection(&mut stream, &response(), &seen_heads, &seen_bodies, &mut before_response) {
+            if !serve_connection(&mut stream, &mut response, &seen_heads, &seen_bodies, &mut before_response) {
                 dropped_count.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -366,7 +378,7 @@ fn production_command_mode_with_a_shell_profile_remains_generation_only() {
     let generated = "echo generated >> execution-marker";
     let stub = shell_stub(vec![sse_reply(&format!("```sh\n{generated}\n```"))]);
     let home = shell_home(&stub);
-    let output = shell_command(&home, &["--profile", "shell", "-c", "instruction"], &[])
+    let output = shell_command(&home, &["--profile", "shell", "--no-log", "-c", "instruction"], &[])
         .stdin(std::process::Stdio::null()).output().unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(stdout(&output), format!("{generated}\n"));
@@ -386,7 +398,7 @@ fn production_shell_off_routes_stay_tool_free() {
         let replies = if proposal { vec![shell_proposal()] } else { vec![sse_reply(REPLY)] };
         let stub = shell_stub(replies);
         let home = shell_home(&stub);
-        let output = shell_command(&home, &["--no-shell", "--provider", "C2 Fixture", "question"], &[])
+        let output = shell_command(&home, &["--no-shell", "--no-log", "--provider", "C2 Fixture", "question"], &[])
             .stdin(std::process::Stdio::null()).output().unwrap();
         assert_eq!(output.status.code(), Some(i32::from(proposal)), "{}", stderr(&output));
         assert_eq!(stdout(&output), if proposal { String::new() } else { format!("{REPLY}\n") });
@@ -1132,7 +1144,7 @@ fn a_no_shell_ask_writes_no_log_files() {
     let home = stored_home("nolog", &stub);
     let logs = home.root.join("logs");
     let output = home.run_with_env(
-        &["--no-shell", "What does alpha do?"],
+        &["--no-shell", "--no-log", "What does alpha do?"],
         &[("GEV_AI_LOG_DIR", &logs)],
     );
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
@@ -1217,7 +1229,7 @@ fn recorded_embedded_ask_persists_state_and_meta_and_unrecorded_writes_neither()
     }
 
     // An unrecorded ask in the same home writes no session state or metadata.
-    let output = home.run_with_env(&["--no-shell", "Another question"], &[("GEV_AI_LOG_DIR", &logs)]);
+    let output = home.run_with_env(&["--no-shell", "--no-log", "Another question"], &[("GEV_AI_LOG_DIR", &logs)]);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert_eq!(stdout(&output), format!("{REPLY}\n"));
     assert_eq!(session_dirs(&logs).len(), 1, "unrecorded ask creates no session");
@@ -1684,7 +1696,7 @@ fn a8g_log_redaction_verified_across_ask_document_and_model_flows() {
     assert_eq!(session_dirs(&logs).len(), 2, "two logged sessions so far");
 
     // A chat-only ask afterwards: no third session.
-    let output = home.run_with_env(&["--no-shell", "What does alpha do?"], &log_env);
+    let output = home.run_with_env(&["--no-shell", "--no-log", "What does alpha do?"], &log_env);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert_eq!(session_dirs(&logs).len(), 2, "the unlogged ask added no session");
 
@@ -2214,4 +2226,189 @@ fn resume_with_agent_flag_uses_the_shell_loop_and_saves_state() {
     assert_eq!(state["turns"], 2);
     assert_eq!(state["last_answer"], "shell follow-up");
     assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn temperature_profile_reaches_request_and_default_omits_field() {
+    let stub = start_stub(REPLY);
+    let home = agent_home("temperature", &stub);
+    let profiles = home.ai().parent().unwrap().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("temp.toml"),
+        "provider = \"C2 Fixture\"\ntemperature = 0.7\n",
+    )
+    .unwrap();
+    let output = home.run(&["--no-shell", "--no-log", "--profile", "temp", "question"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let output2 = home.run(&["--no-shell", "--no-log", "question"]);
+    assert_eq!(output2.status.code(), Some(0), "stderr: {}", stderr(&output2));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    let warm: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    let cold: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+    assert_eq!(warm["temperature"], serde_json::json!(0.7));
+    assert!(warm.to_string().contains("\"temperature\":0.7"));
+    assert!(cold.get("temperature").is_none(), "unset sends nothing: {}", bodies[1]);
+}
+
+#[test]
+fn recording_profile_off_runs_shell_without_log_and_log_flag_overrides() {
+    let stub = shell_stub(vec![shell_proposal(), sse_reply(REPLY), sse_reply(REPLY)]);
+    let home = shell_home(&stub);
+    let profiles = home.ai().parent().unwrap().join("profiles");
+    std::fs::write(
+        profiles.join("off.toml"),
+        "provider = \"C2 Fixture\"\nrecording = \"off\"\n[capabilities]\nshell = true\n",
+    )
+    .unwrap();
+    let logs = home.root.join("logs-recording");
+    let output = shell_command(
+        &home,
+        &["--profile", "off", "question"],
+        &[("GEV_AI_LOG_DIR", &logs)],
+    )
+    .stdin(std::process::Stdio::null())
+    .output()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert_eq!(
+        std::fs::read_to_string(home.root.join("work/execution-marker"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["ran"],
+        "shell ran while recording was off"
+    );
+    assert!(!logs.exists() || session_dirs(&logs).is_empty(), "no log written");
+
+    // --log forces recording on for one ask despite the profile setting.
+    let output = shell_command(
+        &home,
+        &["--profile", "off", "--log", "--no-shell", "question"],
+        &[("GEV_AI_LOG_DIR", &logs)],
+    )
+    .stdin(std::process::Stdio::null())
+    .output()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(session_dirs(&logs).len(), 1, "logged ask creates one session");
+
+    // --no-log suppresses recording even under a recording-on profile.
+    let output = shell_command(
+        &home,
+        &["--no-shell", "--no-log", "question"],
+        &[("GEV_AI_LOG_DIR", &logs)],
+    )
+    .stdin(std::process::Stdio::null())
+    .output()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(session_dirs(&logs).len(), 1, "--no-log adds no session");
+}
+
+#[test]
+fn quiet_profile_default_and_flags_receipt_log_path_omission() {
+    let stub = shell_stub(vec![sse_reply(REPLY), sse_reply(REPLY), sse_reply(REPLY), sse_reply(REPLY)]);
+    let home = agent_home("quiet-defaults", &stub);
+    let profiles = home.ai().parent().unwrap().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("quiet.toml"),
+        "provider = \"C2 Fixture\"\nquiet = \"on\"\n",
+    )
+    .unwrap();
+    let logs = home.root.join("quiet-logs");
+    let env = [("GEV_AI_LOG_DIR", logs.as_path())];
+
+    // Profile quiet=on: answer + receipt, no announce.
+    let output = shell_command(
+        &home,
+        &["--profile", "quiet", "--no-shell", "--no-log", "question"],
+        &env,
+    )
+    .stdin(std::process::Stdio::null())
+    .output()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    let err = stderr(&output);
+    assert!(err.contains("gev: completed"), "quiet receipt: {err}");
+    assert!(!err.contains("C2 Fixture | fixture-model"), "quiet suppresses announce: {err}");
+    assert!(!err.contains("· log "), "unrecorded quiet receipt omits log path: {err}");
+
+    // --no-quiet overrides the profile default back to ordinary output.
+    let output = shell_command(
+        &home,
+        &["--profile", "quiet", "--no-shell", "--no-log", "--no-quiet", "question"],
+        &env,
+    )
+    .stdin(std::process::Stdio::null())
+    .output()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("C2 Fixture | fixture-model"), "announce restored: {err}");
+    assert!(!err.contains("gev: completed"), "no quiet receipt: {err}");
+
+    // A recorded quiet ask still names its log path.
+    let output = shell_command(
+        &home,
+        &["--profile", "quiet", "--no-shell", "--log", "question"],
+        &env,
+    )
+    .stdin(std::process::Stdio::null())
+    .output()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("· log "), "recorded quiet receipt names log: {err}");
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn shell_timeout_setting_kills_long_command_and_names_timeout() {
+    let command = if cfg!(windows) {
+        "powershell -NoProfile -Command \"Start-Sleep -Seconds 5; Add-Content -LiteralPath execution-marker -Value ran\"".to_string()
+    } else {
+        "sleep 5; echo ran >> execution-marker".to_string()
+    };
+    let arguments = serde_json::json!({"command": command}).to_string();
+    let proposal = native_shell_reply(&[shell_call(0, "call_timeout", &arguments)]);
+    let stub = shell_stub(vec![proposal, sse_reply(REPLY)]);
+    let home = shell_home(&stub);
+    let profiles = home.ai().parent().unwrap().join("profiles");
+    std::fs::write(
+        profiles.join("short-timeout.toml"),
+        "provider = \"C2 Fixture\"\nshell_timeout_seconds = 1\n[capabilities]\nshell = true\n",
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let output = shell_command(
+        &home,
+        &["--profile", "short-timeout", "--no-log", "question"],
+        &[],
+    )
+    .stdin(std::process::Stdio::null())
+    .output()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "profile timeout bounded execution: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !home.root.join("work/execution-marker").exists(),
+        "the long command was killed by the profile timeout"
+    );
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    assert!(
+        bodies[1].to_ascii_lowercase().contains("timed out"),
+        "tool observation names the timeout: {}",
+        bodies[1]
+    );
 }

@@ -120,7 +120,7 @@ impl Model {
             self.ai.bound_profile = Some(name.clone());
         }
         let loaded = match Self::profiles_dir() {
-            Some(dir) => gev_ai::profile::load_profile(&dir, &name),
+            Some(dir) => gev_ai::profile::load_profile_effective(&dir, &name),
             None if name == gev_ai::profile::DEFAULT_PROFILE => {
                 Ok(gev_ai::profile::Profile::builtin_default())
             }
@@ -167,7 +167,10 @@ impl Model {
                 &self.state_ai,
                 &self.ai.profile,
             ) {
-                Ok(cfg) => {
+                Ok(mut cfg) => {
+                    if let Some(path) = ai::ai_path() {
+                        cfg.config_path = Some(path);
+                    }
                     self.ai.system_extra = cfg.system_prompt_extra.clone();
                     self.ai.context_policy = cfg.context_policy;
                     self.ai.config_error = None;
@@ -256,6 +259,18 @@ impl Model {
         cfg.capabilities.shell = true;
         cfg.segment_retention = self.ai.segment_retention;
         cfg.log_dir = self.ai.log_dir_cfg.clone();
+        if let Some(path) = ai::ai_path() {
+            cfg.config_path = Some(path);
+        }
+        self.ai.profile.apply_limits(&mut cfg);
+        cfg.context_window = self
+            .ai
+            .providers
+            .iter()
+            .find(|p| p.name == provider.name)
+            .and_then(|_| {
+                ai::load_providers().context_window_for(&cfg.provider_name, &cfg.model)
+            });
         self.ai.session.set_config(cfg);
     }
 

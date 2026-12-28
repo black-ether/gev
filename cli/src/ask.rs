@@ -25,11 +25,16 @@ pub(super) struct AskSpec {
     pub(super) file: Option<String>,
     pub(super) selection: Selection,
     pub(super) log: bool,
+    pub(super) no_log: bool,
     pub(super) longer: bool,
     /// `--raw`: print committed answers unrendered.
     pub(super) raw: bool,
+    /// `--markdown`: force markdown rendering over a profile's off default.
+    pub(super) markdown: bool,
     /// `--quiet`: answer on stdout, one receipt line on stderr.
     pub(super) quiet: bool,
+    /// `--no-quiet`: force ordinary output over a profile's quiet default.
+    pub(super) no_quiet: bool,
     /// `--sfx` / `--no-sfx`: applies this run and persists to
     /// ai.toml. `None` leaves the configured setting alone.
     pub(super) sfx: Option<bool>,
@@ -80,6 +85,17 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
             return 1;
         }
         let log_dir_cfg = AiProviders::load_from(&ai_path).log_dir;
+        let (profile_recording, profile_markdown, profile_quiet) =
+            profile_presentation(&ai_path, state_path.as_deref(), spec.selection.profile.as_deref());
+        let recording = if spec.log {
+            true
+        } else if spec.no_log {
+            false
+        } else {
+            profile_recording
+        };
+        let markdown = effective_markdown(spec.markdown, spec.raw, profile_markdown);
+        let _quiet = effective_quiet(spec.quiet, spec.no_quiet, profile_quiet);
         let session = spec.session.as_ref().map(|value| {
             if value == "new" {
                 daemon::SessionSel::create()
@@ -87,12 +103,12 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
                 daemon::SessionSel::resume(value.clone())
             }
         });
-        deliver_plain(spec.raw, daemon::ask(
+        deliver_plain(!markdown, daemon::ask(
             &turn,
             &spec.selection,
             CLI_SYSTEM_PROMPT,
             &ai_path,
-            spec.log,
+            recording,
             log_dir_cfg.as_deref(),
             session,
             spec.detach,
@@ -107,17 +123,80 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
             Ok(prepared) => prepared,
             Err(code) => return code,
         };
+        let raw = !effective_markdown(spec.markdown, spec.raw, prepared.config.markdown);
+        let quiet = effective_quiet(spec.quiet, spec.no_quiet, prepared.config.quiet);
         dispatch_after_prepare(
             &turn,
             prepared,
             spec.log,
+            spec.no_log,
             spec.longer,
-            spec.raw,
-            spec.quiet,
+            raw,
+            quiet,
             spec.sfx,
             &ai_path,
             state_path.as_deref(),
         )
+    }
+}
+
+pub(crate) fn effective_markdown(
+    flag_markdown: bool,
+    flag_raw: bool,
+    profile_markdown: bool,
+) -> bool {
+    if flag_markdown {
+        true
+    } else if flag_raw {
+        false
+    } else {
+        profile_markdown
+    }
+}
+
+pub(crate) fn effective_quiet(flag_quiet: bool, flag_no_quiet: bool, profile_quiet: bool) -> bool {
+    if flag_quiet {
+        true
+    } else if flag_no_quiet {
+        false
+    } else {
+        profile_quiet
+    }
+}
+
+fn profile_presentation(
+    ai_path: &std::path::Path,
+    state_path: Option<&std::path::Path>,
+    profile_arg: Option<&str>,
+) -> (bool, bool, bool) {
+    let defaults = (
+        gev_ai::client::DEFAULT_RECORDING,
+        gev_ai::client::DEFAULT_MARKDOWN,
+        gev_ai::client::DEFAULT_QUIET,
+    );
+    let slice = match state_path {
+        Some(path) => gev_ai::aistate::load_from_path_checked(path).unwrap_or_default(),
+        None => gev_ai::aistate::AiSlice::default(),
+    };
+    let name = match gev_ai::profile::active_profile_name(
+        &slice,
+        gev_ai::profile::Frontend::Cli,
+        profile_arg,
+    ) {
+        Ok(name) => name,
+        Err(_) => return defaults,
+    };
+    let profiles_dir = ai_path
+        .parent()
+        .map(|dir| dir.join("profiles"))
+        .unwrap_or_default();
+    match gev_ai::profile::load_profile_effective(&profiles_dir, &name) {
+        Ok(profile) => (
+            profile.recording.unwrap_or(defaults.0),
+            profile.markdown.unwrap_or(defaults.1),
+            profile.quiet.unwrap_or(defaults.2),
+        ),
+        Err(_) => defaults,
     }
 }
 
@@ -236,6 +315,7 @@ pub(super) fn run_turn(
     store: Option<Store>,
     log_dir_cfg: Option<&str>,
     log: bool,
+    no_log: bool,
     announce: &str,
     system_prompt: &str,
     kind: gev_ai::context::HostPromptKind,
@@ -244,7 +324,7 @@ pub(super) fn run_turn(
     if !quiet {
         eprintln!("{announce}");
     }
-    let setting = Setting::resolve(cfg, kind, log, log_dir_cfg, &env_get);
+    let setting = Setting::resolve(cfg, kind, log, no_log, log_dir_cfg, &env_get);
     let sink = (setting != Setting::Off).then(Diagnostics::stderr).flatten();
     let mut driver = session_driver::Driver::new_embedded(cfg.clone(), store, system_prompt, kind, setting);
     let mut output = session_driver::Output::default();

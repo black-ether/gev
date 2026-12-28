@@ -340,6 +340,11 @@ fn ask_flags_lead_and_the_question_follows() {
     // --quiet leads and combines with -a/--longer.
     let parsed = parse_ask_args(&tokens(&["--quiet", "-a", "--longer", "hello"])).unwrap();
     assert!(parsed.quiet && parsed.shell == Some(true) && parsed.longer);
+
+    // The profile-default overrides parse too.
+    let parsed = parse_ask_args(&tokens(&["--markdown", "--no-quiet", "--no-log", "hello"])).unwrap();
+    assert!(parsed.markdown && parsed.no_quiet && parsed.no_log);
+    assert!(!parsed.raw && !parsed.quiet && !parsed.log);
 }
 
 #[test]
@@ -1579,6 +1584,7 @@ fn advanced_help_groups_the_moved_machinery() {
         "gev -c \"instruction\"",
         "gev -c --shell <name> \"…\"",
         "gev --log \"question\"",
+        "gev --no-log \"question\"",
         "gev config list",
         "gev config set <key> <value>",
         "gev config unset <key>",
@@ -1598,8 +1604,12 @@ fn advanced_help_groups_the_moved_machinery() {
     assert!(all.contains("Shell execution is on by default;"));
     assert!(all.contains("-a/--agent is accepted and does nothing."));
     assert!(all.contains("force recording this ask"));
-    assert!(all.contains("Asks record by default (shell is on); --log forces"));
+    assert!(all.contains("skip recording this ask"));
+    assert!(all.contains("Asks record by default from the profile's recording setting;"));
+    assert!(all.contains("--log and --no-log override for one ask."));
     assert!(all.contains("Recordings: ~/.gev/sessions (GEV_AI_LOG_DIR overrides)."));
+    assert!(all.contains("gev --markdown \"…\""));
+    assert!(all.contains("gev --no-quiet \"…\""));
     assert!(!all.contains("Empty GEV_AI_LOG_DIR"), "logging fine print lives in docs");
     assert!(!all.contains("leading --log"), "logging fine print lives in docs");
     assert!(all.contains("gev config list"), "config verbs are advertised");
@@ -1912,6 +1922,16 @@ impl FlowStub {
             .filter(|h| h.contains("/chat/completions"))
             .collect()
     }
+    fn chat_bodies(&self) -> Vec<String> {
+        let heads = self.heads();
+        let bodies = self.bodies();
+        heads
+            .into_iter()
+            .zip(bodies)
+            .filter(|(head, _)| head.contains("/chat/completions"))
+            .map(|(_, body)| body)
+            .collect()
+    }
     /// The request bodies, verbatim, in
     /// arrival order (the A8h flow tests read
     /// the system message off the wire here).
@@ -1948,6 +1968,7 @@ fn flow_ask(
             &cfg,
             store,
             log_dir_cfg.as_deref(),
+            false,
             false,
             false,
         ) {
@@ -2239,6 +2260,7 @@ fn a8b_cli_setup_is_usable_by_the_editor_surface() {
         Some(store),
         None,
         false,
+        false,
         "Stub Interop | test",
         CLI_SYSTEM_PROMPT,
         gev_ai::context::HostPromptKind::Cli,
@@ -2306,10 +2328,11 @@ fn a8d_dispatch_proceeds_after_configuration_changed_since_prepare() {
         log_dir_cfg.as_deref(),
         false,
         false,
+        false,
     )
     .expect("the operation keeps the prepared configuration and dispatches");
     assert_eq!(answer, FLOW_REPLY);
-    let heads = stub.bodies();
+    let heads = stub.chat_bodies();
     assert_eq!(heads.len(), 1, "one request reached the prepared endpoint");
     assert!(heads[0].contains("stub/alpha-1"), "prepared model used: {}", heads[0]);
     assert_eq!(stub.dropped(), 0);
@@ -2698,6 +2721,7 @@ fn se1_f_predispatch_accepts_equivalent_default_capabilities() {
         log_dir_cfg.as_deref(),
         false,
         false,
+        false,
     )
     .expect("the prepared configuration still dispatches");
     assert_eq!(answer, FLOW_REPLY);
@@ -2729,6 +2753,7 @@ fn a8d_predispatch_ignores_an_unrelated_providers_change() {
         &cfg,
         store,
         log_dir_cfg.as_deref(),
+        false,
         false,
         false,
     )
@@ -2809,6 +2834,7 @@ fn a8d_predispatch_refuses_a_change_made_during_interactive_setup() {
         log_dir_cfg.as_deref(),
         false,
         false,
+        false,
     );
     assert_eq!(result.as_deref(), Ok(FLOW_REPLY), "the prepared configuration dispatches");
     assert_eq!(stub.chat_heads().len(), 1, "one request reached the prepared endpoint");
@@ -2844,6 +2870,7 @@ fn flow_command(
             store,
             log_dir_cfg.as_deref(),
             false,
+            false,
             dialect,
             basis,
         ) {
@@ -2871,7 +2898,7 @@ fn a8h_command_flow_sends_the_dialect_prompt() {
     );
     assert_eq!(code, 0);
     assert_eq!(answer.as_deref(), Some(FLOW_REPLY));
-    let bodies = stub.bodies();
+    let bodies = stub.chat_bodies();
     assert_eq!(bodies.len(), 1);
     assert!(
         bodies[0].contains("The user's shell is PowerShell 7."),
@@ -2899,7 +2926,7 @@ fn a8h_command_flow_sends_the_dialect_prompt() {
         ShellBasis::Explicit,
     );
     assert_eq!(code, 0);
-    let bodies = stub.bodies();
+    let bodies = stub.chat_bodies();
     assert_eq!(bodies.len(), 2);
     assert!(
         bodies[1].contains("The user's shell is Windows PowerShell 5.1."),
@@ -2930,6 +2957,7 @@ fn a8h_command_dispatch_proceeds_after_configuration_change() {
         &cfg,
         store,
         log_dir_cfg.as_deref(),
+        false,
         false,
         ShellDialect::Bash,
         ShellBasis::Explicit,
@@ -2973,7 +3001,7 @@ fn a8h_command_overrides_compose_and_write_no_state() {
     );
     assert_eq!(code, 0, "the override command generation sends");
     assert_eq!(answer.as_deref(), Some(FLOW_REPLY));
-    let bodies = stub.bodies();
+    let bodies = stub.chat_bodies();
     assert_eq!(bodies.len(), 1);
     assert!(
         bodies[0].contains("stub/beta-9"),
@@ -4723,6 +4751,8 @@ fn longer_loop_runs_two_turns_in_one_recorded_session_and_ignores_empty_lines() 
         Some(&home.state()),
         true,
         false,
+        false,
+        false,
         &latch,
         read,
     );
@@ -4751,7 +4781,7 @@ fn longer_loop_runs_two_turns_in_one_recorded_session_and_ignores_empty_lines() 
     let meta: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("meta.json")).unwrap()).unwrap();
     assert_eq!(meta["turns"], 2);
-    let bodies = stub.bodies();
+    let bodies = stub.chat_bodies();
     assert_eq!(bodies.len(), 2);
     assert!(bodies[0].contains("first question"));
     assert!(bodies[1].contains("first question"));
@@ -4806,11 +4836,13 @@ fn longer_loop_works_with_agent_shell_enabled() {
         Some(&home.state()),
         true,
         false,
+        false,
+        false,
         &latch,
         read,
     );
     assert_eq!(code, 0);
-    let bodies = stub.bodies();
+    let bodies = stub.chat_bodies();
     assert_eq!(bodies.len(), 2);
     assert!(bodies[0].contains("\"tools\""), "shell advertised: {}", bodies[0]);
     assert!(bodies[1].contains("first question"));
@@ -4826,4 +4858,19 @@ fn longer_loop_works_with_agent_shell_enabled() {
         serde_json::from_slice(&std::fs::read(dirs[0].join("state.json")).unwrap()).unwrap();
     assert_eq!(state["turns"], 2);
     assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn markdown_and_quiet_profile_defaults_and_flag_overrides() {
+    use crate::ask::{effective_markdown, effective_quiet};
+    // markdown: profile default applies unless --raw/--markdown override.
+    assert!(effective_markdown(false, false, true));
+    assert!(!effective_markdown(false, false, false));
+    assert!(!effective_markdown(false, true, true));
+    assert!(effective_markdown(true, false, false));
+    // quiet: profile default applies unless --quiet/--no-quiet override.
+    assert!(!effective_quiet(false, false, false));
+    assert!(effective_quiet(false, false, true));
+    assert!(effective_quiet(true, false, false));
+    assert!(!effective_quiet(false, true, true));
 }
