@@ -58,9 +58,9 @@ pub fn shell_tool_declaration(dialect: &str, default_cwd: &str) -> serde_json::V
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string"},
-                    "cwd": {"type": "string"},
-                    "timeout_s": {"type": "integer", "minimum": 1}
+                    "command": {"type": "string", "description": "The command to run in the resolved shell."},
+                    "cwd": {"type": "string", "description": "Optional. Omit unless the command must run elsewhere: it already runs in the pinned invocation directory. When given, a path relative to that directory (or absolute) naming an existing directory; ~ is not expanded. Do not repeat the folder in both cwd and the command path."},
+                    "timeout_s": {"type": "integer", "minimum": 1, "description": "Optional. Omit: the default is 300 seconds. Only set it for a command known to need longer."}
                 },
                 "required": ["command"],
                 "additionalProperties": false

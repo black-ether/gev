@@ -300,13 +300,14 @@ fn shell_hands_model_inputs_to_the_os() {
             _ => None,
         })
         .collect();
-    assert_eq!(results.len(), 4, "all four calls reach the shell layer: {outcomes:?}");
-    assert!(!outcomes
+    // The nonexistent-cwd call is refused before spawn with the
+    // fault named; the other three reach the shell layer.
+    assert_eq!(results.len(), 3, "three calls reach the shell layer: {outcomes:?}");
+    assert!(outcomes
         .iter()
         .any(|outcome| matches!(outcome, Outcome::ExecutionRefused { .. })));
     assert_eq!(results[&ExecutionId(1)].outcome, "exited");
     assert_eq!(results[&ExecutionId(1)].exit_code, Some(0));
-    assert_eq!(results[&ExecutionId(2)].outcome, "spawn_failed");
     assert_eq!(results[&ExecutionId(3)].outcome, "exited");
     assert_eq!(results[&ExecutionId(3)].exit_code, Some(0));
     assert_eq!(results[&ExecutionId(4)].outcome, "exited");
@@ -326,8 +327,8 @@ fn shell_hands_model_inputs_to_the_os() {
         .collect();
     assert_eq!(tools.len(), 4, "{tools:?}");
     assert!(
-        tools[1].contains("spawn failed") && !tools[1].contains("execution refused"),
-        "nonexistent cwd is a spawn tool error: {}",
+        tools[1].contains("does not exist") && tools[1].contains("Omit cwd"),
+        "nonexistent cwd is refused instructively: {}",
         tools[1]
     );
     assert!(tools[3].contains("kept"), "{}", tools[3]);

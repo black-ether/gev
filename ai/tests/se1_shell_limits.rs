@@ -401,7 +401,7 @@ fn se1_result_observations_cover_variants_cleanup_counts_and_inert_delimiters() 
 
     let obs = observations(&session);
     assert_eq!(obs.len(), 7, "{obs:?}");
-    assert!(obs[0].contains("exited 0") && obs[0].contains("cleanup complete"), "{}", obs[0]);
+    assert!(obs[0].contains("exited 0") && !obs[0].contains("cleanup"), "{}", obs[0]);
     assert!(obs[0].contains("cwd ") && obs[0].contains("bash"), "{}", obs[0]);
     assert!(obs[1].contains("signalled 9") && obs[1].contains("cleanup survivors possible"), "{}", obs[1]);
     assert!(obs[2].contains("timed out"), "{}", obs[2]);
@@ -414,10 +414,10 @@ fn se1_result_observations_cover_variants_cleanup_counts_and_inert_delimiters() 
         obs[2]
     );
     assert!(obs[3].contains("cancelled"), "{}", obs[3]);
-    assert!(obs[4].contains("spawn failed: provably never ran"), "{}", obs[4]);
+    assert!(obs[4].contains("did not run: provably never ran"), "{}", obs[4]);
     assert!(obs[5].contains("uncertain: may have run"), "{}", obs[5]);
     assert!(obs[5].contains("cleanup failed: reader still blocked"), "{}", obs[5]);
-    assert!(obs[6].contains("exited 5") && obs[6].contains("cleanup complete"), "{}", obs[6]);
+    assert!(obs[6].contains("exited 5") && !obs[6].contains("cleanup"), "{}", obs[6]);
     // Delimiters in native tool output stay literal and inert.
     assert!(obs[6].contains("<:SHELL_Start:>"), "{}", obs[6]);
     assert!(obs[6].contains("<:SHELL_End:>"), "{}", obs[6]);

@@ -380,22 +380,22 @@ fn format_execution_observation(
         ExecOutcome::Signalled(sig) => format!("signalled {sig}"),
         ExecOutcome::TimedOut => "timed out".to_string(),
         ExecOutcome::Cancelled => "cancelled".to_string(),
-        ExecOutcome::SpawnFailed(reason) => format!("spawn failed: {reason}"),
+        ExecOutcome::SpawnFailed(reason) => format!("did not run: {reason}"),
         ExecOutcome::Uncertain(reason) => format!("uncertain: {reason}"),
     };
     match &result.cleanup {
-        CleanupStatus::Complete => summary.push_str(", cleanup complete"),
+        // Routine success is record detail, not model signal.
+        CleanupStatus::Complete => {}
         CleanupStatus::SurvivorsPossible => summary.push_str(", cleanup survivors possible"),
         CleanupStatus::Failed(failure) => {
             summary.push_str(&format!(", cleanup failed: {}", failure.reason));
         }
     }
     let mut out = format!(
-        "[gev executed: {}, cwd {}, {}, {}ms]",
+        "[gev executed: {}, cwd {}, {}]",
         dialect.as_str(),
         cwd,
-        summary,
-        result.duration.as_millis()
+        summary
     );
     if let Some(stream) = &result.stream {
         if !stream.complete || stream.unobserved_remaining_possible {

@@ -1333,6 +1333,7 @@ impl Session {
         let scope = self.exec_scope.as_ref().expect("scope resolved above");
         let raw_cwd = Path::new(args.cwd.as_deref().unwrap_or_default());
         let cwd = exec::resolve_lexical_path(&scope.base_cwd, raw_cwd);
+        validate_cwd(args.cwd.as_deref(), &scope.base_cwd, &cwd)?;
         let timeout = args.timeout_s.unwrap_or(exec::DEFAULT_SHELL_TIMEOUT_S);
         let env = scope.child_environment(
             self.turn_config
@@ -1698,8 +1699,53 @@ fn bounded_result(text: String, limits: OutputLimits) -> String {
     }
 }
 
+/// Refuse a model-supplied cwd that cannot run, with the fault and
+/// the fix named: an opaque spawn error (Win32 267) left a small
+/// model varying the command for 59 rounds while the broken
+/// argument stayed. Omitted/empty cwd always runs in the base.
+fn validate_cwd(raw: Option<&str>, base: &Path, resolved: &Path) -> Result<(), String> {
+    let Some(raw) = raw.filter(|raw| !raw.is_empty()) else {
+        return Ok(());
+    };
+    if resolved.is_dir() {
+        return Ok(());
+    }
+    let fault = if resolved.exists() {
+        format!("cwd '{raw}' is a file, not a directory")
+    } else {
+        format!("cwd '{raw}' does not exist")
+    };
+    Err(format!(
+        "{fault} (resolved to {}). Omit cwd to run in {}, or pass an existing directory relative to it. Do not repeat the folder in both cwd and the command path.",
+        resolved.display(),
+        base.display()
+    ))
+}
+
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn validate_cwd_names_the_fault_and_the_fix() {
+        let base = std::env::temp_dir();
+        // Omitted and empty always pass; an existing dir passes.
+        assert!(super::validate_cwd(None, &base, &base).is_ok());
+        assert!(super::validate_cwd(Some(""), &base, &base).is_ok());
+        assert!(super::validate_cwd(Some("."), &base, &base).is_ok());
+        // The Ollama-study trap: hallucinated POSIX home.
+        let resolved = base.join("home/user/code");
+        let err = super::validate_cwd(Some("/home/user/code"), &base, &resolved)
+            .unwrap_err();
+        assert!(err.contains("cwd '/home/user/code' does not exist"), "{err}");
+        assert!(err.contains("Omit cwd to run in"), "{err}");
+        // A file is not a directory.
+        let file = base.join(format!("gev-cwd-test-{}", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        let err = super::validate_cwd(Some("f"), &base, &file).unwrap_err();
+        assert!(err.contains("is a file, not a directory"), "{err}");
+        let _ = std::fs::remove_file(&file);
+    }
+
     use super::*;
 
     fn result(id: &str, text: &str) -> ToolResult {

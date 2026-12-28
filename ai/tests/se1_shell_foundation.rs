@@ -529,7 +529,7 @@ fn se1_missing_executable_spawn_fails() {
         assert_eq!(ends.len(), 1);
         assert_eq!(ends[0]["outcome"], "spawn_failed");
         let obs = observations(&session);
-        assert!(obs.iter().any(|o| o.contains("spawn failed")), "{obs:?}");
+        assert!(obs.iter().any(|o| o.contains("did not run")), "{obs:?}");
     }
 }
 
