@@ -1021,6 +1021,61 @@ fn path_like_arguments_are_rejected_before_any_request() {
 }
 
 #[test]
+fn near_miss_subcommands_are_rejected_before_any_request() {
+    let stub = start_stub(REPLY);
+    let home = stored_home("near-miss", &stub);
+    for (arg, intended) in [
+        ("conifg", "config"),
+        ("sesion", "session"),
+        ("modle", "model"),
+        ("porfile", "profile"),
+    ] {
+        let output = home.run(&[arg]);
+        assert_eq!(output.status.code(), Some(2), "{arg}: {}", stderr(&output));
+        assert_eq!(stdout(&output), "", "{arg} prints no answer");
+        let err = stderr(&output);
+        assert!(
+            err.contains(&format!("did you mean gev {intended}?")),
+            "{arg} names the intended subcommand: {err}"
+        );
+    }
+    assert!(stub.heads().is_empty(), "no model request was made");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn near_miss_guard_skips_short_words_and_keeps_passthrough_and_double_dash_override() {
+    let stub = start_stub(REPLY);
+    let home = stored_home("near-miss-pass", &stub);
+    for (args, question) in [
+        (&["hey"][..], "hey"),
+        (&["opn"][..], "opn"),
+        (&["what", "is", "config"][..], "what is config"),
+        (&["--", "conifg"][..], "conifg"),
+    ] {
+        let output = home.run(args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {}", stderr(&output));
+        assert_eq!(stdout(&output), format!("{REPLY}\n"), "{args:?}");
+        let bodies = stub.bodies();
+        assert!(
+            bodies.last().is_some_and(|body| body.contains(question)),
+            "{args:?} sent the question {question:?}: {bodies:?}"
+        );
+    }
+    assert_eq!(stub.bodies().len(), 4, "one ask per passthrough");
+    // `--` bypasses only the near-miss guard: the path-like guard still fires.
+    let output = home.run(&["--", "main.rs"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("looks like a file path"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(stub.bodies().len(), 4, "the rejected path sent nothing");
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
 fn no_configuration_is_a_named_refusal() {
     let home = TempHome::new("noconfig");
     let output = home.run(&["hello", "there"]);

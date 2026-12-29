@@ -15,8 +15,8 @@
 //! REMOVED from the design): the one direct AI
 //! invocation form, `gev "question"` (shape-checked
 //! per R3.2 — the path-like guard has no override;
-//! Jojo removed the `--` delimiter mechanism
-//! entirely), plus `--help`, `--version`.
+//! `--` exists solely as the near-miss subcommand
+//! guard's override), plus `--help`, `--version`.
 //! Document-free questions only.
 //!
 //! A leading `--log` requests research recording. An embedded ask
@@ -171,7 +171,7 @@ use std::ffi::OsString;
 
 use ask::{ask, AskSpec};
 use command::{command_route, parse_command_args};
-use document::path_like_input;
+use document::{near_miss_subcommand, path_like_input};
 use model_cmd::model;
 use shell::SUPPORTED_SHELLS;
 
@@ -357,7 +357,9 @@ fn text_args(args: &[OsString]) -> Vec<String> {
 // The first non-flag token starts the question;
 // every remaining token joins it, and a `--` token
 // among them is a usage error — flags never appear
-// inside a question. Parsing is pure (no I/O), so
+// inside a question. A leading `--` before the
+// question only sets the near-miss guard override.
+// Parsing is pure (no I/O), so
 // the whole grammar is unit-pinnable; the route
 // then applies the path-like guard to the question
 // tokens exactly as the pre-A8f grammar did, and
@@ -392,13 +394,14 @@ struct AskArgs {
     /// `None` — flags only, or no arguments at
     /// all — leaves the question to piped stdin.
     question_tokens: Option<Vec<String>>,
+    /// A leading `--` bypasses only the near-miss subcommand guard.
+    near_miss_bypass: bool,
 }
 
 #[derive(Debug)]
 enum AskParseError {
-    /// A leading `--` token that is not an ask
-    /// flag (this is also where a bare `--` lands:
-    /// the delimiter mechanism does not exist).
+    /// A leading `--` token that is not an ask flag
+    /// and not the bare `--` near-miss guard override.
     UnknownFlag(String),
     /// A value flag with no value after it (or
     /// another flag where its value belongs).
@@ -475,6 +478,7 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
         session: None,
         detach: false,
         question_tokens: None,
+        near_miss_bypass: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -566,6 +570,11 @@ fn parse_ask_args(args: &[String]) -> Result<AskArgs, AskParseError> {
                     _ => parsed.model = Some(value),
                 }
                 i += 2;
+            }
+            "--" => {
+                parsed.near_miss_bypass = true;
+                i += 1;
+                break;
             }
             _ if arg.starts_with("--") => {
                 return Err(AskParseError::UnknownFlag(arg.to_string()));
@@ -713,6 +722,15 @@ fn ai_route(
         (false, backend, _) => backend,
     };
     if let Some(tokens) = &parsed.question_tokens {
+        if tokens.len() == 1 && !parsed.near_miss_bypass {
+            if let Some(intended) = near_miss_subcommand(&tokens[0]) {
+                eprintln!(
+                    "gev: unknown subcommand '{}' — did you mean gev {intended}?",
+                    tokens[0]
+                );
+                return 2;
+            }
+        }
         if let Some(input) = path_like_input(tokens) {
             eprintln!(
                 "gev: {input} looks like a file path — open it with \

@@ -34,7 +34,71 @@ pub(super) fn token_is_path_like(token: &str) -> bool {
     Path::new(token).exists()
 }
 
-/// The input to name in the rejection message,
+/// Local subcommands a near-miss single-word ask may be a typo of.
+const SUBCOMMANDS: &[&str] = &[
+    "open", "new", "session", "model", "profile", "config", "ext",
+];
+
+/// A near-miss suggestion for a single bare ask token, using Damerau edit
+/// distance 1 (an adjacent swap counts as one edit). Tokens shorter than
+/// four characters are never near-misses, and exact matches are not typos.
+pub(super) fn near_miss_subcommand(token: &str) -> Option<&'static str> {
+    if token.chars().count() < 4 {
+        return None;
+    }
+    SUBCOMMANDS
+        .iter()
+        .copied()
+        .find(|subcommand| is_one_edit_away(token, subcommand))
+}
+
+fn is_one_edit_away(input: &str, target: &str) -> bool {
+    if input == target {
+        return false;
+    }
+    let a: Vec<char> = input.chars().collect();
+    let b: Vec<char> = target.chars().collect();
+    match a.len().cmp(&b.len()) {
+        std::cmp::Ordering::Equal => {
+            let diffs: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+            match diffs.as_slice() {
+                [_] => true,
+                [first, second]
+                    if *second == *first + 1
+                        && a[*first] == b[*second]
+                        && a[*second] == b[*first] =>
+                {
+                    true
+                }
+                _ => false,
+            }
+        }
+        std::cmp::Ordering::Less => one_insertion_away(&a, &b),
+        std::cmp::Ordering::Greater => one_insertion_away(&b, &a),
+    }
+}
+
+fn one_insertion_away(shorter: &[char], longer: &[char]) -> bool {
+    if longer.len() != shorter.len() + 1 {
+        return false;
+    }
+    let (mut si, mut li) = (0usize, 0usize);
+    let mut skipped = false;
+    while si < shorter.len() {
+        if shorter[si] == longer[li] {
+            si += 1;
+            li += 1;
+        } else if !skipped {
+            skipped = true;
+            li += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// The input to name in the rejection message,/// The input to name in the rejection message,
 /// when the implicit-ask tokens are path-like:
 /// a single path-like token, or the two-path-token
 /// shape (first AND second tokens path-like).

@@ -264,16 +264,50 @@ fn two_path_tokens_are_path_like_but_a_sentence_is_not() {
 }
 
 #[test]
-fn the_delimiter_is_not_special() {
-    // Jojo's decision (A8b correction): the `--`
-    // delimiter mechanism is REMOVED — there is
-    // no bypass for the path-like guard. A `--`
-    // first token falls under the ordinary
-    // unknown-flag handling: a usage error,
-    // whether alone or followed by anything.
+fn the_delimiter_only_overrides_the_near_miss_guard() {
+    // `--` is accepted solely as the near-miss guard's override; it does not
+    // bypass the path-like guard or flag placement rules.
     assert_eq!(run(&tokens(&["--"])), 2);
     assert_eq!(run(&tokens(&["--", "main.rs"])), 2);
-    assert_eq!(run(&tokens(&["--", "what", "is", "this"])), 2);
+    let parsed = parse_ask_args(&tokens(&["--", "conifg"])).unwrap();
+    assert!(parsed.near_miss_bypass);
+    assert_eq!(
+        parsed.question_tokens.as_deref(),
+        Some(&["conifg".to_string()][..])
+    );
+    let parsed = parse_ask_args(&tokens(&["--", "what", "is", "this"])).unwrap();
+    assert!(parsed.near_miss_bypass);
+    assert_eq!(
+        parsed.question_tokens.as_deref(),
+        Some(&["what".to_string(), "is".to_string(), "this".to_string()][..])
+    );
+    assert!(matches!(
+        parse_ask_args(&tokens(&["--", "--log"])),
+        Err(AskParseError::FlagInQuestion(_))
+    ));
+}
+
+#[test]
+fn near_miss_subcommands_use_damerau_distance_one_and_skip_short_tokens() {
+    for (arg, expected) in [
+        ("conifg", Some("config")),
+        ("sesion", Some("session")),
+        ("modle", Some("model")),
+        ("porfile", Some("profile")),
+        ("confag", Some("config")),
+        ("exts", Some("ext")),
+        ("hey", None),
+        ("opn", None),
+        ("nwe", None),
+        ("config", None),
+        ("what", None),
+    ] {
+        assert_eq!(near_miss_subcommand(arg), expected, "{arg}");
+    }
+    // The guard fires before any config load or request.
+    for arg in ["conifg", "sesion", "modle", "porfile"] {
+        assert_eq!(run(&tokens(&[arg])), 2, "{arg}");
+    }
 }
 
 #[test]
