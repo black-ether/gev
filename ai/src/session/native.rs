@@ -1475,7 +1475,6 @@ impl Session {
             Some(env) => env.clone(),
             None => std::env::vars_os().collect::<Vec<(OsString, OsString)>>(),
         };
-        let source = exec::sanitize_environment(&source);
         let names: Vec<OsString> = self
             .turn_config
             .as_ref()
@@ -1484,6 +1483,13 @@ impl Session {
             .map(OsString::from)
             .into_iter()
             .collect();
+        let allowlist = self
+            .turn_config
+            .as_ref()
+            .map(|cfg| cfg.shell_env_allowlist.as_slice())
+            .unwrap_or(&[]);
+        let source = exec::filter_secret_environment(&source, allowlist, &names);
+        let source = exec::sanitize_environment(&source);
         #[cfg(any(windows, unix))]
         let discovered = {
             #[cfg(unix)]

@@ -1304,6 +1304,27 @@ impl Session {
         }
     }
 
+    /// Re-apply the host secret-name filter to stored environment snapshots and
+    /// any attached shell scope. Used on daemon resume so a snapshot retained
+    /// earlier cannot bypass the server-side filter. Provider credential names
+    /// in `credential_vars` are always excluded regardless of `allowlist`.
+    pub fn filter_shell_environment(
+        &mut self,
+        allowlist: &[String],
+        credential_vars: &[OsString],
+    ) {
+        if let Some(env) = self.execution_environment.as_mut() {
+            *env = exec::filter_secret_environment(env, allowlist, credential_vars);
+        }
+        if let Some(scope) = self.exec_scope.as_mut() {
+            scope.env = exec::filter_secret_environment(
+                &scope.env,
+                allowlist,
+                credential_vars,
+            );
+        }
+    }
+
     /// Attach the host sink for live execution progress
     /// (sanitised snapshots only; never terminal results). Refuses
     /// while an execution is live or its custody is unresolved, so
@@ -2498,6 +2519,19 @@ impl Session {
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_spool_counts(&self) -> (usize, usize, usize) {
         self.spool.counts()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_shell_environment_snapshots(
+        &self,
+    ) -> (
+        Option<&[(OsString, OsString)]>,
+        Option<&[(OsString, OsString)]>,
+    ) {
+        (
+            self.execution_environment.as_deref(),
+            self.exec_scope.as_ref().map(|scope| scope.env.as_slice()),
+        )
     }
 
     #[cfg(any(test, feature = "test-support"))]

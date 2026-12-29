@@ -129,7 +129,7 @@ const TRIM_CHOICES: &[&str] = &["on", "off"];
 const SFX_CHOICES: &[&str] = &["off", "on"];
 const ON_OFF_CHOICES: &[&str] = &["on", "off"];
 
-static REGISTRY: [SettingDef; 28] = [
+static REGISTRY: [SettingDef; 29] = [
     // Model
     SettingDef {
         key: "provider",
@@ -208,6 +208,14 @@ static REGISTRY: [SettingDef; 28] = [
         description: "Maximum concurrent shell calls in one batch",
     },
     // Display
+    SettingDef {
+        key: "shell_env_allowlist",
+        label: "Shell env allowlist",
+        group: Group::Shell,
+        kind: Kind::List,
+        scope: Scope::Global,
+        description: "Exact environment names exempt from shell secret-name filtering",
+    },
     SettingDef {
         key: "shell_timeout_seconds",
         label: "Shell timeout",
@@ -719,7 +727,8 @@ impl SettingDef {
                 SettingValue::Int(DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES as u64)
             }
             "intelligent_tool_result_trim_bypass_extensions"
-            | "intelligent_tool_result_trim_bypass_paths" => SettingValue::List(Vec::new()),
+            | "intelligent_tool_result_trim_bypass_paths"
+            | "shell_env_allowlist" => SettingValue::List(Vec::new()),
             "max_inline_output_bytes" => {
                 SettingValue::Int(DEFAULT_MAX_INLINE_OUTPUT_BYTES as u64)
             }
@@ -1065,6 +1074,22 @@ fn validate_list(key: &str, entries: &[String]) -> Result<Vec<String>, String> {
                     ));
                 }
                 out.push(stripped.to_string());
+            }
+        }
+        "shell_env_allowlist" => {
+            for raw in entries {
+                let entry = raw.trim();
+                if entry.is_empty() {
+                    return Err(format!("'{key}' contains an empty entry"));
+                }
+                if entry.contains('=') || entry.contains('\0') {
+                    return Err(format!(
+                        "'{key}' entry '{entry}' is not a valid environment variable name"
+                    ));
+                }
+                if !out.iter().any(|existing| existing == entry) {
+                    out.push(entry.to_string());
+                }
             }
         }
         _ => {
@@ -1552,6 +1577,14 @@ impl SettingsStore {
                     },
                 )
             }
+            "shell_env_allowlist" => (
+                SettingValue::List(snapshot.providers.shell_env_allowlist.clone()),
+                if present {
+                    Source::Global
+                } else {
+                    Source::Default
+                },
+            ),
             "segment_retention" => (
                 SettingValue::Pick(retention_to_string(
                     snapshot.providers.segment_retention,
@@ -1635,6 +1668,9 @@ impl SettingsStore {
             }
             ("segment_retention", SettingValue::Pick(choice)) => {
                 crate::statefile::basic_string(choice.trim())
+            }
+            ("shell_env_allowlist", SettingValue::List(entries)) => {
+                crate::statefile::basic_string(&entries.join(","))
             }
             _ => {
                 return Err(ProfileError::Io(format!(

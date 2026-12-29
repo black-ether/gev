@@ -1023,6 +1023,55 @@ pub const SUPERVISOR_INTERNAL_ENV_VARS: &[&str] = &["GEV_AI_LOG_DIR", "GEV_INTER
 /// Deterministic additions permitted by J-1.
 pub const DETERMINISTIC_ENV_ADDITIONS: &[(&str, &str)] = &[("GIT_PAGER", "cat")];
 
+/// Environment-name suffixes dropped from the prepared shell environment.
+/// Matching is case-insensitive ASCII on every platform.
+pub const SECRET_ENV_SUFFIXES: &[&str] = &["_KEY", "_TOKEN", "_SECRET", "_PASSWORD"];
+
+/// Whether an environment variable name ends in one of the filtered secret
+/// suffixes, compared case-insensitively.
+pub fn is_secret_env_name(name: &OsStr) -> bool {
+    let text = name.to_string_lossy();
+    let bytes = text.as_bytes();
+    SECRET_ENV_SUFFIXES.iter().any(|suffix| {
+        let suffix = suffix.as_bytes();
+        bytes.len() >= suffix.len()
+            && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    })
+}
+
+/// Filter secret-shaped names from a captured shell environment source.
+///
+/// Exact names in `allowlist` restore matching suffix-filtered entries, but
+/// `credential_vars` (provider credential names) remain excluded regardless of
+/// the allowlist. This is applied once when a session environment is prepared,
+/// never per command. Ordinary entries such as `PATH` pass through unchanged.
+pub fn filter_secret_environment(
+    source: &[(OsString, OsString)],
+    allowlist: &[String],
+    credential_vars: &[OsString],
+) -> Vec<(OsString, OsString)> {
+    source
+        .iter()
+        .filter(|(name, _)| {
+            if credential_vars
+                .iter()
+                .any(|excluded| env_names_equal(name, excluded))
+            {
+                return false;
+            }
+            if !is_secret_env_name(name) {
+                return true;
+            }
+            allowlist.iter().any(|allowed| {
+                let allowed = allowed.trim();
+                !allowed.is_empty()
+                    && env_names_equal(name, OsStr::new(allowed))
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// The platform comparison used for shell environment policy and exclusions.
 #[cfg(windows)]
 pub fn env_names_equal(a: &OsStr, b: &OsStr) -> bool {

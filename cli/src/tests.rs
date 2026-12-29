@@ -2351,6 +2351,100 @@ fn c1_scope(home: &FlowHome, prepared: &PreparedAsk) -> gev_ai::exec::ExecScope 
     }
 }
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn secret_name_filter_applies_to_embedded_shell_prepare_with_user_allowlist() {
+    use gev_ai::exec::env_names_equal;
+    use std::ffi::{OsStr, OsString};
+
+    let stub = start_flow_stub(true);
+    let home = FlowHome::new("secret-env-filter");
+    std::fs::write(
+        home.ai(),
+        format!(
+            "shell_env_allowlist = [\"GEV_TEST_ALLOWED_TOKEN\", \"GEV_TEST_PROVIDER_KEY\"]\n\
+             [[providers]]\nname = \"Flow Alpha\"\nbase_url = {:?}\nmodel = \"stub/alpha-1\"\nauth = \"none\"\napi_key_env = \"GEV_TEST_PROVIDER_KEY\"\n",
+            stub.base_url
+        ),
+    )
+    .unwrap();
+    std::fs::write(home.state(), "ai_provider = \"Flow Alpha\"\n").unwrap();
+    let selection = Selection {
+        shell: Some(true),
+        ..Selection::NONE
+    };
+    let prepared = prepare_for_backend(
+        &mut ScriptedPrompt::new(),
+        &home.ai(),
+        Some(&home.state()),
+        &selection,
+    )
+    .unwrap();
+    assert_eq!(
+        prepared.config.shell_env_allowlist,
+        vec![
+            "GEV_TEST_ALLOWED_TOKEN".to_string(),
+            "GEV_TEST_PROVIDER_KEY".to_string(),
+        ]
+    );
+
+    let mut source: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    for (name, value) in [
+        ("GEV_TEST_API_KEY", "key"),
+        ("GEV_TEST_LOWER_token", "token"),
+        ("GEV_TEST_MIXED_SeCrEt", "secret"),
+        ("gev_test_mixed_PASSWORD", "password"),
+        ("GEV_TEST_ALLOWED_TOKEN", "allowed"),
+        ("GEV_TEST_OTHER_TOKEN", "not-allowed"),
+        ("GEV_TEST_PROVIDER_KEY", "provider"),
+        ("GEV_TEST_ORDINARY", "keep"),
+    ] {
+        source.push((OsString::from(name), OsString::from(value)));
+    }
+    let original_path = source
+        .iter()
+        .find(|(key, _)| env_names_equal(key, OsStr::new("PATH")))
+        .map(|(_, value)| value.clone())
+        .expect("test process has PATH");
+    let cwd = std::env::current_dir().unwrap();
+    let scope = match shell_scope::prepare_from_source(
+        &prepared,
+        &home.ai(),
+        Some(&home.state()),
+        Some(cwd),
+        source,
+    )
+    .unwrap()
+    {
+        shell_scope::ShellPreparation::Enabled(Some(scope)) => scope,
+        shell_scope::ShellPreparation::Disabled => panic!("fixture did not enable SHELL"),
+        shell_scope::ShellPreparation::Enabled(None) => panic!("fixture could not pin a scope"),
+    };
+    let child = scope.child_environment(Some(&prepared.config.api_key_env));
+    let get = |name: &str| {
+        child
+            .iter()
+            .find(|(key, _)| env_names_equal(key, OsStr::new(name)))
+            .map(|(_, value)| value.clone())
+    };
+    assert_eq!(get("PATH"), Some(original_path));
+    assert_eq!(get("GEV_TEST_ORDINARY"), Some(OsString::from("keep")));
+    assert_eq!(
+        get("GEV_TEST_ALLOWED_TOKEN"),
+        Some(OsString::from("allowed"))
+    );
+    for name in [
+        "GEV_TEST_API_KEY",
+        "GEV_TEST_LOWER_token",
+        "GEV_TEST_MIXED_SeCrEt",
+        "gev_test_mixed_PASSWORD",
+        "GEV_TEST_OTHER_TOKEN",
+        "GEV_TEST_PROVIDER_KEY",
+    ] {
+        assert_eq!(get(name), None, "{name} survived shell preparation");
+    }
+}
+
 #[cfg(windows)]
 fn c1_windows_scope_child() -> bool {
     use gev_ai::launch::{launch, Console, Environment, LaunchSpec, Stdio};

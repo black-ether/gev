@@ -485,9 +485,33 @@ struct EncodedEnvironmentEntry {
 }
 
 impl EncodedEnvironment {
+    #[allow(dead_code)]
     fn capture() -> Self {
+        Self::capture_filtered(&[], &[])
+    }
+
+    fn capture_filtered(
+        allowlist: &[String],
+        credential_vars: &[std::ffi::OsString],
+    ) -> Self {
+        let source: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+            std::env::vars_os().collect();
+        Self::from_source(&source, allowlist, credential_vars)
+    }
+
+    fn from_source(
+        source: &[(std::ffi::OsString, std::ffi::OsString)],
+        allowlist: &[String],
+        credential_vars: &[std::ffi::OsString],
+    ) -> Self {
+        let source = gev_ai::exec::filter_secret_environment(
+            source,
+            allowlist,
+            credential_vars,
+        );
         Self {
-            entries: std::env::vars_os()
+            entries: source
+                .into_iter()
                 .map(|(name, value)| EncodedEnvironmentEntry {
                     name: encode_environment_os(&name),
                     value: encode_environment_os(&value),
@@ -1947,7 +1971,18 @@ fn ask_over_ipc(
         eprintln!("gev: --log: {error} — asking without logging");
         LogSetting::Off
     });
-    let request = request_from_turn(turn, selection, system_prompt, logging, session, detach);
+    let (allowlist, credential_vars) =
+        crate::prepare::shell_scope::daemon_client_filter_policy(ai_path);
+    let request = request_from_turn_filtered(
+        turn,
+        selection,
+        system_prompt,
+        logging,
+        session,
+        detach,
+        &allowlist,
+        &credential_vars,
+    );
     write_frame(&mut stream, &request)?;
     // The environment snapshot is no longer needed on the client once the
     // create frame is on the wire.
@@ -2035,6 +2070,7 @@ fn ask_over_ipc(
 /// and the acquisition outputs for runtime assembly. No resolved
 /// configuration, no fingerprints, and no pre-assembled message are
 /// included.
+#[allow(dead_code)]
 fn request_from_turn(
     turn: &Turn,
     selection: &Selection,
@@ -2042,6 +2078,29 @@ fn request_from_turn(
     logging: LogSetting,
     session: Option<SessionSel>,
     detach: bool,
+) -> Request {
+    request_from_turn_filtered(
+        turn,
+        selection,
+        system_prompt,
+        logging,
+        session,
+        detach,
+        &[],
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_from_turn_filtered(
+    turn: &Turn,
+    selection: &Selection,
+    system_prompt: &str,
+    logging: LogSetting,
+    session: Option<SessionSel>,
+    detach: bool,
+    allowlist: &[String],
+    credential_vars: &[std::ffi::OsString],
 ) -> Request {
     let sends_environment = session.as_ref().is_none_or(|sel| sel.create);
     Request {
@@ -2071,7 +2130,8 @@ fn request_from_turn(
         logging,
         session,
         detach,
-        environment: sends_environment.then(EncodedEnvironment::capture),
+        environment: sends_environment
+            .then(|| EncodedEnvironment::capture_filtered(allowlist, credential_vars)),
     }
 }
 
@@ -3077,6 +3137,25 @@ fn serve_detached(
     Ok(())
 }
 
+/// Apply the shared shell secret-name filter on the daemon side to both a
+/// freshly decoded client snapshot and any snapshot/scope already retained by
+/// a resumed session. Provider credential exclusions cannot be allowlisted.
+fn filter_server_environments(
+    environment: &mut Option<Vec<(std::ffi::OsString, std::ffi::OsString)>>,
+    retained: Option<&mut RetainedSession>,
+    allowlist: &[String],
+    credential_vars: &[std::ffi::OsString],
+) {
+    if let Some(env) = environment.as_mut() {
+        *env = gev_ai::exec::filter_secret_environment(env, allowlist, credential_vars);
+    }
+    if let Some(retained) = retained {
+        retained
+            .session
+            .filter_shell_environment(allowlist, credential_vars);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_client(
     mut stream: local::Stream,
@@ -3254,7 +3333,7 @@ fn serve_client(
     // resumed retained session keeps the snapshot fixed at its
     // creation and never replaces it. Decode failures stay generic
     // so malformed frames cannot echo environment content.
-    let environment = match mode {
+    let mut environment = match mode {
         Mode::Resume => None,
         _ => match &request.environment {
             None => None,
@@ -3287,27 +3366,49 @@ fn serve_client(
             return refuse_before_dispatch(&mut stream, &mut events, permit, reason);
         }
     };
-    let shell_scope = if taken.is_none() && cfg.capabilities.shell {
-        let names = match crate::prepare::shell_scope::credential_names(
+    // Server-side defense in depth: filter new client snapshots and any
+    // snapshot already retained on a resumed session, using the daemon's own
+    // user-config allowlist and provider credential names. Older clients may
+    // send an unfiltered snapshot; retained sessions may predate this check.
+    let allowlist = cfg.shell_env_allowlist.clone();
+    let credential_vars = if cfg.capabilities.shell {
+        match crate::prepare::shell_scope::credential_names(
             &root.join("ai.toml"),
             Some(&root.join("state.toml")),
             &cfg,
         ) {
-            Ok(names) => names,
+            Ok(names) => Some(names),
             Err(reason) => {
+                if let Some(retained) = taken.take() {
+                    let key = retained.session.id().to_string();
+                    store.lock().unwrap().insert(key, retained);
+                }
                 return refuse_before_dispatch(&mut stream, &mut events, permit, reason);
             }
-        };
+        }
+    } else {
+        None
+    };
+    let filter_credentials = credential_vars.as_deref().unwrap_or(&[]);
+    filter_server_environments(
+        &mut environment,
+        taken.as_mut(),
+        &allowlist,
+        filter_credentials,
+    );
+    let shell_scope = if taken.is_none() && cfg.capabilities.shell {
+        let names = credential_vars.expect("computed for shell-capable session");
         let source: Vec<(std::ffi::OsString, std::ffi::OsString)> = match &environment {
             Some(env) => env.clone(),
             None => std::env::vars_os().collect(),
         };
         std::env::current_dir().ok().and_then(|cwd| {
-            crate::prepare::shell_scope::pin(
+            crate::prepare::shell_scope::pin_with_allowlist(
                 cwd,
                 source,
                 names,
                 &cfg.api_key_env,
+                &allowlist,
             )
             .ok()
         })
@@ -3980,6 +4081,103 @@ mod tests {
             false,
         );
         assert!(resume.environment.is_none());
+    }
+
+    #[test]
+    fn daemon_client_snapshot_filter_is_applied_before_encoding() {
+        use std::ffi::OsString;
+        let source = vec![
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            (OsString::from("GEV_TEST_KEY"), OsString::from("key")),
+            (OsString::from("gev_test_token"), OsString::from("token")),
+            (OsString::from("GEV_TEST_MIXED_Secret"), OsString::from("secret")),
+            (OsString::from("GEV_TEST_PASSWORD"), OsString::from("password")),
+            (OsString::from("GITHUB_TOKEN"), OsString::from("allowed")),
+            (OsString::from("OTHER_TOKEN"), OsString::from("dropped")),
+            (OsString::from("PROVIDER_KEY"), OsString::from("provider")),
+            (OsString::from("ORDINARY"), OsString::from("kept")),
+        ];
+        let allowlist = vec![
+            "GITHUB_TOKEN".to_string(),
+            "PROVIDER_KEY".to_string(),
+        ];
+        let credentials = vec![OsString::from("PROVIDER_KEY")];
+        let encoded = EncodedEnvironment::from_source(&source, &allowlist, &credentials);
+        let decoded = encoded.decode().expect("encoded snapshot decodes");
+        let get = |name: &str| {
+            decoded
+                .iter()
+                .find(|(key, _)| key == std::ffi::OsStr::new(name))
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(get("PATH"), Some(OsString::from("/usr/bin:/bin")));
+        assert_eq!(get("GITHUB_TOKEN"), Some(OsString::from("allowed")));
+        assert_eq!(get("ORDINARY"), Some(OsString::from("kept")));
+        for name in [
+            "GEV_TEST_KEY", "gev_test_token", "GEV_TEST_MIXED_Secret",
+            "GEV_TEST_PASSWORD", "OTHER_TOKEN", "PROVIDER_KEY",
+        ] {
+            assert_eq!(get(name), None, "{name} crossed the client encoding");
+        }
+    }
+
+    #[test]
+    fn daemon_server_filter_cleans_new_and_retained_snapshots() {
+        use std::ffi::OsString;
+        let source = vec![
+            (OsString::from("PATH"), OsString::from("/bin")),
+            (OsString::from("GITHUB_TOKEN"), OsString::from("allowed")),
+            (OsString::from("LOCAL_TOKEN"), OsString::from("dropped")),
+            (OsString::from("PROVIDER_KEY"), OsString::from("provider")),
+            (OsString::from("ORDINARY"), OsString::from("kept")),
+        ];
+        let allowlist = vec![
+            "GITHUB_TOKEN".to_string(),
+            "PROVIDER_KEY".to_string(),
+        ];
+        let credentials = vec![OsString::from("PROVIDER_KEY")];
+
+        let mut fresh = Some(source.clone());
+        let mut retained_session = Session::with_id("retained-filter".into());
+        retained_session.set_execution_environment(source.clone());
+        let scope = gev_ai::exec::ExecScope::new(
+            std::path::PathBuf::from("."),
+            gev_ai::exec::ResolvedShell {
+                dialect: gev_ai::exec::ExecDialect::Bash,
+                executable: std::path::PathBuf::from("/bin/bash"),
+            },
+            source.clone(),
+        );
+        retained_session.attach_exec_scope(scope).unwrap();
+        let mut retained = RetainedSession {
+            session: retained_session,
+            last_used: Instant::now(),
+            profile_name: "default".to_string(),
+        };
+        filter_server_environments(
+            &mut fresh,
+            Some(&mut retained),
+            &allowlist,
+            &credentials,
+        );
+        let check = |entries: &[(OsString, OsString)]| {
+            let get = |name: &str| {
+                entries
+                    .iter()
+                    .find(|(key, _)| key == std::ffi::OsStr::new(name))
+                    .map(|(_, value)| value.clone())
+            };
+            assert_eq!(get("PATH"), Some(OsString::from("/bin")));
+            assert_eq!(get("GITHUB_TOKEN"), Some(OsString::from("allowed")));
+            assert_eq!(get("ORDINARY"), Some(OsString::from("kept")));
+            assert_eq!(get("LOCAL_TOKEN"), None);
+            assert_eq!(get("PROVIDER_KEY"), None);
+        };
+        check(fresh.as_deref().unwrap());
+        let (retained_env, retained_scope) =
+            retained.session.test_shell_environment_snapshots();
+        check(retained_env.expect("retained snapshot present"));
+        check(retained_scope.expect("retained scope present"));
     }
 
     #[test]

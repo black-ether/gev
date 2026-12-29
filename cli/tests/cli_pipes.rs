@@ -3616,6 +3616,133 @@ fn daemon_session_uses_client_environment_and_keeps_it_out_of_logs() {
 
 #[cfg(unix)]
 #[test]
+fn daemon_filters_secret_environment_on_server_and_retained_resume() {
+    let command = "printf 'marker=%s allowed=%s key=%s token=%s secret=%s password=%s provider=%s other=%s\\n' \"$GEV_TEST_ORDINARY\" \"$GEV_TEST_ALLOWED_TOKEN\" \"$GEV_TEST_API_KEY\" \"$GEV_TEST_LOWER_token\" \"$GEV_TEST_MIXED_SeCrEt\" \"$GEV_TEST_PASSWORD\" \"$GEV_TEST_PROVIDER_KEY\" \"$GEV_TEST_OTHER_TOKEN\"";
+    let tool_event = serde_json::json!({"choices": [{
+        "delta": {"tool_calls": [{
+            "index": 0, "id": "call_secret_env", "type": "function",
+            "function": {"name": "shell", "arguments": serde_json::json!({"command": command}).to_string()},
+        }]},
+        "finish_reason": "tool_calls",
+    }]});
+    let tool_body = format!("data: {tool_event}\n\ndata: [DONE]\n\n");
+    let responses = vec![
+        sse_response(&tool_body),
+        sse_reply("create answer"),
+        sse_response(&tool_body),
+        sse_reply("resume answer"),
+    ];
+    let stub = start_response_stub(responses, |_, stream, response| {
+        stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
+    });
+    let home = daemon_fixture("daemon-secret-env", &stub, "auth = \"none\"");
+    let ai_text = |allowlist: &str| {
+        format!(
+            "{allowlist}[[providers]]\nname = \"Fixture\"\nbase_url = \"{}\"\nmodel = \"fixture\"\nauth = \"none\"\napi_key_env = \"GEV_TEST_PROVIDER_KEY\"\n",
+            stub.base_url,
+        )
+    };
+    std::fs::write(
+        home.ai(),
+        ai_text("shell_env_allowlist = [\"GEV_TEST_ALLOWED_TOKEN\", \"GEV_TEST_PROVIDER_KEY\"]\n"),
+    )
+    .unwrap();
+    write_profile(
+        &home,
+        "shell",
+        "provider = \"Fixture\"\n[capabilities]\nshell = true\n",
+    );
+    let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+
+    let environment = raw_client_environment(&[
+        ("GEV_TEST_ORDINARY", "keep"),
+        ("GEV_TEST_ALLOWED_TOKEN", "allow"),
+        ("GEV_TEST_API_KEY", "keyval"),
+        ("GEV_TEST_LOWER_token", "tokenval"),
+        ("GEV_TEST_MIXED_SeCrEt", "secretval"),
+        ("GEV_TEST_PASSWORD", "passval"),
+        ("GEV_TEST_PROVIDER_KEY", "provval"),
+        ("GEV_TEST_OTHER_TOKEN", "otherval"),
+    ]);
+
+    let mut stream = raw_daemon_connect(&home).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let admission = raw_read_frame(&mut stream).unwrap();
+    assert_eq!(
+        admission,
+        serde_json::json!({"Ready": {"version": PROTOCOL_VERSION}})
+    );
+    raw_write_frame(
+        &mut stream,
+        &raw_daemon_request(&home, false, environment, "create secret env"),
+    );
+    let mut session_id = String::new();
+    loop {
+        let frame = raw_read_frame(&mut stream).unwrap();
+        if session_id.is_empty() {
+            session_id = frame["session_id"].as_str().unwrap_or_default().to_string();
+        }
+        if frame["event"] == serde_json::json!("Released") {
+            break;
+        }
+    }
+    assert!(!session_id.is_empty(), "create reported a session id");
+    drop(stream);
+
+    // Remove the allowlist before resuming: the retained snapshot/scope must
+    // be filtered again under the daemon's current user config.
+    std::fs::write(home.ai(), ai_text("")).unwrap();
+    let mut stream = raw_daemon_connect(&home).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let _ = raw_read_frame(&mut stream).unwrap();
+    raw_write_frame(
+        &mut stream,
+        &serde_json::json!({
+            "version": PROTOCOL_VERSION,
+            "selection": {"provider": null, "model": null, "profile": "shell"},
+            "system_prompt": "",
+            "question": "resume secret env",
+            "ranges": [],
+            "breadcrumb": "",
+            "document": {"lines": []},
+            "assembly": null,
+            "logging": "Off",
+            "session": {"create": false, "id": session_id},
+            "detach": false,
+            "environment": null,
+        }),
+    );
+    loop {
+        let frame = raw_read_frame(&mut stream).unwrap();
+        if frame["event"] == serde_json::json!("Released") {
+            break;
+        }
+    }
+    drop(stream);
+
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 4, "two turns with tool calls and follow-ups");
+    let created = &bodies[1];
+    assert!(
+        created.contains("marker=keep allowed=allow"),
+        "create saw ordinary and allowlisted env: {created}"
+    );
+    for bad in ["keyval", "tokenval", "secretval", "passval", "provval", "otherval"] {
+        assert!(!created.contains(bad), "create leaked {bad}: {created}");
+    }
+    let resumed = &bodies[3];
+    assert!(
+        resumed.contains("marker=keep allowed= key="),
+        "resumed turn re-filtered retained snapshot under new allowlist: {resumed}"
+    );
+    for bad in ["keyval", "tokenval", "secretval", "passval", "provval", "otherval"] {
+        assert!(!resumed.contains(bad), "resume leaked {bad}: {resumed}");
+    }
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[cfg(unix)]
+#[test]
 fn daemon_transport_preserves_non_utf8_environment_value() {
     use std::os::unix::ffi::OsStrExt;
     let command = "bytes=$(printf '%s' \"$GEV_R5_NONUTF8\" | od -An -tx1 | tr -d ' \\n'); printf 'bytes=%s\\n' \"$bytes\"";

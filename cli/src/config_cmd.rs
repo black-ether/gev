@@ -24,7 +24,7 @@ USAGE:
 
 A profile argument defaults to the currently assigned profile. Keys are
 the settings registry's TOML keys, e.g. max_parallel_shell_calls,
-capabilities.shell, sfx, segment_retention. Use `gev profile` for named
+capabilities.shell, sfx, segment_retention, shell_env_allowlist. Use `gev profile` for named
 profiles and `gev model` for provider definitions.
 ";
 

@@ -65,7 +65,14 @@ third, `log_dir = "<path>"`, opts into research
 logging (see *Research logging* below). A fourth,
 `context_policy = "view" | "folded" | "full"`,
 chooses what the first message of a conversation
-contains (see *What the model is given* below):
+contains (see *What the model is given* below).
+`shell_env_allowlist = ["GITHUB_TOKEN"]` is the user
+allowlist for shell environment filtering: by default
+shell commands drop names ending in `_KEY`, `_TOKEN`,
+`_SECRET` or `_PASSWORD` (case-insensitive); exact
+allowed names are restored, while provider credential
+variables remain excluded and cannot be allowlisted.
+This reduces exposure but is not a sandbox.
 `"view"` — the default — sends your current folded
 view alone, with no cursor target at all; `"folded"`
 adds the cursor's section as a reference; `"full"`

@@ -3077,6 +3077,7 @@ pub fn resolve_profile_config(
     cfg.segment_retention = merged.segment_retention;
     cfg.sfx = merged.sfx;
     cfg.log_dir = merged.log_dir.clone();
+    cfg.shell_env_allowlist = merged.shell_env_allowlist.clone();
     apply_profile_limits(&mut cfg, profile);
     Ok(cfg)
 }
@@ -3152,6 +3153,7 @@ pub fn apply_profile_overrides(
     cfg.segment_retention = merged.segment_retention;
     cfg.sfx = merged.sfx;
     cfg.log_dir = merged.log_dir.clone();
+    cfg.shell_env_allowlist = merged.shell_env_allowlist.clone();
     apply_profile_limits(&mut cfg, profile);
     Ok(cfg)
 }

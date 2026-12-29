@@ -48,6 +48,21 @@ results together before asking for the final answer.
 invocation cannot attach the executor, gev reports why and continues
 the ask without execution. Ctrl+C cancels an active turn.
 
+**Shell environment filtering.** By default, shell commands run with
+variables whose names end in `_KEY`, `_TOKEN`, `_SECRET` or `_PASSWORD`
+(case-insensitive) removed. Provider credential variables are always
+excluded and cannot be allowlisted. To keep an exact variable such as
+`GITHUB_TOKEN`, add it to the user allowlist in `~/.config/gev/ai.toml`:
+
+```toml
+shell_env_allowlist = ["GITHUB_TOKEN"]
+```
+
+(A comma-separated string such as `shell_env_allowlist = "GITHUB_TOKEN"`
+also works; names are exact, with no wildcards.) This reduces exposure
+but is not a sandbox — shell commands still run with your account's
+privileges and can read files and other resources.
+
 **Document context.** Pipe text in, or point at a file, and the
 question is asked about that document. A `--file` document is read
 once into a snapshot and sent as plain text, with the file extension

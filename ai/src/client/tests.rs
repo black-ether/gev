@@ -34,6 +34,39 @@ fn template_parses_to_the_defaults() {
 }
 
 #[test]
+fn shell_env_allowlist_parses_from_user_config_and_is_carried_into_resolved_config() {
+    let array = AiProviders::from_toml_str_checked(
+        "shell_env_allowlist = [\"GITHUB_TOKEN\", \"npm_config_password\"]\n",
+    )
+    .unwrap();
+    assert_eq!(
+        array.shell_env_allowlist,
+        vec!["GITHUB_TOKEN".to_string(), "npm_config_password".to_string()]
+    );
+    let cfg = AiConfig::from_toml_str(
+        "shell_env_allowlist = [\"GITHUB_TOKEN\"]\n",
+    );
+    assert_eq!(cfg.shell_env_allowlist, vec!["GITHUB_TOKEN".to_string()]);
+
+    let comma = AiProviders::from_toml_str_checked(
+        "shell_env_allowlist = \"GITHUB_TOKEN, GITLAB_TOKEN\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        comma.shell_env_allowlist,
+        vec!["GITHUB_TOKEN".to_string(), "GITLAB_TOKEN".to_string()]
+    );
+    assert!(AiProviders::from_toml_str_checked(
+        "shell_env_allowlist = [42]\n",
+    )
+    .is_err());
+    assert!(AiProviders::from_toml_str_checked(
+        "shell_env_allowlist = [\"\"]\n",
+    )
+    .is_err());
+}
+
+#[test]
 fn ollama_profile_is_keyless_with_the_local_default_endpoint() {
     // The Ollama profile (Jojo, 2026-12-11): no
     // key exists to ask for — auth is `none`, no

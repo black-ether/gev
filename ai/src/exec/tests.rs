@@ -182,6 +182,65 @@ fn environment_policy_removes_shell_init_internals_and_excludes_credentials_last
 }
 
 #[test]
+fn secret_env_filter_drops_each_suffix_and_mixed_case_but_keeps_ordinary_vars() {
+    let source = vec![
+        (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+        (OsString::from("HOME"), OsString::from("/home/user")),
+        (OsString::from("API_KEY"), OsString::from("key")),
+        (OsString::from("api_key"), OsString::from("key-lower")),
+        (OsString::from("Session_Token"), OsString::from("token")),
+        (OsString::from("client_secret"), OsString::from("secret")),
+        (OsString::from("DB_PASSWORD"), OsString::from("password")),
+        (OsString::from("db_PaSsWoRd"), OsString::from("password-mixed")),
+        (OsString::from("GitHub_ToKeN"), OsString::from("mixed")),
+        // Names that merely contain a suffix word without the leading `_`.
+        (OsString::from("MONKEY"), OsString::from("ordinary")),
+        (OsString::from("TOKENIZER"), OsString::from("ordinary")),
+        (OsString::from("SECRETARY"), OsString::from("ordinary")),
+    ];
+    let filtered = filter_secret_environment(&source, &[], &[]);
+    assert_eq!(env_get(&filtered, "PATH"), Some(OsStr::new("/usr/bin:/bin")));
+    assert_eq!(env_get(&filtered, "HOME"), Some(OsStr::new("/home/user")));
+    for name in [
+        "API_KEY", "api_key", "Session_Token", "client_secret", "DB_PASSWORD",
+        "db_PaSsWoRd", "GitHub_ToKeN",
+    ] {
+        assert_eq!(env_get(&filtered, name), None, "{name} was not filtered");
+    }
+    for name in ["MONKEY", "TOKENIZER", "SECRETARY"] {
+        assert_eq!(env_get(&filtered, name), Some(OsStr::new("ordinary")), "{name}");
+    }
+}
+
+#[test]
+fn secret_env_filter_allowlist_is_exact_and_cannot_restore_provider_credentials() {
+    let source = vec![
+        (OsString::from("PATH"), OsString::from("/bin")),
+        (OsString::from("GITHUB_TOKEN"), OsString::from("gh")),
+        (OsString::from("MY_GITHUB_TOKEN"), OsString::from("other")),
+        (OsString::from("PROVIDER_KEY"), OsString::from("provider")),
+        (OsString::from("NOT_SHHHH"), OsString::from("plain")),
+    ];
+    let allowlist = vec![
+        "GITHUB_TOKEN".to_string(),
+        "PROVIDER_KEY".to_string(),
+        "TOKEN".to_string(),
+        "NOT_SHHHH".to_string(),
+    ];
+    let provider = vec![OsString::from("PROVIDER_KEY")];
+    let filtered = filter_secret_environment(&source, &allowlist, &provider);
+    assert_eq!(env_get(&filtered, "PATH"), Some(OsStr::new("/bin")));
+    assert_eq!(env_get(&filtered, "GITHUB_TOKEN"), Some(OsStr::new("gh")));
+    assert_eq!(env_get(&filtered, "MY_GITHUB_TOKEN"), None, "exact allowlist only");
+    assert_eq!(
+        env_get(&filtered, "PROVIDER_KEY"),
+        None,
+        "provider credential exclusions cannot be allowlisted"
+    );
+    assert_eq!(env_get(&filtered, "NOT_SHHHH"), Some(OsStr::new("plain")));
+}
+
+#[test]
 fn environment_additions_cannot_restore_shell_init_or_internals() {
     // SE2a.2 correction B4: the exclusion of shell-init
     // variables and supervisor internals applies to the

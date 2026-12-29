@@ -516,6 +516,77 @@ fn parse_segment_retention_value(value: Option<&toml::Value>) -> Result<SegmentR
     SegmentRetention::parse(text)
 }
 
+fn parse_shell_env_allowlist_entries(value: &toml::Value) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut add = |raw: &str| -> Result<(), String> {
+        let name = raw.trim();
+        if name.is_empty() {
+            return Err("'shell_env_allowlist' contains an empty name".to_string());
+        }
+        if name.contains('=') || name.contains('\0') {
+            return Err(format!(
+                "'shell_env_allowlist' entry '{name}' is not a valid environment variable name"
+            ));
+        }
+        if !out.iter().any(|existing| existing == name) {
+            out.push(name.to_string());
+        }
+        Ok(())
+    };
+    match value {
+        toml::Value::Array(items) => {
+            for item in items {
+                let raw = item.as_str().ok_or_else(|| {
+                    "'shell_env_allowlist' must be an array of strings or a comma-separated string"
+                        .to_string()
+                })?;
+                add(raw)?;
+            }
+        }
+        toml::Value::String(raw) => {
+            if !raw.trim().is_empty() {
+                for part in raw.split(',') {
+                    add(part)?;
+                }
+            }
+        }
+        _ => {
+            return Err(
+                "'shell_env_allowlist' must be an array of strings or a comma-separated string"
+                    .to_string(),
+            )
+        }
+    }
+    Ok(out)
+}
+
+fn parse_shell_env_allowlist_value(
+    top: Option<&toml::Value>,
+    shell: Option<&toml::Value>,
+) -> Result<Vec<String>, String> {
+    if let Some(value) = top {
+        return parse_shell_env_allowlist_entries(value);
+    }
+    let Some(shell) = shell else {
+        return Ok(Vec::new());
+    };
+    let Some(table) = shell.as_table() else {
+        return Err("'[shell]' must be a table".to_string());
+    };
+    for key in [
+        "env_allowlist",
+        "env_allow",
+        "allowlist",
+        "allow_env",
+        "allowed_names",
+    ] {
+        if let Some(value) = table.get(key) {
+            return parse_shell_env_allowlist_entries(value);
+        }
+    }
+    Ok(Vec::new())
+}
+
 /// The typed capability configuration (C2/SE1): the
 /// behavioral toggles a named profile controls,
 /// shared through gev-ai so every host enforces the
@@ -653,6 +724,10 @@ pub struct AiConfig {
     /// Global `ai.toml` `log_dir` setting carried with the resolved
     /// configuration for session-root resolution (sweeps and recording).
     pub log_dir: Option<String>,
+    /// Global user-config `ai.toml` allowlist of exact environment names
+    /// exempted from the shell secret-name suffix filter. Provider
+    /// credential names are always excluded regardless of this list.
+    pub shell_env_allowlist: Vec<String>,
     /// The profile this config was resolved under
     /// (C1): `default` for the built-in legacy regime,
     /// or the named profile's name. Carried for session
@@ -707,6 +782,7 @@ impl Default for AiConfig {
             sfx: false,
             segment_retention: SegmentRetention::Keep,
             log_dir: None,
+            shell_env_allowlist: Vec::new(),
             profile_name: "default".to_string(),
             capabilities: Capabilities::default(),
         }
@@ -742,6 +818,25 @@ struct AiFile {
     /// CLI sound effects; raw TOML so the strict loader reports
     /// malformed values clearly. `"on"` or `"off"`, default off.
     sfx: Option<toml::Value>,
+    /// User-config exact-name allowlist for the shell secret-name filter.
+    /// Only top-level ai.toml is consulted; profiles/state/project input
+    /// cannot set it. Aliases are accepted for tolerant compatibility.
+    #[serde(
+        alias = "shell_env_allow",
+        alias = "shell_env_allow_names",
+        alias = "shell_env_allowed",
+        alias = "shell_env_allowed_names",
+        alias = "shell_environment_allowlist",
+        alias = "shell_allowlist",
+        alias = "secret_env_allowlist",
+        alias = "secret_env_allow",
+        alias = "secret_name_allowlist",
+        alias = "env_allowlist",
+        alias = "env_allow"
+    )]
+    shell_env_allowlist: Option<toml::Value>,
+    /// Optional `[shell]` table spelling for the same allowlist.
+    shell: Option<toml::Value>,
 }
 
 /// One `[[providers]]` entry as written in `ai.toml`.
@@ -965,6 +1060,9 @@ pub struct AiProviders {
     pub segment_retention: SegmentRetention,
     /// The global `sfx` setting from `ai.toml` (default off).
     pub sfx: bool,
+    /// The user-config exact-name allowlist for the shell secret-name
+    /// filter from top-level `ai.toml` (default empty).
+    pub shell_env_allowlist: Vec<String>,
     /// The initial-context policy from `ai.toml`'s
     /// `context_policy` key (see `ContextPolicy`);
     /// `Folded` when the key is absent or invalid.
@@ -1025,6 +1123,7 @@ impl Default for AiProviders {
             log_dir: None,
             segment_retention: SegmentRetention::Keep,
             sfx: false,
+            shell_env_allowlist: Vec::new(),
             context_policy: ContextPolicy::default(),
             models: Vec::new(),
             model_errors: Vec::new(),
@@ -1158,8 +1257,13 @@ impl AiProviders {
         let models = parse_model_metadata(file.models.as_ref())?;
         let retention = parse_segment_retention_value(file.segment_retention.as_ref())?;
         let sfx = parse_sfx_value(file.sfx.as_ref())?;
+        let shell_env_allowlist = parse_shell_env_allowlist_value(
+            file.shell_env_allowlist.as_ref(),
+            file.shell.as_ref(),
+        )?;
         let mut out = Self::from_file(file);
         out.sfx = sfx;
+        out.shell_env_allowlist = shell_env_allowlist;
         out.models = models;
         mark_detected_model_entries(text, &mut out.models);
         out.model_errors.clear();
@@ -1191,6 +1295,11 @@ impl AiProviders {
             parse_segment_retention_value(file.segment_retention.as_ref())
                 .unwrap_or(SegmentRetention::Keep);
         let sfx = parse_sfx_value(file.sfx.as_ref()).unwrap_or(false);
+        let shell_env_allowlist = parse_shell_env_allowlist_value(
+            file.shell_env_allowlist.as_ref(),
+            file.shell.as_ref(),
+        )
+        .unwrap_or_default();
         let mut out = AiProviders {
             list: Vec::new(),
             preferred: file
@@ -1212,6 +1321,7 @@ impl AiProviders {
             log_dir: file.log_dir.as_deref().map(|s| s.trim().to_string()),
             segment_retention,
             sfx,
+            shell_env_allowlist,
             context_policy: file
                 .context_policy
                 .as_deref()
@@ -1585,6 +1695,7 @@ impl AiProviders {
                 cfg.segment_retention = self.segment_retention;
                 cfg.sfx = self.sfx;
                 cfg.log_dir = self.log_dir.clone();
+                cfg.shell_env_allowlist = self.shell_env_allowlist.clone();
                 return Ok(cfg);
             }
             if let Some(rejection) = self.auth_rejections.iter().find(|r| r.name == name) {
@@ -1629,6 +1740,7 @@ impl AiProviders {
         cfg.segment_retention = self.segment_retention;
                 cfg.sfx = self.sfx;
         cfg.log_dir = self.log_dir.clone();
+        cfg.shell_env_allowlist = self.shell_env_allowlist.clone();
         Ok(cfg)
     }
 }
@@ -1689,6 +1801,7 @@ pub fn config_for(
             sfx: false,
         segment_retention: SegmentRetention::Keep,
         log_dir: None,
+        shell_env_allowlist: Vec::new(),
         profile_name: "default".to_string(),
         capabilities: Capabilities::default(),
     }
@@ -1921,6 +2034,17 @@ model = "google/gemma-4-31b-it:free"
 # protocol instructions, which always apply.
 # system_prompt_extra = ""
 
+# Shell environment secret-name filter. By default, shell
+# commands do not receive variables whose names end in
+# _KEY, _TOKEN, _SECRET or _PASSWORD (case-insensitive).
+# To keep a needed variable, list its exact name here (no
+# wildcards), for example:
+# shell_env_allowlist = ["GITHUB_TOKEN"]
+# Provider credential variables are always excluded and
+# cannot be allowlisted. This filtering reduces exposure
+# but is not a sandbox: shell commands still run with
+# your account's privileges and can read files.
+#
 # Research logs retain prompts, document context, requests, responses
 # and usage as JSONL and payload files. Embedded asks record by default
 # with effective SHELL only; gev -c defaults to off. A leading --log
