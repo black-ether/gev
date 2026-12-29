@@ -89,6 +89,8 @@ pub(crate) fn run_one_shot(
             &ask.config.model,
             ask.config.context_window,
             ask.config.reasoning_lines,
+            ask.config.context_management.is_enabled(),
+            ask.config.collapse_trigger_percent,
         );
     } else if ask.quiet {
         // No announce: the turn receipt is the only stderr line.
@@ -633,6 +635,8 @@ pub(crate) struct ShellChat {
     model: String,
     context_window: Option<u64>,
     reasoning_lines: u64,
+    context_management: bool,
+    collapse_trigger_percent: u64,
     next_turn: u64,
     quiet: bool,
 }
@@ -658,6 +662,8 @@ impl ShellChat {
         let model = config.model.clone();
         let context_window = config.context_window;
         let reasoning_lines = config.reasoning_lines;
+        let context_management = config.context_management.is_enabled();
+        let collapse_trigger_percent = config.collapse_trigger_percent;
         let next_turn = next_display_turn(session.as_ref().map_or(0, Session::turn_seq));
         let mut owner = EmbeddedOwner::bind_session(session, config, store, prompt, logging)?;
         owner.report = true;
@@ -682,6 +688,8 @@ impl ShellChat {
             model,
             context_window,
             reasoning_lines,
+            context_management,
+            collapse_trigger_percent,
             next_turn,
             quiet,
         })
@@ -720,6 +728,8 @@ impl ShellChat {
                 &self.model,
                 self.context_window,
                 self.reasoning_lines,
+                self.context_management,
+                self.collapse_trigger_percent,
             );
             self.owner.diagnostics = diagnostics::Diagnostics::start(live.writer()).ok();
         }

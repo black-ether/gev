@@ -21,6 +21,7 @@ use gev_ai::session::{
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
 const GRAY: &str = "\x1b[90m";
+const WHITE: &str = "\x1b[37m";
 const GREEN: &str = "\x1b[32m";
 const RED: &str = "\x1b[31m";
 const YELLOW: &str = "\x1b[33m";
@@ -98,31 +99,88 @@ fn paint(style: Style, body: String) -> String {
     }
 }
 
-fn file_row_body(file: &FileChange) -> String {
-    let kind = match file.classification {
-        FileChangeClassification::Created => "created",
-        FileChangeClassification::Modified => "modified",
-        FileChangeClassification::Deleted => "deleted",
-    };
-    let detail = if file.binary {
-        "binary".to_string()
+/// Build one display line from plain text and coloured spans. Plain mode
+/// emits the text byte-for-byte with no escapes.
+struct LineBuilder {
+    style: Style,
+    base: &'static str,
+    text: String,
+}
+
+impl LineBuilder {
+    fn new(style: Style, base: &'static str) -> Self {
+        let mut text = String::new();
+        if style == Style::Ansi {
+            text.push_str(base);
+        }
+        Self { style, base, text }
+    }
+
+    fn push(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+
+    fn colored(&mut self, color: &str, text: &str) {
+        match self.style {
+            Style::Plain => self.text.push_str(text),
+            Style::Ansi => {
+                self.text.push_str(color);
+                self.text.push_str(text);
+                self.text.push_str(RESET);
+                self.text.push_str(self.base);
+            }
+        }
+    }
+
+    fn finish(mut self) -> String {
+        if self.style == Style::Ansi {
+            self.text.push_str(RESET);
+        }
+        self.text
+    }
+}
+
+fn file_kind(file: &FileChange) -> (&'static str, &'static str) {
+    match file.classification {
+        FileChangeClassification::Created => ("created", GREEN),
+        FileChangeClassification::Modified => ("modified", YELLOW),
+        FileChangeClassification::Deleted => ("deleted", RED),
+    }
+}
+
+fn file_row(file: &FileChange, style: Style) -> String {
+    let (kind, kind_color) = file_kind(file);
+    let mut line = LineBuilder::new(style, GRAY);
+    line.push("  ");
+    line.colored(&format!("{BOLD}{kind_color}"), kind);
+    line.push(" ");
+    line.colored(&format!("{BOLD}{WHITE}"), &file.path);
+    line.push(" · ");
+    if file.binary {
+        line.push("binary");
     } else {
         match file.classification {
-            FileChangeClassification::Created => format!("+{}", file.added_lines),
-            FileChangeClassification::Modified => {
-                format!("+{} −{}", file.added_lines, file.removed_lines)
+            FileChangeClassification::Created => {
+                line.colored(&format!("{BOLD}{GREEN}"), &format!("+{}", file.added_lines));
             }
-            FileChangeClassification::Deleted => format!("−{}", file.removed_lines),
+            FileChangeClassification::Modified => {
+                line.colored(&format!("{BOLD}{GREEN}"), &format!("+{}", file.added_lines));
+                line.push(" ");
+                line.colored(&format!("{BOLD}{RED}"), &format!("−{}", file.removed_lines));
+            }
+            FileChangeClassification::Deleted => {
+                line.colored(&format!("{BOLD}{RED}"), &format!("−{}", file.removed_lines));
+            }
         }
-    };
-    format!("  {kind} {} · {detail}", file.path)
+    }
+    line.finish()
 }
 
 fn file_rows(files: &[FileChange], style: Style) -> Vec<String> {
     let shown = files.len().min(SUMMARY_FILE_LIMIT);
     let mut lines: Vec<String> = files[..shown]
         .iter()
-        .map(|file| paint(style, file_row_body(file)))
+        .map(|file| file_row(file, style))
         .collect();
     if files.len() > SUMMARY_FILE_LIMIT {
         let remaining = files.len() - SUMMARY_FILE_LIMIT;
@@ -173,6 +231,8 @@ struct TurnDisplay {
     provider: String,
     model: String,
     context_window: Option<u64>,
+    context_management: bool,
+    collapse_trigger_percent: u64,
     log_path: Option<PathBuf>,
     files: TurnFiles,
 }
@@ -183,9 +243,16 @@ impl TurnDisplay {
             provider: provider.to_string(),
             model: model.to_string(),
             context_window,
+            context_management: true,
+            collapse_trigger_percent: gev_ai::client::DEFAULT_COLLAPSE_TRIGGER_PERCENT,
             log_path: None,
             files: TurnFiles::default(),
         }
+    }
+
+    fn set_context_policy(&mut self, context_management: bool, collapse_trigger_percent: u64) {
+        self.context_management = context_management;
+        self.collapse_trigger_percent = collapse_trigger_percent;
     }
 
     fn reset(&mut self, provider: &str, model: &str, context_window: Option<u64>) {
@@ -233,9 +300,18 @@ impl TurnDisplay {
         lines.push(paint(style, header.join(" · ")));
 
         let usage: &UsageSums = &summary.usage;
-        let mut usage_parts = Vec::new();
+        let mut usage_line = LineBuilder::new(style, GRAY);
+        let mut usage_any = false;
+        let mut sep = |line: &mut LineBuilder| {
+            if usage_any {
+                line.push(" · ");
+            }
+            usage_any = true;
+        };
         if let Some(input) = usage.input {
-            usage_parts.push(format!("input {}", compact_tokens(input)));
+            sep(&mut usage_line);
+            usage_line.push("input ");
+            usage_line.colored(WHITE, &compact_tokens(input));
         }
         let cache_present = usage.cache_read.is_some() || usage.cache_write.is_some();
         if cache_present {
@@ -243,48 +319,73 @@ impl TurnDisplay {
                 let read = usage.cache_read.unwrap_or(0);
                 let write = usage.cache_write.unwrap_or(0);
                 let fresh = input.saturating_sub(read.saturating_add(write));
-                usage_parts.push(format!("fresh {}", compact_tokens(fresh)));
+                sep(&mut usage_line);
+                usage_line.push("fresh ");
+                usage_line.colored(WHITE, &compact_tokens(fresh));
             }
         }
         if let Some(read) = usage.cache_read {
-            let segment = match usage.input {
-                Some(input) => format!(
-                    "cache read {} ({}% hit)",
-                    compact_tokens(read),
-                    hit_percent(read, input)
-                ),
-                None => format!("cache read {}", compact_tokens(read)),
-            };
-            usage_parts.push(segment);
+            sep(&mut usage_line);
+            usage_line.push("cache read ");
+            usage_line.colored(WHITE, &compact_tokens(read));
+            if let Some(input) = usage.input {
+                usage_line.push(&format!(" ({}% hit)", hit_percent(read, input)));
+            }
         }
         if let Some(output) = usage.output {
-            let mut segment = format!("output {}", compact_tokens(output));
+            sep(&mut usage_line);
+            usage_line.push("output ");
+            usage_line.colored(WHITE, &compact_tokens(output));
             if let Some(reasoning) = usage.reasoning {
-                segment.push_str(&format!(" (reasoning {})", compact_tokens(reasoning)));
+                usage_line.push(" (reasoning ");
+                usage_line.colored(WHITE, &compact_tokens(reasoning));
+                usage_line.push(")");
             }
-            usage_parts.push(segment);
         } else if let Some(reasoning) = usage.reasoning {
-            usage_parts.push(format!("reasoning {}", compact_tokens(reasoning)));
+            sep(&mut usage_line);
+            usage_line.push("reasoning ");
+            usage_line.colored(WHITE, &compact_tokens(reasoning));
         }
         if let Some(cost) = usage.cost {
-            usage_parts.push(format_cost(cost));
+            sep(&mut usage_line);
+            usage_line.push(&format_cost(cost));
         }
-        if !usage_parts.is_empty() {
-            lines.push(paint(style, usage_parts.join(" · ")));
+        if usage_any {
+            lines.push(usage_line.finish());
         }
 
-        let mut context_parts = Vec::new();
+        let mut context_line = LineBuilder::new(style, GRAY);
+        let mut context_any = false;
+        let mut context_sep = |line: &mut LineBuilder| {
+            if context_any {
+                line.push(" · ");
+            }
+            context_any = true;
+        };
         if let Some(window) = self.context_window.filter(|&window| window > 0) {
             let percentage = (summary.peak_prompt_tokens as f64 / window as f64) * 100.0;
-            context_parts.push(format!(
-                "context peak {} / {} ({:.1}%)",
-                compact_window(summary.peak_prompt_tokens),
-                compact_window(window),
-                percentage
-            ));
+            context_sep(&mut context_line);
+            context_line.push("context peak ");
+            context_line.colored(WHITE, &compact_window(summary.peak_prompt_tokens));
+            context_line.push(" / ");
+            context_line.colored(WHITE, &compact_window(window));
+            context_line.push(" (");
+            let color = context_percentage_color(
+                percentage,
+                self.context_management,
+                self.collapse_trigger_percent,
+            );
+            let text = format!("{percentage:.1}%");
+            if let Some(color) = color {
+                context_line.colored(color, &text);
+            } else {
+                context_line.push(&text);
+            }
+            context_line.push(")");
         }
         if let Some(note) = &summary.context_note {
-            context_parts.push(note.clone());
+            context_sep(&mut context_line);
+            context_line.push(note);
         }
         if summary.trim_count > 0 || summary.trim_segments > 0 {
             let mut trimmed_parts = Vec::new();
@@ -294,14 +395,15 @@ impl TurnDisplay {
             if summary.trim_segments > 0 {
                 trimmed_parts.push(plural(summary.trim_segments, "segment", "segments"));
             }
-            context_parts.push(format!(
+            context_sep(&mut context_line);
+            context_line.push(&format!(
                 "trimmed {} · {} dropped",
                 trimmed_parts.join(" · "),
                 compact_bytes(summary.trim_bytes)
             ));
         }
-        if !context_parts.is_empty() {
-            lines.push(paint(style, context_parts.join(" · ")));
+        if context_any {
+            lines.push(context_line.finish());
         }
 
         if let Some(files) = self.files.line() {
@@ -487,6 +589,8 @@ pub(crate) struct LiveRenderer {
     /// line's ↑ figure is the running total, not one round's count.
     accumulated_completion: Option<u64>,
     context_window: Option<u64>,
+    context_management: bool,
+    collapse_trigger_percent: u64,
     pending_stats: Option<String>,
     finished: bool,
     display: TurnDisplay,
@@ -505,6 +609,8 @@ impl LiveRenderer {
             reasoning: String::new(),
             accumulated_completion: None,
             context_window: None,
+            context_management: true,
+            collapse_trigger_percent: gev_ai::client::DEFAULT_COLLAPSE_TRIGGER_PERCENT,
             pending_stats: None,
             finished: false,
             display: TurnDisplay::new("", "", None),
@@ -517,6 +623,17 @@ impl LiveRenderer {
 
     pub(crate) fn set_reasoning_lines(&mut self, lines: u64) {
         self.reasoning_lines = lines;
+    }
+
+    pub(crate) fn set_context_policy(
+        &mut self,
+        context_management: bool,
+        collapse_trigger_percent: u64,
+    ) {
+        self.context_management = context_management;
+        self.collapse_trigger_percent = collapse_trigger_percent;
+        self.display
+            .set_context_policy(context_management, collapse_trigger_percent);
     }
 
     fn commit_executions(&mut self, now: Instant) {
@@ -734,6 +851,8 @@ impl LiveRenderer {
                 self.previous_usage,
                 current,
                 self.context_window,
+                self.context_management,
+                self.collapse_trigger_percent,
             );
             self.previous_usage = Some(current);
             line
@@ -916,8 +1035,23 @@ fn compact_window(tokens: u64) -> String {
     }
 }
 
-fn percentage_color(percentage: f64) -> &'static str {
-    if percentage >= 10.0 { YELLOW } else { GREEN }
+fn context_percentage_color(
+    percentage: f64,
+    context_management: bool,
+    collapse_trigger_percent: u64,
+) -> Option<&'static str> {
+    if !context_management {
+        return None;
+    }
+    let trigger = collapse_trigger_percent as f64;
+    let headroom = trigger - percentage;
+    if headroom <= trigger * 0.2 {
+        Some(RED)
+    } else if headroom <= trigger * 0.5 {
+        Some(YELLOW)
+    } else {
+        Some(GREEN)
+    }
 }
 
 /// Strip terminal control sequences and control characters from
@@ -992,26 +1126,38 @@ fn reasoning_window(text: &str, width: usize, cap: u64) -> Vec<String> {
 fn delta_part(arrow: &str, current: Option<u64>, previous: Option<u64>) -> String {
     let tokens = current.map(compact_tokens).unwrap_or_else(|| "?".to_string());
     let (Some(current), Some(previous)) = (current, previous) else {
-        return format!("[{arrow}{tokens}]");
+        return format!("[{arrow}{WHITE}{tokens}{GRAY}]");
     };
     let delta = current as i64 - previous as i64;
     let sign = if delta < 0 { "-" } else { "+" };
     let color = if delta >= 5_000 { YELLOW } else { GREEN };
     format!(
-        "[{arrow}{tokens}|{color}{sign}{}{GRAY}]",
+        "[{arrow}{WHITE}{tokens}{GRAY}|{color}{sign}{}{GRAY}]",
         compact_tokens(delta.unsigned_abs())
     )
 }
 
-fn context_part(prompt: u64, window: u64) -> Option<String> {
+fn context_part(
+    prompt: u64,
+    window: u64,
+    context_management: bool,
+    collapse_trigger_percent: u64,
+) -> Option<String> {
     if window == 0 {
         return None;
     }
     let percentage = (prompt as f64 / window as f64) * 100.0;
     let shown = (percentage * 10.0).round() / 10.0;
-    let color = percentage_color(shown);
+    let percentage_text = match context_percentage_color(
+        percentage,
+        context_management,
+        collapse_trigger_percent,
+    ) {
+        Some(color) => format!("{color}{shown:.1}%{GRAY}"),
+        None => format!("{shown:.1}%"),
+    };
     Some(format!(
-        " · [{color}{shown:.1}%{GRAY}/{}]",
+        " · [{percentage_text}/{WHITE}{}{GRAY}]",
         compact_window(window)
     ))
 }
@@ -1021,6 +1167,8 @@ fn stats_line(
     previous: Option<TokenCounts>,
     current: TokenCounts,
     context_window: Option<u64>,
+    context_management: bool,
+    collapse_trigger_percent: u64,
 ) -> Option<String> {
     if !current.present() {
         return None;
@@ -1030,7 +1178,7 @@ fn stats_line(
         .unwrap_or((None, None));
     let mut line = if round <= 1 {
         format!(
-            "{GRAY}[↓{}]·[↑{}]",
+            "{GRAY}[↓{WHITE}{}{GRAY}]·[↑{WHITE}{}{GRAY}]",
             current.prompt.map(compact_tokens).unwrap_or_else(|| "?".to_string()),
             current
                 .completion
@@ -1045,7 +1193,12 @@ fn stats_line(
         )
     };
     if let (Some(prompt), Some(window)) = (current.prompt, context_window) {
-        if let Some(part) = context_part(prompt, window) {
+        if let Some(part) = context_part(
+            prompt,
+            window,
+            context_management,
+            collapse_trigger_percent,
+        ) {
             line.push_str(&part);
         }
     }
@@ -1279,10 +1432,15 @@ impl Live {
         model: &str,
         context_window: Option<u64>,
         reasoning_lines: u64,
+        context_management: bool,
+        collapse_trigger_percent: u64,
     ) {
         let now = Instant::now();
         let mut shared = self.lock();
         shared.renderer.set_reasoning_lines(reasoning_lines);
+        shared
+            .renderer
+            .set_context_policy(context_management, collapse_trigger_percent);
         shared
             .renderer
             .start_ask(turn, provider, model, context_window, now);
@@ -1391,6 +1549,40 @@ mod tests {
             usage,
             disposition: AnswerDisposition::ToolBatch,
         }
+    }
+
+    fn strip_ansi(text: &str) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = String::new();
+        let mut index = 0;
+        while index < chars.len() {
+            if chars[index] == '\x1b' {
+                index = ansi_sequence_len(&chars, index);
+            } else {
+                out.push(chars[index]);
+                index += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn context_percentage_colours_are_exact_at_headroom_boundaries() {
+        // Trigger 50: yellow when headroom <= 25 points (current >= 25%),
+        // red when headroom <= 10 points (current >= 40%).
+        assert_eq!(context_percentage_color(24.9, true, 50), Some(GREEN));
+        assert_eq!(context_percentage_color(25.0, true, 50), Some(YELLOW));
+        assert_eq!(context_percentage_color(39.9, true, 50), Some(YELLOW));
+        assert_eq!(context_percentage_color(40.0, true, 50), Some(RED));
+        assert_eq!(context_percentage_color(40.0, false, 50), None);
+        assert_eq!(context_percentage_color(10.0, true, 80), Some(GREEN));
+        assert_eq!(context_percentage_color(40.0, true, 80), Some(YELLOW));
+        assert_eq!(context_percentage_color(64.0, true, 80), Some(RED));
+        assert!(context_part(40, 0, true, 50).is_none());
+        let unmanaged = context_part(64_000, 128_000, false, 50).unwrap();
+        assert!(!unmanaged.contains(GREEN));
+        assert!(!unmanaged.contains(YELLOW));
+        assert!(!unmanaged.contains(RED));
     }
 
     #[test]
@@ -1584,7 +1776,10 @@ mod tests {
             .iter()
             .find(|line| line.contains('↓'))
             .expect("round-one stats line");
-        assert_eq!(stats, &format!("{GRAY}[↓17k]·[↑6.2k]{RESET}"));
+        assert_eq!(
+            stats,
+            &format!("{GRAY}[↓{WHITE}17k{GRAY}]·[↑{WHITE}6.2k{GRAY}]{RESET}")
+        );
         assert!(!stats.contains('%'));
         assert_eq!(compact_tokens(17_000), "17k");
         assert_eq!(compact_tokens(6_200), "6.2k");
@@ -1600,11 +1795,11 @@ mod tests {
             prompt: Some(11_000),
             completion: Some(5_450),
         };
-        let line = stats_line(2, Some(previous), current, None).expect("stats");
+        let line = stats_line(2, Some(previous), current, None, true, 50).expect("stats");
         assert_eq!(
             line,
             format!(
-                "{GRAY}[↓11k|{GREEN}+1k{GRAY}]·[↑5.5k|{GREEN}+450{GRAY}]{RESET}"
+                "{GRAY}[↓{WHITE}11k{GRAY}|{GREEN}+1k{GRAY}]·[↑{WHITE}5.5k{GRAY}|{GREEN}+450{GRAY}]{RESET}"
             )
         );
 
@@ -1619,7 +1814,7 @@ mod tests {
         let stats = frame
             .committed
             .iter()
-            .find(|line| line.contains("[↓11k|"))
+            .find(|line| line.contains("11k") && line.contains("|"))
             .expect("round-two stats line");
         assert!(stats.contains("+1k"));
         assert!(stats.contains("+450"));
@@ -1631,18 +1826,24 @@ mod tests {
     fn delta_part_shows_absolute_growth_and_decreases() {
         assert_eq!(
             delta_part("↓", Some(35_000), Some(30_000)),
-            format!("[↓35k|{YELLOW}+5k{GRAY}]")
+            format!("[↓{WHITE}35k{GRAY}|{YELLOW}+5k{GRAY}]")
         );
         assert_eq!(
             delta_part("↓", Some(34_900), Some(30_000)),
-            format!("[↓34.9k|{GREEN}+4.9k{GRAY}]")
+            format!("[↓{WHITE}34.9k{GRAY}|{GREEN}+4.9k{GRAY}]")
         );
         assert_eq!(
             delta_part("↓", Some(20_000), Some(35_000)),
-            format!("[↓20k|{GREEN}-15k{GRAY}]")
+            format!("[↓{WHITE}20k{GRAY}|{GREEN}-15k{GRAY}]")
         );
-        assert_eq!(delta_part("↓", Some(20_000), None), "[↓20k]");
-        assert_eq!(delta_part("↓", None, Some(20_000)), "[↓?]");
+        assert_eq!(
+            delta_part("↓", Some(20_000), None),
+            format!("[↓{WHITE}20k{GRAY}]")
+        );
+        assert_eq!(
+            delta_part("↓", None, Some(20_000)),
+            format!("[↓{WHITE}?{GRAY}]")
+        );
     }
 
     #[test]
@@ -1661,26 +1862,28 @@ mod tests {
         assert_eq!(
             stats,
             &format!(
-                "{GRAY}[↓72k]·[↑6.2k] · [{GREEN}7.2%{GRAY}/1.0M]{RESET}"
+                "{GRAY}[↓{WHITE}72k{GRAY}]·[↑{WHITE}6.2k{GRAY}] · [{GREEN}7.2%{GRAY}/{WHITE}1.0M{GRAY}]{RESET}"
             )
         );
         assert_eq!(compact_window(1_000_000), "1.0M");
         assert_eq!(compact_window(128_000), "128k");
 
-        let at_threshold = stats_line(
+        let at_red = stats_line(
             1,
             None,
             TokenCounts {
-                prompt: Some(12_800),
+                prompt: Some(51_200),
                 completion: Some(1),
             },
             Some(128_000),
+            true,
+            50,
         )
         .expect("threshold stats");
         assert_eq!(
-            at_threshold,
+            at_red,
             format!(
-                "{GRAY}[↓12.8k]·[↑1] · [{YELLOW}10.0%{GRAY}/128k]{RESET}"
+                "{GRAY}[↓{WHITE}51.2k{GRAY}]·[↑{WHITE}1{GRAY}] · [{RED}40.0%{GRAY}/{WHITE}128k{GRAY}]{RESET}"
             )
         );
     }
@@ -1698,7 +1901,10 @@ mod tests {
             .iter()
             .find(|line| line.contains('↓'))
             .expect("stats line");
-        assert_eq!(stats, &format!("{GRAY}[↓17k]·[↑6.2k]{RESET}"));
+        assert_eq!(
+            stats,
+            &format!("{GRAY}[↓{WHITE}17k{GRAY}]·[↑{WHITE}6.2k{GRAY}]{RESET}")
+        );
         assert!(!stats.contains(" · ["));
     }
 
@@ -1716,23 +1922,23 @@ mod tests {
         let round_one = frame
             .committed
             .iter()
-            .find(|line| line.contains("[↓9.2k]"))
+            .find(|line| line.contains("9.2k") && line.contains("[↑"))
             .expect("round-one stats");
         assert_eq!(
             round_one,
             &format!(
-                "{GRAY}[↓9.2k]·[↑1k] · [{GREEN}7.2%{GRAY}/128k]{RESET}"
+                "{GRAY}[↓{WHITE}9.2k{GRAY}]·[↑{WHITE}1k{GRAY}] · [{GREEN}7.2%{GRAY}/{WHITE}128k{GRAY}]{RESET}"
             )
         );
         let round_two = frame
             .committed
             .iter()
-            .find(|line| line.contains("[↓9.2k|"))
+            .find(|line| line.contains("9.2k") && line.contains("|"))
             .expect("round-two stats");
         assert_eq!(
             round_two,
             &format!(
-                "{GRAY}[↓9.2k|{GREEN}+0{GRAY}]·[↑2k|{GREEN}+1k{GRAY}] · [{YELLOW}14.4%{GRAY}/64k]{RESET}"
+                "{GRAY}[↓{WHITE}9.2k{GRAY}|{GREEN}+0{GRAY}]·[↑{WHITE}2k{GRAY}|{GREEN}+1k{GRAY}] · [{GREEN}14.4%{GRAY}/{WHITE}64k{GRAY}]{RESET}"
             )
         );
     }
@@ -1892,7 +2098,9 @@ mod tests {
         );
         assert_eq!(
             file_rows(&files, Style::Ansi)[1],
-            format!("{GRAY}  modified src/lib.rs · +7 −3{RESET}")
+            format!(
+                "{GRAY}  {BOLD}{YELLOW}modified{RESET}{GRAY} {BOLD}{WHITE}src/lib.rs{RESET}{GRAY} · {BOLD}{GREEN}+7{RESET}{GRAY} {BOLD}{RED}−3{RESET}{GRAY}{RESET}"
+            )
         );
 
         let many: Vec<FileChange> = (0..12)
@@ -1931,6 +2139,8 @@ mod tests {
             provider: "DeepSeek".into(),
             model: "DeepSeek-V4.1-Flash-1214".into(),
             context_window: Some(1_000_000),
+            context_management: true,
+            collapse_trigger_percent: 50,
             log_path: Some(PathBuf::from(
                 r"C:\Users\ncode\.gev\sessions\2026-12-26_1531_gev-cli_a1b2c3\events.jsonl",
             )),
@@ -2069,12 +2279,7 @@ mod tests {
         let styled = display.display.summary_lines(&summary, Style::Ansi);
         let stripped: Vec<String> = styled
             .iter()
-            .map(|line| {
-                line.strip_prefix(GRAY)
-                    .and_then(|line| line.strip_suffix(RESET))
-                    .expect("gray summary line")
-                    .to_string()
-            })
+            .map(|line| strip_ansi(line))
             .collect();
         assert_eq!(stripped, plain);
     }
@@ -2118,7 +2323,9 @@ mod tests {
             .expect("settled command line");
         assert_eq!(
             frame.committed[command + 1],
-            format!("{GRAY}  created src/new.rs · +5{RESET}")
+            format!(
+                "{GRAY}  {BOLD}{GREEN}created{RESET}{GRAY} {BOLD}{WHITE}src/new.rs{RESET}{GRAY} · {BOLD}{GREEN}+5{RESET}{GRAY}{RESET}"
+            )
         );
         let rule = frame
             .committed
@@ -2126,7 +2333,7 @@ mod tests {
             .position(|line| line.contains("turn summary"))
             .expect("summary block");
         assert!(rule > command + 1);
-        assert!(frame.committed[rule + 2].contains("fresh 31k"));
+        assert!(frame.committed[rule + 2].contains("fresh") && frame.committed[rule + 2].contains("31k"));
         assert!(frame.committed[rule + 3].contains("context peak"));
         assert!(frame.committed[rule + 4].contains("files 1 created · +5 −0"));
         assert!(frame.committed[rule + 5].contains("log session/events.jsonl"));
@@ -2164,7 +2371,7 @@ mod tests {
         let stats = frame
             .committed
             .iter()
-            .position(|line| line.contains("[↓100]"))
+            .position(|line| line.contains("100") && line.contains("[↑"))
             .expect("round stats");
         assert!(stats > command);
         assert_eq!(
@@ -2251,7 +2458,7 @@ mod tests {
         let stats = frame
             .committed
             .iter()
-            .position(|line| line.contains("[↓100]"))
+            .position(|line| line.contains("100") && line.contains("[↑"))
             .expect("round stats");
         assert!(frame.committed.len() > stats + 1);
 
