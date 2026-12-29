@@ -204,6 +204,15 @@ struct ProfileHit {
     end: u16,
 }
 
+#[derive(Debug, Clone)]
+struct RenderedTab {
+    index: usize,
+    star: bool,
+    label: String,
+    hit: ProfileHit,
+    delete: Option<ProfileHit>,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Layout {
     inner: Rect,
@@ -211,7 +220,6 @@ struct Layout {
     subtitle_y: u16,
     tabs_y: u16,
     rule_y: u16,
-    warning_y: Option<u16>,
     list_top: u16,
     rows_top: u16,
     list_bottom: u16,
@@ -242,6 +250,7 @@ pub struct ConfigPage {
     color: bool,
     sfx_preview_requested: bool,
     closed: bool,
+    too_small: bool,
     last_click: Option<(u16, u16, Instant)>,
 }
 
@@ -281,6 +290,7 @@ impl ConfigPage {
             color,
             sfx_preview_requested: false,
             closed: false,
+            too_small: false,
             last_click: None,
         })
     }
@@ -836,6 +846,12 @@ impl ConfigPage {
     // ---- Key handling ----------------------------------------------------
 
     pub fn on_key(&mut self, key: PageKey) -> bool {
+        if self.too_small {
+            if matches!(key, PageKey::Esc | PageKey::Ctrl('c')) {
+                self.closed = true;
+            }
+            return self.closed;
+        }
         self.closed = false;
         self.error = None;
         let mode = std::mem::replace(&mut self.mode, Mode::Browse);
@@ -1248,6 +1264,9 @@ impl ConfigPage {
     // ---- Mouse -----------------------------------------------------------
 
     pub fn on_mouse_input(&mut self, input: MouseInput, area: Rect) -> bool {
+        if !area_usable(area) {
+            return false;
+        }
         match input {
             MouseInput::Click { x, y } => {
                 let now = Instant::now();
@@ -1273,6 +1292,9 @@ impl ConfigPage {
     }
 
     pub fn mouse_click(&mut self, x: u16, y: u16, area: Rect, double: bool) -> bool {
+        if !area_usable(area) {
+            return false;
+        }
         self.error = None;
         let layout = self.layout(area);
         if let Mode::ConfirmDelete(prompt) = &self.mode {
@@ -1304,12 +1326,13 @@ impl ConfigPage {
                 match hit.kind {
                     ProfileHitKind::Tab(index) => {
                         if let Some(name) = self.profile_names.get(index).cloned() {
-                            self.switch_profile(&name);
-                            self.assign_cli_profile(&name);
-                            self.profile_focus = true;
-                            self.profile_plus_focused = false;
-                            if matches!(self.mode, Mode::Filter) {
-                                self.mode = Mode::Browse;
+                            if self.switch_profile(&name) {
+                                self.assign_cli_profile(&name);
+                                self.profile_focus = true;
+                                self.profile_plus_focused = false;
+                                if matches!(self.mode, Mode::Filter) {
+                                    self.mode = Mode::Browse;
+                                }
                             }
                         }
                         return true;
@@ -1462,14 +1485,7 @@ impl ConfigPage {
         let bottom = inner.y.saturating_add(inner.height);
         let hints_y = bottom.saturating_sub(2);
         let desc_y = bottom.saturating_sub(1);
-        let mut top = rule_y.saturating_add(1).min(hints_y);
-        let warning_y = if self.mode_warning().is_some() && top < hints_y {
-            let y = top;
-            top = top.saturating_add(1);
-            Some(y)
-        } else {
-            None
-        };
+        let top = rule_y.saturating_add(1).min(hints_y);
         let list_top = top;
         Layout {
             inner,
@@ -1477,7 +1493,6 @@ impl ConfigPage {
             subtitle_y,
             tabs_y,
             rule_y,
-            warning_y,
             list_top,
             rows_top: list_top,
             list_bottom: hints_y,
@@ -1606,76 +1621,191 @@ impl ConfigPage {
         }
     }
 
-    fn editor_warning(&self, key: &str) -> Option<&'static str> {
-        if self.profile != DEFAULT_PROFILE {
-            return None;
+    fn rendered_tabs(&self, layout: &Layout) -> (Vec<RenderedTab>, Option<ProfileHit>) {
+        let inner_x = layout.inner.x;
+        let inner_width = layout.inner.width;
+        let right = inner_x.saturating_add(inner_width);
+        let count = self.profile_names.len();
+        if inner_width == 0 || count == 0 {
+            return (Vec::new(), None);
         }
-        self.states
+        let new_width = 3u16.min(inner_width);
+        let max_total = inner_width.saturating_sub(new_width).saturating_sub(1) as usize;
+        let full: Vec<(String, bool, usize)> = self
+            .profile_names
             .iter()
-            .find(|state| state.def.key == key)
-            .and_then(|state| state.default_profile_warning())
-    }
-
-    fn mode_warning(&self) -> Option<&'static str> {
-        let key = match &self.mode {
-            Mode::Picker(picker) => match &picker.kind {
-                PickerKind::Setting { key, .. } | PickerKind::Provider { key, .. } => Some(*key),
-            },
-            Mode::InlineEdit(edit) => Some(edit.key),
-            Mode::LongText(editor) => Some(editor.key),
-            Mode::Browse | Mode::Filter | Mode::NewProfile(_) | Mode::ConfirmDelete(_) => None,
-        };
-        key.and_then(|key| self.editor_warning(key))
-    }
-
-    fn profile_hits(&self, layout: &Layout) -> Vec<ProfileHit> {
-        let mut hits = Vec::new();
-        let mut x = layout.inner.x;
-        let right = layout.inner.x.saturating_add(layout.inner.width);
-        for (index, name) in self.profile_names.iter().enumerate() {
-            if x >= right {
-                break;
+            .map(|name| {
+                let star = self.assigned_profile == *name;
+                let label = format!("[{}{} x]", if star { "*" } else { "" }, name);
+                let width = label.width();
+                (label, star, width)
+            })
+            .collect();
+        let total_all = full.iter().map(|(_, _, width)| *width).sum::<usize>()
+            + count.saturating_sub(1);
+        let all_fit = total_all <= max_total;
+        let mut selected: Vec<usize> = if all_fit {
+            (0..count).collect()
+        } else {
+            let viewed = self.profile_index().min(count - 1);
+            let mut required = vec![viewed];
+            if let Some(index) = self
+                .profile_names
+                .iter()
+                .position(|name| *name == self.assigned_profile)
+            {
+                if !required.contains(&index) {
+                    required.push(index);
+                }
             }
-            let star = self.assigned_profile == *name;
-            let star_width = if star { 1u16 } else { 0 };
-            let label = format!("[{}{} x]", if star { "*" } else { "" }, name);
-            let end = x.saturating_add(label.width() as u16).min(right);
-            let x_pos = x
-                .saturating_add(2 + star_width + name.width() as u16)
-                .min(right);
-            let x_end = x_pos.saturating_add(1).min(right);
-            if x_pos < end {
-                hits.push(ProfileHit {
+            required.sort_unstable();
+            let mut total = required.iter().map(|&i| full[i].2).sum::<usize>()
+                + required.len().saturating_sub(1);
+            if total <= max_total {
+                for index in 0..count {
+                    if required.contains(&index) {
+                        continue;
+                    }
+                    let candidate = total + 1 + full[index].2;
+                    if candidate <= max_total {
+                        required.push(index);
+                        total = candidate;
+                    }
+                }
+            }
+            required.sort_unstable();
+            required
+        };
+        selected.sort_unstable();
+        let gap_count = selected.len().saturating_sub(1);
+        let avail_labels = max_total.saturating_sub(gap_count);
+        let desired: Vec<usize> = selected.iter().map(|&i| full[i].2).collect();
+        let min_widths: Vec<usize> = selected
+            .iter()
+            .map(|&i| if full[i].1 { 6 } else { 5 })
+            .collect();
+        let mut widths: Vec<usize> = if all_fit {
+            desired.clone()
+        } else {
+            min_widths.clone()
+        };
+        if !all_fit {
+            let current: usize = widths.iter().sum();
+            if current > avail_labels {
+                let n = selected.len().max(1);
+                let base = avail_labels / n;
+                let rem = avail_labels % n;
+                for (pos, width) in widths.iter_mut().enumerate() {
+                    *width = base + usize::from(pos < rem);
+                }
+            } else {
+                let mut extra = avail_labels - current;
+                while extra > 0 {
+                    let mut progressed = false;
+                    for pos in 0..widths.len() {
+                        if extra == 0 {
+                            break;
+                        }
+                        if widths[pos] < desired[pos] {
+                            widths[pos] += 1;
+                            extra -= 1;
+                            progressed = true;
+                        }
+                    }
+                    if !progressed {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut tabs = Vec::with_capacity(selected.len());
+        let mut x = inner_x;
+        for (pos, &index) in selected.iter().enumerate() {
+            if pos > 0 {
+                x = x.saturating_add(1);
+            }
+            let (full_label, star, _) = &full[index];
+            let label = if all_fit || widths[pos] >= full_label.width() {
+                full_label.clone()
+            } else {
+                fit_tab_label(&self.profile_names[index], *star, widths[pos])
+            };
+            let label_width = label.width() as u16;
+            let end = x.saturating_add(label_width).min(right);
+            let hit = ProfileHit {
+                kind: ProfileHitKind::Tab(index),
+                x,
+                end,
+            };
+            let delete = if label_width >= 4 && x < end {
+                let x_pos = x.saturating_add(label_width.saturating_sub(2)).min(right);
+                let x_end = x_pos.saturating_add(1).min(right);
+                (x_pos < end).then_some(ProfileHit {
                     kind: ProfileHitKind::Delete(index),
                     x: x_pos,
                     end: x_end,
-                });
-            }
-            if x < end {
-                hits.push(ProfileHit {
-                    kind: ProfileHitKind::Tab(index),
-                    x,
-                    end,
-                });
-            }
-            x = end.saturating_add(1);
-        }
-        if x < right {
-            let end = x.saturating_add(3).min(right);
-            hits.push(ProfileHit {
-                kind: ProfileHitKind::New,
-                x,
-                end,
+                })
+            } else {
+                None
+            };
+            tabs.push(RenderedTab {
+                index,
+                star: *star,
+                label,
+                hit,
+                delete,
             });
+            x = end;
+        }
+        let new_hit = if all_fit {
+            if inner_width >= 3 {
+                let new_x = if tabs.is_empty() {
+                    inner_x
+                } else {
+                    x.saturating_add(1)
+                }
+                .min(right.saturating_sub(3));
+                Some(ProfileHit {
+                    kind: ProfileHitKind::New,
+                    x: new_x,
+                    end: new_x.saturating_add(3).min(right),
+                })
+            } else {
+                None
+            }
+        } else if inner_width >= 3 {
+            Some(ProfileHit {
+                kind: ProfileHitKind::New,
+                x: right.saturating_sub(3),
+                end: right,
+            })
+        } else {
+            None
+        };
+        (tabs, new_hit)
+    }
+
+    fn profile_hits(&self, layout: &Layout) -> Vec<ProfileHit> {
+        let (tabs, new_hit) = self.rendered_tabs(layout);
+        let mut hits = Vec::new();
+        for tab in tabs {
+            if let Some(delete) = tab.delete {
+                hits.push(delete);
+            }
+            hits.push(tab.hit);
+        }
+        if let Some(new_hit) = new_hit {
+            hits.push(new_hit);
         }
         hits
     }
 
     pub fn render(&mut self, buf: &mut Buffer, area: Rect) {
+        self.too_small = !area_usable(area);
         if area.width == 0 || area.height == 0 {
             return;
         }
-        if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        if self.too_small {
             let message = format!(
                 "terminal too small (need {MIN_WIDTH}x{MIN_HEIGHT}; resize to use settings)"
             );
@@ -1690,23 +1820,6 @@ impl ConfigPage {
         self.draw_subtitle(buf, layout);
         self.draw_tabs(buf, layout);
         self.draw_rule(buf, layout);
-        if let Some(y) = layout.warning_y {
-            if let Some(warning) = self.mode_warning() {
-                let style = if self.color {
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().add_modifier(Modifier::BOLD)
-                };
-                write_clipped(
-                    buf,
-                    layout.inner.x,
-                    y,
-                    &format!(" ! {warning}"),
-                    style,
-                    layout.inner.width,
-                );
-            }
-        }
         match &self.mode {
             Mode::Picker(picker) => self.draw_picker(buf, layout, picker),
             Mode::LongText(editor) => self.draw_editor(buf, layout, editor),
@@ -1799,55 +1912,42 @@ impl ConfigPage {
             Style::default()
         };
         let viewed = self.profile_index();
-        for hit in self.profile_hits(&layout) {
-            match hit.kind {
-                ProfileHitKind::Tab(index) => {
-                    let Some(name) = self.profile_names.get(index) else {
-                        continue;
-                    };
-                    let star = if *name == self.assigned_profile {
-                        "*"
-                    } else {
-                        ""
-                    };
-                    let label = format!("[{star}{name} x]");
-                    let focused = self.profile_focus
-                        && !self.profile_plus_focused
-                        && index == viewed;
-                    let style = if focused {
-                        focused_tab_style
-                    } else if *name == self.assigned_profile {
-                        assigned_style
-                    } else {
-                        idle_style
-                    };
-                    write_clipped(
-                        buf,
-                        hit.x,
-                        layout.tabs_y,
-                        &label,
-                        style,
-                        hit.end.saturating_sub(hit.x),
-                    );
-                }
-                ProfileHitKind::Delete(_) => {}
-                ProfileHitKind::New => {
-                    let focused = self.profile_focus && self.profile_plus_focused;
-                    let style = if focused {
-                        focused_tab_style
-                    } else {
-                        idle_style
-                    };
-                    write_clipped(
-                        buf,
-                        hit.x,
-                        layout.tabs_y,
-                        "[+]",
-                        style,
-                        hit.end.saturating_sub(hit.x),
-                    );
-                }
-            }
+        let (tabs, new_hit) = self.rendered_tabs(&layout);
+        for tab in tabs {
+            let focused = self.profile_focus
+                && !self.profile_plus_focused
+                && tab.index == viewed;
+            let style = if focused {
+                focused_tab_style
+            } else if tab.star {
+                assigned_style
+            } else {
+                idle_style
+            };
+            write_clipped(
+                buf,
+                tab.hit.x,
+                layout.tabs_y,
+                &tab.label,
+                style,
+                tab.hit.end.saturating_sub(tab.hit.x),
+            );
+        }
+        if let Some(new_hit) = new_hit {
+            let focused = self.profile_focus && self.profile_plus_focused;
+            let style = if focused {
+                focused_tab_style
+            } else {
+                idle_style
+            };
+            write_clipped(
+                buf,
+                new_hit.x,
+                layout.tabs_y,
+                "[+]",
+                style,
+                new_hit.end.saturating_sub(new_hit.x),
+            );
         }
     }
 
@@ -2557,6 +2657,29 @@ fn write_clipped(
     let fitted = fit_text(text, max_width as usize);
     let (next, _) = buf.set_stringn(x, y, &fitted, max_width as usize, style);
     next
+}
+
+fn area_usable(area: Rect) -> bool {
+    area.width >= MIN_WIDTH && area.height >= MIN_HEIGHT
+}
+
+fn fit_tab_label(name: &str, star: bool, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    let star_text = if star { "*" } else { "" };
+    let full = format!("[{star_text}{name} x]");
+    if full.width() <= max_width {
+        return full;
+    }
+    let prefix = format!("[{star_text}");
+    let suffix = " x]";
+    let fixed = prefix.width() + suffix.width();
+    if max_width <= fixed {
+        return fit_text(&full, max_width);
+    }
+    let fitted_name = fit_text(name, max_width - fixed);
+    format!("{prefix}{fitted_name}{suffix}")
 }
 
 fn fit_text(text: &str, max_width: usize) -> String {
@@ -3421,6 +3544,178 @@ mod tests {
     }
 
     #[test]
+    fn below_minimum_size_ignores_input_except_quit() {
+        let (dir, page) = page_with("gev-config-ui-small-input", true);
+        let (state_path, mut page) = attach_state(&dir, page, "agent", "default");
+        let before_state = std::fs::read_to_string(&state_path).unwrap();
+        let small = Rect::new(0, 0, 80, 6);
+        let lines = render_lines(&mut page, 80, 6);
+        assert!(lines[0].contains("too small"), "{lines:#?}");
+
+        let layout = page.layout(small);
+        let x_work = profile_hit(&page, &layout, ProfileHitKind::Delete(2));
+        let (rect, _no_span, yes_span) = delete_popup_geometry(small);
+        let button_y = rect.y + 3;
+        assert!(x_work.x >= yes_span.0 && x_work.x < yes_span.1);
+        assert_eq!(layout.tabs_y, button_y);
+        // The blind double-click on the x overlapping Yes deletes nothing.
+        page.on_mouse_input(
+            MouseInput::Click { x: x_work.x, y: layout.tabs_y },
+            small,
+        );
+        page.on_mouse_input(
+            MouseInput::Click { x: x_work.x, y: layout.tabs_y },
+            small,
+        );
+        page.on_mouse_input(
+            MouseInput::Click { x: yes_span.0, y: button_y },
+            small,
+        );
+        assert_eq!(page.mode_variant(), "Browse");
+        assert!(page.store.profiles_dir.join("work.toml").exists());
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), before_state);
+
+        // Non-quit keys do nothing at the sub-minimum size.
+        for key in [
+            PageKey::Char('d'),
+            PageKey::Char('n'),
+            PageKey::Char('/'),
+            PageKey::Right,
+            PageKey::Tab,
+            PageKey::Enter,
+            PageKey::F5,
+        ] {
+            assert!(!page.on_key(key.clone()), "{key:?}");
+            assert_eq!(page.mode_variant(), "Browse", "{key:?}");
+            assert_eq!(page.profile(), "agent", "{key:?}");
+            assert_eq!(page.assigned_profile, "agent", "{key:?}");
+        }
+        assert!(!page.closed);
+        assert!(page.on_key(PageKey::Esc));
+        assert!(page.closed);
+
+        // Escape/Ctrl-C remain the quit keys; a narrow width is gated too.
+        let (_dir2, mut narrow) = page_with("gev-config-ui-narrow-input", true);
+        let _ = render_lines(&mut narrow, 20, 24);
+        assert!(!narrow.on_key(PageKey::Char('d')));
+        assert_eq!(narrow.mode_variant(), "Browse");
+        assert!(narrow.on_key(PageKey::Ctrl('c')));
+        assert!(narrow.closed);
+    }
+
+    #[test]
+    fn mouse_tab_click_assigns_only_when_switch_succeeds() {
+        let (dir, page) = page_with("gev-config-ui-tab-fail", true);
+        let (state_path, mut page) = attach_state(&dir, page, "agent", "default");
+        let area = Rect::new(0, 0, 100, 24);
+        let layout = page.layout(area);
+        let tab_work = profile_hit(&page, &layout, ProfileHitKind::Tab(2));
+        let before_state = std::fs::read_to_string(&state_path).unwrap();
+        let valid_ai = std::fs::read_to_string(page.store.ai_path.as_path()).unwrap();
+        let work_before =
+            std::fs::read_to_string(page.store.profiles_dir.join("work.toml")).unwrap();
+        // Make switching fail while assignment validation still succeeds.
+        std::fs::write(page.store.ai_path.as_path(), "[[providers]\n").unwrap();
+
+        // Switch failure surfaces the error and never assigns.
+        assert!(page.mouse_click(tab_work.x, layout.tabs_y, area, false));
+        assert_eq!(page.profile(), "agent");
+        assert_eq!(page.assigned_profile, "agent");
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), before_state);
+        assert_eq!(
+            std::fs::read_to_string(page.store.profiles_dir.join("work.toml")).unwrap(),
+            work_before,
+            "profile file is untouched"
+        );
+        let err = page.error.clone().unwrap_or_default();
+        assert!(err.contains("ai.toml") && err.contains("invalid"), "{err}");
+        let slice = gev_ai::aistate::load_from_path(&state_path);
+        assert_eq!(slice.profile_cli.as_deref(), Some("agent"));
+
+        // Success path switches first and then assigns.
+        std::fs::write(page.store.ai_path.as_path(), valid_ai).unwrap();
+        assert!(page.mouse_click(tab_work.x, layout.tabs_y, area, false));
+        assert_eq!(page.profile(), "work");
+        assert_eq!(page.assigned_profile, "work");
+        assert!(page.error.is_none(), "{:?}", page.error);
+        let slice = gev_ai::aistate::load_from_path(&state_path);
+        assert_eq!(slice.profile_cli.as_deref(), Some("work"));
+        assert_eq!(slice.profile_editor.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn narrow_tab_row_keeps_viewed_assigned_and_new_visible_and_clickable() {
+        let (dir, page) = page_with("gev-config-ui-tab-overflow", true);
+        let profiles = page.store.profiles_dir.clone();
+        for index in 1..=12 {
+            let name = format!("p{index:02}");
+            std::fs::write(profiles.join(format!("{name}.toml")), "").unwrap();
+        }
+        let store = SettingsStore::new(profiles.clone(), dir.join("ai.toml"));
+        let state_path = dir.join("state.toml");
+        std::fs::write(&state_path, "profile_cli = \"p03\"\nprofile_editor = \"default\"\n")
+            .unwrap();
+        let mut page = ConfigPage::new(store, "p03", true)
+            .unwrap()
+            .with_state_path(Some(&state_path));
+        assert!(page.switch_profile("p11"));
+        let assigned_index = page.profile_names.iter().position(|n| n == "p03").unwrap();
+        let viewed_index = page.profile_names.iter().position(|n| n == "p11").unwrap();
+        let area = Rect::new(0, 0, MIN_WIDTH, 24);
+        let layout = page.layout(area);
+        let hits = page.profile_hits(&layout);
+        let hit = |kind: ProfileHitKind| {
+            hits.iter()
+                .find(|hit| hit.kind == kind)
+                .copied()
+                .unwrap_or_else(|| panic!("missing {kind:?}: {hits:?}"))
+        };
+        let assigned_tab = hit(ProfileHitKind::Tab(assigned_index));
+        let viewed_tab = hit(ProfileHitKind::Tab(viewed_index));
+        let viewed_delete = hit(ProfileHitKind::Delete(viewed_index));
+        let new_hit = hit(ProfileHitKind::New);
+        for hit in [assigned_tab, viewed_tab, viewed_delete, new_hit] {
+            assert!(hit.x >= layout.inner.x, "{hit:?}");
+            assert!(hit.end <= layout.inner.x + layout.inner.width, "{hit:?}");
+            assert!(hit.x < hit.end, "{hit:?}");
+        }
+        let lines = render_lines(&mut page, MIN_WIDTH, 24);
+        let tabs = &lines[layout.tabs_y as usize];
+        assert!(tabs.contains("*p03"), "{tabs:?}");
+        assert!(tabs.contains("p11"), "{tabs:?}");
+        assert!(tabs.contains("[+]"), "{tabs:?}");
+
+        // Delete x on the overflowed viewed tab opens the popup.
+        assert!(page.mouse_click(viewed_delete.x, layout.tabs_y, area, false));
+        assert_eq!(page.mode_variant(), "ConfirmDelete");
+        page.on_key(PageKey::Esc);
+        assert_eq!(page.mode_variant(), "Browse");
+        // Plus remains clickable.
+        assert!(page.mouse_click(new_hit.x, layout.tabs_y, area, false));
+        assert_eq!(page.mode_variant(), "NewProfile");
+        page.on_key(PageKey::Esc);
+        assert_eq!(page.mode_variant(), "Browse");
+        // The viewed overflowed tab switches and assigns.
+        assert!(page.mouse_click(viewed_tab.x, layout.tabs_y, area, false));
+        assert_eq!(page.profile(), "p11");
+        assert_eq!(page.assigned_profile, "p11");
+
+        // The assigned overflowed tab is clickable too.
+        let store = SettingsStore::new(profiles, dir.join("ai.toml"));
+        std::fs::write(&state_path, "profile_cli = \"p03\"\nprofile_editor = \"default\"\n")
+            .unwrap();
+        let mut page = ConfigPage::new(store, "p03", true)
+            .unwrap()
+            .with_state_path(Some(&state_path));
+        assert!(page.switch_profile("p11"));
+        let layout = page.layout(area);
+        let assigned_tab = profile_hit(&page, &layout, ProfileHitKind::Tab(assigned_index));
+        assert!(page.mouse_click(assigned_tab.x, layout.tabs_y, area, false));
+        assert_eq!(page.profile(), "p03");
+        assert_eq!(page.assigned_profile, "p03");
+    }
+
+    #[test]
     fn duplicate_default_file_does_not_duplicate_default_tab() {
         let (dir, page) = page_with("gev-config-ui-default-dup", true);
         std::fs::write(
@@ -3737,26 +4032,46 @@ mod tests {
     }
 
     #[test]
-    fn default_profile_longtext_warns_inline() {
-        let dir = gev_ai::temp::TestDir::new("gev-config-ui-warn");
+    fn default_profile_longtext_writes_ai_root_without_warning() {
+        let dir = gev_ai::temp::TestDir::new("gev-config-ui-default-root");
         let profiles = dir.join("profiles");
         std::fs::create_dir_all(&profiles).unwrap();
+        let ai = dir.join("ai.toml");
         std::fs::write(
-            dir.join("ai.toml"),
-            "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"a-1\"\nauth = \"none\"\n",
+            &ai,
+            "# keep\n[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"a-1\"\nauth = \"none\"\n",
         )
         .unwrap();
-        let store = SettingsStore::new(&profiles, dir.join("ai.toml"));
+        let store = SettingsStore::new(&profiles, ai.clone());
         let mut page = ConfigPage::new(store, "default", true).unwrap();
         page.select_key(Some("system_prompt_extra"));
-        page.on_key(PageKey::Enter);
         let lines = render_lines(&mut page, 120, 24);
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("only takes effect in a named profile")),
-            "{lines:#?}"
-        );
+        let joined = lines.join("\n");
+        assert!(!joined.contains("only takes effect in a named profile"), "{joined}");
+        assert!(joined.contains("System prompt"), "{joined}");
+        page.on_key(PageKey::Enter);
+        page.on_key(PageKey::Paste("be terse".to_string()));
+        page.on_key(PageKey::Ctrl('s'));
+        assert_eq!(page.mode_variant(), "Browse");
+        let text = std::fs::read_to_string(&ai).unwrap();
+        assert!(text.contains("# keep"), "{text}");
+        assert!(text.contains("system_prompt_extra = \"be terse\""), "{text}");
+        assert!(!profiles.join("default.toml").exists());
+        let state = page
+            .states
+            .iter()
+            .find(|state| state.def.key == "system_prompt_extra")
+            .unwrap();
+        assert_eq!(state.def.label, "System prompt");
+        assert_eq!(state.source, Source::Global);
+        assert_eq!(state.value, SettingValue::Text("be terse".to_string()));
+
+        // Unset removes the root key and never creates default.toml.
+        page.select_key(Some("system_prompt_extra"));
+        page.on_key(PageKey::Char('r'));
+        let text = std::fs::read_to_string(&ai).unwrap();
+        assert!(!text.contains("system_prompt_extra ="), "{text}");
+        assert!(!profiles.join("default.toml").exists());
     }
 
     #[test]
@@ -3936,8 +4251,8 @@ mod tests {
     }
 
     #[test]
-    fn default_profile_warns_for_all_named_only_settings_in_page() {
-        let dir = gev_ai::temp::TestDir::new("gev-config-ui-warn-all");
+    fn default_profile_legacy_fields_open_without_warning_in_page() {
+        let dir = gev_ai::temp::TestDir::new("gev-config-ui-default-fields");
         let profiles = dir.join("profiles");
         std::fs::create_dir_all(&profiles).unwrap();
         std::fs::write(
@@ -3947,25 +4262,32 @@ mod tests {
         .unwrap();
         let store = SettingsStore::new(&profiles, dir.join("ai.toml"));
         let mut page = ConfigPage::new(store, "default", true).unwrap();
-        for (key, picker) in [
-            ("provider", true),
-            ("model", false),
-            ("context_policy", true),
+        for (key, picker, mode) in [
+            ("provider", true, "Picker"),
+            ("model", false, "InlineEdit"),
+            ("context_policy", true, "Picker"),
+            ("system_prompt_extra", false, "LongText"),
         ] {
             page.select_key(Some(key));
-            page.on_key(PageKey::Enter);
-            let lines = render_lines(&mut page, 120, 24);
+            let browse = render_lines(&mut page, 120, 24);
+            let browse_joined = browse.join("\n");
             assert!(
-                lines
-                    .iter()
-                    .any(|line| line.contains("only takes effect in a named profile") && line.contains(key)),
-                "{key}: {lines:#?}"
+                !browse_joined.contains("only takes effect in a named profile"),
+                "{key}: {browse_joined}"
             );
-            if picker {
-                assert_eq!(page.mode_variant(), "Picker");
-            } else {
-                assert_eq!(page.mode_variant(), "InlineEdit");
+            if key == "system_prompt_extra" {
+                assert!(browse_joined.contains("System prompt"), "{browse_joined}");
             }
+            page.on_key(PageKey::Enter);
+            assert_eq!(page.mode_variant(), mode, "{key}");
+            let lines = render_lines(&mut page, 120, 24);
+            let joined = lines.join("\n");
+            assert!(
+                !joined.contains("only takes effect in a named profile"),
+                "{key}: {joined}"
+            );
+            assert!(!profiles.join("default.toml").exists(), "{key} created default.toml");
+            let _ = picker;
             page.on_key(PageKey::Esc);
         }
     }

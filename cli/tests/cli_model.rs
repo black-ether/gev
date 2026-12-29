@@ -554,33 +554,80 @@ fn config_context_window_sources_inactive_note_and_default_prompt_warning() {
     assert_eq!(context["value"], "64000");
     assert_eq!(context["source"], "detected");
 
-    // Named-only settings materialised under default warn on list and set.
-    std::fs::write(
-        cfg.join("profiles").join("default.toml"),
-        "# materialised\nprovider = \"Alpha\"\nmodel = \"a-1\"\ncontext_policy = \"folded\"\nsystem_prompt_extra = \"hello\"\n",
-    )
-    .unwrap();
+    // Four legacy fields under default route to ai.toml root and never
+    // create or edit profiles/default.toml; an old file is left alone.
+    let default_file = cfg.join("profiles").join("default.toml");
+    let old_default = "# materialised\nprovider = \"Alpha\"\nmodel = \"a-1\"\ncontext_policy = \"folded\"\nsystem_prompt_extra = \"hello\"\n";
+    std::fs::write(&default_file, old_default).unwrap();
     let output = home.run(&["config", "list", "default"]);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-    for key in ["provider", "model", "context_policy", "system_prompt_extra"] {
-        assert!(
-            stderr(&output).contains(&format!("{key} only takes effect in a named profile")),
-            "list warns for {key} under default: {}",
-            stderr(&output)
-        );
-    }
-    for (key, value) in [
-        ("provider", "Alpha"),
-        ("model", "a-1"),
-        ("context_policy", "folded"),
-        ("system_prompt_extra", "bye"),
+    assert!(
+        !stderr(&output).contains("only takes effect in a named profile"),
+        "no no-effect warning under default: {}",
+        stderr(&output)
+    );
+    assert!(
+        !stdout(&output).contains("hello"),
+        "legacy default.toml values are ignored for the routed keys: {}",
+        stdout(&output)
+    );
+    for (key, value, expected) in [
+        ("provider", "Beta", "provider = \"Beta\""),
+        ("model", "b-1", "model = \"b-1\""),
+        ("context_policy", "folded", "context_policy = \"folded\""),
+        ("system_prompt_extra", "bye", "system_prompt_extra = \"bye\""),
     ] {
         let output = home.run(&["config", "set", "default", key, value]);
         assert_eq!(output.status.code(), Some(0), "{key}: {}", stderr(&output));
         assert!(
-            stderr(&output).contains(&format!("{key} only takes effect in a named profile")),
-            "set warns for {key} under default: {}",
+            !stderr(&output).contains("only takes effect in a named profile"),
+            "set does not warn for {key} under default: {}",
             stderr(&output)
         );
+        let ai_text = std::fs::read_to_string(home.ai()).unwrap();
+        let table: toml::Value = toml::from_str(&ai_text).unwrap();
+        assert_eq!(
+            table.as_table().and_then(|table| table.get(key)).and_then(|value| value.as_str()),
+            Some(value),
+            "{key} lands in ai.toml root: {ai_text}"
+        );
+        assert!(ai_text.contains(expected), "{key}: {ai_text}");
+        assert_eq!(
+            std::fs::read_to_string(&default_file).unwrap(),
+            old_default,
+            "{key} leaves old default.toml untouched"
+        );
     }
+    let output = home.run(&["config", "list", "default", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    for key in ["provider", "model", "context_policy", "system_prompt_extra"] {
+        let row = rows
+            .iter()
+            .find(|row| row.get("key").and_then(|v| v.as_str()) == Some(key))
+            .unwrap();
+        assert_eq!(row["source"], "global", "{key}: {row}");
+    }
+    // Unset removes the root key and leaves the old default.toml alone.
+    for key in ["provider", "model", "context_policy", "system_prompt_extra"] {
+        let output = home.run(&["config", "unset", "default", key]);
+        assert_eq!(output.status.code(), Some(0), "{key}: {}", stderr(&output));
+    }
+    let ai_text = std::fs::read_to_string(home.ai()).unwrap();
+    let table: toml::Value = toml::from_str(&ai_text).unwrap();
+    let table = table.as_table().unwrap();
+    for key in ["provider", "model", "context_policy", "system_prompt_extra"] {
+        assert!(!table.contains_key(key), "{key} removed from root: {ai_text}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&default_file).unwrap(),
+        old_default,
+        "unset leaves old default.toml untouched"
+    );
+    // A fresh default profile setting never creates profiles/default.toml.
+    std::fs::remove_file(&default_file).unwrap();
+    let output = home.run(&["config", "set", "default", "system_prompt_extra", "fresh"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(std::fs::read_to_string(home.ai()).unwrap().contains("system_prompt_extra = \"fresh\""));
+    assert!(!default_file.exists(), "default routing never creates default.toml");
 }

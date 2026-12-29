@@ -1484,9 +1484,13 @@ impl Session {
             .into_iter()
             .collect();
         let allowlist = self
-            .turn_config
-            .as_ref()
-            .map(|cfg| cfg.shell_env_allow.as_slice())
+            .shell_env_allow
+            .as_deref()
+            .or_else(|| {
+                self.turn_config
+                    .as_ref()
+                    .map(|cfg| cfg.shell_env_allow.as_slice())
+            })
             .unwrap_or(&[]);
         let source = exec::filter_secret_environment(&source, allowlist, &names);
         let source = exec::sanitize_environment(&source);
@@ -1913,6 +1917,53 @@ fn validate_cwd(raw: Option<&str>, base: &Path, resolved: &Path) -> Result<(), S
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn first_shell_scope_uses_pinned_allowlist_after_config_switch() {
+        use std::ffi::OsString;
+
+        let mut session = Session::new();
+        let mut a = AiConfig::default();
+        a.api_key_env = String::new();
+        a.shell_env_allow = vec!["GEV_TEST_PINNED_TOKEN".to_string()];
+        let mut b = a.clone();
+        b.shell_env_allow = vec!["GEV_TEST_SWITCHED_TOKEN".to_string()];
+        session.set_config(a);
+        session.set_config(b.clone());
+        assert_eq!(
+            session.shell_env_allow(),
+            Some(&["GEV_TEST_PINNED_TOKEN".to_string()][..]),
+            "the first config pins the session allowlist"
+        );
+        // A config switch before any shell execution leaves this turn on B,
+        // while the session's pinned allowlist still comes from A.
+        session.turn_config = Some(b);
+        let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        env.push((
+            OsString::from("GEV_TEST_PINNED_TOKEN"),
+            OsString::from("pinned"),
+        ));
+        env.push((
+            OsString::from("GEV_TEST_SWITCHED_TOKEN"),
+            OsString::from("switched"),
+        ));
+        session.execution_environment = Some(env);
+        let scope = session.resolve_default_scope().expect("scope resolves");
+        let names: Vec<String> = scope
+            .env
+            .iter()
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().any(|name| name == "GEV_TEST_PINNED_TOKEN"),
+            "profile A allowlist restored its token: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name == "GEV_TEST_SWITCHED_TOKEN"),
+            "profile B allowlist is not applied to the first shell scope: {names:?}"
+        );
+    }
+
     #[test]
     fn textual_shell_call_detection_is_strict() {
         // The qwen2.5-coder/Ollama shape: bare JSON, nothing else.

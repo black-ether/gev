@@ -162,21 +162,6 @@ fn config_list(
             return 1;
         }
     };
-    if profile == DEFAULT_PROFILE {
-        for state in &states {
-            if state.source != Source::Profile {
-                continue;
-            }
-            if state.def.key == "system_prompt_extra"
-                && !matches!(&state.value, settings::SettingValue::Text(text) if !text.is_empty())
-            {
-                continue;
-            }
-            if let Some(warning) = settings::default_profile_warning_for_key(state.def.key) {
-                prompt.note(&format!("gev: {warning}"));
-            }
-        }
-    }
     if json {
         let rows: Vec<serde_json::Value> = states
             .iter()
@@ -286,17 +271,12 @@ fn config_set(
     let store = SettingsStore::new(profiles_dir, ai_path);
     match store.set(&profile, key, value) {
         Ok(state) => {
-            let marker = if def.scope == Scope::Global {
+            let marker = if def.scope == Scope::Global || state.source == Source::Global {
                 "(global)".to_string()
             } else {
                 format!("(profile {profile})")
             };
             println!("{} = {} {}", key, state.display, marker);
-            if profile == DEFAULT_PROFILE {
-                if let Some(warning) = settings::default_profile_warning_for_key(key) {
-                    prompt.note(&format!("gev: {warning}"));
-                }
-            }
             0
         }
         Err(error) => {
@@ -542,6 +522,77 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&home.root).ok();
+    }
+
+    #[test]
+    fn default_legacy_fields_route_to_ai_root_and_named_profiles_stay_local() {
+        let home = Home::new("default-routing");
+        let ai_path = home.root.join("ai.toml");
+        let default_file = home.paths().2.join("default.toml");
+        let ai_before = std::fs::read_to_string(&ai_path).unwrap();
+        assert!(ai_before.contains("provider = \"Alpha\""));
+        // Remove the root provider so the set below is observable.
+        let ai_without_provider = ai_before.replace("provider = \"Alpha\"\n\n", "");
+        std::fs::write(&ai_path, &ai_without_provider).unwrap();
+
+        for (key, value, expected) in [
+            ("provider", "Beta", "provider = \"Beta\""),
+            ("model", "b-1", "model = \"b-1\""),
+            ("context_policy", "folded", "context_policy = \"folded\""),
+            ("system_prompt_extra", "be terse", "system_prompt_extra = \"be terse\""),
+        ] {
+            let (code, prompt) = home.run(&["set", "default", key, value]);
+            assert_eq!(code, 0, "{key}: {:?}", prompt.notes);
+            assert!(prompt.notes.is_empty(), "{key} warns: {:?}", prompt.notes);
+            let text = std::fs::read_to_string(&ai_path).unwrap();
+            let table: toml::Value = toml::from_str(&text).unwrap();
+            let table = table.as_table().unwrap();
+            assert_eq!(
+                table.get(key).and_then(|value| value.as_str()),
+                Some(value),
+                "{key}: {text}"
+            );
+            assert!(text.contains(expected), "{key}: {text}");
+            assert!(!default_file.exists(), "{key} created default.toml");
+        }
+        let text = std::fs::read_to_string(&ai_path).unwrap();
+        assert!(text.contains("# settings comment"), "{text}");
+
+        let (code, prompt) = home.run(&["list", "default", "--json"]);
+        assert_eq!(code, 0, "{:?}", prompt.notes);
+        assert!(prompt.notes.is_empty(), "{:?}", prompt.notes);
+        // JSON goes to stdout in production; verify the same routing through
+        // the shared store's source tags.
+        let store = SettingsStore::new(home.paths().2, ai_path.clone());
+        for key in ["provider", "model", "context_policy", "system_prompt_extra"] {
+            let state = store
+                .state("default")
+                .unwrap()
+                .into_iter()
+                .find(|state| state.def.key == key)
+                .unwrap();
+            assert_eq!(state.source, Source::Global, "{key}");
+        }
+
+        for key in ["provider", "model", "context_policy", "system_prompt_extra"] {
+            let (code, prompt) = home.run(&["unset", "default", key]);
+            assert_eq!(code, 0, "{key}: {:?}", prompt.notes);
+        }
+        let text = std::fs::read_to_string(&ai_path).unwrap();
+        let table: toml::Value = toml::from_str(&text).unwrap();
+        let table = table.as_table().unwrap();
+        for key in ["provider", "model", "context_policy", "system_prompt_extra"] {
+            assert!(!table.contains_key(key), "{key} remained: {text}");
+        }
+        assert!(!default_file.exists());
+
+        // Named profile still writes profiles/<name>.toml.
+        let (code, prompt) = home.run(&["set", "work", "system_prompt_extra", "named"]);
+        assert_eq!(code, 0, "{:?}", prompt.notes);
+        let work = std::fs::read_to_string(home.paths().2.join("work.toml")).unwrap();
+        assert!(work.contains("system_prompt_extra = \"named\""), "{work}");
+        let text = std::fs::read_to_string(&ai_path).unwrap();
+        assert!(!text.contains("system_prompt_extra ="), "{text}");
     }
 
     #[test]
