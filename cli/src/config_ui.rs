@@ -5,10 +5,11 @@
 //! the registry. Nothing here defines, validates or reformats a setting.
 //!
 //! Layout: one thin frame around a full-screen alternate screen; title
-//! line, registry-group tabs, one airy list, footer hints, the selected
-//! setting's description (or a refusal error in place), and a source
-//! legend. Colour carries the source on a colour terminal; without
-//! colour the textual source tags return in the value column.
+//! line, profile tabs row, one scrolling grouped list (group headers
+//! inline), footer hints, the selected setting's description (or a
+//! refusal error in place), and a source legend. Colour carries the
+//! source on a colour terminal; without colour the textual source tags
+//! return in the value column.
 //!
 //! Mouse capture is enabled while the page is open, which means terminal
 //! text selection is unavailable until the page closes; every mouse action
@@ -90,12 +91,6 @@ enum PickerKind {
         options: Vec<String>,
         current: Option<usize>,
     },
-    Profile {
-        options: Vec<String>,
-        assigned: String,
-        editor_assigned: String,
-        current_profile: String,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +148,23 @@ impl LongTextEditor {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NewProfileState {
+    input: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeleteChoice {
+    No,
+    Yes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeletePrompt {
+    profile: String,
+    choice: DeleteChoice,
+}
+
 #[derive(Debug, Clone)]
 enum Mode {
     Browse,
@@ -160,6 +172,36 @@ enum Mode {
     Picker(PickerState),
     InlineEdit(InlineEditState),
     LongText(LongTextEditor),
+    NewProfile(NewProfileState),
+    ConfirmDelete(DeletePrompt),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListRow {
+    Group(Group),
+    Setting(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VisualLine {
+    Header(Group),
+    Note(String),
+    SettingMain { vi: usize, si: usize },
+    SettingExtra { vi: usize, si: usize, extra: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProfileHitKind {
+    Tab(usize),
+    Delete(usize),
+    New,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProfileHit {
+    kind: ProfileHitKind,
+    x: u16,
+    end: u16,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -168,7 +210,6 @@ struct Layout {
     title_y: u16,
     tabs_y: u16,
     rule_y: u16,
-    note_y: Option<u16>,
     warning_y: Option<u16>,
     list_top: u16,
     rows_top: u16,
@@ -185,13 +226,14 @@ const MIN_HEIGHT: u16 = 10;
 pub struct ConfigPage {
     store: SettingsStore,
     assigned_profile: String,
-    editor_assigned_profile: String,
     state_path: Option<PathBuf>,
     next_fetch_id: u64,
     profile: String,
+    profile_names: Vec<String>,
+    profile_focus: bool,
+    profile_plus_focused: bool,
     states: Vec<SettingState>,
     groups: Vec<Group>,
-    active_tab: usize,
     selected: usize,
     scroll: usize,
     filter: String,
@@ -213,6 +255,7 @@ impl ConfigPage {
         let states = store
             .state(&assigned_profile)
             .map_err(|error| error.to_string())?;
+        let profile_names = store.profile_names();
         let mut groups = Vec::new();
         for def in settings::registry() {
             if !groups.contains(&def.group) {
@@ -223,12 +266,13 @@ impl ConfigPage {
             store,
             profile: assigned_profile.clone(),
             assigned_profile,
-            editor_assigned_profile: DEFAULT_PROFILE.to_string(),
             state_path: None,
             next_fetch_id: 0,
+            profile_names,
+            profile_focus: false,
+            profile_plus_focused: false,
             states,
             groups,
-            active_tab: 0,
             selected: 0,
             scroll: 0,
             filter: String::new(),
@@ -245,10 +289,6 @@ impl ConfigPage {
         self.state_path = state_path.map(Path::to_path_buf);
         if let Some(path) = &self.state_path {
             let slice = gev_ai::aistate::load_from_path(path);
-            if let Some(name) = gev_ai::profile::assignment(&slice, gev_ai::profile::Frontend::Editor)
-            {
-                self.editor_assigned_profile = name.to_string();
-            }
             if let Some(name) = gev_ai::profile::assignment(&slice, gev_ai::profile::Frontend::Cli)
             {
                 self.assigned_profile = name.to_string();
@@ -262,35 +302,59 @@ impl ConfigPage {
         &self.profile
     }
 
-    pub fn active_group(&self) -> Group {
-        self.groups[self.active_tab.min(self.groups.len().saturating_sub(1))]
-    }
-
     fn filter_active(&self) -> bool {
         !self.filter.is_empty()
     }
 
-    fn visible_state_indices(&self) -> Vec<usize> {
-        if self.filter_active() {
-            let needle = self.filter.to_lowercase();
-            self.states
-                .iter()
-                .enumerate()
-                .filter(|(_, state)| {
-                    state.def.label.to_lowercase().contains(&needle)
-                        || state.def.key.to_lowercase().contains(&needle)
-                })
-                .map(|(i, _)| i)
-                .collect()
-        } else {
-            let group = self.active_group();
-            self.states
-                .iter()
-                .enumerate()
-                .filter(|(_, state)| state.def.group == group)
-                .map(|(i, _)| i)
-                .collect()
+    fn matches_filter(&self, state: &SettingState) -> bool {
+        if !self.filter_active() {
+            return true;
         }
+        let needle = self.filter.to_lowercase();
+        state.def.label.to_lowercase().contains(&needle)
+            || state.def.key.to_lowercase().contains(&needle)
+    }
+
+    fn visible_rows(&self) -> Vec<ListRow> {
+        let mut rows = Vec::new();
+        for group in &self.groups {
+            let matching: Vec<usize> = self
+                .states
+                .iter()
+                .enumerate()
+                .filter(|(_, state)| state.def.group == *group && self.matches_filter(state))
+                .map(|(i, _)| i)
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+            rows.push(ListRow::Group(*group));
+            for si in matching {
+                rows.push(ListRow::Setting(si));
+            }
+        }
+        rows
+    }
+
+    fn visible_state_indices(&self) -> Vec<usize> {
+        self.visible_rows()
+            .into_iter()
+            .filter_map(|row| match row {
+                ListRow::Setting(si) => Some(si),
+                ListRow::Group(_) => None,
+            })
+            .collect()
+    }
+
+    fn profile_index(&self) -> usize {
+        self.profile_names
+            .iter()
+            .position(|name| *name == self.profile)
+            .unwrap_or(0)
+    }
+
+    fn refresh_profile_names(&mut self) {
+        self.profile_names = self.store.profile_names();
     }
 
     fn selected_state(&self) -> Option<&SettingState> {
@@ -327,6 +391,7 @@ impl ConfigPage {
 
     fn reload(&mut self) -> bool {
         let preserve = self.selected_key();
+        self.refresh_profile_names();
         match self.store.state(&self.profile) {
             Ok(states) => {
                 self.states = states;
@@ -533,33 +598,13 @@ impl ConfigPage {
         }
     }
 
-    fn open_profile_picker(&mut self) -> Mode {
-        let options = self.store.profile_names();
-        let current = self.profile.clone();
-        let selected = options
-            .iter()
-            .position(|name| *name == current)
-            .unwrap_or(0);
-        Mode::Picker(PickerState {
-            kind: PickerKind::Profile {
-                options,
-                assigned: self.assigned_profile.clone(),
-                editor_assigned: self.editor_assigned_profile.clone(),
-                current_profile: current,
-            },
-            selected,
-            scroll: 0,
-        })
-    }
-
     fn switch_profile(&mut self, target: &str) -> bool {
+        let preserve = self.selected_key();
         match self.store.state(target) {
             Ok(states) => {
                 self.profile = target.to_string();
                 self.states = states;
-                self.selected = 0;
-                self.scroll = 0;
-                self.filter.clear();
+                self.select_key(preserve.as_deref());
                 self.error = None;
                 true
             }
@@ -570,7 +615,49 @@ impl ConfigPage {
         }
     }
 
-    fn assign_profile(&mut self, frontend: gev_ai::profile::Frontend, target: &str) -> bool {
+    fn preview_profile(&mut self, delta: isize, include_plus: bool) {
+        if self.profile_names.is_empty() {
+            return;
+        }
+        let last = self.profile_names.len() - 1;
+        let current = self.profile_index().min(last);
+        if include_plus && self.profile_focus {
+            if self.profile_plus_focused {
+                if delta < 0 {
+                    self.profile_plus_focused = false;
+                }
+                return;
+            }
+            if delta > 0 && current == last {
+                self.profile_plus_focused = true;
+                return;
+            }
+        }
+        let next = (current as isize + delta).clamp(0, last as isize) as usize;
+        if next != current {
+            let target = self.profile_names[next].clone();
+            self.switch_profile(&target);
+        }
+    }
+
+    fn cycle_profile(&mut self, delta: isize) {
+        if self.profile_names.is_empty() {
+            return;
+        }
+        self.profile_plus_focused = false;
+        let len = self.profile_names.len() as isize;
+        let current = self.profile_index() as isize;
+        let next = (current + delta).rem_euclid(len);
+        let target = self.profile_names[next as usize].clone();
+        if target != self.profile {
+            self.switch_profile(&target);
+        }
+    }
+
+    /// Assign the viewed profile to gev through the same transact_state
+    /// path as `gev profile use`. Validation runs first; a refusal shows in
+    /// place and never moves `*`.
+    fn assign_cli_profile(&mut self, target: &str) -> bool {
         if let Err(error) = self.store.load_profile(target) {
             self.error = Some(error.to_string());
             return false;
@@ -582,7 +669,7 @@ impl ConfigPage {
             return false;
         };
         let ops = [gev_ai::aistate::AiStateOp::SetProfileAssignment {
-            frontend,
+            frontend: gev_ai::profile::Frontend::Cli,
             name: Some(target.to_string()),
         }];
         match gev_ai::aistate::transact_state(
@@ -591,20 +678,104 @@ impl ConfigPage {
             &ops,
         ) {
             Ok(_) => {
-                match frontend {
-                    gev_ai::profile::Frontend::Cli => {
-                        self.assigned_profile = target.to_string();
-                    }
-                    gev_ai::profile::Frontend::Editor => {
-                        self.editor_assigned_profile = target.to_string();
-                    }
-                }
+                self.assigned_profile = target.to_string();
                 self.error = None;
                 true
             }
             Err(error) => {
                 self.error = Some(format!("the assignment could not be saved: {error}"));
                 false
+            }
+        }
+    }
+
+    fn request_delete(&mut self, target: &str) -> Mode {
+        if target == DEFAULT_PROFILE {
+            self.error = Some(
+                "cannot delete 'default' — it is the built-in profile".to_string(),
+            );
+            return Mode::Browse;
+        }
+        if target == self.assigned_profile {
+            self.error = Some(format!(
+                "cannot delete '{target}' — it is assigned to gev; assign another profile first"
+            ));
+            return Mode::Browse;
+        }
+        if !self.profile_names.iter().any(|name| name == target) {
+            self.error = Some(format!("profile '{target}' does not exist"));
+            return Mode::Browse;
+        }
+        Mode::ConfirmDelete(DeletePrompt {
+            profile: target.to_string(),
+            choice: DeleteChoice::No,
+        })
+    }
+
+    fn confirm_delete(&mut self, target: &str) -> Mode {
+        if target == DEFAULT_PROFILE || target == self.assigned_profile {
+            return self.request_delete(target);
+        }
+        match gev_ai::profile::remove_profile(&self.store.profiles_dir, target) {
+            Ok(()) => {
+                self.refresh_profile_names();
+                if self.profile == target {
+                    let fallback = self.assigned_profile.clone();
+                    if !self.switch_profile(&fallback) {
+                        self.profile = fallback;
+                    }
+                }
+                self.error = None;
+                Mode::Browse
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                Mode::Browse
+            }
+        }
+    }
+
+    fn open_new_profile(&mut self) -> Mode {
+        self.profile_plus_focused = false;
+        Mode::NewProfile(NewProfileState {
+            input: String::new(),
+        })
+    }
+
+    fn create_profile_from_input(&mut self, input: &str) -> Mode {
+        let name = input;
+        if let Err(error) = gev_ai::profile::validate_profile_name(name) {
+            self.error = Some(error.to_string());
+            return Mode::NewProfile(NewProfileState {
+                input: input.to_string(),
+            });
+        }
+        if name == DEFAULT_PROFILE {
+            self.error = Some(
+                "'default' is the built-in profile and cannot be created.".to_string(),
+            );
+            return Mode::NewProfile(NewProfileState {
+                input: input.to_string(),
+            });
+        }
+        match gev_ai::profile::create_profile_file(&self.store.profiles_dir, name, "") {
+            Ok(_) => {
+                self.refresh_profile_names();
+                self.filter.clear();
+                if self.switch_profile(name) {
+                    self.selected = 0;
+                    self.scroll = 0;
+                    self.profile_focus = true;
+                    self.profile_plus_focused = false;
+                }
+                self.error = None;
+                Mode::Browse
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                Mode::NewProfile(NewProfileState {
+                    input: input.to_string(),
+                })
             }
         }
     }
@@ -659,16 +830,6 @@ impl ConfigPage {
                     Mode::Picker(picker)
                 }
             }
-            PickerKind::Profile { options, .. } => {
-                let Some(target) = options.get(picker.selected).cloned() else {
-                    return Mode::Picker(picker);
-                };
-                if self.switch_profile(&target) {
-                    Mode::Browse
-                } else {
-                    Mode::Picker(picker)
-                }
-            }
         }
     }
 
@@ -684,6 +845,8 @@ impl ConfigPage {
             Mode::Picker(picker) => self.handle_picker(key, picker),
             Mode::InlineEdit(edit) => self.handle_inline(key, edit),
             Mode::LongText(editor) => self.handle_longtext(key, editor),
+            Mode::NewProfile(state) => self.handle_new_profile(key, state),
+            Mode::ConfirmDelete(prompt) => self.handle_confirm_delete(key, prompt),
         };
         self.closed
     }
@@ -700,46 +863,84 @@ impl ConfigPage {
 
     fn handle_browse(&mut self, key: PageKey) -> Mode {
         match key {
-            PageKey::Up | PageKey::Char('k') => self.move_selection(-1),
-            PageKey::Down | PageKey::Char('j') => self.move_selection(1),
-            PageKey::PageUp => self.move_selection(-10),
-            PageKey::PageDown => self.move_selection(10),
-            PageKey::Home => self.move_selection(-(isize::MAX / 2)),
-            PageKey::End => self.move_selection(isize::MAX / 2),
-            PageKey::Tab => {
-                self.active_tab = (self.active_tab + 1) % self.groups.len();
-                self.selected = 0;
-                self.scroll = 0;
-            }
-            PageKey::BackTab => {
-                self.active_tab = (self.active_tab + self.groups.len() - 1) % self.groups.len();
-                self.selected = 0;
-                self.scroll = 0;
-            }
-            PageKey::Char(c @ '1'..='6') => {
-                let index = (c as u8 - b'1') as usize;
-                if index < self.groups.len() {
-                    self.active_tab = index;
-                    self.selected = 0;
-                    self.scroll = 0;
-                    self.filter.clear();
+            PageKey::Up | PageKey::Char('k') => {
+                if self.profile_focus {
+                    // stay on the profile tabs row
+                } else if self.selected == 0 {
+                    self.profile_focus = true;
+                    self.profile_plus_focused = false;
+                } else {
+                    self.move_selection(-1);
                 }
             }
-            PageKey::Enter => return self.open_selected_editor(),
+            PageKey::Down | PageKey::Char('j') => {
+                if self.profile_focus {
+                    self.profile_focus = false;
+                    self.profile_plus_focused = false;
+                } else {
+                    self.move_selection(1);
+                }
+            }
+            PageKey::PageUp => {
+                self.profile_focus = false;
+                self.move_selection(-10);
+            }
+            PageKey::PageDown => {
+                self.profile_focus = false;
+                self.move_selection(10);
+            }
+            PageKey::Home => {
+                self.profile_focus = false;
+                self.move_selection(-(isize::MAX / 2));
+            }
+            PageKey::End => {
+                self.profile_focus = false;
+                self.move_selection(isize::MAX / 2);
+            }
+            PageKey::Left => self.preview_profile(-1, true),
+            PageKey::Right => self.preview_profile(1, true),
+            PageKey::Tab => self.cycle_profile(1),
+            PageKey::BackTab => self.cycle_profile(-1),
+            PageKey::Enter => {
+                if self.profile_focus {
+                    if self.profile_plus_focused {
+                        return self.open_new_profile();
+                    }
+                    let target = self.profile.clone();
+                    self.assign_cli_profile(&target);
+                } else {
+                    return self.open_selected_editor();
+                }
+            }
             PageKey::Char('r') => {
-                if let Some(key) = self.selected_key() {
-                    self.reset_key(&key);
+                if !self.profile_focus {
+                    if let Some(key) = self.selected_key() {
+                        self.reset_key(&key);
+                    }
                 }
             }
             PageKey::Char('/') => {
+                self.profile_focus = false;
+                self.profile_plus_focused = false;
                 return Mode::Filter;
             }
-            PageKey::Char('p') => return self.open_profile_picker(),
+            PageKey::Char('n') | PageKey::Char('N') => return self.open_new_profile(),
+            PageKey::Char('d') | PageKey::Char('D') => {
+                let target = self.profile.clone();
+                return self.request_delete(&target);
+            }
+            PageKey::Char('x') | PageKey::Delete if self.profile_focus => {
+                let target = self.profile.clone();
+                return self.request_delete(&target);
+            }
             PageKey::Esc | PageKey::Ctrl('c') => {
                 if self.filter_active() {
                     self.filter.clear();
                     self.selected = 0;
                     self.scroll = 0;
+                } else if self.profile_focus {
+                    self.profile_focus = false;
+                    self.profile_plus_focused = false;
                 } else {
                     self.closed = true;
                 }
@@ -768,6 +969,10 @@ impl ConfigPage {
             PageKey::Up => self.move_selection(-1),
             PageKey::PageDown => self.move_selection(10),
             PageKey::PageUp => self.move_selection(-10),
+            PageKey::Left => self.preview_profile(-1, false),
+            PageKey::Right => self.preview_profile(1, false),
+            PageKey::Tab => self.cycle_profile(1),
+            PageKey::BackTab => self.cycle_profile(-1),
             PageKey::Enter => return Mode::Browse,
             PageKey::Esc | PageKey::Ctrl('c') => {
                 self.filter.clear();
@@ -783,11 +988,50 @@ impl ConfigPage {
         Mode::Filter
     }
 
+    fn handle_new_profile(&mut self, key: PageKey, mut state: NewProfileState) -> Mode {
+        match key {
+            PageKey::Char(c) => state.input.push(c),
+            PageKey::Paste(text) => {
+                let single = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+                state.input.push_str(&single);
+            }
+            PageKey::Backspace => {
+                state.input.pop();
+            }
+            PageKey::Enter => return self.create_profile_from_input(&state.input),
+            PageKey::Esc | PageKey::Ctrl('c') => return Mode::Browse,
+            PageKey::F5 => {
+                self.reload();
+            }
+            _ => {}
+        }
+        Mode::NewProfile(state)
+    }
+
+    fn handle_confirm_delete(
+        &mut self,
+        key: PageKey,
+        mut prompt: DeletePrompt,
+    ) -> Mode {
+        match key {
+            PageKey::Left => prompt.choice = DeleteChoice::No,
+            PageKey::Right => prompt.choice = DeleteChoice::Yes,
+            PageKey::Enter => {
+                if prompt.choice == DeleteChoice::Yes {
+                    return self.confirm_delete(&prompt.profile);
+                }
+                return Mode::Browse;
+            }
+            PageKey::Esc | PageKey::Ctrl('c') => return Mode::Browse,
+            _ => {}
+        }
+        Mode::ConfirmDelete(prompt)
+    }
+
     fn handle_picker(&mut self, key: PageKey, mut picker: PickerState) -> Mode {
         let count = match &picker.kind {
             PickerKind::Setting { options, .. } => options.len(),
             PickerKind::Provider { options, .. } => options.len(),
-            PickerKind::Profile { options, .. } => options.len(),
         };
         match key {
             PageKey::Up => picker.selected = picker.selected.saturating_sub(1),
@@ -804,31 +1048,6 @@ impl ConfigPage {
             }
             PageKey::Home => picker.selected = 0,
             PageKey::End => picker.selected = count.saturating_sub(1),
-            PageKey::Char('u') | PageKey::Char('U') => {
-                if let PickerKind::Profile { options, .. } = &picker.kind {
-                    if let Some(target) = options.get(picker.selected).cloned() {
-                        if self.assign_profile(gev_ai::profile::Frontend::Cli, &target) {
-                            if let PickerKind::Profile { assigned, .. } = &mut picker.kind {
-                                *assigned = target;
-                            }
-                        }
-                    }
-                }
-            }
-            PageKey::Char('e') | PageKey::Char('E') => {
-                if let PickerKind::Profile { options, .. } = &picker.kind {
-                    if let Some(target) = options.get(picker.selected).cloned() {
-                        if self.assign_profile(gev_ai::profile::Frontend::Editor, &target) {
-                            if let PickerKind::Profile {
-                                editor_assigned, ..
-                            } = &mut picker.kind
-                            {
-                                *editor_assigned = target;
-                            }
-                        }
-                    }
-                }
-            }
             PageKey::Enter => return self.apply_picker(picker),
             PageKey::Esc | PageKey::Ctrl('c') => return Mode::Browse,
             PageKey::F5 => {
@@ -1056,21 +1275,55 @@ impl ConfigPage {
     pub fn mouse_click(&mut self, x: u16, y: u16, area: Rect, double: bool) -> bool {
         self.error = None;
         let layout = self.layout(area);
+        if let Mode::ConfirmDelete(prompt) = &self.mode {
+            let target = prompt.profile.clone();
+            let (rect, no_span, yes_span) = delete_popup_geometry(area);
+            let button_y = rect.y.saturating_add(3);
+            if y == button_y {
+                if x >= no_span.0 && x < no_span.1 {
+                    self.mode = Mode::Browse;
+                    return true;
+                }
+                if x >= yes_span.0 && x < yes_span.1 {
+                    self.mode = self.confirm_delete(&target);
+                    return true;
+                }
+            }
+            return false;
+        }
         if x >= layout.inner.x
             && x < layout.inner.x + layout.inner.width
             && y == layout.tabs_y
             && matches!(self.mode, Mode::Browse | Mode::Filter)
         {
-            for (index, start, end) in self.tab_spans(&layout) {
-                if x >= start && x < end {
-                    self.active_tab = index;
-                    self.selected = 0;
-                    self.scroll = 0;
-                    self.filter.clear();
-                    if matches!(self.mode, Mode::Filter) {
-                        self.mode = Mode::Browse;
+            let hit = self
+                .profile_hits(&layout)
+                .into_iter()
+                .find(|hit| x >= hit.x && x < hit.end);
+            if let Some(hit) = hit {
+                match hit.kind {
+                    ProfileHitKind::Tab(index) => {
+                        if let Some(name) = self.profile_names.get(index).cloned() {
+                            self.switch_profile(&name);
+                            self.assign_cli_profile(&name);
+                            self.profile_focus = true;
+                            self.profile_plus_focused = false;
+                            if matches!(self.mode, Mode::Filter) {
+                                self.mode = Mode::Browse;
+                            }
+                        }
+                        return true;
                     }
-                    return true;
+                    ProfileHitKind::Delete(index) => {
+                        if let Some(name) = self.profile_names.get(index).cloned() {
+                            self.mode = self.request_delete(&name);
+                        }
+                        return true;
+                    }
+                    ProfileHitKind::New => {
+                        self.mode = self.open_new_profile();
+                        return true;
+                    }
                 }
             }
             return false;
@@ -1081,66 +1334,66 @@ impl ConfigPage {
                     return false;
                 }
                 let line = self.scroll + (y - layout.rows_top) as usize;
-                let indices = self.visible_state_indices();
+                let lines = self.visual_lines();
+                let Some(vline) = lines.get(line) else {
+                    return false;
+                };
+                let vi = match vline {
+                    VisualLine::SettingMain { vi, .. }
+                    | VisualLine::SettingExtra { vi, .. } => *vi,
+                    VisualLine::Header(_) | VisualLine::Note(_) => return false,
+                };
                 let inline = matches!(self.mode, Mode::InlineEdit(_));
                 let inline_dirty = match &self.mode {
                     Mode::InlineEdit(edit) => edit.dirty(),
                     _ => false,
                 };
-                let mut cursor = 0usize;
-                for (vi, &si) in indices.iter().enumerate() {
-                    let state = &self.states[si];
-                    let height = 1 + self.row_extra_lines(state, vi == self.selected);
-                    if line >= cursor && line < cursor + height {
-                        if inline {
-                            if vi == self.selected {
-                                if double {
-                                    if inline_dirty {
-                                        if let Mode::InlineEdit(edit) = &mut self.mode {
-                                            edit.confirming_discard = true;
-                                            edit.pending_action =
-                                                Some(InlinePendingAction::SelectRow {
-                                                    index: vi,
-                                                    double: true,
-                                                });
-                                        }
-                                    } else {
-                                        self.mode = self.open_selected_editor();
-                                    }
-                                }
-                                return true;
-                            }
+                if inline {
+                    if vi == self.selected {
+                        if double {
                             if inline_dirty {
                                 if let Mode::InlineEdit(edit) = &mut self.mode {
                                     edit.confirming_discard = true;
-                                    edit.pending_action = Some(InlinePendingAction::SelectRow {
-                                        index: vi,
-                                        double,
-                                    });
+                                    edit.pending_action =
+                                        Some(InlinePendingAction::SelectRow {
+                                            index: vi,
+                                            double: true,
+                                        });
                                 }
                             } else {
-                                self.selected = vi;
-                                self.mode = if double {
-                                    self.open_selected_editor()
-                                } else {
-                                    Mode::Browse
-                                };
+                                self.mode = self.open_selected_editor();
                             }
-                            return true;
-                        }
-                        if self.selected != vi {
-                            self.error = None;
-                        }
-                        self.selected = vi;
-                        self.mode = Mode::Browse;
-                        if double {
-                            self.mode = self.open_selected_editor();
                         }
                         return true;
                     }
-                    cursor += height;
+                    if inline_dirty {
+                        if let Mode::InlineEdit(edit) = &mut self.mode {
+                            edit.confirming_discard = true;
+                            edit.pending_action = Some(InlinePendingAction::SelectRow {
+                                index: vi,
+                                double,
+                            });
+                        }
+                    } else {
+                        self.selected = vi;
+                        self.mode = if double {
+                            self.open_selected_editor()
+                        } else {
+                            Mode::Browse
+                        };
+                    }
+                    return true;
                 }
-                false
+                if self.selected != vi {
+                    self.error = None;
+                }
+                self.selected = vi;
+                self.profile_focus = false;
+                self.mode = Mode::Browse;
+                if double {
+                    self.mode = self.open_selected_editor();
+                }
+                true
             }
             Mode::Picker(picker) => {
                 if y < layout.list_top || y >= layout.list_bottom {
@@ -1150,7 +1403,6 @@ impl ConfigPage {
                 let count = match &picker.kind {
                     PickerKind::Setting { options, .. } => options.len(),
                     PickerKind::Provider { options, .. } => options.len(),
-                    PickerKind::Profile { options, .. } => options.len(),
                 };
                 if index >= count {
                     return false;
@@ -1162,7 +1414,7 @@ impl ConfigPage {
                 }
                 true
             }
-            Mode::LongText(_) => false,
+            Mode::LongText(_) | Mode::NewProfile(_) | Mode::ConfirmDelete(_) => false,
         }
     }
 
@@ -1177,7 +1429,6 @@ impl ConfigPage {
                 let count = match &picker.kind {
                     PickerKind::Setting { options, .. } => options.len(),
                     PickerKind::Provider { options, .. } => options.len(),
-                    PickerKind::Profile { options, .. } => options.len(),
                 };
                 if count == 0 {
                     return false;
@@ -1191,21 +1442,11 @@ impl ConfigPage {
                 editor.scroll = editor.scroll.saturating_add_signed(delta);
                 true
             }
+            Mode::NewProfile(_) | Mode::ConfirmDelete(_) => false,
         }
     }
 
     // ---- Layout and rendering -------------------------------------------
-
-    fn content_note(&self) -> Option<String> {
-        if !matches!(self.mode, Mode::Browse | Mode::Filter | Mode::InlineEdit(_)) {
-            return None;
-        }
-        if self.filter_active() {
-            return None;
-        }
-        let group = self.active_group();
-        settings::group_status_note(&self.states, group).map(|status| status.to_string())
-    }
 
     fn layout(&self, area: Rect) -> Layout {
         let inner = Rect::new(
@@ -1222,13 +1463,6 @@ impl ConfigPage {
         let desc_y = bottom.saturating_sub(2);
         let legend_y = bottom.saturating_sub(1);
         let mut top = rule_y.saturating_add(1).min(hints_y);
-        let note_y = if self.content_note().is_some() && top < hints_y {
-            let y = top;
-            top = top.saturating_add(1);
-            Some(y)
-        } else {
-            None
-        };
         let warning_y = if self.mode_warning().is_some() && top < hints_y {
             let y = top;
             top = top.saturating_add(1);
@@ -1242,7 +1476,6 @@ impl ConfigPage {
             title_y,
             tabs_y,
             rule_y,
-            note_y,
             warning_y,
             list_top,
             rows_top: list_top,
@@ -1251,6 +1484,30 @@ impl ConfigPage {
             desc_y,
             legend_y,
         }
+    }
+
+    fn visual_lines(&self) -> Vec<VisualLine> {
+        let mut lines = Vec::new();
+        let mut vi = 0usize;
+        for row in self.visible_rows() {
+            match row {
+                ListRow::Group(group) => {
+                    lines.push(VisualLine::Header(group));
+                    if let Some(status) = settings::group_status_note(&self.states, group) {
+                        lines.push(VisualLine::Note(status.to_string()));
+                    }
+                }
+                ListRow::Setting(si) => {
+                    lines.push(VisualLine::SettingMain { vi, si });
+                    let extra = self.row_extra_lines(&self.states[si], vi == self.selected);
+                    for extra in 0..extra {
+                        lines.push(VisualLine::SettingExtra { vi, si, extra });
+                    }
+                    vi += 1;
+                }
+            }
+        }
+        lines
     }
 
     fn row_extra_lines(&self, state: &SettingState, selected: bool) -> usize {
@@ -1279,19 +1536,25 @@ impl ConfigPage {
                     return;
                 }
                 self.selected = self.selected.min(indices.len() - 1);
-                let mut line = 0usize;
-                let mut selected_start = 0usize;
-                let mut selected_end = 1usize;
-                for (vi, &si) in indices.iter().enumerate() {
-                    let state = &self.states[si];
-                    let height = 1 + self.row_extra_lines(state, vi == self.selected);
+                let lines = self.visual_lines();
+                let mut selected_start = None;
+                let mut selected_end = 0usize;
+                for (i, line) in lines.iter().enumerate() {
+                    let vi = match line {
+                        VisualLine::SettingMain { vi, .. }
+                        | VisualLine::SettingExtra { vi, .. } => *vi,
+                        VisualLine::Header(_) | VisualLine::Note(_) => continue,
+                    };
                     if vi == self.selected {
-                        selected_start = line;
-                        selected_end = line + height;
+                        if selected_start.is_none() {
+                            selected_start = Some(i);
+                        }
+                        selected_end = i + 1;
                     }
-                    line += height;
                 }
-                let max_scroll = line.saturating_sub(list_height);
+                let selected_start = selected_start.unwrap_or(0);
+                let selected_end = selected_end.max(selected_start + 1);
+                let max_scroll = lines.len().saturating_sub(list_height);
                 if selected_start < self.scroll {
                     self.scroll = selected_start;
                 }
@@ -1305,7 +1568,6 @@ impl ConfigPage {
                 let count = match &picker.kind {
                     PickerKind::Setting { options, .. } => options.len(),
                     PickerKind::Provider { options, .. } => options.len(),
-                    PickerKind::Profile { options, .. } => options.len(),
                 };
                 if count == 0 || list_height == 0 {
                     picker.scroll = 0;
@@ -1340,6 +1602,7 @@ impl ConfigPage {
                 }
                 editor.scroll = editor.scroll.min(max_scroll);
             }
+            Mode::NewProfile(_) | Mode::ConfirmDelete(_) => {}
         }
     }
 
@@ -1357,30 +1620,55 @@ impl ConfigPage {
         let key = match &self.mode {
             Mode::Picker(picker) => match &picker.kind {
                 PickerKind::Setting { key, .. } | PickerKind::Provider { key, .. } => Some(*key),
-                PickerKind::Profile { .. } => None,
             },
             Mode::InlineEdit(edit) => Some(edit.key),
             Mode::LongText(editor) => Some(editor.key),
-            Mode::Browse | Mode::Filter => None,
+            Mode::Browse | Mode::Filter | Mode::NewProfile(_) | Mode::ConfirmDelete(_) => None,
         };
         key.and_then(|key| self.editor_warning(key))
     }
 
-    fn tab_spans(&self, layout: &Layout) -> Vec<(usize, u16, u16)> {
-        let mut spans = Vec::new();
+    fn profile_hits(&self, layout: &Layout) -> Vec<ProfileHit> {
+        let mut hits = Vec::new();
         let mut x = layout.inner.x;
         let right = layout.inner.x.saturating_add(layout.inner.width);
-        for (index, group) in self.groups.iter().enumerate() {
-            let label = group.as_str().to_lowercase();
-            let width = label.width() as u16;
+        for (index, name) in self.profile_names.iter().enumerate() {
             if x >= right {
                 break;
             }
-            let end = x.saturating_add(width).min(right);
-            spans.push((index, x, end));
-            x = end.saturating_add(3);
+            let star = self.assigned_profile == *name;
+            let star_width = if star { 1u16 } else { 0 };
+            let label = format!("[{}{} x]", if star { "*" } else { "" }, name);
+            let end = x.saturating_add(label.width() as u16).min(right);
+            let x_pos = x
+                .saturating_add(1 + star_width + name.width() as u16)
+                .min(right);
+            let x_end = x_pos.saturating_add(1).min(right);
+            if x_pos < end {
+                hits.push(ProfileHit {
+                    kind: ProfileHitKind::Delete(index),
+                    x: x_pos,
+                    end: x_end,
+                });
+            }
+            if x < end {
+                hits.push(ProfileHit {
+                    kind: ProfileHitKind::Tab(index),
+                    x,
+                    end,
+                });
+            }
+            x = end.saturating_add(1);
         }
-        spans
+        if x < right {
+            let end = x.saturating_add(3).min(right);
+            hits.push(ProfileHit {
+                kind: ProfileHitKind::New,
+                x,
+                end,
+            });
+        }
+        hits
     }
 
     pub fn render(&mut self, buf: &mut Buffer, area: Rect) {
@@ -1401,23 +1689,6 @@ impl ConfigPage {
         self.draw_title(buf, layout);
         self.draw_tabs(buf, layout);
         self.draw_rule(buf, layout);
-        if let Some(y) = layout.note_y {
-            if let Some(note) = self.content_note() {
-                let style = if self.color {
-                    Style::default().fg(Color::Yellow)
-                } else {
-                    Style::default().add_modifier(Modifier::DIM)
-                };
-                write_clipped(
-                    buf,
-                    layout.inner.x,
-                    y,
-                    &format!(" [{note}]"),
-                    style,
-                    layout.inner.width,
-                );
-            }
-        }
         if let Some(y) = layout.warning_y {
             if let Some(warning) = self.mode_warning() {
                 let style = if self.color {
@@ -1438,7 +1709,14 @@ impl ConfigPage {
         match &self.mode {
             Mode::Picker(picker) => self.draw_picker(buf, layout, picker),
             Mode::LongText(editor) => self.draw_editor(buf, layout, editor),
-            Mode::Browse | Mode::Filter | Mode::InlineEdit(_) => self.draw_rows(buf, layout),
+            Mode::Browse
+            | Mode::Filter
+            | Mode::InlineEdit(_)
+            | Mode::NewProfile(_)
+            | Mode::ConfirmDelete(_) => self.draw_rows(buf, layout),
+        }
+        if let Mode::ConfirmDelete(prompt) = &self.mode {
+            self.draw_delete_popup(buf, area, prompt);
         }
         self.draw_footer(buf, layout);
     }
@@ -1470,36 +1748,90 @@ impl ConfigPage {
     }
 
     fn draw_tabs(&self, buf: &mut Buffer, layout: Layout) {
-        let active_style = if self.color {
+        if let Mode::NewProfile(state) = &self.mode {
+            let text = format!(
+                " new profile name: {}▏  (enter create · esc cancel)",
+                state.input
+            );
+            let style = Style::default().add_modifier(Modifier::BOLD);
+            write_clipped(
+                buf,
+                layout.inner.x,
+                layout.tabs_y,
+                &text,
+                style,
+                layout.inner.width,
+            );
+            return;
+        }
+        let focused_tab_style = if self.color {
             Style::default()
-                .fg(Color::Green)
+                .fg(Color::White)
                 .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
         } else {
             Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        };
+        let assigned_style = if self.color {
+            Style::default()
+                .fg(Color::Indexed(208))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().add_modifier(Modifier::BOLD)
         };
         let idle_style = if self.color {
             Style::default().fg(Color::Gray)
         } else {
             Style::default()
         };
-        let right = layout.inner.x.saturating_add(layout.inner.width);
-        for (index, group) in self.groups.iter().enumerate() {
-            let label = group.as_str().to_lowercase();
-            let span = self
-                .tab_spans(&layout)
-                .into_iter()
-                .find(|(i, _, _)| *i == index);
-            let Some((_, start, end)) = span else {
-                break;
-            };
-            let style = if index == self.active_tab {
-                active_style
-            } else {
-                idle_style
-            };
-            write_clipped(buf, start, layout.tabs_y, &label, style, end.saturating_sub(start));
-            if end < right && index + 1 < self.groups.len() {
-                // separator spaces are already blank
+        let viewed = self.profile_index();
+        for hit in self.profile_hits(&layout) {
+            match hit.kind {
+                ProfileHitKind::Tab(index) => {
+                    let Some(name) = self.profile_names.get(index) else {
+                        continue;
+                    };
+                    let star = if *name == self.assigned_profile {
+                        "*"
+                    } else {
+                        ""
+                    };
+                    let label = format!("[{star}{name} x]");
+                    let focused = self.profile_focus
+                        && !self.profile_plus_focused
+                        && index == viewed;
+                    let style = if focused {
+                        focused_tab_style
+                    } else if *name == self.assigned_profile {
+                        assigned_style
+                    } else {
+                        idle_style
+                    };
+                    write_clipped(
+                        buf,
+                        hit.x,
+                        layout.tabs_y,
+                        &label,
+                        style,
+                        hit.end.saturating_sub(hit.x),
+                    );
+                }
+                ProfileHitKind::Delete(_) => {}
+                ProfileHitKind::New => {
+                    let focused = self.profile_focus && self.profile_plus_focused;
+                    let style = if focused {
+                        focused_tab_style
+                    } else {
+                        idle_style
+                    };
+                    write_clipped(
+                        buf,
+                        hit.x,
+                        layout.tabs_y,
+                        "[+]",
+                        style,
+                        hit.end.saturating_sub(hit.x),
+                    );
+                }
             }
         }
     }
@@ -1535,8 +1867,8 @@ impl ConfigPage {
     }
 
     fn draw_rows(&self, buf: &mut Buffer, layout: Layout) {
-        let indices = self.visible_state_indices();
-        if indices.is_empty() {
+        let lines = self.visual_lines();
+        if lines.is_empty() {
             write_clipped(
                 buf,
                 layout.inner.x,
@@ -1547,7 +1879,12 @@ impl ConfigPage {
             );
             return;
         }
-        let selected = self.selected.min(indices.len() - 1);
+        let selected_count = self.visible_state_indices().len();
+        let selected = if selected_count == 0 {
+            0
+        } else {
+            self.selected.min(selected_count - 1)
+        };
         let inner_x = layout.inner.x;
         let inner_w = layout.inner.width;
         let label_x = inner_x.saturating_add(2);
@@ -1566,74 +1903,113 @@ impl ConfigPage {
         let value_x = right_excl.saturating_sub(value_w);
         let label_max = value_x.saturating_sub(label_x.saturating_add(1));
 
-        let mut line = 0usize;
+        let list_height = layout.list_bottom.saturating_sub(layout.rows_top) as usize;
         let mut y = layout.rows_top;
-        for (vi, &si) in indices.iter().enumerate() {
-            let state = &self.states[si];
-            let is_selected = vi == selected;
-            let row_height = 1 + self.row_extra_lines(state, is_selected);
-            for sub in 0..row_height {
-                let current_line = line + sub;
-                let visible = current_line >= self.scroll && y < layout.list_bottom;
-                if visible {
-                    let style_selected = is_selected && sub == 0;
-                    if style_selected {
+        for line in lines.iter().skip(self.scroll).take(list_height) {
+            match line {
+                VisualLine::Header(group) => {
+                    let style = Style::default().add_modifier(Modifier::BOLD);
+                    write_clipped(
+                        buf,
+                        label_x,
+                        y,
+                        group.as_str(),
+                        style,
+                        inner_w.saturating_sub(2),
+                    );
+                }
+                VisualLine::Note(text) => {
+                    let style = if self.color {
+                        Style::default().fg(Color::Yellow)
+                    } else {
+                        Style::default().add_modifier(Modifier::DIM)
+                    };
+                    write_clipped(
+                        buf,
+                        label_x,
+                        y,
+                        &format!("[{text}]"),
+                        style,
+                        inner_w.saturating_sub(2),
+                    );
+                }
+                VisualLine::SettingMain { vi, si } => {
+                    let state = &self.states[*si];
+                    let is_selected = *vi == selected;
+                    if is_selected {
                         let bg = self.selected_row_style();
                         buf.set_style(Rect::new(inner_x, y, inner_w, 1), bg);
                     }
-                    if sub == 0 {
-                        let cursor = if is_selected { "▸ " } else { "  " };
-                        let label_style = if is_selected {
-                            Style::default().add_modifier(Modifier::BOLD)
+                    let cursor = if is_selected { "▸ " } else { "  " };
+                    let label_style = if is_selected {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    };
+                    write_clipped(buf, inner_x, y, cursor, label_style, 2);
+                    let label = fit_text(state.def.label, label_max as usize);
+                    write_clipped(buf, label_x, y, &label, label_style, label_max);
+                    let inline_here = matches!(
+                        &self.mode,
+                        Mode::InlineEdit(edit) if edit.key == state.def.key
+                    );
+                    if inline_here {
+                        if let Mode::InlineEdit(edit) = &self.mode {
+                            let input = format!("{}▏", edit.input);
+                            let fitted = fit_tail(&input, value_w as usize);
+                            let edit_style = Style::default().add_modifier(Modifier::UNDERLINED);
+                            let start = value_x.saturating_add(
+                                value_w.saturating_sub(fitted.width() as u16),
+                            );
+                            write_clipped(buf, start, y, &fitted, edit_style, value_w);
+                        }
+                    } else {
+                        let (main, suffix) = self.row_text_parts(state);
+                        self.draw_value(
+                            buf,
+                            y,
+                            value_x,
+                            value_w,
+                            &main,
+                            suffix.as_deref(),
+                            state.source,
+                            is_selected,
+                        );
+                    }
+                }
+                VisualLine::SettingExtra { si, extra, .. } => {
+                    let state = &self.states[*si];
+                    let long_excerpt = if matches!(state.def.kind, Kind::LongText) {
+                        state.long_text_excerpt(3)
+                    } else {
+                        Vec::new()
+                    };
+                    if *extra < long_excerpt.len() {
+                        let muted = if self.color {
+                            Style::default().fg(Color::DarkGray)
                         } else {
-                            Style::default()
+                            Style::default().add_modifier(Modifier::DIM)
                         };
                         write_clipped(
                             buf,
-                            inner_x,
+                            label_x,
                             y,
-                            cursor,
-                            label_style,
-                            2,
+                            &long_excerpt[*extra],
+                            muted,
+                            inner_w.saturating_sub(label_x.saturating_sub(inner_x)),
                         );
-                        let label = fit_text(state.def.label, label_max as usize);
-                        write_clipped(buf, label_x, y, &label, label_style, label_max);
-                        let inline_here = matches!(
-                            &self.mode,
-                            Mode::InlineEdit(edit) if edit.key == state.def.key
-                        );
-                        if inline_here {
-                            if let Mode::InlineEdit(edit) = &self.mode {
-                                let input = format!("{}▏", edit.input);
-                                let fitted = fit_tail(&input, value_w as usize);
-                                let edit_style = Style::default().add_modifier(Modifier::UNDERLINED);
-                                let start = value_x.saturating_add(
-                                    value_w.saturating_sub(fitted.width() as u16),
-                                );
-                                write_clipped(buf, start, y, &fitted, edit_style, value_w);
-                            }
-                        } else {
-                            let (main, suffix) = self.row_text_parts(state);
-                            self.draw_value(
-                                buf,
-                                y,
-                                value_x,
-                                value_w,
-                                &main,
-                                suffix.as_deref(),
-                                state.source,
-                                is_selected,
-                            );
-                        }
-                    } else {
-                        let extra_index = sub - 1;
-                        let long_excerpt = if matches!(state.def.kind, Kind::LongText) {
-                            state.long_text_excerpt(3)
-                        } else {
-                            Vec::new()
-                        };
-                        if extra_index < long_excerpt.len() {
-                            let muted = if self.color {
+                    } else if let Mode::InlineEdit(edit) = &self.mode {
+                        let lines = self.inline_status_lines(edit);
+                        if let Some(text) = lines.get(*extra - long_excerpt.len()) {
+                            let style = if text.starts_with('!') {
+                                if self.color {
+                                    Style::default()
+                                        .fg(Color::Yellow)
+                                        .add_modifier(Modifier::BOLD)
+                                } else {
+                                    Style::default().add_modifier(Modifier::BOLD)
+                                }
+                            } else if self.color {
                                 Style::default().fg(Color::DarkGray)
                             } else {
                                 Style::default().add_modifier(Modifier::DIM)
@@ -1642,46 +2018,15 @@ impl ConfigPage {
                                 buf,
                                 label_x,
                                 y,
-                                &long_excerpt[extra_index],
-                                muted,
-                                inner_w.saturating_sub(label_x.saturating_sub(inner_x)),
+                                text,
+                                style,
+                                inner_w.saturating_sub(2),
                             );
-                        } else if let Mode::InlineEdit(edit) = &self.mode {
-                            let lines = self.inline_status_lines(edit);
-                            if let Some(text) = lines.get(extra_index - long_excerpt.len()) {
-                                let style = if text.starts_with('!') {
-                                    if self.color {
-                                        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
-                                    } else {
-                                        Style::default().add_modifier(Modifier::BOLD)
-                                    }
-                                } else if self.color {
-                                    Style::default().fg(Color::DarkGray)
-                                } else {
-                                    Style::default().add_modifier(Modifier::DIM)
-                                };
-                                write_clipped(
-                                    buf,
-                                    label_x,
-                                    y,
-                                    text,
-                                    style,
-                                    inner_w.saturating_sub(2),
-                                );
-                            }
                         }
                     }
-                    y = y.saturating_add(1);
-                }
-                if y >= layout.list_bottom {
-                    // Remaining lines are below the viewport; line counting
-                    // still advances for the outer loop below.
                 }
             }
-            line += row_height;
-            if y >= layout.list_bottom {
-                break;
-            }
+            y = y.saturating_add(1);
         }
     }
 
@@ -1775,31 +2120,6 @@ impl ConfigPage {
                     *current,
                     options.iter().map(|_| None).collect(),
                 ),
-                PickerKind::Profile {
-                    options,
-                    assigned,
-                    editor_assigned,
-                    current_profile,
-                } => (
-                    options.clone(),
-                    options.iter().position(|name| name == current_profile),
-                    options
-                        .iter()
-                        .map(|name| {
-                            let mut suffix = String::new();
-                            if name == assigned {
-                                suffix.push_str(" (assigned)");
-                            }
-                            if name == editor_assigned && editor_assigned != assigned {
-                                suffix.push_str(" (editor assigned)");
-                            }
-                            if name == current_profile {
-                                suffix.push_str(" (editing)");
-                            }
-                            (!suffix.is_empty()).then(|| suffix)
-                        })
-                        .collect(),
-                ),
             };
         if labels.is_empty() {
             write_clipped(
@@ -1852,29 +2172,107 @@ impl ConfigPage {
         }
     }
 
+    fn draw_delete_popup(&self, buf: &mut Buffer, area: Rect, prompt: &DeletePrompt) {
+        let (rect, no_span, yes_span) = delete_popup_geometry(area);
+        if rect.width < 4 || rect.height < 4 {
+            let text = format!("Delete profile '{}'? No / Yes", prompt.profile);
+            write_clipped(
+                buf,
+                rect.x,
+                rect.y,
+                &text,
+                Style::default().add_modifier(Modifier::BOLD),
+                rect.width,
+            );
+            return;
+        }
+        for y in rect.y..rect.y.saturating_add(rect.height) {
+            for x in rect.x..rect.x.saturating_add(rect.width) {
+                buf[(x, y)].set_symbol(" ").set_style(Style::default());
+            }
+        }
+        draw_frame(buf, rect, self.color);
+        let text = format!(" Delete profile '{}'?", prompt.profile);
+        write_clipped(
+            buf,
+            rect.x.saturating_add(1),
+            rect.y.saturating_add(1),
+            &text,
+            Style::default().add_modifier(Modifier::BOLD),
+            rect.width.saturating_sub(2),
+        );
+        let button_y = rect.y.saturating_add(3);
+        let selected_style = if self.color {
+            Style::default()
+                .fg(Color::White)
+                .bg(self.selected_bg())
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        };
+        let no_style = if prompt.choice == DeleteChoice::No {
+            selected_style
+        } else {
+            Style::default()
+        };
+        let yes_style = if prompt.choice == DeleteChoice::Yes {
+            selected_style
+        } else {
+            Style::default()
+        };
+        write_clipped(
+            buf,
+            no_span.0,
+            button_y,
+            "[ No ]",
+            no_style,
+            no_span.1.saturating_sub(no_span.0),
+        );
+        write_clipped(
+            buf,
+            yes_span.0,
+            button_y,
+            "[ Yes ]",
+            yes_style,
+            yes_span.1.saturating_sub(yes_span.0),
+        );
+    }
+
     fn draw_footer(&self, buf: &mut Buffer, layout: Layout) {
         let width = layout.inner.width as usize;
         let hints = match &self.mode {
             Mode::Browse => {
-                let wide =
-                    "↑↓ select  tab section  enter edit  r reset  p profile  / filter  esc close";
-                let medium = "↑↓ select  tab section  enter edit  r reset  esc close";
-                let narrow = "↑↓ select  tab  enter  r reset  esc close";
-                if width >= wide.width() {
-                    wide
-                } else if width >= medium.width() {
-                    medium
+                if self.profile_focus {
+                    let wide =
+                        "←→ choose profile  enter assign  n new  d delete  ↓ settings  esc quit";
+                    let medium = "←→ profile  enter assign  n new  d delete  esc quit";
+                    let narrow = "←→ profile  enter assign  n new  esc quit";
+                    if width >= wide.width() {
+                        wide
+                    } else if width >= medium.width() {
+                        medium
+                    } else {
+                        narrow
+                    }
                 } else {
-                    narrow
+                    let wide =
+                        "↑↓ move  enter edit  ←→ profile  n new  d delete  r reset  / filter  esc quit";
+                    let medium =
+                        "↑↓ move  enter edit  ←→ profile  n new  d delete  esc quit";
+                    let narrow = "↑↓ move  enter  ←→ profile  n new  esc";
+                    if width >= wide.width() {
+                        wide
+                    } else if width >= medium.width() {
+                        medium
+                    } else {
+                        narrow
+                    }
                 }
             }
             Mode::Filter => "type to filter  backspace delete  enter apply  esc clear",
-            Mode::Picker(picker) => match &picker.kind {
-                PickerKind::Profile { .. } => {
-                    "↑↓ move  enter edit  u assign gev  e assign editor  esc cancel"
-                }
-                _ => "↑↓ move  enter apply  esc cancel",
-            },
+            Mode::Picker(_) => "↑↓ move  enter apply  esc cancel",
+            Mode::NewProfile(_) => "enter create  esc cancel",
+            Mode::ConfirmDelete(_) => "←→ choose  enter confirm  esc cancel",
             Mode::InlineEdit(edit) => {
                 if edit.confirming_discard {
                     "discard unsaved changes?  y yes  n/esc keep editing"
@@ -1952,13 +2350,30 @@ impl ConfigPage {
 
     fn selected_description(&self) -> String {
         let key = match &self.mode {
+            Mode::ConfirmDelete(prompt) => {
+                return format!("Delete profile '{}' and its file.", prompt.profile);
+            }
+            Mode::NewProfile(_) => {
+                return "New profile name: lowercase letters, digits, '-' or '_' (starts from blank defaults).".to_string();
+            }
             Mode::Picker(picker) => match &picker.kind {
                 PickerKind::Setting { key, .. } | PickerKind::Provider { key, .. } => Some(*key),
-                PickerKind::Profile { .. } => None,
             },
             Mode::InlineEdit(edit) => Some(edit.key),
             Mode::LongText(editor) => Some(editor.key),
             Mode::Browse | Mode::Filter => {
+                if self.profile_focus {
+                    if self.profile != self.assigned_profile {
+                        return format!(
+                            "Viewing '{}' (not assigned) — gev uses '{}'; enter assigns this profile.",
+                            self.profile, self.assigned_profile
+                        );
+                    }
+                    return format!(
+                        "Profile '{}' is assigned to gev; ←/→ preview, enter keeps it assigned, n new, d delete.",
+                        self.profile
+                    );
+                }
                 return self
                     .selected_state()
                     .map(|state| state.def.description.to_string())
@@ -1967,7 +2382,7 @@ impl ConfigPage {
         };
         key.and_then(settings::setting_def)
             .map(|def| def.description.to_string())
-            .unwrap_or_else(|| "Switch the profile this page edits".to_string())
+            .unwrap_or_default()
     }
 
     fn draw_legend(&self, buf: &mut Buffer, layout: Layout) {
@@ -2220,6 +2635,20 @@ fn fit_parts(
         return (fit_text(main, main_width), suffix.map(str::to_string));
     }
     (fit_text(&format!("{}{}", main, suffix.unwrap_or("")), width), None)
+}
+
+fn delete_popup_geometry(area: Rect) -> (Rect, (u16, u16), (u16, u16)) {
+    let width = 46u16.min(area.width.max(1));
+    let height = 5u16.min(area.height.max(1));
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let rect = Rect::new(x, y, width, height);
+    let right = x.saturating_add(width);
+    let no_start = x.saturating_add(2).min(right);
+    let no_end = no_start.saturating_add(6).min(right);
+    let yes_start = no_end.saturating_add(3).min(right);
+    let yes_end = yes_start.saturating_add(7).min(right);
+    (rect, (no_start, no_end), (yes_start, yes_end))
 }
 
 fn terminal_color_enabled() -> bool {
@@ -2478,6 +2907,22 @@ mod tests {
         (dir, page)
     }
 
+    fn attach_state(
+        dir: &gev_ai::temp::TestDir,
+        page: ConfigPage,
+        cli: &str,
+        editor: &str,
+    ) -> (PathBuf, ConfigPage) {
+        let path = dir.join("state.toml");
+        std::fs::write(
+            &path,
+            format!("profile_cli = \"{cli}\"\nprofile_editor = \"{editor}\"\n"),
+        )
+        .unwrap();
+        let page = page.with_state_path(Some(&path));
+        (path, page)
+    }
+
     fn render_lines(page: &mut ConfigPage, width: u16, height: u16) -> Vec<String> {
         let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
         page.render(&mut buf, Rect::new(0, 0, width, height));
@@ -2490,35 +2935,101 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn shell_picker_uses_core_tri_state_labels() {
-        let (_dir, mut page) = page_with("gev-config-ui-bool", true);
-        page.on_key(PageKey::Char('1'));
-        // Move to the Shell tab via number 2.
-        page.on_key(PageKey::Char('2'));
-        page.on_key(PageKey::Home);
-        // Shell execution is the first Shell row.
-        page.on_key(PageKey::Enter);
-        let lines = render_lines(&mut page, 80, 24);
-        assert!(lines.iter().any(|line| line.contains("✓ on (default)")), "{lines:#?}");
-        assert!(lines.iter().any(|line| line.contains("on")), "{lines:#?}");
-        assert!(lines.iter().any(|line| line.contains("off (standing opt-out)")), "{lines:#?}");
+    fn row_text(line: &str) -> &str {
+        line.trim().trim_matches('│').trim()
+    }
+
+    fn render_buffer(page: &mut ConfigPage, width: u16, height: u16) -> Buffer {
+        let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
+        page.render(&mut buf, Rect::new(0, 0, width, height));
+        buf
+    }
+
+    fn setting_screen_y(page: &ConfigPage, layout: Layout, key: &str) -> u16 {
+        let lines = page.visual_lines();
+        let line = lines
+            .iter()
+            .position(|line| match line {
+                VisualLine::SettingMain { si, .. } => page.states[*si].def.key == key,
+                _ => false,
+            })
+            .unwrap();
+        layout.rows_top + (line - page.scroll) as u16
+    }
+
+    fn clear_inline_and_type(page: &mut ConfigPage, text: &str) {
+        while !page.inline_input().is_empty() {
+            page.on_key(PageKey::Backspace);
+        }
+        for ch in text.chars() {
+            page.on_key(PageKey::Char(ch));
+        }
+    }
+
+    fn new_input(page: &ConfigPage) -> &str {
+        match &page.mode {
+            Mode::NewProfile(state) => &state.input,
+            _ => panic!("not in new-profile entry"),
+        }
+    }
+
+    fn clear_new_and_type(page: &mut ConfigPage, text: &str) {
+        while !new_input(page).is_empty() {
+            page.on_key(PageKey::Backspace);
+        }
+        for ch in text.chars() {
+            page.on_key(PageKey::Char(ch));
+        }
+    }
+
+    fn profile_hit(page: &ConfigPage, layout: &Layout, kind: ProfileHitKind) -> ProfileHit {
+        page.profile_hits(layout)
+            .into_iter()
+            .find(|hit| hit.kind == kind)
+            .unwrap()
     }
 
     #[test]
-    fn tab_filter_picker_inline_reset_and_profile_switch_state_machine() {
-        let (_dir, mut page) = page_with("gev-config-ui-sm", true);
-        assert_eq!(page.active_group(), Group::Model);
+    fn grouped_list_has_inline_headers_and_no_setting_tabs() {
+        let (_dir, mut page) = page_with("gev-config-ui-groups", true);
+        let lines = render_lines(&mut page, 120, 60);
+        // Title, profile tabs, rule, then the first inline group header.
+        assert!(lines[1].contains("settings"), "{lines:#?}");
+        let tabs = &lines[2];
+        assert!(tabs.contains("[default x]"), "{tabs:?}");
+        assert!(tabs.contains("[*agent x]"), "{tabs:?}");
+        assert!(tabs.contains("[work x]"), "{tabs:?}");
+        assert!(tabs.contains("[+]"), "{tabs:?}");
+        assert!(
+            tabs.find("[default x]").unwrap() < tabs.find("[*agent x]").unwrap()
+                && tabs.find("[*agent x]").unwrap() < tabs.find("[work x]").unwrap()
+                && tabs.find("[work x]").unwrap() < tabs.find("[+]").unwrap(),
+            "{tabs:?}"
+        );
+        assert!(!tabs.contains("model") && !tabs.contains("shell"), "{tabs:?}");
+        assert_eq!(row_text(&lines[4]), "Model", "{lines:#?}");
 
-        // Tab / Shift-Tab switch sections; digits jump.
-        page.on_key(PageKey::Tab);
-        assert_eq!(page.active_group(), Group::Shell);
-        page.on_key(PageKey::BackTab);
-        assert_eq!(page.active_group(), Group::Model);
-        page.on_key(PageKey::Char('4'));
-        assert_eq!(page.active_group(), Group::Context);
+        let headers = ["Model", "Shell", "Display", "Context", "Limits", "Global"];
+        let mut last = 0usize;
+        for header in headers {
+            let pos = lines
+                .iter()
+                .position(|line| row_text(line) == header)
+                .unwrap_or_else(|| panic!("missing header {header}: {lines:#?}"));
+            assert!(pos >= last, "{header} out of order");
+            last = pos;
+        }
+        assert!(lines.iter().any(|line| line.contains("Provider")));
+        let joined = lines.join("\n");
+        assert!(
+            joined.find("Provider").unwrap() < joined.find("Shell execution").unwrap(),
+            "Model rows precede Shell rows: {joined}"
+        );
+    }
 
-        // Filter narrows across all groups by label/key.
+    #[test]
+    fn filter_keeps_group_headers_and_hides_empty_groups() {
+        let (_dir, mut page) = page_with("gev-config-ui-filter", true);
         page.on_key(PageKey::Char('/'));
         for ch in "reason".chars() {
             page.on_key(PageKey::Char(ch));
@@ -2527,31 +3038,415 @@ mod tests {
         assert!(visible.iter().any(|&i| page.states[i].def.key == "reasoning_lines"));
         assert!(visible.iter().all(|&i| {
             let def = page.states[i].def;
-            def.label.to_lowercase().contains("reason") || def.key.to_lowercase().contains("reason")
+            def.label.to_lowercase().contains("reason")
+                || def.key.to_lowercase().contains("reason")
         }));
+        let lines = render_lines(&mut page, 100, 24);
+        let display_header = lines
+            .iter()
+            .position(|line| row_text(line) == "Display")
+            .unwrap_or_else(|| panic!("missing Display header: {lines:#?}"));
+        let row = lines
+            .iter()
+            .position(|line| line.contains("Reasoning lines"))
+            .unwrap();
+        assert!(display_header < row, "header stays above its match: {lines:#?}");
+        assert!(!lines.iter().any(|line| row_text(line) == "Model"), "{lines:#?}");
+        assert!(!lines.iter().any(|line| row_text(line) == "Shell"), "{lines:#?}");
+        assert!(lines.iter().all(|line| !line.contains("Provider")), "{lines:#?}");
+
+        // Across groups: "context" matches Model rows and a Context row.
+        for _ in 0..6 {
+            page.on_key(PageKey::Backspace);
+        }
+        for ch in "context".chars() {
+            page.on_key(PageKey::Char(ch));
+        }
+        let lines = render_lines(&mut page, 100, 24);
+        let model_header = lines.iter().position(|line| row_text(line) == "Model").unwrap();
+        let context_header = lines
+            .iter()
+            .position(|line| row_text(line) == "Context")
+            .unwrap();
+        let model_match = lines
+            .iter()
+            .position(|line| line.contains("Context window"))
+            .unwrap();
+        let context_match = lines
+            .iter()
+            .position(|line| line.contains("Context management"))
+            .unwrap();
+        assert!(model_header < model_match, "{lines:#?}");
+        assert!(context_header < context_match, "{lines:#?}");
+        assert!(model_header < context_header, "{lines:#?}");
+        page.on_key(PageKey::Esc);
+        assert!(page.filter.is_empty());
+        assert_eq!(page.mode_variant(), "Browse");
+    }
+
+    #[test]
+    fn profile_tabs_preview_and_edit_without_assigning() {
+        let (dir, page) = page_with("gev-config-ui-preview", true);
+        let (state_path, mut page) = attach_state(&dir, page, "agent", "default");
+        let before_state = std::fs::read_to_string(&state_path).unwrap();
+        let before_agent = std::fs::read_to_string(page.store.profiles_dir.join("agent.toml")).unwrap();
+        let before_work = std::fs::read_to_string(page.store.profiles_dir.join("work.toml")).unwrap();
+
+        page.on_key(PageKey::Right);
+        assert_eq!(page.profile(), "work");
+        assert_eq!(page.assigned_profile, "agent");
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), before_state);
+        let lines = render_lines(&mut page, 120, 24);
+        let title = lines.iter().find(|line| line.contains("settings")).unwrap();
+        assert!(title.contains("profile: work (not assigned)"), "{title}");
+        assert!(title.contains("gev assigned: agent"), "{title}");
+        let tabs = &lines[2];
+        assert!(tabs.contains("[*agent x]"), "{tabs:?}");
+        assert!(tabs.contains("[work x]"), "{tabs:?}");
+        assert!(!tabs.contains("[*work x]"), "{tabs:?}");
+
+        page.on_key(PageKey::Left);
+        assert_eq!(page.profile(), "agent");
+        page.on_key(PageKey::Left);
+        assert_eq!(page.profile(), "default");
+        let lines = render_lines(&mut page, 120, 24);
+        let title = lines.iter().find(|line| line.contains("settings")).unwrap();
+        assert!(title.contains("profile: default (not assigned)"), "{title}");
+        page.on_key(PageKey::Tab);
+        assert_eq!(page.profile(), "agent", "tab cycles to the next profile");
+        page.on_key(PageKey::BackTab);
+        assert_eq!(page.profile(), "default");
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), before_state);
+
+        // Editing a previewed profile writes that profile, never the assigned one.
+        page.on_key(PageKey::Tab);
+        page.on_key(PageKey::Right);
+        assert_eq!(page.profile(), "work");
+        page.select_key(Some("reasoning_lines"));
+        page.on_key(PageKey::Enter);
+        clear_inline_and_type(&mut page, "5");
+        page.on_key(PageKey::Enter);
+        let work = std::fs::read_to_string(page.store.profiles_dir.join("work.toml")).unwrap();
+        let agent = std::fs::read_to_string(page.store.profiles_dir.join("agent.toml")).unwrap();
+        assert!(work.contains("reasoning_lines = 5"), "{work}");
+        assert_eq!(agent, before_agent, "assigned profile file untouched");
+        assert_ne!(work, before_work);
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), before_state);
+    }
+
+    #[test]
+    fn enter_on_profile_tab_assigns_and_failure_keeps_star() {
+        let (dir, page) = page_with("gev-config-ui-assign", true);
+        let (state_path, mut page) = attach_state(&dir, page, "agent", "default");
+        page.on_key(PageKey::Right);
+        assert_eq!(page.profile(), "work");
+        page.select_key(Some("provider"));
+        page.on_key(PageKey::Up);
+        assert!(page.profile_focus);
+        let lines = render_lines(&mut page, 120, 24);
+        assert!(
+            lines.iter().any(|line| line.contains("enter assign")),
+            "footer shows assign action: {lines:#?}"
+        );
+        page.on_key(PageKey::Enter);
+        assert_eq!(page.assigned_profile, "work");
+        assert_eq!(page.profile(), "work");
+        assert!(page.error.is_none(), "{:?}", page.error);
+        let slice = gev_ai::aistate::load_from_path(&state_path);
+        assert_eq!(slice.profile_cli.as_deref(), Some("work"));
+        assert_eq!(
+            slice.profile_editor.as_deref(),
+            Some("default"),
+            "editor assignment untouched"
+        );
+        let lines = render_lines(&mut page, 120, 24);
+        let tabs = &lines[2];
+        assert!(tabs.contains("[*work x]"), "{tabs:?}");
+        assert!(tabs.contains("[agent x]"), "{tabs:?}");
+        let title = lines.iter().find(|line| line.contains("settings")).unwrap();
+        assert!(!title.contains("(not assigned)"), "{title}");
+
+        // Validation failure in place; `*` does not move.
+        let (dir2, page2) = page_with("gev-config-ui-assign-fail", true);
+        let (state_path2, mut page2) = attach_state(&dir2, page2, "agent", "default");
+        page2.on_key(PageKey::Right);
+        assert_eq!(page2.profile(), "work");
+        std::fs::write(
+            page2.store.profiles_dir.join("work.toml"),
+            "provider = 5\n",
+        )
+        .unwrap();
+        page2.select_key(Some("provider"));
+        page2.on_key(PageKey::Up);
+        page2.on_key(PageKey::Enter);
+        assert_eq!(page2.assigned_profile, "agent", "star stays on the old profile");
+        let err = page2.error.clone().unwrap_or_default();
+        assert!(err.contains("work") && err.contains("malformed"), "{err}");
+        let slice = gev_ai::aistate::load_from_path(&state_path2);
+        assert_eq!(slice.profile_cli.as_deref(), Some("agent"));
+        let lines = render_lines(&mut page2, 120, 24);
+        assert!(lines[2].contains("[*agent x]"), "{lines:#?}");
+        assert!(lines.iter().any(|line| line.contains("malformed")), "{lines:#?}");
+
+        // Missing state location is refused in place too.
+        let (_dir3, mut page3) = page_with("gev-config-ui-assign-nostate", true);
+        page3.on_key(PageKey::Right);
+        page3.select_key(Some("provider"));
+        page3.on_key(PageKey::Up);
+        page3.on_key(PageKey::Enter);
+        assert_eq!(page3.assigned_profile, "agent");
+        let err = page3.error.clone().unwrap_or_default();
+        assert!(err.contains("no state file location"), "{err}");
+    }
+
+    #[test]
+    fn new_profile_inline_validation_duplicates_and_blank_defaults() {
+        let (dir, page) = page_with("gev-config-ui-new", true);
+        let (state_path, mut page) = attach_state(&dir, page, "agent", "default");
+        page.on_key(PageKey::Char('n'));
+        assert_eq!(page.mode_variant(), "NewProfile");
+        let lines = render_lines(&mut page, 120, 24);
+        assert!(
+            lines[2].contains("new profile name:"),
+            "inline name entry on the profile row: {lines:#?}"
+        );
+
+        for ch in "Bad".chars() {
+            page.on_key(PageKey::Char(ch));
+        }
+        page.on_key(PageKey::Enter);
+        assert_eq!(page.mode_variant(), "NewProfile");
+        let err = page.error.clone().unwrap_or_default();
+        assert!(err.contains("invalid profile name"), "{err}");
+        assert!(!page.store.profiles_dir.join("Bad.toml").exists());
+        let lines = render_lines(&mut page, 120, 24);
+        assert!(lines.iter().any(|line| line.contains("invalid profile name")), "{lines:#?}");
+
+        clear_new_and_type(&mut page, "work");
+        page.on_key(PageKey::Enter);
+        assert_eq!(page.mode_variant(), "NewProfile");
+        let err = page.error.clone().unwrap_or_default();
+        assert!(err.contains("already exists"), "{err}");
+
+        clear_new_and_type(&mut page, "default");
+        page.on_key(PageKey::Enter);
+        assert_eq!(page.mode_variant(), "NewProfile");
+        let err = page.error.clone().unwrap_or_default();
+        assert!(err.contains("built-in profile"), "{err}");
+
+        clear_new_and_type(&mut page, "fresh");
+        page.on_key(PageKey::Enter);
+        assert_eq!(page.mode_variant(), "Browse");
+        assert!(page.error.is_none(), "{:?}", page.error);
+        let fresh_path = page.store.profiles_dir.join("fresh.toml");
+        assert_eq!(
+            std::fs::read_to_string(&fresh_path).unwrap(),
+            "",
+            "new profile starts from blank defaults"
+        );
+        assert_eq!(page.profile(), "fresh");
+        assert_eq!(page.assigned_profile, "agent");
+        assert!(page.profile_focus);
+        let slice = gev_ai::aistate::load_from_path(&state_path);
+        assert_eq!(slice.profile_cli.as_deref(), Some("agent"));
+        assert_eq!(slice.profile_editor.as_deref(), Some("default"));
+        let lines = render_lines(&mut page, 120, 24);
+        let tabs = &lines[2];
+        assert!(tabs.contains("[*agent x]"), "{tabs:?}");
+        assert!(tabs.contains("[fresh x]"), "{tabs:?}");
+        assert!(!tabs.contains("[*fresh x]"), "{tabs:?}");
+        let title = lines.iter().find(|line| line.contains("settings")).unwrap();
+        assert!(title.contains("profile: fresh (not assigned)"), "{title}");
+        assert!(title.contains("gev assigned: agent"), "{title}");
+        let joined = lines.join("\n");
+        assert!(joined.contains("on (default)"), "{joined}");
+
+        // Enter on the new tab assigns only then.
+        page.on_key(PageKey::Enter);
+        assert_eq!(page.assigned_profile, "fresh");
+        let slice = gev_ai::aistate::load_from_path(&state_path);
+        assert_eq!(slice.profile_cli.as_deref(), Some("fresh"));
+        assert_eq!(slice.profile_editor.as_deref(), Some("default"));
+        let lines = render_lines(&mut page, 120, 24);
+        assert!(lines[2].contains("[*fresh x]"), "{lines:#?}");
+    }
+
+    #[test]
+    fn delete_popup_defaults_to_no_and_deletes_viewed_with_fallback() {
+        let (dir, page) = page_with("gev-config-ui-delete", true);
+        let (_state_path, mut page) = attach_state(&dir, page, "agent", "default");
+        page.on_key(PageKey::Right);
+        assert_eq!(page.profile(), "work");
+
+        page.on_key(PageKey::Char('d'));
+        assert_eq!(page.mode_variant(), "ConfirmDelete");
+        match &page.mode {
+            Mode::ConfirmDelete(prompt) => {
+                assert_eq!(prompt.profile, "work");
+                assert_eq!(prompt.choice, DeleteChoice::No);
+            }
+            _ => unreachable!(),
+        }
+        let area = Rect::new(0, 0, 100, 24);
+        let lines = render_lines(&mut page, 100, 24);
+        let joined = lines.join("\n");
+        assert!(joined.contains("Delete profile 'work'?"), "{joined}");
+        assert!(joined.contains("[ No ]") && joined.contains("[ Yes ]"), "{joined}");
+        let (rect, no_span, yes_span) = delete_popup_geometry(area);
+        let button_y = rect.y + 3;
+        let buf = render_buffer(&mut page, 100, 24);
+        assert_eq!(buf[(no_span.0, button_y)].bg, page.selected_bg());
+        assert_ne!(buf[(yes_span.0, button_y)].bg, page.selected_bg());
+
+        // No is selected: Enter cancels and deletes nothing.
+        page.on_key(PageKey::Enter);
+        assert_eq!(page.mode_variant(), "Browse");
+        assert!(page.store.profiles_dir.join("work.toml").exists());
+
+        // Right selects Yes, Esc cancels.
+        page.on_key(PageKey::Char('d'));
+        page.on_key(PageKey::Right);
+        assert!(matches!(
+            &page.mode,
+            Mode::ConfirmDelete(DeletePrompt { choice: DeleteChoice::Yes, .. })
+        ));
+        page.on_key(PageKey::Esc);
+        assert_eq!(page.mode_variant(), "Browse");
+        assert!(page.store.profiles_dir.join("work.toml").exists());
+
+        // Deleting the viewed profile falls back to the assigned profile.
+        page.on_key(PageKey::Char('d'));
+        page.on_key(PageKey::Right);
+        page.on_key(PageKey::Enter);
+        assert_eq!(page.mode_variant(), "Browse");
+        assert!(!page.store.profiles_dir.join("work.toml").exists());
+        assert_eq!(page.profile(), "agent");
+        assert_eq!(page.assigned_profile, "agent");
+        assert!(!page.profile_names.iter().any(|name| name == "work"));
+        let lines = render_lines(&mut page, 120, 24);
+        assert!(!lines[2].contains("work"), "{lines:#?}");
+
+        // Cannot delete default.
+        page.on_key(PageKey::Left);
+        assert_eq!(page.profile(), "default");
+        page.on_key(PageKey::Char('d'));
+        assert_eq!(page.mode_variant(), "Browse");
+        let err = page.error.clone().unwrap_or_default();
+        assert!(err.contains("cannot delete 'default'"), "{err}");
+        // Cannot delete the assigned profile.
+        page.on_key(PageKey::Right);
+        assert_eq!(page.profile(), "agent");
+        page.on_key(PageKey::Char('d'));
+        assert_eq!(page.mode_variant(), "Browse");
+        let err = page.error.clone().unwrap_or_default();
+        assert!(err.contains("assigned to gev"), "{err}");
+        assert!(page.store.profiles_dir.join("agent.toml").exists());
+    }
+
+    #[test]
+    fn mouse_profile_tabs_click_assigns_x_deletes_plus_creates() {
+        let (dir, page) = page_with("gev-config-ui-profile-mouse", true);
+        let (state_path, mut page) = attach_state(&dir, page, "agent", "default");
+        let area = Rect::new(0, 0, 100, 24);
+
+        let layout = page.layout(area);
+        let tab_work = profile_hit(&page, &layout, ProfileHitKind::Tab(2));
+        assert!(page.mouse_click(tab_work.x, layout.tabs_y, area, false));
+        assert_eq!(page.profile(), "work");
+        assert_eq!(page.assigned_profile, "work");
+        let slice = gev_ai::aistate::load_from_path(&state_path);
+        assert_eq!(slice.profile_cli.as_deref(), Some("work"));
+        assert_eq!(slice.profile_editor.as_deref(), Some("default"));
+
+        // Assign agent back, then delete work via its x and the popup.
+        let tab_agent = profile_hit(&page, &layout, ProfileHitKind::Tab(1));
+        assert!(page.mouse_click(tab_agent.x, layout.tabs_y, area, false));
+        assert_eq!(page.assigned_profile, "agent");
+        assert_eq!(page.profile(), "agent");
+
+        let x_work = profile_hit(&page, &layout, ProfileHitKind::Delete(2));
+        assert!(page.mouse_click(x_work.x, layout.tabs_y, area, false));
+        assert_eq!(page.mode_variant(), "ConfirmDelete");
+        let (rect, no_span, yes_span) = delete_popup_geometry(area);
+        let button_y = rect.y + 3;
+        assert!(page.mouse_click(no_span.0, button_y, area, false));
+        assert_eq!(page.mode_variant(), "Browse");
+        assert!(page.store.profiles_dir.join("work.toml").exists());
+
+        assert!(page.mouse_click(x_work.x, layout.tabs_y, area, false));
+        assert!(page.mouse_click(yes_span.0, button_y, area, false));
+        assert_eq!(page.mode_variant(), "Browse");
+        assert!(!page.store.profiles_dir.join("work.toml").exists());
+
+        // Click + opens inline name entry; the new profile is viewed, not assigned.
+        let new_hit = profile_hit(&page, &layout, ProfileHitKind::New);
+        assert!(page.mouse_click(new_hit.x, layout.tabs_y, area, false));
+        assert_eq!(page.mode_variant(), "NewProfile");
+        for ch in "mousenew".chars() {
+            page.on_key(PageKey::Char(ch));
+        }
+        page.on_key(PageKey::Enter);
+        assert_eq!(page.profile(), "mousenew");
+        assert_eq!(page.assigned_profile, "agent");
+        assert_eq!(
+            std::fs::read_to_string(page.store.profiles_dir.join("mousenew.toml")).unwrap(),
+            ""
+        );
+        let layout = page.layout(area);
+        let x_new = profile_hit(&page, &layout, ProfileHitKind::Delete(2));
+        assert!(page.mouse_click(x_new.x, layout.tabs_y, area, false));
+        assert_eq!(page.mode_variant(), "ConfirmDelete");
+        let (rect, _no_span, yes_span) = delete_popup_geometry(area);
+        assert!(page.mouse_click(yes_span.0, rect.y + 3, area, false));
+        assert_eq!(page.mode_variant(), "Browse");
+        assert!(!page.store.profiles_dir.join("mousenew.toml").exists());
+        assert_eq!(page.profile(), "agent", "deleting viewed falls back to assigned");
+    }
+
+    #[test]
+    fn shell_picker_uses_core_tri_state_labels() {
+        let (_dir, mut page) = page_with("gev-config-ui-bool", true);
+        page.select_key(Some("capabilities.shell"));
+        page.on_key(PageKey::Enter);
+        let lines = render_lines(&mut page, 80, 24);
+        assert!(
+            lines.iter().any(|line| line.contains("✓ on (default)")),
+            "{lines:#?}"
+        );
+        assert!(lines.iter().any(|line| line.contains("off (standing opt-out)")), "{lines:#?}");
+    }
+
+    #[test]
+    fn filter_picker_inline_reset_and_save_state_machine() {
+        let (_dir, mut page) = page_with("gev-config-ui-sm", true);
+        let before = std::fs::read_to_string(page.store.profiles_dir.join("agent.toml")).unwrap();
+
+        // Filter narrows across all groups by label/key.
+        page.on_key(PageKey::Char('/'));
+        for ch in "reason".chars() {
+            page.on_key(PageKey::Char(ch));
+        }
+        let visible = page.visible_state_indices();
+        assert!(visible.iter().any(|&i| page.states[i].def.key == "reasoning_lines"));
         page.on_key(PageKey::Esc);
         assert!(page.filter.is_empty());
 
         // Cancelling a picker writes nothing.
-        page.on_key(PageKey::Char('1'));
         page.select_key(Some("context_policy"));
         page.on_key(PageKey::Enter);
-        let before = std::fs::read_to_string(page.store.profiles_dir.join("agent.toml")).unwrap();
+        let before_cancel = std::fs::read_to_string(page.store.profiles_dir.join("agent.toml")).unwrap();
         page.on_key(PageKey::Esc);
         assert_eq!(
             std::fs::read_to_string(page.store.profiles_dir.join("agent.toml")).unwrap(),
-            before,
+            before_cancel,
             "cancelled picker writes nothing"
         );
         assert_eq!(page.mode_variant(), "Browse");
 
         // Inline edit invalid value shows core error and leaves file unchanged.
-        page.on_key(PageKey::Char('3'));
         page.select_key(Some("reasoning_lines"));
         page.on_key(PageKey::Enter);
-        for ch in "99x".chars() {
-            page.on_key(PageKey::Char(ch));
-        }
+        clear_inline_and_type(&mut page, "99x");
         page.on_key(PageKey::Enter);
         let err = page.error.clone().unwrap_or_default();
         assert!(err.contains("reasoning_lines"), "{err}");
@@ -2564,9 +3459,7 @@ mod tests {
         // Immediate save through core.
         page.select_key(Some("reasoning_lines"));
         page.on_key(PageKey::Enter);
-        page.on_key(PageKey::Backspace);
-        page.on_key(PageKey::Backspace);
-        page.on_key(PageKey::Char('4'));
+        clear_inline_and_type(&mut page, "4");
         page.on_key(PageKey::Enter);
         let text = std::fs::read_to_string(page.store.profiles_dir.join("agent.toml")).unwrap();
         assert!(text.contains("reasoning_lines = 4"), "{text}");
@@ -2576,59 +3469,31 @@ mod tests {
         page.on_key(PageKey::Char('r'));
         let text = std::fs::read_to_string(page.store.profiles_dir.join("agent.toml")).unwrap();
         assert!(!text.contains("reasoning_lines"), "{text}");
-
-        // Profile picker marks assigned and switches, re-reading state.
-        page.on_key(PageKey::Char('p'));
-        let lines = render_lines(&mut page, 80, 24);
-        assert!(lines.iter().any(|l| l.contains("agent") && l.contains("(assigned)")), "{lines:#?}");
-        page.on_key(PageKey::Down);
-        page.on_key(PageKey::Enter);
-        assert_eq!(page.profile(), "work");
-        page.on_key(PageKey::Char('1'));
-        assert_eq!(page.selected_state().unwrap().def.key, "provider");
-        assert_eq!(page.selected_state().unwrap().display, "Beta");
-        let lines = render_lines(&mut page, 80, 24);
-        assert!(lines.iter().any(|l| l.contains("profile: work") && l.contains("(not assigned)")), "{lines:#?}");
     }
 
     #[test]
     fn refusal_keeps_page_open_with_core_error_in_description_line() {
         let (_dir, mut page) = page_with("gev-config-ui-refuse", true);
-        // Collapse target above trigger refuses in core (trigger default 80?).
-        page.on_key(PageKey::Char('4'));
+        // Set trigger low so target=60 is refused by the cross-field rule.
+        page.select_key(Some("collapse_trigger_percent"));
+        page.on_key(PageKey::Enter);
+        clear_inline_and_type(&mut page, "50");
+        page.on_key(PageKey::Enter);
+        assert_eq!(page.mode_variant(), "Browse");
         page.select_key(Some("collapse_target_percent"));
         page.on_key(PageKey::Enter);
-        for _ in 0..2 {
-            page.on_key(PageKey::Backspace);
-        }
-        page.on_key(PageKey::Char('9'));
-        page.on_key(PageKey::Char('9'));
-        // Set trigger low so target=99 is refused by the cross-field rule.
+        clear_inline_and_type(&mut page, "60");
         page.on_key(PageKey::Enter);
         assert!(!page.closed);
         let err = page.error.clone().unwrap_or_default();
         assert_eq!(page.mode_variant(), "InlineEdit");
-        // Directly construct a refusal through the core.
-        page.on_key(PageKey::Esc);
-        page.select_key(Some("collapse_trigger_percent"));
-        page.on_key(PageKey::Enter);
-        page.on_key(PageKey::Backspace);
-        page.on_key(PageKey::Backspace);
-        page.on_key(PageKey::Char('5'));
-        page.on_key(PageKey::Char('0'));
-        page.on_key(PageKey::Enter);
-        page.select_key(Some("collapse_target_percent"));
-        page.on_key(PageKey::Enter);
-        page.on_key(PageKey::Backspace);
-        page.on_key(PageKey::Backspace);
-        page.on_key(PageKey::Char('6'));
-        page.on_key(PageKey::Char('0'));
-        page.on_key(PageKey::Enter);
-        let err = page.error.clone().unwrap_or(err);
-        assert!(err.contains("collapse_target_percent") && err.contains("collapse_trigger_percent"), "{err}");
+        assert!(
+            err.contains("collapse_target_percent") && err.contains("collapse_trigger_percent"),
+            "{err}"
+        );
         let lines = render_lines(&mut page, 100, 24);
         assert!(!page.closed);
-        assert!(lines.iter().any(|l| l.contains("collapse_target_percent")), "{lines:#?}");
+        assert!(lines.iter().any(|line| line.contains("collapse_target_percent")), "{lines:#?}");
     }
 
     #[test]
@@ -2638,10 +3503,8 @@ mod tests {
         page.on_key(PageKey::Enter);
         assert_eq!(page.mode_variant(), "LongText");
         page.on_key(PageKey::Paste("line one\nline two\nline three".to_string()));
-        // Paste inserted newlines and did not submit/save.
         assert_eq!(page.mode_variant(), "LongText");
         assert!(page.editor_draft().contains('\n'));
-        // Esc asks to confirm because dirty; n keeps editing.
         page.on_key(PageKey::Esc);
         assert_eq!(page.mode_variant(), "LongText");
         page.on_key(PageKey::Char('n'));
@@ -2661,7 +3524,7 @@ mod tests {
         assert_eq!(first, "line one");
         assert_eq!(suffix.as_deref(), Some(" · 3 lines"));
         let lines = render_lines(&mut page, 120, 24);
-        assert!(lines.iter().any(|l| l.contains("line one")), "{lines:#?}");
+        assert!(lines.iter().any(|line| line.contains("line one")), "{lines:#?}");
     }
 
     #[test]
@@ -2671,23 +3534,16 @@ mod tests {
             let lines = render_lines(&mut page, width, 24);
             assert!(lines[0].starts_with('┌') && lines[0].ends_with('┐'), "{width}: {:?}", lines[0]);
             assert!(lines[23].starts_with('└') && lines[23].ends_with('┘'), "{width}: {:?}", lines[23]);
-            assert!(lines.iter().any(|l| l.contains("settings")), "{width}: {lines:#?}");
-            assert!(lines.iter().any(|l| l.contains("model")), "{width}: {lines:#?}");
-            assert!(lines.iter().all(|l| l.width() <= width as usize));
-            // Rows, value column and footer survive every width.
-            assert!(lines.iter().any(|l| l.contains("Provider")), "{width}: {lines:#?}");
-            assert!(lines.iter().any(|l| l.contains('↑') || l.contains("select")), "{width}: {lines:#?}");
-            // Selected row carries the cursor glyph.
-            assert!(lines.iter().any(|l| l.contains("▸")), "{width}: {lines:#?}");
+            assert!(lines.iter().any(|line| line.contains("settings")), "{width}: {lines:#?}");
+            assert!(lines.iter().any(|line| line.contains("Model")), "{width}: {lines:#?}");
+            assert!(lines.iter().all(|line| line.width() <= width as usize));
+            assert!(lines.iter().any(|line| line.contains("Provider")), "{width}: {lines:#?}");
+            assert!(lines.iter().any(|line| line.contains('↑') || line.contains("enter")), "{width}: {lines:#?}");
+            assert!(lines.iter().any(|line| line.contains("▸")), "{width}: {lines:#?}");
         }
-        // Narrow below 50 truncates values with an ellipsis.
-        let long = "x".repeat(40);
-        let states = page.store.state("agent").unwrap();
-        let _ = states;
         page.select_key(Some("provider"));
         let lines = render_lines(&mut page, 40, 24);
-        assert!(lines.iter().any(|l| l.contains('…')), "{lines:#?}");
-        let _ = long;
+        assert!(lines.iter().any(|line| line.contains('…')), "{lines:#?}");
     }
 
     #[test]
@@ -2699,25 +3555,24 @@ mod tests {
         assert!(joined.contains("(default)"), "{joined}");
         let (_dir2, mut color_page) = page_with("gev-config-ui-color", true);
         let color_lines = render_lines(&mut color_page, 100, 24).join("\n");
-        assert!(!color_lines.contains("OpenRouter"), "sanity");
         assert!(!color_lines.contains("Alpha (profile)"), "{color_lines}");
     }
 
     #[test]
-    fn mouse_clicks_tabs_rows_and_wheel_scrolls() {
+    fn mouse_clicks_rows_and_wheel_scrolls() {
         let (_dir, mut page) = page_with("gev-config-ui-mouse", true);
         let area = Rect::new(0, 0, 100, 24);
-        // Tab "shell" starts after model + 3 spaces inside x=1.
-        // model width 5 -> shell starts at 1 + 5 + 3 = 9.
-        assert!(page.mouse_click(9, 2, area, false));
-        assert_eq!(page.active_group(), Group::Shell);
-        // Row 1 (shell execution) is list top (rule at y=3, rows at y=4).
-        assert!(page.mouse_click(4, 5, area, false));
+        let layout = page.layout(area);
+        let provider_y = setting_screen_y(&page, layout, "provider");
+        let model_y = setting_screen_y(&page, layout, "model");
+        // Group header row is not a setting row.
+        assert!(!page.mouse_click(4, layout.rows_top, area, false));
+        assert!(page.mouse_click(4, model_y, area, false));
         assert_eq!(page.selected, 1);
-        assert!(page.mouse_click(4, 4, area, false));
+        assert!(page.mouse_click(4, provider_y, area, false));
         assert_eq!(page.selected, 0);
         // Double-click opens the editor for the selected row.
-        assert!(page.mouse_click(4, 4, area, true));
+        assert!(page.mouse_click(4, provider_y, area, true));
         assert_eq!(page.mode_variant(), "Picker");
         page.on_key(PageKey::Esc);
         page.mouse_scroll(3);
@@ -2731,7 +3586,6 @@ mod tests {
         let height = 24u16;
         let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
         page.render(&mut buf, Rect::new(0, 0, width, height));
-        // First row is Provider from agent profile -> orange (208).
         let lines = |buf: &Buffer| -> Vec<String> {
             (0..height)
                 .map(|y| {
@@ -2744,11 +3598,10 @@ mod tests {
         let rendered = lines(&buf);
         let row_y = rendered
             .iter()
-            .position(|l| l.contains("Provider"))
+            .position(|line| line.contains("Provider"))
             .unwrap() as u16;
         let col = rendered[row_y as usize].find("Alpha").unwrap() as u16;
         assert_eq!(buf[(col, row_y)].fg, Color::Indexed(208));
-        // Selected row full-width highlights its background.
         assert_ne!(buf[(1, row_y)].bg, Color::Reset);
     }
 
@@ -2758,13 +3611,12 @@ mod tests {
         page.select_key(Some("provider"));
         page.on_key(PageKey::Enter);
         let lines = render_lines(&mut page, 100, 24);
-        assert!(lines.iter().any(|l| l.contains("Alpha") && l.contains('✓')), "{lines:#?}");
+        assert!(lines.iter().any(|line| line.contains("Alpha") && line.contains('✓')), "{lines:#?}");
         page.on_key(PageKey::Down);
         page.on_key(PageKey::Enter);
         assert_eq!(page.mode_variant(), "Browse");
         let text = std::fs::read_to_string(page.store.profiles_dir.join("agent.toml")).unwrap();
         assert!(text.contains("provider = \"Beta\""), "{text}");
-        // External edit shows on F5.
         let path = page.store.profiles_dir.join("agent.toml");
         let edited = std::fs::read_to_string(&path)
             .unwrap()
@@ -2783,19 +3635,14 @@ mod tests {
     #[test]
     fn sfx_enable_requests_preview_and_model_completions_complete() {
         let (_dir, mut page) = page_with("gev-config-ui-sfx", true);
-        page.on_key(PageKey::Char('3')); // Display tab
         page.select_key(Some("sfx"));
         page.on_key(PageKey::Enter);
-        // Picker options: off/on; move to on if not already.
-        let lines = render_lines(&mut page, 100, 24);
-        let _ = lines;
-        // Current default is off, selected index should be off; Down -> on.
+        // Picker current default off; Down -> on.
         page.on_key(PageKey::Down);
         page.on_key(PageKey::Enter);
         assert!(page.take_sfx_preview(), "enabling sfx requests one preview clip");
         assert!(!page.take_sfx_preview(), "preview is one-shot");
 
-        page.on_key(PageKey::Char('1'));
         page.select_key(Some("model"));
         page.on_key(PageKey::Enter);
         let request = page.take_model_fetch_request().unwrap();
@@ -2805,13 +3652,7 @@ mod tests {
             request.token,
             Ok(vec!["a-1".to_string(), "a-long".to_string()]),
         );
-        // Initial input is the current model "a-1"; clear it, then type a prefix.
-        for _ in 0..3 {
-            page.on_key(PageKey::Backspace);
-        }
-        for ch in "a-l".chars() {
-            page.on_key(PageKey::Char(ch));
-        }
+        clear_inline_and_type(&mut page, "a-l");
         page.on_key(PageKey::Tab);
         assert_eq!(page.inline_input(), "a-long");
         page.on_key(PageKey::Enter);
@@ -2833,19 +3674,32 @@ mod tests {
         page.select_key(Some("system_prompt_extra"));
         page.on_key(PageKey::Enter);
         let lines = render_lines(&mut page, 120, 24);
-        assert!(lines.iter().any(|l| l.contains("only takes effect in a named profile")), "{lines:#?}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("only takes effect in a named profile")),
+            "{lines:#?}"
+        );
     }
 
     #[test]
-    fn context_group_note_prints_once_under_tab_bar_never_per_row() {
+    fn context_group_note_prints_once_under_its_header_never_per_row() {
         let (_dir, mut page) = page_with("gev-config-ui-note", true);
-        page.on_key(PageKey::Char('4'));
-        let lines = render_lines(&mut page, 120, 24);
+        let lines = render_lines(&mut page, 120, 50);
         let joined = lines.join("\n");
         let count = joined.matches("[inactive:").count();
         assert_eq!(count, 1, "{joined}");
-        assert!(lines.iter().any(|l| l.contains("Context management")), "{joined}");
+        let header = lines
+            .iter()
+            .position(|line| row_text(line) == "Context")
+            .unwrap_or_else(|| panic!("missing Context header: {lines:#?}"));
+        assert!(
+            lines[header + 1].contains("[inactive:"),
+            "note sits once under the Context header: {lines:#?}"
+        );
+        assert!(joined.contains("Context management"), "{joined}");
     }
+
     #[test]
     fn long_model_truncates_in_value_column_at_50_and_harder_below_50() {
         let dir = gev_ai::temp::TestDir::new("gev-config-ui-trunc");
@@ -2867,16 +3721,15 @@ mod tests {
         let at_50 = render_lines(&mut page, 50, 20);
         let model_row = at_50
             .iter()
-            .find(|line| line.contains("Model"))
+            .find(|line| line.contains("Model") && line.contains('…'))
             .unwrap();
         assert!(model_row.contains('…'), "{model_row:?}");
         let at_40 = render_lines(&mut page, 40, 20);
         let model_row_40 = at_40
             .iter()
-            .find(|line| line.contains("Model"))
+            .find(|line| line.contains("Model") && line.contains('…'))
             .unwrap();
         assert!(model_row_40.contains('…'), "{model_row_40:?}");
-        // Harder truncation below 50: the visible value is shorter.
         let value_50 = model_row.split("…").count();
         let value_40 = model_row_40.split("…").count();
         assert_eq!(value_50, 2, "{model_row:?}");
@@ -2889,18 +3742,15 @@ mod tests {
     #[test]
     fn scrolling_keeps_selection_visible_at_small_height() {
         let (_dir, mut page) = page_with("gev-config-ui-scroll", true);
-        page.on_key(PageKey::Char('4')); // Context: nine rows
-        for _ in 0..8 {
-            page.on_key(PageKey::Down);
-        }
+        page.on_key(PageKey::End);
         let lines = render_lines(&mut page, 80, 10);
         let selected = page.selected_state().unwrap();
         assert!(
-            lines.iter().any(|l| l.contains(selected.def.label)),
+            lines.iter().any(|line| line.contains(selected.def.label)),
             "selected row {} remains visible: {lines:#?}",
             selected.def.label
         );
-        assert!(lines.iter().any(|l| l.contains("▸")), "{lines:#?}");
+        assert!(lines.iter().any(|line| line.contains("▸")), "{lines:#?}");
     }
 
     #[test]
@@ -2917,7 +3767,6 @@ mod tests {
             }
             assert_eq!(page.cursor_position(Rect::new(0, 0, width, height)), None);
         }
-        // A height that still fits the page renders the frame cleanly.
         let lines = render_lines(&mut page, 40, MIN_HEIGHT);
         assert!(lines[0].starts_with('┌'), "{lines:#?}");
     }
@@ -2933,35 +3782,31 @@ mod tests {
         let typed = page.inline_input().to_string();
         assert!(typed.ends_with('x'));
         let layout = page.layout(area);
-        let provider_y = layout.rows_top;
-        // Clicking another row with dirty input asks before discarding.
+        let provider_y = setting_screen_y(&page, layout, "provider");
         assert!(page.mouse_click(4, provider_y, area, false));
         assert_eq!(page.mode_variant(), "InlineEdit");
         assert!(page.inline_confirming());
         let lines = render_lines(&mut page, 100, 24);
         assert!(
-            lines.iter().any(|l| l.contains("discard unsaved changes")),
+            lines.iter().any(|line| line.contains("discard unsaved changes")),
             "{lines:#?}"
         );
         assert_eq!(page.inline_input(), typed, "typed input is preserved");
         assert_eq!(page.selected, 1, "selection did not move yet");
-        // n keeps editing and discards nothing.
         page.on_key(PageKey::Char('n'));
         assert_eq!(page.mode_variant(), "InlineEdit");
         assert!(!page.inline_confirming());
         assert_eq!(page.inline_input(), typed);
-        // Click again and confirm y: the pending row selection lands.
         assert!(page.mouse_click(4, provider_y, area, false));
         page.on_key(PageKey::Char('y'));
         assert_eq!(page.mode_variant(), "Browse");
         assert_eq!(page.selected, 0);
 
-        // Double-clicking the edited row with dirty input also confirms,
-        // then rebuilds from the stored value.
         page.select_key(Some("model"));
         page.on_key(PageKey::Enter);
         page.on_key(PageKey::Char('z'));
-        let model_y = page.layout(area).rows_top + 1;
+        let layout = page.layout(area);
+        let model_y = setting_screen_y(&page, layout, "model");
         assert!(page.mouse_click(4, model_y, area, true));
         assert_eq!(page.mode_variant(), "InlineEdit");
         assert!(page.inline_confirming());
@@ -2969,7 +3814,6 @@ mod tests {
         assert_eq!(page.mode_variant(), "InlineEdit");
         assert_eq!(page.inline_input(), "a-1", "rebuilt from stored value");
 
-        // Wheel scrolling is ignored while inline editing.
         let selected = page.selected;
         assert!(!page.mouse_scroll(3));
         assert_eq!(page.selected, selected);
@@ -2984,11 +3828,10 @@ mod tests {
         let first = page.take_model_fetch_request().unwrap();
         assert_eq!(first.provider, "Alpha");
         assert_eq!(page.mode_variant(), "InlineEdit");
-        // The page stays responsive while the fetch is pending.
         page.on_key(PageKey::Char('x'));
         assert!(page.inline_input().ends_with('x'));
         let lines = render_lines(&mut page, 100, 24);
-        assert!(lines.iter().any(|l| l.contains("loading models")), "{lines:#?}");
+        assert!(lines.iter().any(|line| line.contains("loading models")), "{lines:#?}");
         assert_eq!(page.take_model_fetch_request(), None, "already loading");
 
         page.apply_model_fetch_result(first.token, Err("offline".to_string()));
@@ -2998,7 +3841,6 @@ mod tests {
         assert!(joined.contains("ctrl+r retry"), "{joined}");
         assert_eq!(page.mode_variant(), "InlineEdit");
 
-        // Retry starts a fresh fetch; the stale token's late result is ignored.
         page.on_key(PageKey::Ctrl('r'));
         let second = page.take_model_fetch_request().unwrap();
         assert_ne!(second.token, first.token);
@@ -3009,78 +3851,11 @@ mod tests {
             second.token,
             Ok(vec!["a-long".to_string(), "a-longer".to_string()]),
         );
-        for _ in 0..page.inline_input().len() {
-            page.on_key(PageKey::Backspace);
-        }
-        for ch in "a-l".chars() {
-            page.on_key(PageKey::Char(ch));
-        }
+        clear_inline_and_type(&mut page, "a-l");
         let lines = render_lines(&mut page, 100, 24);
-        assert!(lines.iter().any(|l| l.contains("↳ a-long")), "{lines:#?}");
+        assert!(lines.iter().any(|line| line.contains("↳ a-long")), "{lines:#?}");
         page.on_key(PageKey::Tab);
         assert_eq!(page.inline_input(), "a-long");
-    }
-
-    #[test]
-    fn profile_switcher_assigns_and_marks_assigned_vs_editing() {
-        let dir = gev_ai::temp::TestDir::new("gev-config-ui-assign");
-        let profiles = dir.join("profiles");
-        std::fs::create_dir_all(&profiles).unwrap();
-        std::fs::write(
-            dir.join("ai.toml"),
-            "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"a-1\"\nauth = \"none\"\n",
-        )
-        .unwrap();
-        std::fs::write(
-            profiles.join("agent.toml"),
-            "provider = \"Alpha\"\nmodel = \"a-1\"\n",
-        )
-        .unwrap();
-        std::fs::write(
-            profiles.join("work.toml"),
-            "provider = \"Alpha\"\nmodel = \"a-1\"\n",
-        )
-        .unwrap();
-        let state_path = dir.join("state.toml");
-        std::fs::write(&state_path, "profile_cli = \"agent\"\n").unwrap();
-        let store = SettingsStore::new(&profiles, dir.join("ai.toml"));
-        let mut page = ConfigPage::new(store, "agent", true)
-            .unwrap()
-            .with_state_path(Some(&state_path));
-        page.on_key(PageKey::Char('p'));
-        let lines = render_lines(&mut page, 100, 24);
-        assert!(
-            lines.iter().any(|l| l.contains("agent") && l.contains("(assigned)") && l.contains("(editing)")),
-            "{lines:#?}"
-        );
-        page.on_key(PageKey::Down);
-        page.on_key(PageKey::Char('u'));
-        let slice = gev_ai::aistate::load_from_path(&state_path);
-        assert_eq!(slice.profile_cli.as_deref(), Some("work"));
-        assert_eq!(page.assigned_profile, "work");
-        assert_eq!(page.profile(), "agent", "assign does not silently retarget editing");
-        let lines = render_lines(&mut page, 100, 24);
-        assert!(
-            lines.iter().any(|l| l.contains("work") && l.contains("(assigned)")),
-            "{lines:#?}"
-        );
-        // Enter still chooses what this page edits; the title says the
-        // editing profile is not the assigned one, naming the assignment.
-        page.on_key(PageKey::Enter);
-        assert_eq!(page.profile(), "work");
-        let lines = render_lines(&mut page, 120, 24);
-        let title = lines.iter().find(|l| l.contains("settings")).unwrap();
-        assert!(!title.contains("(not assigned)"), "{title}");
-        // Assign another profile from the picker, then edit a different one:
-        // the title keeps assigned and editing distinct.
-        page.on_key(PageKey::Char('p'));
-        page.on_key(PageKey::Esc);
-        page.on_key(PageKey::Char('p'));
-        page.on_key(PageKey::Down);
-        page.on_key(PageKey::Char('e'));
-        let slice = gev_ai::aistate::load_from_path(&state_path);
-        assert_eq!(slice.profile_editor.as_deref(), Some("work"));
-        page.on_key(PageKey::Esc);
     }
 
     #[test]
@@ -3100,14 +3875,13 @@ mod tests {
             ("model", false),
             ("context_policy", true),
         ] {
-            page.on_key(PageKey::Char('1'));
             page.select_key(Some(key));
             page.on_key(PageKey::Enter);
             let lines = render_lines(&mut page, 120, 24);
             assert!(
                 lines
                     .iter()
-                    .any(|l| l.contains("only takes effect in a named profile") && l.contains(key)),
+                    .any(|line| line.contains("only takes effect in a named profile") && line.contains(key)),
                 "{key}: {lines:#?}"
             );
             if picker {
@@ -3129,6 +3903,8 @@ impl ConfigPage {
             Mode::Picker(_) => "Picker",
             Mode::InlineEdit(_) => "InlineEdit",
             Mode::LongText(_) => "LongText",
+            Mode::NewProfile(_) => "NewProfile",
+            Mode::ConfirmDelete(_) => "ConfirmDelete",
         }
     }
 
