@@ -49,6 +49,7 @@ pub use gev_ai::client::{
     DEFAULT_KEY_ENV, DEFAULT_MODEL, OLLAMA_BASE_URL,
 };
 
+pub use gev_ai::display::reasoning_paragraphs;
 pub use gev_ai::context::{
     context_message, est_messages_tokens, est_tokens, fmt_tokens,
     folded_context_message, merge_ranges, preview_target, protocol_core,

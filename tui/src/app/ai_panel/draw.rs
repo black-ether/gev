@@ -94,11 +94,23 @@ impl Model {
                         Line::from(Span::styled(header.to_string(), thinking_head)),
                     ));
                     if *expanded {
-                        for seg in render::wrap_text(text, text_w) {
+                        let paragraphs = ai::reasoning_paragraphs(text);
+                        if paragraphs.is_empty() {
                             out.push((
                                 None,
-                                Line::from(Span::styled(format!("  {seg}"), thinking_body)),
+                                Line::from(Span::styled("  ".to_string(), thinking_body)),
                             ));
+                        }
+                        for (index, paragraph) in paragraphs.iter().enumerate() {
+                            if index > 0 {
+                                out.push((None, Line::from("")));
+                            }
+                            for seg in render::wrap_text(paragraph, text_w) {
+                                out.push((
+                                    None,
+                                    Line::from(Span::styled(format!("  {seg}"), thinking_body)),
+                                ));
+                            }
                         }
                     }
                 }

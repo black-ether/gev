@@ -20,8 +20,8 @@ use crate::client::{
     DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
     DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM_THRESHOLD_BYTES, DEFAULT_MARKDOWN,
     DEFAULT_MAX_INLINE_OUTPUT_BYTES, DEFAULT_MAX_INLINE_OUTPUT_LINES,
-    DEFAULT_MAX_PARALLEL_SHELL_CALLS, DEFAULT_QUIET, DEFAULT_REASONING_LINES,
-    DEFAULT_RECORDING, DEFAULT_SHELL_TIMEOUT_SECONDS,
+    DEFAULT_MAX_PARALLEL_SHELL_CALLS, DEFAULT_QUIET, DEFAULT_REASONING_KEEP,
+    DEFAULT_REASONING_LINES, DEFAULT_RECORDING, DEFAULT_SHELL_TIMEOUT_SECONDS,
     HARD_MAX_INLINE_OUTPUT_BYTES, HARD_MAX_INLINE_OUTPUT_LINES,
     HARD_MAX_PARALLEL_SHELL_CALLS, MAX_REASONING_LINES, MAX_SHELL_TIMEOUT_SECONDS,
     MIN_SHELL_TIMEOUT_SECONDS,
@@ -129,7 +129,7 @@ const TRIM_CHOICES: &[&str] = &["on", "off"];
 const SFX_CHOICES: &[&str] = &["off", "on"];
 const ON_OFF_CHOICES: &[&str] = &["on", "off"];
 
-static REGISTRY: [SettingDef; 29] = [
+static REGISTRY: [SettingDef; 30] = [
     // Model
     SettingDef {
         key: "provider",
@@ -237,6 +237,14 @@ static REGISTRY: [SettingDef; 29] = [
         },
         scope: Scope::Profile,
         description: "Live reasoning lines shown while streaming (0 off, 11 uncapped)",
+    },
+    SettingDef {
+        key: "reasoning_keep",
+        label: "Keep reasoning",
+        group: Group::Display,
+        kind: Kind::Pick(ON_OFF_CHOICES),
+        scope: Scope::Profile,
+        description: "Commit reasoning text to scrollback when a round finishes",
     },
     SettingDef {
         key: "recording",
@@ -737,6 +745,9 @@ impl SettingDef {
                 SettingValue::Int(DEFAULT_MAX_PARALLEL_SHELL_CALLS as u64)
             }
             "reasoning_lines" => SettingValue::Int(DEFAULT_REASONING_LINES),
+            "reasoning_keep" => SettingValue::Pick(
+                if DEFAULT_REASONING_KEEP { "on" } else { "off" }.to_string(),
+            ),
             "shell_timeout_seconds" => SettingValue::Int(DEFAULT_SHELL_TIMEOUT_SECONDS),
             "recording" => SettingValue::Pick(
                 if DEFAULT_RECORDING { "on" } else { "off" }.to_string(),
@@ -1027,6 +1038,7 @@ impl SettingDef {
             "max_inline_output_lines" => DEFAULT_MAX_INLINE_OUTPUT_LINES.to_string(),
             "max_parallel_shell_calls" => DEFAULT_MAX_PARALLEL_SHELL_CALLS.to_string(),
             "reasoning_lines" => DEFAULT_REASONING_LINES.to_string(),
+            "reasoning_keep" => format!("\"{}\"", if DEFAULT_REASONING_KEEP { "on" } else { "off" }),
             "shell_timeout_seconds" => DEFAULT_SHELL_TIMEOUT_SECONDS.to_string(),
             "recording" => format!("\"{}\"", if DEFAULT_RECORDING { "on" } else { "off" }),
             "temperature" => "0.7".to_string(),
@@ -1496,6 +1508,7 @@ impl SettingsStore {
                 numeric_option_state(def, profile.max_parallel_shell_calls.map(|n| n as u64))
             }
             "shell_timeout_seconds" => numeric_option_state(def, profile.shell_timeout_seconds),
+            "reasoning_keep" => on_off_option_state(def, profile.reasoning_keep),
             "recording" => on_off_option_state(def, profile.recording),
             "markdown" => on_off_option_state(def, profile.markdown),
             "quiet" => on_off_option_state(def, profile.quiet),
@@ -2305,6 +2318,9 @@ fn profile_changes_for_set(
         }
         "reasoning_lines" => changes.reasoning_lines = Some(Some(number()?)),
         "shell_timeout_seconds" => changes.shell_timeout_seconds = Some(Some(number()?)),
+        "reasoning_keep" => {
+            changes.reasoning_keep = Some(Some(parse_on_off(&text()?, "reasoning_keep")?))
+        }
         "recording" => changes.recording = Some(Some(parse_on_off(&text()?, "recording")?)),
         "markdown" => changes.markdown = Some(Some(parse_on_off(&text()?, "markdown")?)),
         "quiet" => changes.quiet = Some(Some(parse_on_off(&text()?, "quiet")?)),
@@ -2389,6 +2405,7 @@ fn profile_changes_for_reset(def: &SettingDef) -> ProfileChanges {
         "reasoning_lines" => changes.reasoning_lines = Some(None),
         "shell_timeout_seconds" => changes.shell_timeout_seconds = Some(None),
         "shell_env_allow" => changes.shell_env_allow = Some(None),
+        "reasoning_keep" => changes.reasoning_keep = Some(None),
         "recording" => changes.recording = Some(None),
         "markdown" => changes.markdown = Some(None),
         "quiet" => changes.quiet = Some(None),
@@ -2472,6 +2489,7 @@ mod tests {
             "collapse_target_percent",
             "collapse_protect_recent_segments",
             "reasoning_lines",
+            "reasoning_keep",
             "shell_timeout_seconds",
             "recording",
             "temperature",
@@ -2529,6 +2547,7 @@ mod tests {
         cfg.collapse_target_percent = 1;
         cfg.collapse_protect_recent_segments = 0;
         cfg.reasoning_lines = 1;
+        cfg.reasoning_keep = true;
         cfg.textual_tool_calls_execute = true;
         cfg.context_management = ContextManagement::Off;
         cfg.intelligent_tool_result_trim = IntelligentToolResultTrim::Off;
@@ -2572,6 +2591,10 @@ mod tests {
         assert_eq!(
             setting_def("reasoning_lines").unwrap().default_value(),
             SettingValue::Int(cfg.reasoning_lines)
+        );
+        assert_eq!(
+            setting_def("reasoning_keep").unwrap().default_value(),
+            SettingValue::Pick(if cfg.reasoning_keep { "on" } else { "off" }.to_string())
         );
         assert_eq!(
             setting_def("textual_tool_calls").unwrap().default_value(),
@@ -2684,6 +2707,7 @@ mod tests {
                 SettingValue::Text("line one\nline two".to_string()),
             ),
             ("shell_timeout_seconds", SettingValue::Int(45)),
+            ("reasoning_keep", SettingValue::Pick("on".to_string())),
             ("recording", SettingValue::Pick("off".to_string())),
             ("temperature", SettingValue::Text("0.7".to_string())),
             ("markdown", SettingValue::Pick("off".to_string())),

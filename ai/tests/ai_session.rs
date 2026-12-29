@@ -337,6 +337,57 @@ fn session_answers_a_general_question_with_an_empty_document() {
     assert_eq!(lock_unpoisoned(&stub.bodies).len(), 1, "exactly one request");
 }
 
+#[test]
+fn recorded_reasoning_preserves_provider_newlines_verbatim() {
+    let tmp = TempDir::new("reasoning-reflow-recorded");
+    let raw = "Let\nme\nthink.\n\nNext\nparagraph";
+    let events: Vec<serde_json::Value> = [
+        "Let\n",
+        "me\n",
+        "think.\n",
+        "\n",
+        "Next\n",
+        "paragraph",
+    ]
+    .iter()
+    .map(|token| reasoning_delta(token))
+    .chain([content_delta("Done."), usage_chunk(12, 4)])
+    .collect();
+    let stub = start_stub(vec![sse_response(&events)]);
+    let cfg = load_stub_config(&tmp, &stub.base_url);
+    let log_base = tmp.0.join("logs");
+    let logger = AiLogger::create(&log_base).expect("the log session creates");
+    logger.session_start(serde_json::json!({"host": "reasoning-reflow-test"}));
+    let session_dir = logger.session_dir().to_path_buf();
+    let mut session = Session::new();
+    session.set_config(cfg.clone());
+    session.attach_logger(logger).expect("idle session accepts logger");
+    let question = "Explain alpha.";
+    let outcome = session.send(question, pending(&session, &cfg, question), &document_target());
+    assert_eq!(outcome, SendOutcome::Dispatched);
+    let _ = drive(&mut session);
+    drop(session);
+
+    let payloads = session_dir.join("payloads");
+    let response_file = std::fs::read_dir(&payloads)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.file_name().unwrap().to_string_lossy().contains("response"))
+        .expect("a response sidecar exists");
+    let response: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&response_file).unwrap()).unwrap();
+    assert_eq!(response["reasoning"], raw);
+
+    let event_log = std::fs::read_to_string(session_dir.join("events.jsonl")).unwrap();
+    let request_end = event_log
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|row| row["kind"] == "request_end")
+        .expect("request_end recorded");
+    assert_eq!(request_end["response"], "payloads/t1-r1-response.json");
+}
+
 // ---- Proof 3: multi-turn conversation ---------------
 
 #[test]

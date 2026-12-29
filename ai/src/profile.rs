@@ -58,7 +58,7 @@ use crate::client::{
     config_for, AiConfig, AiProviders, Capabilities, ContextManagement, ContextPolicy,
     IntelligentToolResultTrim, DEFAULT_CHECKPOINT_ACTIVATION_PERCENT,
     DEFAULT_CHECKPOINT_INTERVAL_ROUNDS, DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS,
-    DEFAULT_REASONING_LINES, MAX_REASONING_LINES,
+    DEFAULT_REASONING_KEEP, DEFAULT_REASONING_LINES, MAX_REASONING_LINES,
     DEFAULT_COLLAPSE_TARGET_PERCENT, DEFAULT_COLLAPSE_TRIGGER_PERCENT,
     DEFAULT_CONTEXT_MANAGEMENT,
     DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
@@ -143,6 +143,10 @@ pub struct Profile {
     /// Live reasoning lines shown while streaming; omitted means 0
     /// (off). Accepted range is 0..=11, where 11 means uncapped.
     pub reasoning_lines: Option<u64>,
+    /// Commit streamed reasoning text to scrollback when a round
+    /// finishes instead of collapsing to the thinking line; omitted
+    /// means off.
+    pub reasoning_keep: Option<bool>,
     /// Shell-execution timeout in seconds; omitted means 300.
     /// Accepted range is 1..=86400.
     pub shell_timeout_seconds: Option<u64>,
@@ -711,6 +715,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
             ))),
         }
     };
+    let reasoning_keep = on_off_field("reasoning_keep")?;
     let recording = on_off_field("recording")?;
     let markdown = on_off_field("markdown")?;
     let quiet = on_off_field("quiet")?;
@@ -900,6 +905,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         collapse_target_percent,
         collapse_protect_recent_segments,
         reasoning_lines,
+        reasoning_keep,
         shell_timeout_seconds,
         shell_env_allow,
         recording,
@@ -1154,6 +1160,16 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
         text.push_str(&format!(
             "reasoning_lines = {}\n",
             profile.reasoning_lines.unwrap_or(DEFAULT_REASONING_LINES)
+        ));
+    }
+    if explicit || profile.reasoning_keep.is_some() {
+        text.push_str(&format!(
+            "reasoning_keep = \"{}\"\n",
+            if profile.reasoning_keep.unwrap_or(DEFAULT_REASONING_KEEP) {
+                "on"
+            } else {
+                "off"
+            }
         ));
     }
     if explicit || profile.shell_timeout_seconds.is_some() {
@@ -1428,6 +1444,9 @@ pub struct ProfileChanges {
     /// `Some(Some(n))` sets live reasoning lines (0..=11, 11 uncapped);
     /// `Some(None)` clears it back to the intrinsic default of 0.
     pub reasoning_lines: Option<Option<u64>>,
+    /// `Some(Some(b))` keeps completed reasoning in scrollback;
+    /// `Some(None)` clears it back to off.
+    pub reasoning_keep: Option<Option<bool>>,
     /// `Some(Some(n))` sets shell timeout seconds (1..=86400);
     /// `Some(None)` clears it back to 300.
     pub shell_timeout_seconds: Option<Option<u64>>,
@@ -1721,6 +1740,7 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
         );
     }
     for (key, change) in [
+        ("reasoning_keep", &changes.reasoning_keep),
         ("recording", &changes.recording),
         ("markdown", &changes.markdown),
         ("quiet", &changes.quiet),
@@ -3049,6 +3069,9 @@ fn apply_profile_limits(cfg: &mut AiConfig, profile: &Profile) {
     cfg.reasoning_lines = profile
         .reasoning_lines
         .unwrap_or(DEFAULT_REASONING_LINES);
+    cfg.reasoning_keep = profile
+        .reasoning_keep
+        .unwrap_or(DEFAULT_REASONING_KEEP);
     cfg.shell_timeout_seconds = profile
         .shell_timeout_seconds
         .unwrap_or(DEFAULT_SHELL_TIMEOUT_SECONDS);

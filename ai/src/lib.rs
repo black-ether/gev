@@ -143,6 +143,7 @@ pub mod statefile;
 pub mod client;
 pub mod context;
 pub mod context_window;
+pub mod display;
 pub mod exec;
 #[cfg(unix)]
 pub mod spawn_gate;

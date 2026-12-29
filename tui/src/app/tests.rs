@@ -506,6 +506,7 @@ fn ai_test_config(base_url: &str) -> ai::AiConfig {
         intelligent_tool_result_trim_bypass_paths: Vec::new(),
         segment_retention: gev_ai::client::SegmentRetention::Keep,
         reasoning_lines: 0,
+        reasoning_keep: false,
         textual_tool_calls_execute: false,
         sfx: false,
         log_dir: None,

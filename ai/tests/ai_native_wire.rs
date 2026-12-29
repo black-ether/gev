@@ -77,6 +77,7 @@ fn cfg(base_url: &str) -> AiConfig {
         intelligent_tool_result_trim_bypass_paths: Vec::new(),
         segment_retention: ai::SegmentRetention::Keep,
         reasoning_lines: 0,
+        reasoning_keep: false,
         textual_tool_calls_execute: false,
         sfx: false,
         log_dir: None,
@@ -605,7 +606,10 @@ fn shell_argument_decoding_is_strict() {
 fn split_frames_assemble_a_complete_batch_and_check_request_wire() {
     let arguments = json!({"command": "echo alpha", "cwd": "/tmp/work"}).to_string();
     let payloads = [
-        choice_event(json!({"reasoning_content": "checking "}), None),
+        choice_event(json!({"reasoning_content": "Let\n"}), None),
+        choice_event(json!({"reasoning_content": "me\n"}), None),
+        choice_event(json!({"reasoning_content": "think.\n\nNext\n"}), None),
+        choice_event(json!({"reasoning_content": "paragraph"}), None),
         choice_event(json!({"content": "Working."}), None),
         choice_event(
             call_delta(
@@ -630,7 +634,7 @@ fn split_frames_assemble_a_complete_batch_and_check_request_wire() {
     let events = run_native(&stub);
     let response = completed(&events);
     assert_eq!(response.text, "Working.");
-    assert_eq!(response.reasoning, "checking ");
+    assert_eq!(response.reasoning, "Let\nme\nthink.\n\nNext\nparagraph");
     assert_eq!(response.calls.len(), 1);
     let call = &response.calls[0];
     assert_eq!(call.provider_call_id, "call_a");
@@ -647,7 +651,7 @@ fn split_frames_assemble_a_complete_batch_and_check_request_wire() {
             .unwrap()
             .reasoning_content
             .as_deref(),
-        Some("checking ")
+        Some("Let\nme\nthink.\n\nNext\nparagraph")
     );
     assert_eq!(response.finish_reason.as_deref(), Some("tool_calls"));
     let usage = response.usage.as_ref().unwrap();

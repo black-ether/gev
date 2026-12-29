@@ -436,6 +436,9 @@ pub const DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS: u64 =
 /// most recent reasoning lines, 11 = uncapped.
 pub const DEFAULT_REASONING_LINES: u64 = 0;
 pub const MAX_REASONING_LINES: u64 = 11;
+/// Commit streamed reasoning text to scrollback when a round finishes
+/// (profile setting `reasoning_keep`), default off.
+pub const DEFAULT_REASONING_KEEP: bool = false;
 /// Default and accepted range for the profile shell-execution timeout.
 pub const DEFAULT_SHELL_TIMEOUT_SECONDS: u64 = 300;
 pub const MIN_SHELL_TIMEOUT_SECONDS: u64 = 1;
@@ -623,6 +626,9 @@ pub struct AiConfig {
     /// Live reasoning lines to show while a round streams (resolved
     /// profile setting, 0..=11; 0 off, 11 uncapped).
     pub reasoning_lines: u64,
+    /// Keep streamed reasoning in scrollback when a round finishes
+    /// (resolved profile setting `reasoning_keep`; default off).
+    pub reasoning_keep: bool,
     /// Execute a shell call printed as exact JSON text (resolved
     /// profile setting `textual_tool_calls = "execute"`; default off).
     pub textual_tool_calls_execute: bool,
@@ -702,6 +708,7 @@ impl Default for AiConfig {
             collapse_target_percent: DEFAULT_COLLAPSE_TARGET_PERCENT,
             collapse_protect_recent_segments: DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS,
             reasoning_lines: DEFAULT_REASONING_LINES,
+            reasoning_keep: DEFAULT_REASONING_KEEP,
             textual_tool_calls_execute: false,
             context_management: DEFAULT_CONTEXT_MANAGEMENT,
             intelligent_tool_result_trim: DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
@@ -1685,6 +1692,7 @@ pub fn config_for(
         collapse_target_percent: DEFAULT_COLLAPSE_TARGET_PERCENT,
         collapse_protect_recent_segments: DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS,
         reasoning_lines: DEFAULT_REASONING_LINES,
+        reasoning_keep: DEFAULT_REASONING_KEEP,
         textual_tool_calls_execute: false,
         context_management: DEFAULT_CONTEXT_MANAGEMENT,
         intelligent_tool_result_trim: DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,

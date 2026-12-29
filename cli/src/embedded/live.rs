@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use gev_ai::client::Usage;
+use gev_ai::display::reasoning_paragraphs;
 use unicode_width::UnicodeWidthChar;
 use gev_ai::exec::ExecutionId;
 use gev_ai::session::{
@@ -583,6 +584,8 @@ pub(crate) struct LiveRenderer {
     /// Live reasoning window size (profile `reasoning_lines`):
     /// 0 = thinking line only, 1..=10 = last N lines, 11 = all.
     reasoning_lines: u64,
+    /// Commit completed reasoning to scrollback (profile `reasoning_keep`).
+    reasoning_keep: bool,
     /// Reasoning text streamed so far this round.
     reasoning: String,
     /// Output tokens summed across this turn's rounds; the stats
@@ -606,6 +609,7 @@ impl LiveRenderer {
             executions: Vec::new(),
             previous_usage: None,
             reasoning_lines: 0,
+            reasoning_keep: false,
             reasoning: String::new(),
             accumulated_completion: None,
             context_window: None,
@@ -623,6 +627,10 @@ impl LiveRenderer {
 
     pub(crate) fn set_reasoning_lines(&mut self, lines: u64) {
         self.reasoning_lines = lines;
+    }
+
+    pub(crate) fn set_reasoning_keep(&mut self, keep: bool) {
+        self.reasoning_keep = keep;
     }
 
     pub(crate) fn set_context_policy(
@@ -701,7 +709,7 @@ impl LiveRenderer {
     pub(crate) fn apply_outcome(&mut self, outcome: &Outcome, now: Instant) {
         match outcome {
             Outcome::ReasoningDelta(text) => {
-                if self.reasoning_lines > 0 {
+                if self.reasoning_keep || self.reasoning_lines > 0 {
                     self.reasoning.push_str(text);
                 }
             }
@@ -819,10 +827,16 @@ impl LiveRenderer {
     }
 
     fn finish_thinking(&mut self) {
-        // The reasoning window collapses with the thinking line;
-        // scrollback keeps the one committed line, not the stream.
-        self.reasoning.clear();
-        if let Some(thinking) = self.thinking.take() {
+        let reasoning = std::mem::take(&mut self.reasoning);
+        let thinking = self.thinking.take();
+        if self.reasoning_keep && !reasoning.is_empty() {
+            let width = resolve_width(query_terminal_width());
+            for line in reasoning_lines(&reasoning, width) {
+                self.committed.push(format!("{GRAY}{line}{RESET}"));
+            }
+        } else if let Some(thinking) = thinking {
+            // The reasoning window collapses with the thinking line;
+            // scrollback keeps the one committed line, not the stream.
             self.committed
                 .push(format!("{GRAY}{}...{RESET}", thinking.word));
         }
@@ -1080,37 +1094,78 @@ fn sanitize_reasoning(text: &str) -> String {
     out
 }
 
-/// The visible reasoning window: the streamed text wrapped to the
-/// terminal width in display cells (wide CJK/emoji count 2), keeping
-/// only the last `cap` lines (cap 11 keeps everything). New lines
-/// shift the window up one line at a time.
-fn reasoning_window(text: &str, width: usize, cap: u64) -> Vec<String> {
-    let width = resolve_width(Some(width)).max(1);
-    let text = sanitize_reasoning(text);
-    let mut lines: Vec<String> = Vec::new();
-    for segment in text.split('\n') {
-        let segment = segment.trim_end_matches('\r').replace('\t', "    ");
-        if segment.is_empty() {
-            lines.push(String::new());
+fn wrap_reasoning_paragraph(text: &str, width: usize) -> Vec<String> {
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let mut out = Vec::new();
+    let mut rest = text.to_string();
+    loop {
+        let mut acc = 0usize;
+        let mut cut = rest.len();
+        let mut last_space = None;
+        for (i, ch) in rest.char_indices() {
+            let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if acc + w > width {
+                cut = i;
+                break;
+            }
+            acc += w;
+            if ch == ' ' {
+                last_space = Some(i);
+            }
+        }
+        if cut == rest.len() {
+            out.push(rest);
+            break;
+        }
+        if cut == 0 {
+            let ch = rest.chars().next().unwrap();
+            let end = ch.len_utf8();
+            out.push(rest[..end].to_string());
+            rest = rest[end..].to_string();
+            if rest.is_empty() {
+                break;
+            }
             continue;
         }
-        let mut current = String::new();
-        let mut current_width = 0usize;
-        for ch in segment.chars() {
-            let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-            if current_width > 0 && current_width + char_width > width {
-                lines.push(std::mem::take(&mut current));
-                current_width = 0;
-            }
-            current.push(ch);
-            current_width += char_width;
+        let (head, tail) = match last_space.filter(|&sp| sp > 0 && sp < cut) {
+            Some(sp) => (rest[..sp].to_string(), rest[sp + 1..].to_string()),
+            None => (rest[..cut].to_string(), rest[cut..].to_string()),
+        };
+        out.push(head);
+        if tail.is_empty() {
+            break;
         }
-        lines.push(current);
+        rest = tail;
     }
-    // A trailing newline ends the last line; it does not add one.
-    if text.ends_with('\n') && lines.last().is_some_and(|line| line.is_empty()) {
-        lines.pop();
+    out
+}
+
+/// Reflowed reasoning lines: paragraphs separated by one blank line,
+/// wrapped to the terminal width in display cells (wide CJK/emoji count 2).
+fn reasoning_lines(text: &str, width: usize) -> Vec<String> {
+    let width = resolve_width(Some(width)).max(1);
+    let text = sanitize_reasoning(text);
+    let paragraphs = reasoning_paragraphs(&text);
+    if paragraphs.is_empty() {
+        return vec![String::new()];
     }
+    let mut lines = Vec::new();
+    for (index, paragraph) in paragraphs.iter().enumerate() {
+        if index > 0 {
+            lines.push(String::new());
+        }
+        let expanded = paragraph.replace('\t', "    ");
+        lines.extend(wrap_reasoning_paragraph(&expanded, width));
+    }
+    lines
+}
+
+/// The visible reasoning window: reflowed lines keeping only the last
+/// `cap` lines (cap 11 keeps everything). New lines shift the window up.
+fn reasoning_window(text: &str, width: usize, cap: u64) -> Vec<String> {
+    let mut lines = reasoning_lines(text, width);
     if cap < 11 && lines.len() > cap as usize {
         lines.drain(..lines.len() - cap as usize);
     }
@@ -1432,12 +1487,14 @@ impl Live {
         model: &str,
         context_window: Option<u64>,
         reasoning_lines: u64,
+        reasoning_keep: bool,
         context_management: bool,
         collapse_trigger_percent: u64,
     ) {
         let now = Instant::now();
         let mut shared = self.lock();
         shared.renderer.set_reasoning_lines(reasoning_lines);
+        shared.renderer.set_reasoning_keep(reasoning_keep);
         shared
             .renderer
             .set_context_policy(context_management, collapse_trigger_percent);
@@ -1679,10 +1736,10 @@ mod tests {
     fn reasoning_window_shifts_up_and_caps() {
         let mut renderer = LiveRenderer::new();
         let start = Instant::now();
-        renderer.set_reasoning_lines(3);
+        renderer.set_reasoning_lines(5);
         renderer.start_ask(1, "Provider", "model", None, start);
         renderer.apply_outcome(
-            &Outcome::ReasoningDelta("line1\nline2\nline3\n".into()),
+            &Outcome::ReasoningDelta("line1\n\nline2\n\nline3\n".into()),
             start,
         );
         let frame = renderer.frame(start, Some(80));
@@ -1690,17 +1747,21 @@ mod tests {
             frame.dynamic,
             vec![
                 format!("{GRAY}line1{RESET}"),
+                format!("{GRAY}{RESET}"),
                 format!("{GRAY}line2{RESET}"),
+                format!("{GRAY}{RESET}"),
                 format!("{GRAY}line3{RESET}"),
             ]
         );
-        renderer.apply_outcome(&Outcome::ReasoningDelta("line4\n".into()), start);
+        renderer.apply_outcome(&Outcome::ReasoningDelta("\n\nline4".into()), start);
         let frame = renderer.frame(start, Some(80));
         assert_eq!(
             frame.dynamic,
             vec![
                 format!("{GRAY}line2{RESET}"),
+                format!("{GRAY}{RESET}"),
                 format!("{GRAY}line3{RESET}"),
+                format!("{GRAY}{RESET}"),
                 format!("{GRAY}line4{RESET}"),
             ]
         );
@@ -1727,9 +1788,50 @@ mod tests {
         let many = (1..=15)
             .map(|n| format!("l{n}"))
             .collect::<Vec<_>>()
-            .join("\n");
-        assert_eq!(reasoning_window(&many, 80, 11).len(), 15);
+            .join("\n\n");
+        assert_eq!(reasoning_window(&many, 80, 11).len(), 29);
         assert_eq!(reasoning_window(&many, 80, 10).len(), 10);
+    }
+
+    #[test]
+    fn reasoning_window_reflows_newline_per_token_provider_shape() {
+        let mut renderer = LiveRenderer::new();
+        let start = Instant::now();
+        renderer.set_reasoning_lines(11);
+        renderer.start_ask(1, "Provider", "model", None, start);
+        for token in ["Let\n", "me\n", "think.\n", "\n", "Next\n", "paragraph"] {
+            renderer.apply_outcome(&Outcome::ReasoningDelta(token.into()), start);
+        }
+        let frame = renderer.frame(start, Some(80));
+        assert_eq!(
+            frame.dynamic,
+            vec![
+                format!("{GRAY}Let me think.{RESET}"),
+                format!("{GRAY}{RESET}"),
+                format!("{GRAY}Next paragraph{RESET}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn reasoning_keep_commits_reflowed_reasoning_instead_of_thinking_line() {
+        let mut renderer = LiveRenderer::new();
+        let start = Instant::now();
+        renderer.set_reasoning_keep(true);
+        renderer.start_ask(1, "Provider", "model", None, start);
+        for token in ["Let\n", "me\n", "think.\n", "\n", "Next\n", "paragraph"] {
+            renderer.apply_outcome(&Outcome::ReasoningDelta(token.into()), start);
+        }
+        renderer.apply_outcome(&answered(None), start);
+        renderer.apply_outcome(&Outcome::TurnEnded, start);
+        let frame = renderer.frame(start, Some(80));
+        assert_eq!(
+            frame.committed.iter().filter(|line| line.contains("Let me think.")).count(),
+            1
+        );
+        assert!(frame.committed.iter().any(|line| line == &format!("{GRAY}Let me think.{RESET}")));
+        assert!(frame.committed.iter().any(|line| line == &format!("{GRAY}Next paragraph{RESET}")));
+        assert!(frame.committed.iter().all(|line| !line.contains("thinking...")));
     }
 
     #[test]
