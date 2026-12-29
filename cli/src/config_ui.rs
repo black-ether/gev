@@ -7,9 +7,9 @@
 //! Layout: one thin frame around a full-screen alternate screen; title
 //! line, profile tabs row, one scrolling grouped list (group headers
 //! inline), footer hints, the selected setting's description (or a
-//! refusal error in place), and a source legend. Colour carries the
-//! source on a colour terminal; without colour the textual source tags
-//! return in the value column.
+//! refusal error in place). Colour carries the source on a colour
+//! terminal; without colour the textual source tags return in the value
+//! column.
 //!
 //! Mouse capture is enabled while the page is open, which means terminal
 //! text selection is unavailable until the page closes; every mouse action
@@ -208,6 +208,7 @@ struct ProfileHit {
 struct Layout {
     inner: Rect,
     title_y: u16,
+    subtitle_y: u16,
     tabs_y: u16,
     rule_y: u16,
     warning_y: Option<u16>,
@@ -216,7 +217,6 @@ struct Layout {
     list_bottom: u16,
     hints_y: u16,
     desc_y: u16,
-    legend_y: u16,
 }
 
 const MIN_WIDTH: u16 = 24;
@@ -255,7 +255,7 @@ impl ConfigPage {
         let states = store
             .state(&assigned_profile)
             .map_err(|error| error.to_string())?;
-        let profile_names = store.profile_names();
+        let profile_names = unique_profile_names(&store);
         let mut groups = Vec::new();
         for def in settings::registry() {
             if !groups.contains(&def.group) {
@@ -354,7 +354,7 @@ impl ConfigPage {
     }
 
     fn refresh_profile_names(&mut self) {
-        self.profile_names = self.store.profile_names();
+        self.profile_names = unique_profile_names(&self.store);
     }
 
     fn selected_state(&self) -> Option<&SettingState> {
@@ -1456,12 +1456,12 @@ impl ConfigPage {
             area.height.saturating_sub(2),
         );
         let title_y = inner.y;
-        let tabs_y = inner.y.saturating_add(1);
-        let rule_y = inner.y.saturating_add(2);
+        let subtitle_y = inner.y.saturating_add(1);
+        let tabs_y = inner.y.saturating_add(2);
+        let rule_y = inner.y.saturating_add(3);
         let bottom = inner.y.saturating_add(inner.height);
-        let hints_y = bottom.saturating_sub(3);
-        let desc_y = bottom.saturating_sub(2);
-        let legend_y = bottom.saturating_sub(1);
+        let hints_y = bottom.saturating_sub(2);
+        let desc_y = bottom.saturating_sub(1);
         let mut top = rule_y.saturating_add(1).min(hints_y);
         let warning_y = if self.mode_warning().is_some() && top < hints_y {
             let y = top;
@@ -1474,6 +1474,7 @@ impl ConfigPage {
         Layout {
             inner,
             title_y,
+            subtitle_y,
             tabs_y,
             rule_y,
             warning_y,
@@ -1482,7 +1483,6 @@ impl ConfigPage {
             list_bottom: hints_y,
             hints_y,
             desc_y,
-            legend_y,
         }
     }
 
@@ -1493,8 +1493,8 @@ impl ConfigPage {
             match row {
                 ListRow::Group(group) => {
                     lines.push(VisualLine::Header(group));
-                    if let Some(status) = settings::group_status_note(&self.states, group) {
-                        lines.push(VisualLine::Note(status.to_string()));
+                    if settings::group_status_note(&self.states, group).is_some() {
+                        lines.push(VisualLine::Note("not detected yet".to_string()));
                     }
                 }
                 ListRow::Setting(si) => {
@@ -1641,7 +1641,7 @@ impl ConfigPage {
             let label = format!("[{}{} x]", if star { "*" } else { "" }, name);
             let end = x.saturating_add(label.width() as u16).min(right);
             let x_pos = x
-                .saturating_add(1 + star_width + name.width() as u16)
+                .saturating_add(2 + star_width + name.width() as u16)
                 .min(right);
             let x_end = x_pos.saturating_add(1).min(right);
             if x_pos < end {
@@ -1687,6 +1687,7 @@ impl ConfigPage {
         self.prepare_scroll(layout);
         draw_frame(buf, area, self.color);
         self.draw_title(buf, layout);
+        self.draw_subtitle(buf, layout);
         self.draw_tabs(buf, layout);
         self.draw_rule(buf, layout);
         if let Some(y) = layout.warning_y {
@@ -1722,14 +1723,6 @@ impl ConfigPage {
     }
 
     fn draw_title(&self, buf: &mut Buffer, layout: Layout) {
-        let mut title = format!(" settings ─ profile: {}", self.profile);
-        if self.profile != self.assigned_profile {
-            title.push_str(" (not assigned)");
-            title.push_str(&format!(" ─ gev assigned: {}", self.assigned_profile));
-        }
-        if !self.filter.is_empty() || matches!(self.mode, Mode::Filter) {
-            title.push_str(&format!(" ─ filter: {}", self.filter));
-        }
         let style = if self.color {
             Style::default()
                 .fg(Color::White)
@@ -1741,7 +1734,29 @@ impl ConfigPage {
             buf,
             layout.inner.x,
             layout.title_y,
-            &title,
+            " profile",
+            style,
+            layout.inner.width,
+        );
+    }
+
+    fn draw_subtitle(&self, buf: &mut Buffer, layout: Layout) {
+        let mut subtitle = format!(" ─ profile: {}", self.profile);
+        if self.profile == self.assigned_profile {
+            subtitle.push_str(" (current)");
+        } else {
+            subtitle.push_str(" (current, not assigned)");
+            subtitle.push_str(&format!(" ─ gev assigned: {}", self.assigned_profile));
+        }
+        if !self.filter.is_empty() || matches!(self.mode, Mode::Filter) {
+            subtitle.push_str(&format!(" ─ filter: {}", self.filter));
+        }
+        let style = Style::default();
+        write_clipped(
+            buf,
+            layout.inner.x,
+            layout.subtitle_y,
+            &subtitle,
             style,
             layout.inner.width,
         );
@@ -1908,7 +1923,13 @@ impl ConfigPage {
         for line in lines.iter().skip(self.scroll).take(list_height) {
             match line {
                 VisualLine::Header(group) => {
-                    let style = Style::default().add_modifier(Modifier::BOLD);
+                    let style = if self.color {
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                    };
                     write_clipped(
                         buf,
                         label_x,
@@ -2295,6 +2316,25 @@ impl ConfigPage {
                 }
             }
         };
+        let panel_bg = if self.color {
+            Some(Color::Indexed(22))
+        } else {
+            None
+        };
+        let bar_style = Style::default();
+        let bar_style = if let Some(bg) = panel_bg {
+            bar_style.bg(bg)
+        } else {
+            bar_style
+        };
+        buf.set_style(
+            Rect::new(layout.inner.x, layout.hints_y, layout.inner.width, 1),
+            bar_style,
+        );
+        buf.set_style(
+            Rect::new(layout.inner.x, layout.desc_y, layout.inner.width, 1),
+            bar_style,
+        );
         let hint_style = if self.color {
             Style::default().fg(Color::Gray)
         } else {
@@ -2345,7 +2385,6 @@ impl ConfigPage {
                 layout.inner.width,
             );
         }
-        self.draw_legend(buf, layout);
     }
 
     fn selected_description(&self) -> String {
@@ -2383,50 +2422,6 @@ impl ConfigPage {
         key.and_then(settings::setting_def)
             .map(|def| def.description.to_string())
             .unwrap_or_default()
-    }
-
-    fn draw_legend(&self, buf: &mut Buffer, layout: Layout) {
-        let x = layout.inner.x;
-        let y = layout.legend_y;
-        let max = layout.inner.width;
-        if !self.color {
-            write_clipped(
-                buf,
-                x,
-                y,
-                " sources in text: (profile) (global) (detected) (declared) (default)",
-                Style::default().add_modifier(Modifier::DIM),
-                max,
-            );
-            return;
-        }
-        let dim = Style::default().fg(Color::DarkGray);
-        let mut at = write_clipped(buf, x, y, " value: ", dim, max);
-        let segments = [
-            ("default/unset", Color::White),
-            ("profile", Color::Indexed(208)),
-            ("global", Color::Blue),
-            ("detected", Color::Green),
-        ];
-        let mut remaining = max.saturating_sub(at.saturating_sub(x));
-        for (i, (label, color)) in segments.iter().enumerate() {
-            if remaining == 0 {
-                break;
-            }
-            if i > 0 {
-                at = write_clipped(buf, at, y, " · ", dim, remaining);
-                remaining = max.saturating_sub(at.saturating_sub(x));
-            }
-            at = write_clipped(
-                buf,
-                at,
-                y,
-                label,
-                Style::default().fg(*color),
-                remaining,
-            );
-            remaining = max.saturating_sub(at.saturating_sub(x));
-        }
     }
 
     pub fn cursor_position(&self, area: Rect) -> Option<(u16, u16)> {
@@ -2635,6 +2630,16 @@ fn fit_parts(
         return (fit_text(main, main_width), suffix.map(str::to_string));
     }
     (fit_text(&format!("{}{}", main, suffix.unwrap_or("")), width), None)
+}
+
+fn unique_profile_names(store: &SettingsStore) -> Vec<String> {
+    let mut names = Vec::new();
+    for name in store.profile_names() {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 fn delete_popup_geometry(area: Rect) -> (Rect, (u16, u16), (u16, u16)) {
@@ -2993,9 +2998,14 @@ mod tests {
     fn grouped_list_has_inline_headers_and_no_setting_tabs() {
         let (_dir, mut page) = page_with("gev-config-ui-groups", true);
         let lines = render_lines(&mut page, 120, 60);
-        // Title, profile tabs, rule, then the first inline group header.
-        assert!(lines[1].contains("settings"), "{lines:#?}");
-        let tabs = &lines[2];
+        // Profile heading, current-profile line, profile tabs, rule, then
+        // the first inline group header.
+        assert!(row_text(&lines[1]) == "profile", "{lines:#?}");
+        assert!(
+            lines[2].contains("profile: agent (current)"),
+            "{lines:#?}"
+        );
+        let tabs = &lines[3];
         assert!(tabs.contains("[default x]"), "{tabs:?}");
         assert!(tabs.contains("[*agent x]"), "{tabs:?}");
         assert!(tabs.contains("[work x]"), "{tabs:?}");
@@ -3007,7 +3017,7 @@ mod tests {
             "{tabs:?}"
         );
         assert!(!tabs.contains("model") && !tabs.contains("shell"), "{tabs:?}");
-        assert_eq!(row_text(&lines[4]), "Model", "{lines:#?}");
+        assert_eq!(row_text(&lines[5]), "Model", "{lines:#?}");
 
         let headers = ["Model", "Shell", "Display", "Context", "Limits", "Global"];
         let mut last = 0usize;
@@ -3097,10 +3107,10 @@ mod tests {
         assert_eq!(page.assigned_profile, "agent");
         assert_eq!(std::fs::read_to_string(&state_path).unwrap(), before_state);
         let lines = render_lines(&mut page, 120, 24);
-        let title = lines.iter().find(|line| line.contains("settings")).unwrap();
-        assert!(title.contains("profile: work (not assigned)"), "{title}");
+        let title = lines.iter().find(|line| line.contains("profile:")).unwrap();
+        assert!(title.contains("profile: work (current, not assigned)"), "{title}");
         assert!(title.contains("gev assigned: agent"), "{title}");
-        let tabs = &lines[2];
+        let tabs = &lines[3];
         assert!(tabs.contains("[*agent x]"), "{tabs:?}");
         assert!(tabs.contains("[work x]"), "{tabs:?}");
         assert!(!tabs.contains("[*work x]"), "{tabs:?}");
@@ -3110,8 +3120,8 @@ mod tests {
         page.on_key(PageKey::Left);
         assert_eq!(page.profile(), "default");
         let lines = render_lines(&mut page, 120, 24);
-        let title = lines.iter().find(|line| line.contains("settings")).unwrap();
-        assert!(title.contains("profile: default (not assigned)"), "{title}");
+        let title = lines.iter().find(|line| line.contains("profile:")).unwrap();
+        assert!(title.contains("profile: default (current, not assigned)"), "{title}");
         page.on_key(PageKey::Tab);
         assert_eq!(page.profile(), "agent", "tab cycles to the next profile");
         page.on_key(PageKey::BackTab);
@@ -3160,10 +3170,11 @@ mod tests {
             "editor assignment untouched"
         );
         let lines = render_lines(&mut page, 120, 24);
-        let tabs = &lines[2];
+        let tabs = &lines[3];
         assert!(tabs.contains("[*work x]"), "{tabs:?}");
         assert!(tabs.contains("[agent x]"), "{tabs:?}");
-        let title = lines.iter().find(|line| line.contains("settings")).unwrap();
+        let title = lines.iter().find(|line| line.contains("profile:")).unwrap();
+        assert!(title.contains("profile: work (current)"), "{title}");
         assert!(!title.contains("(not assigned)"), "{title}");
 
         // Validation failure in place; `*` does not move.
@@ -3185,7 +3196,7 @@ mod tests {
         let slice = gev_ai::aistate::load_from_path(&state_path2);
         assert_eq!(slice.profile_cli.as_deref(), Some("agent"));
         let lines = render_lines(&mut page2, 120, 24);
-        assert!(lines[2].contains("[*agent x]"), "{lines:#?}");
+        assert!(lines[3].contains("[*agent x]"), "{lines:#?}");
         assert!(lines.iter().any(|line| line.contains("malformed")), "{lines:#?}");
 
         // Missing state location is refused in place too.
@@ -3207,7 +3218,7 @@ mod tests {
         assert_eq!(page.mode_variant(), "NewProfile");
         let lines = render_lines(&mut page, 120, 24);
         assert!(
-            lines[2].contains("new profile name:"),
+            lines[3].contains("new profile name:"),
             "inline name entry on the profile row: {lines:#?}"
         );
 
@@ -3251,12 +3262,12 @@ mod tests {
         assert_eq!(slice.profile_cli.as_deref(), Some("agent"));
         assert_eq!(slice.profile_editor.as_deref(), Some("default"));
         let lines = render_lines(&mut page, 120, 24);
-        let tabs = &lines[2];
+        let tabs = &lines[3];
         assert!(tabs.contains("[*agent x]"), "{tabs:?}");
         assert!(tabs.contains("[fresh x]"), "{tabs:?}");
         assert!(!tabs.contains("[*fresh x]"), "{tabs:?}");
-        let title = lines.iter().find(|line| line.contains("settings")).unwrap();
-        assert!(title.contains("profile: fresh (not assigned)"), "{title}");
+        let title = lines.iter().find(|line| line.contains("profile:")).unwrap();
+        assert!(title.contains("profile: fresh (current, not assigned)"), "{title}");
         assert!(title.contains("gev assigned: agent"), "{title}");
         let joined = lines.join("\n");
         assert!(joined.contains("on (default)"), "{joined}");
@@ -3268,7 +3279,7 @@ mod tests {
         assert_eq!(slice.profile_cli.as_deref(), Some("fresh"));
         assert_eq!(slice.profile_editor.as_deref(), Some("default"));
         let lines = render_lines(&mut page, 120, 24);
-        assert!(lines[2].contains("[*fresh x]"), "{lines:#?}");
+        assert!(lines[3].contains("[*fresh x]"), "{lines:#?}");
     }
 
     #[test]
@@ -3324,7 +3335,7 @@ mod tests {
         assert_eq!(page.assigned_profile, "agent");
         assert!(!page.profile_names.iter().any(|name| name == "work"));
         let lines = render_lines(&mut page, 120, 24);
-        assert!(!lines[2].contains("work"), "{lines:#?}");
+        assert!(!lines[3].contains("work"), "{lines:#?}");
 
         // Cannot delete default.
         page.on_key(PageKey::Left);
@@ -3365,6 +3376,12 @@ mod tests {
         assert_eq!(page.profile(), "agent");
 
         let x_work = profile_hit(&page, &layout, ProfileHitKind::Delete(2));
+        let buf = render_buffer(&mut page, 100, 24);
+        assert_eq!(
+            buf[(x_work.x, layout.tabs_y)].symbol(),
+            "x",
+            "the x hit target is the visible x character"
+        );
         assert!(page.mouse_click(x_work.x, layout.tabs_y, area, false));
         assert_eq!(page.mode_variant(), "ConfirmDelete");
         let (rect, no_span, yes_span) = delete_popup_geometry(area);
@@ -3401,6 +3418,65 @@ mod tests {
         assert_eq!(page.mode_variant(), "Browse");
         assert!(!page.store.profiles_dir.join("mousenew.toml").exists());
         assert_eq!(page.profile(), "agent", "deleting viewed falls back to assigned");
+    }
+
+    #[test]
+    fn duplicate_default_file_does_not_duplicate_default_tab() {
+        let (dir, page) = page_with("gev-config-ui-default-dup", true);
+        std::fs::write(
+            page.store.profiles_dir.join("default.toml"),
+            "provider = \"Alpha\"\n",
+        )
+        .unwrap();
+        let store = SettingsStore::new(dir.join("profiles"), dir.join("ai.toml"));
+        let mut page = ConfigPage::new(store, "default", true).unwrap();
+        assert_eq!(
+            page.profile_names.iter().filter(|name| *name == "default").count(),
+            1,
+            "{:?}",
+            page.profile_names
+        );
+        let lines = render_lines(&mut page, 120, 24);
+        let tabs = &lines[3];
+        assert_eq!(tabs.matches("default x").count(), 1, "{tabs:?}");
+        assert!(tabs.contains("[*default x]"), "{tabs:?}");
+        assert!(lines[2].contains("profile: default (current)"), "{lines:#?}");
+    }
+
+    #[test]
+    fn group_headers_are_bold_green_and_footer_rows_have_dark_green_background() {
+        let (_dir, mut page) = page_with("gev-config-ui-header-style", true);
+        let area = Rect::new(0, 0, 120, 24);
+        let layout = page.layout(area);
+        let buf = render_buffer(&mut page, 120, 24);
+        let lines: Vec<String> = (0..24)
+            .map(|y| {
+                (0..120)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect();
+        let header_y = lines
+            .iter()
+            .position(|line| row_text(line) == "Model")
+            .unwrap() as u16;
+        let header_x = lines[header_y as usize].find("Model").unwrap() as u16;
+        assert_eq!(buf[(header_x, header_y)].fg, Color::Green);
+        assert!(buf[(header_x, header_y)].modifier.contains(Modifier::BOLD));
+        let dark_green = Color::Indexed(22);
+        assert_eq!(buf[(layout.inner.x, layout.hints_y)].bg, dark_green);
+        assert_eq!(buf[(layout.inner.x, layout.desc_y)].bg, dark_green);
+        assert_eq!(
+            buf[(layout.inner.x + layout.inner.width - 1, layout.hints_y)].bg,
+            dark_green
+        );
+        assert_eq!(
+            buf[(layout.inner.x + layout.inner.width - 1, layout.desc_y)].bg,
+            dark_green
+        );
+        // The removed legend row is gone.
+        let joined = lines.join("\n");
+        assert!(!joined.contains("value: default/unset"), "{joined}");
     }
 
     #[test]
@@ -3534,7 +3610,8 @@ mod tests {
             let lines = render_lines(&mut page, width, 24);
             assert!(lines[0].starts_with('┌') && lines[0].ends_with('┐'), "{width}: {:?}", lines[0]);
             assert!(lines[23].starts_with('└') && lines[23].ends_with('┘'), "{width}: {:?}", lines[23]);
-            assert!(lines.iter().any(|line| line.contains("settings")), "{width}: {lines:#?}");
+            assert!(lines.iter().any(|line| line.contains("profile")), "{width}: {lines:#?}");
+            assert!(!lines.join("\n").contains("value: default/unset"), "{width}: {lines:#?}");
             assert!(lines.iter().any(|line| line.contains("Model")), "{width}: {lines:#?}");
             assert!(lines.iter().all(|line| line.width() <= width as usize));
             assert!(lines.iter().any(|line| line.contains("Provider")), "{width}: {lines:#?}");
@@ -3687,14 +3764,14 @@ mod tests {
         let (_dir, mut page) = page_with("gev-config-ui-note", true);
         let lines = render_lines(&mut page, 120, 50);
         let joined = lines.join("\n");
-        let count = joined.matches("[inactive:").count();
+        let count = joined.matches("[not detected yet]").count();
         assert_eq!(count, 1, "{joined}");
         let header = lines
             .iter()
             .position(|line| row_text(line) == "Context")
             .unwrap_or_else(|| panic!("missing Context header: {lines:#?}"));
         assert!(
-            lines[header + 1].contains("[inactive:"),
+            lines[header + 1].contains("[not detected yet]"),
             "note sits once under the Context header: {lines:#?}"
         );
         assert!(joined.contains("Context management"), "{joined}");
