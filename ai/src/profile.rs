@@ -59,6 +59,7 @@ use crate::client::{
     IntelligentToolResultTrim, DEFAULT_CHECKPOINT_ACTIVATION_PERCENT,
     DEFAULT_CHECKPOINT_INTERVAL_ROUNDS, DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS,
     DEFAULT_REASONING_KEEP, DEFAULT_REASONING_LINES, MAX_REASONING_LINES,
+    DEFAULT_TURN_SUMMARY,
     DEFAULT_COLLAPSE_TARGET_PERCENT, DEFAULT_COLLAPSE_TRIGGER_PERCENT,
     DEFAULT_CONTEXT_MANAGEMENT,
     DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
@@ -147,6 +148,8 @@ pub struct Profile {
     /// finishes instead of collapsing to the thinking line; omitted
     /// means off.
     pub reasoning_keep: Option<bool>,
+    /// Show the turn summary block after a turn; omitted means on.
+    pub turn_summary: Option<bool>,
     /// Shell-execution timeout in seconds; omitted means 300.
     /// Accepted range is 1..=86400.
     pub shell_timeout_seconds: Option<u64>,
@@ -507,7 +510,11 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         }
     }
     for key in table.keys() {
-        if !top_level_keys.contains(&key.as_str()) {
+        // `context_policy` is the editor's own legacy profile key: it is no
+        // longer a settings-registry row, but existing profile files that
+        // carry it must keep loading and resolving.
+        let legacy_editor_key = key == "context_policy";
+        if !top_level_keys.contains(&key.as_str()) && !legacy_editor_key {
             let listed = profile_keys.join(", ");
             return Err(malformed(format!(
                 "unknown key '{key}' — a profile may only set {listed}, and [capabilities] (credentials and endpoints belong to provider definitions, never to a profile)"
@@ -716,6 +723,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         }
     };
     let reasoning_keep = on_off_field("reasoning_keep")?;
+    let turn_summary = on_off_field("turn_summary")?;
     let recording = on_off_field("recording")?;
     let markdown = on_off_field("markdown")?;
     let quiet = on_off_field("quiet")?;
@@ -906,6 +914,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         collapse_protect_recent_segments,
         reasoning_lines,
         reasoning_keep,
+        turn_summary,
         shell_timeout_seconds,
         shell_env_allow,
         recording,
@@ -1166,6 +1175,16 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
         text.push_str(&format!(
             "reasoning_keep = \"{}\"\n",
             if profile.reasoning_keep.unwrap_or(DEFAULT_REASONING_KEEP) {
+                "on"
+            } else {
+                "off"
+            }
+        ));
+    }
+    if explicit || profile.turn_summary.is_some() {
+        text.push_str(&format!(
+            "turn_summary = \"{}\"\n",
+            if profile.turn_summary.unwrap_or(DEFAULT_TURN_SUMMARY) {
                 "on"
             } else {
                 "off"
@@ -1447,6 +1466,9 @@ pub struct ProfileChanges {
     /// `Some(Some(b))` keeps completed reasoning in scrollback;
     /// `Some(None)` clears it back to off.
     pub reasoning_keep: Option<Option<bool>>,
+    /// `Some(Some(b))` shows/hides the turn summary block;
+    /// `Some(None)` clears it back to on.
+    pub turn_summary: Option<Option<bool>>,
     /// `Some(Some(n))` sets shell timeout seconds (1..=86400);
     /// `Some(None)` clears it back to 300.
     pub shell_timeout_seconds: Option<Option<u64>>,
@@ -1741,6 +1763,7 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
     }
     for (key, change) in [
         ("reasoning_keep", &changes.reasoning_keep),
+        ("turn_summary", &changes.turn_summary),
         ("recording", &changes.recording),
         ("markdown", &changes.markdown),
         ("quiet", &changes.quiet),
@@ -3072,6 +3095,9 @@ fn apply_profile_limits(cfg: &mut AiConfig, profile: &Profile) {
     cfg.reasoning_keep = profile
         .reasoning_keep
         .unwrap_or(DEFAULT_REASONING_KEEP);
+    cfg.turn_summary = profile
+        .turn_summary
+        .unwrap_or(DEFAULT_TURN_SUMMARY);
     cfg.shell_timeout_seconds = profile
         .shell_timeout_seconds
         .unwrap_or(DEFAULT_SHELL_TIMEOUT_SECONDS);
@@ -3278,6 +3304,21 @@ mod tests {
         assert!(validate_profile_name("com9").is_err());
         assert!(validate_profile_name("nul").is_err());
         assert!(validate_profile_name("console").is_ok());
+    }
+
+    #[test]
+    fn old_profile_file_with_context_policy_still_loads() {
+        let profile = parse_profile(
+            "legacy",
+            "provider = \"Alpha\"\ncontext_policy = \"folded\"\n",
+        )
+        .unwrap();
+        assert_eq!(profile.context_policy, Some(ContextPolicy::Folded));
+        let reloaded = parse_profile("legacy", &render_fields(&profile, false)).unwrap();
+        assert_eq!(reloaded.context_policy, Some(ContextPolicy::Folded));
+        let template = profile_template("legacy");
+        assert!(!template.contains("context_policy"), "{template}");
+        assert!(parse_profile("legacy", &template).is_ok());
     }
 
     #[test]

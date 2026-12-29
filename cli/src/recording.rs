@@ -1,5 +1,6 @@
 //! Recording policy and lifetime for the CLI's embedded driver.
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -12,6 +13,25 @@ use crate::diagnostics::{Diagnostics, FlushWindow};
 use crate::session_driver::LogSetting;
 
 const DIRECTORY_GUIDANCE: &str = "no log directory could be resolved (set log_dir in ai.toml, GEV_AI_LOG_DIR, or a home directory for ~/.gev/sessions)";
+
+/// Print the exact resume command for a recorded session. Unrecorded
+/// invocations pass `None` and print nothing.
+pub(crate) fn print_resume_hint(session_id: Option<&str>) {
+    let Some(id) = session_id else {
+        return;
+    };
+    let line = format!("gev session resume {id}\n");
+    // Best-effort: a full or closed stderr pipe must never extend the
+    // process's completion wait.
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut stderr = std::io::stderr().lock();
+        let _ = stderr.write_all(line.as_bytes());
+        let _ = stderr.flush();
+        let _ = done.send(());
+    });
+    let _ = wait.recv_timeout(std::time::Duration::from_millis(50));
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Setting {

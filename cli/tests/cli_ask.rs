@@ -982,6 +982,51 @@ impl TempHome {
 // ---- The tests -----------------------------------
 
 #[test]
+fn resume_hint_is_printed_only_when_the_session_was_recorded() {
+    let stub = start_stub(REPLY);
+    let home = stored_home("resume-hint", &stub);
+    let logs = home.root.join("logs");
+    let env: [(&str, &std::path::Path); 1] = [("GEV_AI_LOG_DIR", &logs)];
+
+    let output = home.run_with_env(&["first question"], &env);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let dirs = session_dirs(&logs);
+    assert_eq!(dirs.len(), 1);
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dirs[0].join("state.json")).unwrap()).unwrap();
+    let id = state["session_id"].as_str().unwrap();
+    let err = stderr(&output);
+    assert!(
+        err.contains(&format!("gev session resume {id}")),
+        "recorded session prints the exact resume command: {err}"
+    );
+
+    let output = home.run_with_env(&["--no-log", "second question"], &env);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("gev session resume"),
+        "--no-log prints no resume hint: {}",
+        stderr(&output)
+    );
+
+    let profiles = home.ai().parent().unwrap().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("unrecorded.toml"),
+        "provider = \"Cli Alpha\"\nrecording = \"off\"\n",
+    )
+    .unwrap();
+    let output = home.run_with_env(&["--profile", "unrecorded", "third question"], &env);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("gev session resume"),
+        "recording = off prints no resume hint: {}",
+        stderr(&output)
+    );
+    assert_eq!(session_dirs(&logs).len(), 1, "unrecorded asks create no session dir");
+}
+
+#[test]
 fn ask_end_to_end_against_a_stored_credential() {
     let stub = start_stub(REPLY);
     let home = stored_home("e2e", &stub);
@@ -2049,7 +2094,7 @@ fn resume_end_to_end_appends_same_log_updates_state_and_uses_current_config() {
     assert!(err.contains("Seed question"), "header title: {err}");
     assert!(err.contains("Cli Alpha | stub/alpha-1"), "last provider/model header: {err}");
     assert!(err.contains("1 round") && err.contains("1 turn"), "rounds/turns header: {err}");
-    assert!(err.contains("turn summary"), "last turn summary shown: {err}");
+    assert!(err.contains("TURN SUMMARY"), "last turn summary shown: {err}");
     assert!(err.contains("> "), "loop prompt shown on stderr: {err}");
 
     let bodies = stub.bodies();

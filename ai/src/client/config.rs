@@ -439,6 +439,9 @@ pub const MAX_REASONING_LINES: u64 = 11;
 /// Commit streamed reasoning text to scrollback when a round finishes
 /// (profile setting `reasoning_keep`), default off.
 pub const DEFAULT_REASONING_KEEP: bool = false;
+/// Show the turn summary block after a turn (profile setting
+/// `turn_summary`), default on.
+pub const DEFAULT_TURN_SUMMARY: bool = true;
 /// Default and accepted range for the profile shell-execution timeout.
 pub const DEFAULT_SHELL_TIMEOUT_SECONDS: u64 = 300;
 pub const MIN_SHELL_TIMEOUT_SECONDS: u64 = 1;
@@ -629,6 +632,9 @@ pub struct AiConfig {
     /// Keep streamed reasoning in scrollback when a round finishes
     /// (resolved profile setting `reasoning_keep`; default off).
     pub reasoning_keep: bool,
+    /// Show the turn summary block after a turn (resolved profile setting
+    /// `turn_summary`; default on).
+    pub turn_summary: bool,
     /// Execute a shell call printed as exact JSON text (resolved
     /// profile setting `textual_tool_calls = "execute"`; default off).
     pub textual_tool_calls_execute: bool,
@@ -709,6 +715,7 @@ impl Default for AiConfig {
             collapse_protect_recent_segments: DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS,
             reasoning_lines: DEFAULT_REASONING_LINES,
             reasoning_keep: DEFAULT_REASONING_KEEP,
+            turn_summary: DEFAULT_TURN_SUMMARY,
             textual_tool_calls_execute: false,
             context_management: DEFAULT_CONTEXT_MANAGEMENT,
             intelligent_tool_result_trim: DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,
@@ -1693,6 +1700,7 @@ pub fn config_for(
         collapse_protect_recent_segments: DEFAULT_COLLAPSE_PROTECT_RECENT_SEGMENTS,
         reasoning_lines: DEFAULT_REASONING_LINES,
         reasoning_keep: DEFAULT_REASONING_KEEP,
+        turn_summary: DEFAULT_TURN_SUMMARY,
         textual_tool_calls_execute: false,
         context_management: DEFAULT_CONTEXT_MANAGEMENT,
         intelligent_tool_result_trim: DEFAULT_INTELLIGENT_TOOL_RESULT_TRIM,

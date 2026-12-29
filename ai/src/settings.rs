@@ -22,6 +22,7 @@ use crate::client::{
     DEFAULT_MAX_INLINE_OUTPUT_BYTES, DEFAULT_MAX_INLINE_OUTPUT_LINES,
     DEFAULT_MAX_PARALLEL_SHELL_CALLS, DEFAULT_QUIET, DEFAULT_REASONING_KEEP,
     DEFAULT_REASONING_LINES, DEFAULT_RECORDING, DEFAULT_SHELL_TIMEOUT_SECONDS,
+    DEFAULT_TURN_SUMMARY,
     HARD_MAX_INLINE_OUTPUT_BYTES, HARD_MAX_INLINE_OUTPUT_LINES,
     HARD_MAX_PARALLEL_SHELL_CALLS, MAX_REASONING_LINES, MAX_SHELL_TIMEOUT_SECONDS,
     MIN_SHELL_TIMEOUT_SECONDS,
@@ -122,7 +123,6 @@ pub struct SettingDef {
     pub description: &'static str,
 }
 
-const CONTEXT_POLICY_CHOICES: &[&str] = &["view", "folded", "full"];
 const TEXTUAL_TOOL_CALL_CHOICES: &[&str] = &["off", "execute"];
 const CONTEXT_MANAGEMENT_CHOICES: &[&str] = &["checkpoint", "off"];
 const TRIM_CHOICES: &[&str] = &["on", "off"];
@@ -170,14 +170,6 @@ static REGISTRY: [SettingDef; 30] = [
         kind: Kind::LongText,
         scope: Scope::Profile,
         description: "Extra system-prompt layer for this profile",
-    },
-    SettingDef {
-        key: "context_policy",
-        label: "Editor context",
-        group: Group::Model,
-        kind: Kind::Pick(CONTEXT_POLICY_CHOICES),
-        scope: Scope::Profile,
-        description: "Initial context sent with each ask",
     },
     // Shell
     SettingDef {
@@ -245,6 +237,14 @@ static REGISTRY: [SettingDef; 30] = [
         kind: Kind::Pick(ON_OFF_CHOICES),
         scope: Scope::Profile,
         description: "Commit reasoning text to scrollback when a round finishes",
+    },
+    SettingDef {
+        key: "turn_summary",
+        label: "Turn summary",
+        group: Group::Display,
+        kind: Kind::Pick(ON_OFF_CHOICES),
+        scope: Scope::Profile,
+        description: "Show the turn summary block after a turn",
     },
     SettingDef {
         key: "recording",
@@ -611,10 +611,7 @@ impl SettingState {
 /// The four legacy fields that the built-in default profile resolves from
 /// `ai.toml` root keys rather than from `profiles/default.toml`.
 fn is_default_profile_legacy_key(key: &str) -> bool {
-    matches!(
-        key,
-        "provider" | "model" | "system_prompt_extra" | "context_policy"
-    )
+    matches!(key, "provider" | "model" | "system_prompt_extra")
 }
 
 /// Read one default-profile legacy field from the pinned `ai.toml` root keys.
@@ -649,9 +646,6 @@ fn default_root_setting_state(
         "system_prompt_extra" => {
             SettingValue::Text(snapshot.providers.system_prompt_extra.clone())
         }
-        "context_policy" => {
-            SettingValue::Pick(snapshot.providers.context_policy.as_str().to_string())
-        }
         _ => return None,
     };
     let display = format_value(def, &value);
@@ -670,8 +664,6 @@ fn render_default_root_value(
 ) -> Result<String, ProfileError> {
     let text = match (def.key, value) {
         ("provider" | "model" | "system_prompt_extra", SettingValue::Text(text)) => text,
-        ("context_policy", SettingValue::Pick(text))
-        | ("context_policy", SettingValue::Text(text)) => text,
         _ => {
             return Err(ProfileError::Io(format!(
                 "setting '{}' cannot be written to the ai.toml root",
@@ -739,7 +731,6 @@ impl SettingDef {
                 SettingValue::Unset
             }
             "system_prompt_extra" => SettingValue::Text(String::new()),
-            "context_policy" => SettingValue::Pick("view".to_string()),
             "textual_tool_calls" => SettingValue::Pick("off".to_string()),
             "max_parallel_shell_calls" => {
                 SettingValue::Int(DEFAULT_MAX_PARALLEL_SHELL_CALLS as u64)
@@ -747,6 +738,9 @@ impl SettingDef {
             "reasoning_lines" => SettingValue::Int(DEFAULT_REASONING_LINES),
             "reasoning_keep" => SettingValue::Pick(
                 if DEFAULT_REASONING_KEEP { "on" } else { "off" }.to_string(),
+            ),
+            "turn_summary" => SettingValue::Pick(
+                if DEFAULT_TURN_SUMMARY { "on" } else { "off" }.to_string(),
             ),
             "shell_timeout_seconds" => SettingValue::Int(DEFAULT_SHELL_TIMEOUT_SECONDS),
             "recording" => SettingValue::Pick(
@@ -1027,7 +1021,6 @@ impl SettingDef {
             "provider" => "\"OpenRouter\"".to_string(),
             "model" => "\"\"".to_string(),
             "system_prompt_extra" => "\"\"".to_string(),
-            "context_policy" => "\"view\"".to_string(),
             "textual_tool_calls" => "\"off\"".to_string(),
             "context_management" => "\"checkpoint\"".to_string(),
             "intelligent_tool_result_trim" => "\"on\"".to_string(),
@@ -1039,6 +1032,7 @@ impl SettingDef {
             "max_parallel_shell_calls" => DEFAULT_MAX_PARALLEL_SHELL_CALLS.to_string(),
             "reasoning_lines" => DEFAULT_REASONING_LINES.to_string(),
             "reasoning_keep" => format!("\"{}\"", if DEFAULT_REASONING_KEEP { "on" } else { "off" }),
+            "turn_summary" => format!("\"{}\"", if DEFAULT_TURN_SUMMARY { "on" } else { "off" }),
             "shell_timeout_seconds" => DEFAULT_SHELL_TIMEOUT_SECONDS.to_string(),
             "recording" => format!("\"{}\"", if DEFAULT_RECORDING { "on" } else { "off" }),
             "temperature" => "0.7".to_string(),
@@ -1471,21 +1465,6 @@ impl SettingsStore {
                     )
                 }
             },
-            "context_policy" => match profile.context_policy {
-                Some(policy) => (
-                    SettingValue::Pick(policy.as_str().to_string()),
-                    Source::Profile,
-                    policy.as_str().to_string(),
-                ),
-                None => {
-                    let value = SettingValue::Pick("view".to_string());
-                    (
-                        value.clone(),
-                        Source::Default,
-                        format_value(def, &value),
-                    )
-                }
-            },
             "textual_tool_calls" => match profile.textual_tool_calls {
                 Some(execute) => {
                     let text = if execute { "execute" } else { "off" };
@@ -1509,6 +1488,7 @@ impl SettingsStore {
             }
             "shell_timeout_seconds" => numeric_option_state(def, profile.shell_timeout_seconds),
             "reasoning_keep" => on_off_option_state(def, profile.reasoning_keep),
+            "turn_summary" => on_off_option_state(def, profile.turn_summary),
             "recording" => on_off_option_state(def, profile.recording),
             "markdown" => on_off_option_state(def, profile.markdown),
             "quiet" => on_off_option_state(def, profile.quiet),
@@ -1678,7 +1658,6 @@ impl SettingsStore {
             profile_data.provider = None;
             profile_data.model = None;
             profile_data.system_prompt_extra = None;
-            profile_data.context_policy = None;
         }
         let snapshot = self.ai_snapshot()?;
         let (effective_provider, effective_model) =
@@ -2285,20 +2264,6 @@ fn profile_changes_for_set(
         "provider" => changes.provider = Some(Some(text()?)),
         "model" => changes.model = Some(Some(text()?)),
         "system_prompt_extra" => changes.system_prompt_extra = Some(Some(text()?)),
-        "context_policy" => {
-            let raw = text()?;
-            let policy = match raw.as_str() {
-                "view" => ContextPolicy::View,
-                "folded" => ContextPolicy::Folded,
-                "full" => ContextPolicy::Full,
-                other => {
-                    return Err(format!(
-                        "'context_policy' value '{other}' is not recognized — use \"view\", \"folded\", or \"full\""
-                    ))
-                }
-            };
-            changes.context_policy = Some(Some(policy));
-        }
         "capabilities.shell" => changes.shell = Some(Some(boolean()?)),
         "textual_tool_calls" => {
             let raw = text()?;
@@ -2320,6 +2285,9 @@ fn profile_changes_for_set(
         "shell_timeout_seconds" => changes.shell_timeout_seconds = Some(Some(number()?)),
         "reasoning_keep" => {
             changes.reasoning_keep = Some(Some(parse_on_off(&text()?, "reasoning_keep")?))
+        }
+        "turn_summary" => {
+            changes.turn_summary = Some(Some(parse_on_off(&text()?, "turn_summary")?))
         }
         "recording" => changes.recording = Some(Some(parse_on_off(&text()?, "recording")?)),
         "markdown" => changes.markdown = Some(Some(parse_on_off(&text()?, "markdown")?)),
@@ -2398,7 +2366,6 @@ fn profile_changes_for_reset(def: &SettingDef) -> ProfileChanges {
         "provider" => changes.provider = Some(None),
         "model" => changes.model = Some(None),
         "system_prompt_extra" => changes.system_prompt_extra = Some(None),
-        "context_policy" => changes.context_policy = Some(None),
         "capabilities.shell" => changes.shell = Some(None),
         "textual_tool_calls" => changes.textual_tool_calls = Some(None),
         "max_parallel_shell_calls" => changes.max_parallel_shell_calls = Some(None),
@@ -2406,6 +2373,7 @@ fn profile_changes_for_reset(def: &SettingDef) -> ProfileChanges {
         "shell_timeout_seconds" => changes.shell_timeout_seconds = Some(None),
         "shell_env_allow" => changes.shell_env_allow = Some(None),
         "reasoning_keep" => changes.reasoning_keep = Some(None),
+        "turn_summary" => changes.turn_summary = Some(None),
         "recording" => changes.recording = Some(None),
         "markdown" => changes.markdown = Some(None),
         "quiet" => changes.quiet = Some(None),
@@ -2479,7 +2447,6 @@ mod tests {
             "provider",
             "model",
             "system_prompt_extra",
-            "context_policy",
             "max_inline_output_bytes",
             "max_inline_output_lines",
             "max_parallel_shell_calls",
@@ -2490,6 +2457,7 @@ mod tests {
             "collapse_protect_recent_segments",
             "reasoning_lines",
             "reasoning_keep",
+            "turn_summary",
             "shell_timeout_seconds",
             "recording",
             "temperature",
@@ -2548,6 +2516,7 @@ mod tests {
         cfg.collapse_protect_recent_segments = 0;
         cfg.reasoning_lines = 1;
         cfg.reasoning_keep = true;
+        cfg.turn_summary = false;
         cfg.textual_tool_calls_execute = true;
         cfg.context_management = ContextManagement::Off;
         cfg.intelligent_tool_result_trim = IntelligentToolResultTrim::Off;
@@ -2595,6 +2564,10 @@ mod tests {
         assert_eq!(
             setting_def("reasoning_keep").unwrap().default_value(),
             SettingValue::Pick(if cfg.reasoning_keep { "on" } else { "off" }.to_string())
+        );
+        assert_eq!(
+            setting_def("turn_summary").unwrap().default_value(),
+            SettingValue::Pick(if cfg.turn_summary { "on" } else { "off" }.to_string())
         );
         assert_eq!(
             setting_def("textual_tool_calls").unwrap().default_value(),
@@ -2682,7 +2655,6 @@ mod tests {
         let cases: Vec<(&str, SettingValue)> = vec![
             ("max_parallel_shell_calls", SettingValue::Int(3)),
             ("reasoning_lines", SettingValue::Int(11)),
-            ("context_policy", SettingValue::Pick("folded".to_string())),
             ("textual_tool_calls", SettingValue::Pick("execute".to_string())),
             ("context_management", SettingValue::Pick("off".to_string())),
             ("intelligent_tool_result_trim", SettingValue::Pick("off".to_string())),
@@ -2708,6 +2680,7 @@ mod tests {
             ),
             ("shell_timeout_seconds", SettingValue::Int(45)),
             ("reasoning_keep", SettingValue::Pick("on".to_string())),
+            ("turn_summary", SettingValue::Pick("off".to_string())),
             ("recording", SettingValue::Pick("off".to_string())),
             ("temperature", SettingValue::Text("0.7".to_string())),
             ("markdown", SettingValue::Pick("off".to_string())),
@@ -2873,14 +2846,6 @@ mod tests {
             .unwrap();
         assert_eq!(provider.value, SettingValue::Text("Beta".to_string()));
         assert_eq!(provider.source, Source::Global);
-        let policy = store
-            .set(
-                "default",
-                "context_policy",
-                SettingValue::Pick("folded".to_string()),
-            )
-            .unwrap();
-        assert_eq!(policy.source, Source::Global);
         let model = store
             .set("default", "model", SettingValue::Text("b-1".to_string()))
             .unwrap();
@@ -2892,7 +2857,6 @@ mod tests {
         let table = table.as_table().unwrap();
         assert_eq!(table.get("system_prompt_extra").and_then(|v| v.as_str()), Some("be terse"));
         assert_eq!(table.get("provider").and_then(|v| v.as_str()), Some("Beta"));
-        assert_eq!(table.get("context_policy").and_then(|v| v.as_str()), Some("folded"));
         assert_eq!(table.get("model").and_then(|v| v.as_str()), Some("b-1"));
 
         // Default resolution reads the root keys.
@@ -2903,19 +2867,18 @@ mod tests {
             profile::resolve_profile_config(&providers, &crate::aistate::AiSlice::default(), &profile)
                 .unwrap();
         assert_eq!(cfg.system_prompt_extra, "be terse");
-        assert_eq!(cfg.context_policy, ContextPolicy::Folded);
         assert_eq!(cfg.provider_name, "Beta");
         assert_eq!(cfg.model, "b-1");
 
         // Unset removes root keys and still leaves default.toml alone.
-        for key in ["provider", "model", "context_policy", "system_prompt_extra"] {
+        for key in ["provider", "model", "system_prompt_extra"] {
             let state = store.reset("default", key).unwrap();
             assert_eq!(state.source, Source::Default, "{key}");
         }
         let text = std::fs::read_to_string(&store.ai_path).unwrap();
         let table: toml::Value = toml::from_str(&text).unwrap();
         let table = table.as_table().unwrap();
-        for key in ["provider", "model", "context_policy", "system_prompt_extra"] {
+        for key in ["provider", "model", "system_prompt_extra"] {
             assert!(!table.contains_key(key), "{key} remained: {text}");
         }
         assert!(text.contains("# keep"), "{text}");
@@ -3229,15 +3192,15 @@ mod tests {
         assert_eq!(options[0].value, SettingValue::Bool(true));
         assert_eq!(options[1].value, SettingValue::Bool(false));
         assert_eq!(options[2].value, SettingValue::Unset);
-        let policy = find_state(&states, "context_policy");
-        let labels: Vec<String> = policy
+        let summary = find_state(&states, "turn_summary");
+        let labels: Vec<String> = summary
             .def
-            .options(policy)
+            .options(summary)
             .unwrap()
             .into_iter()
             .map(|o| o.label)
             .collect();
-        assert_eq!(labels, vec!["view", "folded", "full"]);
+        assert_eq!(labels, vec!["on", "off"]);
         let retention = find_state(&states, "segment_retention");
         let placeholder = retention.def.options(retention).unwrap();
         assert!(placeholder

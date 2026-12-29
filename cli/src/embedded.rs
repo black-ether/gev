@@ -90,6 +90,7 @@ pub(crate) fn run_one_shot(
             ask.config.context_window,
             ask.config.reasoning_lines,
             ask.config.reasoning_keep,
+            ask.config.turn_summary,
             ask.config.context_management.is_enabled(),
             ask.config.collapse_trigger_percent,
         );
@@ -161,11 +162,13 @@ pub(crate) fn run_one_shot(
             live.finish();
         }
         driver.finish_recording(sink, None, diagnostics::FlushWindow(Instant::now()));
+        let recorded_session = driver.recorded_session_id();
         let code = deliver(turn.captured.answer.committed(), turn.failed, true, turn.interrupted, interrupt, output, ask.raw);
         if quiet {
             eprintln!("{}", quiet_display.receipt_line(code == 0, std::time::SystemTime::now()));
         }
         turn.sfx.finish(code == 0, turn.interrupted, true);
+        crate::recording::print_resume_hint(recorded_session.as_deref());
         code
     }
 }
@@ -347,11 +350,12 @@ impl EmbeddedOwner {
         prompt: &str,
         logging: Setting,
     ) -> Result<Self, String> {
-        let plain = live::PlainDisplay::new(
+        let mut plain = live::PlainDisplay::new(
             &config.provider_name,
             &config.model,
             config.context_window,
         );
+        plain.set_turn_summary(config.turn_summary);
         let sfx_on = config.sfx;
         let driver = match session {
             Some(session) => Driver::new_embedded_with_session(
@@ -637,6 +641,7 @@ pub(crate) struct ShellChat {
     context_window: Option<u64>,
     reasoning_lines: u64,
     reasoning_keep: bool,
+    turn_summary: bool,
     context_management: bool,
     collapse_trigger_percent: u64,
     next_turn: u64,
@@ -665,6 +670,7 @@ impl ShellChat {
         let context_window = config.context_window;
         let reasoning_lines = config.reasoning_lines;
         let reasoning_keep = config.reasoning_keep;
+        let turn_summary = config.turn_summary;
         let context_management = config.context_management.is_enabled();
         let collapse_trigger_percent = config.collapse_trigger_percent;
         let next_turn = next_display_turn(session.as_ref().map_or(0, Session::turn_seq));
@@ -692,6 +698,7 @@ impl ShellChat {
             context_window,
             reasoning_lines,
             reasoning_keep,
+            turn_summary,
             context_management,
             collapse_trigger_percent,
             next_turn,
@@ -733,6 +740,7 @@ impl ShellChat {
                 self.context_window,
                 self.reasoning_lines,
                 self.reasoning_keep,
+                self.turn_summary,
                 self.context_management,
                 self.collapse_trigger_percent,
             );
@@ -805,7 +813,9 @@ impl ShellChat {
     }
 
     pub(crate) fn finish(self, interrupt: &AtomicBool) -> i32 {
+        let recorded_session = self.owner.driver.recorded_session_id();
         let _ = self.owner.finish(interrupt, Instant::now());
+        crate::recording::print_resume_hint(recorded_session.as_deref());
         0
     }
 }

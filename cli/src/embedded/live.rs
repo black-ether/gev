@@ -4,6 +4,7 @@
 //! this module's terminal wrapper only adds the TTY/VT checks, the 100 ms
 //! ticker and the cursor-up redraw.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
@@ -29,7 +30,7 @@ const YELLOW: &str = "\x1b[33m";
 const THINKING_WORDS: [&str; 3] = ["thinking", "cooking", "let me cook"];
 const TICK: Duration = Duration::from_millis(100);
 const FALLBACK_WIDTH: usize = 80;
-const SUMMARY_RULE: &str = "─ turn summary ─────────────────────────────";
+const SUMMARY_HEADER: &str = "TURN SUMMARY";
 const SUMMARY_FILE_LIMIT: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,17 +46,27 @@ struct TurnFiles {
     deleted: u64,
     added: u64,
     removed: u64,
+    created_names: BTreeSet<String>,
+    modified_names: BTreeSet<String>,
+    deleted_names: BTreeSet<String>,
 }
 
 impl TurnFiles {
     fn accumulate(&mut self, files: &[FileChange]) {
         for file in files {
             match file.classification {
-                FileChangeClassification::Created => self.created = self.created.saturating_add(1),
-                FileChangeClassification::Modified => {
-                    self.modified = self.modified.saturating_add(1)
+                FileChangeClassification::Created => {
+                    self.created = self.created.saturating_add(1);
+                    self.created_names.insert(file.path.clone());
                 }
-                FileChangeClassification::Deleted => self.deleted = self.deleted.saturating_add(1),
+                FileChangeClassification::Modified => {
+                    self.modified = self.modified.saturating_add(1);
+                    self.modified_names.insert(file.path.clone());
+                }
+                FileChangeClassification::Deleted => {
+                    self.deleted = self.deleted.saturating_add(1);
+                    self.deleted_names.insert(file.path.clone());
+                }
             }
             self.added = self.added.saturating_add(file.added_lines);
             self.removed = self.removed.saturating_add(file.removed_lines);
@@ -86,6 +97,23 @@ impl TurnFiles {
             self.added,
             self.removed
         ))
+    }
+
+    fn summary_file_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(line) = self.line() {
+            lines.push(line);
+        }
+        for (kind, names) in [
+            ("created", &self.created_names),
+            ("modified", &self.modified_names),
+            ("deleted", &self.deleted_names),
+        ] {
+            for path in names {
+                lines.push(format!("  {kind} {path}"));
+            }
+        }
+        lines
     }
 }
 
@@ -234,6 +262,7 @@ struct TurnDisplay {
     context_window: Option<u64>,
     context_management: bool,
     collapse_trigger_percent: u64,
+    turn_summary: bool,
     log_path: Option<PathBuf>,
     files: TurnFiles,
 }
@@ -246,6 +275,7 @@ impl TurnDisplay {
             context_window,
             context_management: true,
             collapse_trigger_percent: gev_ai::client::DEFAULT_COLLAPSE_TRIGGER_PERCENT,
+            turn_summary: true,
             log_path: None,
             files: TurnFiles::default(),
         }
@@ -254,6 +284,10 @@ impl TurnDisplay {
     fn set_context_policy(&mut self, context_management: bool, collapse_trigger_percent: u64) {
         self.context_management = context_management;
         self.collapse_trigger_percent = collapse_trigger_percent;
+    }
+
+    fn set_turn_summary(&mut self, turn_summary: bool) {
+        self.turn_summary = turn_summary;
     }
 
     fn reset(&mut self, provider: &str, model: &str, context_window: Option<u64>) {
@@ -287,128 +321,131 @@ impl TurnDisplay {
 
     fn summary_lines(&self, summary: &TurnSummary, style: Style) -> Vec<String> {
         let mut lines = Vec::new();
-        lines.push(paint(style, SUMMARY_RULE.to_string()));
+        if self.turn_summary {
+            lines.push(String::new());
+            lines.push(paint(style, SUMMARY_HEADER.to_string()));
 
-        let mut header = vec![
-            format!("{} | {}", self.provider, self.model),
-            format!("{:.1}s", summary.duration_ms as f64 / 1000.0),
-            plural(summary.requests, "round", "rounds"),
-            plural(summary.tool_calls, "tool call", "tool calls"),
-        ];
-        if summary.tool_failures > 0 {
-            header.push(format!("{} failed", summary.tool_failures));
-        }
-        lines.push(paint(style, header.join(" · ")));
-
-        let usage: &UsageSums = &summary.usage;
-        let mut usage_line = LineBuilder::new(style, GRAY);
-        let mut usage_any = false;
-        let mut sep = |line: &mut LineBuilder| {
-            if usage_any {
-                line.push(" · ");
+            let mut header = vec![
+                format!("{} | {}", self.provider, self.model),
+                format!("{:.1}s", summary.duration_ms as f64 / 1000.0),
+                plural(summary.requests, "round", "rounds"),
+                plural(summary.tool_calls, "tool call", "tool calls"),
+            ];
+            if summary.tool_failures > 0 {
+                header.push(format!("{} failed", summary.tool_failures));
             }
-            usage_any = true;
-        };
-        if let Some(input) = usage.input {
-            sep(&mut usage_line);
-            usage_line.push("input ");
-            usage_line.colored(WHITE, &compact_tokens(input));
-        }
-        let cache_present = usage.cache_read.is_some() || usage.cache_write.is_some();
-        if cache_present {
+            lines.push(paint(style, header.join(" · ")));
+
+            let usage: &UsageSums = &summary.usage;
+            let mut usage_line = LineBuilder::new(style, GRAY);
+            let mut usage_any = false;
+            let mut sep = |line: &mut LineBuilder| {
+                if usage_any {
+                    line.push(" · ");
+                }
+                usage_any = true;
+            };
             if let Some(input) = usage.input {
-                let read = usage.cache_read.unwrap_or(0);
-                let write = usage.cache_write.unwrap_or(0);
-                let fresh = input.saturating_sub(read.saturating_add(write));
                 sep(&mut usage_line);
-                usage_line.push("fresh ");
-                usage_line.colored(WHITE, &compact_tokens(fresh));
+                usage_line.push("input ");
+                usage_line.colored(WHITE, &compact_tokens(input));
             }
-        }
-        if let Some(read) = usage.cache_read {
-            sep(&mut usage_line);
-            usage_line.push("cache read ");
-            usage_line.colored(WHITE, &compact_tokens(read));
-            if let Some(input) = usage.input {
-                usage_line.push(&format!(" ({}% hit)", hit_percent(read, input)));
+            let cache_present = usage.cache_read.is_some() || usage.cache_write.is_some();
+            if cache_present {
+                if let Some(input) = usage.input {
+                    let read = usage.cache_read.unwrap_or(0);
+                    let write = usage.cache_write.unwrap_or(0);
+                    let fresh = input.saturating_sub(read.saturating_add(write));
+                    sep(&mut usage_line);
+                    usage_line.push("fresh ");
+                    usage_line.colored(WHITE, &compact_tokens(fresh));
+                }
             }
-        }
-        if let Some(output) = usage.output {
-            sep(&mut usage_line);
-            usage_line.push("output ");
-            usage_line.colored(WHITE, &compact_tokens(output));
-            if let Some(reasoning) = usage.reasoning {
-                usage_line.push(" (reasoning ");
+            if let Some(read) = usage.cache_read {
+                sep(&mut usage_line);
+                usage_line.push("cache read ");
+                usage_line.colored(WHITE, &compact_tokens(read));
+                if let Some(input) = usage.input {
+                    usage_line.push(&format!(" ({}% hit)", hit_percent(read, input)));
+                }
+            }
+            if let Some(output) = usage.output {
+                sep(&mut usage_line);
+                usage_line.push("output ");
+                usage_line.colored(WHITE, &compact_tokens(output));
+                if let Some(reasoning) = usage.reasoning {
+                    usage_line.push(" (reasoning ");
+                    usage_line.colored(WHITE, &compact_tokens(reasoning));
+                    usage_line.push(")");
+                }
+            } else if let Some(reasoning) = usage.reasoning {
+                sep(&mut usage_line);
+                usage_line.push("reasoning ");
                 usage_line.colored(WHITE, &compact_tokens(reasoning));
-                usage_line.push(")");
             }
-        } else if let Some(reasoning) = usage.reasoning {
-            sep(&mut usage_line);
-            usage_line.push("reasoning ");
-            usage_line.colored(WHITE, &compact_tokens(reasoning));
-        }
-        if let Some(cost) = usage.cost {
-            sep(&mut usage_line);
-            usage_line.push(&format_cost(cost));
-        }
-        if usage_any {
-            lines.push(usage_line.finish());
-        }
+            if let Some(cost) = usage.cost {
+                sep(&mut usage_line);
+                usage_line.push(&format_cost(cost));
+            }
+            if usage_any {
+                lines.push(usage_line.finish());
+            }
 
-        let mut context_line = LineBuilder::new(style, GRAY);
-        let mut context_any = false;
-        let mut context_sep = |line: &mut LineBuilder| {
+            let mut context_line = LineBuilder::new(style, GRAY);
+            let mut context_any = false;
+            let mut context_sep = |line: &mut LineBuilder| {
+                if context_any {
+                    line.push(" · ");
+                }
+                context_any = true;
+            };
+            if let Some(window) = self.context_window.filter(|&window| window > 0) {
+                let percentage = (summary.peak_prompt_tokens as f64 / window as f64) * 100.0;
+                context_sep(&mut context_line);
+                context_line.push("context peak ");
+                context_line.colored(WHITE, &compact_window(summary.peak_prompt_tokens));
+                context_line.push(" / ");
+                context_line.colored(WHITE, &compact_window(window));
+                context_line.push(" (");
+                let color = context_percentage_color(
+                    percentage,
+                    self.context_management,
+                    self.collapse_trigger_percent,
+                );
+                let text = format!("{percentage:.1}%");
+                if let Some(color) = color {
+                    context_line.colored(color, &text);
+                } else {
+                    context_line.push(&text);
+                }
+                context_line.push(")");
+            }
+            if let Some(note) = &summary.context_note {
+                context_sep(&mut context_line);
+                context_line.push(note);
+            }
+            if summary.trim_count > 0 || summary.trim_segments > 0 {
+                let mut trimmed_parts = Vec::new();
+                if summary.trim_count > 0 {
+                    trimmed_parts.push(plural(summary.trim_count, "output", "outputs"));
+                }
+                if summary.trim_segments > 0 {
+                    trimmed_parts.push(plural(summary.trim_segments, "segment", "segments"));
+                }
+                context_sep(&mut context_line);
+                context_line.push(&format!(
+                    "trimmed {} · {} dropped",
+                    trimmed_parts.join(" · "),
+                    compact_bytes(summary.trim_bytes)
+                ));
+            }
             if context_any {
-                line.push(" · ");
+                lines.push(context_line.finish());
             }
-            context_any = true;
-        };
-        if let Some(window) = self.context_window.filter(|&window| window > 0) {
-            let percentage = (summary.peak_prompt_tokens as f64 / window as f64) * 100.0;
-            context_sep(&mut context_line);
-            context_line.push("context peak ");
-            context_line.colored(WHITE, &compact_window(summary.peak_prompt_tokens));
-            context_line.push(" / ");
-            context_line.colored(WHITE, &compact_window(window));
-            context_line.push(" (");
-            let color = context_percentage_color(
-                percentage,
-                self.context_management,
-                self.collapse_trigger_percent,
-            );
-            let text = format!("{percentage:.1}%");
-            if let Some(color) = color {
-                context_line.colored(color, &text);
-            } else {
-                context_line.push(&text);
-            }
-            context_line.push(")");
-        }
-        if let Some(note) = &summary.context_note {
-            context_sep(&mut context_line);
-            context_line.push(note);
-        }
-        if summary.trim_count > 0 || summary.trim_segments > 0 {
-            let mut trimmed_parts = Vec::new();
-            if summary.trim_count > 0 {
-                trimmed_parts.push(plural(summary.trim_count, "output", "outputs"));
-            }
-            if summary.trim_segments > 0 {
-                trimmed_parts.push(plural(summary.trim_segments, "segment", "segments"));
-            }
-            context_sep(&mut context_line);
-            context_line.push(&format!(
-                "trimmed {} · {} dropped",
-                trimmed_parts.join(" · "),
-                compact_bytes(summary.trim_bytes)
-            ));
-        }
-        if context_any {
-            lines.push(context_line.finish());
-        }
 
-        if let Some(files) = self.files.line() {
-            lines.push(paint(style, files));
+            for line in self.files.summary_file_lines() {
+                lines.push(paint(style, line));
+            }
         }
         if let Some(path) = &self.log_path {
             lines.push(paint(style, format!("log {}", path.display())));
@@ -455,6 +492,10 @@ impl PlainDisplay {
 
     pub(crate) fn set_log_path_from_session(&mut self, session: &Session) {
         self.display.set_log_path_from_session(session);
+    }
+
+    pub(crate) fn set_turn_summary(&mut self, turn_summary: bool) {
+        self.display.set_turn_summary(turn_summary);
     }
 
     pub(crate) fn observe_outcome(&mut self, outcome: &Outcome) -> Vec<String> {
@@ -586,6 +627,8 @@ pub(crate) struct LiveRenderer {
     reasoning_lines: u64,
     /// Commit completed reasoning to scrollback (profile `reasoning_keep`).
     reasoning_keep: bool,
+    /// Show the turn summary block (profile `turn_summary`).
+    turn_summary: bool,
     /// Reasoning text streamed so far this round.
     reasoning: String,
     /// Output tokens summed across this turn's rounds; the stats
@@ -610,6 +653,7 @@ impl LiveRenderer {
             previous_usage: None,
             reasoning_lines: 0,
             reasoning_keep: false,
+            turn_summary: true,
             reasoning: String::new(),
             accumulated_completion: None,
             context_window: None,
@@ -631,6 +675,11 @@ impl LiveRenderer {
 
     pub(crate) fn set_reasoning_keep(&mut self, keep: bool) {
         self.reasoning_keep = keep;
+    }
+
+    pub(crate) fn set_turn_summary(&mut self, turn_summary: bool) {
+        self.turn_summary = turn_summary;
+        self.display.set_turn_summary(turn_summary);
     }
 
     pub(crate) fn set_context_policy(
@@ -1488,6 +1537,7 @@ impl Live {
         context_window: Option<u64>,
         reasoning_lines: u64,
         reasoning_keep: bool,
+        turn_summary: bool,
         context_management: bool,
         collapse_trigger_percent: u64,
     ) {
@@ -1495,6 +1545,7 @@ impl Live {
         let mut shared = self.lock();
         shared.renderer.set_reasoning_lines(reasoning_lines);
         shared.renderer.set_reasoning_keep(reasoning_keep);
+        shared.renderer.set_turn_summary(turn_summary);
         shared
             .renderer
             .set_context_policy(context_management, collapse_trigger_percent);
@@ -2243,6 +2294,7 @@ mod tests {
             context_window: Some(1_000_000),
             context_management: true,
             collapse_trigger_percent: 50,
+            turn_summary: true,
             log_path: Some(PathBuf::from(
                 r"C:\Users\ncode\.gev\sessions\2026-12-26_1531_gev-cli_a1b2c3\events.jsonl",
             )),
@@ -2251,14 +2303,26 @@ mod tests {
         assert_eq!(
             display.summary_lines(&summary, Style::Plain),
             vec![
-                "─ turn summary ─────────────────────────────",
+                "",
+                "TURN SUMMARY",
                 "DeepSeek | DeepSeek-V4.1-Flash-1214 · 52.3s · 4 rounds · 3 tool calls · 1 failed",
                 "input 159k · fresh 31k · cache read 128k (81% hit) · output 2.9k (reasoning 1.1k) · $0.0123",
                 "context peak 96k / 1.0M (9.6%) · trimmed 2 outputs · 412 KB dropped",
                 "files 1 modified · +12 −3",
+                "  modified src/lib.rs",
                 r"log C:\Users\ncode\.gev\sessions\2026-12-26_1531_gev-cli_a1b2c3\events.jsonl",
             ]
         );
+    }
+
+    #[test]
+    fn turn_summary_off_omits_the_block_but_keeps_the_log_line() {
+        let mut display = PlainDisplay::new("Provider", "model", Some(128_000));
+        display.display.set_log_path(Some(PathBuf::from("session/events.jsonl")));
+        display.set_turn_summary(false);
+        let lines = display.observe_outcome(&Outcome::TurnSummary(stats_summary()));
+        assert_eq!(lines, vec!["log session/events.jsonl"]);
+        assert!(lines.iter().all(|line| !line.contains("TURN SUMMARY")));
     }
 
     #[test]
@@ -2283,7 +2347,8 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                "─ turn summary ─────────────────────────────",
+                "",
+                "TURN SUMMARY",
                 "Provider | model · 1.2s · 1 round · 0 tool calls",
                 "input 8k · output 400",
             ]
@@ -2321,6 +2386,7 @@ mod tests {
             .any(|line| line == "trimmed 1 output · 2 KB dropped"));
         assert!(lines.iter().all(|line| !line.contains("context peak")));
         assert!(lines.iter().any(|line| line == "files 1 created · +4 −0"));
+        assert!(lines.iter().any(|line| line == "  created new.txt"));
     }
 
     #[test]
@@ -2347,7 +2413,7 @@ mod tests {
         let lines = TurnDisplay::new("Provider", "model", None)
             .summary_lines(&summary, Style::Plain);
         assert_eq!(
-            lines[2],
+            lines[3],
             "input 100k · fresh 25k · cache read 60k (60% hit) · output 2k · $2.50"
         );
     }
@@ -2432,13 +2498,15 @@ mod tests {
         let rule = frame
             .committed
             .iter()
-            .position(|line| line.contains("turn summary"))
+            .position(|line| line.contains("TURN SUMMARY"))
             .expect("summary block");
         assert!(rule > command + 1);
+        assert_eq!(frame.committed[rule - 1], "");
         assert!(frame.committed[rule + 2].contains("fresh") && frame.committed[rule + 2].contains("31k"));
         assert!(frame.committed[rule + 3].contains("context peak"));
         assert!(frame.committed[rule + 4].contains("files 1 created · +5 −0"));
-        assert!(frame.committed[rule + 5].contains("log session/events.jsonl"));
+        assert!(frame.committed[rule + 5].contains("  created src/new.rs"));
+        assert!(frame.committed[rule + 6].contains("log session/events.jsonl"));
     }
     #[test]
     fn checkpoint_lines_render_gray_after_round_settled_lines_and_plain_identically() {

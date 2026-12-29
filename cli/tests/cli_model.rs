@@ -574,7 +574,6 @@ fn config_context_window_sources_inactive_note_and_default_prompt_warning() {
     for (key, value, expected) in [
         ("provider", "Beta", "provider = \"Beta\""),
         ("model", "b-1", "model = \"b-1\""),
-        ("context_policy", "folded", "context_policy = \"folded\""),
         ("system_prompt_extra", "bye", "system_prompt_extra = \"bye\""),
     ] {
         let output = home.run(&["config", "set", "default", key, value]);
@@ -601,7 +600,7 @@ fn config_context_window_sources_inactive_note_and_default_prompt_warning() {
     let output = home.run(&["config", "list", "default", "--json"]);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
-    for key in ["provider", "model", "context_policy", "system_prompt_extra"] {
+    for key in ["provider", "model", "system_prompt_extra"] {
         let row = rows
             .iter()
             .find(|row| row.get("key").and_then(|v| v.as_str()) == Some(key))
@@ -609,14 +608,14 @@ fn config_context_window_sources_inactive_note_and_default_prompt_warning() {
         assert_eq!(row["source"], "global", "{key}: {row}");
     }
     // Unset removes the root key and leaves the old default.toml alone.
-    for key in ["provider", "model", "context_policy", "system_prompt_extra"] {
+    for key in ["provider", "model", "system_prompt_extra"] {
         let output = home.run(&["config", "unset", "default", key]);
         assert_eq!(output.status.code(), Some(0), "{key}: {}", stderr(&output));
     }
     let ai_text = std::fs::read_to_string(home.ai()).unwrap();
     let table: toml::Value = toml::from_str(&ai_text).unwrap();
     let table = table.as_table().unwrap();
-    for key in ["provider", "model", "context_policy", "system_prompt_extra"] {
+    for key in ["provider", "model", "system_prompt_extra"] {
         assert!(!table.contains_key(key), "{key} removed from root: {ai_text}");
     }
     assert_eq!(

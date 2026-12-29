@@ -538,7 +538,6 @@ mod tests {
         for (key, value, expected) in [
             ("provider", "Beta", "provider = \"Beta\""),
             ("model", "b-1", "model = \"b-1\""),
-            ("context_policy", "folded", "context_policy = \"folded\""),
             ("system_prompt_extra", "be terse", "system_prompt_extra = \"be terse\""),
         ] {
             let (code, prompt) = home.run(&["set", "default", key, value]);
@@ -564,7 +563,7 @@ mod tests {
         // JSON goes to stdout in production; verify the same routing through
         // the shared store's source tags.
         let store = SettingsStore::new(home.paths().2, ai_path.clone());
-        for key in ["provider", "model", "context_policy", "system_prompt_extra"] {
+        for key in ["provider", "model", "system_prompt_extra"] {
             let state = store
                 .state("default")
                 .unwrap()
@@ -574,14 +573,14 @@ mod tests {
             assert_eq!(state.source, Source::Global, "{key}");
         }
 
-        for key in ["provider", "model", "context_policy", "system_prompt_extra"] {
+        for key in ["provider", "model", "system_prompt_extra"] {
             let (code, prompt) = home.run(&["unset", "default", key]);
             assert_eq!(code, 0, "{key}: {:?}", prompt.notes);
         }
         let text = std::fs::read_to_string(&ai_path).unwrap();
         let table: toml::Value = toml::from_str(&text).unwrap();
         let table = table.as_table().unwrap();
-        for key in ["provider", "model", "context_policy", "system_prompt_extra"] {
+        for key in ["provider", "model", "system_prompt_extra"] {
             assert!(!table.contains_key(key), "{key} remained: {text}");
         }
         assert!(!default_file.exists());
@@ -593,6 +592,40 @@ mod tests {
         assert!(work.contains("system_prompt_extra = \"named\""), "{work}");
         let text = std::fs::read_to_string(&ai_path).unwrap();
         assert!(!text.contains("system_prompt_extra ="), "{text}");
+    }
+
+    #[test]
+    fn new_display_settings_are_wired_through_list_and_set() {
+        let home = Home::new("new-display");
+        for (key, value) in [("reasoning_keep", "on"), ("turn_summary", "off")] {
+            let (code, prompt) = home.run(&["set", "work", key, value]);
+            assert_eq!(code, 0, "{key}: {:?}", prompt.notes);
+            assert!(prompt.notes.is_empty(), "{key}: {:?}", prompt.notes);
+            let text = std::fs::read_to_string(home.paths().2.join("work.toml")).unwrap();
+            assert!(
+                text.contains(&format!("{key} = \"{value}\"")),
+                "{key}: {text}"
+            );
+        }
+        let store = SettingsStore::new(home.paths().2, home.paths().0);
+        let states = store.state("work").unwrap();
+        assert!(
+            !states.iter().any(|state| state.def.key == "context_policy"),
+            "removed Editor context row is not listed"
+        );
+        for (key, value) in [("reasoning_keep", "on"), ("turn_summary", "off")] {
+            let state = states
+                .iter()
+                .find(|state| state.def.key == key)
+                .unwrap_or_else(|| panic!("missing listed setting {key}"));
+            assert_eq!(state.source, Source::Profile, "{key}");
+            assert_eq!(state.value, settings::SettingValue::Pick(value.to_string()), "{key}");
+            assert_eq!(state.display, value, "{key}");
+        }
+        let (code, prompt) = home.run(&["set", "work", "context_policy", "folded"]);
+        assert_eq!(code, 2, "removed registry key is not settable");
+        assert!(prompt.notes.iter().any(|note| note.contains("unknown setting 'context_policy'")));
+        std::fs::remove_dir_all(&home.root).ok();
     }
 
     #[test]

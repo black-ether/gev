@@ -150,11 +150,13 @@ pub(crate) fn run_plain_loop(
             setting,
         ),
     };
-    let display = std::rc::Rc::new(std::cell::RefCell::new(PlainDisplay::new(
+    let mut plain_display = PlainDisplay::new(
         &cfg.provider_name,
         &cfg.model,
         cfg.context_window,
-    )));
+    );
+    plain_display.set_turn_summary(cfg.turn_summary);
+    let display = std::rc::Rc::new(std::cell::RefCell::new(plain_display));
     let quiet_display = std::rc::Rc::new(std::cell::RefCell::new(
         crate::embedded::live::QuietDisplay::default(),
     ));
@@ -247,9 +249,11 @@ pub(crate) fn run_plain_loop(
     }
     let window = FlushWindow(Instant::now());
     driver.finish_recording(sink, None, window);
+    let recorded_session = driver.recorded_session_id();
     if let Some(panic) = failure {
         resume_unwind(panic);
     }
+    crate::recording::print_resume_hint(recorded_session.as_deref());
     0
 }
 

@@ -34,6 +34,7 @@ pub(super) struct Completion {
     pub acknowledged: bool,
     pub recording: Option<gev_ai::ailog::RecordingStatus>,
     pub quiet_line: Option<String>,
+    pub session_id: Option<String>,
     pub sfx: crate::sfx::Sfx,
     #[cfg(test)]
     pub recording_wait: Duration,
@@ -52,6 +53,7 @@ impl Completion {
             eprintln!("{line}");
         }
         self.sfx.finish(code == 0, self.interrupted, true);
+        crate::recording::print_resume_hint(self.session_id.as_deref());
         code
     }
 }
@@ -155,6 +157,7 @@ impl EmbeddedOwner {
         if let Some(log) = self.driver.recording_logger() {
             health.record_shutdown(log, original);
         }
+        let session_id = self.driver.recorded_session_id();
         let final_io = self
             .driver
             .finish_recording(self.diagnostics.take(), summary, window);
@@ -173,6 +176,7 @@ impl EmbeddedOwner {
                 self.quiet_display
                     .receipt_line(original == 0, std::time::SystemTime::now())
             }),
+            session_id,
             sfx: std::mem::replace(&mut self.turn.sfx, crate::sfx::Sfx::new(false)),
             #[cfg(test)]
             recording_wait: final_io.recording_wait,
@@ -231,6 +235,7 @@ mod tests {
                 acknowledged: false,
                 recording: None,
                 quiet_line: None,
+                session_id: None,
                 recording_wait: Duration::ZERO,
                 sfx: crate::sfx::Sfx::new(false),
             };
@@ -283,6 +288,7 @@ mod tests {
             acknowledged: false,
             recording: None,
             quiet_line: None,
+            session_id: None,
             recording_wait: Duration::ZERO,
                 sfx: crate::sfx::Sfx::new(false),
         };

@@ -328,13 +328,13 @@ pub(super) fn run_turn(
     let sink = (setting != Setting::Off).then(Diagnostics::stderr).flatten();
     let mut driver = session_driver::Driver::new_embedded(cfg.clone(), store, system_prompt, kind, setting);
     let mut output = session_driver::Output::default();
-    let display = std::rc::Rc::new(std::cell::RefCell::new(
-        crate::embedded::live::PlainDisplay::new(
-            &cfg.provider_name,
-            &cfg.model,
-            cfg.context_window,
-        ),
-    ));
+    let mut plain_display = crate::embedded::live::PlainDisplay::new(
+        &cfg.provider_name,
+        &cfg.model,
+        cfg.context_window,
+    );
+    plain_display.set_turn_summary(cfg.turn_summary);
+    let display = std::rc::Rc::new(std::cell::RefCell::new(plain_display));
     let emit_display = display.clone();
     let capture_display = display;
     let quiet_display = std::rc::Rc::new(std::cell::RefCell::new(
@@ -378,6 +378,7 @@ pub(super) fn run_turn(
     let retired = catch_unwind(AssertUnwindSafe(|| driver.cancel()));
     let window = FlushWindow(Instant::now());
     driver.finish_recording(sink, None, window);
+    let recorded_session = driver.recorded_session_id();
     if let Err(panic) = driven.and(retired) {
         resume_unwind(panic);
     }
@@ -396,6 +397,7 @@ pub(super) fn run_turn(
     }
     if kind != gev_ai::context::HostPromptKind::CliCommand {
         sfx.borrow_mut().finish(result.is_ok(), false, true);
+        crate::recording::print_resume_hint(recorded_session.as_deref());
     }
     result
 }

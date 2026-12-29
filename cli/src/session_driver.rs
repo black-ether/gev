@@ -202,6 +202,12 @@ impl Driver {
         self.session.logger().map(|logger| logger.as_ref())
     }
 
+    /// The recorded session's real id when a logger is attached; `None`
+    /// when this invocation was unrecorded.
+    pub(crate) fn recorded_session_id(&self) -> Option<String> {
+        self.session.logger().map(|logger| logger.session_id().to_string())
+    }
+
     /// A driver over a session the host retained from an
     /// earlier turn (PG4): the session keeps its identity,
     /// history, turn sequence, and logger; the freshly

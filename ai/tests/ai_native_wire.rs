@@ -78,6 +78,7 @@ fn cfg(base_url: &str) -> AiConfig {
         segment_retention: ai::SegmentRetention::Keep,
         reasoning_lines: 0,
         reasoning_keep: false,
+        turn_summary: true,
         textual_tool_calls_execute: false,
         sfx: false,
         log_dir: None,

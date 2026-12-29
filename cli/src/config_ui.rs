@@ -3803,7 +3803,7 @@ mod tests {
         assert!(page.filter.is_empty());
 
         // Cancelling a picker writes nothing.
-        page.select_key(Some("context_policy"));
+        page.select_key(Some("reasoning_keep"));
         page.on_key(PageKey::Enter);
         let before_cancel = std::fs::read_to_string(page.store.profiles_dir.join("agent.toml")).unwrap();
         page.on_key(PageKey::Esc);
@@ -4265,7 +4265,7 @@ mod tests {
         for (key, picker, mode) in [
             ("provider", true, "Picker"),
             ("model", false, "InlineEdit"),
-            ("context_policy", true, "Picker"),
+            ("reasoning_keep", true, "Picker"),
             ("system_prompt_extra", false, "LongText"),
         ] {
             page.select_key(Some(key));

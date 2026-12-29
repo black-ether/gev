@@ -201,9 +201,15 @@ fn check_inner(case: &str, failed: bool, code: i32, answer: bool, recording: Opt
         .strip_prefix(b"\nrunning 1 test\n")
         .expect("libtest header");
     assert_eq!(bytes, if answer { &b"answer\n"[..] } else { &[] }, "{case}");
+    let mode_name = recording.map(|(_, mode)| mode).unwrap_or("");
+    let hint_expected = recording.is_some()
+        && !matches!(mode_name, "off" | "uncreatable" | "stall-readiness");
+    let mut hint_seen = false;
     let mut bounded_err = String::new();
     for line in err.split_inclusive('\n') {
-        if recording.is_none() || !line.starts_with("gev: recording: ") {
+        if hint_expected && line.starts_with("gev session resume ") {
+            hint_seen = true;
+        } else if recording.is_none() || !line.starts_with("gev: recording: ") {
             bounded_err.push_str(line);
         } else {
             assert!(matches!(line.trim_end(),
@@ -211,6 +217,9 @@ fn check_inner(case: &str, failed: bool, code: i32, answer: bool, recording: Opt
                 "gev: recording: the research log is incomplete"
             ));
         }
+    }
+    if hint_expected && !matches!(case, "closed" | "full") {
+        assert!(hint_seen, "{case}/{mode_name}: recorded session hint missing: {err}");
     }
     if !matches!(case, "closed" | "full") {
         if code == 3 {
