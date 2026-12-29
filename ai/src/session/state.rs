@@ -46,6 +46,11 @@ pub struct PersistedState {
     /// Absent in state written before this field existed.
     #[serde(default)]
     pub last_profile: Option<String>,
+    /// Shell environment allowlist the session started with. Resume reuses
+    /// it so later profile edits cannot change the session's environment
+    /// rules. Absent in state written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_env_allow: Option<Vec<String>>,
 }
 
 /// Listing sidecar (`meta.json`) with only the summary fields.
@@ -671,6 +676,7 @@ impl Session {
         session.last_turn_provider = state.last_provider;
         session.last_turn_model = state.last_model;
         session.last_turn_profile = state.last_profile;
+        session.shell_env_allow = state.shell_env_allow;
         session.pinned_session_dir = Some(dir);
         session.state_persistence = true;
         session._session_lock = Some(lock_file);
@@ -716,6 +722,7 @@ impl Session {
             last_provider: self.last_turn_provider.clone(),
             last_model: self.last_turn_model.clone(),
             last_profile: self.last_turn_profile.clone(),
+            shell_env_allow: self.shell_env_allow.clone(),
         }
     }
 
@@ -1469,6 +1476,47 @@ mod tests {
             "call_pending".to_string()
         ])));
         assert!(!joined.contains("CONSUMED_BLOCK_MARKER"));
+    }
+
+    #[test]
+    fn resumed_session_keeps_its_starting_shell_env_allowlist() {
+        let tmp = crate::temp::TestDir::new("state-shell-env-rules");
+        let logger = AiLogger::create(&tmp.join("logs-rules")).unwrap();
+        let mut started = sample_config(&tmp);
+        started.shell_env_allow = vec!["GITHUB_TOKEN".to_string()];
+        let mut session = Session::new();
+        session.set_config(started);
+        session.attach_logger(logger).unwrap();
+        session.enable_state_persistence();
+        session.save_state().unwrap();
+        drop(session);
+
+        let dir = tmp.join("logs-rules");
+        let session_dir = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| path.join("state.json").is_file())
+            .expect("recorded session directory");
+        let saved = read_state(&session_dir).unwrap();
+        assert_eq!(
+            saved.shell_env_allow,
+            Some(vec!["GITHUB_TOKEN".to_string()])
+        );
+
+        let mut resumed = Session::resume(&session_dir).unwrap();
+        assert_eq!(
+            resumed.shell_env_allow(),
+            Some(&["GITHUB_TOKEN".to_string()][..])
+        );
+        let mut changed = sample_config(&tmp);
+        changed.shell_env_allow = vec!["OTHER_TOKEN".to_string()];
+        resumed.set_config(changed);
+        assert_eq!(
+            resumed.shell_env_allow(),
+            Some(&["GITHUB_TOKEN".to_string()][..]),
+            "later profile edits do not replace the started rules"
+        );
     }
 
     #[test]

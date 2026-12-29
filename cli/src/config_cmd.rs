@@ -24,7 +24,7 @@ USAGE:
 
 A profile argument defaults to the currently assigned profile. Keys are
 the settings registry's TOML keys, e.g. max_parallel_shell_calls,
-capabilities.shell, sfx, segment_retention, shell_env_allowlist. Use `gev profile` for named
+capabilities.shell, sfx, segment_retention, shell_env_allow. Use `gev profile` for named
 profiles and `gev model` for provider definitions.
 ";
 
@@ -480,6 +480,24 @@ mod tests {
         assert_eq!(code, 0, "{:?}", prompt.notes);
         let text = std::fs::read_to_string(profile.join("work.toml")).unwrap();
         assert!(!text.contains("max_parallel_shell_calls ="), "{text}");
+
+        let (code, prompt) = home.run(&["set", "work", "shell_env_allow", "GITHUB_TOKEN,NPM_TOKEN"]);
+        assert_eq!(code, 0, "{:?}", prompt.notes);
+        let text = std::fs::read_to_string(profile.join("work.toml")).unwrap();
+        assert!(
+            text.contains("shell_env_allow = \"GITHUB_TOKEN,NPM_TOKEN\""),
+            "{text}"
+        );
+        assert_eq!(
+            gev_ai::profile::load_profile(&profile, "work")
+                .unwrap()
+                .shell_env_allow,
+            Some(vec!["GITHUB_TOKEN".to_string(), "NPM_TOKEN".to_string()])
+        );
+        let (code, prompt) = home.run(&["unset", "work", "shell_env_allow"]);
+        assert_eq!(code, 0, "{:?}", prompt.notes);
+        let text = std::fs::read_to_string(profile.join("work.toml")).unwrap();
+        assert!(!text.contains("shell_env_allow ="), "{text}");
 
         // The built-in default materialises default.toml on first write.
         let (code, prompt) = home.run(&["set", "default", "reasoning_lines", "5"]);

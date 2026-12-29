@@ -44,7 +44,7 @@ pub(crate) fn prepare_from_source(
             source,
             names,
             &prepared.config.api_key_env,
-            &prepared.config.shell_env_allowlist,
+            &prepared.config.shell_env_allow,
         )
         .ok()
     });
@@ -57,11 +57,30 @@ pub(crate) fn prepare_from_source(
 /// falling back still strips suffix-shaped secrets.
 pub(crate) fn daemon_client_filter_policy(
     ai_path: &Path,
+    selection: &crate::prepare::Selection,
 ) -> (Vec<String>, Vec<OsString>) {
     let providers = AiProviders::load_from(ai_path);
     let config = providers.resolve(None, None).unwrap_or_default();
-    let allowlist = providers.shell_env_allowlist;
     let state_path = ai_path.parent().map(|dir| dir.join("state.toml"));
+    let slice = state_path
+        .as_deref()
+        .map(gev_ai::aistate::load_from_path)
+        .unwrap_or_default();
+    let profiles_dir = ai_path
+        .parent()
+        .map(|dir| dir.join("profiles"))
+        .unwrap_or_default();
+    let allowlist = gev_ai::profile::active_profile_name(
+        &slice,
+        gev_ai::profile::Frontend::Cli,
+        selection.profile.as_deref(),
+    )
+    .ok()
+    .and_then(|name| {
+        gev_ai::profile::load_profile_effective(&profiles_dir, &name).ok()
+    })
+    .and_then(|profile| profile.shell_env_allow)
+    .unwrap_or_default();
     let names = match credential_names(ai_path, state_path.as_deref(), &config) {
         Ok(names) => names,
         Err(_) => {

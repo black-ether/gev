@@ -754,6 +754,10 @@ pub struct Session {
     /// Model name of the most recent committed turn (display only).
     last_turn_model: Option<String>,
     last_turn_profile: Option<String>,
+    /// Per-profile shell environment allowlist captured when this session
+    /// started. Resumed sessions reuse it so environment rules stay fixed
+    /// for the session's life; embedded recorded sessions persist it.
+    shell_env_allow: Option<Vec<String>>,
     /// Last completed turn's emitted statistics.
     last_turn_summary: Option<TurnSummary>,
     /// Last committed final answer text.
@@ -946,6 +950,7 @@ impl Session {
             last_turn_provider: None,
             last_turn_model: None,
             last_turn_profile: None,
+            shell_env_allow: None,
             last_turn_summary: None,
             last_answer: None,
             pending_notice: None,
@@ -1118,8 +1123,17 @@ impl Session {
         }
         self.segment_retention = cfg.segment_retention;
         self.log_dir_cfg = cfg.log_dir.clone();
+        if self.shell_env_allow.is_none() {
+            self.shell_env_allow = Some(cfg.shell_env_allow.clone());
+        }
         segments::setup_segment_retention(self.segment_retention, self.log_dir_cfg.as_deref());
         self.config = Some(cfg);
+    }
+
+    /// The shell environment allowlist rules this session started with, when
+    /// fixed. Used by resumed hosts so later profile edits cannot change them.
+    pub fn shell_env_allow(&self) -> Option<&[String]> {
+        self.shell_env_allow.as_deref()
     }
 
     /// The resolved configuration snapshot, when one

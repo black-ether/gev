@@ -179,7 +179,7 @@ fn cfg(base_url: &str) -> AiConfig {
         textual_tool_calls_execute: false,
         sfx: false,
         log_dir: None,
-        shell_env_allowlist: Vec::new(),
+        shell_env_allow: Vec::new(),
         profile_name: "default".to_string(),
         capabilities: gev_ai::client::Capabilities::default(),
     }

@@ -155,6 +155,11 @@ pub struct Profile {
     pub markdown: Option<bool>,
     /// Quiet output default; omitted means off.
     pub quiet: Option<bool>,
+    /// Exact environment variable names restored by the shell secret-name
+    /// filter (for example `GITHUB_TOKEN`). Empty by default; only this
+    /// user-owned profile file can set it. Provider credential names remain
+    /// excluded and cannot be allowlisted.
+    pub shell_env_allow: Option<Vec<String>>,
     /// Execute exact textual shell JSON (`"execute"`); omitted/`"off"`
     /// means nudge only. For local models whose template cannot emit
     /// native tool calls.
@@ -428,6 +433,50 @@ pub fn resolve_profile_path(dir: &Path, name: &str) -> Result<PathBuf, ProfileEr
     Ok(path)
 }
 
+fn parse_shell_env_allow_value(value: &toml::Value) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut add = |raw: &str| -> Result<(), String> {
+        let name = raw.trim();
+        if name.is_empty() {
+            return Err("'shell_env_allow' contains an empty name".to_string());
+        }
+        if name.contains('=') || name.contains('\0') {
+            return Err(format!(
+                "'shell_env_allow' entry '{name}' is not a valid environment variable name"
+            ));
+        }
+        if !out.iter().any(|existing| existing == name) {
+            out.push(name.to_string());
+        }
+        Ok(())
+    };
+    match value {
+        toml::Value::Array(items) => {
+            for item in items {
+                let raw = item.as_str().ok_or_else(|| {
+                    "'shell_env_allow' must be an array of strings or a comma-separated string"
+                        .to_string()
+                })?;
+                add(raw)?;
+            }
+        }
+        toml::Value::String(raw) => {
+            if !raw.trim().is_empty() {
+                for part in raw.split(',') {
+                    add(part)?;
+                }
+            }
+        }
+        _ => {
+            return Err(
+                "'shell_env_allow' must be an array of strings or a comma-separated string"
+                    .to_string(),
+            )
+        }
+    }
+    Ok(out)
+}
+
 /// Parse and strictly validate profile text (D7).
 /// Unknown keys, wrong types, an unrecognised
 /// `context_policy`, and a `model` without a
@@ -646,6 +695,10 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
             Some(number as u64)
         }
     };
+    let shell_env_allow = match table.get("shell_env_allow") {
+        None => None,
+        Some(value) => Some(parse_shell_env_allow_value(value).map_err(malformed)?),
+    };
     let on_off_field = |key: &str| -> Result<Option<bool>, ProfileError> {
         let Some(value) = table.get(key) else {
             return Ok(None);
@@ -848,6 +901,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         collapse_protect_recent_segments,
         reasoning_lines,
         shell_timeout_seconds,
+        shell_env_allow,
         recording,
         temperature,
         markdown,
@@ -1208,6 +1262,14 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
             basic(&paths)
         ));
     }
+    if explicit || profile.shell_env_allow.is_some() {
+        let allow = profile
+            .shell_env_allow
+            .as_deref()
+            .unwrap_or(&[])
+            .join(",");
+        text.push_str(&format!("shell_env_allow = {}\n", basic(&allow)));
+    }
     // The capabilities section: a capture writes `shell`
     // explicitly at its resolved value; a plain render writes it
     // whenever the profile set it explicitly — an explicit
@@ -1369,6 +1431,9 @@ pub struct ProfileChanges {
     /// `Some(Some(n))` sets shell timeout seconds (1..=86400);
     /// `Some(None)` clears it back to 300.
     pub shell_timeout_seconds: Option<Option<u64>>,
+    /// `Some(Some(entries))` sets exact shell-environment allowlist names;
+    /// `Some(None)` clears the list back to empty.
+    pub shell_env_allow: Option<Option<Vec<String>>>,
     /// `Some(Some(b))` sets recording on/off; `Some(None)` clears to on.
     pub recording: Option<Option<bool>>,
     /// `Some(Some(n))` sets sampling temperature (0..=2);
@@ -1717,6 +1782,13 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
             &mut out,
             "intelligent_tool_result_trim_bypass_paths",
             paths.as_ref().map(|entries| basic(&entries.join(","))),
+        );
+    }
+    if let Some(allow) = &changes.shell_env_allow {
+        set_scalar_span(
+            &mut out,
+            "shell_env_allow",
+            allow.as_ref().map(|entries| basic(&entries.join(","))),
         );
     }
     if let Some(shell) = &changes.shell {
@@ -2980,6 +3052,7 @@ fn apply_profile_limits(cfg: &mut AiConfig, profile: &Profile) {
     cfg.shell_timeout_seconds = profile
         .shell_timeout_seconds
         .unwrap_or(DEFAULT_SHELL_TIMEOUT_SECONDS);
+    cfg.shell_env_allow = profile.shell_env_allow.clone().unwrap_or_default();
     cfg.recording = profile.recording.unwrap_or(DEFAULT_RECORDING);
     cfg.temperature = profile.temperature;
     cfg.markdown = profile.markdown.unwrap_or(DEFAULT_MARKDOWN);
@@ -3077,7 +3150,6 @@ pub fn resolve_profile_config(
     cfg.segment_retention = merged.segment_retention;
     cfg.sfx = merged.sfx;
     cfg.log_dir = merged.log_dir.clone();
-    cfg.shell_env_allowlist = merged.shell_env_allowlist.clone();
     apply_profile_limits(&mut cfg, profile);
     Ok(cfg)
 }
@@ -3153,7 +3225,6 @@ pub fn apply_profile_overrides(
     cfg.segment_retention = merged.segment_retention;
     cfg.sfx = merged.sfx;
     cfg.log_dir = merged.log_dir.clone();
-    cfg.shell_env_allowlist = merged.shell_env_allowlist.clone();
     apply_profile_limits(&mut cfg, profile);
     Ok(cfg)
 }
@@ -5135,6 +5206,59 @@ mod nt1_step4_profile_tests {
         ] {
             assert!(parse_profile("r", bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn shell_env_allow_parses_renders_edits_and_applies_to_config() {
+        let parsed = parse_profile(
+            "work",
+            "shell_env_allow = [\"GITHUB_TOKEN\", \"NPM_TOKEN\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.shell_env_allow,
+            Some(vec!["GITHUB_TOKEN".to_string(), "NPM_TOKEN".to_string()])
+        );
+        let comma = parse_profile("work", "shell_env_allow = \"GITHUB_TOKEN, NPM_TOKEN\"\n").unwrap();
+        assert_eq!(comma.shell_env_allow, parsed.shell_env_allow);
+        assert!(parse_profile("work", "shell_env_allow = [\"\"]\n").is_err());
+        assert!(parse_profile("work", "shell_env_allow = [42]\n").is_err());
+
+        let rendered = render_profile(&parsed, None);
+        assert!(rendered.contains("shell_env_allow = \"GITHUB_TOKEN,NPM_TOKEN\""), "{rendered}");
+        assert_eq!(parse_profile("work", &rendered).unwrap().shell_env_allow, parsed.shell_env_allow);
+        let capture = render_capture(&parsed, None);
+        assert!(capture.contains("shell_env_allow = \"GITHUB_TOKEN,NPM_TOKEN\""), "{capture}");
+        let template = profile_template("work");
+        assert!(template.contains("# shell_env_allow = \"\""), "{template}");
+        assert!(parse_profile("work", &template).is_ok());
+
+        let edited = edit_profile_text(
+            "provider = \"Alpha\"\n",
+            &ProfileChanges {
+                shell_env_allow: Some(Some(vec!["GITHUB_TOKEN".to_string()])),
+                ..ProfileChanges::default()
+            },
+        );
+        assert!(edited.contains("shell_env_allow = \"GITHUB_TOKEN\""), "{edited}");
+        let reparsed = parse_profile("work", &edited).unwrap();
+        assert_eq!(reparsed.shell_env_allow, Some(vec!["GITHUB_TOKEN".to_string()]));
+        let cleared = edit_profile_text(
+            &edited,
+            &ProfileChanges {
+                shell_env_allow: Some(None),
+                ..ProfileChanges::default()
+            },
+        );
+        assert!(!cleared.contains("shell_env_allow"), "{cleared}");
+
+        let cfg = resolve_profile_config(
+            &providers(),
+            &AiSlice::default(),
+            &parsed,
+        )
+        .unwrap();
+        assert_eq!(cfg.shell_env_allow, vec!["GITHUB_TOKEN".to_string(), "NPM_TOKEN".to_string()]);
     }
 
 }

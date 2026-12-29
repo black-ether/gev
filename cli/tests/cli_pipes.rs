@@ -3636,21 +3636,23 @@ fn daemon_filters_secret_environment_on_server_and_retained_resume() {
         stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
     });
     let home = daemon_fixture("daemon-secret-env", &stub, "auth = \"none\"");
-    let ai_text = |allowlist: &str| {
-        format!(
-            "{allowlist}[[providers]]\nname = \"Fixture\"\nbase_url = \"{}\"\nmodel = \"fixture\"\nauth = \"none\"\napi_key_env = \"GEV_TEST_PROVIDER_KEY\"\n",
-            stub.base_url,
-        )
-    };
     std::fs::write(
         home.ai(),
-        ai_text("shell_env_allowlist = [\"GEV_TEST_ALLOWED_TOKEN\", \"GEV_TEST_PROVIDER_KEY\"]\n"),
+        format!(
+            "[[providers]]\nname = \"Fixture\"\nbase_url = \"{}\"\nmodel = \"fixture\"\nauth = \"none\"\napi_key_env = \"GEV_TEST_PROVIDER_KEY\"\n",
+            stub.base_url,
+        ),
     )
     .unwrap();
+    let profile_text = |allowlist: &str| {
+        format!(
+            "provider = \"Fixture\"\n{allowlist}[capabilities]\nshell = true\n"
+        )
+    };
     write_profile(
         &home,
         "shell",
-        "provider = \"Fixture\"\n[capabilities]\nshell = true\n",
+        &profile_text("shell_env_allow = [\"GEV_TEST_ALLOWED_TOKEN\", \"GEV_TEST_PROVIDER_KEY\"]\n"),
     );
     let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
 
@@ -3689,9 +3691,15 @@ fn daemon_filters_secret_environment_on_server_and_retained_resume() {
     assert!(!session_id.is_empty(), "create reported a session id");
     drop(stream);
 
-    // Remove the allowlist before resuming: the retained snapshot/scope must
-    // be filtered again under the daemon's current user config.
-    std::fs::write(home.ai(), ai_text("")).unwrap();
+    // Change the profile allowlist before resuming: the retained session
+    // keeps the rules it started with, so the originally allowed token stays
+    // and the newly allowlisted one is not restored from the already-filtered
+    // snapshot.
+    write_profile(
+        &home,
+        "shell",
+        &profile_text("shell_env_allow = [\"GEV_TEST_OTHER_TOKEN\"]\n"),
+    );
     let mut stream = raw_daemon_connect(&home).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     let _ = raw_read_frame(&mut stream).unwrap();
@@ -3732,8 +3740,8 @@ fn daemon_filters_secret_environment_on_server_and_retained_resume() {
     }
     let resumed = &bodies[3];
     assert!(
-        resumed.contains("marker=keep allowed= key="),
-        "resumed turn re-filtered retained snapshot under new allowlist: {resumed}"
+        resumed.contains("marker=keep allowed=allow") && resumed.contains("other="),
+        "resumed turn kept its starting allowlist rules: {resumed}"
     );
     for bad in ["keyval", "tokenval", "secretval", "passval", "provval", "otherval"] {
         assert!(!resumed.contains(bad), "resume leaked {bad}: {resumed}");

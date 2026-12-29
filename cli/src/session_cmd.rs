@@ -307,7 +307,7 @@ fn session_resume(args: &[String]) -> i32 {
     }
     let state_path = gev_ai::paths::config_file_path_with(&env_get, "state.toml");
     let mut prompt = TerminalPrompt::new();
-    let prepared = match prepare_for_backend(
+    let mut prepared = match prepare_for_backend(
         &mut prompt,
         &ai_path,
         state_path.as_deref(),
@@ -316,6 +316,9 @@ fn session_resume(args: &[String]) -> i32 {
         Ok(prepared) => prepared,
         Err(code) => return code,
     };
+    // A resumed session keeps the shell environment rules it started with,
+    // even if the profile's allowlist changed since the session was recorded.
+    apply_resumed_shell_rules(&session, &mut prepared);
     use crate::prepare::shell_scope::ShellPreparation;
     let (shell, scope) = match shell_scope::prepare(&prepared, &ai_path, state_path.as_deref()) {
         Ok(ShellPreparation::Disabled) => (false, None),
@@ -367,6 +370,12 @@ fn session_resume(args: &[String]) -> i32 {
         logger.session_end();
     }
     code
+}
+
+fn apply_resumed_shell_rules(session: &Session, prepared: &mut PreparedAsk) {
+    if let Some(allow) = session.shell_env_allow() {
+        prepared.config.shell_env_allow = allow.to_vec();
+    }
 }
 
 fn install_session_context(session: &mut Session, prepared: &PreparedAsk) {
@@ -584,4 +593,28 @@ mod tests {
         assert!(select_entry(&entries, "4").unwrap_err().contains("out of range"));
         assert!(select_entry(&entries, "0").unwrap_err().contains("no recorded session"));
     }
+    #[test]
+    fn resumed_session_shell_rules_override_later_profile_allowlist() {
+        use gev_ai::client::{AiConfig, AiProviders};
+        let mut session = Session::new();
+        let mut started = AiConfig::default();
+        started.shell_env_allow = vec!["GITHUB_TOKEN".to_string()];
+        session.set_config(started);
+        let prepared = PreparedAsk {
+            config: {
+                let mut cfg = AiProviders::from_toml_str("").resolve(None, None).unwrap();
+                cfg.shell_env_allow = vec!["OTHER_TOKEN".to_string()];
+                cfg
+            },
+            store: None,
+            log_dir: None,
+        };
+        let mut prepared = prepared;
+        apply_resumed_shell_rules(&session, &mut prepared);
+        assert_eq!(
+            prepared.config.shell_env_allow,
+            vec!["GITHUB_TOKEN".to_string()]
+        );
+    }
+
 }

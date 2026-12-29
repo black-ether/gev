@@ -646,6 +646,10 @@ struct RetainedSession {
     /// assignment says; only an explicit conflicting
     /// per-invocation profile selection refuses.
     profile_name: String,
+    /// Shell environment rules fixed when the session started. A resumed
+    /// session keeps these even if the profile's allowlist later changes.
+    shell_env_allow: Vec<String>,
+    shell_env_credential_vars: Vec<std::ffi::OsString>,
 }
 
 impl RetainedSession {
@@ -1972,7 +1976,7 @@ fn ask_over_ipc(
         LogSetting::Off
     });
     let (allowlist, credential_vars) =
-        crate::prepare::shell_scope::daemon_client_filter_policy(ai_path);
+        crate::prepare::shell_scope::daemon_client_filter_policy(ai_path, selection);
     let request = request_from_turn_filtered(
         turn,
         selection,
@@ -3011,6 +3015,8 @@ fn serve_detached(
     provider_name: String,
     model: String,
     mode: Mode,
+    shell_env_allow: Vec<String>,
+    shell_env_credential_vars: Vec<std::ffi::OsString>,
     store: Arc<SessionStore>,
     registry: &ExecRegistry,
     permit: Permit,
@@ -3122,6 +3128,8 @@ fn serve_detached(
                             session,
                             last_used: Instant::now(),
                             profile_name,
+                            shell_env_allow,
+                            shell_env_credential_vars,
                         },
                     );
                 }
@@ -3353,7 +3361,7 @@ fn serve_client(
     // The decoded snapshot lives on the Session only; drop the encoded copy
     // from the request before any dispatch work begins.
     request.environment = None;
-    let cfg = match resolve(root, &request) {
+    let mut cfg = match resolve(root, &request) {
         Ok(cfg) => cfg,
         Err(reason) => {
             // A resolution refusal commits nothing; a
@@ -3366,38 +3374,46 @@ fn serve_client(
             return refuse_before_dispatch(&mut stream, &mut events, permit, reason);
         }
     };
-    // Server-side defense in depth: filter new client snapshots and any
-    // snapshot already retained on a resumed session, using the daemon's own
-    // user-config allowlist and provider credential names. Older clients may
-    // send an unfiltered snapshot; retained sessions may predate this check.
-    let allowlist = cfg.shell_env_allowlist.clone();
-    let credential_vars = if cfg.capabilities.shell {
-        match crate::prepare::shell_scope::credential_names(
-            &root.join("ai.toml"),
-            Some(&root.join("state.toml")),
-            &cfg,
-        ) {
-            Ok(names) => Some(names),
-            Err(reason) => {
-                if let Some(retained) = taken.take() {
-                    let key = retained.session.id().to_string();
-                    store.lock().unwrap().insert(key, retained);
-                }
-                return refuse_before_dispatch(&mut stream, &mut events, permit, reason);
-            }
-        }
+    // Server-side defense in depth: filter new client snapshots with the
+    // profile's current allowlist and provider credential names. A resumed
+    // session keeps the environment rules fixed when it started, and the same
+    // stored rules re-filter its retained snapshot/scope against older clients.
+    let (allowlist, credential_vars) = if let Some(retained) = taken.as_ref() {
+        (
+            retained.shell_env_allow.clone(),
+            retained.shell_env_credential_vars.clone(),
+        )
     } else {
-        None
+        let allowlist = cfg.shell_env_allow.clone();
+        let credential_vars = if cfg.capabilities.shell {
+            match crate::prepare::shell_scope::credential_names(
+                &root.join("ai.toml"),
+                Some(&root.join("state.toml")),
+                &cfg,
+            ) {
+                Ok(names) => names,
+                Err(reason) => {
+                    if let Some(retained) = taken.take() {
+                        let key = retained.session.id().to_string();
+                        store.lock().unwrap().insert(key, retained);
+                    }
+                    return refuse_before_dispatch(&mut stream, &mut events, permit, reason);
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        (allowlist, credential_vars)
     };
-    let filter_credentials = credential_vars.as_deref().unwrap_or(&[]);
+    cfg.shell_env_allow = allowlist.clone();
     filter_server_environments(
         &mut environment,
         taken.as_mut(),
         &allowlist,
-        filter_credentials,
+        &credential_vars,
     );
     let shell_scope = if taken.is_none() && cfg.capabilities.shell {
-        let names = credential_vars.expect("computed for shell-capable session");
+        let names = credential_vars.clone();
         let source: Vec<(std::ffi::OsString, std::ffi::OsString)> = match &environment {
             Some(env) => env.clone(),
             None => std::env::vars_os().collect(),
@@ -3494,6 +3510,8 @@ fn serve_client(
             resolved.provider_name.clone(),
             resolved.model.clone(),
             mode,
+            allowlist,
+            credential_vars,
             Arc::clone(store),
             registry,
             permit,
@@ -3618,6 +3636,8 @@ fn serve_client(
                         session,
                         last_used,
                         profile_name,
+                        shell_env_allow: allowlist,
+                        shell_env_credential_vars: credential_vars,
                     },
                 );
             }
@@ -4001,11 +4021,15 @@ mod tests {
             session: Session::with_id("sess-old".into()),
             last_used: Instant::now() - Duration::from_secs(120),
             profile_name: "default".to_string(),
+            shell_env_allow: Vec::new(),
+            shell_env_credential_vars: Vec::new(),
         };
         let fresh = RetainedSession {
             session: Session::with_id("sess-fresh".into()),
             last_used: Instant::now(),
             profile_name: "default".to_string(),
+            shell_env_allow: Vec::new(),
+            shell_env_credential_vars: Vec::new(),
         };
         assert!(old.expired(Duration::from_secs(60)));
         assert!(!fresh.expired(Duration::from_secs(60)));
@@ -4153,6 +4177,8 @@ mod tests {
             session: retained_session,
             last_used: Instant::now(),
             profile_name: "default".to_string(),
+            shell_env_allow: allowlist.clone(),
+            shell_env_credential_vars: credentials.clone(),
         };
         filter_server_environments(
             &mut fresh,
@@ -4178,6 +4204,38 @@ mod tests {
             retained.session.test_shell_environment_snapshots();
         check(retained_env.expect("retained snapshot present"));
         check(retained_scope.expect("retained scope present"));
+    }
+
+    #[test]
+    fn daemon_client_allowlist_comes_only_from_selected_profile_config() {
+        let root = gev_ai::temp::TestDir::new("gev-daemon-profile-allow");
+        std::fs::write(
+            root.join("ai.toml"),
+            "shell_env_allow = [\"GLOBAL_TOKEN\"]\n[[providers]]\nname = \"Fixture\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\nauth = \"none\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("profiles")).unwrap();
+        std::fs::write(
+            root.join("profiles").join("work.toml"),
+            "shell_env_allow = [\"GITHUB_TOKEN\"]\n",
+        )
+        .unwrap();
+        let selection = Selection {
+            profile: Some("work".to_string()),
+            ..Selection::NONE
+        };
+        let (allowlist, _) = crate::prepare::shell_scope::daemon_client_filter_policy(
+            &root.join("ai.toml"),
+            &selection,
+        );
+        assert_eq!(allowlist, vec!["GITHUB_TOKEN".to_string()]);
+
+        let default_selection = Selection::NONE;
+        let (allowlist, _) = crate::prepare::shell_scope::daemon_client_filter_policy(
+            &root.join("ai.toml"),
+            &default_selection,
+        );
+        assert!(allowlist.is_empty(), "global ai.toml cannot set the allowlist");
     }
 
     #[test]

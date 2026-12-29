@@ -207,15 +207,15 @@ static REGISTRY: [SettingDef; 29] = [
         scope: Scope::Profile,
         description: "Maximum concurrent shell calls in one batch",
     },
-    // Display
     SettingDef {
-        key: "shell_env_allowlist",
+        key: "shell_env_allow",
         label: "Shell env allowlist",
         group: Group::Shell,
         kind: Kind::List,
-        scope: Scope::Global,
+        scope: Scope::Profile,
         description: "Exact environment names exempt from shell secret-name filtering",
     },
+    // Display
     SettingDef {
         key: "shell_timeout_seconds",
         label: "Shell timeout",
@@ -728,7 +728,7 @@ impl SettingDef {
             }
             "intelligent_tool_result_trim_bypass_extensions"
             | "intelligent_tool_result_trim_bypass_paths"
-            | "shell_env_allowlist" => SettingValue::List(Vec::new()),
+            | "shell_env_allow" => SettingValue::List(Vec::new()),
             "max_inline_output_bytes" => {
                 SettingValue::Int(DEFAULT_MAX_INLINE_OUTPUT_BYTES as u64)
             }
@@ -975,7 +975,8 @@ impl SettingDef {
             "context_management" => "\"checkpoint\"".to_string(),
             "intelligent_tool_result_trim" => "\"on\"".to_string(),
             "intelligent_tool_result_trim_bypass_extensions"
-            | "intelligent_tool_result_trim_bypass_paths" => "\"\"".to_string(),
+            | "intelligent_tool_result_trim_bypass_paths"
+            | "shell_env_allow" => "\"\"".to_string(),
             "max_inline_output_bytes" => DEFAULT_MAX_INLINE_OUTPUT_BYTES.to_string(),
             "max_inline_output_lines" => DEFAULT_MAX_INLINE_OUTPUT_LINES.to_string(),
             "max_parallel_shell_calls" => DEFAULT_MAX_PARALLEL_SHELL_CALLS.to_string(),
@@ -1076,7 +1077,7 @@ fn validate_list(key: &str, entries: &[String]) -> Result<Vec<String>, String> {
                 out.push(stripped.to_string());
             }
         }
-        "shell_env_allowlist" => {
+        "shell_env_allow" => {
             for raw in entries {
                 let entry = raw.trim();
                 if entry.is_empty() {
@@ -1534,6 +1535,10 @@ impl SettingsStore {
                     .intelligent_tool_result_trim_bypass_paths
                     .as_deref(),
             ),
+            "shell_env_allow" => list_option_state(
+                def,
+                profile.shell_env_allow.as_deref(),
+            ),
             "max_inline_output_bytes" => {
                 numeric_option_state(def, profile.max_inline_output_bytes.map(|n| n as u64))
             }
@@ -1577,14 +1582,6 @@ impl SettingsStore {
                     },
                 )
             }
-            "shell_env_allowlist" => (
-                SettingValue::List(snapshot.providers.shell_env_allowlist.clone()),
-                if present {
-                    Source::Global
-                } else {
-                    Source::Default
-                },
-            ),
             "segment_retention" => (
                 SettingValue::Pick(retention_to_string(
                     snapshot.providers.segment_retention,
@@ -1668,9 +1665,6 @@ impl SettingsStore {
             }
             ("segment_retention", SettingValue::Pick(choice)) => {
                 crate::statefile::basic_string(choice.trim())
-            }
-            ("shell_env_allowlist", SettingValue::List(entries)) => {
-                crate::statefile::basic_string(&entries.join(","))
             }
             _ => {
                 return Err(ProfileError::Io(format!(
@@ -2292,6 +2286,12 @@ fn profile_changes_for_set(
             }
             _ => return Err(format!("'{}' expects a list", def.key)),
         },
+        "shell_env_allow" => match value {
+            SettingValue::List(entries) => {
+                changes.shell_env_allow = Some(Some(entries.clone()))
+            }
+            _ => return Err(format!("'{}' expects a list", def.key)),
+        },
         "max_inline_output_bytes" => {
             changes.max_inline_output_bytes = Some(Some(number()? as usize))
         }
@@ -2319,6 +2319,7 @@ fn profile_changes_for_reset(def: &SettingDef) -> ProfileChanges {
         "max_parallel_shell_calls" => changes.max_parallel_shell_calls = Some(None),
         "reasoning_lines" => changes.reasoning_lines = Some(None),
         "shell_timeout_seconds" => changes.shell_timeout_seconds = Some(None),
+        "shell_env_allow" => changes.shell_env_allow = Some(None),
         "recording" => changes.recording = Some(None),
         "markdown" => changes.markdown = Some(None),
         "quiet" => changes.quiet = Some(None),
@@ -2413,6 +2414,7 @@ mod tests {
             "intelligent_tool_result_trim_threshold_bytes",
             "intelligent_tool_result_trim_bypass_extensions",
             "intelligent_tool_result_trim_bypass_paths",
+            "shell_env_allow",
             "capabilities.shell",
         ];
         let profile_defs: Vec<&str> = registry()

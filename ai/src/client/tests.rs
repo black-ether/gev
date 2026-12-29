@@ -34,36 +34,42 @@ fn template_parses_to_the_defaults() {
 }
 
 #[test]
-fn shell_env_allowlist_parses_from_user_config_and_is_carried_into_resolved_config() {
-    let array = AiProviders::from_toml_str_checked(
-        "shell_env_allowlist = [\"GITHUB_TOKEN\", \"npm_config_password\"]\n",
+fn shell_env_allow_comes_only_from_profile_config_and_carries_into_resolved_config() {
+    // Top-level ai.toml cannot set the allowlist.
+    let cfg = AiConfig::from_toml_str("shell_env_allow = [\"GITHUB_TOKEN\"]\n");
+    assert!(cfg.shell_env_allow.is_empty());
+    let providers = AiProviders::from_toml_str_checked("shell_env_allow = [\"GITHUB_TOKEN\"]\n").unwrap();
+
+    let array = crate::profile::parse_profile(
+        "work",
+        "shell_env_allow = [\"GITHUB_TOKEN\", \"npm_config_password\"]\n",
     )
     .unwrap();
     assert_eq!(
-        array.shell_env_allowlist,
+        array.shell_env_allow,
+        Some(vec!["GITHUB_TOKEN".to_string(), "npm_config_password".to_string()])
+    );
+    let comma = crate::profile::parse_profile(
+        "work",
+        "shell_env_allow = \"GITHUB_TOKEN, GITLAB_TOKEN\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        comma.shell_env_allow,
+        Some(vec!["GITHUB_TOKEN".to_string(), "GITLAB_TOKEN".to_string()])
+    );
+    let resolved = crate::profile::resolve_profile_config(
+        &providers,
+        &crate::aistate::AiSlice::default(),
+        &array,
+    )
+    .unwrap();
+    assert_eq!(
+        resolved.shell_env_allow,
         vec!["GITHUB_TOKEN".to_string(), "npm_config_password".to_string()]
     );
-    let cfg = AiConfig::from_toml_str(
-        "shell_env_allowlist = [\"GITHUB_TOKEN\"]\n",
-    );
-    assert_eq!(cfg.shell_env_allowlist, vec!["GITHUB_TOKEN".to_string()]);
-
-    let comma = AiProviders::from_toml_str_checked(
-        "shell_env_allowlist = \"GITHUB_TOKEN, GITLAB_TOKEN\"\n",
-    )
-    .unwrap();
-    assert_eq!(
-        comma.shell_env_allowlist,
-        vec!["GITHUB_TOKEN".to_string(), "GITLAB_TOKEN".to_string()]
-    );
-    assert!(AiProviders::from_toml_str_checked(
-        "shell_env_allowlist = [42]\n",
-    )
-    .is_err());
-    assert!(AiProviders::from_toml_str_checked(
-        "shell_env_allowlist = [\"\"]\n",
-    )
-    .is_err());
+    assert!(crate::profile::parse_profile("work", "shell_env_allow = [42]\n").is_err());
+    assert!(crate::profile::parse_profile("work", "shell_env_allow = [\"\"]\n").is_err());
 }
 
 #[test]

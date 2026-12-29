@@ -1486,7 +1486,7 @@ impl Session {
         let allowlist = self
             .turn_config
             .as_ref()
-            .map(|cfg| cfg.shell_env_allowlist.as_slice())
+            .map(|cfg| cfg.shell_env_allow.as_slice())
             .unwrap_or(&[]);
         let source = exec::filter_secret_environment(&source, allowlist, &names);
         let source = exec::sanitize_environment(&source);

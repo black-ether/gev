@@ -2362,26 +2362,28 @@ fn secret_name_filter_applies_to_embedded_shell_prepare_with_user_allowlist() {
     std::fs::write(
         home.ai(),
         format!(
-            "shell_env_allowlist = [\"GEV_TEST_ALLOWED_TOKEN\", \"GEV_TEST_PROVIDER_KEY\"]\n\
-             [[providers]]\nname = \"Flow Alpha\"\nbase_url = {:?}\nmodel = \"stub/alpha-1\"\nauth = \"none\"\napi_key_env = \"GEV_TEST_PROVIDER_KEY\"\n",
+            "[[providers]]\nname = \"Flow Alpha\"\nbase_url = {:?}\nmodel = \"stub/alpha-1\"\nauth = \"none\"\napi_key_env = \"GEV_TEST_PROVIDER_KEY\"\n",
             stub.base_url
         ),
     )
     .unwrap();
-    std::fs::write(home.state(), "ai_provider = \"Flow Alpha\"\n").unwrap();
-    let selection = Selection {
-        shell: Some(true),
-        ..Selection::NONE
-    };
+    let profiles = home.ai().parent().unwrap().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("work.toml"),
+        "provider = \"Flow Alpha\"\nshell_env_allow = [\"GEV_TEST_ALLOWED_TOKEN\", \"GEV_TEST_PROVIDER_KEY\"]\n[capabilities]\nshell = true\n",
+    )
+    .unwrap();
+    std::fs::write(home.state(), "profile_cli = \"work\"\n").unwrap();
     let prepared = prepare_for_backend(
         &mut ScriptedPrompt::new(),
         &home.ai(),
         Some(&home.state()),
-        &selection,
+        &Selection::NONE,
     )
     .unwrap();
     assert_eq!(
-        prepared.config.shell_env_allowlist,
+        prepared.config.shell_env_allow,
         vec![
             "GEV_TEST_ALLOWED_TOKEN".to_string(),
             "GEV_TEST_PROVIDER_KEY".to_string(),

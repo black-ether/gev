@@ -509,7 +509,7 @@ fn ai_test_config(base_url: &str) -> ai::AiConfig {
         textual_tool_calls_execute: false,
         sfx: false,
         log_dir: None,
-        shell_env_allowlist: Vec::new(),
+        shell_env_allow: Vec::new(),
         profile_name: "default".to_string(),
         capabilities: ai::Capabilities::default(),
     }
