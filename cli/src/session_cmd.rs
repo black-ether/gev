@@ -164,7 +164,12 @@ pub(crate) fn select_entry<'a>(
         Selector::Prefix(prefix) => {
             let matches: Vec<&SessionEntry> = entries
                 .iter()
-                .filter(|entry| entry.meta.session_id.starts_with(&prefix))
+                .filter(|entry| {
+                    entry.meta.session_id.starts_with(&prefix)
+                        || entry.dir.file_name().is_some_and(|name| {
+                            name.as_encoded_bytes().starts_with(prefix.as_bytes())
+                        })
+                })
                 .collect();
             match matches.as_slice() {
                 [] => Err(format!("no recorded session matches '{prefix}'")),
@@ -582,14 +587,21 @@ mod tests {
 
     #[test]
     fn selector_resolves_index_and_prefix_and_refuses_bad_matches() {
-        let entries = vec![
+        let mut entries = vec![
             entry("18f502fb00000000", Some("first"), 1, "2026-12-27T01:00:00.000Z"),
             entry("18f5beef00000000", Some("second"), 2, "2026-12-27T02:00:00.000Z"),
             entry("abcdef1200000000", Some("third"), 1, "2026-12-27T03:00:00.000Z"),
         ];
+        entries[0].dir = PathBuf::from("/fixture/20261225-051643-18f502fb00000000");
+        entries[1].dir = PathBuf::from("/fixture/20261225-051744-18f5beef00000000");
         assert_eq!(select_entry(&entries, "1").unwrap().meta.session_id, "18f502fb00000000");
         assert_eq!(select_entry(&entries, "abc").unwrap().meta.session_id, "abcdef1200000000");
+        assert_eq!(
+            select_entry(&entries, "20261225-051643").unwrap().meta.session_id,
+            "18f502fb00000000"
+        );
         assert!(select_entry(&entries, "18f5").unwrap_err().contains("ambiguous"));
+        assert!(select_entry(&entries, "20261225-05").unwrap_err().contains("ambiguous"));
         assert!(select_entry(&entries, "ffff").unwrap_err().contains("no recorded session"));
         assert!(select_entry(&entries, "4").unwrap_err().contains("out of range"));
         assert!(select_entry(&entries, "0").unwrap_err().contains("no recorded session"));

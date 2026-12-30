@@ -2067,6 +2067,13 @@ fn resume_end_to_end_appends_same_log_updates_state_and_uses_current_config() {
     let state_before: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
     let id = state_before["session_id"].as_str().unwrap().to_string();
+    let directory_prefix = dir
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_suffix(&format!("-{id}"))
+        .unwrap();
 
     // Current config resolves fresh; the saved provider/model stay display-only.
     let ai = std::fs::read_to_string(home.ai()).unwrap();
@@ -2074,7 +2081,7 @@ fn resume_end_to_end_appends_same_log_updates_state_and_uses_current_config() {
     std::fs::write(home.ai(), ai.replace("stub/alpha-1", "stub/alpha-2")).unwrap();
 
     let mut child = home
-        .command(&["session", "resume", "1"], &env)
+        .command(&["session", "resume", directory_prefix], &env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
