@@ -328,6 +328,7 @@ fn run_invocation(
             return extensions::run_registered("gev-editor", command, &args[1..]);
         }
         Some("daemon") => return daemon::daemon_command(&args[1..]),
+        Some("jobs") => return daemon::jobs_command(&args[1..]),
         Some("session") => return session_cmd::session_command(&text_args(&args[1..])),
         Some("model") => return model(&text_args(&args[1..])),
         Some("profile") => return profile_cmd::profile_command_route(&text_args(&args[1..])),

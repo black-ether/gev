@@ -1,21 +1,26 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::io;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gev_ai::ailog::new_session_id;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+use super::{Lifecycle, ShutdownClaim};
+
+pub(super) mod command;
 
 const CAPACITY: usize = 256;
 const MAX_DELAY_SECONDS: u64 = 86_400;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Action {
+pub(super) enum Action {
     Tada,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum State {
     Pending,
@@ -25,7 +30,7 @@ enum State {
     Failed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 struct Job {
     id: String,
     delay_seconds: u64,
@@ -35,15 +40,15 @@ struct Job {
     due_at_ms: u64,
     fired_at_ms: Option<u64>,
     finished_at_ms: Option<u64>,
-    error: Option<&'static str>,
+    error: Option<String>,
 }
 
-// The scheduler will use these transitions. Submit and get leave jobs pending.
-#[allow(dead_code)]
 enum Transition {
     Claim,
     Complete,
+    #[allow(dead_code)] // Enabled when cancel is added.
     Cancel,
+    #[allow(dead_code)] // Used by deadline recovery.
     Expire(&'static str),
     Fail(&'static str),
 }
@@ -78,9 +83,15 @@ impl JobError {
 }
 
 #[derive(Default)]
-pub(super) struct Registry {
-    records: HashMap<String, Job>,
+struct Registry {
+    records: HashMap<String, Entry>,
     stopping: bool,
+    playback_active: bool,
+}
+
+struct Entry {
+    job: Job,
+    deadline: Instant,
 }
 
 impl Registry {
@@ -93,6 +104,9 @@ impl Registry {
                 "delay_seconds must be an integer from 1 through 86400",
             ));
         }
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(delay_seconds))
+            .ok_or_else(|| JobError::invalid("job deadline is out of range"))?;
         let due_at_ms = delay_seconds
             .checked_mul(1_000)
             .and_then(|delay_ms| now_ms.checked_add(delay_ms))
@@ -108,7 +122,7 @@ impl Registry {
             let oldest = self
                 .records
                 .iter()
-                .filter_map(|(id, job)| job.finished_at_ms.map(|finished| (finished, id)))
+                .filter_map(|(id, entry)| entry.job.finished_at_ms.map(|finished| (finished, id)))
                 .min()
                 .map(|(_, id)| id.clone())
                 .ok_or(JobError {
@@ -128,18 +142,23 @@ impl Registry {
             finished_at_ms: None,
             error: None,
         };
-        self.records.insert(job.id.clone(), job.clone());
+        self.records.insert(
+            job.id.clone(),
+            Entry {
+                job: job.clone(),
+                deadline,
+            },
+        );
         Ok(job)
     }
 
     fn get(&self, id: &str) -> Result<Job, JobError> {
         self.records
             .get(id)
-            .cloned()
+            .map(|entry| entry.job.clone())
             .ok_or_else(JobError::not_found)
     }
 
-    #[allow(dead_code)] // Used by cancellation and the scheduler when those are enabled.
     fn transition(
         &mut self,
         id: &str,
@@ -149,7 +168,11 @@ impl Registry {
         if self.stopping {
             return Err(JobError::stopping());
         }
-        let job = self.records.get_mut(id).ok_or_else(JobError::not_found)?;
+        let job = &mut self
+            .records
+            .get_mut(id)
+            .ok_or_else(JobError::not_found)?
+            .job;
         match (job.state, transition) {
             (State::Pending, Transition::Claim) => {
                 job.state = State::Running;
@@ -161,7 +184,7 @@ impl Registry {
             (State::Pending, Transition::Expire(reason))
             | (State::Running, Transition::Fail(reason)) => {
                 job.state = State::Failed;
-                job.error = Some(reason);
+                job.error = Some(reason.into());
             }
             _ => return Err(JobError::invalid("invalid job state transition")),
         }
@@ -169,49 +192,61 @@ impl Registry {
         Ok(job.clone())
     }
 
-    pub(super) fn begin_shutdown(&mut self) -> usize {
+    fn next_pending(&self) -> Option<&Entry> {
+        self.records
+            .values()
+            .filter(|entry| entry.job.state == State::Pending)
+            .min_by_key(|entry| (entry.deadline, entry.job.due_at_ms, &entry.job.id))
+    }
+
+    fn begin_shutdown(&mut self) -> usize {
         self.stopping = true;
         self.records
             .values()
-            .filter(|job| job.state == State::Pending)
+            .filter(|entry| entry.job.state == State::Pending)
             .count()
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
     // The control handler checks compatibility before dispatching.
-    #[serde(rename = "version")]
-    _version: u16,
+    version: u16,
     job: Request,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Submit { delay_seconds: u64, action: Action },
     Get { id: String },
+    List,
+    Cancel { id: String },
 }
 
 fn parse_request(raw: &[u8], job: &Value) -> Result<Request, JobError> {
     match job.get("op").and_then(Value::as_str) {
-        Some("submit" | "get") => {}
+        Some("submit" | "get" | "list" | "cancel") => {}
         Some(_) => {
-            return Err(JobError {
-                error: "unsupported job operation",
-                code: "unsupported_operation",
-            });
+            return Err(unsupported_operation());
         }
         None => return Err(JobError::invalid("a job operation is required")),
     }
     // Deserialize the original frame to reject both unknown and duplicate fields.
     let envelope: Envelope = serde_json::from_slice(raw)
         .map_err(|_| JobError::invalid("invalid fields for this job operation"))?;
-    if matches!(&envelope.job, Request::Get { id } if id.is_empty()) {
+    if matches!(&envelope.job, Request::Get { id } | Request::Cancel { id } if id.is_empty()) {
         return Err(JobError::invalid("a job ID is required"));
     }
     Ok(envelope.job)
+}
+
+fn unsupported_operation() -> JobError {
+    JobError {
+        error: "unsupported job operation",
+        code: "unsupported_operation",
+    }
 }
 
 fn epoch_ms() -> Result<u64, JobError> {
@@ -222,20 +257,100 @@ fn epoch_ms() -> Result<u64, JobError> {
         .ok_or_else(|| JobError::invalid("job creation time is out of range"))
 }
 
-pub(super) fn handle_control(registry: &Mutex<Registry>, raw: &[u8], job: &Value) -> Value {
-    let reply = parse_request(raw, job).and_then(|request| {
-        let mut registry = registry.lock().unwrap();
-        match request {
-            Request::Submit {
-                delay_seconds,
-                action,
-            } => registry.submit(delay_seconds, action, epoch_ms()?),
-            Request::Get { id } => registry.get(&id),
+#[derive(Default)]
+pub(super) struct Queue {
+    registry: Mutex<Registry>,
+    changed: Condvar,
+}
+
+impl Queue {
+    /// Install the worker, with startup gated on the daemon publishing its identity.
+    pub(super) fn start(
+        self: &Arc<Self>,
+        play: impl FnMut(Action) -> Result<(), &'static str> + Send + 'static,
+    ) -> io::Result<mpsc::Sender<()>> {
+        let (ready, wait) = mpsc::channel();
+        let queue = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("gev-jobs".into())
+            .spawn(move || {
+                if wait.recv().is_ok() {
+                    queue.run(play);
+                }
+            })?;
+        Ok(ready)
+    }
+
+    fn run(&self, mut play: impl FnMut(Action) -> Result<(), &'static str>) {
+        let mut registry = self.registry.lock().unwrap();
+        while !registry.stopping {
+            let Some(entry) = registry.next_pending() else {
+                registry = self.changed.wait(registry).unwrap();
+                continue;
+            };
+            let remaining = entry.deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                (registry, _) = self.changed.wait_timeout(registry, remaining).unwrap();
+                continue;
+            }
+
+            let fired_at_ms = epoch_ms().unwrap_or(entry.job.created_at_ms);
+            let id = entry.job.id.clone();
+            let job = registry
+                .transition(&id, Transition::Claim, fired_at_ms)
+                .expect("the worker selected a pending job under the registry lock");
+            registry.playback_active = true;
+            drop(registry);
+
+            let transition = match play(job.action) {
+                Ok(()) => Transition::Complete,
+                Err(reason) => Transition::Fail(reason),
+            };
+            registry = self.registry.lock().unwrap();
+            let finished_at_ms = epoch_ms().unwrap_or(fired_at_ms);
+            registry
+                .transition(&id, transition, finished_at_ms)
+                .expect("the running job is retained and prevents shutdown during playback");
+            registry.playback_active = false;
         }
-    });
-    match reply {
-        Ok(job) => json!({ "job": job }),
-        Err(error) => json!(error),
+    }
+
+    pub(super) fn claim_shutdown(&self, lifecycle: &Lifecycle) -> (ShutdownClaim, usize) {
+        let mut registry = self.registry.lock().unwrap();
+        if registry.playback_active {
+            return (ShutdownClaim::PlayingSound, 0);
+        }
+        let claim = lifecycle.claim_shutdown();
+        let pending = if matches!(claim, ShutdownClaim::Claimed) {
+            let pending = registry.begin_shutdown();
+            self.changed.notify_one();
+            pending
+        } else {
+            0
+        };
+        (claim, pending)
+    }
+
+    pub(super) fn handle_control(&self, raw: &[u8], job: &Value) -> Value {
+        let reply = parse_request(raw, job).and_then(|request| {
+            let mut registry = self.registry.lock().unwrap();
+            match request {
+                Request::Submit {
+                    delay_seconds,
+                    action,
+                } => {
+                    let job = registry.submit(delay_seconds, action, epoch_ms()?)?;
+                    self.changed.notify_one();
+                    Ok(job)
+                }
+                Request::Get { id } => registry.get(&id),
+                Request::List | Request::Cancel { .. } => Err(unsupported_operation()),
+            }
+        });
+        match reply {
+            Ok(job) => json!({ "job": job }),
+            Err(error) => json!(error),
+        }
     }
 }
 
@@ -243,9 +358,102 @@ pub(super) fn handle_control(registry: &Mutex<Registry>, raw: &[u8], job: &Value
 mod tests {
     use super::*;
 
+    fn control(queue: &Queue, job: Value) -> Value {
+        let raw =
+            serde_json::to_vec(&json!({"version": super::super::VERSION, "job": job})).unwrap();
+        queue.handle_control(&raw, &job)
+    }
+
+    fn stub_worker(
+        queue: &Arc<Queue>,
+    ) -> (
+        mpsc::Sender<()>,
+        mpsc::Receiver<Action>,
+        mpsc::Sender<Result<(), &'static str>>,
+    ) {
+        let (playing, started) = mpsc::channel();
+        let (finish, playback) = mpsc::channel();
+        let ready = queue
+            .start(move |action| {
+                playing.send(action).map_err(|_| "stub observer closed")?;
+                playback
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or(Err("stub timed out"))
+            })
+            .unwrap();
+        (ready, started, finish)
+    }
+
+    fn await_job(queue: &Queue, id: &str, expected: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let reply = control(queue, json!({"op": "get", "id": id}));
+            if reply["job"]["state"] == expected {
+                return reply["job"].clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {expected}, got {reply}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn scheduler_plays_due_jobs_and_records_success_and_failure() {
+        let queue = Arc::new(Queue::default());
+        let (ready, playing, finish) = stub_worker(&queue);
+        let later = control(
+            &queue,
+            json!({"op": "submit", "delay_seconds": 60, "action": "tada"}),
+        );
+        let first = control(
+            &queue,
+            json!({"op": "submit", "delay_seconds": 1, "action": "tada"}),
+        );
+        let second = control(
+            &queue,
+            json!({"op": "submit", "delay_seconds": 1, "action": "tada"}),
+        );
+        let first_id = first["job"]["id"].as_str().unwrap();
+        let second_id = second["job"]["id"].as_str().unwrap();
+        assert!(playing.recv_timeout(Duration::from_millis(1100)).is_err());
+        ready.send(()).unwrap();
+
+        assert_eq!(
+            playing.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Action::Tada
+        );
+        let running = await_job(&queue, first_id, "running");
+        assert!(running["fired_at_ms"].is_u64());
+        assert!(running["finished_at_ms"].is_null());
+        finish.send(Ok(())).unwrap();
+        let done = await_job(&queue, first_id, "done");
+        assert_eq!(done["fired_at_ms"], running["fired_at_ms"]);
+        assert!(done["finished_at_ms"].is_u64());
+        assert!(done["error"].is_null());
+
+        assert_eq!(
+            playing.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Action::Tada
+        );
+        finish.send(Err("stub playback failed")).unwrap();
+        let failed = await_job(&queue, second_id, "failed");
+        assert!(failed["fired_at_ms"].is_u64());
+        assert!(failed["finished_at_ms"].is_u64());
+        assert_eq!(failed["error"], "stub playback failed");
+
+        let later_id = later["job"]["id"].as_str().unwrap();
+        assert_eq!(control(&queue, json!({"op": "get", "id": later_id})), later);
+        assert!(matches!(
+            queue.claim_shutdown(&Lifecycle::new()),
+            (ShutdownClaim::Claimed, 1)
+        ));
+    }
+
     #[test]
     fn rejects_invalid_job_requests_before_mutating_the_registry() {
-        let registry = Mutex::new(Registry::default());
+        let queue = Queue::default();
         for job in [
             Value::Null,
             json!({"op": 1}),
@@ -262,9 +470,7 @@ mod tests {
             json!({"op": "get", "id": 1}),
             json!({"op": "get", "id": "unknown", "delay_seconds": 5}),
         ] {
-            let raw =
-                serde_json::to_vec(&json!({"version": super::super::VERSION, "job": job})).unwrap();
-            let reply = handle_control(&registry, &raw, &job);
+            let reply = control(&queue, job.clone());
             assert_eq!(reply["code"], "invalid_job", "{job}: {reply}");
         }
 
@@ -274,7 +480,7 @@ mod tests {
         );
         let parsed: Value = serde_json::from_str(&duplicate).unwrap();
         assert_eq!(
-            handle_control(&registry, duplicate.as_bytes(), &parsed["job"])["code"],
+            queue.handle_control(duplicate.as_bytes(), &parsed["job"])["code"],
             "invalid_job"
         );
         let mixed = json!({
@@ -283,26 +489,18 @@ mod tests {
             "job": {"op": "submit", "delay_seconds": 1, "action": "tada"}
         });
         assert_eq!(
-            handle_control(
-                &registry,
-                &serde_json::to_vec(&mixed).unwrap(),
-                &mixed["job"]
-            )["code"],
+            queue.handle_control(&serde_json::to_vec(&mixed).unwrap(), &mixed["job"])["code"],
             "invalid_job"
         );
-        for op in ["list", "cancel", "other"] {
-            let frame = json!({"version": version, "job": {"op": op}});
-            assert_eq!(
-                handle_control(
-                    &registry,
-                    &serde_json::to_vec(&frame).unwrap(),
-                    &frame["job"]
-                )["code"],
-                "unsupported_operation"
-            );
+        for job in [
+            json!({"op": "list"}),
+            json!({"op": "cancel", "id": "example"}),
+            json!({"op": "other"}),
+        ] {
+            assert_eq!(control(&queue, job)["code"], "unsupported_operation");
         }
 
-        let mut registry = registry.into_inner().unwrap();
+        let mut registry = queue.registry.into_inner().unwrap();
         assert_eq!(
             registry.submit(1, Action::Tada, u64::MAX).unwrap_err().code,
             "invalid_job"
@@ -359,7 +557,7 @@ mod tests {
                 pending.state,
                 pending.fired_at_ms,
                 pending.finished_at_ms,
-                pending.error
+                pending.error.as_deref()
             ),
             (State::Pending, None, None, None)
         );
@@ -386,7 +584,7 @@ mod tests {
                 running.state,
                 running.fired_at_ms,
                 running.finished_at_ms,
-                running.error
+                running.error.as_deref()
             ),
             (State::Running, Some(1010), None, None)
         );
@@ -412,7 +610,7 @@ mod tests {
                 done.state,
                 done.fired_at_ms,
                 done.finished_at_ms,
-                done.error
+                done.error.as_deref()
             ),
             (State::Done, Some(1010), Some(1012), None)
         );
@@ -426,7 +624,7 @@ mod tests {
                 expired.state,
                 expired.fired_at_ms,
                 expired.finished_at_ms,
-                expired.error
+                expired.error.as_deref()
             ),
             (State::Failed, None, Some(1013), Some("expired"))
         );
@@ -440,7 +638,7 @@ mod tests {
                 cancelled.state,
                 cancelled.fired_at_ms,
                 cancelled.finished_at_ms,
-                cancelled.error
+                cancelled.error.as_deref()
             ),
             (State::Cancelled, None, Some(100), None)
         );
@@ -457,7 +655,7 @@ mod tests {
                 failed.state,
                 failed.fired_at_ms,
                 failed.finished_at_ms,
-                failed.error
+                failed.error.as_deref()
             ),
             (
                 State::Failed,

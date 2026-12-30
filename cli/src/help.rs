@@ -48,6 +48,7 @@ const MAIN: &[Line] = &[
     Header("CONFIGURE"),
     Row { prefix: "    ", left: "gev model", desc: Some("provider and model settings"), bold: true },
     Row { prefix: "    ", left: "gev profile", desc: Some("named configuration profiles"), bold: true },
+    Row { prefix: "    ", left: "gev jobs add --in <delay> --sound tada", desc: Some("schedule a sound"), bold: true },
     Row { prefix: "    ", left: "gev config", desc: Some("settings page; list, set, unset"), bold: true },
     Row { prefix: "    ", left: "gev ext", desc: Some("extensions"), bold: true },
     Blank,

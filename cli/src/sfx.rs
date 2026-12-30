@@ -412,6 +412,89 @@ fn ping_wav() -> Vec<u8> {
 
 // ---- Playback --------------------------------------------------------
 
+/// Play the scheduled notification to completion, independently of interactive SFX.
+pub(crate) fn play_scheduled_tada() -> Result<(), &'static str> {
+    play_scheduled(&tada_wav())
+}
+
+#[cfg(windows)]
+fn play_scheduled(wav_bytes: &[u8]) -> Result<(), &'static str> {
+    const SND_NODEFAULT: u32 = 0x0002;
+    const SND_MEMORY: u32 = 0x0004;
+    // With no SND_ASYNC flag, the borrowed WAV stays live through playback.
+    let played = unsafe {
+        PlaySoundW(wav_bytes.as_ptr().cast(), std::ptr::null_mut(), SND_MEMORY | SND_NODEFAULT)
+    };
+    if played == 0 {
+        return Err("sound playback failed");
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn play_scheduled(wav_bytes: &[u8]) -> Result<(), &'static str> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    let id = gev_ai::ailog::new_session_id();
+    let path = std::env::temp_dir().join(format!("gev-tada-{id}.wav"));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&path)
+        .map_err(|_| "could not create temporary sound file")?;
+    let written = file.write_all(wav_bytes).map_err(|_| "could not write temporary sound file");
+    drop(file);
+    let result = written.and_then(|()| play_scheduled_file(&path));
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn play_scheduled_file(path: &std::path::Path) -> Result<(), &'static str> {
+    use std::io::ErrorKind;
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "macos")]
+    let players = ["afplay"];
+    #[cfg(target_os = "linux")]
+    let players = ["paplay", "aplay"];
+
+    for program in players {
+        let mut child = match Command::new(program)
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return Err("could not start audio player"),
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reason = loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(_)) => return Err("audio player failed"),
+                Err(_) => break "could not wait for audio player",
+                Ok(None) => {}
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break "audio playback timed out";
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(reason);
+    }
+    Err("audio player not found")
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn play_scheduled(_wav_bytes: &[u8]) -> Result<(), &'static str> {
+    Err("scheduled audio playback is unavailable")
+}
+
 #[derive(Clone, Default)]
 struct Player {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -432,6 +515,12 @@ impl Player {
 }
 
 #[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn PlaySoundW(psz_sound: *const u16, hmod: *mut std::ffi::c_void, fdw_sound: u32) -> i32;
+}
+
+#[cfg(windows)]
 fn play(wav_bytes: &[u8], _player: &Player) {
     // PlaySoundW is single-channel and asynchronous with SND_MEMORY;
     // the buffer must stay alive while playing, so tones are leaked
@@ -439,10 +528,6 @@ fn play(wav_bytes: &[u8], _player: &Player) {
     // typing clips are 'static.
     const SND_ASYNC: u32 = 0x0001;
     const SND_MEMORY: u32 = 0x0004;
-    #[link(name = "winmm")]
-    extern "system" {
-        fn PlaySoundW(psz_sound: *const u16, hmod: *mut std::ffi::c_void, fdw_sound: u32) -> i32;
-    }
     let leaked: &'static [u8] = match TYPING_CLIPS
         .iter()
         .chain([&GIT_PUSH_CLIP, &GIT_COMMIT_CLIP])
@@ -459,10 +544,6 @@ fn play(wav_bytes: &[u8], _player: &Player) {
 
 #[cfg(windows)]
 fn stop(_player: &Player) {
-    #[link(name = "winmm")]
-    extern "system" {
-        fn PlaySoundW(psz_sound: *const u16, hmod: *mut std::ffi::c_void, fdw_sound: u32) -> i32;
-    }
     unsafe {
         PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
     }

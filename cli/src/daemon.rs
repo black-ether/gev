@@ -332,10 +332,11 @@
 //!   with zero provider requests in both directions.
 //! - **Foreground.** `gev --serve-ai` runs the same `serve()`
 //!   and competes for the same endpoints as the background launcher.
-//! - **Jobs.** Versioned `job` control frames submit or query pending jobs
+//! - **Jobs.** Versioned `job` control frames schedule or query jobs
 //!   in a daemon-owned registry independent of the execution permit.
 
 mod jobs;
+pub(crate) use jobs::command::run as jobs_command;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "daemon/unix.rs"]
@@ -402,7 +403,9 @@ use crate::{Selection, Turn};
 /// new daemon session and is never logged or retained
 /// on disk.
 /// 12 adds job operations and the pending-job count on shutdown.
-const VERSION: u16 = 12;
+/// 13 makes submission schedule playback and defines list and cancel.
+const VERSION: u16 = 13;
+const VERSION_REFUSAL: &str = "incompatible AI daemon protocol version";
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSY: &str = "the AI daemon is busy with another session";
@@ -1074,6 +1077,7 @@ enum Phase {
 enum ShutdownClaim {
     Claimed,
     Busy,
+    PlayingSound,
     Already,
 }
 
@@ -1146,7 +1150,7 @@ struct DaemonState {
     started_unix: u64,
     root: PathBuf,
     lifecycle: Arc<Lifecycle>,
-    jobs: Mutex<jobs::Registry>,
+    jobs: Arc<jobs::Queue>,
 }
 
 impl DaemonState {
@@ -2275,8 +2279,12 @@ fn admit_request(stream: &mut local::Stream) -> io::Result<()> {
 
 /// The control endpoint receives a request without an admission frame.
 fn connect_control() -> io::Result<local::Stream> {
+    connect_control_request(false)
+}
+
+fn connect_control_request(wake: bool) -> io::Result<local::Stream> {
     #[allow(unused_mut)] // Windows stores the timeouts on this handle wrapper.
-    let mut stream = connect_request_endpoint(&config_path()?, control_endpoint_key, false)?;
+    let mut stream = connect_request_endpoint(&config_path()?, control_endpoint_key, wake)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     Ok(stream)
@@ -2441,7 +2449,7 @@ pub(crate) fn serve() -> io::Result<()> {
         started_unix: unix_now(),
         root: (*root).clone(),
         lifecycle: Arc::clone(&lifecycle),
-        jobs: Mutex::default(),
+        jobs: Arc::default(),
     });
     // The control endpoint (PG5) serves attach and
     // cancel-turn frames; it is never Busy-gated, so
@@ -2494,6 +2502,7 @@ pub(crate) fn serve() -> io::Result<()> {
     // readiness. A failed write fails startup — a
     // daemon that cannot record its identity cannot
     // be managed honestly.
+    let jobs_ready = state.jobs.start(|jobs::Action::Tada| crate::sfx::play_scheduled_tada())?;
     write_metadata(
         &root,
         &DaemonMetadata {
@@ -2504,9 +2513,10 @@ pub(crate) fn serve() -> io::Result<()> {
             config_root: root.to_string_lossy().into_owned(),
         },
     )?;
-    ready_tx.send(()).map_err(|_| invalid("AI daemon control endpoint failed"))?;
     println!("gev: AI daemon ready");
     io::stdout().flush()?;
+    jobs_ready.send(()).map_err(|_| invalid("AI daemon job scheduler failed"))?;
+    ready_tx.send(()).map_err(|_| invalid("AI daemon control endpoint failed"))?;
     loop {
         let mut stream = listener.accept()?;
         // Admission is an atomic transition of the one
@@ -2851,17 +2861,7 @@ fn shutdown_daemon(
     // execution is never terminated by shutdown, and
     // once the claim lands no execution can be
     // admitted behind it.
-    let (claim, pending_jobs) = {
-        // A job mutation and shutdown cannot both claim the same window.
-        let mut jobs = state.jobs.lock().unwrap();
-        let claim = state.lifecycle.claim_shutdown();
-        let pending = if matches!(claim, ShutdownClaim::Claimed) {
-            jobs.begin_shutdown()
-        } else {
-            0
-        };
-        (claim, pending)
-    };
+    let (claim, pending_jobs) = state.jobs.claim_shutdown(&state.lifecycle);
     match claim {
         ShutdownClaim::Busy => {
             return write_frame(
@@ -2869,6 +2869,14 @@ fn shutdown_daemon(
                 &serde_json::json!({
                     "error": "the AI daemon is busy with an active execution; \
                               stop refused — cancel the execution or let it finish, then stop"
+                }),
+            );
+        }
+        ShutdownClaim::PlayingSound => {
+            return write_frame(
+                stream,
+                &serde_json::json!({
+                    "error": "the AI daemon is playing a scheduled sound; stop refused"
                 }),
             );
         }
@@ -2936,11 +2944,11 @@ fn serve_control(
     if value.get("version").and_then(serde_json::Value::as_u64) != Some(u64::from(VERSION)) {
         return write_frame(
             stream,
-            &serde_json::json!({ "error": "incompatible AI daemon protocol version" }),
+            &serde_json::json!({ "error": VERSION_REFUSAL }),
         );
     }
     if let Some(job) = value.get("job") {
-        return write_frame(stream, &jobs::handle_control(&state.jobs, &raw, job));
+        return write_frame(stream, &state.jobs.handle_control(&raw, job));
     }
     sweep_executions(registry, ttl);
     // PG6 lifecycle operations (L4/L6): status and

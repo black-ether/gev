@@ -441,7 +441,7 @@ const REPLY: &str = "Alpha answers from the CLI.";
 /// Fixtures that deliberately speak a STALE version
 /// (3, 5) keep their literals — they pin the refusal
 /// of old protocols, not the current one.
-const PROTOCOL_VERSION: u64 = 12;
+const PROTOCOL_VERSION: u64 = 13;
 
 /// A home whose one Stored provider points at the
 /// stub, credential stored under the file backend.
@@ -5565,6 +5565,69 @@ fn raw_read_frame(stream: &mut impl Read) -> std::io::Result<serde_json::Value> 
     let mut bytes = vec![0u8; len];
     stream.read_exact(&mut bytes)?;
     Ok(serde_json::from_slice(&bytes).unwrap())
+}
+
+#[test]
+fn daemon_jobs_add_races_from_a_cold_config_root() {
+    let home = TempHome::new_without_credentials("daemon-jobs-add");
+    let _cleanup = StopTestDaemon(&home);
+    let cfg = daemon_config_dir(&home);
+    std::fs::remove_dir(&cfg).unwrap();
+    for args in [
+        &["jobs", "add", "--in", "0s", "--sound", "tada"][..],
+        &["jobs", "add", "--in", "+1s", "--sound", "tada"],
+        &["jobs", "add", "--in", "25h", "--sound", "tada"],
+        &["jobs", "add", "--in", "18446744073709551615h", "--sound", "tada"],
+        &["jobs", "add", "--in", "1h", "--sound", "Tada"],
+        &["jobs", "add", "--in", "2m", "--in", "3m", "--sound", "tada"],
+        &["jobs", "add", "--in", "1m", "--action", "tada"],
+    ] {
+        let output = daemon_cmd(&home, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {}", stderr(&output));
+        assert!(output.stdout.is_empty());
+        assert!(!cfg.exists(), "invalid add must leave the config root absent");
+    }
+
+    let barrier = std::sync::Barrier::new(2);
+    let (minute, hour) = std::thread::scope(|scope| {
+        let minute = scope.spawn(|| {
+            barrier.wait();
+            daemon_cmd(&home, &["jobs", "add", "--in", "1m", "--sound", "tada"])
+        });
+        let hour = scope.spawn(|| {
+            barrier.wait();
+            daemon_cmd(&home, &["jobs", "add", "--sound", "tada", "--in", "1h"])
+        });
+        (minute.join().unwrap(), hour.join().unwrap())
+    });
+    let (one, two) = (scheduled_id(&minute, 60), scheduled_id(&hour, 3600));
+    assert_ne!(one, two);
+    assert!(!home.ai().exists());
+
+    let status = daemon_cmd(&home, &["daemon", "status"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(cfg.join("daemon.json")).unwrap()).unwrap();
+    assert_eq!(metadata["pid"], daemon_status_pid(&status));
+    assert_eq!(metadata["version"], PROTOCOL_VERSION);
+    let log = std::fs::read_to_string(cfg.join("daemon.log")).unwrap();
+    assert_eq!(log.matches("gev: AI daemon ready").count(), 1, "{log}");
+
+    let stop = daemon_cmd(&home, &["daemon", "stop"]);
+    assert_eq!(stop.status.code(), Some(0), "{}", stderr(&stop));
+    assert!(stdout(&stop).contains("2 pending job(s)"), "{}", stdout(&stop));
+}
+
+fn scheduled_id(output: &Output, delay_seconds: u64) -> String {
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(output));
+    assert!(output.stderr.is_empty(), "{}", stderr(output));
+    let out = stdout(output);
+    let id = out
+        .strip_prefix(&format!("gev: scheduled · tada in {delay_seconds}s · id "))
+        .and_then(|line| line.strip_suffix('\n'))
+        .expect("one scheduled job receipt");
+    assert!(!id.is_empty() && !id.chars().any(char::is_whitespace));
+    id.into()
 }
 
 #[test]

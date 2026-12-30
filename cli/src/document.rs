@@ -36,7 +36,7 @@ pub(super) fn token_is_path_like(token: &str) -> bool {
 
 /// Local subcommands a near-miss single-word ask may be a typo of.
 const SUBCOMMANDS: &[&str] = &[
-    "open", "new", "session", "model", "profile", "config", "ext",
+    "open", "new", "session", "model", "profile", "config", "ext", "jobs",
 ];
 
 /// A near-miss suggestion for a single bare ask token, using Damerau edit
