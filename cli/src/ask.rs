@@ -380,7 +380,7 @@ pub(super) fn run_turn(
                 if !quiet {
                     for outcome in batch {
                         if let gev_ai::session::Outcome::ScheduleAccepted(receipt) = outcome {
-                            eprintln!("{}", daemon::schedule_receipt_line(receipt));
+                            eprintln!("gev: {receipt}");
                         }
                     }
                 }

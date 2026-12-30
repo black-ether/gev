@@ -833,15 +833,14 @@ fn schedule_schema_and_argument_decoding_are_strict() {
         function["parameters"]["properties"]["action"]["enum"],
         json!(["tada"])
     );
-    assert_eq!(
-        function["parameters"]["required"],
-        json!(["delay", "action"])
-    );
+    assert_eq!(function["parameters"]["properties"]["interval"]["maximum"], 86400);
+    assert_eq!(function["parameters"]["properties"]["command"]["maxLength"], 8192);
     assert_eq!(function["parameters"]["additionalProperties"], false);
 
     let inputs = [
         r#"{"delay":1,"action":"tada"}"#,
         r#"{"delay":86400,"action":"tada"}"#,
+        r#"{"interval":3,"max_runs":2,"command":"echo ready"}"#,
         r#"{"delay":0,"action":"tada"}"#,
         r#"{"delay":86401,"action":"tada"}"#,
         r#"{"delay":-1,"action":"tada"}"#,
@@ -854,6 +853,13 @@ fn schedule_schema_and_argument_decoding_are_strict() {
         r#"{"delay":1,"action":"tada","action":"tada"}"#,
         r#"{"delay":1}"#,
         r#"{"action":"tada"}"#,
+        r#"{"delay":1,"interval":1,"command":"echo ready"}"#,
+        r#"{"delay":1,"max_runs":1,"command":"echo ready"}"#,
+        r#"{"delay":1,"action":"tada","command":"echo ready"}"#,
+        r#"{"interval":1,"max_runs":1001,"command":"echo ready"}"#,
+        r#"{"interval":1,"max_runs":0,"command":"echo ready"}"#,
+        r#"{"interval":1,"max_runs":null,"command":"echo ready"}"#,
+        r#"{"delay":1,"command":"  "}"#,
     ];
     let mut payloads: Vec<_> = inputs
         .iter()
@@ -881,7 +887,14 @@ fn schedule_schema_and_argument_decoding_are_strict() {
         };
         assert_eq!(args.delay_seconds(), seconds);
     }
-    for call in &calls[2..] {
+    let ai::NativeArguments::Schedule(args) = calls[2].decoded_arguments.as_ref().unwrap() else {
+        panic!("expected repeat schedule arguments");
+    };
+    assert_eq!(args.clone().into_parts(), (
+        gev_ai::schedule::ScheduleTrigger::Every { interval: 3, max_runs: Some(2) },
+        gev_ai::schedule::ScheduleAction::Command("echo ready".into()),
+    ));
+    for call in &calls[3..] {
         assert!(
             matches!(
                 call.decoded_arguments,

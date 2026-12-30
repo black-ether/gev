@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gev_ai::persist::{acquire_lock_guard, transact_bytes, LockGuard, PersistError, TransactOpts};
-use gev_ai::schedule::validate_delay;
 use serde::{Deserialize, Serialize};
 
-use super::{due_at, Entry, Job, Registry, State, Transition, CAPACITY};
+use super::shell::{RunResult, OUTPUT_BYTES};
+use super::{due_at, Action, Entry, Job, Registry, State, Transition, CAPACITY};
 
-const SCHEMA_VERSION: u64 = 1;
+const SCHEMA_VERSION: u64 = 2;
 const EXPIRY_MS: u64 = 3_600_000;
 const SNAPSHOT: &str = "daemon-jobs.json";
 
@@ -61,7 +61,7 @@ impl Storage {
             Err(error) => return Err(self.diagnostic(error)),
         };
         let saved: Snapshot = serde_json::from_slice(&bytes).map_err(|e| self.diagnostic(e))?;
-        if saved.schema_version != SCHEMA_VERSION {
+        if !matches!(saved.schema_version, 1 | SCHEMA_VERSION) {
             return Err(self.diagnostic(format!(
                 "unsupported job schema version {}",
                 saved.schema_version
@@ -73,16 +73,23 @@ impl Storage {
 
         let (now, instant) = clock().map_err(|error| self.diagnostic(error.error))?;
         let mut registry = Registry::default();
-        let mut repairs = Vec::new();
+        let mut running = Vec::new();
+        let mut expired = Vec::new();
+        let mut repaired = false;
         for job in saved.jobs {
-            validate(&job)
+            validate(&job, saved.schema_version)
                 .map_err(|reason| self.diagnostic(format!("job {:?}: {reason}", job.id)))?;
+            let mut job = job;
             let deadline = match job.state {
+                State::Pending if job.repeat.is_some() && job.due_at_ms <= now => {
+                    job.due_at_ms = due_at(now, job.delay_seconds)
+                        .ok_or_else(|| self.diagnostic("repeat due time is out of range"))?;
+                    repaired = true;
+                    instant.checked_add(Duration::from_secs(job.delay_seconds))
+                        .ok_or_else(|| self.diagnostic("repeat deadline is out of range"))?
+                }
                 State::Pending if now.saturating_sub(job.due_at_ms) >= EXPIRY_MS => {
-                    repairs.push((
-                        job.id.clone(),
-                        Transition::Expire("expired while daemon was stopped"),
-                    ));
+                    expired.push(job.id.clone());
                     instant
                 }
                 State::Pending => instant
@@ -91,10 +98,7 @@ impl Storage {
                         self.diagnostic(format!("job {:?}: deadline is out of range", job.id))
                     })?,
                 State::Running => {
-                    repairs.push((
-                        job.id.clone(),
-                        Transition::Fail("interrupted; playback outcome unknown"),
-                    ));
+                    running.push(job.id.clone());
                     instant
                 }
                 _ => instant,
@@ -108,11 +112,21 @@ impl Storage {
                 }
             }
         }
-        if !repairs.is_empty() {
-            for (id, transition) in repairs {
-                registry
-                    .transition(&id, transition, now)
-                    .expect("validated job recovery transition");
+        if repaired || !running.is_empty() || !expired.is_empty() {
+            for id in expired {
+                registry.transition(&id, Transition::Expire("expired while daemon was stopped"), now)
+                    .expect("validated pending job recovery transition");
+            }
+            for id in running {
+                let job = &registry.records[&id].job;
+                if job.action == Action::Tada && job.repeat.is_none() {
+                    registry.transition(&id, Transition::Fail("interrupted; playback outcome unknown"), now)
+                        .expect("validated running job recovery transition");
+                } else {
+                    registry.finish_attempt(&id, RunResult::failure(
+                        "interrupted", "interrupted; job outcome unknown",
+                    ), now, instant);
+                }
             }
             self.write(&registry)
                 .map_err(|error| self.diagnostic(error))?;
@@ -129,7 +143,10 @@ impl Storage {
                 "injected pre-commit failure",
             )));
         }
-        transact_bytes(&self.path, &TransactOpts::default(), |_| {
+        let opts = TransactOpts::default();
+        #[cfg(unix)]
+        let opts = opts.with_mode(0o600);
+        transact_bytes(&self.path, &opts, |_| {
             serde_json::to_vec(&Snapshot {
                 schema_version: SCHEMA_VERSION,
                 jobs: registry.list(),
@@ -146,14 +163,33 @@ impl Storage {
     }
 }
 
-fn validate(job: &Job) -> Result<(), &'static str> {
+fn validate(job: &Job, version: u64) -> Result<(), &'static str> {
     if job.id.is_empty() {
         return Err("job ID is required");
     }
-    if validate_delay(job.delay_seconds).is_err()
-        || due_at(job.created_at_ms, job.delay_seconds) != Some(job.due_at_ms)
+    if job.trigger().validate().is_err()
+        || (job.repeat.is_none() && due_at(job.created_at_ms, job.delay_seconds) != Some(job.due_at_ms))
     {
         return Err("invalid delay or due time");
+    }
+    if version == 1 && (job.repeat.is_some() || job.action != Action::Tada || job.last_run.is_some()) {
+        return Err("snapshot v1 only supports one-shot sound jobs");
+    }
+    match (job.action, &job.shell) {
+        (Action::Tada, None) => {}
+        (Action::Shell, Some(shell)) => shell.validate()?,
+        _ => return Err("job action and shell parameters disagree"),
+    }
+    if let Some(repeat) = &job.repeat {
+        if (job.state == State::Pending && (repeat.cancel_requested || repeat.exhausted()))
+            || (job.state == State::Running && repeat.runs == 0)
+            || repeat.max_runs.is_some_and(|limit| repeat.runs > limit)
+        {
+            return Err("invalid repeat state");
+        }
+    }
+    if job.last_run.as_ref().is_some_and(|result| result.output.len() > OUTPUT_BYTES) {
+        return Err("job result output exceeds its limit");
     }
     let fired = job.fired_at_ms.is_some();
     let finished = job.finished_at_ms.is_some();
@@ -165,7 +201,7 @@ fn validate(job: &Job) -> Result<(), &'static str> {
         State::Pending => !fired && !finished,
         State::Running => fired && !finished,
         State::Done => fired && finished,
-        State::Cancelled => !fired && finished,
+        State::Cancelled => finished && (!fired || job.repeat.as_ref().is_some_and(|repeat| repeat.cancel_requested)),
         State::Failed => finished && failed,
     };
     if !valid || (job.state != State::Failed && job.error.is_some()) {

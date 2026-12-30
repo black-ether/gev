@@ -1240,6 +1240,18 @@ impl Session {
                 };
                 if is_schedule {
                     match args {
+                        Ok(NativeArguments::Schedule(args))
+                            if self.advertised_tools.schedule && args.requires_shell()
+                                && (!self.advertised_tools.shell || self.exec_scope.is_none()) =>
+                        {
+                            self.record_schedule_outcome(
+                                index,
+                                ToolStatus::Refused,
+                                ToolResultError::Execution,
+                                "scheduling a command requires SHELL and a resolved shell",
+                                outcomes,
+                            );
+                        }
                         Ok(NativeArguments::Schedule(args)) if self.advertised_tools.schedule => {
                             self.pending_batch
                                 .as_mut()

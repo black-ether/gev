@@ -1631,7 +1631,7 @@ mod tests {
                 assert_eq!(calls[3].arguments_json, schedule_json);
                 assert!(matches!(
                     calls[3].decoded_arguments,
-                    Ok(crate::client::NativeArguments::Schedule(args)) if args.delay_seconds() == 10
+                    Ok(crate::client::NativeArguments::Schedule(ref args)) if args.delay_seconds() == 10
                 ));
             }
             other => panic!("unexpected message: {other:?}"),

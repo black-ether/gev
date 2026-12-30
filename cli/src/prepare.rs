@@ -430,8 +430,7 @@ pub(super) fn dispatch_after_prepare(
             turn, prepared, ai_path, state_path, raw, quiet, log, no_log,
         );
     }
-    let schedule = (allow_schedule && prepared.config.schedule_tool)
-        .then(|| crate::daemon::schedule_submitter(ai_path));
+    let schedule_enabled = allow_schedule && prepared.config.schedule_tool;
     let scope = match shell_scope::prepare(&prepared, ai_path, state_path) {
         Ok(ShellPreparation::Disabled) => {
             return deliver_plain(raw, dispatch_plain_after_prepare(
@@ -442,7 +441,7 @@ pub(super) fn dispatch_after_prepare(
                 log,
                 no_log,
                 quiet,
-                schedule,
+                schedule_enabled.then(|| crate::daemon::schedule_submitter(ai_path, &prepared.config, None)),
             ));
         }
         Ok(ShellPreparation::Enabled(scope)) => scope,
@@ -451,6 +450,9 @@ pub(super) fn dispatch_after_prepare(
             return 1;
         }
     };
+    let schedule = schedule_enabled.then(|| {
+        crate::daemon::schedule_submitter(ai_path, &prepared.config, scope.as_ref())
+    });
     let logging = Setting::resolve(
         &prepared.config, gev_ai::context::HostPromptKind::Cli, log, no_log,
         prepared.log_dir.as_deref(), &env_get,

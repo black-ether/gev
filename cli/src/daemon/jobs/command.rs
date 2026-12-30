@@ -6,10 +6,15 @@ use std::sync::{
     mpsc, Arc,
 };
 
-use gev_ai::schedule::{ScheduleError, ScheduleReceipt, ScheduleRequest, ScheduleSubmitter};
+use gev_ai::client::AiConfig;
+use gev_ai::exec::ExecScope;
+use gev_ai::schedule::{
+    ScheduleAction, ScheduleError, ScheduleReceipt, ScheduleRequest, ScheduleSubmitter,
+    ScheduleTrigger,
+};
 use serde_json::Value;
 
-use super::{Action, Envelope, Reply, Request};
+use super::{Action, Envelope, Reply, Request, ShellJob};
 use crate::daemon::{
     config_path, config_root, connect_control_request, endpoint_absent, incompatible_daemon,
     invalid, read_frame, report_error, write_frame, VERSION, VERSION_REFUSAL,
@@ -28,53 +33,70 @@ pub(crate) fn run(args: &[OsString]) -> i32 {
 }
 
 fn add(args: &[OsString]) -> i32 {
-    let (delay, sound) = match args {
-        [a, delay, b, sound] if a == "--in" && b == "--sound" => (delay, sound),
-        [a, sound, b, delay] if a == "--sound" && b == "--in" => (delay, sound),
-        _ => return usage(),
+    let schedule = match parse_add(args) {
+        Ok(schedule) => schedule,
+        Err(reason) => {
+            eprintln!("gev: {reason}");
+            return usage();
+        }
     };
-    let Some(action) = sound.to_str().and_then(|sound| sound.parse().ok()) else {
-        return usage();
-    };
-    let Some(schedule) = delay.to_str().and_then(|delay| parse_delay(delay, action)) else {
-        eprintln!("gev: --in expects digits followed by s, m or h, for 1 through 86400 seconds");
-        return 2;
-    };
-    let result = config_path()
-        .map_err(ClientError::Transport)
-        .and_then(|path| submit(&path, schedule, None));
+    let result = (|| {
+        let path = config_path().map_err(ClientError::Transport)?;
+        let root = path
+            .parent()
+            .ok_or_else(|| ClientError::Refused("no AI configuration root".into()))?;
+        let (trigger, action) = schedule.into_parts();
+        let shell = match action {
+            ScheduleAction::Tada => None,
+            ScheduleAction::Command(command) => {
+                Some(ShellJob::direct(root, command).map_err(ClientError::Refused)?)
+            }
+        };
+        submit(&path, trigger, shell, None)
+    })();
     match result {
         Ok(receipt) => {
-            println!("{}", receipt_line(&receipt));
+            println!("gev: {receipt}");
             0
         }
         Err(error) => error.report(),
     }
 }
 
-pub(crate) fn receipt_line(receipt: &ScheduleReceipt) -> String {
-    format!(
-        "gev: scheduled · tada in {}s · id {}",
-        receipt.delay_seconds, receipt.job_id
-    )
-}
-
-pub(crate) fn submitter(ai_path: &Path) -> ScheduleSubmitter {
+pub(crate) fn submitter(
+    ai_path: &Path,
+    config: &AiConfig,
+    scope: Option<&ExecScope>,
+) -> ScheduleSubmitter {
     let path = config_root(ai_path).map(|root| root.join("ai.toml"));
+    let shell_context = scope
+        .filter(|_| config.capabilities.shell)
+        .map(|scope| (scope.clone(), config.clone()));
     Arc::new(move |schedule, cancelled| {
         let path = path
             .as_ref()
             .map_err(|error| io::Error::new(error.kind(), error.to_string()))?
             .clone();
+        let (trigger, action) = schedule.into_parts();
+        let shell = match (action, &shell_context) {
+            (ScheduleAction::Tada, _) => Ok(None),
+            (ScheduleAction::Command(command), Some((scope, config))) => Ok(Some(
+                ShellJob::from_scope(command, scope, config, Some(config.profile_name.clone())),
+            )),
+            (ScheduleAction::Command(_), None) => Err(ScheduleError::Failed(
+                "scheduling a command requires SHELL and a resolved shell".into(),
+            )),
+        };
         let (send, receive) = mpsc::channel();
         std::thread::Builder::new()
             .name("gev-schedule-submit".into())
             .spawn(move || {
-                let result =
-                    submit(&path, schedule, Some(&cancelled)).map_err(|error| match error {
+                let result = shell.and_then(|shell| {
+                    submit(&path, trigger, shell, Some(&cancelled)).map_err(|error| match error {
                         ClientError::Unconfirmed(reason) => ScheduleError::Unconfirmed(reason),
                         other => ScheduleError::Failed(other.to_string()),
-                    });
+                    })
+                });
                 let _ = send.send(result);
             })?;
         Ok(receive)
@@ -83,17 +105,30 @@ pub(crate) fn submitter(ai_path: &Path) -> ScheduleSubmitter {
 
 fn submit(
     path: &Path,
-    schedule: ScheduleRequest,
+    trigger: ScheduleTrigger,
+    shell: Option<ShellJob>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<ScheduleReceipt, ClientError> {
+    let (delay_seconds, interval_seconds, max_runs) = match trigger {
+        ScheduleTrigger::Once { delay } => (Some(delay), None, None),
+        ScheduleTrigger::Every { interval, max_runs } => (None, Some(interval), max_runs),
+    };
     let job = Request::Submit {
-        delay_seconds: schedule.delay_seconds(),
-        action: schedule.action(),
+        delay_seconds,
+        interval_seconds,
+        max_runs,
+        action: if shell.is_some() {
+            Action::Shell
+        } else {
+            Action::Tada
+        },
+        shell,
     };
     match send_request(path, job, cancelled)? {
         Reply::Job(job) => Ok(ScheduleReceipt {
+            trigger: job.trigger(),
+            shell: job.action == Action::Shell,
             job_id: job.id,
-            delay_seconds: job.delay_seconds,
         }),
         Reply::Jobs(_) => Err(ClientError::Unconfirmed("unexpected job response".into())),
     }
@@ -117,14 +152,45 @@ fn list() -> i32 {
             .map_or_else(|| "-".into(), |ms| ms.to_string());
         let action = match job.action {
             Action::Tada => "tada",
+            Action::Shell => "shell",
+        };
+        let timing = match job.trigger() {
+            ScheduleTrigger::Once { delay } => format!("after {delay}s"),
+            trigger => trigger.to_string(),
         };
         let error = job
             .error
             .map_or_else(String::new, |reason| format!(" · error {reason}"));
         println!(
-            "id {} · after {}s · {action} · {} · created_at_ms {} · due_at_ms {} · fired_at_ms {fired} · finished_at_ms {finished}{error}",
-            job.id, job.delay_seconds, job.state.as_str(), job.created_at_ms, job.due_at_ms
+            "id {} · {timing} · {action} · {} · created_at_ms {} · due_at_ms {} · fired_at_ms {fired} · finished_at_ms {finished}{error}",
+            job.id, job.state.as_str(), job.created_at_ms, job.due_at_ms
         );
+        if let Some(repeat) = job.repeat {
+            let cancelling = if repeat.cancel_requested && job.state == super::State::Running {
+                " · cancellation requested"
+            } else {
+                ""
+            };
+            println!("  attempts {}{cancelling}", repeat.runs);
+        }
+        if let Some(result) = job.last_run {
+            let code = result
+                .exit_code
+                .map_or_else(String::new, |code| format!(" · exit {code}"));
+            let reason = result
+                .error
+                .filter(|reason| !error.ends_with(reason))
+                .map_or_else(String::new, |reason| format!(" · {reason}"));
+            println!("  last run {}{code}{reason}", result.outcome);
+            if !result.output.is_empty() {
+                let label = if result.truncated {
+                    "output tail"
+                } else {
+                    "output"
+                };
+                println!("  {label}\n{}", result.output);
+            }
+        }
     }
     0
 }
@@ -132,7 +198,12 @@ fn list() -> i32 {
 fn cancel(id: &str) -> i32 {
     match request(Request::Cancel { id: id.into() }) {
         Ok(Reply::Job(job)) => {
-            println!("gev: cancelled · id {}", job.id);
+            let status = if job.state == super::State::Running {
+                "cancellation requested"
+            } else {
+                "cancelled"
+            };
+            println!("gev: {status} · id {}", job.id);
             0
         }
         Ok(Reply::Jobs(_)) => report_error(invalid("unexpected job cancel response")),
@@ -141,23 +212,71 @@ fn cancel(id: &str) -> i32 {
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: gev jobs [add --in <delay> --sound tada | cancel <id>]");
+    eprintln!("usage: gev jobs [add (--in <delay> | --every <interval> [--max-runs <count>]) (--sound tada | --run <command>) | cancel <id>]");
     2
 }
 
-fn parse_delay(value: &str, action: Action) -> Option<ScheduleRequest> {
-    let (digits, unit) = value.split_at_checked(value.len().checked_sub(1)?)?;
-    let multiplier = match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3_600,
-        _ => return None,
+fn parse_add(args: &[OsString]) -> Result<ScheduleRequest, &'static str> {
+    let mut action = None;
+    let mut delay = None;
+    let mut interval = None;
+    let mut max_runs = None;
+    let mut pairs = args.chunks_exact(2);
+    for pair in &mut pairs {
+        let value = pair[1]
+            .to_str()
+            .ok_or("job arguments must be valid UTF-8")?;
+        match pair[0].to_str() {
+            Some("--in") if delay.is_none() && interval.is_none() => {
+                delay = Some(parse_duration(value)?)
+            }
+            Some("--every") if delay.is_none() && interval.is_none() => {
+                interval = Some(parse_duration(value)?)
+            }
+            Some("--max-runs") if max_runs.is_none() => {
+                max_runs = Some(parse_digits(value).ok_or("invalid --max-runs")?)
+            }
+            Some("--sound") if action.is_none() && value == "tada" => {
+                action = Some(ScheduleAction::Tada)
+            }
+            Some("--run") if action.is_none() => {
+                action = Some(ScheduleAction::Command(value.into()))
+            }
+            _ => return Err("unexpected or duplicate job argument"),
+        }
+    }
+    if !pairs.remainder().is_empty() {
+        return Err("job option requires a value");
+    }
+    let trigger = match (delay, interval, max_runs) {
+        (Some(delay), None, None) => ScheduleTrigger::Once { delay },
+        (None, Some(interval), max_runs) => ScheduleTrigger::Every { interval, max_runs },
+        _ => {
+            return Err("specify exactly one of --in or --every, with --max-runs only for --every")
+        }
     };
-    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+    ScheduleRequest::with_trigger(trigger, action.ok_or("specify --sound tada or --run")?)
+}
+
+fn parse_duration(value: &str) -> Result<u64, &'static str> {
+    fn seconds(value: &str) -> Option<u64> {
+        let (digits, unit) = value.split_at_checked(value.len().checked_sub(1)?)?;
+        let multiplier = match unit {
+            "s" => 1,
+            "m" => 60,
+            "h" => 3_600,
+            _ => return None,
+        };
+        parse_digits(digits)?.checked_mul(multiplier)
+    }
+    seconds(value).ok_or("expected digits followed by s, m or h, for 1 through 86400 seconds")
+}
+
+fn parse_digits(value: &str) -> Option<u64> {
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    let seconds = digits.parse::<u64>().ok()?.checked_mul(multiplier)?;
-    ScheduleRequest::new(seconds, action).ok()
+    value.parse().ok()
 }
 
 fn request(job: Request) -> Result<Reply, i32> {

@@ -441,7 +441,7 @@ const REPLY: &str = "Alpha answers from the CLI.";
 /// Fixtures that deliberately speak a STALE version
 /// (3, 5) keep their literals — they pin the refusal
 /// of old protocols, not the current one.
-const PROTOCOL_VERSION: u64 = 14;
+const PROTOCOL_VERSION: u64 = 15;
 
 /// A home whose one Stored provider points at the
 /// stub, credential stored under the file backend.
@@ -1016,16 +1016,21 @@ fn logged_events(root: &Path) -> Vec<Vec<serde_json::Value>> {
     }).collect()
 }
 
-/// Replace the pinned cwd inside the shell tool declaration so
-/// embedded and daemon request bodies can be compared byte for byte.
-fn normalize_tool_cwd(body: &str) -> String {
+/// Compare the shared ask behavior across runtimes. The embedded host owns
+/// schedule submission, and each runtime pins its own shell cwd.
+fn normalize_shared_request(body: &str) -> String {
+    let mut request: serde_json::Value = serde_json::from_str(body).unwrap();
+    if let Some(tools) = request["tools"].as_array_mut() {
+        tools.retain(|tool| tool["function"]["name"] != "schedule");
+    }
+    let body = request.to_string();
     let marker = "cwd defaults to the pinned invocation directory: ";
     let Some(start) = body.find(marker) else {
-        return body.to_string();
+        return body;
     };
     let rest = &body[start + marker.len()..];
     let Some(end) = rest.find(". Each command") else {
-        return body.to_string();
+        return body;
     };
     format!("{}<cwd>{}", &body[..start + marker.len()], &rest[end..])
 }
@@ -1067,7 +1072,7 @@ fn daemon_shell_resolution_failure_matches_embedded_without_a_guessed_dialect() 
     assert_eq!(remote.status.code(), Some(0), "{}", stderr(&remote));
     let bodies = stub.bodies();
     assert_eq!(bodies.len(), 2);
-    assert_eq!(normalize_tool_cwd(&bodies[0]), normalize_tool_cwd(&bodies[1]));
+    assert_eq!(normalize_shared_request(&bodies[0]), normalize_shared_request(&bodies[1]));
     let body: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
     assert_eq!(body["tools"][0]["function"]["name"], "shell");
     let description = body["tools"][0]["function"]["description"].as_str().unwrap();
@@ -1153,7 +1158,7 @@ fn daemon_reuses_gev_with_identical_snapshot_requests_and_logs() {
     // The shell tool declaration names the pinned cwd, which is the
     // client's workdir embedded and the daemon's own cwd remotely;
     // everything else must be byte-identical.
-    assert_eq!(normalize_tool_cwd(&bodies[0]), normalize_tool_cwd(&bodies[1]));
+    assert_eq!(normalize_shared_request(&bodies[0]), normalize_shared_request(&bodies[1]));
     assert!(bodies[0].contains("    1  fn alpha() {"));
     assert!(bodies[0].contains("    2      alpha_body_marker();"));
     assert!(!bodies[0].contains("1-6  fn alpha() {"));
@@ -1169,7 +1174,7 @@ fn daemon_reuses_gev_with_identical_snapshot_requests_and_logs() {
         for event in events {
             // record_seq is embedded-recorder only; bytes/sha256
             // cover the request payload, whose tool declaration
-            // names the differing pinned cwd (see normalize_tool_cwd).
+            // names the differing pinned cwd (see normalize_shared_request).
             for key in [
                 "session_id",
                 "ts",
@@ -1255,8 +1260,8 @@ fn daemon_assembles_each_context_policy_like_embedded() {
         let bodies = stub.bodies();
         assert_eq!(bodies.len(), 2, "{policy}: one request per mode");
         assert_eq!(
-            normalize_tool_cwd(&bodies[0]),
-            normalize_tool_cwd(&bodies[1]),
+            normalize_shared_request(&bodies[0]),
+            normalize_shared_request(&bodies[1]),
             "{policy}: daemon assembly == embedded"
         );
         assert_eq!(stub.dropped(), 0);
@@ -5617,6 +5622,9 @@ fn schedule_embedded_ask_round_trips_the_persisted_id_in_both_drivers() {
         let advertised = initial["tools"].as_array().unwrap();
         assert_eq!(advertised.len(), if plain { 1 } else { 2 });
         assert_eq!(advertised.last().unwrap()["function"]["name"], "schedule");
+        if plain {
+            assert!(advertised[0]["function"]["parameters"]["properties"].get("command").is_none());
+        }
         let tools: Vec<_> = follow["messages"]
             .as_array()
             .unwrap()
@@ -5642,16 +5650,62 @@ fn schedule_embedded_ask_round_trips_the_persisted_id_in_both_drivers() {
 }
 
 fn schedule_call_response(delay: u64) -> String {
+    schedule_call_arguments(serde_json::json!({"delay": delay, "action": "tada"}))
+}
+
+fn schedule_call_arguments(arguments: serde_json::Value) -> String {
     let tool = serde_json::json!({
         "choices": [{
             "delta": {"tool_calls": [{
                 "index": 0, "id": "schedule-fixture", "type": "function",
-                "function": {"name": "schedule", "arguments": serde_json::json!({"delay": delay, "action": "tada"}).to_string()}
+                "function": {"name": "schedule", "arguments": arguments.to_string()}
             }]},
             "finish_reason": "tool_calls"
         }]
     });
     sse_response(&format!("data: {tool}\n\ndata: [DONE]\n\n"))
+}
+
+#[test]
+fn daemon_refuses_a_model_shell_job_after_its_profile_disables_shell() {
+    let stub = start_response_stub(
+        vec![
+            schedule_call_arguments(serde_json::json!({"delay": 4, "command": "echo should-not-run"})),
+            sse_reply(REPLY),
+        ],
+        |_, stream, response| stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok(),
+    );
+    let home = daemon_fixture("schedule-command-revocation", &stub, "auth = \"none\"");
+    let _cleanup = StopTestDaemon(&home);
+    write_profile(&home, "timer", "provider = \"Fixture\"\n[capabilities]\nshell = true\n");
+    let output = daemon_cmd(&home, &["--no-log", "--no-sfx", "--profile", "timer", "schedule a command"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stderr(&output).contains("scheduled · shell in 4s"), "{}", stderr(&output));
+    write_profile(&home, "timer", "provider = \"Fixture\"\n[capabilities]\nshell = false\n");
+
+    let requests = stub.bodies();
+    let first: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+    let declaration = &first["tools"][1]["function"];
+    assert!(declaration["parameters"]["properties"]["command"].is_object());
+    let shell_desc = first["tools"][0]["function"]["description"].as_str().unwrap();
+    let dialect = shell_desc.split_once("Resolved shell: ").unwrap().1.split_once('.').unwrap().0;
+    assert_ne!(dialect, "unavailable");
+    assert!(declaration["description"].as_str().unwrap().contains(&format!("{dialect} command")));
+    let snapshot = daemon_config_dir(&home).join("daemon-jobs.json");
+    let started = std::time::Instant::now();
+    loop {
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
+        let run = &saved["jobs"][0];
+        if run["state"] == "failed" {
+            assert_eq!(run["last_run"]["outcome"], "refused");
+            assert_eq!(run["error"], "the submitting profile disables SHELL");
+            assert_eq!(run["last_run"]["output"], "");
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "job was not refused: {run}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(stub.dropped(), 0);
 }
 
 #[test]
@@ -5830,6 +5884,67 @@ fn daemon_jobs_corrupt_snapshot_prevents_readiness_without_replacement() {
     assert_eq!(std::fs::read(path).unwrap(), corrupt);
     let status = daemon_cmd(&home, &["daemon", "status"]);
     assert!(stdout(&status).contains("stopped"), "{}", stdout(&status));
+}
+
+#[test]
+fn daemon_shell_jobs_pin_submitter_context_and_run_in_parallel() {
+    let home = TempHome::new_without_credentials("daemon-shell-jobs");
+    let _cleanup = StopTestDaemon(&home);
+    write_profile(&home, "default", "shell_timeout_seconds = 60\n[capabilities]\nshell = false\n");
+    let start = daemon_cmd(&home, &["daemon", "start"]);
+    assert_eq!(start.status.code(), Some(0), "{}", stderr(&start));
+
+    let submit_dir = home.root.join("submitter");
+    std::fs::create_dir(&submit_dir).unwrap();
+    std::fs::write(submit_dir.join("input.txt"), "from-submitter").unwrap();
+    let submit = |args: &[&str]| {
+        home.base_command(Path::new(env!("CARGO_BIN_EXE_gev")))
+            .args(args)
+            .current_dir(&submit_dir)
+            .env("GEV_SCHEDULE_TEST_VALUE", "from-submitter-environment")
+            .env("GEV_SCHEDULE_TEST_TOKEN", "must-not-reach-the-job")
+            .output_gated().unwrap()
+    };
+    let long = "echo yes > long.started; sleep 30";
+    let started = submit(&["jobs", "add", "--in", "1s", "--run", long]);
+    assert_eq!(started.status.code(), Some(0), "{}", stderr(&started));
+    let before = std::time::Instant::now();
+    while !submit_dir.join("long.started").is_file() {
+        assert!(before.elapsed() < Duration::from_secs(10), "long command did not start");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    #[cfg(windows)]
+    let command = "pwsh -NoProfile -Command 'Get-Content -LiteralPath input.txt; Write-Output $env:GEV_SCHEDULE_TEST_VALUE; Write-Output $env:GEV_SCHEDULE_TEST_TOKEN; exit 7'";
+    #[cfg(not(windows))]
+    let command = "cat input.txt; printf '%s\n' \"$GEV_SCHEDULE_TEST_VALUE\" \"$GEV_SCHEDULE_TEST_TOKEN\"; exit 7";
+    let submitted = submit(&["jobs", "add", "--every", "1s", "--max-runs", "2", "--run", command]);
+    assert_eq!(submitted.status.code(), Some(0), "{}", stderr(&submitted));
+    let receipt = stdout(&submitted);
+    let id = receipt.trim().rsplit_once(" · id ").unwrap().1;
+    assert!(receipt.contains("shell every 1s · up to 2 runs"));
+    let snapshot = daemon_config_dir(&home).join("daemon-jobs.json");
+    let before = std::time::Instant::now();
+    loop {
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
+        let jobs = saved["jobs"].as_array().unwrap();
+        let run = jobs.iter().find(|job| job["id"] == id).unwrap();
+        if run["state"] == "failed" {
+            assert_eq!(run["repeat"]["runs"], 2);
+            assert_eq!(run["last_run"]["exit_code"], 7);
+            let output = run["last_run"]["output"].as_str().unwrap();
+            assert!(output.contains("from-submitter") && output.contains("from-submitter-environment"), "{output}");
+            assert!(!output.contains("must-not-reach-the-job"), "{output}");
+            assert!(jobs.iter().any(|job| job["state"] == "running"));
+            break;
+        }
+        assert!(before.elapsed() < Duration::from_secs(12), "repeat did not finish: {run}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let listed = daemon_cmd(&home, &["jobs"]);
+    assert!(stdout(&listed).contains("last run exited · exit 7"), "{}", stdout(&listed));
+    let stopped = daemon_cmd(&home, &["daemon", "stop"]);
+    assert_eq!(stopped.status.code(), Some(0), "{}", stderr(&stopped));
 }
 
 fn scheduled_id(output: &Output, delay_seconds: u64) -> String {

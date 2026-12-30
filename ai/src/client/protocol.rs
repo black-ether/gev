@@ -1,5 +1,8 @@
 use super::config::AiConfig;
-use crate::schedule::{ScheduleAction, ScheduleRequest, MAX_DELAY_SECONDS, MIN_DELAY_SECONDS};
+use crate::schedule::{
+    ScheduleAction, ScheduleRequest, ScheduleTrigger, MAX_COMMAND_BYTES, MAX_DELAY_SECONDS,
+    MAX_RUNS, MIN_DELAY_SECONDS,
+};
 
 /// One chat message in the API conversation.
 #[derive(Debug, Clone, PartialEq)]
@@ -72,22 +75,63 @@ pub fn shell_tool_declaration(dialect: &str, default_cwd: &str) -> serde_json::V
 }
 
 pub fn schedule_tool_declaration() -> serde_json::Value {
-    serde_json::json!({
+    schedule_tool_declaration_for(Some("shell"))
+}
+
+fn schedule_tool_declaration_for(dialect: Option<&str>) -> serde_json::Value {
+    let seconds = serde_json::json!({
+        "type": "integer", "minimum": MIN_DELAY_SECONDS, "maximum": MAX_DELAY_SECONDS
+    });
+    let mut declaration = serde_json::json!({
         "type": "function",
         "function": {
             "name": SCHEDULE_TOOL_NAME,
-            "description": "Schedule a tada sound to play once after a delay in seconds.",
+            "description": "Schedule a tada sound after a delay or at a repeating interval in seconds.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "delay": {"type": "integer", "minimum": MIN_DELAY_SECONDS, "maximum": MAX_DELAY_SECONDS},
-                    "action": {"type": "string", "enum": [ScheduleAction::Tada]}
+                    "delay": seconds,
+                    "interval": seconds,
+                    "max_runs": {"type": "integer", "minimum": 1, "maximum": MAX_RUNS},
+                    "action": {"type": "string", "enum": ["tada"]}
                 },
-                "required": ["delay", "action"],
+                "oneOf": [
+                    {"required": ["delay"], "not": {"anyOf": [
+                        {"required": ["interval"]}, {"required": ["max_runs"]}
+                    ]}},
+                    {"required": ["interval"], "not": {"required": ["delay"]}}
+                ],
+                "required": ["action"],
                 "additionalProperties": false
             }
         }
-    })
+    });
+    if let Some(dialect) = dialect {
+        let function = &mut declaration["function"];
+        function["description"] = format!(concat!(
+            "Schedule a tada sound or a {} command with a delay or repeating interval in seconds. ",
+            "Commands run detached later in the submitting directory with no terminal. ",
+            "Use gev notify to request a desktop notification."
+        ), dialect).into();
+        let parameters = &mut function["parameters"];
+        parameters["properties"]["command"] = serde_json::json!({
+            "type": "string", "minLength": 1, "maxLength": MAX_COMMAND_BYTES,
+            "description": "Command text, at most 8192 UTF-8 bytes."
+        });
+        parameters.as_object_mut().expect("parameters object").remove("required");
+        parameters["allOf"] = serde_json::json!([{"oneOf": [
+            {"required": ["action"]}, {"required": ["command"]}
+        ]}]);
+    }
+    declaration
+}
+
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
 }
 
 /// Strict typed SHELL arguments decoded from a native call's
@@ -222,14 +266,33 @@ pub(crate) fn decode_native_call_arguments(
             #[derive(serde::Deserialize)]
             #[serde(deny_unknown_fields)]
             struct Arguments {
-                delay: u64,
-                action: ScheduleAction,
+                #[serde(default, deserialize_with = "present")]
+                delay: Option<u64>,
+                #[serde(default, deserialize_with = "present")]
+                interval: Option<u64>,
+                #[serde(default, deserialize_with = "present")]
+                max_runs: Option<u64>,
+                #[serde(default, deserialize_with = "present")]
+                action: Option<String>,
+                #[serde(default, deserialize_with = "present")]
+                command: Option<String>,
             }
             let args: Arguments = serde_json::from_str(arguments_json)
                 .map_err(|error| CallArgumentError::InvalidArguments(error.to_string()))?;
-            ScheduleRequest::new(args.delay, args.action)
+            let invalid = |reason: &str| CallArgumentError::InvalidArguments(reason.into());
+            let trigger = match (args.delay, args.interval, args.max_runs) {
+                (Some(delay), None, None) => ScheduleTrigger::Once { delay },
+                (None, Some(interval), max_runs) => ScheduleTrigger::Every { interval, max_runs },
+                _ => return Err(invalid("specify exactly one of delay or interval, with max_runs only for interval")),
+            };
+            let action = match (args.action.as_deref(), args.command) {
+                (Some("tada"), None) => ScheduleAction::Tada,
+                (None, Some(command)) => ScheduleAction::Command(command),
+                _ => return Err(invalid("specify exactly one of action \"tada\" or command")),
+            };
+            ScheduleRequest::with_trigger(trigger, action)
                 .map(NativeArguments::Schedule)
-                .map_err(|error| CallArgumentError::InvalidArguments(error.into()))
+                .map_err(invalid)
         }
         _ => Err(CallArgumentError::UnknownTool(name.to_owned())),
     }
@@ -472,7 +535,9 @@ fn request_body_from_messages(
         tools.push(shell_tool_declaration(dialect, default_cwd));
     }
     if advertised.schedule {
-        tools.push(schedule_tool_declaration());
+        let dialect = advertised.shell.map(|(dialect, _)| dialect)
+            .filter(|dialect| *dialect != "unavailable");
+        tools.push(schedule_tool_declaration_for(dialect));
     }
     if !tools.is_empty() {
         body["tools"] = tools.into();

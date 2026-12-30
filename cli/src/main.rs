@@ -140,6 +140,7 @@ mod embedded;
 mod extensions;
 mod help;
 mod sfx;
+mod notify;
 mod model_cmd;
 mod model_picker;
 mod prepare;
@@ -329,6 +330,7 @@ fn run_invocation(
         }
         Some("daemon") => return daemon::daemon_command(&args[1..]),
         Some("jobs") => return daemon::jobs_command(&args[1..]),
+        Some("notify") => return notify::run(&args[1..]),
         Some("session") => return session_cmd::session_command(&text_args(&args[1..])),
         Some("model") => return model(&text_args(&args[1..])),
         Some("profile") => return profile_cmd::profile_command_route(&text_args(&args[1..])),

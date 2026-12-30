@@ -336,9 +336,7 @@
 //!   in a daemon-owned registry independent of the execution permit.
 
 mod jobs;
-pub(crate) use jobs::command::{
-    receipt_line as schedule_receipt_line, run as jobs_command, submitter as schedule_submitter,
-};
+pub(crate) use jobs::command::{run as jobs_command, submitter as schedule_submitter};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "daemon/unix.rs"]
@@ -407,7 +405,8 @@ use crate::{Selection, Turn};
 /// 12 adds job operations and the pending-job count on shutdown.
 /// 13 makes submission schedule playback and defines list and cancel.
 /// 14 makes scheduled jobs durable across daemon restarts.
-const VERSION: u16 = 14;
+/// 15 adds repeat triggers and shell jobs to the job control protocol.
+const VERSION: u16 = 15;
 const VERSION_REFUSAL: &str = "incompatible AI daemon protocol version";
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -466,13 +465,13 @@ struct Request {
 /// Lossless wire form of an OsString pair list: each name/value is
 /// hex-encoded platform bytes (Unix raw bytes; Windows UTF-16LE code
 /// units), so non-UTF-8 entries survive the JSON frame intact.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EncodedEnvironment {
     entries: Vec<EncodedEnvironmentEntry>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EncodedEnvironmentEntry {
     name: String,
@@ -2506,7 +2505,7 @@ pub(crate) fn serve() -> io::Result<()> {
     // readiness. A failed write fails startup — a
     // daemon that cannot record its identity cannot
     // be managed honestly.
-    let jobs_ready = state.jobs.start(|jobs::Action::Tada| crate::sfx::play_scheduled_tada())?;
+    let jobs_ready = state.jobs.start_jobs(Arc::clone(&executor))?;
     write_metadata(
         &root,
         &DaemonMetadata {
@@ -2906,10 +2905,12 @@ fn shutdown_daemon(
     let store = Arc::clone(store);
     let registry = Arc::clone(registry);
     let root = state.root.clone();
+    let jobs = Arc::clone(&state.jobs);
     std::thread::spawn(move || {
         // Let the reply reach the stop client before
         // the process goes away.
         std::thread::sleep(Duration::from_millis(150));
+        jobs.drain_shell_jobs(Duration::from_secs(2));
         // Drain (L7): take every retained session out
         // of the map first, then drop them — each one
         // ends exactly once, here and nowhere else.

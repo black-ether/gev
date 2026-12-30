@@ -1,23 +1,59 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gev_ai::ailog::new_session_id;
+use gev_ai::exec::ExecControl;
 use gev_ai::persist::PersistError;
-use gev_ai::schedule::validate_delay;
+use gev_ai::schedule::ScheduleTrigger;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{Lifecycle, ShutdownClaim};
 
 pub(super) mod command;
+mod shell;
 mod storage;
+use shell::{RunResult, ShellJob};
 use storage::Storage;
 
 const CAPACITY: usize = 256;
-pub(super) use gev_ai::schedule::ScheduleAction as Action;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case", try_from = "String")]
+enum Action {
+    Tada,
+    Shell,
+}
+
+impl TryFrom<String> for Action {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "tada" => Ok(Self::Tada),
+            "shell" => Ok(Self::Shell),
+            _ => Err("unknown job action"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Repeat {
+    max_runs: Option<u64>,
+    runs: u64,
+    cancel_requested: bool,
+}
+
+impl Repeat {
+    fn exhausted(&self) -> bool {
+        self.max_runs.is_some_and(|limit| self.runs >= limit)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case", try_from = "String")]
@@ -71,19 +107,43 @@ struct Job {
     finished_at_ms: Option<u64>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repeat: Option<Repeat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shell: Option<ShellJob>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_run: Option<RunResult>,
 }
 
-enum Transition {
+impl Job {
+    fn trigger(&self) -> ScheduleTrigger {
+        match &self.repeat {
+            Some(repeat) => ScheduleTrigger::Every {
+                interval: self.delay_seconds,
+                max_runs: repeat.max_runs,
+            },
+            None => ScheduleTrigger::Once { delay: self.delay_seconds },
+        }
+    }
+
+    fn public(mut self) -> Self {
+        self.shell = None;
+        self
+    }
+}
+
+enum Transition<'a> {
     Claim,
+    #[cfg(test)]
     Complete,
     Cancel,
     Expire(&'static str),
-    Fail(&'static str),
+    Fail(&'a str),
 }
 
 #[derive(Debug, Serialize)]
 struct JobError {
-    error: &'static str,
+    error: Cow<'static, str>,
     code: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     state: Option<State>,
@@ -92,9 +152,9 @@ struct JobError {
 }
 
 impl JobError {
-    fn new(code: &'static str, error: &'static str) -> Self {
+    fn new(code: &'static str, error: impl Into<Cow<'static, str>>) -> Self {
         Self {
-            error,
+            error: error.into(),
             code,
             state: None,
             id: None,
@@ -119,6 +179,7 @@ struct Registry {
     records: HashMap<String, Entry>,
     stopping: bool,
     playback_active: bool,
+    shell_controls: HashMap<String, ExecControl>,
     storage_paused: bool,
 }
 
@@ -135,11 +196,31 @@ fn due_at(now_ms: u64, delay_seconds: u64) -> Option<u64> {
 }
 
 impl Registry {
+    #[cfg(test)]
     fn submit(&mut self, delay_seconds: u64, action: Action, now_ms: u64) -> Result<Job, JobError> {
+        self.submit_job(ScheduleTrigger::Once { delay: delay_seconds }, action, None, now_ms)
+    }
+
+    fn submit_job(
+        &mut self,
+        trigger: ScheduleTrigger,
+        action: Action,
+        shell: Option<ShellJob>,
+        now_ms: u64,
+    ) -> Result<Job, JobError> {
         if self.stopping {
             return Err(JobError::stopping());
         }
-        validate_delay(delay_seconds).map_err(JobError::invalid)?;
+        trigger.validate().map_err(JobError::invalid)?;
+        let delay_seconds = trigger.seconds();
+        let repeat = match trigger {
+            ScheduleTrigger::Once { .. } => None,
+            ScheduleTrigger::Every { max_runs, .. } => Some(Repeat {
+                max_runs,
+                runs: 0,
+                cancel_requested: false,
+            }),
+        };
         let deadline = Instant::now()
             .checked_add(Duration::from_secs(delay_seconds))
             .ok_or_else(|| JobError::invalid("job deadline is out of range"))?;
@@ -172,6 +253,9 @@ impl Registry {
             fired_at_ms: None,
             finished_at_ms: None,
             error: None,
+            repeat,
+            shell,
+            last_run: None,
         };
         self.records.insert(
             job.id.clone(),
@@ -204,10 +288,14 @@ impl Registry {
         if self.stopping {
             return Err(JobError::stopping());
         }
-        let job = &self.records.get(id).ok_or_else(JobError::not_found)?.job;
+        let job = &mut self.records.get_mut(id).ok_or_else(JobError::not_found)?.job;
         match job.state {
             State::Pending => self.transition(id, Transition::Cancel, epoch_ms()?),
             State::Cancelled => Ok(job.clone()),
+            State::Running if job.repeat.is_some() => {
+                job.repeat.as_mut().expect("running repeat").cancel_requested = true;
+                Ok(job.clone())
+            }
             state => Err(JobError {
                 state: Some(state),
                 ..JobError::new("too_late", "too late to cancel job")
@@ -218,7 +306,7 @@ impl Registry {
     fn transition(
         &mut self,
         id: &str,
-        transition: Transition,
+        transition: Transition<'_>,
         now_ms: u64,
     ) -> Result<Job, JobError> {
         if self.stopping {
@@ -233,9 +321,13 @@ impl Registry {
             (State::Pending, Transition::Claim) => {
                 job.state = State::Running;
                 job.fired_at_ms = Some(now_ms);
+                if let Some(repeat) = &mut job.repeat {
+                    repeat.runs = repeat.runs.saturating_add(1);
+                }
                 return Ok(job.clone());
             }
             (State::Pending, Transition::Cancel) => job.state = State::Cancelled,
+            #[cfg(test)]
             (State::Running, Transition::Complete) => job.state = State::Done,
             (State::Pending, Transition::Expire(reason))
             | (State::Running, Transition::Fail(reason)) => {
@@ -246,6 +338,38 @@ impl Registry {
         }
         job.finished_at_ms = Some(now_ms);
         Ok(job.clone())
+    }
+
+    fn finish_attempt(&mut self, id: &str, mut result: RunResult, now_ms: u64, now: Instant) {
+        let entry = self.records.get_mut(id).expect("running job is retained");
+        let job = &mut entry.job;
+        debug_assert_eq!(job.state, State::Running);
+        let repeat = job.repeat.as_ref();
+        if repeat.is_some_and(|repeat| repeat.cancel_requested) {
+            job.state = State::Cancelled;
+        } else if repeat.is_some_and(|repeat| !repeat.exhausted()) && !result.stop_repeat {
+            match (due_at(now_ms, job.delay_seconds), now.checked_add(Duration::from_secs(job.delay_seconds))) {
+                (Some(due), Some(deadline)) => {
+                    job.state = State::Pending;
+                    job.due_at_ms = due;
+                    job.fired_at_ms = None;
+                    job.last_run = Some(result);
+                    entry.deadline = deadline;
+                    return;
+                }
+                _ => result = RunResult::failure("failed", "repeat deadline is out of range"),
+            }
+            job.state = State::Failed;
+        } else {
+            job.state = if result.error.is_some() { State::Failed } else { State::Done };
+        }
+        job.finished_at_ms = Some(now_ms);
+        if job.state == State::Failed {
+            job.error.clone_from(&result.error);
+        }
+        if job.repeat.is_some() || job.action == Action::Shell {
+            job.last_run = Some(result);
+        }
     }
 
     fn next_pending(&self) -> Option<&Entry> {
@@ -278,10 +402,28 @@ struct Envelope {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
-    Submit { delay_seconds: u64, action: Action },
+    Submit {
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        delay_seconds: Option<u64>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        interval_seconds: Option<u64>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        max_runs: Option<u64>,
+        action: Action,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        shell: Option<ShellJob>,
+    },
     Get { id: String },
     List {},
     Cancel { id: String },
+}
+
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -321,6 +463,7 @@ fn epoch_ms() -> Result<u64, JobError> {
 
 pub(super) struct Queue {
     storage: Storage,
+    root: PathBuf,
     registry: Mutex<Registry>,
     changed: Condvar,
     #[cfg(test)]
@@ -340,6 +483,7 @@ impl Queue {
         let registry = storage.load(clock)?;
         Ok(Self {
             storage,
+            root: root.to_owned(),
             registry: Mutex::new(registry),
             changed: Condvar::new(),
             #[cfg(test)]
@@ -378,9 +522,17 @@ impl Queue {
     }
 
     /// Install the worker, with startup gated on the daemon publishing its identity.
-    pub(super) fn start(
+    pub(super) fn start_jobs(self: &Arc<Self>, executor: super::ProcessExecutor) -> io::Result<mpsc::Sender<()>> {
+        let root = self.root.clone();
+        self.start(crate::sfx::play_scheduled_tada, move |shell, control| {
+            shell.execute(&root, &executor, control)
+        })
+    }
+
+    fn start(
         self: &Arc<Self>,
-        play: impl FnMut(Action) -> Result<(), &'static str> + Send + 'static,
+        play: impl FnMut() -> Result<(), &'static str> + Send + 'static,
+        execute: impl Fn(ShellJob, ExecControl) -> RunResult + Send + Sync + 'static,
     ) -> io::Result<mpsc::Sender<()>> {
         let (ready, wait) = mpsc::channel();
         let queue = Arc::clone(self);
@@ -388,13 +540,18 @@ impl Queue {
             .name("gev-jobs".into())
             .spawn(move || {
                 if wait.recv().is_ok() {
-                    queue.run(play);
+                    queue.run(play, execute);
                 }
             })?;
         Ok(ready)
     }
 
-    fn run(&self, mut play: impl FnMut(Action) -> Result<(), &'static str>) {
+    fn run(
+        self: &Arc<Self>,
+        mut play: impl FnMut() -> Result<(), &'static str>,
+        execute: impl Fn(ShellJob, ExecControl) -> RunResult + Send + Sync + 'static,
+    ) {
+        let execute = Arc::new(execute);
         let mut registry = self.registry.lock().unwrap();
         while !registry.stopping {
             let Some(entry) = registry.next_pending() else {
@@ -416,22 +573,51 @@ impl Queue {
             if self.commit(&mut registry, next, &id).is_err() {
                 continue;
             }
-            registry.playback_active = true;
-            drop(registry);
-
-            let transition = match play(job.action) {
-                Ok(()) => Transition::Complete,
-                Err(reason) => Transition::Fail(reason),
-            };
-            registry = self.registry.lock().unwrap();
-            let finished_at_ms = epoch_ms().unwrap_or(fired_at_ms);
-            registry.playback_active = false;
-            if !registry.storage_paused {
-                let mut next = registry.clone();
-                next.transition(&id, transition, finished_at_ms)
-                    .expect("the running job is retained and prevents shutdown during playback");
-                let _ = self.commit(&mut registry, next, &id);
+            if let Some(shell) = job.shell {
+                let control = ExecControl::new();
+                registry.shell_controls.insert(id.clone(), control.clone());
+                let queue = Arc::clone(self);
+                let worker_id = id.clone();
+                let execute = Arc::clone(&execute);
+                let spawned = std::thread::Builder::new().name("gev-shell-job".into()).spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(shell, control)))
+                        .unwrap_or_else(|_| RunResult::failure("uncertain", "shell job worker terminated unexpectedly"));
+                    queue.complete_worker(&worker_id, fired_at_ms, result);
+                });
+                if spawned.is_err() {
+                    registry.shell_controls.remove(&id);
+                    self.record_completion(&mut registry, &id, fired_at_ms, RunResult::failure(
+                        "spawn_failed", "could not start shell job worker",
+                    ));
+                }
+            } else {
+                registry.playback_active = true;
+                drop(registry);
+                let result = match play() {
+                    Ok(()) => RunResult::complete(),
+                    Err(reason) => RunResult::failure("failed", reason),
+                };
+                registry = self.registry.lock().unwrap();
+                registry.playback_active = false;
+                self.record_completion(&mut registry, &id, fired_at_ms, result);
             }
+        }
+    }
+
+    fn complete_worker(&self, id: &str, fired_at_ms: u64, result: RunResult) {
+        let mut registry = self.registry.lock().unwrap();
+        registry.shell_controls.remove(id);
+        self.record_completion(&mut registry, id, fired_at_ms, result);
+        self.changed.notify_all();
+    }
+
+    fn record_completion(&self, registry: &mut Registry, id: &str, fired_at_ms: u64, result: RunResult) {
+        // Leave an interrupted shutdown claim for restart recovery. A worker
+        // with a known result can still commit it during the cleanup window.
+        if !registry.storage_paused && !(registry.stopping && result.outcome == "cancelled") {
+            let mut next = registry.clone();
+            next.finish_attempt(id, result, epoch_ms().unwrap_or(fired_at_ms), Instant::now());
+            let _ = self.commit(registry, next, id);
         }
     }
 
@@ -443,6 +629,9 @@ impl Queue {
         let claim = lifecycle.claim_shutdown();
         let pending = if matches!(claim, ShutdownClaim::Claimed) {
             let pending = registry.begin_shutdown();
+            for control in registry.shell_controls.values() {
+                control.cancel();
+            }
             self.changed.notify_one();
             pending
         } else {
@@ -451,8 +640,23 @@ impl Queue {
         (claim, pending)
     }
 
+    pub(super) fn drain_shell_jobs(&self, budget: Duration) {
+        let registry = self.registry.lock().unwrap();
+        let _ = self.changed.wait_timeout_while(registry, budget, |registry| {
+            !registry.shell_controls.is_empty()
+        });
+    }
+
     pub(super) fn handle_control(&self, raw: &[u8], job: &Value) -> Value {
-        let reply = parse_request(raw, job).and_then(|request| {
+        let reply = parse_request(raw, job).and_then(|mut request| {
+            if let Request::Submit { action, shell, .. } = &mut request {
+                match (action, shell) {
+                    (Action::Tada, None) => {}
+                    (Action::Shell, Some(shell)) => shell.prepare_to_store(&self.root)
+                        .map_err(|reason| JobError::new("invalid_job", reason))?,
+                    _ => return Err(JobError::invalid("job action and shell parameters disagree")),
+                }
+            }
             let mut registry = self.registry.lock().unwrap();
             if registry.storage_paused
                 && matches!(request, Request::Submit { .. } | Request::Cancel { .. })
@@ -465,16 +669,24 @@ impl Queue {
             match request {
                 Request::Submit {
                     delay_seconds,
+                    interval_seconds,
+                    max_runs,
                     action,
+                    shell,
                 } => {
+                    let trigger = match (delay_seconds, interval_seconds, max_runs) {
+                        (Some(delay), None, None) => ScheduleTrigger::Once { delay },
+                        (None, Some(interval), max_runs) => ScheduleTrigger::Every { interval, max_runs },
+                        _ => return Err(JobError::invalid("expected one trigger, with max_runs only for repeats")),
+                    };
                     let mut next = registry.clone();
-                    let job = next.submit(delay_seconds, action, epoch_ms()?)?;
+                    let job = next.submit_job(trigger, action, shell, epoch_ms()?)?;
                     self.commit(&mut registry, next, &job.id)?;
                     self.changed.notify_one();
-                    Ok(Reply::Job(job))
+                    Ok(Reply::Job(job.public()))
                 }
-                Request::Get { id } => registry.get(&id).map(Reply::Job),
-                Request::List {} => Ok(Reply::Jobs(registry.list())),
+                Request::Get { id } => registry.get(&id).map(|job| Reply::Job(job.public())),
+                Request::List {} => Ok(Reply::Jobs(registry.list().into_iter().map(Job::public).collect())),
                 Request::Cancel { id } => {
                     let mut next = registry.clone();
                     let job = next.cancel(&id)?;
@@ -482,7 +694,7 @@ impl Queue {
                         self.commit(&mut registry, next, &id)?;
                         self.changed.notify_one();
                     }
-                    Ok(Reply::Job(job))
+                    Ok(Reply::Job(job.public()))
                 }
             }
         });
@@ -524,12 +736,12 @@ mod tests {
         let (playing, started) = mpsc::channel();
         let (finish, playback) = mpsc::channel();
         let ready = queue
-            .start(move |action| {
-                playing.send(action).map_err(|_| "stub observer closed")?;
+            .start(move || {
+                playing.send(Action::Tada).map_err(|_| "stub observer closed")?;
                 playback
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap_or(Err("stub timed out"))
-            })
+            }, |_, _| panic!("unexpected shell action"))
             .unwrap();
         (ready, started, finish)
     }
@@ -768,6 +980,73 @@ mod tests {
             queue.claim_shutdown(&Lifecycle::new()),
             (ShutdownClaim::Claimed, 1)
         ));
+    }
+
+    #[test]
+    fn a_running_repeat_can_be_cancelled_without_interrupting_its_attempt() {
+        let queue = Arc::new(Queue::default());
+        let (ready, playing, finish) = stub_worker(&queue);
+        let submitted = control(&queue, json!({
+            "op": "submit", "interval_seconds": 1, "max_runs": 4, "action": "tada"
+        }));
+        let id = submitted["job"]["id"].as_str().unwrap();
+        ready.send(()).unwrap();
+        playing.recv_timeout(Duration::from_secs(5)).unwrap();
+        finish.send(Err("stub failed")).unwrap();
+        let pending = await_job(&queue, id, "pending");
+        assert_eq!(pending["repeat"]["runs"], 1);
+        assert_eq!(pending["last_run"]["error"], "stub failed");
+
+        playing.recv_timeout(Duration::from_secs(5)).unwrap();
+        let cancel = control(&queue, json!({"op": "cancel", "id": id}));
+        assert_eq!(cancel["job"]["state"], "running");
+        assert_eq!(cancel["job"]["repeat"]["cancel_requested"], true);
+        let snapshot: Value = serde_json::from_slice(
+            &std::fs::read(queue.root.join("daemon-jobs.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(snapshot["jobs"][0]["repeat"]["cancel_requested"], true);
+        finish.send(Ok(())).unwrap();
+        let cancelled = await_job(&queue, id, "cancelled");
+        assert_eq!(cancelled["repeat"]["runs"], 2);
+        assert_eq!(cancelled["last_run"]["outcome"], "completed");
+        queue.claim_shutdown(&Lifecycle::new());
+    }
+
+    #[test]
+    fn repeat_recovery_rearms_from_restart_and_reads_legacy_sound_records() {
+        let root = gev_ai::temp::TestDir::new("gev-repeat-recovery");
+        let now = 100_000;
+        let instant = Instant::now();
+        let mut saved = Registry::default();
+        let legacy = saved.submit(60, Action::Tada, now).unwrap();
+        let snapshot = root.path().join("daemon-jobs.json");
+        std::fs::write(&snapshot, serde_json::to_vec(&json!({
+            "schema_version": 1, "jobs": [&legacy],
+        })).unwrap()).unwrap();
+        let clock = || Ok((now, instant));
+        let storage = Storage::open(root.path()).unwrap();
+        assert_eq!(storage.load(clock).unwrap().get(&legacy.id).unwrap(), legacy);
+
+        let repeat = |max_runs| ScheduleTrigger::Every { interval: 3, max_runs };
+        let missed = saved.submit_job(repeat(None), Action::Tada, None, now - 10_000).unwrap();
+        let interrupted = saved.submit_job(repeat(Some(2)), Action::Tada, None, now - 10_000).unwrap();
+        let exhausted = saved.submit_job(repeat(Some(1)), Action::Tada, None, now - 10_000).unwrap();
+        for id in [&interrupted.id, &exhausted.id] {
+            saved.transition(id, Transition::Claim, now - 7000).unwrap();
+        }
+        storage.write(&saved).unwrap();
+        let restored = storage.load(clock).unwrap();
+        assert_eq!(restored.get(&legacy.id).unwrap(), legacy);
+        for id in [&missed.id, &interrupted.id] {
+            let job = restored.get(id).unwrap();
+            assert_eq!((job.state, job.due_at_ms), (State::Pending, now + 3000));
+            assert_eq!(restored.records[id].deadline, instant + Duration::from_secs(3));
+        }
+        let recovered = restored.get(&interrupted.id).unwrap();
+        assert_eq!(recovered.repeat.unwrap().runs, 1);
+        assert_eq!(recovered.last_run.unwrap().outcome, "interrupted");
+        assert_eq!(restored.get(&exhausted.id).unwrap().state, State::Failed);
+        assert_eq!(storage.load(clock).unwrap().list(), restored.list());
     }
 
     #[test]

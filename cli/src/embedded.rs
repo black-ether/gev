@@ -250,7 +250,7 @@ impl Captured {
             self.answer.apply(outcome);
             if let Outcome::ScheduleAccepted(receipt) = outcome {
                 if quiet.is_none() {
-                    let line = crate::daemon::schedule_receipt_line(receipt);
+                    let line = format!("gev: {receipt}");
                     if let Some(live) = live {
                         let _ = live.writer().write_all(format!("{line}\n").as_bytes());
                     } else {

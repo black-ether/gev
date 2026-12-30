@@ -119,6 +119,22 @@ pub(crate) fn credential_names(
     state_path: Option<&Path>,
     config: &AiConfig,
 ) -> Result<Vec<OsString>, String> {
+    load_credential_names(ai_path, state_path, config, false)
+}
+
+pub(crate) fn job_credential_names(
+    root: &Path,
+    config: &AiConfig,
+) -> Result<Vec<OsString>, String> {
+    load_credential_names(&root.join("ai.toml"), Some(&root.join("state.toml")), config, true)
+}
+
+fn load_credential_names(
+    ai_path: &Path,
+    state_path: Option<&Path>,
+    config: &AiConfig,
+    allow_missing_config: bool,
+) -> Result<Vec<OsString>, String> {
     let state = match state_path {
         Some(path) => gev_ai::aistate::read_document_checked(path).map_err(|reason| {
             format!(
@@ -135,8 +151,14 @@ pub(crate) fn credential_names(
         .as_ref()
         .map(gev_ai::aistate::parse_ai_value)
         .unwrap_or_default();
-    let (_, file_names) = std::fs::read_to_string(ai_path)
-        .ok()
+    let config_text = match std::fs::read_to_string(ai_path) {
+        Ok(text) => Some(text),
+        Err(error) if allow_missing_config && error.kind() == std::io::ErrorKind::NotFound => {
+            Some(String::new())
+        }
+        Err(_) => None,
+    };
+    let (_, file_names) = config_text
         .and_then(|text| AiProviders::from_toml_str_with_credential_names(&text))
         .map_or_else(
             || (AiProviders::default(), None),
