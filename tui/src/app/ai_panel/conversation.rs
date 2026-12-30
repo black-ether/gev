@@ -449,6 +449,7 @@ impl Model {
             // wire shell execution yet ignore them (no execution
             // wiring in SE1).
             ai::Outcome::NativeToolSettled { .. }
+            | ai::Outcome::ScheduleAccepted(_)
             | ai::Outcome::ExecutionOutput { .. }
             | ai::Outcome::ExecutionStarted { .. }
             | ai::Outcome::FileChanges { .. }

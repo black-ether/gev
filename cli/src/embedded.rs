@@ -65,6 +65,7 @@ pub(crate) struct ShellAsk<'a> {
     pub target: &'a TargetInfo,
     pub raw: bool,
     pub quiet: bool,
+    pub schedule: Option<gev_ai::schedule::ScheduleSubmitter>,
 }
 
 pub(crate) fn run_one_shot(
@@ -127,6 +128,11 @@ pub(crate) fn run_one_shot(
         let mut driver = Driver::new_embedded(
             ask.config, ask.store, ask.prompt, gev_ai::context::HostPromptKind::Cli, ask.logging,
         );
+        if let Some(submit) = ask.schedule {
+            driver
+                .attach_schedule_submitter(submit)
+                .expect("new one-shot session");
+        }
         let mut turn = Turn::default();
         turn.sfx = crate::sfx::Sfx::new(sfx_on);
         let mut quiet_display = live::QuietDisplay::default();
@@ -242,6 +248,16 @@ impl Captured {
     ) {
         for outcome in batch {
             self.answer.apply(outcome);
+            if let Outcome::ScheduleAccepted(receipt) = outcome {
+                if quiet.is_none() {
+                    let line = crate::daemon::schedule_receipt_line(receipt);
+                    if let Some(live) = live {
+                        let _ = live.writer().write_all(format!("{line}\n").as_bytes());
+                    } else {
+                        eprintln!("{line}");
+                    }
+                }
+            }
             if let Outcome::ExecutionCompleted { execution_id, .. } = outcome {
                 if let Some(facts) = session.retirement_summary_for(*execution_id) {
                     self.commands.push(facts);
@@ -418,6 +434,12 @@ impl EmbeddedOwner {
         owner.report = true;
         let quiet = ask.quiet;
         Ok(owner.run_bound(interrupt, sink, |owner| {
+            if let Some(submit) = ask.schedule {
+                owner
+                    .driver
+                    .attach_schedule_submitter(submit)
+                    .map_err(|_| "schedule submitter attachment refused")?;
+            }
             if let Some(scope) = &scope {
                 owner.driver.attach_exec_scope(scope.clone())
                     .map_err(|_| "embedded shell scope attachment refused")?;

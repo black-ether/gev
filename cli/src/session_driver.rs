@@ -606,6 +606,13 @@ impl Driver {
         self.session.attach_executor(executor)
     }
 
+    pub(crate) fn attach_schedule_submitter(
+        &mut self,
+        submit: gev_ai::schedule::ScheduleSubmitter,
+    ) -> Result<(), gev_ai::session::LoggerAttachRefusal> {
+        self.session.attach_schedule_submitter(submit)
+    }
+
     pub(crate) fn set_execution_environment(
         &mut self,
         env: Vec<(std::ffi::OsString, std::ffi::OsString)>,

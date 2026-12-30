@@ -593,6 +593,8 @@ pub struct AiConfig {
     pub shell_timeout_seconds: u64,
     /// Profile recording switch (`recording = "on"|"off"`, default on).
     pub recording: bool,
+    /// Allow scheduling on hosts that install a schedule submitter.
+    pub schedule_tool: bool,
     /// Profile markdown rendering default (`markdown = "on"|"off"`, default on).
     pub markdown: bool,
     /// Profile quiet output default (`quiet = "on"|"off"`, default off).
@@ -702,6 +704,7 @@ impl Default for AiConfig {
             temperature: None,
             shell_timeout_seconds: DEFAULT_SHELL_TIMEOUT_SECONDS,
             recording: DEFAULT_RECORDING,
+            schedule_tool: crate::schedule::DEFAULT_SCHEDULE_TOOL,
             markdown: DEFAULT_MARKDOWN,
             quiet: DEFAULT_QUIET,
             config_path: None,
@@ -1687,6 +1690,7 @@ pub fn config_for(
         temperature: None,
         shell_timeout_seconds: DEFAULT_SHELL_TIMEOUT_SECONDS,
         recording: DEFAULT_RECORDING,
+        schedule_tool: crate::schedule::DEFAULT_SCHEDULE_TOOL,
         markdown: DEFAULT_MARKDOWN,
         quiet: DEFAULT_QUIET,
         config_path: None,

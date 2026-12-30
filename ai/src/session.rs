@@ -33,6 +33,7 @@ use super::exec::{
     OutputSnapshot, PreparedExecRequest, ShellExecutor, ShutdownOutcome,
     StreamCaptureReport,
 };
+use crate::schedule::{ScheduleReceipt, ScheduleSubmitter};
 
 /// The whole-request soft cap, in estimated tokens: a
 /// first Enter over the cap only warns; a second sends.
@@ -303,6 +304,9 @@ pub struct TurnSummary {
 /// happened inside the session.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Outcome {
+    /// An embedded host acknowledged a scheduled job.
+    #[serde(skip)]
+    ScheduleAccepted(ScheduleReceipt),
     /// One native slot settled. Execution and custody evidence use the execution ID.
     NativeToolSettled {
         invocation_id: InvocationId,
@@ -744,7 +748,9 @@ pub struct Session {
     /// Tool consumptions carried by the in-flight round, reused if a length
     /// rejection redispatches that round.
     inflight_consumes: Vec<ailog::ToolConsumption>,
-    shell_advertised: bool,
+    advertised_tools: native::AdvertisedTools,
+    schedule_submitter: Option<ScheduleSubmitter>,
+    schedule_in_flight: Option<native::ScheduleInFlight>,
     pending_batch: Option<PendingBatch>,
     replay_blocked: bool,
     sent_invalid_arguments: bool,
@@ -943,7 +949,9 @@ impl Session {
             textual_tool_nudges: 0,
             textual_tool_executions: 0,
             inflight_consumes: Vec::new(),
-            shell_advertised: false,
+            advertised_tools: native::AdvertisedTools::default(),
+            schedule_submitter: None,
+            schedule_in_flight: None,
             pending_batch: None,
             replay_blocked: false,
             sent_invalid_arguments: false,
@@ -1258,6 +1266,17 @@ impl Session {
         self.store = Some(store);
     }
 
+    pub fn attach_schedule_submitter(
+        &mut self,
+        submitter: ScheduleSubmitter,
+    ) -> Result<(), LoggerAttachRefusal> {
+        if self.active_turn.is_some() {
+            return Err(LoggerAttachRefusal::TurnActive);
+        }
+        self.schedule_submitter = Some(submitter);
+        Ok(())
+    }
+
     /// Refusal for executor/scope/sink replacement while an
     /// execution is live or its custody is unresolved (SE2a.3-C1,
     /// B13; decision 1).
@@ -1478,14 +1497,14 @@ impl Session {
             self.cap_warned = true;
             return SendOutcome::CapWarning { est_tokens: est };
         }
-        let shell_advertised = self.shell_available(&cfg);
+        let advertised = self.tools_available(&cfg);
         if self.replay_blocked {
             return SendOutcome::Refused(Refusal::ReplayRequiresReset);
         }
         let user = messages.into_iter().last().map(|last| Message::user(last.content));
         let outbound = match self.build_outbound(
             &cfg,
-            shell_advertised,
+            advertised,
             user.iter(),
             native::ProjectionMode::Normal,
         ) {
@@ -1567,7 +1586,7 @@ impl Session {
         self.history.extend(user);
         let detection_cfg = cfg.clone();
         self.turn_config = Some(cfg);
-        self.shell_advertised = shell_advertised;
+        self.advertised_tools = advertised;
         self.turn_request_seq = 0;
         self.start_context_detection_if_needed(&detection_cfg, dispatch_key.clone());
         self.dispatch_with(dispatch_key, outbound, &[], false);
@@ -2103,6 +2122,13 @@ impl Session {
             )
     }
 
+    fn tools_available(&self, cfg: &AiConfig) -> native::AdvertisedTools {
+        native::AdvertisedTools {
+            shell: self.shell_available(cfg),
+            schedule: cfg.schedule_tool && self.schedule_submitter.is_some(),
+        }
+    }
+
     fn turn_system(&self, cfg: &AiConfig) -> String {
         match &self.system_prompt {
             Some((content, kind)) => {
@@ -2279,7 +2305,7 @@ impl Session {
             body,
             tx,
             cancel.clone(),
-            self.shell_advertised,
+            self.advertised_tools.any(),
             trace,
             Some(facts.clone()),
         ));
@@ -2388,7 +2414,7 @@ impl Session {
         self.tool_trims.fail_dispatch();
         self.active_turn = None;
         self.turn_config = None;
-        self.shell_advertised = false;
+        self.advertised_tools = native::AdvertisedTools::default();
         if let (Some(log), Some(tid)) = (self.log.clone(), self.log_turn.take()) {
             log.turn_end(tid, "cancelled");
         }
@@ -2433,7 +2459,7 @@ impl Session {
                 time_to_first_token_ms: ttft_ms,
                 usage: usage.as_deref(),
                 error: None,
-                native: self.shell_advertised.then_some(None),
+                native: self.advertised_tools.any().then_some(None),
                 response: Some((&self.cur_answer, &self.cur_reasoning, true)),
             });
         }
@@ -3331,7 +3357,7 @@ impl Session {
         };
         let outbound = match self.build_outbound(
             &cfg,
-            self.shell_advertised,
+            self.advertised_tools,
             [],
             native::ProjectionMode::Recovery,
         ) {
@@ -3367,7 +3393,7 @@ impl Session {
         self.cancel = None;
         self.tool_trims.fail_dispatch();
         self.turn_config = None;
-        self.shell_advertised = false;
+        self.advertised_tools = native::AdvertisedTools::default();
         self.active_turn = None;
         self.request_projected_bytes = None;
         self.round_recovery_attempted = false;
@@ -3492,6 +3518,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        drop(self.schedule_in_flight.take());
         if self.state_persistence && self.active_turn.is_none() && self.rx.is_none() {
             self.save_state_best_effort();
         }

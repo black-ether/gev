@@ -1,4 +1,5 @@
 use super::config::AiConfig;
+use crate::schedule::{ScheduleAction, ScheduleRequest, MAX_DELAY_SECONDS, MIN_DELAY_SECONDS};
 
 /// One chat message in the API conversation.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +31,7 @@ impl ChatMessage {
 
 /// The single native SHELL tool name.
 pub const SHELL_TOOL_NAME: &str = "shell";
+pub const SCHEDULE_TOOL_NAME: &str = "schedule";
 
 /// Native response allocation bounds. They are checked before a
 /// partial assembly can be admitted or turned into a completed
@@ -63,6 +65,25 @@ pub fn shell_tool_declaration(dialect: &str, default_cwd: &str) -> serde_json::V
                     "timeout_s": {"type": "integer", "minimum": 1, "description": "Optional. Omit: the default is 300 seconds. Only set it for a command known to need longer."}
                 },
                 "required": ["command"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+pub fn schedule_tool_declaration() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": SCHEDULE_TOOL_NAME,
+            "description": "Schedule a tada sound to play once after a delay in seconds.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "delay": {"type": "integer", "minimum": MIN_DELAY_SECONDS, "maximum": MAX_DELAY_SECONDS},
+                    "action": {"type": "string", "enum": [ScheduleAction::Tada]}
+                },
+                "required": ["delay", "action"],
                 "additionalProperties": false
             }
         }
@@ -149,7 +170,13 @@ pub struct NativeCall {
     pub provider_index: usize,
     pub extras: serde_json::Map<String, serde_json::Value>,
     pub function_extras: serde_json::Map<String, serde_json::Value>,
-    pub decoded_arguments: Result<ShellToolArguments, CallArgumentError>,
+    pub decoded_arguments: Result<NativeArguments, CallArgumentError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeArguments {
+    Shell(ShellToolArguments),
+    Schedule(ScheduleRequest),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -186,11 +213,25 @@ impl std::fmt::Display for CallArgumentError {
 pub(crate) fn decode_native_call_arguments(
     name: &str,
     arguments_json: &str,
-) -> Result<ShellToolArguments, CallArgumentError> {
-    if name == SHELL_TOOL_NAME {
-        decode_shell_arguments(arguments_json).map_err(CallArgumentError::InvalidArguments)
-    } else {
-        Err(CallArgumentError::UnknownTool(name.to_owned()))
+) -> Result<NativeArguments, CallArgumentError> {
+    match name {
+        SHELL_TOOL_NAME => decode_shell_arguments(arguments_json)
+            .map(NativeArguments::Shell)
+            .map_err(CallArgumentError::InvalidArguments),
+        SCHEDULE_TOOL_NAME => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Arguments {
+                delay: u64,
+                action: ScheduleAction,
+            }
+            let args: Arguments = serde_json::from_str(arguments_json)
+                .map_err(|error| CallArgumentError::InvalidArguments(error.to_string()))?;
+            ScheduleRequest::new(args.delay, args.action)
+                .map(NativeArguments::Schedule)
+                .map_err(|error| CallArgumentError::InvalidArguments(error.into()))
+        }
+        _ => Err(CallArgumentError::UnknownTool(name.to_owned())),
     }
 }
 
@@ -403,13 +444,19 @@ pub fn build_request_body(cfg: &AiConfig, messages: &[ChatMessage]) -> serde_jso
         .iter()
         .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
         .collect();
-    request_body_from_messages(cfg, msgs, None)
+    request_body_from_messages(cfg, msgs, NativeTools::default())
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NativeTools<'a> {
+    pub shell: Option<(&'a str, &'a str)>,
+    pub schedule: bool,
 }
 
 fn request_body_from_messages(
     cfg: &AiConfig,
     msgs: Vec<serde_json::Value>,
-    shell: Option<(&str, &str)>,
+    advertised: NativeTools<'_>,
 ) -> serde_json::Value {
     let mut body = serde_json::json!({
         "model": cfg.model,
@@ -420,8 +467,15 @@ fn request_body_from_messages(
     if let Some(temperature) = cfg.temperature {
         body["temperature"] = serde_json::json!(temperature);
     }
-    if let Some((dialect, default_cwd)) = shell {
-        body["tools"] = serde_json::json!([shell_tool_declaration(dialect, default_cwd)]);
+    let mut tools = Vec::new();
+    if let Some((dialect, default_cwd)) = advertised.shell {
+        tools.push(shell_tool_declaration(dialect, default_cwd));
+    }
+    if advertised.schedule {
+        tools.push(schedule_tool_declaration());
+    }
+    if !tools.is_empty() {
+        body["tools"] = tools.into();
     }
     body
 }
@@ -440,6 +494,21 @@ pub fn build_native_request_body(
     cfg: &AiConfig,
     messages: &[Message],
     shell: Option<(&str, &str)>,
+) -> serde_json::Value {
+    build_request_with_tools(
+        cfg,
+        messages,
+        NativeTools {
+            shell,
+            schedule: false,
+        },
+    )
+}
+
+pub(crate) fn build_request_with_tools(
+    cfg: &AiConfig,
+    messages: &[Message],
+    advertised: NativeTools<'_>,
 ) -> serde_json::Value {
     let mut msgs = Vec::new();
     for message in messages {
@@ -510,7 +579,7 @@ pub fn build_native_request_body(
             }
         }
     }
-    request_body_from_messages(cfg, msgs, shell)
+    request_body_from_messages(cfg, msgs, advertised)
 }
 
 /// The request body's exact bytes. The client sends

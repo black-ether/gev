@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gev_ai::ailog::new_session_id;
 use gev_ai::persist::PersistError;
+use gev_ai::schedule::validate_delay;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -16,22 +17,31 @@ mod storage;
 use storage::Storage;
 
 const CAPACITY: usize = 256;
-const MAX_DELAY_SECONDS: u64 = 86_400;
+pub(super) use gev_ai::schedule::ScheduleAction as Action;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Action {
-    Tada,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", try_from = "String")]
 enum State {
     Pending,
     Running,
     Done,
     Cancelled,
     Failed,
+}
+
+impl TryFrom<String> for State {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "pending" => Ok(Self::Pending),
+            "running" => Ok(Self::Running),
+            "done" => Ok(Self::Done),
+            "cancelled" => Ok(Self::Cancelled),
+            "failed" => Ok(Self::Failed),
+            _ => Err("unknown job state"),
+        }
+    }
 }
 
 impl State {
@@ -129,11 +139,7 @@ impl Registry {
         if self.stopping {
             return Err(JobError::stopping());
         }
-        if !(1..=MAX_DELAY_SECONDS).contains(&delay_seconds) {
-            return Err(JobError::invalid(
-                "delay_seconds must be an integer from 1 through 86400",
-            ));
-        }
+        validate_delay(delay_seconds).map_err(JobError::invalid)?;
         let deadline = Instant::now()
             .checked_add(Duration::from_secs(delay_seconds))
             .ok_or_else(|| JobError::invalid("job deadline is out of range"))?;
@@ -499,6 +505,7 @@ impl Default for Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gev_ai::schedule::MAX_DELAY_SECONDS;
     use storage::WriteFault;
 
     fn control(queue: &Queue, job: Value) -> Value {

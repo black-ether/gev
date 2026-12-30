@@ -848,11 +848,11 @@ mod tests {
             provider_index: 1,
             extras,
             function_extras,
-            decoded_arguments: Ok(ShellToolArguments {
+            decoded_arguments: Ok(crate::client::NativeArguments::Shell(ShellToolArguments {
                 command: "seq 1 3".into(),
                 cwd: None,
                 timeout_s: None,
-            }),
+            })),
         }];
         let mut reasoning_details = Vec::new();
         reasoning_details.push(Value::String("reasoning detail".into()));
@@ -1415,7 +1415,7 @@ mod tests {
         let outbound_before = session
             .build_outbound(
                 &cfg,
-                session.shell_available(&cfg),
+                session.tools_available(&cfg),
                 [],
                 super::super::native::ProjectionMode::Normal,
             )
@@ -1446,7 +1446,7 @@ mod tests {
         let outbound_after = resumed
             .build_outbound(
                 &cfg,
-                resumed.shell_available(&cfg),
+                resumed.tools_available(&cfg),
                 [],
                 super::super::native::ProjectionMode::Normal,
             )
@@ -1520,7 +1520,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_re_derives_native_call_arguments_and_keeps_error_variants() {
+    fn resume_re_derives_shell_and_schedule_arguments_and_keeps_error_variants() {
         let tmp = crate::temp::TestDir::new("state-resume-decode");
         let logger = AiLogger::create(&tmp.join("logs-decode")).unwrap();
         let cfg = sample_config(&tmp);
@@ -1530,6 +1530,7 @@ mod tests {
         session.enable_state_persistence();
         let valid_json = r#"{"command":"echo hi","cwd":"work","timeout_s":5}"#;
         let invalid_json = r#"{"command":"echo","extra":true}"#;
+        let schedule_json = r#"{"delay":10,"action":"tada"}"#;
         let replay = ReasoningReplay {
             reasoning_content: Some("reasoning content".into()),
             reasoning: Some("reasoning".into()),
@@ -1549,11 +1550,11 @@ mod tests {
                 provider_index: 0,
                 extras: Map::new(),
                 function_extras: Map::new(),
-                decoded_arguments: Ok(ShellToolArguments {
+                decoded_arguments: Ok(crate::client::NativeArguments::Shell(ShellToolArguments {
                     command: "echo hi".into(),
                     cwd: Some("work".into()),
                     timeout_s: Some(5),
-                }),
+                })),
             },
             NativeCall {
                 provider_call_id: "invalid".into(),
@@ -1575,6 +1576,19 @@ mod tests {
                 function_extras: Map::new(),
                 decoded_arguments: Err(CallArgumentError::UnknownTool("other".into())),
             },
+            NativeCall {
+                provider_call_id: "scheduled".into(),
+                name: "schedule".into(),
+                arguments_json: schedule_json.into(),
+                ordinal: 3,
+                provider_index: 3,
+                extras: Map::new(),
+                function_extras: Map::new(),
+                decoded_arguments: crate::client::decode_native_call_arguments(
+                    "schedule",
+                    schedule_json,
+                ),
+            },
         ];
         session.history = vec![Message::Assistant {
             text: Some("calls".into()),
@@ -1593,7 +1607,7 @@ mod tests {
             } => {
                 assert_eq!(reasoning_replay.as_ref().unwrap().reasoning_content.as_deref(), Some("reasoning content"));
                 assert_eq!(reasoning_replay.as_ref().unwrap().extras["k"], Value::Bool(true));
-                assert_eq!(calls.len(), 3);
+                assert_eq!(calls.len(), 4);
                 assert_eq!(
                     calls[0].decoded_arguments,
                     crate::client::decode_native_call_arguments("shell", valid_json)
@@ -1613,6 +1627,11 @@ mod tests {
                 assert!(matches!(
                     &calls[2].decoded_arguments,
                     Err(CallArgumentError::UnknownTool(name)) if name == "other"
+                ));
+                assert_eq!(calls[3].arguments_json, schedule_json);
+                assert!(matches!(
+                    calls[3].decoded_arguments,
+                    Ok(crate::client::NativeArguments::Schedule(args)) if args.delay_seconds() == 10
                 ));
             }
             other => panic!("unexpected message: {other:?}"),

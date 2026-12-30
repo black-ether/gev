@@ -965,7 +965,10 @@ fn render_executions(history: &[Message]) -> String {
             Message::Assistant { calls, .. } => {
                 for call in calls {
                     let command = match &call.decoded_arguments {
-                        Ok(args) => args.command.clone(),
+                        Ok(crate::client::NativeArguments::Shell(args)) => args.command.clone(),
+                        Ok(crate::client::NativeArguments::Schedule(_)) => {
+                            format!("schedule {}", call.arguments_json)
+                        }
                         Err(_) => call.arguments_json.clone(),
                     };
                     pending.push((call.provider_call_id.clone(), command));
@@ -1199,7 +1202,7 @@ mod tests {
             provider_index: 0,
             extras: Default::default(),
             function_extras: Default::default(),
-            decoded_arguments: Ok(args),
+            decoded_arguments: Ok(crate::client::NativeArguments::Shell(args)),
         };
         let result = ToolResult {
             provider_call_id: "call_1".to_string(),

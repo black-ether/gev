@@ -155,5 +155,6 @@ pub mod persist;
 pub mod profile;
 pub mod settings;
 pub mod session;
+pub mod schedule;
 pub mod spanwrite;
 pub mod temp;

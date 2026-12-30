@@ -18,6 +18,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+fn decoded_shell(call: &NativeCall) -> &ai::ShellToolArguments {
+    match call.decoded_arguments.as_ref().unwrap() {
+        ai::NativeArguments::Shell(args) => args,
+        other => panic!("expected shell arguments, got {other:?}"),
+    }
+}
+
 fn scrub_proxy_env() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -58,6 +65,7 @@ fn cfg(base_url: &str) -> AiConfig {
         temperature: None,
         shell_timeout_seconds: 300,
         recording: true,
+        schedule_tool: gev_ai::schedule::DEFAULT_SCHEDULE_TOOL,
         markdown: true,
         quiet: false,
         config_path: None,
@@ -484,7 +492,9 @@ fn shell_declaration_and_structured_message_encoding_preserve_tool_free_shape() 
         provider_index: 4,
         extras: Default::default(),
         function_extras: Default::default(),
-        decoded_arguments: decode_shell_arguments(r#"{"command":"echo alpha"}"#).map_err(gev_ai::client::CallArgumentError::InvalidArguments),
+        decoded_arguments: decode_shell_arguments(r#"{"command":"echo alpha"}"#)
+            .map(ai::NativeArguments::Shell)
+            .map_err(gev_ai::client::CallArgumentError::InvalidArguments),
     };
     let call_b = NativeCall {
         provider_call_id: "call_b".into(),
@@ -494,7 +504,9 @@ fn shell_declaration_and_structured_message_encoding_preserve_tool_free_shape() 
         provider_index: 9,
         extras: Default::default(),
         function_extras: Default::default(),
-        decoded_arguments: decode_shell_arguments(r#"{"command":"echo beta"}"#).map_err(gev_ai::client::CallArgumentError::InvalidArguments),
+        decoded_arguments: decode_shell_arguments(r#"{"command":"echo beta"}"#)
+            .map(ai::NativeArguments::Shell)
+            .map_err(gev_ai::client::CallArgumentError::InvalidArguments),
     };
     let replay = ReasoningReplay {
         reasoning_content: Some("think".into()),
@@ -642,7 +654,7 @@ fn split_frames_assemble_a_complete_batch_and_check_request_wire() {
     assert_eq!(call.name, "shell");
     assert_eq!(call.arguments_json, arguments);
     assert_eq!(call.ordinal, 0);
-    let decoded = call.decoded_arguments.as_ref().unwrap();
+    let decoded = decoded_shell(call);
     assert_eq!(decoded.command, "echo alpha");
     assert_eq!(decoded.cwd.as_deref(), Some("/tmp/work"));
     assert_eq!(
@@ -734,21 +746,13 @@ fn interleaved_multi_call_response_orders_by_index_and_repeats_identity_aliases(
     assert_eq!(response.calls[0].provider_call_id, "call_a");
     assert_eq!(response.calls[0].ordinal, 0);
     assert_eq!(
-        response.calls[0]
-            .decoded_arguments
-            .as_ref()
-            .unwrap()
-            .command,
+        decoded_shell(&response.calls[0]).command,
         "echo alpha"
     );
     assert_eq!(response.calls[1].provider_call_id, "call_b");
     assert_eq!(response.calls[1].ordinal, 1);
     assert_eq!(
-        response.calls[1]
-            .decoded_arguments
-            .as_ref()
-            .unwrap()
-            .command,
+        decoded_shell(&response.calls[1]).command,
         "echo beta"
     );
     let usage = response.usage.as_ref().unwrap();
@@ -815,6 +819,81 @@ fn reasoning_aliases_do_not_duplicate_displayed_text_and_usage_trailer_is_collec
 }
 
 #[test]
+fn schedule_schema_and_argument_decoding_are_strict() {
+    let declaration = ai::schedule_tool_declaration();
+    let function = &declaration["function"];
+    assert_eq!(function["name"], "schedule");
+    assert_eq!(
+        function["parameters"]["properties"]["delay"],
+        json!({
+            "type": "integer", "minimum": 1, "maximum": 86400
+        })
+    );
+    assert_eq!(
+        function["parameters"]["properties"]["action"]["enum"],
+        json!(["tada"])
+    );
+    assert_eq!(
+        function["parameters"]["required"],
+        json!(["delay", "action"])
+    );
+    assert_eq!(function["parameters"]["additionalProperties"], false);
+
+    let inputs = [
+        r#"{"delay":1,"action":"tada"}"#,
+        r#"{"delay":86400,"action":"tada"}"#,
+        r#"{"delay":0,"action":"tada"}"#,
+        r#"{"delay":86401,"action":"tada"}"#,
+        r#"{"delay":-1,"action":"tada"}"#,
+        r#"{"delay":1.0,"action":"tada"}"#,
+        r#"{"delay":"1","action":"tada"}"#,
+        r#"{"delay":1,"action":"Tada"}"#,
+        r#"{"delay":1,"action":{"tada":null}}"#,
+        r#"{"delay":1,"action":"tada","extra":0}"#,
+        r#"{"delay":1,"delay":2,"action":"tada"}"#,
+        r#"{"delay":1,"action":"tada","action":"tada"}"#,
+        r#"{"delay":1}"#,
+        r#"{"action":"tada"}"#,
+    ];
+    let mut payloads: Vec<_> = inputs
+        .iter()
+        .enumerate()
+        .map(|(index, args)| {
+            choice_event(
+                call_delta(
+                    index as u64,
+                    Some(&format!("job{index}")),
+                    Some("function"),
+                    Some("schedule"),
+                    Some(args),
+                ),
+                None,
+            )
+        })
+        .collect();
+    payloads.push(choice_event(json!({}), Some("tool_calls")));
+    let (events, stub) = run_response(sse_response(&payloads, true));
+    let calls = &completed(&events).calls;
+    assert_eq!(calls.len(), inputs.len());
+    for (call, seconds) in calls.iter().zip([1, 86400]) {
+        let ai::NativeArguments::Schedule(args) = call.decoded_arguments.as_ref().unwrap() else {
+            panic!("expected schedule arguments");
+        };
+        assert_eq!(args.delay_seconds(), seconds);
+    }
+    for call in &calls[2..] {
+        assert!(
+            matches!(
+                call.decoded_arguments,
+                Err(ai::CallArgumentError::InvalidArguments(_))
+            ),
+            "{call:?}"
+        );
+    }
+    stub.finish();
+}
+
+#[test]
 fn malformed_arguments_and_unknown_calls_are_correlated_slot_errors() {
     let payloads = [
         choice_event(
@@ -873,11 +952,7 @@ fn malformed_arguments_and_unknown_calls_are_correlated_slot_errors() {
     let response = completed(&events);
     assert_eq!(response.calls.len(), 5);
     assert_eq!(
-        response.calls[0]
-            .decoded_arguments
-            .as_ref()
-            .unwrap()
-            .command,
+        decoded_shell(&response.calls[0]).command,
         "echo ok"
     );
     assert!(response.calls[1]
@@ -1416,11 +1491,7 @@ fn deltas_after_finish_reason_block_the_batch_while_same_chunk_finish_is_accepte
     let response = completed(&events);
     assert_eq!(response.calls.len(), 1);
     assert_eq!(
-        response.calls[0]
-            .decoded_arguments
-            .as_ref()
-            .unwrap()
-            .command,
+        decoded_shell(&response.calls[0]).command,
         "echo same"
     );
     stub.finish();

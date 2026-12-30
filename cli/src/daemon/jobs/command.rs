@@ -1,12 +1,18 @@
 use std::ffi::OsString;
 use std::io;
+use std::path::Path;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc,
+};
 
+use gev_ai::schedule::{ScheduleError, ScheduleReceipt, ScheduleRequest, ScheduleSubmitter};
 use serde_json::Value;
 
-use super::{Action, Envelope, Reply, Request, MAX_DELAY_SECONDS};
+use super::{Action, Envelope, Reply, Request};
 use crate::daemon::{
-    connect_control_request, endpoint_absent, incompatible_daemon, invalid, read_frame,
-    report_error, write_frame, VERSION, VERSION_REFUSAL,
+    config_path, config_root, connect_control_request, endpoint_absent, incompatible_daemon,
+    invalid, read_frame, report_error, write_frame, VERSION, VERSION_REFUSAL,
 };
 
 pub(crate) fn run(args: &[OsString]) -> i32 {
@@ -22,28 +28,74 @@ pub(crate) fn run(args: &[OsString]) -> i32 {
 }
 
 fn add(args: &[OsString]) -> i32 {
-    let delay_seconds = match args {
-        [a, delay, b, sound] if a == "--in" && b == "--sound" && sound == "tada" => delay,
-        [a, sound, b, delay] if a == "--sound" && b == "--in" && sound == "tada" => delay,
+    let (delay, sound) = match args {
+        [a, delay, b, sound] if a == "--in" && b == "--sound" => (delay, sound),
+        [a, sound, b, delay] if a == "--sound" && b == "--in" => (delay, sound),
         _ => return usage(),
     };
-    let Some(delay_seconds) = delay_seconds.to_str().and_then(parse_delay) else {
+    let Some(action) = sound.to_str().and_then(|sound| sound.parse().ok()) else {
+        return usage();
+    };
+    let Some(schedule) = delay.to_str().and_then(|delay| parse_delay(delay, action)) else {
         eprintln!("gev: --in expects digits followed by s, m or h, for 1 through 86400 seconds");
         return 2;
     };
-    match request(Request::Submit {
-        delay_seconds,
-        action: Action::Tada,
-    }) {
-        Ok(Reply::Job(job)) => {
-            println!(
-                "gev: scheduled · tada in {}s · id {}",
-                job.delay_seconds, job.id
-            );
+    let result = config_path()
+        .map_err(ClientError::Transport)
+        .and_then(|path| submit(&path, schedule, None));
+    match result {
+        Ok(receipt) => {
+            println!("{}", receipt_line(&receipt));
             0
         }
-        Ok(Reply::Jobs(_)) => unconfirmed(&"unexpected job response"),
-        Err(exit) => exit,
+        Err(error) => error.report(),
+    }
+}
+
+pub(crate) fn receipt_line(receipt: &ScheduleReceipt) -> String {
+    format!(
+        "gev: scheduled · tada in {}s · id {}",
+        receipt.delay_seconds, receipt.job_id
+    )
+}
+
+pub(crate) fn submitter(ai_path: &Path) -> ScheduleSubmitter {
+    let path = config_root(ai_path).map(|root| root.join("ai.toml"));
+    Arc::new(move |schedule, cancelled| {
+        let path = path
+            .as_ref()
+            .map_err(|error| io::Error::new(error.kind(), error.to_string()))?
+            .clone();
+        let (send, receive) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("gev-schedule-submit".into())
+            .spawn(move || {
+                let result =
+                    submit(&path, schedule, Some(&cancelled)).map_err(|error| match error {
+                        ClientError::Unconfirmed(reason) => ScheduleError::Unconfirmed(reason),
+                        other => ScheduleError::Failed(other.to_string()),
+                    });
+                let _ = send.send(result);
+            })?;
+        Ok(receive)
+    })
+}
+
+fn submit(
+    path: &Path,
+    schedule: ScheduleRequest,
+    cancelled: Option<&AtomicBool>,
+) -> Result<ScheduleReceipt, ClientError> {
+    let job = Request::Submit {
+        delay_seconds: schedule.delay_seconds(),
+        action: schedule.action(),
+    };
+    match send_request(path, job, cancelled)? {
+        Reply::Job(job) => Ok(ScheduleReceipt {
+            job_id: job.id,
+            delay_seconds: job.delay_seconds,
+        }),
+        Reply::Jobs(_) => Err(ClientError::Unconfirmed("unexpected job response".into())),
     }
 }
 
@@ -93,7 +145,7 @@ fn usage() -> i32 {
     2
 }
 
-fn parse_delay(value: &str) -> Option<u64> {
+fn parse_delay(value: &str, action: Action) -> Option<ScheduleRequest> {
     let (digits, unit) = value.split_at_checked(value.len().checked_sub(1)?)?;
     let multiplier = match unit {
         "s" => 1,
@@ -105,56 +157,94 @@ fn parse_delay(value: &str) -> Option<u64> {
         return None;
     }
     let seconds = digits.parse::<u64>().ok()?.checked_mul(multiplier)?;
-    (1..=MAX_DELAY_SECONDS)
-        .contains(&seconds)
-        .then_some(seconds)
+    ScheduleRequest::new(seconds, action).ok()
 }
 
 fn request(job: Request) -> Result<Reply, i32> {
+    let path = config_path().map_err(report_error)?;
+    send_request(&path, job, None).map_err(ClientError::report)
+}
+
+enum ClientError {
+    Transport(io::Error),
+    Refused(String),
+    Stopped,
+    Cancelled,
+    Unconfirmed(String),
+}
+
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(error) => error.fmt(f),
+            Self::Refused(reason) | Self::Unconfirmed(reason) => f.write_str(reason),
+            Self::Stopped => f.write_str("AI daemon is not running"),
+            Self::Cancelled => f.write_str("scheduling was cancelled before sending"),
+        }
+    }
+}
+
+impl ClientError {
+    fn report(self) -> i32 {
+        match self {
+            Self::Transport(error) => return report_error(error),
+            Self::Unconfirmed(reason) => {
+                eprintln!("gev: scheduling could not be confirmed ({reason}). Run `gev jobs` to list jobs.");
+            }
+            other => eprintln!("gev: {other}"),
+        }
+        1
+    }
+}
+
+fn send_request(
+    path: &Path,
+    job: Request,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Reply, ClientError> {
+    let cancelled = || cancelled.is_some_and(|latch| latch.load(Ordering::Acquire));
+    if cancelled() {
+        return Err(ClientError::Cancelled);
+    }
     let submit = matches!(job, Request::Submit { .. });
-    let mut stream = match connect_control_request(submit) {
+    let mut stream = match connect_control_request(path, submit) {
         Ok(stream) => stream,
         Err(error) if !submit && endpoint_absent(&error) => {
-            eprintln!("gev: AI daemon is not running");
-            return Err(1);
+            return Err(ClientError::Stopped);
         }
-        Err(error) => return Err(report_error(error)),
+        Err(error) => return Err(ClientError::Transport(error)),
     };
+    if cancelled() {
+        return Err(ClientError::Cancelled);
+    }
     let frame = Envelope {
         version: VERSION,
         job,
     };
-    let result: io::Result<Value> =
-        write_frame(&mut stream, &frame).and_then(|()| read_frame(&mut stream));
-    let reply = match result {
-        Ok(reply) => reply,
-        Err(error) if submit => return Err(unconfirmed(&error)),
-        Err(error) => return Err(report_error(error)),
-    };
-    match reply.get("error").and_then(Value::as_str) {
-        Some(VERSION_REFUSAL) => return Err(report_error(incompatible_daemon())),
-        Some(reason) => {
-            if let Some(id) = reply.get("id").and_then(Value::as_str) {
-                eprintln!("gev: {reason} (id {id})");
-            } else if let Some(state) = reply.get("state").and_then(Value::as_str) {
-                eprintln!("gev: {reason} (state {state})");
-            } else {
-                eprintln!("gev: {reason}");
-            }
-            return Err(1);
-        }
-        None => {}
-    }
-    serde_json::from_value(reply).map_err(|error| {
+    let receive_error = |error: io::Error| {
         if submit {
-            unconfirmed(&error)
+            ClientError::Unconfirmed(error.to_string())
         } else {
-            report_error(error.into())
+            ClientError::Transport(error)
         }
-    })
-}
-
-fn unconfirmed(error: &dyn std::fmt::Display) -> i32 {
-    eprintln!("gev: scheduling could not be confirmed ({error}). Run `gev jobs` to list jobs.");
-    1
+    };
+    write_frame(&mut stream, &frame).map_err(receive_error)?;
+    let reply: Value = read_frame(&mut stream).map_err(receive_error)?;
+    if let Some(reason) = reply.get("error").and_then(Value::as_str) {
+        if reason == VERSION_REFUSAL {
+            return Err(ClientError::Transport(incompatible_daemon()));
+        }
+        let reason = if let Some(id) = reply.get("id").and_then(Value::as_str) {
+            format!("{reason} (id {id})")
+        } else if let Some(state) = reply.get("state").and_then(Value::as_str) {
+            format!("{reason} (state {state})")
+        } else {
+            reason.into()
+        };
+        if submit && reply.get("code").and_then(Value::as_str) == Some("commit_unconfirmed") {
+            return Err(ClientError::Unconfirmed(reason));
+        }
+        return Err(ClientError::Refused(reason));
+    }
+    serde_json::from_value(reply).map_err(|error| receive_error(error.into()))
 }

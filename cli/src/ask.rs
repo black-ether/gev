@@ -134,6 +134,7 @@ fn ask_with_prompt(spec: &AskSpec, prompt: &mut dyn Prompt) -> i32 {
             raw,
             quiet,
             spec.sfx,
+            spec.selection.shell != Some(false),
             &ai_path,
             state_path.as_deref(),
         )
@@ -320,6 +321,7 @@ pub(super) fn run_turn(
     system_prompt: &str,
     kind: gev_ai::context::HostPromptKind,
     quiet: bool,
+    schedule: Option<gev_ai::schedule::ScheduleSubmitter>,
 ) -> Result<String, i32> {
     if !quiet {
         eprintln!("{announce}");
@@ -327,6 +329,13 @@ pub(super) fn run_turn(
     let setting = Setting::resolve(cfg, kind, log, no_log, log_dir_cfg, &env_get);
     let sink = (setting != Setting::Off).then(Diagnostics::stderr).flatten();
     let mut driver = session_driver::Driver::new_embedded(cfg.clone(), store, system_prompt, kind, setting);
+    let interrupt = schedule.as_ref().and_then(|_| crate::embedded::interrupt::Interrupt::install().ok());
+    let interrupted = || interrupt.as_ref().is_some_and(|interrupt| interrupt.latch().load(std::sync::atomic::Ordering::Acquire));
+    if let Some(submit) = schedule {
+        driver
+            .attach_schedule_submitter(submit)
+            .expect("new one-shot session");
+    }
     let mut output = session_driver::Output::default();
     let mut plain_display = crate::embedded::live::PlainDisplay::new(
         &cfg.provider_name,
@@ -350,7 +359,7 @@ pub(super) fn run_turn(
             turn.first_message(cfg.context_policy),
             &turn.target,
             sink.as_ref(),
-            || false,
+            interrupted,
             |event| {
                 if let session_driver::Event::Engine(outcome) = &event {
                     emit_sfx.borrow_mut().observe(outcome);
@@ -367,7 +376,14 @@ pub(super) fn run_turn(
                 true
             },
             |_| {},
-            |_, session| {
+            |batch, session| {
+                if !quiet {
+                    for outcome in batch {
+                        if let gev_ai::session::Outcome::ScheduleAccepted(receipt) = outcome {
+                            eprintln!("{}", daemon::schedule_receipt_line(receipt));
+                        }
+                    }
+                }
                 capture_display.borrow_mut().set_log_path_from_session(session);
                 capture_quiet
                     .borrow_mut()
@@ -396,8 +412,12 @@ pub(super) fn run_turn(
         );
     }
     if kind != gev_ai::context::HostPromptKind::CliCommand {
-        sfx.borrow_mut().finish(result.is_ok(), false, true);
+        sfx.borrow_mut().finish(result.is_ok(), interrupted(), true);
         crate::recording::print_resume_hint(recorded_session.as_deref());
     }
-    result
+    if result.is_err() && interrupted() {
+        Err(130)
+    } else {
+        result
+    }
 }

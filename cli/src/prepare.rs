@@ -410,6 +410,7 @@ pub(super) fn dispatch_after_prepare(
     raw: bool,
     quiet: bool,
     sfx: Option<bool>,
+    allow_schedule: bool,
     ai_path: &Path,
     state_path: Option<&Path>,
 ) -> i32 {
@@ -429,6 +430,8 @@ pub(super) fn dispatch_after_prepare(
             turn, prepared, ai_path, state_path, raw, quiet, log, no_log,
         );
     }
+    let schedule = (allow_schedule && prepared.config.schedule_tool)
+        .then(|| crate::daemon::schedule_submitter(ai_path));
     let scope = match shell_scope::prepare(&prepared, ai_path, state_path) {
         Ok(ShellPreparation::Disabled) => {
             return deliver_plain(raw, dispatch_plain_after_prepare(
@@ -439,6 +442,7 @@ pub(super) fn dispatch_after_prepare(
                 log,
                 no_log,
                 quiet,
+                schedule,
             ));
         }
         Ok(ShellPreparation::Enabled(scope)) => scope,
@@ -463,6 +467,7 @@ pub(super) fn dispatch_after_prepare(
             target: &turn.target,
             raw,
             quiet,
+            schedule,
         },
         scope,
         Diagnostics::stderr(),
@@ -478,6 +483,7 @@ pub(super) fn dispatch_plain_after_prepare(
     log: bool,
     no_log: bool,
     quiet: bool,
+    schedule: Option<gev_ai::schedule::ScheduleSubmitter>,
 ) -> Result<String, i32> {
     let announce = format!("{} | {}", cfg.provider_name, cfg.model);
     run_turn(
@@ -491,5 +497,6 @@ pub(super) fn dispatch_plain_after_prepare(
         CLI_SYSTEM_PROMPT,
         gev_ai::context::HostPromptKind::Cli,
         quiet,
+        schedule,
     )
 }

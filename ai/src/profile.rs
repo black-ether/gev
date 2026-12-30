@@ -155,6 +155,8 @@ pub struct Profile {
     pub shell_timeout_seconds: Option<u64>,
     /// Research recording switch; omitted means on.
     pub recording: Option<bool>,
+    /// Permit the native schedule tool on supporting hosts. Omitted means on.
+    pub schedule_tool: Option<bool>,
     /// Model sampling temperature (0.0..=2.0); omitted means the request
     /// carries no temperature field.
     pub temperature: Option<f64>,
@@ -725,6 +727,14 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     let reasoning_keep = on_off_field("reasoning_keep")?;
     let turn_summary = on_off_field("turn_summary")?;
     let recording = on_off_field("recording")?;
+    let schedule_tool = table
+        .get("schedule_tool")
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or_else(|| malformed("'schedule_tool' must be a boolean".into()))
+        })
+        .transpose()?;
     let markdown = on_off_field("markdown")?;
     let quiet = on_off_field("quiet")?;
     let temperature = match table.get("temperature") {
@@ -918,6 +928,7 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
         shell_timeout_seconds,
         shell_env_allow,
         recording,
+        schedule_tool,
         temperature,
         markdown,
         quiet,
@@ -1209,6 +1220,14 @@ fn render_fields(profile: &Profile, explicit: bool) -> String {
             }
         ));
     }
+    if explicit || profile.schedule_tool.is_some() {
+        text.push_str(&format!(
+            "schedule_tool = {}\n",
+            profile
+                .schedule_tool
+                .unwrap_or(crate::schedule::DEFAULT_SCHEDULE_TOOL)
+        ));
+    }
     if profile.temperature.is_some() {
         text.push_str(&format!(
             "temperature = {}\n",
@@ -1477,6 +1496,7 @@ pub struct ProfileChanges {
     pub shell_env_allow: Option<Option<Vec<String>>>,
     /// `Some(Some(b))` sets recording on/off; `Some(None)` clears to on.
     pub recording: Option<Option<bool>>,
+    pub schedule_tool: Option<Option<bool>>,
     /// `Some(Some(n))` sets sampling temperature (0..=2);
     /// `Some(None)` clears it (the request omits temperature).
     pub temperature: Option<Option<f64>>,
@@ -1782,6 +1802,9 @@ pub fn edit_profile_text(text: &str, changes: &ProfileChanges) -> String {
             "temperature",
             temperature.as_ref().map(|n| n.to_string()),
         );
+    }
+    if let Some(schedule) = &changes.schedule_tool {
+        set_scalar_span(&mut out, "schedule_tool", schedule.map(|on| on.to_string()));
     }
     if let Some(execute) = &changes.textual_tool_calls {
         set_scalar_span(
@@ -3103,6 +3126,9 @@ fn apply_profile_limits(cfg: &mut AiConfig, profile: &Profile) {
         .unwrap_or(DEFAULT_SHELL_TIMEOUT_SECONDS);
     cfg.shell_env_allow = profile.shell_env_allow.clone().unwrap_or_default();
     cfg.recording = profile.recording.unwrap_or(DEFAULT_RECORDING);
+    cfg.schedule_tool = profile
+        .schedule_tool
+        .unwrap_or(crate::schedule::DEFAULT_SCHEDULE_TOOL);
     cfg.temperature = profile.temperature;
     cfg.markdown = profile.markdown.unwrap_or(DEFAULT_MARKDOWN);
     cfg.quiet = profile.quiet.unwrap_or(DEFAULT_QUIET);

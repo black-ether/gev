@@ -129,7 +129,7 @@ const TRIM_CHOICES: &[&str] = &["on", "off"];
 const SFX_CHOICES: &[&str] = &["off", "on"];
 const ON_OFF_CHOICES: &[&str] = &["on", "off"];
 
-static REGISTRY: [SettingDef; 30] = [
+static REGISTRY: &[SettingDef] = &[
     // Model
     SettingDef {
         key: "provider",
@@ -179,6 +179,14 @@ static REGISTRY: [SettingDef; 30] = [
         kind: Kind::Bool,
         scope: Scope::Profile,
         description: "Allow the model to execute shell commands",
+    },
+    SettingDef {
+        key: "schedule_tool",
+        label: "Schedule sounds",
+        group: Group::Shell,
+        kind: Kind::Bool,
+        scope: Scope::Profile,
+        description: "Allow the model to schedule a sound in one-shot gev asks",
     },
     SettingDef {
         key: "textual_tool_calls",
@@ -404,7 +412,7 @@ static REGISTRY: [SettingDef; 30] = [
 
 /// The one registry every consumer reads.
 pub fn registry() -> &'static [SettingDef] {
-    &REGISTRY
+    REGISTRY
 }
 
 /// Look up one setting definition by its TOML key.
@@ -731,6 +739,7 @@ impl SettingDef {
                 SettingValue::Unset
             }
             "system_prompt_extra" => SettingValue::Text(String::new()),
+            "schedule_tool" => SettingValue::Bool(crate::schedule::DEFAULT_SCHEDULE_TOOL),
             "textual_tool_calls" => SettingValue::Pick("off".to_string()),
             "max_parallel_shell_calls" => {
                 SettingValue::Int(DEFAULT_MAX_PARALLEL_SHELL_CALLS as u64)
@@ -1033,6 +1042,7 @@ impl SettingDef {
             "reasoning_lines" => DEFAULT_REASONING_LINES.to_string(),
             "reasoning_keep" => format!("\"{}\"", if DEFAULT_REASONING_KEEP { "on" } else { "off" }),
             "turn_summary" => format!("\"{}\"", if DEFAULT_TURN_SUMMARY { "on" } else { "off" }),
+            "schedule_tool" => crate::schedule::DEFAULT_SCHEDULE_TOOL.to_string(),
             "shell_timeout_seconds" => DEFAULT_SHELL_TIMEOUT_SECONDS.to_string(),
             "recording" => format!("\"{}\"", if DEFAULT_RECORDING { "on" } else { "off" }),
             "temperature" => "0.7".to_string(),
@@ -1407,6 +1417,21 @@ impl SettingsStore {
                         "on (default)".to_string(),
                     )
                 }
+            }
+            "schedule_tool" => {
+                let on = profile
+                    .schedule_tool
+                    .unwrap_or(crate::schedule::DEFAULT_SCHEDULE_TOOL);
+                let source = if profile.schedule_tool.is_some() {
+                    Source::Profile
+                } else {
+                    Source::Default
+                };
+                (
+                    SettingValue::Bool(on),
+                    source,
+                    if on { "on" } else { "off" }.into(),
+                )
             }
             "provider" => {
                 if let Some(provider) = profile.provider.as_deref() {
@@ -2265,6 +2290,7 @@ fn profile_changes_for_set(
         "model" => changes.model = Some(Some(text()?)),
         "system_prompt_extra" => changes.system_prompt_extra = Some(Some(text()?)),
         "capabilities.shell" => changes.shell = Some(Some(boolean()?)),
+        "schedule_tool" => changes.schedule_tool = Some(Some(boolean()?)),
         "textual_tool_calls" => {
             let raw = text()?;
             let execute = match raw.as_str() {
@@ -2367,6 +2393,7 @@ fn profile_changes_for_reset(def: &SettingDef) -> ProfileChanges {
         "model" => changes.model = Some(None),
         "system_prompt_extra" => changes.system_prompt_extra = Some(None),
         "capabilities.shell" => changes.shell = Some(None),
+        "schedule_tool" => changes.schedule_tool = Some(None),
         "textual_tool_calls" => changes.textual_tool_calls = Some(None),
         "max_parallel_shell_calls" => changes.max_parallel_shell_calls = Some(None),
         "reasoning_lines" => changes.reasoning_lines = Some(None),
@@ -2471,6 +2498,7 @@ mod tests {
             "intelligent_tool_result_trim_bypass_paths",
             "shell_env_allow",
             "capabilities.shell",
+            "schedule_tool",
         ];
         let profile_defs: Vec<&str> = registry()
             .iter()

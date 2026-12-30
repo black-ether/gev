@@ -286,6 +286,7 @@ fn tags(outcomes: &[Outcome]) -> Vec<String> {
             Outcome::ExecutionCompleted { .. } => "execution-completed".to_string(),
             Outcome::ExecutionOutput { .. } => "execution-output".to_string(),
             Outcome::NativeToolSettled { .. } => "tool-settled".to_string(),
+            Outcome::ScheduleAccepted(_) => "schedule-accepted".to_string(),
         })
         .collect()
 }

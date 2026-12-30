@@ -1996,6 +1996,7 @@ fn flow_ask(
             false,
             true,
             false,
+            None,
         ) {
             Ok(answer) => (0, Some(answer)),
             Err(code) => (code, None),
@@ -2290,6 +2291,7 @@ fn a8b_cli_setup_is_usable_by_the_editor_surface() {
         CLI_SYSTEM_PROMPT,
         gev_ai::context::HostPromptKind::Cli,
         false,
+        None,
     ) {
         Ok(answer) => (0, Some(answer)),
         Err(code) => (code, None),
@@ -2354,6 +2356,7 @@ fn a8d_dispatch_proceeds_after_configuration_changed_since_prepare() {
         false,
         true,
         false,
+        None,
     )
     .expect("the operation keeps the prepared configuration and dispatches");
     assert_eq!(answer, FLOW_REPLY);
@@ -2764,7 +2767,7 @@ fn se3_c1_secret_service_does_not_gate_shell() {
             Ok(shell_scope::ShellPreparation::Enabled(Some(_)))
         ));
         let answer = dispatch_plain_after_prepare(
-            &Turn::bare("question"), &prepared.config, prepared.store, Some(""), false, true, false,
+            &Turn::bare("question"), &prepared.config, prepared.store, Some(""), false, true, false, None,
         ).unwrap();
         assert_eq!(answer, FLOW_REPLY);
         return;
@@ -2843,6 +2846,7 @@ fn se1_f_predispatch_accepts_equivalent_default_capabilities() {
         false,
         true,
         false,
+        None,
     )
     .expect("the prepared configuration still dispatches");
     assert_eq!(answer, FLOW_REPLY);
@@ -2877,6 +2881,7 @@ fn a8d_predispatch_ignores_an_unrelated_providers_change() {
         false,
         true,
         false,
+        None,
     )
     .expect("the turn dispatches under its prepared resolution");
     assert_eq!(answer, FLOW_REPLY);
@@ -2956,6 +2961,7 @@ fn a8d_predispatch_refuses_a_change_made_during_interactive_setup() {
         false,
         true,
         false,
+        None,
     );
     assert_eq!(result.as_deref(), Ok(FLOW_REPLY), "the prepared configuration dispatches");
     assert_eq!(stub.chat_heads().len(), 1, "one request reached the prepared endpoint");

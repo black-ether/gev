@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gev_ai::persist::{acquire_lock_guard, transact_bytes, LockGuard, PersistError, TransactOpts};
+use gev_ai::schedule::validate_delay;
 use serde::{Deserialize, Serialize};
 
-use super::{due_at, Entry, Job, Registry, State, Transition, CAPACITY, MAX_DELAY_SECONDS};
+use super::{due_at, Entry, Job, Registry, State, Transition, CAPACITY};
 
 const SCHEMA_VERSION: u64 = 1;
 const EXPIRY_MS: u64 = 3_600_000;
@@ -149,7 +150,7 @@ fn validate(job: &Job) -> Result<(), &'static str> {
     if job.id.is_empty() {
         return Err("job ID is required");
     }
-    if !(1..=MAX_DELAY_SECONDS).contains(&job.delay_seconds)
+    if validate_delay(job.delay_seconds).is_err()
         || due_at(job.created_at_ms, job.delay_seconds) != Some(job.due_at_ms)
     {
         return Err("invalid delay or due time");

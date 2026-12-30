@@ -4,9 +4,41 @@ use std::path::{Path, PathBuf};
 use super::file_tracking::Snapshot;
 use super::*;
 use crate::client::{
-    build_native_request_body, CallArgumentError, CompletedResponse, NativeCall,
-    ShellToolArguments, ToolResult, ToolResultError,
+    build_request_with_tools, CallArgumentError, CompletedResponse, NativeArguments, NativeCall,
+    NativeTools, ShellToolArguments, ToolResult, ToolResultError, SCHEDULE_TOOL_NAME,
 };
+use crate::schedule::{ScheduleError, ScheduleRequest, ScheduleResult};
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct AdvertisedTools {
+    pub(super) shell: bool,
+    pub(super) schedule: bool,
+}
+
+impl AdvertisedTools {
+    pub(super) fn any(self) -> bool {
+        self.shell || self.schedule
+    }
+}
+
+pub(super) struct ScheduleInFlight {
+    slot: Option<usize>,
+    result: Receiver<ScheduleResult>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl ScheduleInFlight {
+    fn abandon(&mut self) {
+        self.slot = None;
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for ScheduleInFlight {
+    fn drop(&mut self) {
+        self.abandon();
+    }
+}
 
 /// Bound the provider context independently of invocation counts and the input warning.
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
@@ -158,6 +190,7 @@ pub(super) struct PendingBatch {
     states: Vec<SlotState>,
     results: Vec<Option<ToolResult>>,
     queue: VecDeque<usize>,
+    schedule_queue: VecDeque<(usize, ScheduleRequest)>,
     prepared: bool,
     file_tracking: BatchFileTracking,
 }
@@ -175,21 +208,15 @@ impl PendingBatch {
 fn serialize_request(
     cfg: &AiConfig,
     messages: &[Message],
-    shell: &Option<(String, String)>,
+    tools: NativeTools<'_>,
 ) -> (serde_json::Value, Vec<u8>) {
-    let typed = build_native_request_body(
-        cfg,
-        messages,
-        shell
-            .as_ref()
-            .map(|(dialect, cwd)| (dialect.as_str(), cwd.as_str())),
-    );
+    let typed = build_request_with_tools(cfg, messages, tools);
     let body = serde_json::to_vec(&typed).expect("request is representable as JSON");
     (typed, body)
 }
 
-fn request_fits(cfg: &AiConfig, messages: &[Message], shell: &Option<(String, String)>) -> bool {
-    serialize_request(cfg, messages, shell).1.len() <= MAX_REQUEST_BYTES
+fn request_fits(cfg: &AiConfig, messages: &[Message], tools: NativeTools<'_>) -> bool {
+    serialize_request(cfg, messages, tools).1.len() <= MAX_REQUEST_BYTES
 }
 
 fn tool_result_positions(messages: &[Message]) -> Vec<(InvocationId, usize)> {
@@ -344,11 +371,11 @@ fn shorten_result(original: &ToolResult, cap: usize) -> ToolResult {
 
 fn trim_to_fit(
     cfg: &AiConfig,
-    shell: &Option<(String, String)>,
+    tools: NativeTools<'_>,
     mut projection: Projection,
 ) -> Result<(Projection, TrimSummary), Refusal> {
     let mut summary = TrimSummary::default();
-    if request_fits(cfg, &projection.messages, shell) {
+    if request_fits(cfg, &projection.messages, tools) {
         return Ok((projection, summary));
     }
 
@@ -379,13 +406,13 @@ fn trim_to_fit(
             .collect();
         let all_removed_bytes =
             apply_output_replacements(&mut projection, &eligible, &originals, eligible.len());
-        if request_fits(cfg, &projection.messages, shell) {
+        if request_fits(cfg, &projection.messages, tools) {
             let mut low = 0usize;
             let mut high = eligible.len();
             while low < high {
                 let middle = low + (high - low) / 2;
                 apply_output_replacements(&mut projection, &eligible, &originals, middle);
-                if request_fits(cfg, &projection.messages, shell) {
+                if request_fits(cfg, &projection.messages, tools) {
                     high = middle;
                 } else {
                     low = middle + 1;
@@ -404,7 +431,7 @@ fn trim_to_fit(
 
     // 2. Drop the oldest unpinned, non-user complete exchanges until the
     // request fits.
-    while !request_fits(cfg, &projection.messages, shell) {
+    while !request_fits(cfg, &projection.messages, tools) {
         let newest_batch = newest_batch_pair(&projection.messages);
         let ranges =
             complete_exchange_ranges(&projection.messages, &projection.pinned, newest_batch);
@@ -420,7 +447,7 @@ fn trim_to_fit(
         summary.dropped_exchanges += 1;
         summary.trimmed_bytes = summary.trimmed_bytes.saturating_add(dropped_bytes);
     }
-    if request_fits(cfg, &projection.messages, shell) {
+    if request_fits(cfg, &projection.messages, tools) {
         return Ok((projection, summary));
     }
 
@@ -452,7 +479,7 @@ fn trim_to_fit(
         projection.messages[results_index] = Message::tool_results(results);
     };
     apply_cap(&mut projection, 0);
-    if !request_fits(cfg, &projection.messages, shell) {
+    if !request_fits(cfg, &projection.messages, tools) {
         return Err(Refusal::ContextTooLarge);
     }
     let max_len = original_results
@@ -465,7 +492,7 @@ fn trim_to_fit(
     while low < high {
         let middle = low + (high - low + 1) / 2;
         apply_cap(&mut projection, middle);
-        if request_fits(cfg, &projection.messages, shell) {
+        if request_fits(cfg, &projection.messages, tools) {
             low = middle;
         } else {
             high = middle - 1;
@@ -490,7 +517,7 @@ fn trim_to_fit(
     }
     summary.shortened_results = changed_results;
     summary.trimmed_bytes = summary.trimmed_bytes.saturating_add(dropped_bytes);
-    if !request_fits(cfg, &projection.messages, shell) {
+    if !request_fits(cfg, &projection.messages, tools) {
         return Err(Refusal::ContextTooLarge);
     }
     Ok((projection, summary))
@@ -771,7 +798,7 @@ impl Session {
     pub(super) fn build_outbound<'a>(
         &mut self,
         cfg: &AiConfig,
-        advertised: bool,
+        advertised: AdvertisedTools,
         tail: impl IntoIterator<Item = &'a Message>,
         mode: ProjectionMode,
     ) -> Result<Outbound, Refusal> {
@@ -788,7 +815,7 @@ impl Session {
         };
         let noted_trims: HashSet<String> = noted_order.iter().cloned().collect();
         let system = self.turn_system(cfg);
-        let shell = if advertised {
+        let shell = if advertised.shell {
             let scope = self.exec_scope.as_ref();
             let dialect = scope
                 .map(|scope| scope.shell.dialect.as_str())
@@ -799,6 +826,12 @@ impl Session {
             Some((dialect.to_string(), cwd.to_string_lossy().into_owned()))
         } else {
             None
+        };
+        let tools = NativeTools {
+            shell: shell
+                .as_ref()
+                .map(|(dialect, cwd)| (dialect.as_str(), cwd.as_str())),
+            schedule: advertised.schedule,
         };
         let window = cfg.context_window;
         let mut collapsed: HashSet<u64> = if management_enabled {
@@ -816,7 +849,7 @@ impl Session {
             &noted_trims,
             &noted_order,
         );
-        let mut current_len = serialize_request(cfg, &current.messages, &shell).1.len();
+        let mut current_len = serialize_request(cfg, &current.messages, tools).1.len();
         let mut new_collapsed: Vec<u64> = Vec::new();
         let mut collapse_reports: Vec<CollapseReport> = Vec::new();
         let mut warnings: Vec<FilelessWarning> = Vec::new();
@@ -844,7 +877,7 @@ impl Session {
                             &noted_trims,
                             &noted_order,
                         );
-                        let next_len = serialize_request(cfg, &next.messages, &shell).1.len();
+                        let next_len = serialize_request(cfg, &next.messages, tools).1.len();
                         collapse_reports.push(CollapseReport {
                             segment_number: segment.segment_number,
                             first_round: segment.first_round,
@@ -893,7 +926,7 @@ impl Session {
                                 &noted_trims,
                                 &noted_order,
                             );
-                            let next_len = serialize_request(cfg, &next.messages, &shell).1.len();
+                            let next_len = serialize_request(cfg, &next.messages, tools).1.len();
                             let removed = current_len.saturating_sub(next_len);
                             collapse_reports.push(CollapseReport {
                                 segment_number: segment.segment_number,
@@ -926,13 +959,13 @@ impl Session {
 
         let (projection, trim) = if mode == ProjectionMode::Recovery && management_enabled {
             let (projected, mut forced_summary) = forced_recovery_shorten(current);
-            let (projected, extra) = trim_to_fit(cfg, &shell, projected)?;
+            let (projected, extra) = trim_to_fit(cfg, tools, projected)?;
             forced_summary.merge(&extra);
             (projected, forced_summary)
         } else {
-            trim_to_fit(cfg, &shell, current)?
+            trim_to_fit(cfg, tools, current)?
         };
-        if !advertised
+        if !advertised.any()
             && projection.messages.iter().any(|message| match message {
                 Message::Assistant { calls, .. } => !calls.is_empty(),
                 Message::ToolResults(_) => true,
@@ -961,7 +994,7 @@ impl Session {
                 }
             }
         }
-        let (typed, body) = serialize_request(cfg, &projection.messages, &shell);
+        let (typed, body) = serialize_request(cfg, &projection.messages, tools);
         let result_positions = tool_result_positions(&projection.messages);
         let newly_warned: Vec<u64> = warnings
             .iter()
@@ -991,7 +1024,7 @@ impl Session {
         response: CompletedResponse,
         outcomes: &mut Vec<Outcome>,
     ) -> PollEnd {
-        if !self.shell_advertised {
+        if !self.advertised_tools.any() {
             return self.native_error(
                 "unsolicited native completion on a tool-free request",
                 outcomes,
@@ -1007,7 +1040,7 @@ impl Session {
                     outcomes,
                 );
             }
-            if is_textual_shell_call(&response.text) {
+            if self.advertised_tools.shell && is_textual_shell_call(&response.text) {
                 let execute = self
                     .turn_config
                     .as_ref()
@@ -1124,6 +1157,7 @@ impl Session {
             states: (0..slot_count).map(|_| SlotState::Unprepared).collect(),
             results: (0..slot_count).map(|_| None).collect(),
             queue: VecDeque::new(),
+            schedule_queue: VecDeque::new(),
             prepared: false,
             file_tracking: BatchFileTracking::Pending,
         });
@@ -1174,7 +1208,7 @@ impl Session {
             "[system note] That JSON was printed as text, so nothing ran. Emit the same call through the shell tool instead of printing it, then continue your task."
                 .to_string(),
         );
-        let outbound = match self.build_outbound(&cfg, true, [&note], ProjectionMode::Normal) {
+        let outbound = match self.build_outbound(&cfg, self.advertised_tools, [&note], ProjectionMode::Normal) {
             Ok(outbound) => outbound,
             Err(_) => {
                 return self.native_error(
@@ -1195,17 +1229,56 @@ impl Session {
         if !self.pending_batch.as_ref().expect("checked above").prepared {
             let count = self.pending_batch.as_ref().unwrap().slots.len();
             for index in 0..count {
-                let (execution, args) = {
+                let (execution, is_schedule, args) = {
                     let batch = self.pending_batch.as_ref().unwrap();
+                    let call = &batch.calls()[index];
                     (
                         batch.slots[index].execution,
-                        batch.calls()[index].decoded_arguments.clone(),
+                        call.name == SCHEDULE_TOOL_NAME,
+                        call.decoded_arguments.clone(),
                     )
                 };
+                if is_schedule {
+                    match args {
+                        Ok(NativeArguments::Schedule(args)) if self.advertised_tools.schedule => {
+                            self.pending_batch
+                                .as_mut()
+                                .unwrap()
+                                .schedule_queue
+                                .push_back((index, args));
+                        }
+                        _ if !self.advertised_tools.schedule => self.record_schedule_outcome(
+                            index,
+                            ToolStatus::Refused,
+                            ToolResultError::UnknownTool,
+                            "schedule was not advertised on this request",
+                            outcomes,
+                        ),
+                        Err(error) => self.record_schedule_outcome(
+                            index,
+                            ToolStatus::Refused,
+                            ToolResultError::InvalidArguments,
+                            &error.to_string(),
+                            outcomes,
+                        ),
+                        Ok(_) => self.record_schedule_outcome(
+                            index,
+                            ToolStatus::Refused,
+                            ToolResultError::InvalidArguments,
+                            "invalid schedule arguments",
+                            outcomes,
+                        ),
+                    }
+                    continue;
+                }
                 let prepared = match args {
-                    Ok(args) => self
+                    Ok(NativeArguments::Shell(args)) if self.advertised_tools.shell => self
                         .prepare_native_execution(execution, args)
                         .map_err(|reason| (ToolResultError::Preparation, reason)),
+                    Ok(_) => Err((
+                        ToolResultError::UnknownTool,
+                        "shell was not advertised on this request".into(),
+                    )),
                     Err(error) => {
                         let kind = match &error {
                             CallArgumentError::InvalidArguments(_) => {
@@ -1231,6 +1304,7 @@ impl Session {
                 batch.prepared = true;
             }
         }
+        self.advance_schedule(outcomes);
         loop {
             if self.exec_live.len() >= self.parallel_limit() {
                 break;
@@ -1334,6 +1408,11 @@ impl Session {
         }
         let ready = self.pending_batch.as_ref().is_some_and(|batch| {
             batch.prepared && batch.queue.is_empty() && self.exec_live.is_empty()
+                && batch.schedule_queue.is_empty()
+                && self
+                    .schedule_in_flight
+                    .as_ref()
+                    .is_none_or(|submission| submission.slot.is_none())
         });
         if ready {
             let missing: Vec<usize> = {
@@ -1359,6 +1438,88 @@ impl Session {
             return self.commit_native_batch(outcomes);
         }
         PollEnd::Running
+    }
+
+    fn advance_schedule(&mut self, outcomes: &mut Vec<Outcome>) {
+        if let Some(in_flight) = &self.schedule_in_flight {
+            let result = match in_flight.result.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Err(ScheduleError::Unconfirmed(
+                    "the submission worker closed".into(),
+                )),
+            };
+            let slot = self
+                .schedule_in_flight
+                .take()
+                .and_then(|submission| submission.slot);
+            if let Some(slot) = slot {
+                match result {
+                    Ok(receipt) => {
+                        let text = serde_json::json!({"job_id": receipt.job_id}).to_string();
+                        self.record_slot_at(slot, ToolStatus::Succeeded, None, text, None, ArtifactStatus::None, Some(outcomes));
+                        outcomes.push(Outcome::ScheduleAccepted(receipt));
+                    }
+                    Err(ScheduleError::Failed(reason)) => self.record_schedule_outcome(
+                        slot, ToolStatus::Failed, ToolResultError::Execution, &reason, outcomes,
+                    ),
+                    Err(ScheduleError::Unconfirmed(reason)) => self.record_schedule_outcome(
+                        slot, ToolStatus::Failed, ToolResultError::Execution,
+                        &format!("outcome unconfirmed. Check `gev jobs` before requesting another submission ({reason})"), outcomes,
+                    ),
+                }
+            }
+        }
+        let Some((slot, request)) = self
+            .pending_batch
+            .as_mut()
+            .unwrap()
+            .schedule_queue
+            .pop_front()
+        else {
+            return;
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let submit = self
+            .schedule_submitter
+            .as_ref()
+            .expect("schedule was advertised");
+        match submit(request, cancelled.clone()) {
+            Ok(result) => {
+                self.schedule_in_flight = Some(ScheduleInFlight {
+                    slot: Some(slot),
+                    result,
+                    cancelled,
+                })
+            }
+            Err(error) => self.record_schedule_outcome(
+                slot,
+                ToolStatus::Failed,
+                ToolResultError::Execution,
+                &format!("could not start submission worker: {error}"),
+                outcomes,
+            ),
+        }
+    }
+
+    fn record_schedule_outcome(
+        &mut self,
+        slot: usize,
+        status: ToolStatus,
+        error: ToolResultError,
+        reason: &str,
+        outcomes: &mut Vec<Outcome>,
+    ) {
+        let reason = self.diagnostic_field(reason, 512).text;
+        self.record_slot_at(
+            slot,
+            status,
+            Some(error),
+            format!("[gev schedule: {reason}]"),
+            None,
+            ArtifactStatus::None,
+            Some(outcomes),
+        );
     }
 
     fn earlier_batch_custody_outstanding(&self, origin: &RequestOrigin) -> bool {
@@ -1568,7 +1729,13 @@ impl Session {
             .as_ref()
             .map(|cfg| OutputLimits::configured(cfg.max_inline_output_bytes, cfg.max_inline_output_lines))
             .unwrap_or_default();
-        let text = bounded_result(text, limits);
+        let is_schedule = self.pending_batch.as_ref().expect("active batch").calls()[index].name
+            == SCHEDULE_TOOL_NAME;
+        let text = if is_schedule {
+            text
+        } else {
+            bounded_result(text, limits)
+        };
         let log = self.log.clone();
         if self
             .pending_batch
@@ -1631,13 +1798,18 @@ impl Session {
     }
 
     pub(super) fn cancel_native_batch(&mut self) {
+        if let Some(submission) = &mut self.schedule_in_flight {
+            submission.abandon();
+        }
         self.tool_trims.fail_dispatch();
         let Some(batch) = self.pending_batch.take() else {
             return;
         };
         let origin = batch.origin.clone();
-        for slot in &batch.slots {
-            self.spool.cancel_execution(slot.execution);
+        for (slot, call) in batch.slots.iter().zip(batch.calls()) {
+            if call.name != SCHEDULE_TOOL_NAME {
+                self.spool.cancel_execution(slot.execution);
+            }
         }
         let count = batch.slots.len();
         self.pending_batch = Some(batch);
@@ -1651,11 +1823,17 @@ impl Session {
                 .collect()
         };
         for index in missing {
+            let tool =
+                if self.pending_batch.as_ref().unwrap().calls()[index].name == SCHEDULE_TOOL_NAME {
+                    "schedule"
+                } else {
+                    "shell"
+                };
             self.record_slot_at(
                 index,
                 ToolStatus::Cancelled,
                 None,
-                "[gev shell: invocation cancelled]".into(),
+                format!("[gev {tool}: invocation cancelled]"),
                 None,
                 ArtifactStatus::OmittedCancelled,
                 None,
@@ -1711,7 +1889,7 @@ impl Session {
             .turn_config
             .clone()
             .expect("committed turn");
-        let outbound = match self.build_outbound(&cfg, true, [], ProjectionMode::Normal) {
+        let outbound = match self.build_outbound(&cfg, self.advertised_tools, [], ProjectionMode::Normal) {
             Ok(outbound) => outbound,
             Err(refusal) => {
                 let reason = match refusal {
@@ -2141,7 +2319,7 @@ mod tests {
         ];
         let pinned = vec![true, true, true, true, true, true, false, true, false, false];
         let (projected, summary) =
-            trim_to_fit(&cfg, &None, Projection { messages, pinned }).expect("fits after stub");
+            trim_to_fit(&cfg, NativeTools::default(), Projection { messages, pinned }).expect("fits after stub");
         assert_eq!(summary.removed_results, 1, "only the unpinned historical result is stubbed");
         assert_eq!(summary.dropped_exchanges, 0);
         let Message::ToolResults(pinned_results) = &projected.messages[3] else {
@@ -2171,7 +2349,7 @@ mod tests {
         ];
         let pinned = vec![true, true, true, true, true, false, true];
         let (projected, summary) =
-            trim_to_fit(&cfg, &None, Projection { messages, pinned }).expect("fits after drop");
+            trim_to_fit(&cfg, NativeTools::default(), Projection { messages, pinned }).expect("fits after drop");
         assert_eq!(summary.dropped_exchanges, 1);
         assert_eq!(summary.removed_results, 0);
         let Message::ToolResults(pinned_results) = &projected.messages[3] else {

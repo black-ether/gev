@@ -5568,6 +5568,163 @@ fn raw_read_frame(stream: &mut impl Read) -> std::io::Result<serde_json::Value> 
 }
 
 #[test]
+fn schedule_embedded_ask_round_trips_the_persisted_id_in_both_drivers() {
+    for (tag, plain, quiet) in [
+        ("plain", true, false),
+        ("shell", false, false),
+        ("quiet", true, true),
+    ] {
+        let (config, root) = std::sync::mpsc::channel::<PathBuf>();
+        let (cold_event, cold) = std::sync::mpsc::channel();
+        let stub = start_response_stub(
+            vec![schedule_call_response(60), sse_reply(REPLY)],
+            move |served, stream, response| {
+                if served == 0 {
+                    let cfg = root.recv_timeout(Duration::from_secs(5)).unwrap();
+                    cold_event
+                        .send(!cfg.join("daemon.json").exists() && !cfg.join("daemon.log").exists())
+                        .unwrap();
+                }
+                stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
+            },
+        );
+        let home = daemon_fixture(&format!("schedule-{tag}"), &stub, "auth = \"none\"");
+        let _cleanup = StopTestDaemon(&home);
+        let cfg = daemon_config_dir(&home);
+        config.send(cfg.clone()).unwrap();
+        let mut args = vec!["--no-log", "--no-sfx"];
+        if plain {
+            write_profile(
+                &home,
+                "plain",
+                "provider = \"Fixture\"\n[capabilities]\nshell = false\n",
+            );
+            args.extend(["--profile", "plain"]);
+        }
+        if quiet {
+            args.push("--quiet");
+        }
+        args.push("play a tada sound in 60 seconds");
+        let output = daemon_cmd(&home, &args);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(stdout(&output), format!("{REPLY}\n"));
+        assert!(cold.recv_timeout(Duration::from_secs(5)).unwrap());
+        let bodies = stub.bodies();
+        assert_eq!(bodies.len(), 2);
+        let initial: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        let follow: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert_eq!(initial["tools"], follow["tools"]);
+        let advertised = initial["tools"].as_array().unwrap();
+        assert_eq!(advertised.len(), if plain { 1 } else { 2 });
+        assert_eq!(advertised.last().unwrap()["function"]["name"], "schedule");
+        let tools: Vec<_> = follow["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|msg| msg["role"] == "tool")
+            .collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["tool_call_id"], "schedule-fixture");
+        let returned: serde_json::Value =
+            serde_json::from_str(tools[0]["content"].as_str().unwrap()).unwrap();
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(cfg.join("daemon-jobs.json")).unwrap()).unwrap();
+        assert_eq!(snapshot["jobs"].as_array().unwrap().len(), 1);
+        let id = snapshot["jobs"][0]["id"].as_str().unwrap();
+        assert_eq!(returned, serde_json::json!({"job_id": id}));
+        let line = format!("gev: scheduled · tada in 60s · id {id}");
+        assert_eq!(
+            stderr(&output).lines().filter(|text| *text == line).count(),
+            usize::from(!quiet)
+        );
+        assert_eq!(stub.dropped(), 0);
+    }
+}
+
+fn schedule_call_response(delay: u64) -> String {
+    let tool = serde_json::json!({
+        "choices": [{
+            "delta": {"tool_calls": [{
+                "index": 0, "id": "schedule-fixture", "type": "function",
+                "function": {"name": "schedule", "arguments": serde_json::json!({"delay": delay, "action": "tada"}).to_string()}
+            }]},
+            "finish_reason": "tool_calls"
+        }]
+    });
+    sse_response(&format!("data: {tool}\n\ndata: [DONE]\n\n"))
+}
+
+#[test]
+fn schedule_profile_controls_and_no_shell_leave_ordinary_asks_cold() {
+    let stub = start_response_stub(
+        vec![
+            sse_reply(REPLY),
+            sse_reply(REPLY),
+            schedule_call_response(60),
+        ],
+        |_, stream, response| {
+            stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
+        },
+    );
+    let home = daemon_fixture("schedule-optout", &stub, "auth = \"none\"");
+    let _cleanup = StopTestDaemon(&home);
+    let cfg = daemon_config_dir(&home);
+    write_profile(&home, "custom", "provider = \"Fixture\"\n");
+    let set = home.run(&["config", "set", "custom", "schedule_tool", "off"]);
+    assert_eq!(set.status.code(), Some(0), "{}", stderr(&set));
+    let setting = || {
+        let list = home.run(&["config", "list", "custom", "--json"]);
+        assert_eq!(list.status.code(), Some(0), "{}", stderr(&list));
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&list.stdout).unwrap();
+        rows.into_iter().find(|row| row["key"] == "schedule_tool").unwrap()
+    };
+    assert_eq!(setting()["value"], "off");
+
+    let disabled = daemon_cmd(
+        &home,
+        &["--no-log", "--profile", "custom", "ordinary question"],
+    );
+    assert_eq!(disabled.status.code(), Some(0), "{}", stderr(&disabled));
+    assert_eq!(stdout(&disabled), format!("{REPLY}\n"));
+    let reset = home.run(&["config", "unset", "custom", "schedule_tool"]);
+    assert_eq!(reset.status.code(), Some(0), "{}", stderr(&reset));
+    assert_eq!(setting()["value"], "on");
+    let ordinary = daemon_cmd(
+        &home,
+        &["--no-log", "--profile", "custom", "ordinary question"],
+    );
+    assert_eq!(ordinary.status.code(), Some(0), "{}", stderr(&ordinary));
+    assert_eq!(stdout(&ordinary), format!("{REPLY}\n"));
+    assert!(!cfg.join("daemon.log").exists());
+
+    let unsolicited = daemon_cmd(&home, &["--no-log", "--no-shell", "ordinary question"]);
+    assert_eq!(
+        unsolicited.status.code(),
+        Some(1),
+        "{}",
+        stderr(&unsolicited)
+    );
+    assert!(
+        stderr(&unsolicited).contains("unsolicited"),
+        "{}",
+        stderr(&unsolicited)
+    );
+    assert!(!cfg.join("daemon.log").exists());
+    assert!(!cfg.join("daemon-jobs.json").exists());
+    let requests: Vec<serde_json::Value> = stub
+        .bodies()
+        .iter()
+        .map(|body| serde_json::from_str(body).unwrap())
+        .collect();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(requests[0]["tools"][0]["function"]["name"], "shell");
+    assert_eq!(requests[1]["tools"][1]["function"]["name"], "schedule");
+    assert!(requests[2].get("tools").is_none());
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
 fn daemon_jobs_add_races_from_a_cold_config_root() {
     let home = TempHome::new_without_credentials("daemon-jobs-add");
     let _cleanup = StopTestDaemon(&home);

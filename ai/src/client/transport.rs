@@ -84,11 +84,11 @@ pub fn spawn_native_request(
     body: Vec<u8>,
     tx: Sender<AiEvent>,
     cancel: Arc<AtomicBool>,
-    advertised_shell: bool,
+    advertised_tools: bool,
     trace: Option<crate::ailog::RequestTrace>,
     facts: Option<RequestFacts>,
 ) -> std::thread::JoinHandle<()> {
-    let mode = if advertised_shell {
+    let mode = if advertised_tools {
         StreamMode::Advertised
     } else {
         StreamMode::ToolFree

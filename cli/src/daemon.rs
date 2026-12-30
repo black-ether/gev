@@ -336,7 +336,9 @@
 //!   in a daemon-owned registry independent of the execution permit.
 
 mod jobs;
-pub(crate) use jobs::command::run as jobs_command;
+pub(crate) use jobs::command::{
+    receipt_line as schedule_receipt_line, run as jobs_command, submitter as schedule_submitter,
+};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "daemon/unix.rs"]
@@ -2280,12 +2282,12 @@ fn admit_request(stream: &mut local::Stream) -> io::Result<()> {
 
 /// The control endpoint receives a request without an admission frame.
 fn connect_control() -> io::Result<local::Stream> {
-    connect_control_request(false)
+    connect_control_request(&config_path()?, false)
 }
 
-fn connect_control_request(wake: bool) -> io::Result<local::Stream> {
+fn connect_control_request(path: &Path, wake: bool) -> io::Result<local::Stream> {
     #[allow(unused_mut)] // Windows stores the timeouts on this handle wrapper.
-    let mut stream = connect_request_endpoint(&config_path()?, control_endpoint_key, wake)?;
+    let mut stream = connect_request_endpoint(path, control_endpoint_key, wake)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     Ok(stream)

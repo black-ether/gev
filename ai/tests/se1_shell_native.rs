@@ -3,6 +3,257 @@
 
 include!("support/se1_shell_harness.rs");
 
+fn schedule_call(index: usize, id: &str, args: &str) -> serde_json::Value {
+    let mut call = native_call(index, id, args);
+    call["function"]["name"] = "schedule".into();
+    call
+}
+
+#[test]
+fn schedule_mixed_batch_orders_submissions_and_waits_for_every_result() {
+    use gev_ai::schedule::ScheduleReceipt;
+    use std::sync::mpsc;
+
+    let tmp = TempDir::new("native-schedule-drain");
+    let stub = start_stub(vec![
+        tool_reply(
+            &[
+                schedule_call(0, "first", r#"{"delay":10,"action":"tada"}"#),
+                native_call(1, "shell", r#"{"command":"echo shell"}"#),
+                schedule_call(2, "second", r#"{"delay":11,"action":"tada"}"#),
+                schedule_call(3, "invalid", r#"{"delay":1,"delay":2,"action":"tada"}"#),
+            ],
+            "",
+            (10, 2),
+        ),
+        reply_one("both scheduled"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, true);
+    let mock = Arc::new(MockExecutor::new());
+    mock.script_outcome(ExecOutcome::Exited(0));
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        None,
+        Some(mock.clone()),
+    );
+    let (submitted, requests) = mpsc::channel();
+    session
+        .attach_schedule_submitter(Arc::new(move |request, cancelled| {
+            let (finish, result) = mpsc::channel();
+            submitted.send((request, cancelled, finish)).unwrap();
+            Ok(result)
+        }))
+        .unwrap();
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    drive_until(&mut session, |batch| {
+        batch
+            .iter()
+            .any(|event| matches!(event, Outcome::ExecutionCompleted { .. }))
+    });
+    let (first, _, finish) = requests.try_recv().unwrap();
+    assert_eq!(first.delay_seconds(), 10);
+    assert!(requests.try_recv().is_err());
+    assert_eq!(mock.calls(), 1);
+    assert_eq!(lock_unpoisoned(&stub.bodies).len(), 1);
+
+    finish
+        .send(Ok(ScheduleReceipt {
+            job_id: "job-first".into(),
+            delay_seconds: 10,
+        }))
+        .unwrap();
+    let receipts = drive_until(&mut session, |batch| {
+        batch
+            .iter()
+            .any(|event| matches!(event, Outcome::ScheduleAccepted(_)))
+    });
+    assert!(receipts.iter().any(
+        |event| matches!(event, Outcome::ScheduleAccepted(receipt) if receipt.job_id == "job-first")
+    ));
+    let (second, _, finish) = requests.try_recv().unwrap();
+    assert_eq!(second.delay_seconds(), 11);
+    assert_eq!(lock_unpoisoned(&stub.bodies).len(), 1);
+    finish
+        .send(Err(gev_ai::schedule::ScheduleError::Unconfirmed(
+            "lost response".into(),
+        )))
+        .unwrap();
+    wait_turn_end(&mut session);
+    assert!(requests.try_recv().is_err());
+
+    let bodies = lock_unpoisoned(&stub.bodies);
+    assert_eq!(bodies.len(), 2);
+    let first: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+    let follow: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+    assert_eq!(first["tools"], follow["tools"]);
+    assert_eq!(first["tools"][0]["function"]["name"], "shell");
+    assert_eq!(first["tools"][1]["function"]["name"], "schedule");
+    let messages = follow["messages"].as_array().unwrap();
+    let tools: Vec<_> = messages
+        .iter()
+        .filter(|msg| msg["role"] == "tool")
+        .collect();
+    assert_eq!(
+        tools
+            .iter()
+            .map(|msg| msg["tool_call_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["first", "shell", "second", "invalid"]
+    );
+    assert_eq!(tools[0]["content"], r#"{"job_id":"job-first"}"#);
+    assert!(tools[2]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Check `gev jobs` before requesting another submission"));
+    assert!(tools[3]["content"]
+        .as_str()
+        .unwrap()
+        .contains("duplicate field"));
+}
+
+#[test]
+fn schedule_disabled_and_unsolicited_calls_have_no_side_effect() {
+    let tmp = TempDir::new("native-schedule-disabled");
+    for shell in [false, true] {
+        let mut replies = vec![tool_reply(
+            &[schedule_call(
+                0,
+                "blocked",
+                r#"{"delay":10,"action":"tada"}"#,
+            )],
+            "",
+            (0, 0),
+        )];
+        if shell {
+            replies.push(reply_one("refusal handled"));
+        }
+        let stub = start_stub(replies);
+        let mut cfg = config(&tmp, &stub.base_url, shell);
+        cfg.schedule_tool = false;
+        let mock = Arc::new(MockExecutor::new());
+        let mut session = shell_session(
+            &cfg,
+            scope(&tmp, shell_file(&tmp)),
+            None,
+            Some(mock.clone()),
+        );
+        session
+            .attach_schedule_submitter(Arc::new(|_, _| panic!("schedule was disabled")))
+            .unwrap();
+        assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+        let events = wait_turn_end(&mut session);
+        assert_eq!(mock.calls(), 0);
+
+        let bodies = lock_unpoisoned(&stub.bodies);
+        if shell {
+            assert_eq!(bodies.len(), 2);
+            let follow: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+            assert_eq!(follow["tools"].as_array().unwrap().len(), 1);
+            assert_eq!(follow["tools"][0]["function"]["name"], "shell");
+            assert!(follow["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|msg| msg["tool_call_id"] == "blocked"
+                    && msg["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("schedule was not advertised")));
+        } else {
+            assert_eq!(bodies.len(), 1);
+            assert!(events.iter().any(
+                |event| matches!(event, Outcome::Notice(text) if text.contains("unsolicited"))
+            ));
+        }
+    }
+
+    let stub = start_stub(vec![
+        tool_reply(
+            &[native_call(
+                0,
+                "blocked-shell",
+                r#"{"command":"echo must not run"}"#,
+            )],
+            "",
+            (0, 0),
+        ),
+        reply_one("refusal handled"),
+    ]);
+    let cfg = config(&tmp, &stub.base_url, false);
+    let mock = Arc::new(MockExecutor::new());
+    let mut session = shell_session(
+        &cfg,
+        scope(&tmp, shell_file(&tmp)),
+        None,
+        Some(mock.clone()),
+    );
+    session
+        .attach_schedule_submitter(Arc::new(|_, _| panic!("no schedule call")))
+        .unwrap();
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    wait_turn_end(&mut session);
+    assert_eq!(mock.calls(), 0);
+    let bodies = lock_unpoisoned(&stub.bodies);
+    let follow: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+    assert_eq!(follow["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(follow["tools"][0]["function"]["name"], "schedule");
+    assert!(follow["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|msg| msg["tool_call_id"] == "blocked-shell"
+            && msg["content"]
+                .as_str()
+                .unwrap()
+                .contains("shell was not advertised")));
+}
+
+#[test]
+fn schedule_cancellation_signals_the_worker_and_never_starts_queued_calls() {
+    use std::sync::mpsc;
+
+    let tmp = TempDir::new("native-schedule-cancelled");
+    let stub = start_stub(vec![tool_reply(
+        &[
+            schedule_call(0, "first", r#"{"delay":10,"action":"tada"}"#),
+            schedule_call(1, "queued", r#"{"delay":10,"action":"tada"}"#),
+        ],
+        "",
+        (0, 0),
+    )]);
+    let cfg = config(&tmp, &stub.base_url, false);
+    let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, None);
+    let (submitted, requests) = mpsc::channel();
+    session
+        .attach_schedule_submitter(Arc::new(move |_, cancelled| {
+            let (finish, result) = mpsc::channel();
+            submitted.send((cancelled, finish)).unwrap();
+            Ok(result)
+        }))
+        .unwrap();
+    assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
+    drive_until(&mut session, |batch| {
+        batch.iter().any(|event| {
+            matches!(
+                event,
+                Outcome::AnswerCompleted {
+                    disposition: AnswerDisposition::ToolBatch,
+                    ..
+                }
+            )
+        })
+    });
+    let (cancelled, finish) = requests.try_recv().unwrap();
+    assert!(!cancelled.load(Ordering::Acquire));
+    session.cancel();
+    assert!(cancelled.load(Ordering::Acquire));
+    drop(finish);
+    assert!(session.poll().is_empty());
+    assert!(requests.try_recv().is_err());
+    assert_eq!(lock_unpoisoned(&stub.bodies).len(), 1);
+}
+
 #[test]
 fn native_batch_drains_in_order_before_one_follow_up() {
     use gev_ai::session::AnswerSink;
