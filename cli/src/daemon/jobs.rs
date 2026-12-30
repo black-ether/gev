@@ -1,15 +1,19 @@
 use std::collections::HashMap;
 use std::io;
+use std::path::Path;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gev_ai::ailog::new_session_id;
+use gev_ai::persist::PersistError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{Lifecycle, ShutdownClaim};
 
 pub(super) mod command;
+mod storage;
+use storage::Storage;
 
 const CAPACITY: usize = 256;
 const MAX_DELAY_SECONDS: u64 = 86_400;
@@ -43,6 +47,7 @@ impl State {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Job {
     id: String,
     delay_seconds: u64,
@@ -50,8 +55,11 @@ struct Job {
     state: State,
     created_at_ms: u64,
     due_at_ms: u64,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     fired_at_ms: Option<u64>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     finished_at_ms: Option<u64>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     error: Option<String>,
 }
 
@@ -59,7 +67,6 @@ enum Transition {
     Claim,
     Complete,
     Cancel,
-    #[allow(dead_code)] // Used by deadline recovery.
     Expire(&'static str),
     Fail(&'static str),
 }
@@ -70,6 +77,8 @@ struct JobError {
     code: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     state: Option<State>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
 }
 
 impl JobError {
@@ -78,6 +87,7 @@ impl JobError {
             error,
             code,
             state: None,
+            id: None,
         }
     }
 
@@ -94,16 +104,24 @@ impl JobError {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Registry {
     records: HashMap<String, Entry>,
     stopping: bool,
     playback_active: bool,
+    storage_paused: bool,
 }
 
+#[derive(Clone)]
 struct Entry {
     job: Job,
     deadline: Instant,
+}
+
+fn due_at(now_ms: u64, delay_seconds: u64) -> Option<u64> {
+    delay_seconds
+        .checked_mul(1_000)
+        .and_then(|ms| now_ms.checked_add(ms))
 }
 
 impl Registry {
@@ -119,9 +137,7 @@ impl Registry {
         let deadline = Instant::now()
             .checked_add(Duration::from_secs(delay_seconds))
             .ok_or_else(|| JobError::invalid("job deadline is out of range"))?;
-        let due_at_ms = delay_seconds
-            .checked_mul(1_000)
-            .and_then(|delay_ms| now_ms.checked_add(delay_ms))
+        let due_at_ms = due_at(now_ms, delay_seconds)
             .ok_or_else(|| JobError::invalid("job due time is out of range"))?;
         let id = loop {
             let candidate = new_session_id();
@@ -227,6 +243,9 @@ impl Registry {
     }
 
     fn next_pending(&self) -> Option<&Entry> {
+        if self.storage_paused {
+            return None;
+        }
         self.records
             .values()
             .filter(|entry| entry.job.state == State::Pending)
@@ -294,13 +313,64 @@ fn epoch_ms() -> Result<u64, JobError> {
         .ok_or_else(|| JobError::invalid("the current time is out of range"))
 }
 
-#[derive(Default)]
 pub(super) struct Queue {
+    storage: Storage,
     registry: Mutex<Registry>,
     changed: Condvar,
+    #[cfg(test)]
+    test_root: Option<gev_ai::temp::TestDir>,
 }
 
 impl Queue {
+    pub(super) fn open(root: &Path) -> io::Result<Self> {
+        Self::open_with_clock(root, || Ok((epoch_ms()?, Instant::now())))
+    }
+
+    fn open_with_clock(
+        root: &Path,
+        clock: impl FnOnce() -> Result<(u64, Instant), JobError>,
+    ) -> io::Result<Self> {
+        let storage = Storage::open(root)?;
+        let registry = storage.load(clock)?;
+        Ok(Self {
+            storage,
+            registry: Mutex::new(registry),
+            changed: Condvar::new(),
+            #[cfg(test)]
+            test_root: None,
+        })
+    }
+
+    // Keep the previous snapshot authoritative until atomic replacement.
+    fn commit(&self, registry: &mut Registry, next: Registry, id: &str) -> Result<(), JobError> {
+        match self.storage.write(&next) {
+            Ok(()) => {
+                *registry = next;
+                Ok(())
+            }
+            Err(error) => {
+                let unconfirmed = matches!(error, PersistError::PostCommitDurability(_));
+                eprintln!(
+                    "gev: job {id}: {}; job mutations paused until restart",
+                    self.storage.diagnostic(error)
+                );
+                let mut reply = if unconfirmed {
+                    *registry = next;
+                    JobError::new(
+                        "commit_unconfirmed",
+                        "job update committed but durability could not be confirmed",
+                    )
+                } else {
+                    JobError::new("storage_error", "could not persist job update")
+                };
+                registry.storage_paused = true;
+                self.changed.notify_one();
+                reply.id = Some(id.into());
+                Err(reply)
+            }
+        }
+    }
+
     /// Install the worker, with startup gated on the daemon publishing its identity.
     pub(super) fn start(
         self: &Arc<Self>,
@@ -333,9 +403,13 @@ impl Queue {
 
             let fired_at_ms = epoch_ms().unwrap_or(entry.job.created_at_ms);
             let id = entry.job.id.clone();
-            let job = registry
+            let mut next = registry.clone();
+            let job = next
                 .transition(&id, Transition::Claim, fired_at_ms)
                 .expect("the worker selected a pending job under the registry lock");
+            if self.commit(&mut registry, next, &id).is_err() {
+                continue;
+            }
             registry.playback_active = true;
             drop(registry);
 
@@ -345,10 +419,13 @@ impl Queue {
             };
             registry = self.registry.lock().unwrap();
             let finished_at_ms = epoch_ms().unwrap_or(fired_at_ms);
-            registry
-                .transition(&id, transition, finished_at_ms)
-                .expect("the running job is retained and prevents shutdown during playback");
             registry.playback_active = false;
+            if !registry.storage_paused {
+                let mut next = registry.clone();
+                next.transition(&id, transition, finished_at_ms)
+                    .expect("the running job is retained and prevents shutdown during playback");
+                let _ = self.commit(&mut registry, next, &id);
+            }
         }
     }
 
@@ -371,20 +448,34 @@ impl Queue {
     pub(super) fn handle_control(&self, raw: &[u8], job: &Value) -> Value {
         let reply = parse_request(raw, job).and_then(|request| {
             let mut registry = self.registry.lock().unwrap();
+            if registry.storage_paused
+                && matches!(request, Request::Submit { .. } | Request::Cancel { .. })
+            {
+                return Err(JobError::new(
+                    "storage_error",
+                    "job mutations are paused until daemon restart",
+                ));
+            }
             match request {
                 Request::Submit {
                     delay_seconds,
                     action,
                 } => {
-                    let job = registry.submit(delay_seconds, action, epoch_ms()?)?;
+                    let mut next = registry.clone();
+                    let job = next.submit(delay_seconds, action, epoch_ms()?)?;
+                    self.commit(&mut registry, next, &job.id)?;
                     self.changed.notify_one();
                     Ok(Reply::Job(job))
                 }
                 Request::Get { id } => registry.get(&id).map(Reply::Job),
                 Request::List {} => Ok(Reply::Jobs(registry.list())),
                 Request::Cancel { id } => {
-                    let job = registry.cancel(&id)?;
-                    self.changed.notify_one();
+                    let mut next = registry.clone();
+                    let job = next.cancel(&id)?;
+                    if next.records[&id].job != registry.records[&id].job {
+                        self.commit(&mut registry, next, &id)?;
+                        self.changed.notify_one();
+                    }
                     Ok(Reply::Job(job))
                 }
             }
@@ -397,8 +488,18 @@ impl Queue {
 }
 
 #[cfg(test)]
+impl Default for Queue {
+    fn default() -> Self {
+        let root = gev_ai::temp::TestDir::new("gev-jobs");
+        let mut queue = Self::open(root.as_ref()).unwrap();
+        queue.test_root = Some(root);
+        queue
+    }
+}
+#[cfg(test)]
 mod tests {
     use super::*;
+    use storage::WriteFault;
 
     fn control(queue: &Queue, job: Value) -> Value {
         let raw =
@@ -439,6 +540,170 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn recovery_repairs_expiry_and_interrupted_attempts_before_worker_starts() {
+        let root = gev_ai::temp::TestDir::new("gev-jobs-recovery");
+        let now = 10_000_000;
+        let instant = Instant::now();
+        let mut saved = Registry::default();
+        let expired = saved.submit(1, Action::Tada, now - 3_601_000).unwrap();
+        let overdue = saved.submit(1, Action::Tada, now - 3_600_999).unwrap();
+        let due = saved.submit(1, Action::Tada, now - 1000).unwrap();
+        let future = saved.submit(60, Action::Tada, now).unwrap();
+        let running = saved.submit(1, Action::Tada, now - 1001).unwrap();
+        saved
+            .transition(&running.id, Transition::Claim, now + 5)
+            .unwrap();
+        let terminal = saved.submit(1, Action::Tada, now - 2000).unwrap();
+        let terminal = saved
+            .transition(&terminal.id, Transition::Cancel, now - 1800)
+            .unwrap();
+        Storage::open(root.path()).unwrap().write(&saved).unwrap();
+
+        let queue = Arc::new(Queue::open_with_clock(root.path(), || Ok((now, instant))).unwrap());
+        {
+            let restored = queue.registry.lock().unwrap();
+            let failed = restored.get(&expired.id).unwrap();
+            assert_eq!(
+                (failed.state, failed.fired_at_ms, failed.finished_at_ms),
+                (State::Failed, None, Some(now))
+            );
+            assert_eq!(
+                failed.error.as_deref(),
+                Some("expired while daemon was stopped")
+            );
+            let interrupted = restored.get(&running.id).unwrap();
+            assert_eq!(
+                (
+                    interrupted.state,
+                    interrupted.fired_at_ms,
+                    interrupted.finished_at_ms
+                ),
+                (State::Failed, Some(now + 5), Some(now))
+            );
+            assert_eq!(
+                interrupted.error.as_deref(),
+                Some("interrupted; playback outcome unknown")
+            );
+            assert_eq!(restored.get(&terminal.id).unwrap(), terminal);
+            assert_eq!(restored.records[&overdue.id].deadline, instant);
+            assert_eq!(restored.records[&due.id].deadline, instant);
+            assert_eq!(
+                restored.records[&future.id].deadline,
+                instant + Duration::from_secs(60)
+            );
+            let repaired = queue.storage.load(|| Ok((now, instant))).unwrap();
+            assert_eq!(restored.list(), repaired.list());
+        }
+
+        let (ready, playing, finish) = stub_worker(&queue);
+        ready.send(()).unwrap();
+        for id in [&overdue.id, &due.id] {
+            assert_eq!(
+                playing.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Action::Tada
+            );
+            await_job(&queue, id, "running");
+            finish.send(Ok(())).unwrap();
+            await_job(&queue, id, "done");
+        }
+        assert!(matches!(
+            queue.claim_shutdown(&Lifecycle::new()),
+            (ShutdownClaim::Claimed, 1)
+        ));
+    }
+
+    #[test]
+    fn storage_failure_keeps_the_committed_snapshot_and_pauses_writes() {
+        for (fault, code, committed) in [
+            (WriteFault::BeforeReplace, "storage_error", false),
+            (WriteFault::AfterReplace, "commit_unconfirmed", true),
+        ] {
+            let root = gev_ai::temp::TestDir::new("gev-jobs-storage-fault");
+            let queue = Queue::open(root.path()).unwrap();
+            let submit = || json!({"op": "submit", "delay_seconds": 60, "action": "tada"});
+            let first = control(&queue, submit());
+            assert!(first["job"]["id"].is_string());
+            *queue.storage.fault.lock().unwrap() = Some(fault);
+            let failed = control(&queue, submit());
+            assert_eq!(failed["code"], code);
+            let id = failed["id"].as_str().unwrap();
+            let snapshot = control(&queue, json!({"op": "list"}));
+            assert_eq!(
+                snapshot["jobs"].as_array().unwrap().len(),
+                if committed { 2 } else { 1 }
+            );
+            assert_eq!(
+                control(&queue, json!({"op": "get", "id": id}))["job"].is_object(),
+                committed
+            );
+            assert_eq!(control(&queue, submit())["code"], "storage_error");
+            assert_eq!(
+                control(&queue, json!({"op": "cancel", "id": first["job"]["id"]}))["code"],
+                "storage_error"
+            );
+            drop(queue);
+            let reloaded = Queue::open(root.path()).unwrap();
+            assert_eq!(control(&reloaded, json!({"op": "list"})), snapshot);
+        }
+    }
+
+    fn await_paused(queue: &Queue) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !queue.registry.lock().unwrap().storage_paused {
+            assert!(
+                Instant::now() < deadline,
+                "storage errors should pause the worker"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn scheduler_requires_durable_claim_and_allows_stop_after_failed_completion() {
+        let queue = Arc::new(Queue::default());
+        let (ready, playing, _) = stub_worker(&queue);
+        let submitted = control(
+            &queue,
+            json!({"op": "submit", "delay_seconds": 1, "action": "tada"}),
+        );
+        let id = submitted["job"]["id"].as_str().unwrap();
+        *queue.storage.fault.lock().unwrap() = Some(WriteFault::AfterReplace);
+        ready.send(()).unwrap();
+        await_paused(&queue);
+        assert!(playing.try_recv().is_err());
+        await_job(&queue, id, "running");
+        assert!(matches!(
+            queue.claim_shutdown(&Lifecycle::new()),
+            (ShutdownClaim::Claimed, 0)
+        ));
+
+        let queue = Arc::new(Queue::default());
+        let (ready, playing, finish) = stub_worker(&queue);
+        let submitted = control(
+            &queue,
+            json!({"op": "submit", "delay_seconds": 1, "action": "tada"}),
+        );
+        let id = submitted["job"]["id"].as_str().unwrap();
+        ready.send(()).unwrap();
+        assert_eq!(
+            playing.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Action::Tada
+        );
+        let path = queue.test_root.as_ref().unwrap().join("daemon-jobs.json");
+        let disk: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(disk["jobs"][0]["id"], id);
+        assert_eq!(disk["jobs"][0]["state"], "running");
+        *queue.storage.fault.lock().unwrap() = Some(WriteFault::BeforeReplace);
+        finish.send(Ok(())).unwrap();
+        await_paused(&queue);
+        await_job(&queue, id, "running");
+        assert!(matches!(
+            queue.claim_shutdown(&Lifecycle::new()),
+            (ShutdownClaim::Claimed, 0)
+        ));
     }
 
     #[test]

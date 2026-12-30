@@ -441,7 +441,7 @@ const REPLY: &str = "Alpha answers from the CLI.";
 /// Fixtures that deliberately speak a STALE version
 /// (3, 5) keep their literals — they pin the refusal
 /// of old protocols, not the current one.
-const PROTOCOL_VERSION: u64 = 13;
+const PROTOCOL_VERSION: u64 = 14;
 
 /// A home whose one Stored provider points at the
 /// stub, credential stored under the file backend.
@@ -5643,14 +5643,36 @@ fn daemon_jobs_add_races_from_a_cold_config_root() {
 
     let stop = daemon_cmd(&home, &["daemon", "stop"]);
     assert_eq!(stop.status.code(), Some(0), "{}", stderr(&stop));
-    assert!(stdout(&stop).contains("1 pending job(s)"), "{}", stdout(&stop));
+    assert!(stdout(&stop).contains("retained 1 pending job(s)"), "{}", stdout(&stop));
     let start = daemon_cmd(&home, &["daemon", "start"]);
     assert_eq!(start.status.code(), Some(0), "{}", stderr(&start));
     let list = daemon_cmd(&home, &["jobs"]);
     assert_eq!(list.status.code(), Some(0), "{}", stderr(&list));
-    assert_eq!(stdout(&list), "gev: no jobs\n");
+    let reloaded = stdout(&list);
+    assert_eq!(reloaded.lines().count(), 2, "{reloaded}");
+    assert!(reloaded.contains(&format!("id {one} · after 60s · tada · cancelled")));
+    assert!(reloaded.contains(&format!("id {two} · after 3600s · tada · pending")));
     let stop = daemon_cmd(&home, &["daemon", "stop"]);
     assert_eq!(stop.status.code(), Some(0), "{}", stderr(&stop));
+}
+
+#[test]
+fn daemon_jobs_corrupt_snapshot_prevents_readiness_without_replacement() {
+    let home = TempHome::new_without_credentials("daemon-corrupt-jobs");
+    let _cleanup = StopTestDaemon(&home);
+    let cfg = daemon_config_dir(&home);
+    let path = cfg.join("daemon-jobs.json");
+    let corrupt = br#"{"schema_version":1,"jobs":[{"id":"partial"}]}"#;
+    std::fs::write(&path, corrupt).unwrap();
+
+    let failed = daemon_cmd(&home, &["--serve-ai"]);
+    assert_eq!(failed.status.code(), Some(1), "{}", stderr(&failed));
+    assert!(stderr(&failed).contains("daemon-jobs.json"), "{}", stderr(&failed));
+    assert!(stderr(&failed).contains("missing field"), "{}", stderr(&failed));
+    assert!(!cfg.join("daemon.json").exists());
+    assert_eq!(std::fs::read(path).unwrap(), corrupt);
+    let status = daemon_cmd(&home, &["daemon", "status"]);
+    assert!(stdout(&status).contains("stopped"), "{}", stdout(&status));
 }
 
 fn scheduled_id(output: &Output, delay_seconds: u64) -> String {

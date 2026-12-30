@@ -404,7 +404,8 @@ use crate::{Selection, Turn};
 /// on disk.
 /// 12 adds job operations and the pending-job count on shutdown.
 /// 13 makes submission schedule playback and defines list and cancel.
-const VERSION: u16 = 13;
+/// 14 makes scheduled jobs durable across daemon restarts.
+const VERSION: u16 = 14;
 const VERSION_REFUSAL: &str = "incompatible AI daemon protocol version";
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1945,7 +1946,7 @@ fn daemon_stop() -> i32 {
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
     let pending_jobs = reply
-        .get("discarded_pending_jobs")
+        .get("retained_pending_jobs")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
     // Bounded confirmation: the endpoint stops
@@ -1962,7 +1963,7 @@ fn daemon_stop() -> i32 {
                 let _ = report_stale_metadata(&root);
             }
             println!(
-                "gev: AI daemon stopped (pid {}; discarded {sessions} retained session(s), {executions} uncollected execution record(s), {pending_jobs} pending job(s))",
+                "gev: AI daemon stopped (pid {}; discarded {sessions} retained session(s), {executions} uncollected execution record(s); retained {pending_jobs} pending job(s))",
                 status.pid
             );
             return 0;
@@ -2442,6 +2443,7 @@ pub(crate) fn serve() -> io::Result<()> {
     // one synchronized lifecycle state the accept
     // loop's admission, the shutdown claim and status
     // all share.
+    let jobs = Arc::new(jobs::Queue::open(&root)?);
     let state = Arc::new(DaemonState {
         pid: std::process::id(),
         instance: new_session_id(),
@@ -2449,7 +2451,7 @@ pub(crate) fn serve() -> io::Result<()> {
         started_unix: unix_now(),
         root: (*root).clone(),
         lifecycle: Arc::clone(&lifecycle),
-        jobs: Arc::default(),
+        jobs,
     });
     // The control endpoint (PG5) serves attach and
     // cancel-turn frames; it is never Busy-gated, so
@@ -2896,7 +2898,7 @@ fn shutdown_daemon(
             "daemon_shutdown": "accepted",
             "retained_sessions": sessions,
             "uncollected_executions": executions,
-            "discarded_pending_jobs": pending_jobs,
+            "retained_pending_jobs": pending_jobs,
         }),
     );
     let store = Arc::clone(store);
@@ -2920,7 +2922,7 @@ fn shutdown_daemon(
         }
         println!(
             "gev: AI daemon stopped (discarded {sessions} retained session(s), \
-             {executions} uncollected execution record(s), {pending_jobs} pending job(s))"
+             {executions} uncollected execution record(s); retained {pending_jobs} pending job(s))"
         );
         let _ = io::stdout().flush();
         std::process::exit(0);

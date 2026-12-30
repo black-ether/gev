@@ -134,7 +134,9 @@ fn request(job: Request) -> Result<Reply, i32> {
     match reply.get("error").and_then(Value::as_str) {
         Some(VERSION_REFUSAL) => return Err(report_error(incompatible_daemon())),
         Some(reason) => {
-            if let Some(state) = reply.get("state").and_then(Value::as_str) {
+            if let Some(id) = reply.get("id").and_then(Value::as_str) {
+                eprintln!("gev: {reason} (id {id})");
+            } else if let Some(state) = reply.get("state").and_then(Value::as_str) {
                 eprintln!("gev: {reason} (state {state})");
             } else {
                 eprintln!("gev: {reason}");
