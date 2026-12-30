@@ -441,7 +441,7 @@ const REPLY: &str = "Alpha answers from the CLI.";
 /// Fixtures that deliberately speak a STALE version
 /// (3, 5) keep their literals — they pin the refusal
 /// of old protocols, not the current one.
-const PROTOCOL_VERSION: u64 = 11;
+const PROTOCOL_VERSION: u64 = 12;
 
 /// A home whose one Stored provider points at the
 /// stub, credential stored under the file backend.
@@ -2358,12 +2358,14 @@ fn daemon_persistent_session_survives_a_killed_client_turn() {
 /// `/tmp` root, environment-independent).
 #[cfg(unix)]
 fn daemon_control_socket_path(home: &TempHome) -> PathBuf {
-    use std::os::unix::ffi::OsStrExt;
+    daemon_socket_path_for_key(home, &daemon_control_key(home))
+}
+
+fn daemon_control_key(home: &TempHome) -> String {
     let root = home.ai().parent().unwrap().canonicalize().unwrap();
-    let mut bytes = root.as_os_str().as_bytes().to_vec();
+    let mut bytes = root.as_os_str().as_encoded_bytes().to_vec();
     bytes.extend_from_slice(b"|gev-control");
-    let key = gev_ai::ailog::sha256_hex(&bytes)[..24].to_string();
-    daemon_socket_path_for_key(home, &key)
+    gev_ai::ailog::sha256_hex(&bytes)[..24].to_string()
 }
 
 /// The endpoint-directory selection shared by both
@@ -3935,11 +3937,11 @@ fn daemon_spawn_failure_does_not_echo_forwarded_environment() {
 
 #[cfg(unix)]
 #[test]
-fn daemon_refuses_v10_and_v12_request_frames_cleanly() {
+fn daemon_refuses_adjacent_version_request_frames_cleanly() {
     let stub = start_scripted_stub(&[REPLY]);
     let home = daemon_fixture("daemon-mixed-client", &stub, "auth = \"none\"");
     let _daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
-    for version in [10u64, 12u64] {
+    for version in [PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
         let mut stream = std::os::unix::net::UnixStream::connect(daemon_socket_path(&home)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -3976,8 +3978,8 @@ fn daemon_refuses_v10_and_v12_request_frames_cleanly() {
 
 #[cfg(unix)]
 #[test]
-fn daemon_client_refuses_v10_and_v12_daemons_cleanly() {
-    for version in [10u64, 12u64] {
+fn daemon_client_refuses_adjacent_version_daemons_cleanly() {
+    for version in [PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
         let stub = start_scripted_stub(&[REPLY]);
         let home = daemon_fixture(&format!("daemon-mixed-daemon-v{version}"), &stub, "auth = \"none\"");
         let path = daemon_socket_path(&home);
@@ -5563,6 +5565,62 @@ fn raw_read_frame(stream: &mut impl Read) -> std::io::Result<serde_json::Value> 
     let mut bytes = vec![0u8; len];
     stream.read_exact(&mut bytes)?;
     Ok(serde_json::from_slice(&bytes).unwrap())
+}
+
+#[test]
+fn daemon_control_submits_and_gets_jobs_during_an_active_ask() {
+    use serde_json::json;
+
+    let (stub, release) = paused_daemon_stub(0);
+    let home = daemon_fixture("daemon-job-control", &stub, "auth = \"none\"");
+    let _cleanup = StopTestDaemon(&home);
+    let start = daemon_cmd(&home, &["daemon", "start"]);
+    assert_eq!(start.status.code(), Some(0), "{}", stderr(&start));
+
+    let request = |job| {
+        #[cfg(unix)]
+        let stream = RawDaemonStream::connect(daemon_control_socket_path(&home));
+        #[cfg(windows)]
+        let stream = raw_daemon_windows::connect(&daemon_control_key(&home));
+        #[allow(unused_mut)]
+        let mut stream = stream.unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        raw_write_frame(&mut stream, &json!({"version": PROTOCOL_VERSION, "job": job}));
+        raw_read_frame(&mut stream).unwrap()
+    };
+
+    std::thread::scope(|scope| {
+        let release = release;
+        let client = scope.spawn(|| daemon_cmd(&home, &["--backend", "daemon", "held ask"]));
+        wait_for_daemon_request(&stub, 1);
+
+        let submitted = request(json!({"op": "submit", "delay_seconds": 10, "action": "tada"}));
+        let job = &submitted["job"];
+        let id = job["id"].as_str().unwrap_or_else(|| panic!("missing job ID: {submitted}"));
+        let created = job["created_at_ms"].as_u64().unwrap();
+        assert_eq!(job, &json!({
+            "id": id,
+            "delay_seconds": 10,
+            "action": "tada",
+            "state": "pending",
+            "created_at_ms": created,
+            "due_at_ms": created + 10_000,
+            "fired_at_ms": null,
+            "finished_at_ms": null,
+            "error": null
+        }));
+        assert_eq!(request(json!({"op": "get", "id": id})), submitted);
+
+        drop(release);
+        let output = client.join().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(stdout(&output), format!("{REPLY}\n"));
+    });
+    let stop = daemon_cmd(&home, &["daemon", "stop"]);
+    assert_eq!(stop.status.code(), Some(0), "{}", stderr(&stop));
+    assert!(stdout(&stop).contains("1 pending job(s)"), "{}", stdout(&stop));
+    assert_eq!(stub.bodies().len(), 1);
+    assert_eq!(stub.dropped(), 0);
 }
 
 #[cfg(unix)]

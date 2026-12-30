@@ -259,9 +259,7 @@
 //!   and close handling are unchanged.
 //!
 //! Process lifecycle (PG6) is a management layer over
-//! the same daemon — no second runtime, no wire
-//! change to any existing frame (the protocol version
-//! stays 7):
+//! the same daemon:
 //!
 //! - **Metadata.** After both endpoints are bound and
 //!   before readiness is announced, the daemon writes
@@ -289,22 +287,23 @@
 //!   answers a status request naming the instance the
 //!   child wrote to the metadata (bounded, 10 s); a
 //!   daemon already answering for the root is a
-//!   duplicate refusal, and a child that exits first
-//!   is a startup failure reported with the log tail.
-//! - **Status.** A `{ "version": 9, "daemon_status":
-//!   true }` control frame, answered with pid,
+//!   duplicate refusal for explicit start. A cold ask
+//!   can use the same launcher and accept a compatible
+//!   daemon that won the bind.
+//! - **Status.** A versioned `daemon_status: true`
+//!   control frame, answered with pid,
 //!   instance, uptime (daemon-measured), protocol
 //!   version, config root and whether the execution
 //!   permit is occupied — served on the never-Busy
 //!   control endpoint, so status works during an
 //!   execution. No session/execution listings.
-//! - **Shutdown.** A `{ "version": 9,
-//!   "daemon_shutdown": true }` control frame. While
+//! - **Shutdown.** A versioned `daemon_shutdown: true`
+//!   control frame. While
 //!   an execution holds the permit it REFUSES —
 //!   an active execution is never terminated by a
 //!   stop. When idle it replies first, naming the
-//!   retained-session and uncollected-execution counts
-//!   it is about to discard (an explicit stop never
+//!   retained-session, uncollected-execution and pending-job
+//!   counts it is about to discard (an explicit stop never
 //!   discards silently), then drains the session
 //!   store (each session removed before its drop, so
 //!   `session_end` is written exactly once), drops the
@@ -331,9 +330,12 @@
 //!   first `--backend daemon` ask or `gev daemon
 //!   start`). Incompatible asks refuse at admission
 //!   with zero provider requests in both directions.
-//! - **Foreground preserved.** `gev --serve-ai` is
-//!   the same `serve()` under the same contracts;
-//!   nothing starts the daemon automatically.
+//! - **Foreground.** `gev --serve-ai` runs the same `serve()`
+//!   and competes for the same endpoints as the background launcher.
+//! - **Jobs.** Versioned `job` control frames submit or query pending jobs
+//!   in a daemon-owned registry independent of the execution permit.
+
+mod jobs;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "daemon/unix.rs"]
@@ -399,21 +401,8 @@ use crate::{Selection, Turn};
 /// snapshot; the snapshot is sent only when opening a
 /// new daemon session and is never logged or retained
 /// on disk.
-///
-/// v10-to-v11 transition: a v10 daemon and a v11 client
-/// refuse each other at admission and at the
-/// request-frame check, with zero provider requests;
-/// the refusal names the incompatibility. Upgrading
-/// is orderly shutdown, never a kill: `gev daemon
-/// stop` refuses while an execution is active and
-/// otherwise discards retained sessions and
-/// uncollected executions explicitly, by count, so
-/// nothing is lost silently — in-memory retained
-/// sessions and uncollected executions are exactly
-/// what the stop output counts, and by design they
-/// do not survive a restart. Stop the old daemon,
-/// then the new binary starts its own.
-const VERSION: u16 = 11;
+/// 12 adds job operations and the pending-job count on shutdown.
+const VERSION: u16 = 12;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const BUSY: &str = "the AI daemon is busy with another session";
@@ -1157,6 +1146,7 @@ struct DaemonState {
     started_unix: u64,
     root: PathBuf,
     lifecycle: Arc<Lifecycle>,
+    jobs: Mutex<jobs::Registry>,
 }
 
 impl DaemonState {
@@ -1204,7 +1194,14 @@ fn log_path(root: &Path) -> PathBuf {
     root.join("daemon.log")
 }
 
+// Foreground daemons can publish metadata while the launcher lock is held.
+fn lock_metadata(root: &Path) -> io::Result<gev_ai::persist::LockGuard> {
+    gev_ai::persist::acquire_lock_guard(&metadata_path(root), IO_TIMEOUT)
+        .map_err(|error| io::Error::other(format!("cannot lock daemon metadata: {error}")))
+}
+
 fn write_metadata(root: &Path, metadata: &DaemonMetadata) -> io::Result<()> {
+    let _lock = lock_metadata(root)?;
     let temp = root.join(format!(".daemon.json.tmp-{}", metadata.pid));
     let result = std::fs::write(&temp, serde_json::to_vec_pretty(metadata)?)
         .and_then(|()| std::fs::rename(&temp, metadata_path(root)));
@@ -1376,11 +1373,16 @@ fn endpoint_absent(error: &io::Error) -> bool {
 
 fn classify_status_connect_error(error: io::Error) -> DaemonQuery {
     if endpoint_absent(&error) {
-        DaemonQuery::NotRunning
-    } else if error.kind() == io::ErrorKind::WouldBlock {
-        DaemonQuery::Busy
-    } else {
-        DaemonQuery::Unavailable(error)
+        return DaemonQuery::NotRunning;
+    }
+    match error.kind() {
+        io::ErrorKind::WouldBlock => DaemonQuery::Busy,
+        io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::NotConnected
+        | io::ErrorKind::TimedOut => DaemonQuery::Unresponsive,
+        _ => DaemonQuery::Unavailable(error),
     }
 }
 
@@ -1462,6 +1464,8 @@ fn report_stale_metadata(root: &Path) -> Option<String> {
 }
 
 fn stale_metadata_note(root: &Path) -> Option<String> {
+    read_metadata(root)?;
+    let _lock = lock_metadata(root).ok()?;
     let metadata = read_metadata(root)?;
     if process_running(metadata.pid) {
         Some(format!(
@@ -1703,10 +1707,16 @@ fn start_daemon(path: &Path, mode: StartMode) -> io::Result<DaemonStatus> {
     // launcher lock. Clean up only our child before accepting the winner.
     let _ = child.kill();
     if child.wait().is_ok() {
-        if read_metadata(&root).is_some_and(|metadata| metadata.pid == child_pid) {
-            remove_metadata(&root);
+        if let Ok(_lock) = lock_metadata(&root) {
+            if read_metadata(&root).is_some_and(|metadata| {
+                metadata.pid == child_pid
+                    && metadata.version == VERSION
+                    && metadata.config_root == root.to_string_lossy()
+            }) {
+                remove_metadata(&root);
+            }
+            let _ = std::fs::remove_file(root.join(format!(".daemon.json.tmp-{child_pid}")));
         }
-        let _ = std::fs::remove_file(root.join(format!(".daemon.json.tmp-{child_pid}")));
     }
     existing_daemon(ready?, mode)
 }
@@ -1930,6 +1940,10 @@ fn daemon_stop() -> i32 {
         .get("uncollected_executions")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
+    let pending_jobs = reply
+        .get("discarded_pending_jobs")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
     // Bounded confirmation: the endpoint stops
     // answering and the process is no longer running
     // (L6/L6' — termination-aware, so a zombie whose
@@ -1944,7 +1958,7 @@ fn daemon_stop() -> i32 {
                 let _ = report_stale_metadata(&root);
             }
             println!(
-                "gev: AI daemon stopped (pid {}; discarded {sessions} retained session(s), {executions} uncollected execution record(s))",
+                "gev: AI daemon stopped (pid {}; discarded {sessions} retained session(s), {executions} uncollected execution record(s), {pending_jobs} pending job(s))",
                 status.pid
             );
             return 0;
@@ -2427,6 +2441,7 @@ pub(crate) fn serve() -> io::Result<()> {
         started_unix: unix_now(),
         root: (*root).clone(),
         lifecycle: Arc::clone(&lifecycle),
+        jobs: Mutex::default(),
     });
     // The control endpoint (PG5) serves attach and
     // cancel-turn frames; it is never Busy-gated, so
@@ -2836,7 +2851,18 @@ fn shutdown_daemon(
     // execution is never terminated by shutdown, and
     // once the claim lands no execution can be
     // admitted behind it.
-    match state.lifecycle.claim_shutdown() {
+    let (claim, pending_jobs) = {
+        // A job mutation and shutdown cannot both claim the same window.
+        let mut jobs = state.jobs.lock().unwrap();
+        let claim = state.lifecycle.claim_shutdown();
+        let pending = if matches!(claim, ShutdownClaim::Claimed) {
+            jobs.begin_shutdown()
+        } else {
+            0
+        };
+        (claim, pending)
+    };
+    match claim {
         ShutdownClaim::Busy => {
             return write_frame(
                 stream,
@@ -2862,6 +2888,7 @@ fn shutdown_daemon(
             "daemon_shutdown": "accepted",
             "retained_sessions": sessions,
             "uncollected_executions": executions,
+            "discarded_pending_jobs": pending_jobs,
         }),
     );
     let store = Arc::clone(store);
@@ -2880,10 +2907,12 @@ fn shutdown_daemon(
         };
         drop(drained);
         registry.lock().unwrap().clear();
-        remove_metadata(&root);
+        if let Ok(_lock) = lock_metadata(&root) {
+            remove_metadata(&root);
+        }
         println!(
             "gev: AI daemon stopped (discarded {sessions} retained session(s), \
-             {executions} uncollected execution record(s))"
+             {executions} uncollected execution record(s), {pending_jobs} pending job(s))"
         );
         let _ = io::stdout().flush();
         std::process::exit(0);
@@ -2891,9 +2920,7 @@ fn shutdown_daemon(
     reply
 }
 
-/// Serve one control-endpoint connection (PG5): an
-/// attach or cancel-turn frame, answered without an
-/// admission frame and never Busy-gated.
+/// Serve one control frame without acquiring the AI execution permit.
 fn serve_control(
     stream: &mut local::Stream,
     registry: &Arc<ExecRegistry>,
@@ -2903,7 +2930,6 @@ fn serve_control(
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    sweep_executions(registry, ttl);
     let raw = read_frame_bytes(stream)?;
     let value: serde_json::Value = serde_json::from_slice(&raw)
         .map_err(|error| invalid(&format!("invalid AI daemon control request ({error})")))?;
@@ -2913,6 +2939,10 @@ fn serve_control(
             &serde_json::json!({ "error": "incompatible AI daemon protocol version" }),
         );
     }
+    if let Some(job) = value.get("job") {
+        return write_frame(stream, &jobs::handle_control(&state.jobs, &raw, job));
+    }
+    sweep_executions(registry, ttl);
     // PG6 lifecycle operations (L4/L6): status and
     // shutdown, served here so both work while the
     // execution permit is occupied.
@@ -3731,6 +3761,7 @@ mod tests {
             cfg!(unix)
         );
         assert!(matches!(classify(ErrorKind::WouldBlock), DaemonQuery::Busy));
+        assert!(matches!(classify(ErrorKind::ConnectionAborted), DaemonQuery::Unresponsive));
         assert!(matches!(
             classify(ErrorKind::PermissionDenied),
             DaemonQuery::Unavailable(error) if error.kind() == ErrorKind::PermissionDenied
