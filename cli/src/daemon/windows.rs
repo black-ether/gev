@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     LocalFree, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -125,23 +126,36 @@ pub(super) fn connect(key: &str) -> io::Result<Stream> {
         Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
             // SAFETY: the name is terminated and retained for the call.
             if unsafe { WaitNamedPipeW(name.as_ptr(), 1000) } == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "AI daemon is busy",
-                ));
+                Err(io::Error::last_os_error())
+            } else {
+                open()
             }
-            open()?
         }
-        other => other?,
+        other => other,
+    }
+    .map_err(|error| match error.raw_os_error().map(|code| code as u32) {
+        Some(ERROR_PIPE_BUSY | ERROR_SEM_TIMEOUT) => {
+            io::Error::new(io::ErrorKind::WouldBlock, "AI daemon is busy")
+        }
+        _ => error,
+    })?;
+    // Post-connect failures must not look like a missing pipe.
+    let peer_error = |error: io::Error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            io::Error::new(io::ErrorKind::ConnectionAborted, error)
+        } else {
+            error
+        }
     };
     let mut pid = 0;
     // SAFETY: pipe is connected and pid points to writable storage.
     if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(peer_error(io::Error::last_os_error()));
     }
     // SAFETY: this is a read-only process query, with an owned result.
-    let server = take_handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
-    if logon_sid(server.as_raw_handle())? != sid {
+    let server = take_handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
+        .map_err(peer_error)?;
+    if logon_sid(server.as_raw_handle()).map_err(peer_error)? != sid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "AI daemon belongs to another logon",

@@ -1206,8 +1206,12 @@ fn log_path(root: &Path) -> PathBuf {
 
 fn write_metadata(root: &Path, metadata: &DaemonMetadata) -> io::Result<()> {
     let temp = root.join(format!(".daemon.json.tmp-{}", metadata.pid));
-    std::fs::write(&temp, serde_json::to_vec_pretty(metadata)?)?;
-    std::fs::rename(&temp, metadata_path(root))
+    let result = std::fs::write(&temp, serde_json::to_vec_pretty(metadata)?)
+        .and_then(|()| std::fs::rename(&temp, metadata_path(root)));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 fn read_metadata(root: &Path) -> Option<DaemonMetadata> {
@@ -1321,9 +1325,13 @@ fn unix_now() -> u64 {
 /// The config root the lifecycle commands operate on
 /// (the same resolution `serve()` uses), when it can
 /// be resolved and exists.
-fn lifecycle_root() -> Option<PathBuf> {
-    let path = gev_ai::paths::config_file_path_with(&crate::env_get, "ai.toml")?;
-    config_root(&path).ok()
+fn config_path() -> io::Result<PathBuf> {
+    gev_ai::paths::config_file_path_with(&crate::env_get, "ai.toml")
+        .ok_or_else(|| invalid("no AI configuration root"))
+}
+
+fn lifecycle_root() -> io::Result<PathBuf> {
+    config_root(&config_path()?)
 }
 
 /// Connect to the control endpoint for an explicit
@@ -1356,26 +1364,63 @@ enum DaemonQuery {
     /// unreadable reply): presence is uncertain, and
     /// absence must not be asserted.
     Unresponsive,
+    Busy,
+    Unavailable(io::Error),
     NotRunning,
 }
 
+fn endpoint_absent(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+        || (cfg!(unix) && error.kind() == io::ErrorKind::ConnectionRefused)
+}
+
+fn classify_status_connect_error(error: io::Error) -> DaemonQuery {
+    if endpoint_absent(&error) {
+        DaemonQuery::NotRunning
+    } else if error.kind() == io::ErrorKind::WouldBlock {
+        DaemonQuery::Busy
+    } else {
+        DaemonQuery::Unavailable(error)
+    }
+}
+
 fn query_status(root: &Path) -> DaemonQuery {
-    let Ok(mut stream) = connect_control_for(root) else {
-        return DaemonQuery::NotRunning;
+    query_status_until(root, Instant::now() + 2 * IO_TIMEOUT)
+}
+
+fn query_status_until(root: &Path, deadline: Instant) -> DaemonQuery {
+    let mut stream = match local::connect(&control_endpoint_key(root)) {
+        Ok(stream) => stream,
+        Err(error) => return classify_status_connect_error(error),
+    };
+    let remaining = || {
+        Some(deadline.saturating_duration_since(Instant::now())
+            .clamp(Duration::from_millis(1), IO_TIMEOUT))
     };
     let frame = serde_json::json!({ "version": VERSION, "daemon_status": true });
-    if write_frame(&mut stream, &frame).is_err() {
+    if stream.set_write_timeout(remaining()).is_err()
+        || write_frame(&mut stream, &frame).is_err()
+        || stream.set_read_timeout(remaining()).is_err()
+    {
         return DaemonQuery::Unresponsive;
     }
-    let reply: serde_json::Value = match read_frame(&mut stream) {
-        Ok(reply) => reply,
-        Err(_) => return DaemonQuery::Unresponsive,
-    };
+    read_status_reply(&mut stream)
+}
+
+fn read_status_reply(stream: &mut impl Read) -> DaemonQuery {
+    match read_frame(stream) {
+        Ok(reply) => classify_status_reply(reply),
+        Err(_) => DaemonQuery::Unresponsive,
+    }
+}
+
+fn classify_status_reply(reply: serde_json::Value) -> DaemonQuery {
     if let Some(status) = reply.get("status") {
-        if let Ok(status) = serde_json::from_value::<DaemonStatus>(status.clone()) {
-            return DaemonQuery::Running(status);
-        }
-        return DaemonQuery::Unresponsive;
+        return match serde_json::from_value::<DaemonStatus>(status.clone()) {
+            Ok(status) if status.version == VERSION => DaemonQuery::Running(status),
+            Ok(_) => DaemonQuery::Incompatible,
+            Err(_) => DaemonQuery::Unresponsive,
+        };
     }
     match reply.get("error").and_then(serde_json::Value::as_str) {
         Some("invalid AI daemon control request") => DaemonQuery::OldDaemon,
@@ -1406,6 +1451,16 @@ fn metadata_mismatch_note(root: &Path, status: &DaemonStatus) -> Option<String> 
 /// removed; a live pid with no answering endpoint is
 /// reported as uncertain and left in place (L1).
 /// Returns a note for the caller's output, if any.
+fn report_stale_metadata(root: &Path) -> Option<String> {
+    read_metadata(root)?;
+    let _lock = launcher_lock(root).ok()?;
+    if matches!(query_status(root), DaemonQuery::NotRunning) {
+        stale_metadata_note(root)
+    } else {
+        None
+    }
+}
+
 fn stale_metadata_note(root: &Path) -> Option<String> {
     let metadata = read_metadata(root)?;
     if process_running(metadata.pid) {
@@ -1443,9 +1498,13 @@ pub(crate) fn daemon_command(args: &[std::ffi::OsString]) -> i32 {
 }
 
 fn daemon_status() -> i32 {
-    let Some(root) = lifecycle_root() else {
-        println!("gev daemon: stopped (no configuration root)");
-        return 1;
+    let root = match lifecycle_root() {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            println!("gev daemon: stopped (no configuration root)");
+            return 1;
+        }
+        Err(error) => return report_error(error),
     };
     match query_status(&root) {
         DaemonQuery::Running(status) => {
@@ -1484,9 +1543,11 @@ fn daemon_status() -> i32 {
             println!("  config root: {}", root.display());
             1
         }
+        DaemonQuery::Busy => report_error(control_busy()),
+        DaemonQuery::Unavailable(error) => report_error(error),
         DaemonQuery::NotRunning => {
             println!("gev daemon: stopped");
-            if let Some(note) = stale_metadata_note(&root) {
+            if let Some(note) = report_stale_metadata(&root) {
                 println!("  {note}");
             }
             1
@@ -1495,9 +1556,13 @@ fn daemon_status() -> i32 {
 }
 
 fn daemon_logs() -> i32 {
-    let Some(root) = lifecycle_root() else {
-        eprintln!("gev: no daemon log (no configuration root)");
-        return 1;
+    let root = match lifecycle_root() {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            eprintln!("gev: no daemon log (no configuration root)");
+            return 1;
+        }
+        Err(error) => return report_error(error),
     };
     // L5': the log must be a regular file, and it is
     // streamed in chunks — memory never grows with
@@ -1533,101 +1598,143 @@ fn daemon_logs() -> i32 {
     }
 }
 
-/// Spawn this binary as the background daemon (L2)
-/// and confirm readiness (L3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartMode {
+    Manual,
+    EnsureRunning,
+}
+
 fn daemon_start() -> i32 {
-    let Some(dir) = gev_ai::paths::config_dir_with(&crate::env_get) else {
-        eprintln!("gev: daemon start: no AI configuration root");
-        return 1;
-    };
-    if let Err(error) = std::fs::create_dir_all(&dir) {
-        eprintln!("gev: daemon start: {error}");
-        return 1;
-    }
-    let Ok(root) = config_root(&dir.join("ai.toml")) else {
-        eprintln!("gev: daemon start: no AI configuration root");
-        return 1;
-    };
-    match query_status(&root) {
-        DaemonQuery::Running(status) => {
-            eprintln!(
-                "gev: an AI daemon is already running for this config root (pid {})",
-                status.pid
+    match config_path().and_then(|path| start_daemon(&path, StartMode::Manual)) {
+        Ok(status) => {
+            println!(
+                "gev: AI daemon started (pid {}, config root {})",
+                status.pid, status.config_root
             );
-            return 1;
+            0
         }
-        DaemonQuery::OldDaemon => {
-            eprintln!(
-                "gev: an AI daemon is already running for this config root (pre-PG6 daemon)"
-            );
-            return 1;
-        }
-        DaemonQuery::Incompatible => {
-            eprintln!(
-                "gev: an incompatible AI daemon is already running for this config root; stop it with the gev version that started it (that version's `gev daemon stop`), then start this version's daemon"
-            );
-            return 1;
-        }
-        DaemonQuery::Unresponsive => {
-            eprintln!(
-                "gev: the daemon endpoint for this config root does not answer; not starting another daemon"
-            );
-            return 1;
-        }
-        DaemonQuery::NotRunning => {
-            // Clear provably stale metadata before the
-            // new daemon writes its own (L1).
-            if let Some(metadata) = read_metadata(&root) {
-                if !process_running(metadata.pid) {
-                    remove_metadata(&root);
-                }
-            }
-        }
-    }
-    // L5': an existing daemon.log must be a regular
-    // file before anything appends to it — a device,
-    // directory or fifo there is refused up front
-    // rather than read or written unboundedly later.
-    if let Ok(meta) = std::fs::metadata(log_path(&root)) {
-        if !meta.is_file() {
-            eprintln!(
-                "gev: daemon start: the daemon log at {} is not a regular file",
-                log_path(&root).display()
-            );
-            return 1;
-        }
-    } else if std::fs::symlink_metadata(log_path(&root)).is_ok() {
-        eprintln!(
-            "gev: daemon start: the daemon log at {} cannot be opened",
-            log_path(&root).display()
-        );
-        return 1;
-    }
-    let log = match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path(&root))
-    {
-        Ok(file) => file,
-        Err(error) => {
-            eprintln!("gev: daemon start: cannot open the daemon log: {error}");
-            return 1;
-        }
-    };
-    let log_err = match log.try_clone() {
-        Ok(file) => file,
-        Err(error) => {
-            eprintln!("gev: daemon start: cannot open the daemon log: {error}");
-            return 1;
-        }
-    };
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
         Err(error) => {
             eprintln!("gev: daemon start: {error}");
-            return 1;
+            1
         }
-    };
+    }
+}
+
+fn startup_root(path: &Path) -> io::Result<PathBuf> {
+    match config_root(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let dir = path.parent().ok_or_else(|| invalid("no AI configuration root"))?;
+            std::fs::create_dir_all(dir)?;
+            config_root(path)
+        }
+        result => result,
+    }
+}
+
+fn launcher_lock(root: &Path) -> io::Result<gev_ai::persist::LockGuard> {
+    gev_ai::persist::acquire_lock_guard(&root.join("daemon-start"), LIFECYCLE_BOUND)
+        .map_err(|error| io::Error::other(format!("cannot lock the daemon launcher: {error}")))
+}
+
+fn control_busy() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, "the AI daemon control endpoint is busy")
+}
+
+fn incompatible_daemon() -> io::Error {
+    invalid(
+        "an incompatible AI daemon is already running for this config root; \
+         stop it with the gev version that started it (that version's `gev daemon stop`), \
+         then start this version's daemon",
+    )
+}
+
+fn existing_daemon(status: DaemonStatus, mode: StartMode) -> io::Result<DaemonStatus> {
+    match mode {
+        StartMode::EnsureRunning => Ok(status),
+        StartMode::Manual => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!("an AI daemon is already running for this config root (pid {})", status.pid),
+        )),
+    }
+}
+
+fn metadata_matches(root: &Path, status: &DaemonStatus) -> bool {
+    status.config_root == root.to_string_lossy()
+        && read_metadata(root).is_some_and(|metadata| {
+            metadata.pid == status.pid
+                && metadata.instance == status.instance
+                && metadata.version == status.version
+                && metadata.config_root == status.config_root
+        })
+}
+
+fn start_daemon(path: &Path, mode: StartMode) -> io::Result<DaemonStatus> {
+    let root = startup_root(path)?;
+    let _lock = launcher_lock(&root)?;
+    match query_status(&root) {
+        DaemonQuery::Running(status) => {
+            if mode == StartMode::Manual || metadata_matches(&root, &status) {
+                return existing_daemon(status, mode);
+            }
+            return Err(invalid("the running AI daemon does not match its metadata"));
+        }
+        DaemonQuery::OldDaemon | DaemonQuery::Incompatible => return Err(incompatible_daemon()),
+        DaemonQuery::Unresponsive => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the AI daemon control endpoint does not answer",
+            ));
+        }
+        DaemonQuery::Busy => return Err(control_busy()),
+        DaemonQuery::Unavailable(error) => return Err(error),
+        DaemonQuery::NotRunning => {
+            let _ = stale_metadata_note(&root);
+        }
+    }
+
+    let mut child = launch_daemon(&root)?;
+    let child_pid = child.id();
+    let ready = await_daemon(&root, &mut child);
+    if ready.as_ref().is_ok_and(|status| status.pid == child_pid) {
+        return ready;
+    }
+
+    // A foreground daemon can win the transport bind while we hold the
+    // launcher lock. Clean up only our child before accepting the winner.
+    let _ = child.kill();
+    if child.wait().is_ok() {
+        if read_metadata(&root).is_some_and(|metadata| metadata.pid == child_pid) {
+            remove_metadata(&root);
+        }
+        let _ = std::fs::remove_file(root.join(format!(".daemon.json.tmp-{child_pid}")));
+    }
+    existing_daemon(ready?, mode)
+}
+
+fn launch_daemon(root: &Path) -> io::Result<std::process::Child> {
+    let log_path = log_path(root);
+    match std::fs::metadata(&log_path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(invalid(&format!(
+                "the daemon log at {} is not a regular file",
+                log_path.display()
+            )));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(&log_path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                _ => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)?;
+    let log_err = log.try_clone()?;
+    let exe = std::env::current_exe()?;
     // L2' (Windows): clear the inherit flag on this
     // process's standard handles before spawning, so
     // the daemon cannot inherit them. Without this, a
@@ -1687,80 +1794,33 @@ fn daemon_start() -> i32 {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            eprintln!("gev: daemon start: {error}");
-            return 1;
-        }
-    };
-    // Readiness (L3/L3'): success only when the
-    // answering daemon IS the child this start spawned
-    // — same pid, and the metadata names the same
-    // instance. A different answering daemon means a
-    // concurrent start won: this start refuses as
-    // "already running" (never success, never "exited
-    // during startup") after cleaning up its own
-    // child. On timeout this start kills and reaps its
-    // child before reporting failure — a failed start
-    // never leaves its child behind.
-    let child_pid = child.id();
+    command.spawn()
+}
+
+fn await_daemon(root: &Path, child: &mut std::process::Child) -> io::Result<DaemonStatus> {
     let deadline = Instant::now() + LIFECYCLE_BOUND;
     loop {
-        if let Ok(Some(exit)) = child.try_wait() {
-            if let DaemonQuery::Running(status) = query_status(&root) {
-                eprintln!(
-                    "gev: an AI daemon is already running for this config root (pid {})",
-                    status.pid
-                );
-                return 1;
-            }
-            eprintln!(
-                "gev: daemon start: the daemon exited during startup ({exit}); daemon log tail:"
-            );
-            eprint!("{}", log_tail(&root));
-            if let Some(metadata) = read_metadata(&root) {
-                if metadata.pid == child_pid && !process_running(metadata.pid) {
-                    remove_metadata(&root);
-                }
-            }
-            return 1;
-        }
-        if let DaemonQuery::Running(status) = query_status(&root) {
-            if status.pid != child_pid {
-                let _ = child.kill();
-                let _ = child.wait();
-                eprintln!(
-                    "gev: an AI daemon is already running for this config root (pid {})",
-                    status.pid
-                );
-                return 1;
-            }
-            if read_metadata(&root)
-                .is_some_and(|metadata| metadata.instance == status.instance)
+        let exited = child.try_wait()?;
+        match query_status_until(root, deadline) {
+            DaemonQuery::Running(status)
+                if metadata_matches(root, &status)
+                    && (status.pid != child.id() || exited.is_none()) =>
             {
-                println!(
-                    "gev: AI daemon started (pid {}, config root {})",
-                    status.pid,
-                    status.config_root
-                );
-                return 0;
+                return Ok(status);
             }
+            DaemonQuery::OldDaemon | DaemonQuery::Incompatible => return Err(incompatible_daemon()),
+            DaemonQuery::Unavailable(error) => return Err(error),
+            _ => {}
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            if let Some(metadata) = read_metadata(&root) {
-                if metadata.pid == child_pid {
-                    remove_metadata(&root);
-                }
-            }
-            eprintln!(
-                "gev: daemon start: the daemon did not confirm readiness within {}s (the spawned process was stopped); daemon log tail:",
-                LIFECYCLE_BOUND.as_secs()
-            );
-            eprint!("{}", log_tail(&root));
-            return 1;
+            let reason = match exited {
+                Some(exit) => format!("the daemon exited during startup ({exit})"),
+                None => format!("the daemon did not confirm readiness within {}s", LIFECYCLE_BOUND.as_secs()),
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{reason}; daemon log tail:\n{}", log_tail(root)),
+            ));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -1808,9 +1868,13 @@ fn log_tail(root: &Path) -> String {
 /// Ask the daemon to shut down (L6) and confirm it
 /// is gone. Returns 0 only on a confirmed stop.
 fn daemon_stop() -> i32 {
-    let Some(root) = lifecycle_root() else {
-        eprintln!("gev: daemon stop: the AI daemon is not running (no configuration root)");
-        return 1;
+    let root = match lifecycle_root() {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            eprintln!("gev: daemon stop: the AI daemon is not running (no configuration root)");
+            return 1;
+        }
+        Err(error) => return report_error(error),
     };
     let status = match query_status(&root) {
         DaemonQuery::Running(status) => status,
@@ -1832,9 +1896,11 @@ fn daemon_stop() -> i32 {
             );
             return 1;
         }
+        DaemonQuery::Busy => return report_error(control_busy()),
+        DaemonQuery::Unavailable(error) => return report_error(error),
         DaemonQuery::NotRunning => {
             eprintln!("gev: daemon stop: the AI daemon is not running");
-            if let Some(note) = stale_metadata_note(&root) {
+            if let Some(note) = report_stale_metadata(&root) {
                 eprintln!("  {note}");
             }
             return 1;
@@ -1874,8 +1940,8 @@ fn daemon_stop() -> i32 {
         let gone = matches!(query_status(&root), DaemonQuery::NotRunning)
             && !process_running(status.pid);
         if gone {
-            if read_metadata(&root).is_some() && !process_running(status.pid) {
-                remove_metadata(&root);
+            if read_metadata(&root).is_some() {
+                let _ = report_stale_metadata(&root);
             }
             println!(
                 "gev: AI daemon stopped (pid {}; discarded {sessions} retained session(s), {executions} uncollected execution record(s))",
@@ -1899,17 +1965,16 @@ fn daemon_restart() -> i32 {
     // (e.g. an active execution) stops the restart
     // too. The start below inherits this process's
     // environment, as every start does (L2).
-    if let Some(root) = lifecycle_root() {
-        if !matches!(query_status(&root), DaemonQuery::NotRunning) {
-            // daemon_stop itself refuses honestly for
-            // the OldDaemon / Incompatible /
-            // Unresponsive classes, which aborts the
-            // restart with nothing new started.
+    match lifecycle_root() {
+        Ok(root) if matches!(query_status(&root), DaemonQuery::NotRunning) => {}
+        Ok(_) => {
             let code = daemon_stop();
             if code != 0 {
                 return code;
             }
         }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return report_error(error),
     }
     daemon_start()
 }
@@ -1949,28 +2014,9 @@ fn ask_over_ipc(
     session: Option<SessionSel>,
     detach: bool,
 ) -> io::Result<Result<String, i32>> {
-    let mut stream = local::connect(&endpoint_key(&config_root(ai_path)?)).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!(
-                "could not connect ({error}). Start `gev --serve-ai` under the same config root"
-            ),
-        )
-    })?;
-    let read_armed = arm_io_timeouts(&mut stream);
-    match read_admission(&mut stream, read_armed)? {
-        Admission::Ready { version: VERSION } => {}
-        Admission::Ready { .. } => {
-            return Err(invalid(
-                "incompatible AI daemon protocol version — the running daemon speaks a \
-                 different protocol than this gev, and this gev cannot stop it. To upgrade: \
-                 stop the daemon with the gev version that started it (that version's \
-                 `gev daemon stop` matches the running protocol, and counts and names any \
-                 retained sessions it discards), then ask again with this gev",
-            ))
-        }
-        Admission::Busy => return Err(io::Error::new(io::ErrorKind::WouldBlock, BUSY)),
-    }
+    let wake = session.as_ref().is_none_or(|selection| selection.create);
+    let mut stream = connect_request_endpoint(ai_path, endpoint_key, wake)?;
+    admit_request(&mut stream)?;
     let logging = LogSetting::resolve(log, log_dir).unwrap_or_else(|error| {
         eprintln!("gev: --log: {error} — asking without logging");
         LogSetting::Off
@@ -2154,31 +2200,8 @@ pub(crate) fn close_session(id: &str) -> i32 {
 }
 
 fn close_session_over_ipc(id: &str) -> io::Result<()> {
-    let ai_path = gev_ai::paths::config_file_path_with(&crate::env_get, "ai.toml")
-        .ok_or_else(|| invalid("no AI configuration root"))?;
-    let mut stream =
-        local::connect(&endpoint_key(&config_root(&ai_path)?)).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "could not connect ({error}). Start `gev --serve-ai` under the same config root"
-                ),
-            )
-        })?;
-    let read_armed = arm_io_timeouts(&mut stream);
-    match read_admission(&mut stream, read_armed)? {
-        Admission::Ready { version: VERSION } => {}
-        Admission::Ready { .. } => {
-            return Err(invalid(
-                "incompatible AI daemon protocol version — the running daemon speaks a \
-                 different protocol than this gev, and this gev cannot stop it. To upgrade: \
-                 stop the daemon with the gev version that started it (that version's \
-                 `gev daemon stop` matches the running protocol, and counts and names any \
-                 retained sessions it discards), then ask again with this gev",
-            ))
-        }
-        Admission::Busy => return Err(io::Error::new(io::ErrorKind::WouldBlock, BUSY)),
-    }
+    let mut stream = connect_request_endpoint(&config_path()?, endpoint_key, false)?;
+    admit_request(&mut stream)?;
     write_frame(
         &mut stream,
         &serde_json::json!({ "version": VERSION, "close_session": id }),
@@ -2193,23 +2216,53 @@ fn close_session_over_ipc(id: &str) -> io::Result<()> {
     }
 }
 
-/// Connect to the daemon's control endpoint (PG5):
-/// no admission frame — the client sends its frame
-/// first.
-fn connect_control() -> io::Result<local::Stream> {
-    let ai_path = gev_ai::paths::config_file_path_with(&crate::env_get, "ai.toml")
-        .ok_or_else(|| invalid("no AI configuration root"))?;
-    #[allow(unused_mut)] // Windows stores the timeouts on this handle wrapper.
-    let mut stream = local::connect(&control_endpoint_key(&config_root(&ai_path)?)).map_err(
-        |error| {
+fn connect_request_endpoint(
+    path: &Path,
+    key: fn(&Path) -> String,
+    wake: bool,
+) -> io::Result<local::Stream> {
+    let connect = || local::connect(&key(&config_root(path)?));
+    let result = match connect() {
+        Err(error) if wake && endpoint_absent(&error) => {
+            start_daemon(path, StartMode::EnsureRunning)?;
+            connect()
+        }
+        result => result,
+    };
+    result.map_err(|error| {
+        if endpoint_absent(&error) {
             io::Error::new(
                 error.kind(),
-                format!(
-                    "could not connect ({error}). Start `gev --serve-ai` under the same config root"
-                ),
+                format!("could not connect ({error}). Start `gev --serve-ai` under the same config root"),
             )
-        },
-    )?;
+        } else {
+            error
+        }
+    })
+}
+
+fn admit_request(stream: &mut local::Stream) -> io::Result<()> {
+    let read_armed = arm_io_timeouts(stream);
+    match read_admission(stream, read_armed)? {
+        Admission::Ready { version: VERSION } => {}
+        Admission::Ready { .. } => {
+            return Err(invalid(
+                "incompatible AI daemon protocol version — the running daemon speaks a \
+                 different protocol than this gev, and this gev cannot stop it. To upgrade: \
+                 stop the daemon with the gev version that started it (that version's \
+                 `gev daemon stop` matches the running protocol, and counts and names any \
+                 retained sessions it discards), then ask again with this gev",
+            ))
+        }
+        Admission::Busy => return Err(io::Error::new(io::ErrorKind::WouldBlock, BUSY)),
+    }
+    Ok(())
+}
+
+/// The control endpoint receives a request without an admission frame.
+fn connect_control() -> io::Result<local::Stream> {
+    #[allow(unused_mut)] // Windows stores the timeouts on this handle wrapper.
+    let mut stream = connect_request_endpoint(&config_path()?, control_endpoint_key, false)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     Ok(stream)
@@ -2384,6 +2437,7 @@ pub(crate) fn serve() -> io::Result<()> {
     // it must never cross a thread boundary; the bind
     // result is reported back before the daemon
     // announces readiness.
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     {
         let control_key = control_endpoint_key(&root);
         let registry = Arc::clone(&registry);
@@ -2401,6 +2455,9 @@ pub(crate) fn serve() -> io::Result<()> {
                     return;
                 }
             };
+            if ready_rx.recv().is_err() {
+                return;
+            }
             loop {
                 match control.accept() {
                     Ok(mut stream) => {
@@ -2432,6 +2489,7 @@ pub(crate) fn serve() -> io::Result<()> {
             config_root: root.to_string_lossy().into_owned(),
         },
     )?;
+    ready_tx.send(()).map_err(|_| invalid("AI daemon control endpoint failed"))?;
     println!("gev: AI daemon ready");
     io::stdout().flush()?;
     loop {
@@ -3662,6 +3720,33 @@ fn serve_client(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn daemon_endpoint_classifier_distinguishes_startup_from_errors() {
+        use io::ErrorKind;
+        let classify = |kind: ErrorKind| classify_status_connect_error(kind.into());
+        assert!(matches!(classify(ErrorKind::NotFound), DaemonQuery::NotRunning));
+        assert_eq!(
+            matches!(classify(ErrorKind::ConnectionRefused), DaemonQuery::NotRunning),
+            cfg!(unix)
+        );
+        assert!(matches!(classify(ErrorKind::WouldBlock), DaemonQuery::Busy));
+        assert!(matches!(
+            classify(ErrorKind::PermissionDenied),
+            DaemonQuery::Unavailable(error) if error.kind() == ErrorKind::PermissionDenied
+        ));
+
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &serde_json::json!({
+            "error": "incompatible AI daemon protocol version"
+        })).unwrap();
+        assert!(matches!(read_status_reply(&mut frame.as_slice()), DaemonQuery::Incompatible));
+
+        assert!(matches!(
+            read_status_reply(&mut Cursor::new([])),
+            DaemonQuery::Unresponsive
+        ));
+    }
 
     /// PG6 contract L6'': admission and shutdown are
     /// transitions of ONE state — a held permit makes

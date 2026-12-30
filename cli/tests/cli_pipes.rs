@@ -4553,6 +4553,38 @@ fn daemon_config_dir(home: &TempHome) -> PathBuf {
     home.ai().parent().unwrap().to_path_buf()
 }
 
+/// Stop a managed daemon with the same executable even when the test panics.
+struct StopTestDaemon<'a>(&'a TempHome);
+
+impl Drop for StopTestDaemon<'_> {
+    fn drop(&mut self) {
+        if daemon_config_dir(self.0).join("daemon.json").is_file() {
+            let exe = Path::new(env!("CARGO_BIN_EXE_gev"));
+            let _ = self.0.base_command(exe).args(["daemon", "stop"]).output_gated();
+        }
+    }
+}
+
+/// Hold one provider reply until the test drops the sender, including on unwind.
+fn paused_daemon_stub(hold_reply: usize) -> (Stub, std::sync::mpsc::Sender<()>) {
+    let (release, wait) = std::sync::mpsc::channel();
+    let stub = start_scripted_stub_with(&[REPLY], move |served, stream, response| {
+        if served == hold_reply {
+            let _ = wait.recv_timeout(Duration::from_secs(30));
+        }
+        stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
+    });
+    (stub, release)
+}
+
+fn wait_for_daemon_request(stub: &Stub, count: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while stub.bodies().len() < count {
+        assert!(std::time::Instant::now() < deadline, "the ask reaches the provider");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn daemon_status_pid(output: &Output) -> u32 {
     stdout(output)
         .lines()
@@ -5058,6 +5090,7 @@ fn daemon_stop_confirms_for_unreaped_zombie() {
 #[test]
 fn daemon_concurrent_starts_report_success_once() {
     let home = TempHome::new_without_credentials("pg6-race");
+    let _cleanup = StopTestDaemon(&home);
     let outputs: Vec<Output> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..6)
             .map(|_| scope.spawn(|| daemon_cmd(&home, &["daemon", "start"])))
@@ -5083,6 +5116,66 @@ fn daemon_concurrent_starts_report_success_once() {
     assert_eq!(status.status.code(), Some(0));
     let stop = daemon_cmd(&home, &["daemon", "stop"]);
     assert_eq!(stop.status.code(), Some(0), "{}", stderr(&stop));
+}
+
+#[test]
+fn daemon_cold_start_asks_dispatch_once_and_preserve_busy() {
+    let (stub, release) = paused_daemon_stub(1);
+    let home = daemon_fixture("daemon-cold-ask", &stub, "auth = \"none\"");
+    let _cleanup = StopTestDaemon(&home);
+    let cfg = daemon_config_dir(&home);
+
+    let embedded = home.run(&["ordinary embedded question"]);
+    assert_eq!(embedded.status.code(), Some(0), "{}", stderr(&embedded));
+    assert_eq!(stdout(&embedded), format!("{REPLY}\n"));
+    assert!(!cfg.join("daemon.json").exists());
+    assert!(!cfg.join("daemon.log").exists());
+
+    let resume = home.run(&["--session", "missing-session", "resume question"]);
+    assert_eq!(resume.status.code(), Some(1), "{}", stderr(&resume));
+    assert!(stderr(&resume).contains("could not connect"), "{}", stderr(&resume));
+    assert!(!cfg.join("daemon.json").exists());
+    assert!(!cfg.join("daemon.log").exists());
+    assert_eq!(stub.bodies().len(), 1);
+
+    let barrier = std::sync::Barrier::new(2);
+    let (done, results) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let release = release;
+        for question in ["first cold question", "second cold question"] {
+            let done = done.clone();
+            let home = &home;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                let output = daemon_cmd(home, &["--backend", "daemon", question]);
+                done.send(output).unwrap();
+            });
+        }
+        wait_for_daemon_request(&stub, 2);
+        let busy = results.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert_eq!(busy.status.code(), Some(1), "{}", stderr(&busy));
+        assert!(stderr(&busy).contains("busy with another session"), "{}", stderr(&busy));
+        let status = daemon_cmd(&home, &["daemon", "status"]);
+        assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+        assert!(stdout(&status).contains("execution: active"));
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(cfg.join("daemon.json")).unwrap()).unwrap();
+        assert_eq!(metadata["pid"], daemon_status_pid(&status));
+        let log = std::fs::read_to_string(cfg.join("daemon.log")).unwrap();
+        assert_eq!(log.matches("gev: AI daemon ready").count(), 1, "{log}");
+        assert_eq!(stub.bodies().len(), 2);
+
+        drop(release);
+        let answer = results.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert_eq!(answer.status.code(), Some(0), "{}", stderr(&answer));
+        assert_eq!(stdout(&answer), format!("{REPLY}\n"));
+        assert!(!stderr(&answer).contains("daemon started"));
+    });
+    let stop = daemon_cmd(&home, &["daemon", "stop"]);
+    assert_eq!(stop.status.code(), Some(0), "{}", stderr(&stop));
+    assert_eq!(stub.bodies().len(), 2);
+    assert_eq!(stub.dropped(), 0);
 }
 
 /// PG6 corrective (decision 4c/L3'): when the
