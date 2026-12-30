@@ -3,19 +3,25 @@ use std::io;
 
 use serde_json::Value;
 
-use super::{Action, Envelope, Job, Request, MAX_DELAY_SECONDS};
+use super::{Action, Envelope, Reply, Request, MAX_DELAY_SECONDS};
 use crate::daemon::{
-    connect_control_request, incompatible_daemon, read_frame, report_error, write_frame, VERSION,
-    VERSION_REFUSAL,
+    connect_control_request, endpoint_absent, incompatible_daemon, invalid, read_frame,
+    report_error, write_frame, VERSION, VERSION_REFUSAL,
 };
 
 pub(crate) fn run(args: &[OsString]) -> i32 {
-    let Some(("add", args)) = args
-        .split_first()
-        .and_then(|(op, args)| Some((op.to_str()?, args)))
-    else {
-        return usage();
-    };
+    match args {
+        [] => list(),
+        [op, rest @ ..] if op == "add" => add(rest),
+        [op, id] if op == "cancel" => match id.to_str().filter(|id| !id.is_empty()) {
+            Some(id) => cancel(id),
+            None => usage(),
+        },
+        _ => usage(),
+    }
+}
+
+fn add(args: &[OsString]) -> i32 {
     let delay_seconds = match args {
         [a, delay, b, sound] if a == "--in" && b == "--sound" && sound == "tada" => delay,
         [a, sound, b, delay] if a == "--sound" && b == "--in" && sound == "tada" => delay,
@@ -29,22 +35,61 @@ pub(crate) fn run(args: &[OsString]) -> i32 {
         delay_seconds,
         action: Action::Tada,
     }) {
-        Ok(mut reply) => match serde_json::from_value::<Job>(reply["job"].take()) {
-            Ok(job) => {
-                println!(
-                    "gev: scheduled · tada in {}s · id {}",
-                    job.delay_seconds, job.id
-                );
-                0
-            }
-            Err(error) => unconfirmed(&error),
-        },
+        Ok(Reply::Job(job)) => {
+            println!(
+                "gev: scheduled · tada in {}s · id {}",
+                job.delay_seconds, job.id
+            );
+            0
+        }
+        Ok(Reply::Jobs(_)) => unconfirmed(&"unexpected job response"),
+        Err(exit) => exit,
+    }
+}
+
+fn list() -> i32 {
+    let jobs = match request(Request::List {}) {
+        Ok(Reply::Jobs(jobs)) => jobs,
+        Ok(Reply::Job(_)) => return report_error(invalid("unexpected job list response")),
+        Err(exit) => return exit,
+    };
+    if jobs.is_empty() {
+        println!("gev: no jobs");
+    }
+    for job in jobs {
+        let fired = job
+            .fired_at_ms
+            .map_or_else(|| "-".into(), |ms| ms.to_string());
+        let finished = job
+            .finished_at_ms
+            .map_or_else(|| "-".into(), |ms| ms.to_string());
+        let action = match job.action {
+            Action::Tada => "tada",
+        };
+        let error = job
+            .error
+            .map_or_else(String::new, |reason| format!(" · error {reason}"));
+        println!(
+            "id {} · after {}s · {action} · {} · created_at_ms {} · due_at_ms {} · fired_at_ms {fired} · finished_at_ms {finished}{error}",
+            job.id, job.delay_seconds, job.state.as_str(), job.created_at_ms, job.due_at_ms
+        );
+    }
+    0
+}
+
+fn cancel(id: &str) -> i32 {
+    match request(Request::Cancel { id: id.into() }) {
+        Ok(Reply::Job(job)) => {
+            println!("gev: cancelled · id {}", job.id);
+            0
+        }
+        Ok(Reply::Jobs(_)) => report_error(invalid("unexpected job cancel response")),
         Err(exit) => exit,
     }
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: gev jobs add --in <delay> --sound tada");
+    eprintln!("usage: gev jobs [add --in <delay> --sound tada | cancel <id>]");
     2
 }
 
@@ -65,9 +110,16 @@ fn parse_delay(value: &str) -> Option<u64> {
         .then_some(seconds)
 }
 
-fn request(job: Request) -> Result<Value, i32> {
+fn request(job: Request) -> Result<Reply, i32> {
     let submit = matches!(job, Request::Submit { .. });
-    let mut stream = connect_control_request(submit).map_err(report_error)?;
+    let mut stream = match connect_control_request(submit) {
+        Ok(stream) => stream,
+        Err(error) if !submit && endpoint_absent(&error) => {
+            eprintln!("gev: AI daemon is not running");
+            return Err(1);
+        }
+        Err(error) => return Err(report_error(error)),
+    };
     let frame = Envelope {
         version: VERSION,
         job,
@@ -80,13 +132,24 @@ fn request(job: Request) -> Result<Value, i32> {
         Err(error) => return Err(report_error(error)),
     };
     match reply.get("error").and_then(Value::as_str) {
-        Some(VERSION_REFUSAL) => Err(report_error(incompatible_daemon())),
+        Some(VERSION_REFUSAL) => return Err(report_error(incompatible_daemon())),
         Some(reason) => {
-            eprintln!("gev: {reason}");
-            Err(1)
+            if let Some(state) = reply.get("state").and_then(Value::as_str) {
+                eprintln!("gev: {reason} (state {state})");
+            } else {
+                eprintln!("gev: {reason}");
+            }
+            return Err(1);
         }
-        None => Ok(reply),
+        None => {}
     }
+    serde_json::from_value(reply).map_err(|error| {
+        if submit {
+            unconfirmed(&error)
+        } else {
+            report_error(error.into())
+        }
+    })
 }
 
 fn unconfirmed(error: &dyn std::fmt::Display) -> i32 {

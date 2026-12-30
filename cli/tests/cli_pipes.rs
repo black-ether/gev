@@ -5573,6 +5573,13 @@ fn daemon_jobs_add_races_from_a_cold_config_root() {
     let _cleanup = StopTestDaemon(&home);
     let cfg = daemon_config_dir(&home);
     std::fs::remove_dir(&cfg).unwrap();
+    for args in [&["jobs"][..], &["jobs", "cancel", "unknown"]] {
+        let output = daemon_cmd(&home, args);
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert_eq!(stderr(&output), "gev: AI daemon is not running\n");
+        assert!(output.stdout.is_empty());
+        assert!(!cfg.exists());
+    }
     for args in [
         &["jobs", "add", "--in", "0s", "--sound", "tada"][..],
         &["jobs", "add", "--in", "+1s", "--sound", "tada"],
@@ -5613,9 +5620,37 @@ fn daemon_jobs_add_races_from_a_cold_config_root() {
     let log = std::fs::read_to_string(cfg.join("daemon.log")).unwrap();
     assert_eq!(log.matches("gev: AI daemon ready").count(), 1, "{log}");
 
+    let list = daemon_cmd(&home, &["jobs"]);
+    assert_eq!(list.status.code(), Some(0), "{}", stderr(&list));
+    let out = stdout(&list);
+    assert_eq!(out.lines().count(), 2, "{out}");
+    for (id, seconds) in [(&one, 60), (&two, 3600)] {
+        let prefix = format!("id {id} · after {seconds}s · tada · pending · created_at_ms ");
+        let row = out.lines().find_map(|line| line.strip_prefix(&prefix)).unwrap();
+        let (created, due) = row.split_once(" · due_at_ms ").unwrap();
+        let due = due.strip_suffix(" · fired_at_ms - · finished_at_ms -").unwrap();
+        assert_eq!(due.parse::<u64>().unwrap(), created.parse::<u64>().unwrap() + seconds * 1000);
+    }
+
+    let unknown = daemon_cmd(&home, &["jobs", "cancel", "unknown"]);
+    assert_eq!(unknown.status.code(), Some(1), "{}", stderr(&unknown));
+    assert_eq!(stderr(&unknown), "gev: unknown job ID\n");
+    for _ in 0..2 {
+        let cancel = daemon_cmd(&home, &["jobs", "cancel", &one]);
+        assert_eq!(cancel.status.code(), Some(0), "{}", stderr(&cancel));
+        assert_eq!(stdout(&cancel), format!("gev: cancelled · id {one}\n"));
+    }
+
     let stop = daemon_cmd(&home, &["daemon", "stop"]);
     assert_eq!(stop.status.code(), Some(0), "{}", stderr(&stop));
-    assert!(stdout(&stop).contains("2 pending job(s)"), "{}", stdout(&stop));
+    assert!(stdout(&stop).contains("1 pending job(s)"), "{}", stdout(&stop));
+    let start = daemon_cmd(&home, &["daemon", "start"]);
+    assert_eq!(start.status.code(), Some(0), "{}", stderr(&start));
+    let list = daemon_cmd(&home, &["jobs"]);
+    assert_eq!(list.status.code(), Some(0), "{}", stderr(&list));
+    assert_eq!(stdout(&list), "gev: no jobs\n");
+    let stop = daemon_cmd(&home, &["daemon", "stop"]);
+    assert_eq!(stop.status.code(), Some(0), "{}", stderr(&stop));
 }
 
 fn scheduled_id(output: &Output, delay_seconds: u64) -> String {
@@ -5657,22 +5692,28 @@ fn daemon_control_submits_and_gets_jobs_during_an_active_ask() {
         let client = scope.spawn(|| daemon_cmd(&home, &["--backend", "daemon", "held ask"]));
         wait_for_daemon_request(&stub, 1);
 
-        let submitted = request(json!({"op": "submit", "delay_seconds": 10, "action": "tada"}));
+        let submitted = request(json!({"op": "submit", "delay_seconds": 60, "action": "tada"}));
         let job = &submitted["job"];
         let id = job["id"].as_str().unwrap_or_else(|| panic!("missing job ID: {submitted}"));
         let created = job["created_at_ms"].as_u64().unwrap();
         assert_eq!(job, &json!({
             "id": id,
-            "delay_seconds": 10,
+            "delay_seconds": 60,
             "action": "tada",
             "state": "pending",
             "created_at_ms": created,
-            "due_at_ms": created + 10_000,
+            "due_at_ms": created + 60_000,
             "fired_at_ms": null,
             "finished_at_ms": null,
             "error": null
         }));
         assert_eq!(request(json!({"op": "get", "id": id})), submitted);
+        assert_eq!(request(json!({"op": "list"})), json!({"jobs": [job]}));
+        let cancelled = request(json!({"op": "cancel", "id": id}));
+        assert_eq!(cancelled["job"]["state"], "cancelled");
+        assert!(cancelled["job"]["fired_at_ms"].is_null());
+        assert!(cancelled["job"]["finished_at_ms"].is_u64());
+        assert_eq!(request(json!({"op": "list"})), json!({"jobs": [&cancelled["job"]]}));
 
         drop(release);
         let output = client.join().unwrap();
@@ -5681,7 +5722,7 @@ fn daemon_control_submits_and_gets_jobs_during_an_active_ask() {
     });
     let stop = daemon_cmd(&home, &["daemon", "stop"]);
     assert_eq!(stop.status.code(), Some(0), "{}", stderr(&stop));
-    assert!(stdout(&stop).contains("1 pending job(s)"), "{}", stdout(&stop));
+    assert!(stdout(&stop).contains("0 pending job(s)"), "{}", stdout(&stop));
     assert_eq!(stub.bodies().len(), 1);
     assert_eq!(stub.dropped(), 0);
 }

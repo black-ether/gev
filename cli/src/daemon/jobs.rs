@@ -30,6 +30,18 @@ enum State {
     Failed,
 }
 
+impl State {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 struct Job {
     id: String,
@@ -46,7 +58,6 @@ struct Job {
 enum Transition {
     Claim,
     Complete,
-    #[allow(dead_code)] // Enabled when cancel is added.
     Cancel,
     #[allow(dead_code)] // Used by deadline recovery.
     Expire(&'static str),
@@ -57,28 +68,29 @@ enum Transition {
 struct JobError {
     error: &'static str,
     code: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<State>,
 }
 
 impl JobError {
-    fn invalid(error: &'static str) -> Self {
+    fn new(code: &'static str, error: &'static str) -> Self {
         Self {
             error,
-            code: "invalid_job",
+            code,
+            state: None,
         }
+    }
+
+    fn invalid(error: &'static str) -> Self {
+        Self::new("invalid_job", error)
     }
 
     fn stopping() -> Self {
-        Self {
-            error: "the AI daemon is stopping",
-            code: "stopping",
-        }
+        Self::new("stopping", "the AI daemon is stopping")
     }
 
     fn not_found() -> Self {
-        Self {
-            error: "unknown job ID",
-            code: "not_found",
-        }
+        Self::new("not_found", "unknown job ID")
     }
 }
 
@@ -125,10 +137,7 @@ impl Registry {
                 .filter_map(|(id, entry)| entry.job.finished_at_ms.map(|finished| (finished, id)))
                 .min()
                 .map(|(_, id)| id.clone())
-                .ok_or(JobError {
-                    error: "the job registry is full",
-                    code: "capacity",
-                })?;
+                .ok_or_else(|| JobError::new("capacity", "the job registry is full"))?;
             self.records.remove(&oldest);
         }
         let job = Job {
@@ -157,6 +166,31 @@ impl Registry {
             .get(id)
             .map(|entry| entry.job.clone())
             .ok_or_else(JobError::not_found)
+    }
+
+    fn list(&self) -> Vec<Job> {
+        let mut jobs: Vec<_> = self
+            .records
+            .values()
+            .map(|entry| entry.job.clone())
+            .collect();
+        jobs.sort_unstable_by(|a, b| (a.created_at_ms, &a.id).cmp(&(b.created_at_ms, &b.id)));
+        jobs
+    }
+
+    fn cancel(&mut self, id: &str) -> Result<Job, JobError> {
+        if self.stopping {
+            return Err(JobError::stopping());
+        }
+        let job = &self.records.get(id).ok_or_else(JobError::not_found)?.job;
+        match job.state {
+            State::Pending => self.transition(id, Transition::Cancel, epoch_ms()?),
+            State::Cancelled => Ok(job.clone()),
+            state => Err(JobError {
+                state: Some(state),
+                ..JobError::new("too_late", "too late to cancel job")
+            }),
+        }
     }
 
     fn transition(
@@ -221,15 +255,25 @@ struct Envelope {
 enum Request {
     Submit { delay_seconds: u64, action: Action },
     Get { id: String },
-    List,
+    List {},
     Cancel { id: String },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Reply {
+    Job(Job),
+    Jobs(Vec<Job>),
 }
 
 fn parse_request(raw: &[u8], job: &Value) -> Result<Request, JobError> {
     match job.get("op").and_then(Value::as_str) {
         Some("submit" | "get" | "list" | "cancel") => {}
         Some(_) => {
-            return Err(unsupported_operation());
+            return Err(JobError::new(
+                "unsupported_operation",
+                "unsupported job operation",
+            ));
         }
         None => return Err(JobError::invalid("a job operation is required")),
     }
@@ -242,19 +286,12 @@ fn parse_request(raw: &[u8], job: &Value) -> Result<Request, JobError> {
     Ok(envelope.job)
 }
 
-fn unsupported_operation() -> JobError {
-    JobError {
-        error: "unsupported job operation",
-        code: "unsupported_operation",
-    }
-}
-
 fn epoch_ms() -> Result<u64, JobError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
-        .ok_or_else(|| JobError::invalid("job creation time is out of range"))
+        .ok_or_else(|| JobError::invalid("the current time is out of range"))
 }
 
 #[derive(Default)]
@@ -341,14 +378,19 @@ impl Queue {
                 } => {
                     let job = registry.submit(delay_seconds, action, epoch_ms()?)?;
                     self.changed.notify_one();
-                    Ok(job)
+                    Ok(Reply::Job(job))
                 }
-                Request::Get { id } => registry.get(&id),
-                Request::List | Request::Cancel { .. } => Err(unsupported_operation()),
+                Request::Get { id } => registry.get(&id).map(Reply::Job),
+                Request::List {} => Ok(Reply::Jobs(registry.list())),
+                Request::Cancel { id } => {
+                    let job = registry.cancel(&id)?;
+                    self.changed.notify_one();
+                    Ok(Reply::Job(job))
+                }
             }
         });
         match reply {
-            Ok(job) => json!({ "job": job }),
+            Ok(reply) => json!(reply),
             Err(error) => json!(error),
         }
     }
@@ -442,6 +484,11 @@ mod tests {
         assert!(failed["fired_at_ms"].is_u64());
         assert!(failed["finished_at_ms"].is_u64());
         assert_eq!(failed["error"], "stub playback failed");
+        let refused = control(&queue, json!({"op": "cancel", "id": second_id}));
+        assert_eq!(
+            (refused["code"].as_str(), refused["state"].as_str()),
+            (Some("too_late"), Some("failed"))
+        );
 
         let later_id = later["job"]["id"].as_str().unwrap();
         assert_eq!(control(&queue, json!({"op": "get", "id": later_id})), later);
@@ -449,6 +496,95 @@ mod tests {
             queue.claim_shutdown(&Lifecycle::new()),
             (ShutdownClaim::Claimed, 1)
         ));
+    }
+
+    #[test]
+    fn scheduler_and_cancel_serialize_claims_and_refuse_stop_during_playback() {
+        let queue = Arc::new(Queue::default());
+        let lifecycle = Arc::new(Lifecycle::new());
+        let (ready, playing, finish) = stub_worker(&queue);
+        let before = control(
+            &queue,
+            json!({"op": "submit", "delay_seconds": 1, "action": "tada"}),
+        );
+        let before_id = before["job"]["id"].as_str().unwrap();
+        let cancelled = control(&queue, json!({"op": "cancel", "id": before_id}));
+        assert_eq!(cancelled["job"]["state"], "cancelled");
+        assert!(cancelled["job"]["fired_at_ms"].is_null());
+        assert!(cancelled["job"]["finished_at_ms"].is_u64());
+        assert_eq!(
+            control(&queue, json!({"op": "cancel", "id": before_id})),
+            cancelled
+        );
+
+        let after = control(
+            &queue,
+            json!({"op": "submit", "delay_seconds": 1, "action": "tada"}),
+        );
+        let after_id = after["job"]["id"].as_str().unwrap();
+        ready.send(()).unwrap();
+        assert_eq!(
+            playing.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Action::Tada
+        );
+        let running = control(&queue, json!({"op": "get", "id": after_id}));
+        assert_eq!(running["job"]["state"], "running");
+        let list = control(&queue, json!({"op": "list"}));
+        let listed = list["jobs"].as_array().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.contains(&cancelled["job"]));
+        assert!(listed.contains(&running["job"]));
+        let refused = control(&queue, json!({"op": "cancel", "id": after_id}));
+        assert_eq!(
+            (refused["code"].as_str(), refused["state"].as_str()),
+            (Some("too_late"), Some("running"))
+        );
+        assert!(matches!(
+            queue.claim_shutdown(&lifecycle),
+            (ShutdownClaim::PlayingSound, 0)
+        ));
+        drop(
+            lifecycle
+                .try_admit()
+                .expect("playback leaves the AI permit available"),
+        );
+
+        finish.send(Ok(())).unwrap();
+        await_job(&queue, after_id, "done");
+        let refused = control(&queue, json!({"op": "cancel", "id": after_id}));
+        assert_eq!(
+            (refused["code"].as_str(), refused["state"].as_str()),
+            (Some("too_late"), Some("done"))
+        );
+        assert!(matches!(
+            queue.claim_shutdown(&lifecycle),
+            (ShutdownClaim::Claimed, 0)
+        ));
+        assert_eq!(
+            control(&queue, json!({"op": "cancel", "id": before_id}))["code"],
+            "stopping"
+        );
+        assert_eq!(
+            control(&queue, json!({"op": "list"}))["jobs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn list_orders_by_created_time_then_id_without_pruning() {
+        let mut registry = Registry::default();
+        let late = registry.submit(60, Action::Tada, 2).unwrap();
+        let first = registry.submit(60, Action::Tada, 1).unwrap();
+        let second = registry.submit(60, Action::Tada, 1).unwrap();
+        let first = registry.cancel(&first.id).unwrap();
+        let mut early = vec![first, second];
+        early.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        early.push(late);
+        assert_eq!(registry.list(), early);
+        assert_eq!(registry.list(), early);
     }
 
     #[test]
@@ -469,6 +605,11 @@ mod tests {
             json!({"op": "get", "id": ""}),
             json!({"op": "get", "id": 1}),
             json!({"op": "get", "id": "unknown", "delay_seconds": 5}),
+            json!({"op": "list", "id": "extra"}),
+            json!({"op": "cancel"}),
+            json!({"op": "cancel", "id": ""}),
+            json!({"op": "cancel", "id": 1}),
+            json!({"op": "cancel", "id": "example", "state": "pending"}),
         ] {
             let reply = control(&queue, job.clone());
             assert_eq!(reply["code"], "invalid_job", "{job}: {reply}");
@@ -492,13 +633,15 @@ mod tests {
             queue.handle_control(&serde_json::to_vec(&mixed).unwrap(), &mixed["job"])["code"],
             "invalid_job"
         );
-        for job in [
-            json!({"op": "list"}),
-            json!({"op": "cancel", "id": "example"}),
-            json!({"op": "other"}),
-        ] {
-            assert_eq!(control(&queue, job)["code"], "unsupported_operation");
-        }
+        assert_eq!(
+            control(&queue, json!({"op": "other"}))["code"],
+            "unsupported_operation"
+        );
+        assert_eq!(control(&queue, json!({"op": "list"})), json!({"jobs": []}));
+        assert_eq!(
+            control(&queue, json!({"op": "cancel", "id": "example"}))["code"],
+            "not_found"
+        );
 
         let mut registry = queue.registry.into_inner().unwrap();
         assert_eq!(
