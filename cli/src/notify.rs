@@ -27,7 +27,7 @@ fn dispatch(
     }
 }
 
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn submit(backend: &str, command: &mut std::process::Command) -> Result<(), String> {
     let output = command
         .stdin(std::process::Stdio::null())
@@ -77,50 +77,111 @@ fn deliver(title: &str, body: &str) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+fn windows_toast_error(code: Option<i32>) -> String {
+    let reason = match code {
+        Some(10) => "no interactive Windows session",
+        Some(11) => "could not register the gev notification identity",
+        Some(12) => "Windows could not create a toast notifier for gev",
+        Some(13) => "could not read the Windows toast setting for gev",
+        Some(14) => "notifications are disabled for gev",
+        Some(15) => "notifications are disabled for this Windows user",
+        Some(16) => "notifications are disabled by Windows group policy",
+        Some(17) => "Windows has disabled notifications for this app identity",
+        Some(18) => "could not construct the toast payload",
+        Some(19) => "Windows rejected the toast request",
+        Some(code) => return format!("Windows toast: notification helper exited with code {code}"),
+        None => return "Windows toast: notification helper did not complete".into(),
+    };
+    format!("Windows toast: {reason}")
+}
+
+#[cfg(windows)]
 fn deliver(title: &str, body: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt as _;
     use std::path::PathBuf;
+    use std::process::{Command, Stdio};
 
     const CREATE_NO_WINDOW: u32 = 0x08000000;
+    // The helper reports only stage-specific exit codes. PowerShell's error text
+    // and WinRT projection details stay out of the CLI diagnostic.
     const TOAST: &str = r#"
 $ErrorActionPreference = 'Stop'
+$stage = 10
 try {
-    if ((Get-Process -Id $PID).SessionId -eq 0) { throw 'no interactive Windows session' }
-    $app = Get-StartApps | Where-Object {
-        $_.AppID -eq '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
-    } | Select-Object -First 1
-    if ($null -eq $app) { throw 'the Windows PowerShell Start menu registration is unavailable' }
+    if ((Get-Process -Id $PID).SessionId -eq 0) { exit 10 }
+    $stage = 11
+    $appId = 'BlackEther.Gev'
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Software\Classes\AppUserModelId\$appId")
+    if ($null -eq $key) { exit 11 }
+    try {
+        if ($key.GetValue('DisplayName') -ne 'gev') {
+            $key.SetValue('DisplayName', 'gev', [Microsoft.Win32.RegistryValueKind]::String)
+        }
+    } finally {
+        $key.Dispose()
+    }
+
+    $stage = 12
     $manager = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime]
-    $template = [Windows.UI.Notifications.ToastTemplateType, Windows.UI.Notifications, ContentType=WindowsRuntime]
-    $toast = [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType=WindowsRuntime]
-    $notifier = $manager::CreateToastNotifier($app.AppID)
-    if ($notifier.Setting.ToString() -ne 'Enabled') { throw "toast setting: $($notifier.Setting)" }
-    $xml = $manager::GetTemplateContent($template::ToastText02)
+    $notifier = $manager::CreateToastNotifier($appId)
+    if ($null -eq $notifier) { exit 12 }
+
+    $stage = 13
+    try {
+        # Reading Setting directly in PowerShell can mask a WinRT getter failure.
+        $setting = $notifier.GetType().GetProperty('Setting').GetValue($notifier)
+        switch ([string]$setting) {
+            'Enabled' {}
+            'DisabledForApplication' { exit 14 }
+            'DisabledForUser' { exit 15 }
+            'DisabledByGroupPolicy' { exit 16 }
+            'DisabledByManifest' { exit 17 }
+            default { exit 13 }
+        }
+    } catch {
+        # A newly registered sender can lack a settings entry until its first toast.
+        if ($_.Exception.GetBaseException().HResult -ne 0x80070490) { throw }
+    }
+
+    $stage = 18
+    $toastType = [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType=WindowsRuntime]
+    $xml = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime]::new()
+    $xml.LoadXml('<toast><visual><binding template="ToastGeneric"><text/><text/></binding></visual></toast>')
     $text = $xml.GetElementsByTagName('text')
     $null = $text.Item(0).AppendChild($xml.CreateTextNode([string]$env:GEV_NOTIFY_TITLE))
     $null = $text.Item(1).AppendChild($xml.CreateTextNode([string]$env:GEV_NOTIFY_BODY))
-    $notifier.Show($toast::new($xml))
+    $toast = $toastType::new($xml)
+    $stage = 19
+    $notifier.Show($toast)
 } catch {
-    [Console]::Error.WriteLine($_.Exception.Message)
-    exit 1
+    exit $stage
 }
+exit 0
 "#;
-    let windows = std::env::var_os("SystemRoot").ok_or("SystemRoot is unavailable")?;
+    let windows =
+        std::env::var_os("SystemRoot").ok_or("Windows toast: SystemRoot is unavailable")?;
     let powershell = PathBuf::from(windows).join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    submit(
-        "Windows toast",
-        std::process::Command::new(powershell)
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                TOAST,
-            ])
-            .env("GEV_NOTIFY_TITLE", title)
-            .env("GEV_NOTIFY_BODY", body),
-    )
+    let status = Command::new(powershell)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            TOAST,
+        ])
+        .env("GEV_NOTIFY_TITLE", title)
+        .env("GEV_NOTIFY_BODY", body)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|error| format!("Windows toast: could not start Windows PowerShell ({error})"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(windows_toast_error(status.code()))
+    }
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -165,5 +226,18 @@ mod tests {
         assert!(String::from_utf8(err)
             .unwrap()
             .contains("no desktop session"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_toast_reports_missing_notifier_and_disabled_settings() {
+        assert_eq!(
+            windows_toast_error(Some(12)),
+            "Windows toast: Windows could not create a toast notifier for gev"
+        );
+        assert_eq!(
+            windows_toast_error(Some(15)),
+            "Windows toast: notifications are disabled for this Windows user"
+        );
     }
 }
