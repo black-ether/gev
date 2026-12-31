@@ -162,11 +162,9 @@ pub(super) fn resolve_selection(
         sel.model.as_deref(),
     )?;
     profile.apply_limits(&mut cfg);
-    cfg.capabilities.shell = match sel.shell {
-        Some(on) => on,
-        None if profile.shell_explicit => profile.capabilities.shell,
-        None => true,
-    };
+    if let Some(on) = sel.shell {
+        cfg.capabilities.shell = on;
+    }
     Ok(cfg)
 }
 

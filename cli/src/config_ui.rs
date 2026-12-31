@@ -2475,6 +2475,16 @@ impl ConfigPage {
     fn selected_description(&self) -> String {
         let key = match &self.mode {
             Mode::ConfirmDelete(prompt) => {
+                if prompt.profile == gev_ai::profile::DEFAULT_PROFILE
+                    && std::fs::symlink_metadata(gev_ai::profile::profile_path(
+                        &self.store.profiles_dir,
+                        &prompt.profile,
+                    ))
+                    .is_ok()
+                {
+                    return "Delete default's profile file; default remains as the virtual empty profile."
+                        .to_string();
+                }
                 return format!("Delete profile '{}' and its file.", prompt.profile);
             }
             Mode::NewProfile(_) => {
@@ -3452,12 +3462,31 @@ mod tests {
         assert!(!lines[3].contains("work"), "{lines:#?}");
 
         // default is an ordinary profile: when unassigned it can be deleted.
+        std::fs::write(
+            page.store.profiles_dir.join("default.toml"),
+            "provider = \"Alpha\"\n",
+        )
+        .unwrap();
         page.on_key(PageKey::Left);
         assert_eq!(page.profile(), "default");
         page.on_key(PageKey::Char('d'));
         assert_eq!(page.mode_variant(), "ConfirmDelete");
-        page.on_key(PageKey::Esc);
+        let lines = render_lines(&mut page, 120, 24);
+        assert!(
+            lines.iter().any(|line| line.contains("virtual empty")),
+            "the delete prompt says default remains as the virtual empty profile: {lines:#?}"
+        );
+        page.on_key(PageKey::Right);
+        page.on_key(PageKey::Enter);
         assert_eq!(page.mode_variant(), "Browse");
+        assert!(page.error.is_none(), "{:?}", page.error);
+        assert!(!page.store.profiles_dir.join("default.toml").exists());
+        assert_eq!(page.profile(), "agent", "viewed deleted default falls back to assigned");
+        assert!(page.profile_names.iter().any(|name| name == "default"));
+        assert_eq!(
+            page.profile_names.iter().filter(|name| *name == "default").count(),
+            1
+        );
         // Cannot delete the assigned profile.
         page.on_key(PageKey::Right);
         assert_eq!(page.profile(), "agent");

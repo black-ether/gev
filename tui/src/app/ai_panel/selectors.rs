@@ -597,11 +597,6 @@ impl Model {
                 self.ai.context_policy,
             );
             cfg.profile_name = self.current_profile_name();
-            cfg.capabilities = if self.ai.profile.shell_explicit {
-                self.ai.profile.capabilities
-            } else {
-                ai::Capabilities { shell: true }
-            };
             cfg.segment_retention = self.ai.segment_retention;
             cfg.log_dir = self.ai.log_dir_cfg.clone();
             self.ai_stamp_cache_path(&mut cfg);

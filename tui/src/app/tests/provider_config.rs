@@ -917,12 +917,8 @@ fn a6a_engine_config(
     profile: &gev_ai::profile::Profile,
     state: &gev_ai::aistate::AiSlice,
 ) -> ai::AiConfig {
-    let mut cfg = gev_ai::profile::resolve_profile_config(parsed, state, profile)
-        .expect("fixture resolves");
-    if !profile.shell_explicit {
-        cfg.capabilities.shell = true;
-    }
-    cfg
+    gev_ai::profile::resolve_profile_config(parsed, state, profile)
+        .expect("fixture resolves")
 }
 
 /// Group 2 driver: open the panel on a fixture and
@@ -1280,6 +1276,79 @@ fn e2_pending_pick_that_became_invalid_refuses_at_the_gate() {
     );
     drop(m);
     drop(home);
+}
+
+#[test]
+fn e2_session_only_pick_keeps_shell_default_and_explicit_off() {
+    let _guard = lock_unpoisoned(&HOME_LOCK);
+    let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
+    for (tag, before_open, after_open, expected_shell) in [
+        (
+            "e2-session-pick-shell-default",
+            "provider = \"Alpha\"\n",
+            "provider = \"Beta\"\n",
+            true,
+        ),
+        (
+            "e2-session-pick-shell-off",
+            "provider = \"Alpha\"\n[capabilities]\nshell = false\n",
+            "provider = \"Beta\"\n[capabilities]\nshell = false\n",
+            false,
+        ),
+    ] {
+        let (url, bodies) = ai_stub_recording(vec![ai_sse(&["one"])]);
+        let (home, mut m, _state_path) =
+            a7f2_panel(tag, &a8d_toml(&url), "profile_editor = \"research\"\n");
+        let profiles = home.config_dir().join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        let profile_path = profiles.join("research.toml");
+        std::fs::write(&profile_path, before_open).unwrap();
+        m.open_ai_panel();
+        // Another process moves the profile to Beta; the panel's active
+        // provider is still Alpha, so a model pick for Alpha is session-only.
+        std::fs::write(&profile_path, after_open).unwrap();
+        m.ai
+            .models_cache
+            .push(("Alpha".to_string(), Ok(stub_models())));
+        press_ctrl(&mut m, KeyCode::Char('p'));
+        press(&mut m, KeyCode::Tab);
+        press(&mut m, KeyCode::Char('f'));
+        press(&mut m, KeyCode::Char('r'));
+        press(&mut m, KeyCode::Enter);
+        assert_eq!(
+            m.ai.pending_override,
+            Some((
+                "Alpha".to_string(),
+                Some("vendor/free-one:free".to_string())
+            )),
+            "{tag}: the pick is session-only and nothing was saved"
+        );
+        assert_eq!(
+            m.ai.session.config().map(|c| c.capabilities.shell),
+            Some(expected_shell),
+            "{tag}: the session-only pick config keeps the resolved shell value"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&profile_path).unwrap(),
+            after_open,
+            "{tag}: the profile file was not rewritten by the session-only pick"
+        );
+
+        a8d_send(&mut m);
+        ai_wait_idle(&mut m);
+        let seen = lock_unpoisoned(&bodies);
+        assert_eq!(seen.len(), 1, "{tag}: one request was sent");
+        let body: serde_json::Value = serde_json::from_slice(&seen[0]).unwrap();
+        let has_shell = body
+            .get("tools")
+            .and_then(|tools| tools.as_array())
+            .is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "shell")
+            });
+        assert_eq!(has_shell, expected_shell, "{tag}: wire tools match shell setting");
+    }
 }
 
 #[test]

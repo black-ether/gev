@@ -475,19 +475,16 @@ fn a6g_edit_form_rename_migrates_the_pick() {
         "a6g-rename",
         "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key_env = \"\"\nmodel = \"a/1\"\n",
     );
-    // Make Alpha the recorded pick first. (Enter
-    // on the active row opens its edit form now —
-    // it no longer re-selects — so the pick is
-    // recorded directly, as fixture state; the
-    // rename migration under test is what reads
-    // it.)
+    // Make Alpha the profile's selection and the remembered state pick
+    // first. (Enter on the active row opens its edit form now — it no
+    // longer re-selects — so the selections are staged directly; the
+    // rename migration under test is what moves them.)
+    let profiles_dir = home.config_dir().join("profiles");
+    gev_ai::profile::record_selection(&profiles_dir, "default", "Alpha", None).unwrap();
     m.state_ai.provider = Some("Alpha".to_string());
     m.persist_state();
-    let default = gev_ai::profile::load_profile_effective(
-        &home.config_dir().join("profiles"),
-        "default",
-    )
-    .unwrap();
+    let default =
+        gev_ai::profile::load_profile_effective(&profiles_dir, "default").unwrap();
     assert_eq!(default.provider.as_deref(), Some("Alpha"));
     press_ctrl(&mut m, KeyCode::Char('p'));
     press(&mut m, KeyCode::Enter);

@@ -229,13 +229,10 @@ fn show_profile(
                     cfg.provider_name,
                     if cfg.model.is_empty() { "(no model)" } else { &cfg.model },
                     cfg.context_policy.as_str(),
-                    // CLI asks default shell on; only an explicit
-                    // profile opt-out disables it (prepare::
-                    // resolve_selection applies the same rule).
-                    if loaded.shell_explicit && !cfg.capabilities.shell {
-                        "disabled"
-                    } else {
+                    if cfg.capabilities.shell {
                         "enabled"
+                    } else {
+                        "disabled"
                     }
                 );
             }
@@ -551,15 +548,42 @@ fn remove_profile_cmd(
     name: &str,
 ) -> i32 {
     let slice = load_slice(prompt, state_path).unwrap_or_default();
+    if name == DEFAULT_PROFILE
+        && std::fs::symlink_metadata(profile::profile_path(profiles_dir, name)).is_ok()
+    {
+        prompt.note(
+            "gev: deleting 'default' removes only its profile file — 'default' remains \
+             available as the virtual empty profile (first defined provider, its default \
+             model, no prompt, default context policy) and is still selected automatically \
+             when no profile is named.",
+        );
+        if !prompt.confirm("Delete the default profile file and continue? [y/N] ") {
+            prompt.note("gev: cancelled — the default profile file was not removed.");
+            return 1;
+        }
+    }
     match profile::remove_profile(profiles_dir, name) {
         Ok(()) => {
-            println!("gev: removed profile '{name}'.");
+            if name == DEFAULT_PROFILE {
+                println!(
+                    "gev: removed the default profile file; 'default' remains available as the virtual empty profile."
+                );
+            } else {
+                println!("gev: removed profile '{name}'.");
+            }
             for frontend in [Frontend::Cli, Frontend::Editor] {
                 if profile::assignment(&slice, frontend) == Some(name) {
-                    println!(
-                        "gev: note: {} is assigned to '{name}' — its asks will refuse until it is assigned another profile (assignments are never silently retargeted).",
-                        frontend.label()
-                    );
+                    if name == DEFAULT_PROFILE {
+                        println!(
+                            "gev: note: {} is assigned to 'default' — 'default' remains available as the virtual empty profile (assignments are never silently retargeted).",
+                            frontend.label()
+                        );
+                    } else {
+                        println!(
+                            "gev: note: {} is assigned to '{name}' — its asks will refuse until it is assigned another profile (assignments are never silently retargeted).",
+                            frontend.label()
+                        );
+                    }
                 }
             }
             0
@@ -660,11 +684,13 @@ mod tests {
 
     struct NotePrompt {
         notes: Vec<String>,
+        confirms: Vec<String>,
+        confirm_answer: bool,
     }
 
     impl Prompt for NotePrompt {
         fn interactive(&self) -> bool {
-            false
+            true
         }
         fn note(&mut self, text: &str) {
             self.notes.push(text.to_string());
@@ -675,8 +701,9 @@ mod tests {
         fn secret(&mut self, _label: &str) -> Option<String> {
             None
         }
-        fn confirm(&mut self, _label: &str) -> bool {
-            false
+        fn confirm(&mut self, label: &str) -> bool {
+            self.confirms.push(label.to_string());
+            self.confirm_answer
         }
     }
 
@@ -703,8 +730,15 @@ mod tests {
             )
         }
         fn run(&self, args: &[&str]) -> (i32, NotePrompt) {
+            self.run_confirm(args, false)
+        }
+        fn run_confirm(&self, args: &[&str], confirm_answer: bool) -> (i32, NotePrompt) {
             let (ai, state, profiles) = self.paths();
-            let mut prompt = NotePrompt { notes: Vec::new() };
+            let mut prompt = NotePrompt {
+                notes: Vec::new(),
+                confirms: Vec::new(),
+                confirm_answer,
+            };
             let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
             let code = profile_command(
                 &args,
@@ -773,7 +807,46 @@ mod tests {
         assert_eq!(home.run(&["create", "one"]).0, 0);
         assert_eq!(home.run(&["copy", "one", "two"]).0, 0);
         assert_eq!(home.run(&["create", "default"]).0, 1);
-        assert_eq!(home.run(&["rm", "default"]).0, 0);
+        let (code, prompt) = home.run_confirm(&["rm", "default"], true);
+        assert_eq!(code, 0);
+        assert_eq!(prompt.confirms.len(), 1, "default deletion asks to continue");
+        std::fs::remove_dir_all(&home.root).ok();
+    }
+
+    #[test]
+    fn rm_default_warns_truthfully_and_requires_confirmation() {
+        let home = Home::new("rm-default");
+        assert_eq!(home.run(&["create", "default"]).0, 0);
+        let default_file = home.paths().2.join("default.toml");
+        assert!(default_file.exists());
+        // The one-time migration runs before removal; deleting the file
+        // afterwards must not resurrect the migrated legacy prompt.
+        let migrated = profile::load_profile(&home.paths().2, "default").unwrap();
+        assert_eq!(migrated.system_prompt_extra.as_deref(), Some("legacy prompt"));
+        std::fs::write(home.paths().1, "profile_cli = \"default\"\n").unwrap();
+
+        let (code, declined) = home.run_confirm(&["rm", "default"], false);
+        assert_eq!(code, 1, "declining leaves the profile file in place");
+        assert!(default_file.exists());
+        assert_eq!(declined.confirms.len(), 1, "default removal asks to continue");
+        let warning = declined.notes.join("\n");
+        assert!(
+            warning.contains("virtual empty") && warning.contains("default"),
+            "the warning says default remains as the virtual empty profile: {warning}"
+        );
+
+        let (code, accepted) = home.run_confirm(&["rm", "default"], true);
+        assert_eq!(code, 0, "confirming removes the file: {:?}", accepted.notes);
+        assert!(!default_file.exists());
+        assert_eq!(accepted.confirms.len(), 1);
+        assert!(
+            accepted.notes.iter().any(|note| note.contains("virtual empty")),
+            "the warning remains truthful for the default profile: {:?}",
+            accepted.notes
+        );
+        let loaded = profile::load_profile(&home.paths().2, "default").unwrap();
+        assert_eq!(loaded.provider, None);
+        assert_eq!(loaded.system_prompt_extra, None);
         std::fs::remove_dir_all(&home.root).ok();
     }
 
@@ -803,9 +876,20 @@ mod tests {
         .unwrap();
         let loaded = profile::load_profile(&home.paths().2, "quiet").unwrap();
         assert!(!loaded.capabilities.shell);
+        assert!(!loaded.shell_explicit, "only the retired key was present");
         assert_eq!(home.run(&["create", "snap", "--from", "quiet"]).0, 0);
         let text = std::fs::read_to_string(home.paths().2.join("snap.toml")).unwrap();
         assert!(!text.contains("need"), "new capture omits retired key: {text}");
+        assert!(
+            text.contains("[capabilities]\nshell = true\n"),
+            "an omitted shell captures its resolved shell-on value: {text}"
+        );
+        assert!(
+            profile::load_profile(&home.paths().2, "snap")
+                .unwrap()
+                .capabilities
+                .shell
+        );
         // A raw copy also retires the key on write.
         assert_eq!(home.run(&["copy", "quiet", "quiet2"]).0, 0);
         let text = std::fs::read_to_string(home.paths().2.join("quiet2.toml")).unwrap();
@@ -840,6 +924,39 @@ mod tests {
         assert_eq!(loaded.model.as_deref(), Some("a-1"));
         std::fs::remove_dir_all(&home.root).ok();
     }
+
+    #[test]
+    fn e1_from_default_omitted_shell_captures_shell_on() {
+        let home = Home::new("e1-from-default-shell");
+        // Migration creates default.toml with the legacy prompt but no
+        // capabilities section. `--from default` must capture the
+        // resolved shell-on value, never freeze shell=false.
+        assert_eq!(home.run(&["create", "snap", "--from", "default"]).0, 0);
+        let text = std::fs::read_to_string(home.paths().2.join("snap.toml")).unwrap();
+        assert!(text.contains("[capabilities]\nshell = true\n"), "{text}");
+        let loaded = profile::load_profile(&home.paths().2, "snap").unwrap();
+        assert!(loaded.capabilities.shell);
+        assert!(loaded.shell_explicit);
+        std::fs::remove_dir_all(&home.root).ok();
+    }
+
+    #[test]
+    fn e1_from_explicit_shell_off_profile_preserves_shell_off() {
+        let home = Home::new("e1-from-explicit-shell-off");
+        std::fs::write(
+            home.paths().2.join("quiet.toml"),
+            "provider = \"Alpha\"\n[capabilities]\nshell = false\n",
+        )
+        .unwrap();
+        assert_eq!(home.run(&["create", "snap", "--from", "quiet"]).0, 0);
+        let text = std::fs::read_to_string(home.paths().2.join("snap.toml")).unwrap();
+        assert!(text.contains("[capabilities]\nshell = false\n"), "{text}");
+        let loaded = profile::load_profile(&home.paths().2, "snap").unwrap();
+        assert!(!loaded.capabilities.shell);
+        assert!(loaded.shell_explicit);
+        std::fs::remove_dir_all(&home.root).ok();
+    }
+
     #[test]
     fn capture_and_show_carry_context_management_mode() {
         let home = Home::new("context-management");

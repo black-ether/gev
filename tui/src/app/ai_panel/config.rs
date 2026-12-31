@@ -183,9 +183,6 @@ impl Model {
                 &self.ai.profile,
             ) {
                 Ok(mut cfg) => {
-                    if !self.ai.profile.shell_explicit {
-                        cfg.capabilities.shell = true;
-                    }
                     self.ai_stamp_cache_path(&mut cfg);
                     self.ai.system_extra = cfg.system_prompt_extra.clone();
                     self.ai.context_policy = cfg.context_policy;
@@ -261,11 +258,6 @@ impl Model {
             self.ai.context_policy,
         );
         cfg.profile_name = self.current_profile_name();
-        cfg.capabilities.shell = if self.ai.profile.shell_explicit {
-            self.ai.profile.capabilities.shell
-        } else {
-            true
-        };
         cfg.segment_retention = self.ai.segment_retention;
         cfg.log_dir = self.ai.log_dir_cfg.clone();
         self.ai_stamp_cache_path(&mut cfg);

@@ -69,6 +69,10 @@ use crate::persist::{self, TransactOpts};
 /// specified. It is an ordinary profile like any other.
 pub const DEFAULT_PROFILE: &str = "default";
 
+/// Durable marker recording that the one-time legacy profile migration
+/// ran, stored beside `ai.toml`/`state.toml` under the configuration root.
+pub(crate) const PROFILE_MIGRATION_MARKER: &str = ".profile-migration-v1";
+
 /// A frontend that can hold a profile assignment.
 /// Assignments are per-frontend records in the state
 /// file's AI slice (D2).
@@ -184,10 +188,9 @@ pub struct Profile {
     /// `need` key is accepted on read and ignored.
     pub capabilities: Capabilities,
     /// Whether the profile file explicitly set
-    /// `capabilities.shell`. Hosts whose intrinsic
-    /// default is shell-on (the CLI) respect an explicit
-    /// `shell = false` as a standing opt-out, while an
-    /// omitted setting takes the host default.
+    /// `capabilities.shell`. The shared resolver treats
+    /// an omitted setting as enabled; an explicit
+    /// `shell = false` is a standing opt-out.
     pub shell_explicit: bool,
 }
 
@@ -205,9 +208,9 @@ impl Profile {
         self.name == DEFAULT_PROFILE
     }
 
-    /// Apply this profile's limit/cadence/policy fields to an already-built
-    /// config. Used by hosts that rebuild a config from parts for a run-only
-    /// provider/model pick while staying under this named profile.
+    /// Apply this profile's limit/cadence/policy/capability fields to an
+    /// already-built config. Used by hosts that rebuild a config from parts
+    /// for a run-only provider/model pick while staying under this profile.
     pub fn apply_limits(&self, cfg: &mut AiConfig) {
         apply_profile_limits(cfg, self);
     }
@@ -492,7 +495,8 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     // The capabilities section (SE1): a table holding `shell`, a
     // boolean. The retired `need` key is accepted and ignored so
     // old profile files keep loading; other unknown keys still
-    // reject. Omitted section/key ⇒ shell disabled.
+    // reject. Raw omitted section/key parses as shell disabled with
+    // shell_explicit=false; the shared resolver enables it.
     let (capabilities, shell_explicit) = match table.get("capabilities") {
         None => (Capabilities::default(), false),
         Some(v) => {
@@ -955,14 +959,29 @@ fn valid_provider_name(value: Option<&toml::Value>) -> Option<String> {
 /// win and are never overwritten; a conflicting legacy key is
 /// left in `ai.toml` rather than silently discarded. Legacy keys
 /// are removed only after the profile write succeeds and only
-/// when their value is represented in the profile. After the
-/// first run the migrated keys are gone and this is a no-op.
+/// when their value is represented in the profile. A durable
+/// marker beside `ai.toml`/`state.toml` is written after the
+/// migration completes so deleting, recreating or clearing the
+/// default profile can never resurrect legacy values on a later
+/// load. Once marked, this is a no-op.
 fn migrate_legacy_default_profile(dir: &Path) -> Result<(), ProfileError> {
     let Some(root) = dir.parent() else {
         return Ok(());
     };
+    let marker = root.join(PROFILE_MIGRATION_MARKER);
+    if std::fs::symlink_metadata(&marker).is_ok() {
+        return Ok(());
+    }
     let ai_path = root.join("ai.toml");
     let state_path = root.join("state.toml");
+    // Nothing in this configuration root can carry legacy profile state
+    // (and the root may not even exist): stay side-effect free.
+    if std::fs::symlink_metadata(&ai_path).is_err()
+        && std::fs::symlink_metadata(&state_path).is_err()
+        && std::fs::symlink_metadata(dir).is_err()
+    {
+        return Ok(());
+    }
     let default_path = profile_path(dir, DEFAULT_PROFILE);
 
     let existing = match std::fs::symlink_metadata(&default_path) {
@@ -1124,6 +1143,20 @@ fn migrate_legacy_default_profile(dir: &Path) -> Result<(), ProfileError> {
     }
     if !remove_keys.is_empty() {
         remove_legacy_ai_profile_keys(&ai_path, &remove_keys)?;
+    }
+    if std::fs::symlink_metadata(&marker).is_err() {
+        std::fs::create_dir_all(root).map_err(|e| {
+            ProfileError::Io(format!(
+                "profile migration marker at {}: {e}",
+                marker.display()
+            ))
+        })?;
+        persist::create_new_file(&marker, b"v1\n").map_err(|e| {
+            ProfileError::Io(format!(
+                "profile migration marker at {}: {e}",
+                marker.display()
+            ))
+        })?;
     }
     Ok(())
 }
@@ -3333,6 +3366,10 @@ fn apply_profile_limits(cfg: &mut AiConfig, profile: &Profile) {
         .intelligent_tool_result_trim_bypass_paths
         .clone()
         .unwrap_or_default();
+    cfg.capabilities = profile.capabilities;
+    if !profile.shell_explicit {
+        cfg.capabilities.shell = true;
+    }
 }
 
 /// Resolve the effective configuration under a profile — the
@@ -3405,7 +3442,6 @@ pub fn resolve_profile_config(
     };
     let mut cfg = config_for(provider, model_override, extra, policy);
     cfg.profile_name = profile.name.clone();
-    cfg.capabilities = profile.capabilities;
     cfg.context_window = merged.context_window_for(&cfg.provider_name, &cfg.model);
     cfg.segment_retention = merged.segment_retention;
     cfg.sfx = merged.sfx;
@@ -3477,7 +3513,6 @@ pub fn apply_profile_overrides(
     // invocation model — nothing else (C1.1).
     let mut cfg = config_for(provider, sel_model, extra, policy);
     cfg.profile_name = profile.name.clone();
-    cfg.capabilities = profile.capabilities;
     cfg.context_window = merged.context_window_for(&cfg.provider_name, &cfg.model);
     cfg.segment_retention = merged.segment_retention;
     cfg.sfx = merged.sfx;
@@ -3602,7 +3637,34 @@ mod tests {
         assert!(switched.capabilities.shell);
         let default_cfg =
             resolve_profile_config(&providers, &slice, &Profile::builtin_default()).unwrap();
-        assert!(!default_cfg.capabilities.shell);
+        assert!(
+            default_cfg.capabilities.shell,
+            "the shared resolver enables shell when the profile omits it"
+        );
+        let omitted = parse_profile("omitted", "provider = \"Alpha\"\n").unwrap();
+        let omitted_cfg = resolve_profile_config(&providers, &slice, &omitted).unwrap();
+        assert!(
+            omitted_cfg.capabilities.shell,
+            "an omitted capability resolves shell-on in the shared resolver"
+        );
+        let switched_omitted =
+            apply_profile_overrides(&providers, &slice, &omitted, &omitted_cfg, Some("Beta"), None)
+                .unwrap();
+        assert!(switched_omitted.capabilities.shell);
+        let explicit_off = parse_profile(
+            "off",
+            "provider = \"Alpha\"\n[capabilities]\nshell = false\n",
+        )
+        .unwrap();
+        let off_cfg = resolve_profile_config(&providers, &slice, &explicit_off).unwrap();
+        assert!(
+            !off_cfg.capabilities.shell,
+            "explicit shell=false is honoured by the shared resolver"
+        );
+        let switched_off =
+            apply_profile_overrides(&providers, &slice, &explicit_off, &off_cfg, Some("Beta"), None)
+                .unwrap();
+        assert!(!switched_off.capabilities.shell);
 
         let mut profile = Profile {
             name: "r".to_string(),
@@ -3738,18 +3800,23 @@ mod tests {
             resolve_profile_config(&providers, &slice, &profile).unwrap()
         };
         let omitted = resolve("provider = \"Alpha\"\n");
+        assert!(
+            omitted.capabilities.shell,
+            "the shared resolver's shell default is on"
+        );
         for (label, text) in [
-            ("shell explicit default", "provider = \"Alpha\"\n[capabilities]\nshell = false\n"),
+            ("shell explicit default", "provider = \"Alpha\"\n[capabilities]\nshell = true\n"),
             (
                 "retired need explicit",
-                "provider = \"Alpha\"\n[capabilities]\nneed = true\nshell = false\n",
+                "provider = \"Alpha\"\n[capabilities]\nneed = true\nshell = true\n",
             ),
         ] {
             let explicit = resolve(text);
             assert_eq!(explicit.capabilities, omitted.capabilities, "{label}");
         }
-        let changed = resolve("provider = \"Alpha\"\n[capabilities]\nshell = true\n");
+        let changed = resolve("provider = \"Alpha\"\n[capabilities]\nshell = false\n");
         assert_ne!(changed.capabilities, omitted.capabilities);
+        assert!(!changed.capabilities.shell);
     }
 
     #[test]
@@ -4546,7 +4613,7 @@ mod migration_tests {
 
     #[test]
     fn existing_default_profile_wins_and_conflicting_legacy_keys_are_kept() {
-        let (_root, profiles, ai, _state) = fixture("gev-migrate-conflict");
+        let (root, profiles, ai, _state) = fixture("gev-migrate-conflict");
         std::fs::create_dir_all(&profiles).unwrap();
         let default_file = profiles.join("default.toml");
         let existing = "provider = \"Alpha\"\nmodel = \"a-1\"\nsystem_prompt_extra = \"old\"\ncontext_policy = \"folded\"\n";
@@ -4577,6 +4644,11 @@ mod migration_tests {
             Some("full")
         );
         assert!(ai_after.contains("[[providers]]"), "{ai_after}");
+        assert!(root.join(PROFILE_MIGRATION_MARKER).is_file());
+        let again = load_profile(&profiles, "default").unwrap();
+        assert_eq!(again, loaded);
+        assert_eq!(std::fs::read_to_string(&default_file).unwrap(), existing);
+        assert_eq!(std::fs::read_to_string(&ai).unwrap(), ai_after);
     }
 
     #[test]
@@ -4606,16 +4678,139 @@ mod migration_tests {
 
         // A profile provider already present is not overwritten by a
         // conflicting legacy state pick; its missing model can still
-        // receive a state override keyed by that provider.
-        std::fs::write(profiles.join("default.toml"), "provider = \"Alpha\"\n").unwrap();
+        // receive a state override keyed by that provider. Use a fresh
+        // root so the one-time migration marker is not already present.
+        let (_root2, profiles2, ai2, state2) = fixture("gev-migrate-state-conflict");
+        std::fs::create_dir_all(&profiles2).unwrap();
+        std::fs::write(profiles2.join("default.toml"), "provider = \"Alpha\"\n").unwrap();
+        std::fs::write(&ai2, format!("{PROVIDERS}")).unwrap();
         std::fs::write(
-            &state,
+            &state2,
             "ai_provider = \"Alpha\"\n\n[ai_models]\n\"Alpha\" = \"a-state\"\n",
         )
         .unwrap();
-        let loaded = load_profile(&profiles, "default").unwrap();
+        let loaded = load_profile(&profiles2, "default").unwrap();
         assert_eq!(loaded.provider.as_deref(), Some("Alpha"));
         assert_eq!(loaded.model.as_deref(), Some("a-state"));
+    }
+
+    #[test]
+    fn delete_recreate_and_blank_create_default_do_not_resurrect_legacy() {
+        let (root, profiles, ai, state) = fixture("gev-migrate-no-resurrect");
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::fs::write(
+            &ai,
+            format!(
+                "provider = \"Beta\"\nmodel = \"b-custom\"\nsystem_prompt_extra = \"be brief\"\ncontext_policy = \"folded\"\n{PROVIDERS}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &state,
+            "ai_provider = \"Beta\"\n\n[ai_models]\n\"Beta\" = \"b-state\"\n",
+        )
+        .unwrap();
+
+        let migrated = load_profile(&profiles, "default").unwrap();
+        assert_eq!(migrated.provider.as_deref(), Some("Beta"));
+        assert_eq!(migrated.model.as_deref(), Some("b-state"));
+        assert_eq!(migrated.system_prompt_extra.as_deref(), Some("be brief"));
+        assert_eq!(migrated.context_policy, Some(ContextPolicy::Folded));
+        assert!(root.join(PROFILE_MIGRATION_MARKER).is_file());
+        let default_file = profiles.join("default.toml");
+        assert!(default_file.is_file());
+
+        // Deleting the profile file leaves the virtual empty default,
+        // not a re-migration from the still-present legacy state pick.
+        std::fs::remove_file(&default_file).unwrap();
+        let missing = load_profile(&profiles, "default").unwrap();
+        assert_eq!(missing.provider, None);
+        assert_eq!(missing.model, None);
+        assert_eq!(missing.system_prompt_extra, None);
+        assert_eq!(missing.context_policy, None);
+        assert!(!default_file.exists(), "a load must not recreate the deleted file");
+
+        // Creating a blank default file stays blank on every load.
+        std::fs::write(&default_file, "").unwrap();
+        let blank = load_profile(&profiles, "default").unwrap();
+        assert_eq!(blank.provider, None);
+        assert_eq!(blank.model, None);
+        assert_eq!(blank.system_prompt_extra, None);
+        assert_eq!(blank.context_policy, None);
+        assert_eq!(std::fs::read_to_string(&default_file).unwrap(), "");
+        assert_eq!(load_profile(&profiles, "default").unwrap(), blank);
+        assert_eq!(std::fs::read_to_string(&default_file).unwrap(), "");
+    }
+
+    #[test]
+    fn cleared_provider_model_and_prompt_stay_cleared_after_migration() {
+        let (root, profiles, ai, state) = fixture("gev-migrate-clear");
+        std::fs::create_dir_all(&profiles).unwrap();
+        let default_file = profiles.join("default.toml");
+        std::fs::write(
+            &default_file,
+            "provider = \"Alpha\"\nmodel = \"a-1\"\nsystem_prompt_extra = \"old\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &ai,
+            format!(
+                "provider = \"Beta\"\nmodel = \"b-custom\"\nsystem_prompt_extra = \"new\"\ncontext_policy = \"full\"\n{PROVIDERS}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &state,
+            "ai_provider = \"Beta\"\n\n[ai_models]\n\"Beta\" = \"b-state\"\n",
+        )
+        .unwrap();
+
+        let migrated = load_profile(&profiles, "default").unwrap();
+        assert_eq!(migrated.provider.as_deref(), Some("Alpha"));
+        assert!(root.join(PROFILE_MIGRATION_MARKER).is_file());
+
+        update_profile(
+            &profiles,
+            "default",
+            &ProfileChanges {
+                system_prompt_extra: Some(None),
+                ..ProfileChanges::default()
+            },
+        )
+        .unwrap();
+        update_profile(
+            &profiles,
+            "default",
+            &ProfileChanges {
+                model: Some(None),
+                ..ProfileChanges::default()
+            },
+        )
+        .unwrap();
+        update_profile(
+            &profiles,
+            "default",
+            &ProfileChanges {
+                provider: Some(None),
+                ..ProfileChanges::default()
+            },
+        )
+        .unwrap();
+
+        let cleared = load_profile(&profiles, "default").unwrap();
+        assert_eq!(cleared.provider, None);
+        assert_eq!(cleared.model, None);
+        assert_eq!(cleared.system_prompt_extra, None);
+        assert_eq!(load_profile(&profiles, "default").unwrap(), cleared);
+        let ai_after = std::fs::read_to_string(&ai).unwrap();
+        let table: toml::Value = toml::from_str(&ai_after).unwrap();
+        let table = table.as_table().unwrap();
+        assert_eq!(table.get("provider").and_then(|v| v.as_str()), Some("Beta"));
+        assert_eq!(table.get("model").and_then(|v| v.as_str()), Some("b-custom"));
+        assert_eq!(
+            table.get("system_prompt_extra").and_then(|v| v.as_str()),
+            Some("new")
+        );
     }
 }
 
