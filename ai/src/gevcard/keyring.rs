@@ -270,7 +270,14 @@ pub fn service_name_for_config_dir(
     dir: &std::path::Path,
     default_dir: Option<&std::path::Path>,
 ) -> String {
-    if Some(dir) == default_dir {
+    // The daemon passes its canonical root, which can have a verbatim prefix
+    // on Windows. Both spellings of the default must find existing credentials.
+    if default_dir.is_some_and(|default| {
+        dir == default
+            || default
+                .canonicalize()
+                .is_ok_and(|canonical| dir == canonical)
+    }) {
         return SERVICE.to_string();
     }
     let text = dir.to_string_lossy();
@@ -1026,6 +1033,25 @@ mod tests {
                 Some(default)
             )
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canonical_default_directory_reads_existing_keyring_credential() {
+        let fixture = crate::temp::TestDir::new("keyring-default-directory");
+        let default = fixture.path();
+        let daemon_root = default.canonicalize().unwrap();
+        assert_ne!(daemon_root, default);
+
+        let (cli_store, mock) = mock_backend();
+        let credential = envelope("https://example.test", "existing-test-secret");
+        cli_store.put_credential("existing", &credential).unwrap();
+
+        let daemon_store = KeyringCredentialStore::with_store_and_service(
+            mock,
+            service_name_for_config_dir(&daemon_root, Some(default)),
+        );
+        assert_eq!(daemon_store.get_credential("existing"), Ok(credential));
     }
 
     /// A9.1a: two namespaces over ONE physical
