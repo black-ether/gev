@@ -8,37 +8,41 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gev_ai::ailog::new_session_id;
 use gev_ai::exec::ExecControl;
 use gev_ai::persist::PersistError;
-use gev_ai::schedule::ScheduleTrigger;
+use gev_ai::schedule::{ScheduleKind as Action, ScheduleTrigger};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{Lifecycle, ShutdownClaim};
 
+mod agent;
 pub(super) mod command;
 mod shell;
 mod storage;
+use agent::AgentJob;
 use shell::{RunResult, ShellJob};
 use storage::Storage;
 
 const CAPACITY: usize = 256;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case", try_from = "String")]
-enum Action {
+enum Payload {
     Tada,
-    Shell,
+    Shell(ShellJob),
+    Agent(AgentJob),
 }
 
-impl TryFrom<String> for Action {
-    type Error = &'static str;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        match value.as_str() {
-            "tada" => Ok(Self::Tada),
-            "shell" => Ok(Self::Shell),
-            _ => Err("unknown job action"),
+impl Payload {
+    fn into_parts(self) -> (Action, Option<ShellJob>, Option<AgentJob>) {
+        match self {
+            Self::Tada => (Action::Tada, None, None),
+            Self::Shell(shell) => (Action::Shell, Some(shell), None),
+            Self::Agent(agent) => (Action::Agent, None, Some(agent)),
         }
     }
+}
+
+enum Work {
+    Shell(ShellJob, ExecControl),
+    Agent(AgentJob),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -112,6 +116,8 @@ struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shell: Option<ShellJob>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<AgentJob>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     last_run: Option<RunResult>,
 }
 
@@ -128,6 +134,7 @@ impl Job {
 
     fn public(mut self) -> Self {
         self.shell = None;
+        self.agent = None;
         self
     }
 }
@@ -198,14 +205,14 @@ fn due_at(now_ms: u64, delay_seconds: u64) -> Option<u64> {
 impl Registry {
     #[cfg(test)]
     fn submit(&mut self, delay_seconds: u64, action: Action, now_ms: u64) -> Result<Job, JobError> {
-        self.submit_job(ScheduleTrigger::Once { delay: delay_seconds }, action, None, now_ms)
+        assert_eq!(action, Action::Tada);
+        self.submit_job(ScheduleTrigger::Once { delay: delay_seconds }, Payload::Tada, now_ms)
     }
 
     fn submit_job(
         &mut self,
         trigger: ScheduleTrigger,
-        action: Action,
-        shell: Option<ShellJob>,
+        payload: Payload,
         now_ms: u64,
     ) -> Result<Job, JobError> {
         if self.stopping {
@@ -243,6 +250,7 @@ impl Registry {
                 .ok_or_else(|| JobError::new("capacity", "the job registry is full"))?;
             self.records.remove(&oldest);
         }
+        let (action, shell, agent) = payload.into_parts();
         let job = Job {
             id,
             delay_seconds,
@@ -255,6 +263,7 @@ impl Registry {
             error: None,
             repeat,
             shell,
+            agent,
             last_run: None,
         };
         self.records.insert(
@@ -345,7 +354,7 @@ impl Registry {
         let job = &mut entry.job;
         debug_assert_eq!(job.state, State::Running);
         let repeat = job.repeat.as_ref();
-        if repeat.is_some_and(|repeat| repeat.cancel_requested) {
+        if repeat.is_some_and(|repeat| repeat.cancel_requested) && result.outcome != "provider_auth" {
             job.state = State::Cancelled;
         } else if repeat.is_some_and(|repeat| !repeat.exhausted()) && !result.stop_repeat {
             match (due_at(now_ms, job.delay_seconds), now.checked_add(Duration::from_secs(job.delay_seconds))) {
@@ -367,18 +376,20 @@ impl Registry {
         if job.state == State::Failed {
             job.error.clone_from(&result.error);
         }
-        if job.repeat.is_some() || job.action == Action::Shell {
+        if job.repeat.is_some() || job.action != Action::Tada {
             job.last_run = Some(result);
         }
     }
 
-    fn next_pending(&self) -> Option<&Entry> {
+    fn next_pending(&self, allow_agent: bool) -> Option<&Entry> {
         if self.storage_paused {
             return None;
         }
         self.records
             .values()
-            .filter(|entry| entry.job.state == State::Pending)
+            .filter(|entry| {
+                entry.job.state == State::Pending && (allow_agent || entry.job.action != Action::Agent)
+            })
             .min_by_key(|entry| (entry.deadline, entry.job.due_at_ms, &entry.job.id))
     }
 
@@ -412,6 +423,8 @@ enum Request {
         action: Action,
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
         shell: Option<ShellJob>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        agent: Option<AgentJob>,
     },
     Get { id: String },
     List {},
@@ -522,17 +535,25 @@ impl Queue {
     }
 
     /// Install the worker, with startup gated on the daemon publishing its identity.
-    pub(super) fn start_jobs(self: &Arc<Self>, executor: super::ProcessExecutor) -> io::Result<mpsc::Sender<()>> {
+    pub(super) fn start_jobs(
+        self: &Arc<Self>,
+        lifecycle: Arc<Lifecycle>,
+        executor: super::ProcessExecutor,
+    ) -> io::Result<mpsc::Sender<()>> {
         let root = self.root.clone();
-        self.start(crate::sfx::play_scheduled_tada, move |shell, control| {
-            shell.execute(&root, &executor, control)
+        self.start(lifecycle, crate::sfx::play_scheduled_tada, move |work, id| {
+            match work {
+                Work::Shell(shell, control) => shell.execute(&root, &executor, control),
+                Work::Agent(agent) => agent.execute(&root, &executor, id),
+            }
         })
     }
 
     fn start(
         self: &Arc<Self>,
+        lifecycle: Arc<Lifecycle>,
         play: impl FnMut() -> Result<(), &'static str> + Send + 'static,
-        execute: impl Fn(ShellJob, ExecControl) -> RunResult + Send + Sync + 'static,
+        execute: impl Fn(Work, &str) -> RunResult + Send + Sync + 'static,
     ) -> io::Result<mpsc::Sender<()>> {
         let (ready, wait) = mpsc::channel();
         let queue = Arc::clone(self);
@@ -540,7 +561,7 @@ impl Queue {
             .name("gev-jobs".into())
             .spawn(move || {
                 if wait.recv().is_ok() {
-                    queue.run(play, execute);
+                    queue.run(lifecycle, play, execute);
                 }
             })?;
         Ok(ready)
@@ -548,13 +569,14 @@ impl Queue {
 
     fn run(
         self: &Arc<Self>,
+        lifecycle: Arc<Lifecycle>,
         mut play: impl FnMut() -> Result<(), &'static str>,
-        execute: impl Fn(ShellJob, ExecControl) -> RunResult + Send + Sync + 'static,
+        execute: impl Fn(Work, &str) -> RunResult + Send + Sync + 'static,
     ) {
         let execute = Arc::new(execute);
         let mut registry = self.registry.lock().unwrap();
         while !registry.stopping {
-            let Some(entry) = registry.next_pending() else {
+            let Some(entry) = registry.next_pending(!lifecycle.execution_active()) else {
                 registry = self.changed.wait(registry).unwrap();
                 continue;
             };
@@ -564,6 +586,14 @@ impl Queue {
                 continue;
             }
 
+            let permit = if entry.job.action == Action::Agent {
+                let Some(permit) = lifecycle.try_admit() else {
+                    continue;
+                };
+                Some(permit)
+            } else {
+                None
+            };
             let fired_at_ms = epoch_ms().unwrap_or(entry.job.created_at_ms);
             let id = entry.job.id.clone();
             let mut next = registry.clone();
@@ -571,26 +601,12 @@ impl Queue {
                 .transition(&id, Transition::Claim, fired_at_ms)
                 .expect("the worker selected a pending job under the registry lock");
             if self.commit(&mut registry, next, &id).is_err() {
+                drop(registry);
+                drop(permit);
+                registry = self.registry.lock().unwrap();
                 continue;
             }
-            if let Some(shell) = job.shell {
-                let control = ExecControl::new();
-                registry.shell_controls.insert(id.clone(), control.clone());
-                let queue = Arc::clone(self);
-                let worker_id = id.clone();
-                let execute = Arc::clone(&execute);
-                let spawned = std::thread::Builder::new().name("gev-shell-job".into()).spawn(move || {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(shell, control)))
-                        .unwrap_or_else(|_| RunResult::failure("uncertain", "shell job worker terminated unexpectedly"));
-                    queue.complete_worker(&worker_id, fired_at_ms, result);
-                });
-                if spawned.is_err() {
-                    registry.shell_controls.remove(&id);
-                    self.record_completion(&mut registry, &id, fired_at_ms, RunResult::failure(
-                        "spawn_failed", "could not start shell job worker",
-                    ));
-                }
-            } else {
+            if job.action == Action::Tada {
                 registry.playback_active = true;
                 drop(registry);
                 let result = match play() {
@@ -600,8 +616,41 @@ impl Queue {
                 registry = self.registry.lock().unwrap();
                 registry.playback_active = false;
                 self.record_completion(&mut registry, &id, fired_at_ms, result);
+                continue;
+            }
+
+            let work = if let Some(shell) = job.shell {
+                let control = ExecControl::new();
+                registry.shell_controls.insert(id.clone(), control.clone());
+                Work::Shell(shell, control)
+            } else {
+                Work::Agent(job.agent.expect("validated agent job"))
+            };
+            // A failed spawn drops the permit in this thread. Release the
+            // registry lock first so the permit can wake the scheduler.
+            drop(registry);
+            let queue = Arc::clone(self);
+            let worker_id = id.clone();
+            let execute = Arc::clone(&execute);
+            let spawned = std::thread::Builder::new().name("gev-job-worker".into()).spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(work, &worker_id)))
+                    .unwrap_or_else(|_| RunResult::failure("uncertain", "job worker terminated unexpectedly"));
+                queue.complete_worker(&worker_id, fired_at_ms, result);
+                drop(permit);
+            });
+            registry = self.registry.lock().unwrap();
+            if spawned.is_err() {
+                registry.shell_controls.remove(&id);
+                self.record_completion(&mut registry, &id, fired_at_ms, RunResult::failure(
+                    "spawn_failed", "could not start job worker",
+                ));
             }
         }
+    }
+
+    pub(super) fn wake_scheduler(&self) {
+        let _registry = self.registry.lock().unwrap();
+        self.changed.notify_all();
     }
 
     fn complete_worker(&self, id: &str, fired_at_ms: u64, result: RunResult) {
@@ -649,13 +698,14 @@ impl Queue {
 
     pub(super) fn handle_control(&self, raw: &[u8], job: &Value) -> Value {
         let reply = parse_request(raw, job).and_then(|mut request| {
-            if let Request::Submit { action, shell, .. } = &mut request {
-                match (action, shell) {
-                    (Action::Tada, None) => {}
-                    (Action::Shell, Some(shell)) => shell.prepare_to_store(&self.root)
-                        .map_err(|reason| JobError::new("invalid_job", reason))?,
-                    _ => return Err(JobError::invalid("job action and shell parameters disagree")),
-                }
+            if let Request::Submit { action, shell, agent, .. } = &mut request {
+                let prepared = match (action, shell, agent) {
+                    (Action::Tada, None, None) => Ok(()),
+                    (Action::Shell, Some(shell), None) => shell.prepare_to_store(&self.root),
+                    (Action::Agent, None, Some(agent)) => agent.prepare_to_store(&self.root),
+                    _ => return Err(JobError::invalid("job action and parameters disagree")),
+                };
+                prepared.map_err(|reason| JobError::new("invalid_job", reason))?;
             }
             let mut registry = self.registry.lock().unwrap();
             if registry.storage_paused
@@ -671,8 +721,9 @@ impl Queue {
                     delay_seconds,
                     interval_seconds,
                     max_runs,
-                    action,
                     shell,
+                    agent,
+                    ..
                 } => {
                     let trigger = match (delay_seconds, interval_seconds, max_runs) {
                         (Some(delay), None, None) => ScheduleTrigger::Once { delay },
@@ -680,7 +731,12 @@ impl Queue {
                         _ => return Err(JobError::invalid("expected one trigger, with max_runs only for repeats")),
                     };
                     let mut next = registry.clone();
-                    let job = next.submit_job(trigger, action, shell, epoch_ms()?)?;
+                    let payload = match (shell, agent) {
+                        (Some(shell), _) => Payload::Shell(shell),
+                        (_, Some(agent)) => Payload::Agent(agent),
+                        _ => Payload::Tada,
+                    };
+                    let job = next.submit_job(trigger, payload, epoch_ms()?)?;
                     self.commit(&mut registry, next, &job.id)?;
                     self.changed.notify_one();
                     Ok(Reply::Job(job.public()))
@@ -736,7 +792,7 @@ mod tests {
         let (playing, started) = mpsc::channel();
         let (finish, playback) = mpsc::channel();
         let ready = queue
-            .start(move || {
+            .start(Arc::new(Lifecycle::new()), move || {
                 playing.send(Action::Tada).map_err(|_| "stub observer closed")?;
                 playback
                     .recv_timeout(Duration::from_secs(5))
@@ -1028,9 +1084,9 @@ mod tests {
         assert_eq!(storage.load(clock).unwrap().get(&legacy.id).unwrap(), legacy);
 
         let repeat = |max_runs| ScheduleTrigger::Every { interval: 3, max_runs };
-        let missed = saved.submit_job(repeat(None), Action::Tada, None, now - 10_000).unwrap();
-        let interrupted = saved.submit_job(repeat(Some(2)), Action::Tada, None, now - 10_000).unwrap();
-        let exhausted = saved.submit_job(repeat(Some(1)), Action::Tada, None, now - 10_000).unwrap();
+        let missed = saved.submit_job(repeat(None), Payload::Tada, now - 10_000).unwrap();
+        let interrupted = saved.submit_job(repeat(Some(2)), Payload::Tada, now - 10_000).unwrap();
+        let exhausted = saved.submit_job(repeat(Some(1)), Payload::Tada, now - 10_000).unwrap();
         for id in [&interrupted.id, &exhausted.id] {
             saved.transition(id, Transition::Claim, now - 7000).unwrap();
         }

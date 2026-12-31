@@ -406,7 +406,8 @@ use crate::{Selection, Turn};
 /// 13 makes submission schedule playback and defines list and cancel.
 /// 14 makes scheduled jobs durable across daemon restarts.
 /// 15 adds repeat triggers and shell jobs to the job control protocol.
-const VERSION: u16 = 15;
+/// 16 adds agent jobs and report locations.
+const VERSION: u16 = 16;
 const VERSION_REFUSAL: &str = "incompatible AI daemon protocol version";
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1068,6 +1069,7 @@ fn control_endpoint_key(root: &Path) -> String {
 /// while a permit is outstanding.
 struct Lifecycle {
     phase: Mutex<Phase>,
+    jobs: std::sync::Weak<jobs::Queue>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1087,7 +1089,12 @@ impl Lifecycle {
     fn new() -> Self {
         Lifecycle {
             phase: Mutex::new(Phase::Accepting { busy: false }),
+            jobs: std::sync::Weak::new(),
         }
+    }
+
+    fn with_jobs(jobs: &Arc<jobs::Queue>) -> Self {
+        Self { jobs: Arc::downgrade(jobs), ..Self::new() }
     }
 
     /// Issue the execution permit by atomic
@@ -1137,6 +1144,11 @@ impl Lifecycle {
         let mut phase = self.phase.lock().unwrap();
         if let Phase::Accepting { busy } = &mut *phase {
             *busy = false;
+        }
+        // The scheduler takes the registry lock before checking admission.
+        drop(phase);
+        if let Some(queue) = self.jobs.upgrade() {
+            queue.wake_scheduler();
         }
     }
 }
@@ -2424,7 +2436,6 @@ pub(crate) fn serve() -> io::Result<()> {
     }
     let mut listener = local::Listener::bind(&endpoint_key(&root))?;
     let root = Arc::new(root);
-    let lifecycle = Arc::new(Lifecycle::new());
     // Retained sessions (PG4) live and die with the
     // daemon: the store drops with this frame, which
     // ends every retained session (each logger's drop
@@ -2445,6 +2456,7 @@ pub(crate) fn serve() -> io::Result<()> {
     // loop's admission, the shutdown claim and status
     // all share.
     let jobs = Arc::new(jobs::Queue::open(&root)?);
+    let lifecycle = Arc::new(Lifecycle::with_jobs(&jobs));
     let state = Arc::new(DaemonState {
         pid: std::process::id(),
         instance: new_session_id(),
@@ -2505,7 +2517,7 @@ pub(crate) fn serve() -> io::Result<()> {
     // readiness. A failed write fails startup — a
     // daemon that cannot record its identity cannot
     // be managed honestly.
-    let jobs_ready = state.jobs.start_jobs(Arc::clone(&executor))?;
+    let jobs_ready = state.jobs.start_jobs(Arc::clone(&lifecycle), Arc::clone(&executor))?;
     write_metadata(
         &root,
         &DaemonMetadata {
@@ -2563,9 +2575,35 @@ fn resolve(root: &Path, request: &Request) -> Result<AiConfig, String> {
     if request.version != VERSION {
         return Err("incompatible AI daemon protocol version".into());
     }
+    resolve_configuration(root, &request.selection).map_err(|error| error.to_string())
+}
+
+enum ConfigurationRefusal {
+    Configuration(String),
+    ProviderAuth,
+}
+
+impl From<String> for ConfigurationRefusal {
+    fn from(reason: String) -> Self {
+        Self::Configuration(reason)
+    }
+}
+
+impl std::fmt::Display for ConfigurationRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Configuration(reason) => f.write_str(reason),
+            Self::ProviderAuth => f.write_str(KEYLESS_ONLY),
+        }
+    }
+}
+
+fn resolve_configuration(root: &Path, selection: &Selection) -> Result<AiConfig, ConfigurationRefusal> {
     let ai = root.join("ai.toml");
     if !ai.is_file() {
-        return Err("the daemon needs an existing keyless provider configuration".into());
+        return Err(ConfigurationRefusal::Configuration(
+            "the daemon needs an existing keyless provider configuration".into(),
+        ));
     }
     let slice =
         gev_ai::aistate::load_from_path_checked(&root.join("state.toml")).map_err(|error| {
@@ -2576,12 +2614,12 @@ fn resolve(root: &Path, request: &Request) -> Result<AiConfig, String> {
     let mut cfg = crate::resolve_selection(
         &providers,
         &slice,
-        &request.selection,
+        selection,
         &root.join("profiles"),
     )?;
     cfg.config_path = Some(ai.clone());
     if cfg.auth != AuthMethod::None {
-        return Err(KEYLESS_ONLY.into());
+        return Err(ConfigurationRefusal::ProviderAuth);
     }
     Ok(cfg)
 }

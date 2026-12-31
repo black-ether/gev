@@ -835,12 +835,14 @@ fn schedule_schema_and_argument_decoding_are_strict() {
     );
     assert_eq!(function["parameters"]["properties"]["interval"]["maximum"], 86400);
     assert_eq!(function["parameters"]["properties"]["command"]["maxLength"], 8192);
+    assert_eq!(function["parameters"]["properties"]["prompt"]["maxLength"], 32768);
     assert_eq!(function["parameters"]["additionalProperties"], false);
 
     let inputs = [
         r#"{"delay":1,"action":"tada"}"#,
         r#"{"delay":86400,"action":"tada"}"#,
         r#"{"interval":3,"max_runs":2,"command":"echo ready"}"#,
+        r#"{"delay":1,"prompt":"Review the CI result"}"#,
         r#"{"delay":0,"action":"tada"}"#,
         r#"{"delay":86401,"action":"tada"}"#,
         r#"{"delay":-1,"action":"tada"}"#,
@@ -860,6 +862,10 @@ fn schedule_schema_and_argument_decoding_are_strict() {
         r#"{"interval":1,"max_runs":0,"command":"echo ready"}"#,
         r#"{"interval":1,"max_runs":null,"command":"echo ready"}"#,
         r#"{"delay":1,"command":"  "}"#,
+        r#"{"delay":1,"prompt":"  "}"#,
+        r#"{"delay":1,"prompt":null}"#,
+        r#"{"delay":1,"command":"echo hello","prompt":"Review CI"}"#,
+        r#"{"delay":1,"action":"tada","prompt":"Review CI"}"#,
     ];
     let mut payloads: Vec<_> = inputs
         .iter()
@@ -894,7 +900,18 @@ fn schedule_schema_and_argument_decoding_are_strict() {
         gev_ai::schedule::ScheduleTrigger::Every { interval: 3, max_runs: Some(2) },
         gev_ai::schedule::ScheduleAction::Command("echo ready".into()),
     ));
-    for call in &calls[3..] {
+    let ai::NativeArguments::Schedule(args) = calls[3].decoded_arguments.as_ref().unwrap() else {
+        panic!("expected a scheduled agent turn");
+    };
+    assert_eq!(args.clone().into_parts(), (
+        gev_ai::schedule::ScheduleTrigger::Once { delay: 1 },
+        gev_ai::schedule::ScheduleAction::Prompt("Review the CI result".into()),
+    ));
+    let mut prompt = "é".repeat(16_384);
+    assert!(gev_ai::schedule::validate_prompt(&prompt).is_ok());
+    prompt.push('x');
+    assert!(gev_ai::schedule::validate_prompt(&prompt).is_err());
+    for call in &calls[4..] {
         assert!(
             matches!(
                 call.decoded_arguments,

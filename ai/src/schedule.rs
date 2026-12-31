@@ -8,17 +8,57 @@ pub const MIN_DELAY_SECONDS: u64 = 1;
 pub const MAX_DELAY_SECONDS: u64 = 86_400;
 pub const MAX_RUNS: u64 = 1_000;
 pub const MAX_COMMAND_BYTES: usize = 8 * 1024;
+pub const MAX_PROMPT_BYTES: usize = 32 * 1024;
 pub const DEFAULT_SCHEDULE_TOOL: bool = true;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScheduleAction {
     Tada,
     Command(String),
+    Prompt(String),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case", try_from = "String")]
+pub enum ScheduleKind {
+    Tada,
+    Shell,
+    Agent,
+}
+
+impl TryFrom<String> for ScheduleKind {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "tada" => Ok(Self::Tada),
+            "shell" => Ok(Self::Shell),
+            "agent" => Ok(Self::Agent),
+            _ => Err("unknown job action"),
+        }
+    }
+}
+
+impl std::fmt::Display for ScheduleKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Tada => "tada",
+            Self::Shell => "shell",
+            Self::Agent => "agent",
+        })
+    }
 }
 
 pub fn validate_command(command: &str) -> Result<(), &'static str> {
     if command.trim().is_empty() || command.contains('\0') || command.len() > MAX_COMMAND_BYTES {
         return Err("command must contain text, contain no NUL, and fit in 8192 UTF-8 bytes");
+    }
+    Ok(())
+}
+
+pub fn validate_prompt(prompt: &str) -> Result<(), &'static str> {
+    if prompt.trim().is_empty() || prompt.contains('\0') || prompt.len() > MAX_PROMPT_BYTES {
+        return Err("prompt must contain text, contain no NUL, and fit in 32768 UTF-8 bytes");
     }
     Ok(())
 }
@@ -85,8 +125,10 @@ impl ScheduleRequest {
 
     pub fn with_trigger(trigger: ScheduleTrigger, action: ScheduleAction) -> Result<Self, &'static str> {
         trigger.validate()?;
-        if let ScheduleAction::Command(command) = &action {
-            validate_command(command)?;
+        match &action {
+            ScheduleAction::Tada => {}
+            ScheduleAction::Command(command) => validate_command(command)?,
+            ScheduleAction::Prompt(prompt) => validate_prompt(prompt)?,
         }
         Ok(Self { trigger, action })
     }
@@ -96,7 +138,7 @@ impl ScheduleRequest {
     }
 
     pub(crate) fn requires_shell(&self) -> bool {
-        matches!(self.action, ScheduleAction::Command(_))
+        !matches!(self.action, ScheduleAction::Tada)
     }
 
     pub fn into_parts(self) -> (ScheduleTrigger, ScheduleAction) {
@@ -108,13 +150,12 @@ impl ScheduleRequest {
 pub struct ScheduleReceipt {
     pub job_id: String,
     pub trigger: ScheduleTrigger,
-    pub shell: bool,
+    pub action: ScheduleKind,
 }
 
 impl std::fmt::Display for ScheduleReceipt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let action = if self.shell { "shell" } else { "tada" };
-        write!(f, "scheduled · {action} {} · id {}", self.trigger, self.job_id)
+        write!(f, "scheduled · {} {} · id {}", self.action, self.trigger, self.job_id)
     }
 }
 

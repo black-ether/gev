@@ -1,7 +1,7 @@
 use super::config::AiConfig;
 use crate::schedule::{
     ScheduleAction, ScheduleRequest, ScheduleTrigger, MAX_COMMAND_BYTES, MAX_DELAY_SECONDS,
-    MAX_RUNS, MIN_DELAY_SECONDS,
+    MAX_PROMPT_BYTES, MAX_RUNS, MIN_DELAY_SECONDS,
 };
 
 /// One chat message in the API conversation.
@@ -109,8 +109,9 @@ fn schedule_tool_declaration_for(dialect: Option<&str>) -> serde_json::Value {
     if let Some(dialect) = dialect {
         let function = &mut declaration["function"];
         function["description"] = format!(concat!(
-            "Schedule a tada sound or a {} command with a delay or repeating interval in seconds. ",
-            "Commands run detached later in the submitting directory with no terminal. ",
+            "Schedule a tada sound, a {} command, or an agent turn with a delay or repeating interval in seconds. ",
+            "Use command for deterministic work and prompt when a later turn needs judgment. ",
+            "Jobs run detached in the submitting directory with no terminal. Agent prompts must be self-contained. ",
             "Use gev notify to request a desktop notification."
         ), dialect).into();
         let parameters = &mut function["parameters"];
@@ -118,9 +119,13 @@ fn schedule_tool_declaration_for(dialect: Option<&str>) -> serde_json::Value {
             "type": "string", "minLength": 1, "maxLength": MAX_COMMAND_BYTES,
             "description": "Command text, at most 8192 UTF-8 bytes."
         });
+        parameters["properties"]["prompt"] = serde_json::json!({
+            "type": "string", "minLength": 1, "maxLength": MAX_PROMPT_BYTES,
+            "description": "Self-contained instructions for the agent turn, at most 32768 UTF-8 bytes."
+        });
         parameters.as_object_mut().expect("parameters object").remove("required");
         parameters["allOf"] = serde_json::json!([{"oneOf": [
-            {"required": ["action"]}, {"required": ["command"]}
+            {"required": ["action"]}, {"required": ["command"]}, {"required": ["prompt"]}
         ]}]);
     }
     declaration
@@ -276,6 +281,8 @@ pub(crate) fn decode_native_call_arguments(
                 action: Option<String>,
                 #[serde(default, deserialize_with = "present")]
                 command: Option<String>,
+                #[serde(default, deserialize_with = "present")]
+                prompt: Option<String>,
             }
             let args: Arguments = serde_json::from_str(arguments_json)
                 .map_err(|error| CallArgumentError::InvalidArguments(error.to_string()))?;
@@ -285,10 +292,11 @@ pub(crate) fn decode_native_call_arguments(
                 (None, Some(interval), max_runs) => ScheduleTrigger::Every { interval, max_runs },
                 _ => return Err(invalid("specify exactly one of delay or interval, with max_runs only for interval")),
             };
-            let action = match (args.action.as_deref(), args.command) {
-                (Some("tada"), None) => ScheduleAction::Tada,
-                (None, Some(command)) => ScheduleAction::Command(command),
-                _ => return Err(invalid("specify exactly one of action \"tada\" or command")),
+            let action = match (args.action.as_deref(), args.command, args.prompt) {
+                (Some("tada"), None, None) => ScheduleAction::Tada,
+                (None, Some(command), None) => ScheduleAction::Command(command),
+                (None, None, Some(prompt)) => ScheduleAction::Prompt(prompt),
+                _ => return Err(invalid("specify exactly one of action \"tada\", command, or prompt")),
             };
             ScheduleRequest::with_trigger(trigger, action)
                 .map(NativeArguments::Schedule)

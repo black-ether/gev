@@ -14,7 +14,7 @@ use gev_ai::schedule::{
 };
 use serde_json::Value;
 
-use super::{Action, Envelope, Reply, Request, ShellJob};
+use super::{agent::REPORT_DIR, AgentJob, Envelope, Payload, Reply, Request, ShellJob};
 use crate::daemon::{
     config_path, config_root, connect_control_request, endpoint_absent, incompatible_daemon,
     invalid, read_frame, report_error, write_frame, VERSION, VERSION_REFUSAL,
@@ -46,13 +46,18 @@ fn add(args: &[OsString]) -> i32 {
             .parent()
             .ok_or_else(|| ClientError::Refused("no AI configuration root".into()))?;
         let (trigger, action) = schedule.into_parts();
-        let shell = match action {
-            ScheduleAction::Tada => None,
+        let payload = match action {
+            ScheduleAction::Tada => Payload::Tada,
             ScheduleAction::Command(command) => {
-                Some(ShellJob::direct(root, command).map_err(ClientError::Refused)?)
+                Payload::Shell(ShellJob::direct(root, command).map_err(ClientError::Refused)?)
+            }
+            ScheduleAction::Prompt(_) => {
+                return Err(ClientError::Refused(
+                    "agent jobs are submitted through the schedule tool".into(),
+                ))
             }
         };
-        submit(&path, trigger, shell, None)
+        submit(&path, trigger, payload, None)
     })();
     match result {
         Ok(receipt) => {
@@ -78,21 +83,24 @@ pub(crate) fn submitter(
             .map_err(|error| io::Error::new(error.kind(), error.to_string()))?
             .clone();
         let (trigger, action) = schedule.into_parts();
-        let shell = match (action, &shell_context) {
-            (ScheduleAction::Tada, _) => Ok(None),
-            (ScheduleAction::Command(command), Some((scope, config))) => Ok(Some(
+        let payload = match (action, &shell_context) {
+            (ScheduleAction::Tada, _) => Ok(Payload::Tada),
+            (ScheduleAction::Command(command), Some((scope, config))) => Ok(Payload::Shell(
                 ShellJob::from_scope(command, scope, config, Some(config.profile_name.clone())),
             )),
-            (ScheduleAction::Command(_), None) => Err(ScheduleError::Failed(
-                "scheduling a command requires SHELL and a resolved shell".into(),
+            (ScheduleAction::Prompt(prompt), Some((scope, config))) => {
+                Ok(Payload::Agent(AgentJob::from_scope(prompt, scope, config)))
+            }
+            (_, None) => Err(ScheduleError::Failed(
+                "scheduling a command or agent turn requires SHELL and a resolved shell".into(),
             )),
         };
         let (send, receive) = mpsc::channel();
         std::thread::Builder::new()
             .name("gev-schedule-submit".into())
             .spawn(move || {
-                let result = shell.and_then(|shell| {
-                    submit(&path, trigger, shell, Some(&cancelled)).map_err(|error| match error {
+                let result = payload.and_then(|payload| {
+                    submit(&path, trigger, payload, Some(&cancelled)).map_err(|error| match error {
                         ClientError::Unconfirmed(reason) => ScheduleError::Unconfirmed(reason),
                         other => ScheduleError::Failed(other.to_string()),
                     })
@@ -106,28 +114,26 @@ pub(crate) fn submitter(
 fn submit(
     path: &Path,
     trigger: ScheduleTrigger,
-    shell: Option<ShellJob>,
+    payload: Payload,
     cancelled: Option<&AtomicBool>,
 ) -> Result<ScheduleReceipt, ClientError> {
     let (delay_seconds, interval_seconds, max_runs) = match trigger {
         ScheduleTrigger::Once { delay } => (Some(delay), None, None),
         ScheduleTrigger::Every { interval, max_runs } => (None, Some(interval), max_runs),
     };
+    let (action, shell, agent) = payload.into_parts();
     let job = Request::Submit {
         delay_seconds,
         interval_seconds,
         max_runs,
-        action: if shell.is_some() {
-            Action::Shell
-        } else {
-            Action::Tada
-        },
+        action,
         shell,
+        agent,
     };
     match send_request(path, job, cancelled)? {
         Reply::Job(job) => Ok(ScheduleReceipt {
             trigger: job.trigger(),
-            shell: job.action == Action::Shell,
+            action: job.action,
             job_id: job.id,
         }),
         Reply::Jobs(_) => Err(ClientError::Unconfirmed("unexpected job response".into())),
@@ -135,10 +141,15 @@ fn submit(
 }
 
 fn list() -> i32 {
-    let jobs = match request(Request::List {}) {
+    let path = match config_path() {
+        Ok(path) => path,
+        Err(error) => return report_error(error),
+    };
+    let report_dir = path.with_file_name(REPORT_DIR);
+    let jobs = match send_request(&path, Request::List {}, None) {
         Ok(Reply::Jobs(jobs)) => jobs,
         Ok(Reply::Job(_)) => return report_error(invalid("unexpected job list response")),
-        Err(exit) => return exit,
+        Err(error) => return error.report(),
     };
     if jobs.is_empty() {
         println!("gev: no jobs");
@@ -150,10 +161,7 @@ fn list() -> i32 {
         let finished = job
             .finished_at_ms
             .map_or_else(|| "-".into(), |ms| ms.to_string());
-        let action = match job.action {
-            Action::Tada => "tada",
-            Action::Shell => "shell",
-        };
+        let action = job.action;
         let timing = match job.trigger() {
             ScheduleTrigger::Once { delay } => format!("after {delay}s"),
             trigger => trigger.to_string(),
@@ -182,6 +190,9 @@ fn list() -> i32 {
                 .filter(|reason| !error.ends_with(reason))
                 .map_or_else(String::new, |reason| format!(" · {reason}"));
             println!("  last run {}{code}{reason}", result.outcome);
+            if let Some(file) = result.report_file {
+                println!("  report {}", report_dir.join(file).display());
+            }
             if !result.output.is_empty() {
                 let label = if result.truncated {
                     "output tail"

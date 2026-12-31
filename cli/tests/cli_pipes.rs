@@ -441,7 +441,7 @@ const REPLY: &str = "Alpha answers from the CLI.";
 /// Fixtures that deliberately speak a STALE version
 /// (3, 5) keep their literals — they pin the refusal
 /// of old protocols, not the current one.
-const PROTOCOL_VERSION: u64 = 15;
+const PROTOCOL_VERSION: u64 = 16;
 
 /// A home whose one Stored provider points at the
 /// stub, credential stored under the file backend.
@@ -5623,7 +5623,9 @@ fn schedule_embedded_ask_round_trips_the_persisted_id_in_both_drivers() {
         assert_eq!(advertised.len(), if plain { 1 } else { 2 });
         assert_eq!(advertised.last().unwrap()["function"]["name"], "schedule");
         if plain {
-            assert!(advertised[0]["function"]["parameters"]["properties"].get("command").is_none());
+            let properties = &advertised[0]["function"]["parameters"]["properties"];
+            assert!(properties.get("command").is_none());
+            assert!(properties.get("prompt").is_none());
         }
         let tools: Vec<_> = follow["messages"]
             .as_array()
@@ -5654,16 +5656,180 @@ fn schedule_call_response(delay: u64) -> String {
 }
 
 fn schedule_call_arguments(arguments: serde_json::Value) -> String {
+    native_call_response("schedule", arguments)
+}
+
+fn native_call_response(name: &str, arguments: serde_json::Value) -> String {
     let tool = serde_json::json!({
         "choices": [{
             "delta": {"tool_calls": [{
                 "index": 0, "id": "schedule-fixture", "type": "function",
-                "function": {"name": "schedule", "arguments": arguments.to_string()}
+                "function": {"name": name, "arguments": arguments.to_string()}
             }]},
             "finish_reason": "tool_calls"
         }]
     });
     sse_response(&format!("data: {tool}\n\ndata: [DONE]\n\n"))
+}
+
+fn agent_job_snapshot(home: &TempHome) -> serde_json::Value {
+    let snapshot = daemon_config_dir(home).join("daemon-jobs.json");
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(snapshot).unwrap()).unwrap();
+    saved["jobs"].as_array().unwrap().iter()
+        .find(|job| job["action"] == "agent").unwrap().clone()
+}
+
+fn wait_for_agent_job(home: &TempHome, state: &str) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let job = agent_job_snapshot(home);
+        if job["state"] == state {
+            return job;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "agent job did not become {state}, state {}, error {}",
+            job["state"],
+            job["error"]
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn scheduled_agent_waits_for_admission_then_self_cancels_and_reports() {
+    use serde_json::json;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let (release, held) = std::sync::mpsc::channel();
+    #[cfg(windows)]
+    let command = "pwsh -NoProfile -NonInteractive -Command '& $env:GEV_JOB_GEV jobs cancel $env:GEV_JOB_ID; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Write-Output $env:GEV_AGENT_TEST_TOKEN; Get-Content -LiteralPath job-marker.txt'";
+    #[cfg(not(windows))]
+    let command = r#""$GEV_JOB_GEV" jobs cancel "$GEV_JOB_ID" && printf '%s\n' "$GEV_AGENT_TEST_TOKEN" && cat job-marker.txt"#;
+    let stub = start_response_stub(
+        vec![
+            schedule_call_arguments(json!({"interval": 3, "max_runs": 4, "prompt": "Read job-marker.txt and stop when done."})),
+            sse_reply("Agent scheduled."),
+            sse_reply("Held ask complete."),
+            native_call_response("shell", json!({"command": command})),
+            sse_reply("The marker was read and the repeat was cancelled."),
+        ],
+        move |index, stream, response| {
+            if index == 2 {
+                held.recv_timeout(Duration::from_secs(15)).unwrap();
+            }
+            stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
+        },
+    );
+    let home = daemon_fixture("schedule-agent", &stub, "auth = \"none\"");
+    let _cleanup = StopTestDaemon(&home);
+    let start = daemon_cmd(&home, &["daemon", "start"]);
+    assert_eq!(start.status.code(), Some(0), "{}", stderr(&start));
+    write_profile(&home, "timer", "provider = \"Fixture\"\nmodel = \"at-submit\"\nshell_env_allow = [\"GEV_AGENT_TEST_TOKEN\"]\n");
+    let submit_dir = home.root.join("agent-submitter");
+    std::fs::create_dir(&submit_dir).unwrap();
+    std::fs::write(submit_dir.join("job-marker.txt"), "marker-from-submitter").unwrap();
+    let submitted = home.base_command(Path::new(env!("CARGO_BIN_EXE_gev")))
+        .current_dir(submit_dir)
+        .env("GEV_AGENT_TEST_TOKEN", "agent-credential-canary")
+        .args(["--no-log", "--no-sfx", "--profile", "timer", "schedule the marker review"])
+        .output_gated().unwrap();
+    assert_eq!(submitted.status.code(), Some(0), "{}", stderr(&submitted));
+    assert!(stderr(&submitted).contains("scheduled · agent every 3s"), "{}", stderr(&submitted));
+    let pending = agent_job_snapshot(&home);
+    let id = pending["id"].as_str().unwrap();
+    let due_at_ms = pending["due_at_ms"].as_u64().unwrap();
+    write_profile(&home, "timer", "provider = \"Fixture\"\nmodel = \"at-fire\"\nshell_env_allow = [\"GEV_AGENT_TEST_TOKEN\"]\n");
+
+    std::thread::scope(|scope| {
+        let held_ask = scope.spawn(|| daemon_cmd(&home, &["--backend", "daemon", "hold admission"]));
+        wait_for_daemon_request(&stub, 3);
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        assert!(now_ms < due_at_ms, "the interactive ask must hold the permit before the job is due");
+        std::thread::sleep(Duration::from_millis(due_at_ms - now_ms + 150));
+        let while_held = agent_job_snapshot(&home);
+        assert_eq!(while_held["state"], "pending");
+        assert_eq!(while_held["repeat"]["runs"], 0);
+        assert_eq!(stub.bodies().len(), 3);
+        release.send(()).unwrap();
+        let output = held_ask.join().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    });
+
+    let completed = wait_for_agent_job(&home, "cancelled");
+    assert_eq!(completed["repeat"]["runs"], 1);
+    assert_eq!(completed["last_run"]["outcome"], "completed");
+    let file = completed["last_run"]["report_file"].as_str().unwrap();
+    let report_path = daemon_config_dir(&home).join("daemon-job-reports").join(file);
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report_path).unwrap()).unwrap();
+    assert_eq!(report, json!({
+        "job_id": id,
+        "outcome": "completed",
+        "answer": "The marker was read and the repeat was cancelled.",
+        "error": null
+    }));
+    let requests = stub.bodies();
+    let scheduled: serde_json::Value = serde_json::from_str(&requests[3]).unwrap();
+    assert_eq!(scheduled["model"], "at-fire");
+    assert!(requests[3].contains(&format!("scheduled gev job {id}")));
+    assert!(requests[4].contains("marker-from-submitter"));
+    assert!(requests[4].contains("cancellation requested"));
+    assert!(!requests[4].contains("agent-credential-canary"));
+    assert_eq!(stub.dropped(), 0);
+
+    let restarted = daemon_cmd(&home, &["daemon", "restart"]);
+    assert_eq!(restarted.status.code(), Some(0), "{}", stderr(&restarted));
+    let listed = daemon_cmd(&home, &["jobs"]);
+    let listing = stdout(&listed);
+    assert!(listing.contains("report ") && listing.contains(file), "{listing}");
+    assert!(!listing.contains("Read job-marker.txt"), "{listing}");
+}
+
+#[test]
+fn scheduled_agent_persists_provider_auth_failure_and_handles_unwritable_reports() {
+    for (tag, auth_failure) in [("auth", true), ("report", false)] {
+        let arguments = if auth_failure {
+            serde_json::json!({"interval": 3, "prompt": "Write a report."})
+        } else {
+            serde_json::json!({"delay": 3, "prompt": "Write a report."})
+        };
+        let stub = start_response_stub(
+            vec![
+                schedule_call_arguments(arguments),
+                sse_reply("Agent scheduled."),
+                sse_reply("Report content."),
+            ],
+            |_, stream, response| stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok(),
+        );
+        let home = daemon_fixture(tag, &stub, "auth = \"none\"");
+        let _cleanup = StopTestDaemon(&home);
+        let report_dir = daemon_config_dir(&home).join("daemon-job-reports");
+        if !auth_failure {
+            std::fs::write(&report_dir, "blocked").unwrap();
+        }
+        let scheduled = daemon_cmd(&home, &["--no-log", "--no-sfx", "schedule the report"]);
+        assert_eq!(scheduled.status.code(), Some(0), "{}", stderr(&scheduled));
+        assert!(stderr(&scheduled).contains("scheduled · agent"));
+        if auth_failure {
+            let provider = std::fs::read_to_string(home.ai()).unwrap();
+            std::fs::write(home.ai(), provider.replace("auth = \"none\"", "auth = \"stored\"")).unwrap();
+        }
+        let failed = wait_for_agent_job(&home, "failed");
+        if auth_failure {
+            assert_eq!(failed["last_run"]["outcome"], "provider_auth");
+            assert_eq!(failed["repeat"]["runs"], 1);
+            let file = failed["last_run"]["report_file"].as_str().unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report_dir.join(file)).unwrap()).unwrap();
+            assert_eq!(report["outcome"], "provider_auth");
+            assert!(report["answer"].is_null());
+            assert_eq!(stub.bodies().len(), 2);
+        } else {
+            assert_eq!(failed["last_run"]["outcome"], "report_failed");
+            assert!(failed["last_run"].get("report_file").is_none());
+            assert_eq!(stub.bodies().len(), 3);
+        }
+        assert_eq!(stub.dropped(), 0);
+    }
 }
 
 #[test]

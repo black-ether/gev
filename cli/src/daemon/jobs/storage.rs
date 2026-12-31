@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::shell::{RunResult, OUTPUT_BYTES};
 use super::{due_at, Action, Entry, Job, Registry, State, Transition, CAPACITY};
 
-const SCHEMA_VERSION: u64 = 2;
+const SCHEMA_VERSION: u64 = 3;
 const EXPIRY_MS: u64 = 3_600_000;
 const SNAPSHOT: &str = "daemon-jobs.json";
 
@@ -61,7 +61,7 @@ impl Storage {
             Err(error) => return Err(self.diagnostic(error)),
         };
         let saved: Snapshot = serde_json::from_slice(&bytes).map_err(|e| self.diagnostic(e))?;
-        if !matches!(saved.schema_version, 1 | SCHEMA_VERSION) {
+        if !matches!(saved.schema_version, 1 | 2 | SCHEMA_VERSION) {
             return Err(self.diagnostic(format!(
                 "unsupported job schema version {}",
                 saved.schema_version
@@ -175,10 +175,11 @@ fn validate(job: &Job, version: u64) -> Result<(), &'static str> {
     if version == 1 && (job.repeat.is_some() || job.action != Action::Tada || job.last_run.is_some()) {
         return Err("snapshot v1 only supports one-shot sound jobs");
     }
-    match (job.action, &job.shell) {
-        (Action::Tada, None) => {}
-        (Action::Shell, Some(shell)) => shell.validate()?,
-        _ => return Err("job action and shell parameters disagree"),
+    match (job.action, &job.shell, &job.agent) {
+        (Action::Tada, None, None) => {}
+        (Action::Shell, Some(shell), None) => shell.validate()?,
+        (Action::Agent, None, Some(agent)) if version == SCHEMA_VERSION => agent.validate()?,
+        _ => return Err("job action and parameters disagree"),
     }
     if let Some(repeat) = &job.repeat {
         if (job.state == State::Pending && (repeat.cancel_requested || repeat.exhausted()))
@@ -190,6 +191,13 @@ fn validate(job: &Job, version: u64) -> Result<(), &'static str> {
     }
     if job.last_run.as_ref().is_some_and(|result| result.output.len() > OUTPUT_BYTES) {
         return Err("job result output exceeds its limit");
+    }
+    if let Some(file) = job.last_run.as_ref().and_then(|result| result.report_file.as_deref()) {
+        if job.action != Action::Agent || !file.strip_suffix(".json").is_some_and(|id| {
+            id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }) {
+            return Err("invalid agent report filename");
+        }
     }
     let fired = job.fired_at_ms.is_some();
     let finished = job.finished_at_ms.is_some();

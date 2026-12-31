@@ -1248,7 +1248,7 @@ impl Session {
                                 index,
                                 ToolStatus::Refused,
                                 ToolResultError::Execution,
-                                "scheduling a command requires SHELL and a resolved shell",
+                                "scheduling a command or agent turn requires SHELL and a resolved shell",
                                 outcomes,
                             );
                         }

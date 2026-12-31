@@ -11,7 +11,7 @@ fn schedule_call(index: usize, id: &str, args: &str) -> serde_json::Value {
 
 #[test]
 fn schedule_mixed_batch_orders_submissions_and_waits_for_every_result() {
-    use gev_ai::schedule::{ScheduleReceipt, ScheduleTrigger};
+    use gev_ai::schedule::{ScheduleKind, ScheduleReceipt, ScheduleTrigger};
     use std::sync::mpsc;
 
     let tmp = TempDir::new("native-schedule-drain");
@@ -61,7 +61,7 @@ fn schedule_mixed_batch_orders_submissions_and_waits_for_every_result() {
         .send(Ok(ScheduleReceipt {
             job_id: "job-first".into(),
             trigger: ScheduleTrigger::Once { delay: 10 },
-            shell: false,
+            action: ScheduleKind::Tada,
         }))
         .unwrap();
     let receipts = drive_until(&mut session, |batch| {

@@ -10,7 +10,9 @@ use gev_ai::profile::{load_profile_effective, Profile};
 use gev_ai::schedule::validate_command;
 use serde::{Deserialize, Serialize};
 
-use super::super::{decode_environment_os, encode_environment_os, EncodedEnvironment, ProcessExecutor};
+use super::super::{
+    decode_environment_os, encode_environment_os, EncodedEnvironment, ProcessExecutor,
+};
 use crate::prepare::shell_scope;
 
 pub(super) const OUTPUT_BYTES: usize = 64 * 1024;
@@ -47,11 +49,7 @@ impl ShellJob {
             cwd: encode_environment_os(scope.base_cwd.as_os_str()),
             executable: encode_environment_os(scope.shell.executable.as_os_str()),
             dialect: scope.shell.dialect,
-            environment: EncodedEnvironment::from_source(
-                &scope.child_environment(Some(&config.api_key_env)),
-                &config.shell_env_allow,
-                &scope.credential_vars,
-            ),
+            environment: capture_job_environment(scope, config),
             timeout_seconds: config.shell_timeout_seconds,
             authorizing_profile,
         }
@@ -95,33 +93,17 @@ impl ShellJob {
     }
 
     fn authorization(&self, root: &Path) -> Result<Profile, String> {
-        let selected = profile(
-            root,
-            self.authorizing_profile.as_deref().unwrap_or("default"),
-        )?;
-        if self.authorizing_profile.is_some()
-            && selected.shell_explicit
-            && !selected.capabilities.shell
-        {
-            return Err("the submitting profile disables SHELL".into());
-        }
-        Ok(selected)
+        authorized_job_profile(root, self.authorizing_profile.as_deref())
     }
 
     pub(super) fn prepare_to_store(&mut self, root: &Path) -> Result<(), String> {
         self.validate()?;
         let profile = self.authorization(root)?;
-        let names = shell_scope::job_credential_names(root, &AiConfig::default())?;
-        let env = self
-            .environment
-            .decode()
-            .map_err(|_| "invalid shell environment")?;
-        self.environment = EncodedEnvironment::from_source(
-            &exec::sanitize_environment(&env),
+        filter_job_environment(
+            root,
             profile.shell_env_allow.as_deref().unwrap_or(&[]),
-            &names,
-        );
-        Ok(())
+            &mut self.environment,
+        )
     }
 
     pub(super) fn execute(
@@ -208,8 +190,42 @@ impl ShellJob {
             truncated,
             error: error.map(str::to_owned),
             stop_repeat: result.cleanup != CleanupStatus::Complete || outcome == "uncertain",
+            report_file: None,
         }
     }
+}
+
+pub(super) fn authorized_job_profile(
+    root: &Path,
+    submitting_profile: Option<&str>,
+) -> Result<Profile, String> {
+    let selected = profile(root, submitting_profile.unwrap_or("default"))?;
+    if submitting_profile.is_some() && selected.shell_explicit && !selected.capabilities.shell {
+        return Err("the submitting profile disables SHELL".into());
+    }
+    Ok(selected)
+}
+
+pub(super) fn capture_job_environment(scope: &ExecScope, config: &AiConfig) -> EncodedEnvironment {
+    EncodedEnvironment::from_source(
+        &scope.child_environment(Some(&config.api_key_env)),
+        &config.shell_env_allow,
+        &scope.credential_vars,
+    )
+}
+
+pub(super) fn filter_job_environment(
+    root: &Path,
+    allowlist: &[String],
+    environment: &mut EncodedEnvironment,
+) -> Result<(), String> {
+    let names = shell_scope::job_credential_names(root, &AiConfig::default())?;
+    let env = environment
+        .decode()
+        .map_err(|_| "invalid shell environment")?;
+    *environment =
+        EncodedEnvironment::from_source(&exec::sanitize_environment(&env), allowlist, &names);
+    Ok(())
 }
 
 fn profile(root: &Path, name: &str) -> Result<Profile, String> {
@@ -225,6 +241,8 @@ pub(super) struct RunResult {
     pub(super) truncated: bool,
     pub(super) error: Option<String>,
     pub(super) stop_repeat: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) report_file: Option<String>,
 }
 
 impl RunResult {
@@ -236,19 +254,24 @@ impl RunResult {
             truncated: false,
             error: None,
             stop_repeat: false,
+            report_file: None,
         }
     }
 
     pub(super) fn failure(outcome: &str, reason: &str) -> Self {
-        let error: String = reason
+        let mut error: String = reason
             .chars()
             .filter(|ch| !ch.is_control())
-            .take(64)
+            .take(256)
             .collect();
+        error.truncate(error.floor_char_boundary(256));
+        if error.trim().is_empty() {
+            error = outcome.into();
+        }
         Self {
             outcome: outcome.into(),
             error: Some(error),
-            stop_repeat: outcome == "refused" || outcome == "uncertain",
+            stop_repeat: matches!(outcome, "refused" | "uncertain" | "provider_auth"),
             ..Self::complete()
         }
     }
