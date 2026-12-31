@@ -510,13 +510,40 @@ fn rejects_redirects_outside_github_cdn() {
 /// Build one release archive (per-component or bundle) whose
 /// payloads are this test binary — a valid native executable on
 /// every platform — with the exact member schema package.py writes.
+fn test_payload() -> Vec<u8> {
+    // Header-valid native executable stub; macOS parses Mach-O, keep real exe there.
+    #[cfg(target_os = "macos")]
+    {
+        fs::read(std::env::current_exe().unwrap()).unwrap()
+    }
+    #[cfg(windows)]
+    {
+        let mut v = vec![0u8; 4096];
+        v[..2].copy_from_slice(b"MZ");
+        v[60..64].copy_from_slice(&128u32.to_le_bytes());
+        v[128..134].copy_from_slice(b"PE\0\0\x64\x86");
+        v[150..152].copy_from_slice(&2u16.to_le_bytes());
+        v[152..154].copy_from_slice(&[0x0b, 0x02]);
+        v
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let mut v = vec![0u8; 4096];
+        v[..4].copy_from_slice(b"\x7fELF");
+        v[4..7].copy_from_slice(&[2, 1, 1]);
+        v[16..18].copy_from_slice(&[2, 0]);
+        v[18] = if cfg!(target_arch = "aarch64") { 183 } else { 62 };
+        v
+    }
+}
+
 fn component_archive(
     target: Target,
     kind: &str,
     version: &str,
     channel: Channel,
 ) -> (String, Vec<u8>) {
-    let exe = fs::read(std::env::current_exe().unwrap()).unwrap();
+    let exe = test_payload();
     let channel = if channel == Channel::Stable {
         "stable"
     } else {
@@ -720,7 +747,7 @@ fn register_managed_editor(home: &Home, target: Target, version: &str) {
 #[test]
 fn component_update_downloads_and_applies_only_the_installed_set() {
     let target = Target::native().unwrap();
-    let exe_bytes = fs::read(std::env::current_exe().unwrap()).unwrap();
+    let exe_bytes = test_payload();
     for (companion, editor) in [(false, false), (true, false), (false, true), (true, true)] {
         let home = Home::new();
         let exe = home.install(target, Channel::Stable, "0.1.0");
