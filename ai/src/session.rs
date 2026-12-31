@@ -842,6 +842,7 @@ pub struct Session {
     /// Registered provider credentials shared with the logger when
     /// one is attached, so resolved keys are scrubbed from records.
     secrets: SecretSet,
+    protect_shell_credentials: bool,
     last_request: Option<RequestSnapshot>,
     #[cfg(feature = "test-support")]
     worker_gate: Option<Receiver<()>>,
@@ -978,6 +979,7 @@ impl Session {
             exec_sink: Arc::new(NullSink),
             spool: exec::spool::SpoolManager::new(),
             secrets: SecretSet::new(),
+            protect_shell_credentials: false,
             last_request: None,
             #[cfg(feature = "test-support")]
             worker_gate: None,
@@ -1264,6 +1266,17 @@ impl Session {
     /// (see `resolve_request_key`).
     pub fn attach_store(&mut self, store: Arc<dyn CredentialStore>) {
         self.store = Some(store);
+    }
+
+    /// Keep live provider credentials out of a headless turn's process
+    /// inputs and disable raw shell output spill for the turn.
+    pub fn protect_shell_credentials(&mut self) {
+        self.protect_shell_credentials = true;
+    }
+
+    /// Remove registered provider keys from text that a host will persist.
+    pub fn redact_provider_credentials(&self, text: &str) -> String {
+        crate::ailog::redact_with(&self.secrets.snapshot(), text).0
     }
 
     pub fn attach_schedule_submitter(

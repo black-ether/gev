@@ -401,6 +401,14 @@ static REGISTRY: &[SettingDef] = &[
     },
     // Global
     SettingDef {
+        key: "daemon_provider_keys",
+        label: "Daemon provider keys",
+        group: Group::Global,
+        kind: Kind::Bool,
+        scope: Scope::Global,
+        description: "Allow agent jobs with max_runs to use stored provider keys",
+    },
+    SettingDef {
         key: "segment_retention",
         label: "Segment retention",
         group: Group::Global,
@@ -740,6 +748,7 @@ impl SettingDef {
             }
             "system_prompt_extra" => SettingValue::Text(String::new()),
             "schedule_tool" => SettingValue::Bool(crate::schedule::DEFAULT_SCHEDULE_TOOL),
+            "daemon_provider_keys" => SettingValue::Bool(crate::client::DEFAULT_DAEMON_PROVIDER_KEYS),
             "textual_tool_calls" => SettingValue::Pick("off".to_string()),
             "max_parallel_shell_calls" => {
                 SettingValue::Int(DEFAULT_MAX_PARALLEL_SHELL_CALLS as u64)
@@ -1635,6 +1644,10 @@ impl SettingsStore {
             .and_then(|value| value.as_table())
             .is_some_and(|table| table.contains_key(def.key));
         let (value, source) = match def.key {
+            "daemon_provider_keys" => (
+                SettingValue::Bool(snapshot.providers.daemon_provider_keys),
+                if present { Source::Global } else { Source::Default },
+            ),
             "sfx" => {
                 let choice = if snapshot.providers.sfx { "on" } else { "off" };
                 (
@@ -1737,6 +1750,7 @@ impl SettingsStore {
         value: &SettingValue,
     ) -> Result<(), ProfileError> {
         let rendered = match (def.key, value) {
+            ("daemon_provider_keys", SettingValue::Bool(enabled)) => enabled.to_string(),
             ("sfx", SettingValue::Pick(choice)) => {
                 crate::statefile::basic_string(choice.trim())
             }

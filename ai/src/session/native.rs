@@ -1602,6 +1602,18 @@ impl Session {
         let scope = self.exec_scope.as_ref().expect("scope resolved above");
         let raw_cwd = Path::new(args.cwd.as_deref().unwrap_or_default());
         let cwd = exec::resolve_lexical_path(&scope.base_cwd, raw_cwd);
+        let secrets = if self.protect_shell_credentials {
+            self.secrets.snapshot()
+        } else {
+            Vec::new()
+        };
+        let contains_key = |text: &str| secrets.iter().any(|secret| text.contains(secret));
+        if contains_key(&args.command)
+            || contains_key(&cwd.to_string_lossy())
+            || contains_key(&scope.shell.executable.to_string_lossy())
+        {
+            return Err("shell execution inputs contain a provider credential".into());
+        }
         validate_cwd(args.cwd.as_deref(), &scope.base_cwd, &cwd)?;
         let timeout = args.timeout_s.unwrap_or(
             self.turn_config
@@ -1609,11 +1621,16 @@ impl Session {
                 .map(|cfg| cfg.shell_timeout_seconds)
                 .unwrap_or(crate::client::DEFAULT_SHELL_TIMEOUT_SECONDS),
         );
-        let env = scope.child_environment(
+        let mut env = scope.child_environment(
             self.turn_config
                 .as_ref()
                 .map(|cfg| cfg.api_key_env.as_str()),
         );
+        if !secrets.is_empty() {
+            env.retain(|(name, value)| {
+                !contains_key(&name.to_string_lossy()) && !contains_key(&value.to_string_lossy())
+            });
+        }
         let limits = OutputLimits::configured(
             self.turn_config
                 .as_ref()
@@ -1624,7 +1641,11 @@ impl Session {
                 .map(|cfg| cfg.max_inline_output_lines)
                 .unwrap_or(crate::client::DEFAULT_MAX_INLINE_OUTPUT_LINES),
         );
-        let spill = self.spool.handle_for(execution_id);
+        let spill = if self.protect_shell_credentials {
+            None
+        } else {
+            self.spool.handle_for(execution_id)
+        };
         Ok((
             PreparedExecRequest {
                 execution_id,

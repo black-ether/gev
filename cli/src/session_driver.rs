@@ -613,6 +613,14 @@ impl Driver {
         self.session.attach_schedule_submitter(submit)
     }
 
+    pub(crate) fn protect_shell_credentials(&mut self) {
+        self.session.protect_shell_credentials();
+    }
+
+    pub(crate) fn redact_provider_credentials(&self, text: &str) -> String {
+        self.session.redact_provider_credentials(text)
+    }
+
     pub(crate) fn set_execution_environment(
         &mut self,
         env: Vec<(std::ffi::OsString, std::ffi::OsString)>,

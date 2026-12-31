@@ -444,6 +444,7 @@ pub const DEFAULT_REASONING_KEEP: bool = false;
 pub const DEFAULT_TURN_SUMMARY: bool = true;
 /// Default and accepted range for the profile shell-execution timeout.
 pub const DEFAULT_SHELL_TIMEOUT_SECONDS: u64 = 300;
+pub const DEFAULT_DAEMON_PROVIDER_KEYS: bool = true;
 pub const MIN_SHELL_TIMEOUT_SECONDS: u64 = 1;
 pub const MAX_SHELL_TIMEOUT_SECONDS: u64 = 86_400;
 /// Profile display and recording defaults.
@@ -765,6 +766,7 @@ struct AiFile {
     /// CLI sound effects; raw TOML so the strict loader reports
     /// malformed values clearly. `"on"` or `"off"`, default off.
     sfx: Option<toml::Value>,
+    daemon_provider_keys: Option<bool>,
 }
 
 /// One `[[providers]]` entry as written in `ai.toml`.
@@ -988,6 +990,8 @@ pub struct AiProviders {
     pub segment_retention: SegmentRetention,
     /// The global `sfx` setting from `ai.toml` (default off).
     pub sfx: bool,
+    /// Whether scheduled daemon agent turns may use a stored provider key.
+    pub daemon_provider_keys: bool,
     /// The initial-context policy from `ai.toml`'s
     /// `context_policy` key (see `ContextPolicy`);
     /// `Folded` when the key is absent or invalid.
@@ -1048,6 +1052,7 @@ impl Default for AiProviders {
             log_dir: None,
             segment_retention: SegmentRetention::Keep,
             sfx: false,
+            daemon_provider_keys: DEFAULT_DAEMON_PROVIDER_KEYS,
             context_policy: ContextPolicy::default(),
             models: Vec::new(),
             model_errors: Vec::new(),
@@ -1235,6 +1240,9 @@ impl AiProviders {
             log_dir: file.log_dir.as_deref().map(|s| s.trim().to_string()),
             segment_retention,
             sfx,
+            daemon_provider_keys: file
+                .daemon_provider_keys
+                .unwrap_or(DEFAULT_DAEMON_PROVIDER_KEYS),
             context_policy: file
                 .context_policy
                 .as_deref()

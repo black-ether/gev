@@ -112,6 +112,7 @@ fn schedule_tool_declaration_for(dialect: Option<&str>) -> serde_json::Value {
             "Schedule a tada sound, a {} command, or an agent turn with a delay or repeating interval in seconds. ",
             "Use command for deterministic work and prompt when a later turn needs judgment. ",
             "Jobs run detached in the submitting directory with no terminal. Agent prompts must be self-contained. ",
+            "Agent turns using stored provider keys require an interval with max_runs. Set max_runs to 1 to run once. ",
             "Use gev notify to request a desktop notification."
         ), dialect).into();
         let parameters = &mut function["parameters"];

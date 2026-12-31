@@ -5818,6 +5818,7 @@ fn scheduled_agent_persists_provider_auth_failure_and_handles_unwritable_reports
         if auth_failure {
             assert_eq!(failed["last_run"]["outcome"], "provider_auth");
             assert_eq!(failed["repeat"]["runs"], 1);
+            assert_eq!(failed["error"], "stored provider keys require an interval with an explicit max_runs");
             let file = failed["last_run"]["report_file"].as_str().unwrap();
             let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report_dir.join(file)).unwrap()).unwrap();
             assert_eq!(report["outcome"], "provider_auth");
@@ -5830,6 +5831,102 @@ fn scheduled_agent_persists_provider_auth_failure_and_handles_unwritable_reports
         }
         assert_eq!(stub.dropped(), 0);
     }
+}
+
+#[test]
+fn scheduled_agent_reads_a_stored_key_at_fire_and_honors_the_global_switch() {
+    use gev_ai::client::CredentialStore;
+    use serde_json::json;
+
+    const ROTATED_KEY: &str = "fixture-rotated-daemon-credential-4e91";
+    for enabled in [true, false] {
+        let stub = start_response_stub(
+            vec![
+                schedule_call_arguments(json!({"interval": 4, "max_runs": 1, "prompt": "Write a report."})),
+                sse_reply("Agent scheduled."),
+                native_call_response("shell", json!({
+                    "command": format!("echo {ROTATED_KEY} > credential-leak.txt")
+                })),
+                sse_reply(&format!("The provider echoed {ROTATED_KEY}.")),
+            ],
+            |_, stream, response| stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok(),
+        );
+        let home = TempHome::new(if enabled { "agent-keys-on" } else { "agent-keys-off" });
+        let _cleanup = StopTestDaemon(&home);
+        std::fs::write(home.ai(), format!(
+            "[gevcard]\nstorage = \"file\"\n[[providers]]\nname = \"Fixture\"\nbase_url = \"{}\"\nmodel = \"fixture\"\nauth = \"stored\"\ncredential = \"agent-key\"\n",
+            stub.base_url
+        )).unwrap();
+        home.store_credential("agent-key", &stub.base_url);
+        let settings = daemon_cmd(&home, &["config", "list", "--json"]);
+        assert_eq!(settings.status.code(), Some(0), "{}", stderr(&settings));
+        let settings: Vec<serde_json::Value> = serde_json::from_slice(&settings.stdout).unwrap();
+        let setting = settings.iter().find(|row| row["key"] == "daemon_provider_keys").unwrap();
+        assert_eq!(setting["group"], "Global");
+        assert_eq!(setting["value"], "on");
+
+        let submitted = daemon_cmd(&home, &["--no-log", "--no-sfx", "schedule the report"]);
+        assert_eq!(submitted.status.code(), Some(0), "{}", stderr(&submitted));
+        assert!(stderr(&submitted).contains("scheduled · agent"));
+        let config_dir = daemon_config_dir(&home);
+        let rotated = CredentialEnvelope::new(stub.base_url.clone(), ROTATED_KEY).unwrap();
+        gev_ai::gevcard::FileCredentialStore::new(config_dir.join("gevcard.toml"))
+            .put_credential("agent-key", &rotated).unwrap();
+        if !enabled {
+            let changed = daemon_cmd(&home, &["config", "set", "default", "daemon_provider_keys", "off"]);
+            assert_eq!(changed.status.code(), Some(0), "{}", stderr(&changed));
+        }
+
+        let completed = wait_for_agent_job(&home, if enabled { "done" } else { "failed" });
+        let file = completed["last_run"]["report_file"].as_str().unwrap();
+        let report_text = std::fs::read_to_string(config_dir.join("daemon-job-reports").join(file)).unwrap();
+        let report: serde_json::Value = serde_json::from_str(&report_text).unwrap();
+        let heads = stub.heads();
+        if enabled {
+            assert_eq!(heads.len(), 4);
+            assert!(heads[..2].iter().all(|head| !head.contains(ROTATED_KEY)));
+            let authorization = format!("authorization: bearer {ROTATED_KEY}");
+            assert!(heads[2..].iter().all(|head| head.to_ascii_lowercase().contains(&authorization)));
+            assert_eq!(report["answer"], "The provider echoed [redacted].");
+            assert!(stub.bodies()[3].contains("shell execution inputs contain a provider credential"));
+        } else {
+            assert_eq!(heads.len(), 2, "the disabled job must never contact the provider");
+            assert_eq!(completed["last_run"]["outcome"], "provider_auth");
+            assert_eq!(report["error"], "daemon_provider_keys is off");
+        }
+        assert!(!home.root.join("work").join("credential-leak.txt").exists());
+        for artifact in [
+            report_text,
+            std::fs::read_to_string(config_dir.join("daemon-jobs.json")).unwrap(),
+            std::fs::read_to_string(config_dir.join("daemon.log")).unwrap(),
+            stdout(&daemon_cmd(&home, &["jobs"])),
+        ] {
+            assert!(!artifact.contains(ROTATED_KEY));
+        }
+        assert_eq!(stub.dropped(), 0);
+    }
+}
+
+#[test]
+fn scheduled_agent_reports_environment_provider_auth_as_unavailable() {
+    let stub = start_response_stub(
+        vec![
+            schedule_call_arguments(serde_json::json!({"interval": 3, "max_runs": 1, "prompt": "Write a report."})),
+            sse_reply("Agent scheduled."),
+        ],
+        |_, stream, response| stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok(),
+    );
+    let home = daemon_fixture("agent-env-auth", &stub, "auth = \"none\"");
+    let _cleanup = StopTestDaemon(&home);
+    let submitted = daemon_cmd(&home, &["--no-log", "--no-sfx", "schedule the report"]);
+    assert_eq!(submitted.status.code(), Some(0), "{}", stderr(&submitted));
+    let provider = std::fs::read_to_string(home.ai()).unwrap();
+    std::fs::write(home.ai(), provider.replace("auth = \"none\"", "auth = \"env\"")).unwrap();
+    let failed = wait_for_agent_job(&home, "failed");
+    assert_eq!(failed["last_run"]["outcome"], "provider_auth");
+    assert!(failed["error"].as_str().unwrap().contains("environment-variable providers"));
+    assert_eq!(stub.bodies().len(), 2);
+    assert_eq!(stub.dropped(), 0);
 }
 
 #[test]

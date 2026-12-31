@@ -3,6 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gev_ai::ailog::{new_session_id, TargetInfo};
+use gev_ai::client::{
+    resolve_key_live, AiConfig, AuthMethod, ContextManagement, IntelligentToolResultTrim,
+    KeyResolution,
+};
 use gev_ai::context::HostPromptKind;
 use gev_ai::exec::{env_names_equal, ExecDialect, ExecScope};
 use gev_ai::persist::{transact_bytes, TransactOpts};
@@ -12,13 +16,14 @@ use gev_ai::session::{AnswerSink, Outcome};
 use serde::{Deserialize, Serialize};
 
 use super::super::{
-    decode_environment_os, encode_environment_os, resolve_configuration, ConfigurationRefusal,
-    EncodedEnvironment, ProcessExecutor,
+    decode_environment_os, encode_environment_os, resolve_configuration, EncodedEnvironment,
+    ProcessExecutor,
 };
 use super::shell::{authorized_job_profile, filter_job_environment, RunResult};
 use crate::prepare::shell_scope;
 use crate::session_driver::{Driver, Event, LogSetting};
-use crate::Selection;
+use crate::setup::{install_store, key_resolution_text};
+use crate::{Selection, Store};
 
 pub(super) const REPORT_DIR: &str = "daemon-job-reports";
 
@@ -78,8 +83,14 @@ impl AgentJob {
         filter_job_environment(root, &[], &mut self.environment)
     }
 
-    pub(super) fn execute(self, root: &Path, executor: &ProcessExecutor, id: &str) -> RunResult {
-        let (mut result, answer) = match self.run_turn(root, executor, id) {
+    pub(super) fn execute(
+        self,
+        root: &Path,
+        executor: &ProcessExecutor,
+        id: &str,
+        bounded_runs: bool,
+    ) -> RunResult {
+        let (mut result, answer) = match self.run_turn(root, executor, id, bounded_runs) {
             Ok(answer) => (RunResult::complete(), Some(answer)),
             Err(failure) => (failure, None),
         };
@@ -110,6 +121,7 @@ impl AgentJob {
         root: &Path,
         executor: &ProcessExecutor,
         id: &str,
+        bounded_runs: bool,
     ) -> Result<String, RunResult> {
         let refusal = |reason: &str| RunResult::failure("refused", reason);
         let cwd = self.cwd().map_err(refusal)?;
@@ -117,15 +129,18 @@ impl AgentJob {
             profile: Some(self.profile),
             ..Selection::default()
         };
-        let config = resolve_configuration(root, &selection).map_err(|error| match error {
-            ConfigurationRefusal::ProviderAuth => RunResult::failure(
-                "provider_auth",
-                "provider authentication requires a keyless daemon provider",
-            ),
-            ConfigurationRefusal::Configuration(reason) => refusal(&reason),
-        })?;
+        let (mut config, keys_enabled) =
+            resolve_configuration(root, &selection).map_err(|reason| refusal(&reason))?;
         if !config.capabilities.shell {
             return Err(refusal("the submitting profile disables SHELL"));
+        }
+        let store = provider_store(root, &config, keys_enabled, bounded_runs)?;
+        let keyed = store.is_some();
+        if keyed {
+            // Provider output can echo credentials. Keep unredacted
+            // intermediate turn content out of local artifacts.
+            config.context_management = ContextManagement::Off;
+            config.intelligent_tool_result_trim = IntelligentToolResultTrim::Off;
         }
 
         if !cwd.is_dir() {
@@ -157,7 +172,10 @@ impl AgentJob {
         let host_prompt = format!(
             "You are running scheduled gev job {id}. If this is a repeating job and its task is complete, use the shell to run `{gev} jobs cancel {id}` to stop future runs. If the prompt requests a desktop notification, use `{gev} notify <title> <body>`."
         );
-        let mut driver = Driver::new(config, None, &host_prompt, HostPromptKind::Cli);
+        let mut driver = Driver::new(config, store, &host_prompt, HostPromptKind::Cli);
+        if keyed {
+            driver.protect_shell_credentials();
+        }
         driver
             .attach_exec_scope(scope)
             .map_err(|_| refusal("could not attach the agent shell scope"))?;
@@ -203,14 +221,47 @@ impl AgentJob {
         if let Some(error) = error {
             return Err(error);
         }
-        answer.committed().map(str::to_owned).ok_or_else(|| {
-            let reason = answer
-                .notices()
-                .last()
-                .map(String::as_str)
-                .unwrap_or("the agent turn ended without an answer");
-            RunResult::failure("failed", reason)
-        })
+        answer
+            .committed()
+            .map(|text| driver.redact_provider_credentials(text))
+            .ok_or_else(|| {
+                let reason = answer
+                    .notices()
+                    .last()
+                    .map(String::as_str)
+                    .unwrap_or("the agent turn ended without an answer");
+                RunResult::failure("failed", reason)
+            })
+    }
+}
+
+fn provider_store(
+    root: &Path,
+    config: &AiConfig,
+    keys_enabled: bool,
+    bounded_runs: bool,
+) -> Result<Option<Store>, RunResult> {
+    let refused = |reason: &str| RunResult::failure("provider_auth", reason);
+    match config.auth {
+        AuthMethod::None => return Ok(None),
+        AuthMethod::Env => {
+            return Err(refused("environment-variable providers are unavailable to daemon agent jobs; use a stored credential"));
+        }
+        AuthMethod::Stored if !keys_enabled => return Err(refused("daemon_provider_keys is off")),
+        AuthMethod::Stored if !bounded_runs => {
+            return Err(refused(
+                "stored provider keys require an interval with an explicit max_runs",
+            ));
+        }
+        AuthMethod::Stored => {}
+    }
+
+    let store = install_store(&root.join("ai.toml"))
+        .map_err(|_| refused("the credential store policy could not be loaded"))?
+        .ok_or_else(|| refused("no credential store is configured"))?;
+    match resolve_key_live(config, Some(store.as_ref())) {
+        KeyResolution::Key(_) => Ok(Some(store)),
+        outcome => Err(refused(&key_resolution_text(outcome))),
     }
 }
 

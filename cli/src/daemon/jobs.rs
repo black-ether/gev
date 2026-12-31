@@ -42,7 +42,7 @@ impl Payload {
 
 enum Work {
     Shell(ShellJob, ExecControl),
-    Agent(AgentJob),
+    Agent { job: AgentJob, bounded_runs: bool },
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -544,7 +544,7 @@ impl Queue {
         self.start(lifecycle, crate::sfx::play_scheduled_tada, move |work, id| {
             match work {
                 Work::Shell(shell, control) => shell.execute(&root, &executor, control),
-                Work::Agent(agent) => agent.execute(&root, &executor, id),
+                Work::Agent { job, bounded_runs } => job.execute(&root, &executor, id, bounded_runs),
             }
         })
     }
@@ -624,7 +624,10 @@ impl Queue {
                 registry.shell_controls.insert(id.clone(), control.clone());
                 Work::Shell(shell, control)
             } else {
-                Work::Agent(job.agent.expect("validated agent job"))
+                Work::Agent {
+                    job: job.agent.expect("validated agent job"),
+                    bounded_runs: job.repeat.is_some_and(|repeat| repeat.max_runs.is_some()),
+                }
             };
             // A failed spawn drops the permit in this thread. Release the
             // registry lock first so the permit can wake the scheduler.

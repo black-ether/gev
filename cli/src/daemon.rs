@@ -418,10 +418,8 @@ const BUSY: &str = "the AI daemon is busy with another session";
 /// surfaced the generic file-lock text).
 pub(crate) const ALREADY_RUNNING: &str =
     "another gev AI daemon is already running for this config root";
-/// The daemon boundary carries no credential material: clients send
-/// selection names, never keys, so the daemon can only execute
-/// providers that need no key (`auth = "none"`). A keyed selection is
-/// refused at resolution, before anything is dispatched.
+/// Interactive daemon requests accept keyless providers only.
+/// Scheduled agent jobs can separately use the daemon's local store.
 pub(crate) const KEYLESS_ONLY: &str = "the AI daemon supports only providers with auth = \"none\"";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2575,35 +2573,17 @@ fn resolve(root: &Path, request: &Request) -> Result<AiConfig, String> {
     if request.version != VERSION {
         return Err("incompatible AI daemon protocol version".into());
     }
-    resolve_configuration(root, &request.selection).map_err(|error| error.to_string())
-}
-
-enum ConfigurationRefusal {
-    Configuration(String),
-    ProviderAuth,
-}
-
-impl From<String> for ConfigurationRefusal {
-    fn from(reason: String) -> Self {
-        Self::Configuration(reason)
+    let (config, _) = resolve_configuration(root, &request.selection)?;
+    if config.auth != AuthMethod::None {
+        return Err(KEYLESS_ONLY.into());
     }
+    Ok(config)
 }
 
-impl std::fmt::Display for ConfigurationRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Configuration(reason) => f.write_str(reason),
-            Self::ProviderAuth => f.write_str(KEYLESS_ONLY),
-        }
-    }
-}
-
-fn resolve_configuration(root: &Path, selection: &Selection) -> Result<AiConfig, ConfigurationRefusal> {
+fn resolve_configuration(root: &Path, selection: &Selection) -> Result<(AiConfig, bool), String> {
     let ai = root.join("ai.toml");
     if !ai.is_file() {
-        return Err(ConfigurationRefusal::Configuration(
-            "the daemon needs an existing keyless provider configuration".into(),
-        ));
+        return Err("the daemon needs an existing provider configuration".into());
     }
     let slice =
         gev_ai::aistate::load_from_path_checked(&root.join("state.toml")).map_err(|error| {
@@ -2618,10 +2598,7 @@ fn resolve_configuration(root: &Path, selection: &Selection) -> Result<AiConfig,
         &root.join("profiles"),
     )?;
     cfg.config_path = Some(ai.clone());
-    if cfg.auth != AuthMethod::None {
-        return Err(ConfigurationRefusal::ProviderAuth);
-    }
-    Ok(cfg)
+    Ok((cfg, providers.daemon_provider_keys))
 }
 
 /// Assemble the first user message from the request's acquisition
