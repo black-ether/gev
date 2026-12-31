@@ -587,10 +587,19 @@ impl Queue {
             }
 
             let permit = if entry.job.action == Action::Agent {
-                let Some(permit) = lifecycle.try_admit() else {
-                    continue;
-                };
-                Some(permit)
+                match lifecycle.try_admit() {
+                    Some(permit) => Some(permit),
+                    None => {
+                        // Admission failed after the pending scan saw an idle
+                        // permit. Wait for a state change (permit release,
+                        // cancellation or shutdown) without holding the
+                        // registry lock. Every notifier takes the registry
+                        // lock before notifying, so a release between the
+                        // failed admission and this wait cannot be lost.
+                        registry = self.changed.wait(registry).unwrap();
+                        continue;
+                    }
+                }
             } else {
                 None
             };
@@ -817,6 +826,219 @@ mod tests {
                 "expected {expected}, got {reply}"
             );
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn due_agent_race(
+        queue: &Arc<Queue>,
+        lifecycle: &Arc<Lifecycle>,
+    ) -> (String, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        lifecycle.set_admission_hook(move || {
+            let _ = entered_tx.send(());
+            let _ = resume_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let cwd_path = std::env::current_dir().unwrap();
+        let cwd = super::super::encode_environment_os(cwd_path.as_os_str());
+        let agent = serde_json::from_value::<AgentJob>(json!({
+            "prompt": "test agent prompt",
+            "profile": "default",
+            "cwd": cwd,
+            "environment": {"entries": []},
+        }))
+        .unwrap();
+        let id = {
+            let mut registry = queue.registry.lock().unwrap();
+            let job = registry
+                .submit_job(
+                    ScheduleTrigger::Once { delay: 1 },
+                    Payload::Agent(agent),
+                    epoch_ms().unwrap(),
+                )
+                .unwrap();
+            let id = job.id.clone();
+            registry.records.get_mut(&id).unwrap().deadline = Instant::now();
+            id
+        };
+        let ready = queue
+            .start(Arc::clone(lifecycle), || Ok(()), |_, _| RunResult::complete())
+            .unwrap();
+        ready.send(()).unwrap();
+        (id, entered_rx, resume_tx)
+    }
+
+    fn wait_for_admission_settle(
+        queue: &Arc<Queue>,
+        lifecycle: &Arc<Lifecycle>,
+    ) -> (bool, usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let attempts = lifecycle.admission_attempts();
+            if attempts > 2 {
+                return (false, attempts);
+            }
+            if attempts == 2 && queue.registry.try_lock().is_ok() {
+                return (true, attempts);
+            }
+            if Instant::now() >= deadline {
+                return (false, lifecycle.admission_attempts());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn spawn_control(
+        queue: &Arc<Queue>,
+        job: Value,
+    ) -> (mpsc::Receiver<Value>, std::thread::JoinHandle<()>) {
+        let queue = Arc::clone(queue);
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(control(&queue, job));
+        });
+        (rx, handle)
+    }
+
+    fn stop_test_queue(queue: &Arc<Queue>, lifecycle: &Arc<Lifecycle>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match queue.claim_shutdown(lifecycle) {
+                (ShutdownClaim::Claimed, _) | (ShutdownClaim::Already, _) => return,
+                (ShutdownClaim::Busy, _) | (ShutdownClaim::PlayingSound, _) => {
+                    assert!(Instant::now() < deadline, "test scheduler did not settle");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn agent_scheduler_waits_for_permit_release_without_busy_retry() {
+        let queue = Arc::new(Queue::default());
+        let lifecycle = Arc::new(Lifecycle::with_jobs(&queue));
+        let (id, entered, resume) = due_agent_race(&queue, &lifecycle);
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("scheduler reached admission");
+        let permit = lifecycle.try_admit().expect("client takes the permit");
+        resume.send(()).unwrap();
+
+        let (waited, attempts) = wait_for_admission_settle(&queue, &lifecycle);
+        let checks_before = lifecycle.execution_checks();
+        let stable_before = lifecycle.admission_attempts();
+        if waited {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let checks_after = lifecycle.execution_checks();
+        let stable_after = lifecycle.admission_attempts();
+        drop(permit);
+        let _ = control(&queue, json!({"op": "cancel", "id": id}));
+        stop_test_queue(&queue, &lifecycle);
+        assert!(
+            waited
+                && attempts == 2
+                && stable_before == 2
+                && stable_after == 2
+                && checks_before == 1
+                && checks_after == 1,
+            "scheduler did not wait for permit release: waited={waited}, attempts={attempts}, later={stable_before}->{stable_after}, checks={checks_before}->{checks_after}"
+        );
+    }
+
+    #[test]
+    fn agent_scheduler_wait_does_not_block_list_cancel_or_stop() {
+        let queue = Arc::new(Queue::default());
+        let lifecycle = Arc::new(Lifecycle::with_jobs(&queue));
+        let (id, entered, resume) = due_agent_race(&queue, &lifecycle);
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("scheduler reached admission");
+        let (retry_tx, retry_rx) = mpsc::channel();
+        let (retry_resume_tx, retry_resume_rx) = mpsc::channel::<()>();
+        lifecycle.set_execution_check_hook(move || {
+            let _ = retry_tx.send(());
+            let _ = retry_resume_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let permit = lifecycle.try_admit().expect("client takes the permit");
+        resume.send(()).unwrap();
+
+        let mut failure = None;
+        let (list_rx, list_thread) = spawn_control(&queue, json!({"op": "list"}));
+        let list_reply = list_rx.recv_timeout(Duration::from_secs(1));
+        let mut cancel_thread = None;
+        let mut cancel_rx = None;
+        let mut stop_thread = None;
+        let mut stop_rx = None;
+        match list_reply {
+            Err(_) => {
+                failure = Some("list did not respond while the client held the permit".into());
+            }
+            Ok(reply) => {
+                if retry_rx.try_recv().is_ok() {
+                    failure =
+                        Some("scheduler rechecked admission while the permit was held".into());
+                }
+                lifecycle.clear_execution_check_hook();
+                let jobs = reply["jobs"].as_array().cloned().unwrap_or_default();
+                if failure.is_none() {
+                    if jobs.iter().any(|job| job["id"] == id.as_str()) {
+                        let (rx, handle) =
+                            spawn_control(&queue, json!({"op": "cancel", "id": id}));
+                        cancel_rx = Some(rx);
+                        cancel_thread = Some(handle);
+                    } else {
+                        failure = Some(format!("list omitted the pending job: {reply}"));
+                    }
+                }
+            }
+        }
+        if let Some(rx) = cancel_rx {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(reply) if reply["job"]["state"] == "cancelled" => {}
+                Ok(reply) => {
+                    failure = Some(format!("cancel returned unexpected reply: {reply}"));
+                }
+                Err(_) => {
+                    failure = Some("cancel did not respond while the client held the permit".into());
+                }
+            }
+        }
+        if failure.is_none() {
+            let (tx, rx) = mpsc::channel();
+            let stop_queue = Arc::clone(&queue);
+            let stop_lifecycle = Arc::clone(&lifecycle);
+            let handle = std::thread::spawn(move || {
+                let _ = tx.send(stop_queue.claim_shutdown(&stop_lifecycle));
+            });
+            stop_rx = Some(rx);
+            stop_thread = Some(handle);
+        }
+        if let Some(rx) = stop_rx {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok((ShutdownClaim::Busy, 0)) => {}
+                Ok(_) => failure = Some("stop claim did not refuse the active permit".into()),
+                Err(_) => {
+                    failure = Some("stop did not respond while the client held the permit".into());
+                }
+            }
+        }
+
+        if retry_rx.try_recv().is_ok() && failure.is_none() {
+            failure = Some("scheduler rechecked admission while the permit was held".into());
+        }
+        let _ = retry_resume_tx.send(());
+        drop(permit);
+        let _ = list_thread.join();
+        if let Some(handle) = cancel_thread {
+            let _ = handle.join();
+        }
+        if let Some(handle) = stop_thread {
+            let _ = handle.join();
+        }
+        stop_test_queue(&queue, &lifecycle);
+        if let Some(failure) = failure {
+            panic!("{failure}");
         }
     }
 

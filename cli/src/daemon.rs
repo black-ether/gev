@@ -1068,6 +1068,14 @@ fn control_endpoint_key(root: &Path) -> String {
 struct Lifecycle {
     phase: Mutex<Phase>,
     jobs: std::sync::Weak<jobs::Queue>,
+    #[cfg(test)]
+    admission_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    admission_attempts: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    execution_check_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    execution_checks: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1088,6 +1096,14 @@ impl Lifecycle {
         Lifecycle {
             phase: Mutex::new(Phase::Accepting { busy: false }),
             jobs: std::sync::Weak::new(),
+            #[cfg(test)]
+            admission_hook: Mutex::new(None),
+            #[cfg(test)]
+            admission_attempts: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            execution_check_hook: Mutex::new(None),
+            #[cfg(test)]
+            execution_checks: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -1100,6 +1116,14 @@ impl Lifecycle {
     /// holds it or shutdown has been claimed (both
     /// are answered Busy at admission).
     fn try_admit(self: &Arc<Self>) -> Option<Permit> {
+        #[cfg(test)]
+        {
+            self.admission_attempts.fetch_add(1, Ordering::SeqCst);
+            let hook = self.admission_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let mut phase = self.phase.lock().unwrap();
         match *phase {
             Phase::Accepting { busy: false } => {
@@ -1128,6 +1152,14 @@ impl Lifecycle {
     }
 
     fn execution_active(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.execution_checks.fetch_add(1, Ordering::SeqCst);
+            let hook = self.execution_check_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         matches!(
             *self.phase.lock().unwrap(),
             Phase::Accepting { busy: true }
@@ -1148,6 +1180,29 @@ impl Lifecycle {
         if let Some(queue) = self.jobs.upgrade() {
             queue.wake_scheduler();
         }
+    }
+}
+
+#[cfg(test)]
+impl Lifecycle {
+    fn set_admission_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.admission_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn admission_attempts(&self) -> usize {
+        self.admission_attempts.load(Ordering::SeqCst)
+    }
+
+    fn set_execution_check_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.execution_check_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn clear_execution_check_hook(&self) {
+        self.execution_check_hook.lock().unwrap().take();
+    }
+
+    fn execution_checks(&self) -> usize {
+        self.execution_checks.load(Ordering::SeqCst)
     }
 }
 
