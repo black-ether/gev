@@ -2106,14 +2106,18 @@ fn a8g_clean_home_end_to_end_sequence() {
         "Beta's credential was sent after the switch"
     );
 
-    // Step 5 — the editor's resolution machinery
-    // (the panel's own assembly: load, merge with
-    // state, resolve for use) reads the CLI's
-    // switch back: interoperability, CLI → editor.
+    // Step 5 — the editor's unified profile resolution reads the CLI's
+    // profile selection back: interoperability, CLI → editor.
     let slice = gev_ai::aistate::load_from_path(&state);
-    let resolved = gev_ai::client::AiProviders::load_from(&ai)
-        .merged_with_state(&slice)
-        .resolve_for_use(&slice).unwrap();
+    let profiles = cfg_dir.join("profiles");
+    let profile = gev_ai::profile::load_profile_effective(&profiles, "default")
+        .expect("the default profile loads");
+    let resolved = gev_ai::profile::resolve_profile_config(
+        &gev_ai::client::AiProviders::load_from(&ai),
+        &slice,
+        &profile,
+    )
+    .unwrap();
     assert_eq!(resolved.provider_name, "Cli Beta", "the editor resolves the CLI's selection");
     assert_eq!(resolved.model, "stub/beta-1");
 

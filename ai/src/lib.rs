@@ -128,9 +128,9 @@
 //! complete `aistate::AiSlice` snapshot (fallback
 //! definitions and removal blocks alike, so the
 //! security-sensitive block threading cannot be
-//! omitted), with `AiProviders::resolve_for_use`
-//! as the thin form for hosts that need only the
-//! resolved config. The merge primitive it is
+//! omitted); profile resolution lives in
+//! `profile::resolve_profile_config` over that
+//! same assembly. The merge primitive it is
 //! built over is crate-private, and the two
 //! state→engine mappings are the `From`
 //! conversions in `aistate`.

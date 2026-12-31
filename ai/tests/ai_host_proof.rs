@@ -410,18 +410,20 @@ fn effective_set_with_slice(ai: &std::path::Path, slice: &AiSlice) -> AiProvider
     AiProviders::load_from(ai).merged_with_state(slice)
 }
 
-/// Resolve the effective config from the persisted
-/// selection alone: the state pick and the
-/// per-provider model override the state slice
-/// remembers — the engine's resolve-for-use
-/// (A7e), whose semantics are exactly this host
-/// shape canonised.
+/// Resolve the effective config through the unified profile resolver
+/// (the default profile is the ordinary auto-selected profile).
 fn host_cfg(
     ai: &std::path::Path,
     state_path: &std::path::Path,
 ) -> Result<gev_ai::client::AiConfig, String> {
     let slice = aistate::load_from_path(state_path);
-    AiProviders::load_from(ai).resolve_for_use(&slice)
+    let profiles = ai
+        .parent()
+        .map(|parent| parent.join("profiles"))
+        .unwrap_or_default();
+    let profile = gev_ai::profile::load_profile_effective(&profiles, "default")
+        .map_err(|e| e.to_string())?;
+    gev_ai::profile::resolve_profile_config(&AiProviders::load_from(ai), &slice, &profile)
 }
 
 fn provider_named(set: &AiProviders, name: &str) -> Provider {
@@ -1045,6 +1047,9 @@ fn removed_selected_provider_blocks_instead_of_substituting() {
     }
     let outcome = gev_ai::manage::select_provider(&ai, &state_path, "Gone");
     assert!(matches!(outcome, SelectOutcome::Landed { .. }));
+    // Materialize the default profile from the legacy selection before the
+    // removal, so the profile (the runtime source of truth) names Gone.
+    assert!(host_cfg(&ai, &state_path).is_ok());
     let outcome = gev_ai::manage::remove_provider(&ai, &state_path, "Gone", None);
     assert!(
         matches!(
@@ -1071,11 +1076,9 @@ fn removed_selected_provider_blocks_instead_of_substituting() {
     // lifts only when THAT name is explicitly
     // selected or re-added), but resolution's walk
     // reaches Keeper first and never consults it.
-    let outcome = gev_ai::manage::select_provider(&ai, &state_path, "Keeper");
-    assert!(
-        matches!(outcome, SelectOutcome::Landed { lifted_block: false, .. }),
-        "the selection lands, lifting nothing it does not name: {outcome:?}"
-    );
+    let profiles = ai.parent().unwrap().join("profiles");
+    gev_ai::profile::record_selection(&profiles, "default", "Keeper", None)
+        .expect("the profile selection lands");
     let cfg = host_cfg(&ai, &state_path).unwrap();
     assert_eq!(cfg.provider_name, "Keeper");
     // And the removed name, named as a selection

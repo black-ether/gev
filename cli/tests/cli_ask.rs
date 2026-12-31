@@ -621,7 +621,10 @@ fn production_agent_combines_with_provider_override_and_clean_success_output() {
     assert!(!err.contains("cleanup"), "{err}");
     assert_eq!(std::fs::read(home.ai()).unwrap(), ai_before);
     assert_eq!(std::fs::read(home.state()).unwrap(), state_before);
-    assert!(!home.ai().parent().unwrap().join("profiles").exists());
+    let profiles = home.ai().parent().unwrap().join("profiles");
+    let default = gev_ai::profile::load_profile_effective(&profiles, "default")
+        .expect("the default profile migrated from legacy state");
+    assert_eq!(default.provider.as_deref(), Some("First"));
     let sessions = home.home.join(".gev").join("sessions");
     let files = walk_files(&sessions);
     let events: Vec<_> = files.iter().filter(|p| p.ends_with("events.jsonl")).collect();
@@ -1674,6 +1677,61 @@ fn the_wire_carries_the_cli_system_prompt_not_the_editors() {
         body.contains("{\"content\":\"\",\"role\":\"system\"}"),
         "the system message is the CLI's own, empty: {body}"
     );
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn default_profile_ask_sends_its_configured_system_prompt_extra() {
+    let stub = start_stub(REPLY);
+    let home = stored_home("default-prompt-extra", &stub);
+    home.set_top_level("system_prompt_extra = \"Default extra layer\"");
+    let output = home.run(&["--no-log", "What does alpha do?"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1);
+    let body: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert_eq!(body["messages"][0]["content"], "Default extra layer");
+    // The legacy ai.toml field migrated into the ordinary default profile.
+    let profiles = home.home.join(".config").join("gev").join("profiles");
+    let default_text = std::fs::read_to_string(profiles.join("default.toml")).unwrap();
+    assert!(
+        default_text.contains("system_prompt_extra = \"Default extra layer\""),
+        "migrated default profile: {default_text}"
+    );
+    let ai_text = std::fs::read_to_string(home.ai()).unwrap();
+    assert!(
+        !ai_text.contains("system_prompt_extra"),
+        "migrated legacy key left ai.toml: {ai_text}"
+    );
+
+    // A named profile keeps its own layer 1 on the wire.
+    std::fs::write(
+        profiles.join("research.toml"),
+        "provider = \"Cli Alpha\"\nsystem_prompt_extra = \"Named extra layer\"\n",
+    )
+    .unwrap();
+    let output = home.run(&["--no-log", "--profile", "research", "What does alpha do?"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 2);
+    let body: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert_eq!(body["messages"][0]["content"], "Named extra layer");
+
+    // An empty extra stays an empty system message on the wire.
+    std::fs::write(
+        profiles.join("plain.toml"),
+        "provider = \"Cli Alpha\"\n",
+    )
+    .unwrap();
+    let output = home.run(&["--no-log", "--profile", "plain", "What does alpha do?"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 3);
+    let body: serde_json::Value = serde_json::from_str(&bodies[2]).unwrap();
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert_eq!(body["messages"][0]["content"], "");
     assert_eq!(stub.dropped(), 0);
 }
 

@@ -802,11 +802,9 @@ pub struct Session {
     /// CLI — sets this; `None` — the default, and the
     /// editor's permanent state — composes layer 1
     /// with the engine's protocol core, exactly as
-    /// before C1, byte-identically. Whether layer 1
-    /// (the profile's user instructions) joins a host
-    /// prompt is decided at dispatch by the profile
-    /// regime and the prompt kind — see
-    /// `dispatch_with`.
+    /// before C1, byte-identically. With a host
+    /// prompt, layer 1 joins unless the kind is
+    /// `CliCommand` — see `turn_system`.
     system_prompt: Option<(String, crate::context::HostPromptKind)>,
     /// A committed turn awaiting its recording close.
     log_turn: Option<u64>,
@@ -1224,9 +1222,9 @@ impl Session {
 
     /// Install the host's layer-2 system prompt and
     /// its kind (see the `system_prompt` field). An
-    /// empty string is a legitimate prompt (the CLI
-    /// ask's, for now). Hosts that never call this —
-    /// the editor, permanently — dispatch with
+    /// empty string is a legitimate host prompt (the
+    /// CLI ask's). Hosts that never call this — the
+    /// editor, permanently — dispatch with
     /// `context::system_content` exactly as before.
     pub fn set_host_prompt(&mut self, content: String, kind: crate::context::HostPromptKind) {
         self.system_prompt = Some((content, kind));
@@ -1245,18 +1243,15 @@ impl Session {
     /// Whether layer 1 (the config's user
     /// instructions) actually joins this session's
     /// wire prompt under the composition contract —
-    /// the same rule `dispatch_with` applies, stated
+    /// the same rule `turn_system` applies, stated
     /// once for the per-turn effective record (E1):
-    /// with a host prompt, layer 1 joins only under a
-    /// named profile and never for command generation
-    /// (D6); with no host prompt the composition is
+    /// with a host prompt, layer 1 joins in both
+    /// profile regimes except command generation (D6);
+    /// with no host prompt the composition is
     /// `system_content`, where layer 1 always joins.
-    fn layer1_applied(&self, cfg: &crate::client::AiConfig) -> bool {
+    fn layer1_applied(&self, _cfg: &crate::client::AiConfig) -> bool {
         match &self.system_prompt {
-            Some((_, kind)) => {
-                cfg.profile_name != crate::profile::DEFAULT_PROFILE
-                    && *kind != crate::context::HostPromptKind::CliCommand
-            }
+            Some((_, kind)) => *kind != crate::context::HostPromptKind::CliCommand,
             None => true,
         }
     }
@@ -2148,11 +2143,10 @@ impl Session {
     fn turn_system(&self, cfg: &AiConfig) -> String {
         match &self.system_prompt {
             Some((content, kind)) => {
-                let named = cfg.profile_name != crate::profile::DEFAULT_PROFILE;
-                if named && *kind != crate::context::HostPromptKind::CliCommand {
-                    crate::context::compose_layers(&cfg.system_prompt_extra, content)
-                } else {
+                if *kind == crate::context::HostPromptKind::CliCommand {
                     content.clone()
+                } else {
+                    crate::context::compose_layers(&cfg.system_prompt_extra, content)
                 }
             }
             None => system_content(cfg),

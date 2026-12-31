@@ -1730,10 +1730,9 @@ pub fn standard_request_params() -> serde_json::Value {
 /// turn's wire prompt is a separate fact
 /// (`user_prompt_applied`), computed by the session
 /// from the same composition rule the dispatcher
-/// applies. Under the default profile the CLI's
-/// configured extra is pinned out of the wire prompt,
-/// and `gev -c` never takes layer 1 — recording the
-/// hash alone overclaimed both as effective.
+/// applies. `gev -c` (CliCommand) never takes layer
+/// 1 — recording the hash alone overclaimed it as
+/// effective.
 pub fn turn_effective_record(
     cfg: &crate::client::AiConfig,
     host_prompt_kind: crate::context::HostPromptKind,
@@ -1741,11 +1740,7 @@ pub fn turn_effective_record(
 ) -> serde_json::Value {
     serde_json::json!({
         "profile": cfg.profile_name,
-        "profile_source": if cfg.profile_name == crate::profile::DEFAULT_PROFILE {
-            "builtin"
-        } else {
-            "file"
-        },
+        "profile_source": "file",
         "provider": cfg.provider_name,
         "model": cfg.model,
         "context_policy": cfg.context_policy.as_str(),
@@ -1785,11 +1780,7 @@ pub fn session_start_record(
         // on session_start; the per-turn record below
         // carries the full effective resolution.
         "profile": cfg.profile_name,
-        "profile_source": if cfg.profile_name == crate::profile::DEFAULT_PROFILE {
-            "builtin"
-        } else {
-            "file"
-        },
+        "profile_source": "file",
         "request_params": standard_request_params(),
         "soft_cap_tokens": crate::session::SOFT_CAP_TOKENS,
         "log_dir": log_dir,

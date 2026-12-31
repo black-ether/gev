@@ -297,17 +297,16 @@ pub(super)     fn first_message(&self, policy: gev_ai::client::ContextPolicy) ->
     }
 }
 
-/// The CLI's own system prompt: its content, owned
-/// here, never the editor's document-protocol core
-/// (`gev_ai::context::system_content` — neither
-/// called nor changed by this package). Empty for
-/// now, by Jojo's directive: a document-free
-/// question needs no system instructions, and a
-/// blank prompt is the honest starting point. The
-/// session is handed it through gev-ai's
-/// host-prompt substitution
-/// (`Session::set_system_prompt`), so it — not the
-/// editor's core — is what reaches the wire.
+/// The CLI's own host system prompt: its content,
+/// owned here, never the editor's document-protocol
+/// core (`gev_ai::context::system_content` — neither
+/// called nor changed by this package). Empty by
+/// design: a document-free question needs no host
+/// instructions. The session is handed it through
+/// gev-ai's host-prompt substitution
+/// (`Session::set_system_prompt`), which composes the
+/// configured layer 1 (`system_prompt_extra`) before
+/// this host layer on the wire.
 pub(super) const CLI_SYSTEM_PROMPT: &str = "";
 
 pub(super) fn run_turn(

@@ -21,11 +21,10 @@
 //!
 //! A leading `--log` requests research recording. An embedded ask
 //! defaults to recording with effective SHELL. The CLI speaks with its OWN
-//! system prompt — empty for now — never the
-//! editor's document-protocol core: the session is
-//! handed the CLI's prompt through gev-ai's
-//! host-prompt substitution, and the editor's
-//! `system_content` is neither used nor changed.
+//! empty host prompt — never the editor's document-protocol core: the
+//! session is handed the CLI's prompt through gev-ai's host-prompt
+//! substitution, the configured `system_prompt_extra` composes before it,
+//! and the editor's `system_content` is neither used nor changed.
 //!
 //! A8b adds first-run authentication and setup:
 //! from a clean configuration home (or a configured

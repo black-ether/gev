@@ -1635,8 +1635,14 @@ fn daemon_current_config_change_and_provider_switch_warn_once() {
     assert_eq!(alpha.bodies().len(), 1);
     assert_eq!(beta.bodies().len(), 0);
 
-    // Another process changes the current configuration between operations.
-    std::fs::write(home.state(), "ai_provider = \"Beta\"\n").unwrap();
+    // Another process changes the current profile configuration between
+    // operations (the profile file is the runtime source of truth).
+    let profiles = home.home.join(".config").join("gev").join("profiles");
+    std::fs::write(
+        profiles.join("default.toml"),
+        "provider = \"Beta\"\n",
+    )
+    .unwrap();
     let switched = home.run(&["--session", &id, "second question"]);
     assert_eq!(switched.status.code(), Some(0), "{}", stderr(&switched));
     assert_eq!(stdout(&switched), format!("{REPLY}\n"));

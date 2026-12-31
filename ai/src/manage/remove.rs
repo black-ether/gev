@@ -474,6 +474,7 @@ fn remove_from_state(
         let pick_cleared = fresh.provider.as_deref() == Some(name);
         let overrides_dropped = fresh.models.iter().any(|(n, _)| n == name);
         let selector_named = file.preferred.as_deref() == Some(name);
+        let profile_selected = super::profiles_selecting(ai_path, name);
         let selector_owed =
             selector_named && aftermath != EffectiveAftermath::NoEffectiveChange;
         // The requirement-4 block (A6f-3,
@@ -497,7 +498,7 @@ fn remove_from_state(
             EffectiveAftermath::Promoted { .. }
                 | EffectiveAftermath::DefaultRestored
                 | EffectiveAftermath::NameVacated
-        ) && (pick_cleared || selector_named);
+        ) && (pick_cleared || selector_named || profile_selected);
         let mut blocked: Vec<BlockedSelection> = fresh
             
             .blocked
@@ -625,6 +626,7 @@ fn removal_cleanup_in_state(
     state_path: &Path,
     name: &str,
     selector_named_it: bool,
+    profile_selected: bool,
     aftermath: &EffectiveAftermath,
 ) -> (SelectionHalf, CleanupFacts, Option<PathBuf>) {
     let opts = TransactOpts::new(PREF_DEADLINE);
@@ -636,7 +638,7 @@ fn removal_cleanup_in_state(
             EffectiveAftermath::Promoted { .. }
                 | EffectiveAftermath::DefaultRestored
                 | EffectiveAftermath::NameVacated
-        ) && (pick_cleared || selector_named_it);
+        ) && (pick_cleared || selector_named_it || profile_selected);
         let mut blocked: Vec<BlockedSelection> = fresh
             
             .blocked
@@ -943,8 +945,14 @@ fn remove_from_file(ai_path: &Path, state_path: &Path, name: &str) -> RemoveOutc
             selector_named_it,
             durability_uncertain,
         } => {
-            let (selection, facts, backup) =
-                removal_cleanup_in_state(state_path, name, selector_named_it, &aftermath);
+            let profile_selected = super::profiles_selecting(ai_path, name);
+            let (selection, facts, backup) = removal_cleanup_in_state(
+                state_path,
+                name,
+                selector_named_it,
+                profile_selected,
+                &aftermath,
+            );
             RemoveOutcome {
                 definition: RemoveDefinition::Removed {
                     home: Home::AiToml,
@@ -1012,10 +1020,13 @@ fn remove_from_file(ai_path: &Path, state_path: &Path, name: &str) -> RemoveOutc
                     | EffectiveAftermath::DefaultRestored
                     | EffectiveAftermath::NameVacated
             );
+            let profile_selected = super::profiles_selecting(ai_path, name);
             let cleanup_owed = state_now.provider.as_deref() == Some(name)
                 || state_now.models.iter().any(|(n, _)| n == name)
                 || (blockable
-                    && (state_now.provider.as_deref() == Some(name) || selector_named_it)
+                    && (state_now.provider.as_deref() == Some(name)
+                        || selector_named_it
+                        || profile_selected)
                     && !block_exists);
             let selector_owed = selector_named_it
                 && !file.list.iter().any(|p| p.name == name)
@@ -1026,7 +1037,13 @@ fn remove_from_file(ai_path: &Path, state_path: &Path, name: &str) -> RemoveOutc
                 return plain_absent(None);
             }
             let (mut selection, facts, backup) = if cleanup_owed {
-                removal_cleanup_in_state(state_path, name, selector_named_it, &aftermath_now)
+                removal_cleanup_in_state(
+                    state_path,
+                    name,
+                    selector_named_it,
+                    profile_selected,
+                    &aftermath_now,
+                )
             } else {
                 (
                     SelectionHalf::NotAttempted,

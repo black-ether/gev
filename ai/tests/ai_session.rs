@@ -830,18 +830,53 @@ fn c1_composition_matrix_at_the_wire() {
     // config carries a layer-1 extra in EVERY cell —
     // what differs is whether the regime and host kind
     // let it onto the wire.
-    let cells: [(&str, &str, Option<(&str, gev_ai::context::HostPromptKind)>, &str); 4] = [
-        // CLI ask, default profile: the legacy pin —
-        // the host prompt ("") replaces, the extra is
-        // ignored exactly as before C1.
-        ("default", "legacy layer", Some(("", gev_ai::context::HostPromptKind::Cli)), ""),
-        // CLI ask, named profile: the profile's layer 1
-        // IS the system message.
+    let cells: [(&str, &str, Option<(&str, gev_ai::context::HostPromptKind)>, &str, bool); 8] = [
+        // CLI ask, default profile: layer 1 is the system
+        // prompt when the host prompt is empty, and composes
+        // before a non-empty host prompt.
+        (
+            "default",
+            "legacy layer",
+            Some(("", gev_ai::context::HostPromptKind::Cli)),
+            "legacy layer",
+            true,
+        ),
+        (
+            "default",
+            "legacy layer",
+            Some(("HOST", gev_ai::context::HostPromptKind::Cli)),
+            "legacy layer\n\nHOST",
+            true,
+        ),
+        // CLI ask, named profile: unchanged composition.
         (
             "research",
             "profile layer",
             Some(("", gev_ai::context::HostPromptKind::Cli)),
             "profile layer",
+            true,
+        ),
+        (
+            "research",
+            "profile layer",
+            Some(("HOST", gev_ai::context::HostPromptKind::Cli)),
+            "profile layer\n\nHOST",
+            true,
+        ),
+        // Empty extra stays empty in both regimes.
+        (
+            "default",
+            "",
+            Some(("", gev_ai::context::HostPromptKind::Cli)),
+            "",
+            true,
+        ),
+        (
+            "research",
+            "",
+            Some(("", gev_ai::context::HostPromptKind::Cli)),
+            "",
+            true,
         ),
         // Command generation: no layer 1 in either
         // regime (D6).
@@ -850,29 +885,37 @@ fn c1_composition_matrix_at_the_wire() {
             "profile layer",
             Some(("CMD PROMPT", gev_ai::context::HostPromptKind::CliCommand)),
             "CMD PROMPT",
+            false,
         ),
         (
             "default",
             "legacy layer",
             Some(("CMD PROMPT", gev_ai::context::HostPromptKind::CliCommand)),
             "CMD PROMPT",
+            false,
         ),
     ];
-    for (i, (profile, extra, host, expected)) in cells.iter().enumerate() {
+    for (i, (profile, extra, host, expected, expected_applied)) in cells.iter().enumerate() {
         let tmp = TempDir::new(&format!("c1-comp-{i}"));
         let stub = start_stub(vec![reply(&["Done."], (9, 2))]);
         let mut cfg = load_stub_config(&tmp, &stub.base_url);
         cfg.profile_name = profile.to_string();
         cfg.system_prompt_extra = extra.to_string();
+        let log_base = tmp.0.join("logs");
+        let logger = AiLogger::create(&log_base).expect("the log session creates");
+        logger.session_start(serde_json::json!({"host": "c1-composition-test"}));
+        let session_dir = logger.session_dir().to_path_buf();
         let mut session = Session::new();
         session.set_config(cfg.clone());
+        session.attach_logger(logger).expect("idle session accepts logger");
         if let Some((text, kind)) = host {
             session.set_host_prompt(text.to_string(), *kind);
         }
-            let question = "What does alpha do?";
+        let question = "What does alpha do?";
         let outcome = session.send(question, pending(&session, &cfg, question), &document_target());
         assert_eq!(outcome, SendOutcome::Dispatched, "cell {i}");
         let _ = drive(&mut session);
+        drop(session);
         let bodies = lock_unpoisoned(&stub.bodies);
         assert_eq!(bodies.len(), 1, "cell {i}: one request");
         let body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
@@ -881,7 +924,17 @@ fn c1_composition_matrix_at_the_wire() {
             serde_json::json!(expected),
             "cell {i} ({profile}, {host:?}): the wire system message"
         );
-
+        let log = std::fs::read_to_string(session_dir.join("events.jsonl")).unwrap();
+        let turn_start = log
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|row| row["kind"] == "turn_start")
+            .expect("turn_start recorded");
+        assert_eq!(
+            turn_start["effective"]["user_prompt_applied"],
+            serde_json::json!(expected_applied),
+            "cell {i} ({profile}, {host:?}): recorded user_prompt_applied"
+        );
     }
 }
 

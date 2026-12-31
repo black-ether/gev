@@ -329,7 +329,12 @@ fn a6d_fix_rejected_state_pick_blocks_the_send_and_a_switch_lifts_it() {
     press_ctrl(&mut m, KeyCode::Char('p'));
     assert!(m.ai.dropdown.is_some(), "the switcher opens while the error stands");
     press(&mut m, KeyCode::Enter);
-    assert_eq!(m.state_ai.provider.as_deref(), Some("Local"));
+    let default = gev_ai::profile::load_profile_effective(
+        &_home.config_dir().join("profiles"),
+        "default",
+    )
+    .unwrap();
+    assert_eq!(default.provider.as_deref(), Some("Local"));
     let cfg = m.ai.session.config().expect("a config is applied");
     assert_eq!(cfg.provider_name, "Local");
     assert_eq!(cfg.base_url, url);
@@ -499,10 +504,11 @@ fn a7f2_reopen_preserves_unlanded_intent_and_adopts_foreign_changes() {
         m.state_ai.providers.iter().any(|p| p.name == "Gamma"),
         "B's fallback provider was adopted"
     );
-    // Resolution consumed the reconciled slice.
+    // Resolution uses the bound default profile (migrated from the
+    // on-disk legacy state at open), not the retired in-memory state pick.
     let cfg = m.ai.session.config().expect("a config is applied");
-    assert_eq!(cfg.provider_name, "Beta");
-    assert_eq!(cfg.model, "beta/model-x");
+    assert_eq!(cfg.provider_name, "Alpha");
+    assert_eq!(cfg.model, "a/1");
     // The intent lands through the ordinary
     // machinery, against the adopted basis, and
     // B's provider is not clobbered by the landing.
@@ -556,12 +562,13 @@ fn a7f2_reopen_filters_intent_against_fresh_removals_and_blocks() {
         None,
         "S2: no model override recreated for the removed provider"
     );
-    // The pick intent stands, but under the
-    // adopted block it resolves to the stand-in —
-    // it cannot resurrect or un-block Twin.
+    // The legacy in-memory pick intent stands in the slice, but resolution
+    // uses the default profile (migrated from the on-disk state: Alpha);
+    // the retired legacy pick neither resurrects nor unblocks Twin.
     assert_eq!(m.state_ai.provider.as_deref(), Some("Twin"));
-    assert!(m.ai.session.config().is_none(), "the pick resolves to a configuration error");
-    assert!(m.ai.config_error.as_deref().is_some_and(|e| e.contains("Twin")));
+    let cfg = m.ai.session.config().expect("the profile's Alpha resolves");
+    assert_eq!(cfg.provider_name, "Alpha");
+    assert!(m.ai.config_error.is_none());
     // The exit flush lands only the pick; no
     // definition, no override, block intact.
     m.flush_state_on_exit();

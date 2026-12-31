@@ -430,6 +430,15 @@ fn edit_provider_locked(
             };
             outcome.selection = combine_selection(base, half);
         }
+        let profile_half =
+            super::migrate_profile_selections(ai_path, name, new_name.unwrap_or_default());
+        if !matches!(profile_half, SelectionHalf::NotApplicable) {
+            let base = match outcome.selection {
+                SelectionHalf::NotApplicable => SelectionHalf::NotAttempted,
+                ref other => other.clone(),
+            };
+            outcome.selection = combine_selection(base, profile_half);
+        }
     }
     (outcome, credential_change)
 }
@@ -1099,7 +1108,11 @@ fn edit_in_file(
             },
             SelectorRide::NotOwed => SelectionHalf::NotApplicable,
         };
-        (combine_selection(half, selector_half), backup)
+        let profile_half = super::migrate_profile_selections(ai_path, name, new_name);
+        (
+            combine_selection(combine_selection(half, selector_half), profile_half),
+            backup,
+        )
     } else {
         // A non-rename edit has no selection
         // component — unless a selection block

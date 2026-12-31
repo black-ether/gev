@@ -678,14 +678,7 @@ impl Producer {
                     })?;
                     e.raw(b"}")?;
                     e.text("profile", &cfg.profile_name)?;
-                    e.field(
-                        "profile_source",
-                        if cfg.profile_name == crate::profile::DEFAULT_PROFILE {
-                            "builtin"
-                        } else {
-                            "file"
-                        },
-                    )?;
+                    e.field("profile_source", "file")?;
                     e.text("provider", &cfg.provider_name)?;
                     e.text("model", &cfg.model)?;
                     e.field("context_policy", cfg.context_policy.as_str())?;

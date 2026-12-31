@@ -148,17 +148,13 @@ impl Model {
     /// editor's own state — never from a settings
     /// shadow copy.
     pub(super) fn setting_row(&self, id: SettingId) -> (String, String, String) {
-        let named = self.ai_named_profile();
         let profile_name = if self.ai.profile.name.is_empty() {
             gev_ai::profile::DEFAULT_PROFILE.to_string()
         } else {
             self.ai.profile.name.clone()
         };
-        let profile_scope = if named {
-            format!("profile '{profile_name}' file · applies from the next turn")
-        } else {
-            "built-in default profile".to_string()
-        };
+        let profile_scope =
+            format!("profile '{profile_name}' file · applies from the next turn");
         match id {
             SettingId::Profile => {
                 let assigned = gev_ai::profile::assignment(
@@ -191,12 +187,7 @@ impl Model {
                     .map(|c| c.provider_name.clone())
                     .filter(|n| !n.is_empty())
                     .unwrap_or_else(|| "(none)".to_string());
-                let scope = if named {
-                    profile_scope
-                } else {
-                    "state.toml selection · definitions shared in ai.toml".to_string()
-                };
-                ("provider".to_string(), value, scope)
+                ("provider".to_string(), value, profile_scope)
             }
             SettingId::Model => {
                 let value = self
@@ -206,43 +197,25 @@ impl Model {
                     .map(|c| c.model.clone())
                     .filter(|m| !m.trim().is_empty())
                     .unwrap_or_else(|| "(no model)".to_string());
-                let scope = if named {
-                    profile_scope
-                } else {
-                    "state.toml selection".to_string()
-                };
-                ("model".to_string(), value, scope)
+                ("model".to_string(), value, profile_scope)
             }
-            SettingId::Context => {
-                if named {
-                    (
-                        "context policy".to_string(),
-                        self.ai
-                            .profile
-                            .context_policy
-                            .unwrap_or_default()
-                            .as_str()
-                            .to_string(),
-                        profile_scope,
-                    )
-                } else {
-                    (
-                        "context policy".to_string(),
-                        self.ai.context_policy.as_str().to_string(),
-                        "ai.toml · no editor operation — edit ai.toml to change".to_string(),
-                    )
-                }
-            }
+            SettingId::Context => (
+                "context policy".to_string(),
+                self.ai
+                    .profile
+                    .context_policy
+                    .unwrap_or_default()
+                    .as_str()
+                    .to_string(),
+                profile_scope,
+            ),
             SettingId::Prompt => {
-                let extra = if named {
-                    self.ai
-                        .profile
-                        .system_prompt_extra
-                        .clone()
-                        .unwrap_or_default()
-                } else {
-                    self.ai.system_extra.clone()
-                };
+                let extra = self
+                    .ai
+                    .profile
+                    .system_prompt_extra
+                    .clone()
+                    .unwrap_or_default();
                 let value = if extra.trim().is_empty() {
                     "(none)".to_string()
                 } else {
@@ -254,11 +227,7 @@ impl Model {
                         shown
                     }
                 };
-                let scope = if named {
-                    format!("{profile_scope} · Enter edits")
-                } else {
-                    "ai.toml · no editor operation — edit ai.toml to change".to_string()
-                };
+                let scope = format!("{profile_scope} · Enter edits");
                 ("system prompt extra".to_string(), value, scope)
             }
             SettingId::Theme => (
@@ -310,11 +279,25 @@ impl Model {
         changes: gev_ai::profile::ProfileChanges,
         success: String,
     ) {
+        if !self.profile_storage_ready() {
+            let name = self.current_profile_name();
+            let base = gev_ai::profile::render_profile(&self.ai.profile, None);
+            let edited = gev_ai::profile::edit_profile_text(&base, &changes);
+            match gev_ai::profile::parse_profile(&name, &edited) {
+                Ok(profile) => {
+                    self.ai.profile = profile;
+                    let _ = self.ai_reresolve();
+                    self.settings_notice(success);
+                }
+                Err(e) => self.settings_notice(format!("could not save: {e}")),
+            }
+            return;
+        }
         let Some(dir) = Self::profiles_dir() else {
             self.settings_notice("no profiles directory is available".to_string());
             return;
         };
-        let name = self.ai.profile.name.clone();
+        let name = self.current_profile_name();
         match gev_ai::profile::update_profile(&dir, &name, &changes) {
             Ok(_) => {
                 self.ai_load_profile();
@@ -344,12 +327,18 @@ impl Model {
                     self.settings_notice("no profiles directory is available".to_string());
                     return;
                 };
-                let mut names: Vec<String> =
-                    vec![gev_ai::profile::DEFAULT_PROFILE.to_string()];
+                let mut names: Vec<String> = Vec::new();
                 for entry in gev_ai::profile::list_profiles(&profiles_dir) {
                     if let gev_ai::profile::ProfileEntry::Valid(p) = entry {
-                        names.push(p.name.clone());
+                        if !names.contains(&p.name) {
+                            names.push(p.name.clone());
+                        }
+                    } else if let gev_ai::profile::ProfileEntry::Builtin = entry {
+                        names.push(gev_ai::profile::DEFAULT_PROFILE.to_string());
                     }
+                }
+                if names.is_empty() {
+                    names.push(gev_ai::profile::DEFAULT_PROFILE.to_string());
                 }
                 let current = gev_ai::profile::assignment(
                     &self.state_ai,
@@ -383,13 +372,6 @@ impl Model {
                 }
             }
             SettingId::Context => {
-                if !self.ai_named_profile() {
-                    self.settings_notice(
-                        "the default profile's context policy lives in ai.toml — no editor operation changes it"
-                            .to_string(),
-                    );
-                    return;
-                }
                 let order = [
                     ai::ContextPolicy::View,
                     ai::ContextPolicy::Folded,
@@ -480,13 +462,6 @@ impl Model {
             | SettingId::ChromeBar
             | SettingId::RepoBar => self.settings_cycle(1),
             SettingId::Prompt => {
-                if !self.ai_named_profile() {
-                    self.settings_notice(
-                        "the default profile's system prompt extra lives in ai.toml — no editor operation changes it"
-                            .to_string(),
-                    );
-                    return;
-                }
                 // Edit through the panel's existing
                 // chat input: it holds the extra while
                 // `prompt_edit` is set; Enter commits,
@@ -538,11 +513,34 @@ impl Model {
             }),
             ..Default::default()
         };
+        if !self.profile_storage_ready() {
+            let name = self.current_profile_name();
+            let base = gev_ai::profile::render_profile(&self.ai.profile, None);
+            let edited = gev_ai::profile::edit_profile_text(&base, &changes);
+            if let Ok(profile) = gev_ai::profile::parse_profile(&name, &edited) {
+                self.ai.profile = profile;
+                let _ = self.ai_reresolve();
+                let saved = if let Some(s) = &mut self.ai.settings {
+                    s.prompt_edit = false;
+                    s.saved_input.take()
+                } else {
+                    None
+                };
+                self.ai.input = saved.unwrap_or_default();
+                self.ai.input_cursor = self.ai.input.chars().count();
+                self.settings_notice(
+                    "system prompt extra saved — applies from the next turn".to_string(),
+                );
+            } else {
+                self.settings_notice("could not save the prompt extra".to_string());
+            }
+            return;
+        }
         let Some(dir) = Self::profiles_dir() else {
             self.settings_notice("no profiles directory is available".to_string());
             return;
         };
-        let name = self.ai.profile.name.clone();
+        let name = self.current_profile_name();
         match gev_ai::profile::update_profile(&dir, &name, &changes) {
             Ok(_) => {
                 self.ai_load_profile();

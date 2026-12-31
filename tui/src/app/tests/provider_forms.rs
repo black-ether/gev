@@ -137,8 +137,13 @@ fn a6g_model_pick_on_a_blocked_provider_lifts_nothing() {
     // the pick; the mode switch changes nothing.)
     press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Enter);
-    // The model override was recorded...
-    assert_eq!(m.state_ai.model_for("Twin"), Some("twin/other"));
+    // The model override was recorded in the default profile...
+    let default = gev_ai::profile::load_profile_effective(
+        &_home.config_dir().join("profiles"),
+        "default",
+    )
+    .unwrap();
+    assert_eq!(default.model.as_deref(), Some("twin/other"));
     // ...and nothing else moved: the block stands
     // on disk and in the session.
     let state = crate::state::load_from_path(&state_path);
@@ -435,10 +440,15 @@ fn a6g_model_change_lives_in_the_model_dropdown_not_the_edit_form() {
     press(&mut m, KeyCode::Tab);
     press(&mut m, KeyCode::Down);
     press(&mut m, KeyCode::Enter);
+    let default = gev_ai::profile::load_profile_effective(
+        &home.config_dir().join("profiles"),
+        "default",
+    )
+    .unwrap();
     assert_eq!(
-        m.state_ai.model_for("Alpha"),
+        default.model.as_deref(),
         Some("a/2"),
-        "the pick persisted as the per-provider override"
+        "the pick persisted into the default profile"
     );
     let text = std::fs::read_to_string(home.ai_toml_path()).unwrap();
     assert!(
@@ -473,7 +483,12 @@ fn a6g_edit_form_rename_migrates_the_pick() {
     // it.)
     m.state_ai.provider = Some("Alpha".to_string());
     m.persist_state();
-    assert_eq!(m.state_ai.provider.as_deref(), Some("Alpha"));
+    let default = gev_ai::profile::load_profile_effective(
+        &home.config_dir().join("profiles"),
+        "default",
+    )
+    .unwrap();
+    assert_eq!(default.provider.as_deref(), Some("Alpha"));
     press_ctrl(&mut m, KeyCode::Char('p'));
     press(&mut m, KeyCode::Enter);
     assert!(m.ai.form.is_some());
@@ -575,7 +590,12 @@ fn a6g_remove_of_the_selected_provider_blocks_the_session() {
     press(&mut m, KeyCode::Up);
     press(&mut m, KeyCode::Enter); // switch back to Alpha — the pick
     press(&mut m, KeyCode::Esc);
-    assert_eq!(m.state_ai.provider.as_deref(), Some("Alpha"));
+    let default = gev_ai::profile::load_profile_effective(
+        &home.config_dir().join("profiles"),
+        "default",
+    )
+    .unwrap();
+    assert_eq!(default.provider.as_deref(), Some("Alpha"));
     press_ctrl(&mut m, KeyCode::Char('p'));
     // The dropdown reopens on the active row (Alpha).
     press(&mut m, KeyCode::Delete);

@@ -447,74 +447,95 @@ impl Model {
     /// Returns false when the profile write could not
     /// be made (no profiles dir) so the caller can
     /// fall back to session-only behavior.
-    pub(super) fn ai_scoped_select(&mut self, name: &str, state_path: &std::path::Path) -> bool {
+    pub(super) fn ai_scoped_select(
+        &mut self,
+        name: &str,
+        state_path: Option<&std::path::Path>,
+    ) -> bool {
+        if !self.profile_storage_ready() {
+            if let Some(idx) = self.ai.providers.iter().position(|p| p.name == name) {
+                self.ai.active_provider = idx;
+            }
+            if let Some(state_path) = state_path {
+                let _ = state_path;
+                self.state_ai.provider = Some(name.to_string());
+                self.persist_state();
+            }
+            self.ai_apply_in_memory_provider();
+            self.ai_notice(format!(
+                "{name} selected for profile '{}'",
+                self.current_profile_name()
+            ));
+            return true;
+        }
         let Some(dir) = Self::profiles_dir() else {
+            self.ai_notice("no profiles directory is available".to_string());
             return false;
         };
-        let profile_name = self.ai.profile.name.clone();
-        // E2: the profile write lands FIRST; the
-        // block lift follows only on its success (the
-        // reversed order left the block lifted when
-        // the profile write failed, silently
-        // unblocking a provider whose selection never
-        // landed).
+        let profile_name = self.current_profile_name();
+        // The profile write lands FIRST; the block lift follows only on
+        // its success.
         if let Err(e) = gev_ai::profile::record_selection(&dir, &profile_name, name, None) {
             self.ai_notice(format!(
                 "the selection of {name} for profile '{profile_name}' could not be saved: {e}"
             ));
             return true;
         }
-        // The lift is computed from the slice INSIDE
-        // the state transaction (E1), never from this
-        // panel's earlier load.
-        let name_owned = name.to_string();
-        let lifted = match gev_ai::aistate::transact_state_with(
-            state_path,
-            &gev_ai::persist::TransactOpts::default(),
-            |fresh| {
-                let remaining: Vec<gev_ai::aistate::BlockedSelection> = fresh
-                    .blocked
-                    .iter()
-                    .filter(|b| b.name != name_owned)
-                    .cloned()
-                    .collect();
-                let lifted = remaining.len() != fresh.blocked.len();
-                let ops = if lifted {
-                    vec![gev_ai::aistate::AiStateOp::SetAiBlocked(remaining)]
-                } else {
-                    Vec::new()
-                };
-                Ok::<_, std::convert::Infallible>((ops, lifted))
-            },
-        ) {
-            Ok((_, lifted)) => {
-                if lifted {
-                    self.ai_reload_state();
-                }
-                lifted
-            }
-            Err(e) => {
-                let detail = match e {
-                    gev_ai::aistate::StateTxError::Failed(e) => e.to_string(),
-                    gev_ai::aistate::StateTxError::Aborted(never) => match never {},
-                };
-                // The selection DID land; only the
-                // lift failed, so the provider remains
-                // blocked — say exactly that, and
-                // refresh so the panel shows the
-                // blocked truth.
+        let mut lifted = false;
+        if let Some(state_path) = state_path {
+            let has_block = gev_ai::aistate::load_from_path(state_path)
+                .blocked
+                .iter()
+                .any(|b| b.name == name);
+            if !has_block {
                 let _ = self.ai_reresolve();
                 self.ai_notice(format!(
-                    "{name} selected for profile '{profile_name}', but the removal \
-                     block against it could not be lifted: {detail} — it remains \
-                     blocked until the lift succeeds; select it again to retry"
+                    "{name} selected for profile '{profile_name}'"
                 ));
                 return true;
             }
-        };
-        // Refresh the resolution through the one
-        // path, so the installed config is the
-        // resolver's result for the updated profile.
+            // The lift is computed from the slice INSIDE the state transaction.
+            let name_owned = name.to_string();
+            lifted = match gev_ai::aistate::transact_state_with(
+                state_path,
+                &gev_ai::persist::TransactOpts::default(),
+                |fresh| {
+                    let remaining: Vec<gev_ai::aistate::BlockedSelection> = fresh
+                        .blocked
+                        .iter()
+                        .filter(|b| b.name != name_owned)
+                        .cloned()
+                        .collect();
+                    let lifted = remaining.len() != fresh.blocked.len();
+                    let ops = if lifted {
+                        vec![gev_ai::aistate::AiStateOp::SetAiBlocked(remaining)]
+                    } else {
+                        Vec::new()
+                    };
+                    Ok::<_, std::convert::Infallible>((ops, lifted))
+                },
+            ) {
+                Ok((_, lifted)) => {
+                    if lifted {
+                        self.ai_reload_state();
+                    }
+                    lifted
+                }
+                Err(e) => {
+                    let detail = match e {
+                        gev_ai::aistate::StateTxError::Failed(e) => e.to_string(),
+                        gev_ai::aistate::StateTxError::Aborted(never) => match never {},
+                    };
+                    let _ = self.ai_reresolve();
+                    self.ai_notice(format!(
+                        "{name} selected for profile '{profile_name}', but the removal \
+                         block against it could not be lifted: {detail} — it remains \
+                         blocked until the lift succeeds; select it again to retry"
+                    ));
+                    return true;
+                }
+            };
+        }
         let _ = self.ai_reresolve();
         if lifted {
             self.ai_notice(format!(
@@ -528,31 +549,21 @@ impl Model {
         true
     }
 
-    /// The C1 scoped model pick, through the shared
-    /// `record_model_pick` (E2/N2): a pick for the
-    /// profile's own provider is written into the
-    /// profile (provider+model together when the
-    /// profile omits its provider); a pick for any
-    /// other provider is session-only and announced
-    /// as unsaved (a model is bound to its provider,
-    /// C1.1 — it cannot be recorded against the
-    /// profile's provider, and global state is never
-    /// written under a named profile). Returns true
-    /// when the pick was handled under the profile
-    /// regime.
+    /// Persist a model pick into the active profile through the shared
+    /// `record_model_pick`: the profile's own provider gets the model
+    /// written; a pick for a different provider is session-only and
+    /// announced as unsaved (a model is bound to its provider).
     pub(super) fn ai_scoped_pick_model(&mut self, name: &str, id: &str) -> bool {
-        if !self.ai_named_profile() {
-            return false;
+        if !self.profile_storage_ready() {
+            self.state_ai.set_model(name, id);
+            self.persist_state();
+            self.ai_apply_in_memory_provider();
+            self.ai_notice(format!("model switched to {id} ({name})"));
+            return true;
         }
-        // E2/N2: the ONE shared model-pick persistence
-        // operation decides the association from the
-        // profile file's contents inside its locked
-        // transaction — the panel's loaded copy of the
-        // profile (the previous decision input) can be
-        // stale against a concurrent provider switch.
         if let Some(dir) = Self::profiles_dir() {
             use gev_ai::profile::ModelPick;
-            match gev_ai::profile::record_model_pick(&dir, &self.ai.profile.name, name, id) {
+            match gev_ai::profile::record_model_pick(&dir, &self.current_profile_name(), name, id) {
                 Ok(ModelPick::ModelOnly) => {
                     let _ = self.ai_reresolve();
                     self.ai_notice(format!("model switched to {id} ({name})"));
@@ -567,8 +578,7 @@ impl Model {
                     return true;
                 }
                 Ok(ModelPick::DifferentProvider { .. }) => {
-                    // Session-only pick: fall through to
-                    // the pending-override path below.
+                    // Session-only pick: fall through to the pending-override path.
                 }
                 Err(e) => {
                     self.ai_notice(format!(
@@ -579,42 +589,36 @@ impl Model {
                 }
             }
         }
-        {
-            if let Some(provider) = self.ai.providers.get(self.ai.active_provider).cloned() {
-                let mut cfg = ai::config_for(
-                    &provider,
-                    Some(id),
-                    &self.ai.system_extra,
-                    self.ai.context_policy,
-                );
-                cfg.profile_name = self.ai.profile.name.clone();
-                // C2: a run-only pick rebuilds the
-                // config from parts; the profile's
-                // capabilities ride along, as its
-                // name does — never a frontend switch.
-                cfg.capabilities = if self.ai_named_profile() {
-                    self.ai.profile.capabilities
-                } else {
-                    ai::Capabilities { shell: true }
-                };
-                cfg.segment_retention = self.ai.segment_retention;
-                cfg.log_dir = self.ai.log_dir_cfg.clone();
-                self.ai_stamp_cache_path(&mut cfg);
-                self.ai.profile.apply_limits(&mut cfg);
-                if cfg.context_window.is_none() {
-                    cfg.context_window = ai::load_providers()
-                        .context_window_for(&cfg.provider_name, &cfg.model);
-                }
-                if self.ai.config_error.is_none() {
-                    self.ai.session.set_config(cfg);
-                    self.ai.pending_override = Some((name.to_string(), Some(id.to_string())));
-                }
+        if let Some(provider) = self.ai.providers.get(self.ai.active_provider).cloned() {
+            let mut cfg = ai::config_for(
+                &provider,
+                Some(id),
+                &self.ai.system_extra,
+                self.ai.context_policy,
+            );
+            cfg.profile_name = self.current_profile_name();
+            cfg.capabilities = if self.ai.profile.shell_explicit {
+                self.ai.profile.capabilities
+            } else {
+                ai::Capabilities { shell: true }
+            };
+            cfg.segment_retention = self.ai.segment_retention;
+            cfg.log_dir = self.ai.log_dir_cfg.clone();
+            self.ai_stamp_cache_path(&mut cfg);
+            self.ai.profile.apply_limits(&mut cfg);
+            if cfg.context_window.is_none() {
+                cfg.context_window = ai::load_providers()
+                    .context_window_for(&cfg.provider_name, &cfg.model);
             }
-            self.ai_notice(format!(
-                "model switched to {id} ({name}) for the next ask only — {name} is not profile '{}' provider, so nothing was saved",
-                self.ai.profile.name
-            ));
+            if self.ai.config_error.is_none() {
+                self.ai.session.set_config(cfg);
+                self.ai.pending_override = Some((name.to_string(), Some(id.to_string())));
+            }
         }
+        self.ai_notice(format!(
+            "model switched to {id} ({name}) for the next ask only — {name} is not profile '{}' provider, so nothing was saved",
+            self.ai.profile.name
+        ));
         true
     }
 
@@ -625,61 +629,12 @@ impl Model {
         self.ai.active_provider = idx;
         let name = self.ai.providers[idx].name.clone();
         match self.manage_paths() {
-            Some((ai_path, state_path)) if self.ai_named_profile() => {
-                // C1 scoped write (§9.3): the selection
-                // lands in the profile, never in the
-                // state pick. The session-side selection
-                // below stands on the panel's index, as
-                // the legacy path's stands on its write.
-                self.ai_scoped_select(&name, &state_path);
-                let _ = ai_path;
-            }
-            Some((ai_path, state_path)) => {
-                match gev_ai::manage::select_provider(&ai_path, &state_path, &name) {
-                    gev_ai::manage::SelectOutcome::Landed {
-                        lifted_block,
-                        durability_uncertain,
-                    } => {
-                        self.ai_reload_state();
-                        if lifted_block {
-                            self.ai_notice(format!(
-                                "{name} selected — its removal block is lifted"
-                            ));
-                        }
-                        if durability_uncertain {
-                            self.ai_notice(format!(
-                                "the selection of {name} was saved — durability unconfirmed"
-                            ));
-                        }
-                    }
-                    gev_ai::manage::SelectOutcome::Pending { .. } => {
-                        self.ai.pending_select = Some(PendingSelect {
-                            name: name.clone(),
-                            attempts: 0,
-                        });
-                        self.ai_notice(format!(
-                            "selecting {name} — saving the choice is still unconfirmed; it will be retried"
-                        ));
-                    }
-                    gev_ai::manage::SelectOutcome::Failed(failure) => {
-                        self.ai_notice(format!(
-                            "the selection of {name} could not be saved: {failure}"
-                        ));
-                    }
-                }
+            Some((_ai_path, state_path)) => {
+                self.ai_scoped_select(&name, Some(&state_path));
             }
             None => {
-                // Under a named profile there is no
-                // global pick to write: the selection
-                // stands on the panel's index alone.
-                if !self.ai_named_profile() {
-                    self.state_ai.provider = Some(name.clone());
-                    self.persist_state();
-                }
+                self.ai_scoped_select(&name, None);
             }
-        }
-        if !self.ai_named_profile() {
-            self.state_ai.provider = Some(name.clone());
         }
         self.ai.config_error = None;
         self.ai_apply_provider();
@@ -730,15 +685,8 @@ impl Model {
             return;
         };
         let name = provider.name.clone();
-        if self.ai_scoped_pick_model(&name, &id) {
-            self.ai.dropdown = None;
-            return;
-        }
-        self.state_ai.set_model(&name, &id);
-        self.persist_state();
-        self.ai_apply_provider();
+        self.ai_scoped_pick_model(&name, &id);
         self.ai.dropdown = None;
-        self.ai_notice(format!("model switched to {id} ({name})"));
     }
 
     /// Keys while the switcher dropdown is open: it
@@ -945,13 +893,7 @@ impl Model {
             return;
         };
         let name = provider.name.clone();
-        if self.ai_scoped_pick_model(&name, &id) {
-            return;
-        }
-        self.state_ai.set_model(&name, &id);
-        self.persist_state();
-        self.ai_apply_provider();
-        self.ai_notice(format!("model switched to {id} ({name})"));
+        self.ai_scoped_pick_model(&name, &id);
     }
 
     /// Keys while the manual model-entry prompt is

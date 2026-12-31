@@ -443,6 +443,35 @@ fn command_generation_prints_the_bare_command() {
     assert_eq!(stub.dropped(), 0);
 }
 
+
+#[test]
+fn command_generation_excludes_profile_system_prompt_extra() {
+    let stub = start_stub(COMMAND);
+    let home = stored_home("cmd-profile-extra", &stub);
+    let profiles = home.home.join(".config").join("gev").join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("default.toml"),
+        "provider = \"Cli Alpha\"\nsystem_prompt_extra = \"PROFILE EXTRA MUST NOT APPEAR\"\n",
+    )
+    .unwrap();
+    let output = home.run(&["-c", "show the last five commits", "--shell", "bash"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let bodies = stub.bodies();
+    assert_eq!(bodies.len(), 1);
+    let body: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    let system = body["messages"][0]["content"].as_str().unwrap_or_default();
+    assert!(
+        !system.contains("PROFILE EXTRA MUST NOT APPEAR"),
+        "command generation excludes profile layer 1: {system}"
+    );
+    assert!(
+        system.contains("The user's shell is bash."),
+        "the command host prompt is still on the wire: {system}"
+    );
+    assert_eq!(stub.dropped(), 0);
+}
+
 #[test]
 fn command_generation_distinguishes_the_powershell_dialects() {
     // Jojo's ruling at binary level: --shell pwsh

@@ -301,15 +301,10 @@ fn a6d_fix_repairing_the_definition_lifts_the_block_and_sends_to_the_repaired_pr
 }
 
 #[test]
-fn a6d_fix_deleted_pick_falls_through_with_a_substitution_notice() {
-    // The preserved fallback: the pick names a
-    // provider that is simply not in the file —
-    // deleted, renamed, never existed; crucially NOT
-    // rejected for an authentication failure.
-    // Resolution falls through to the first entry
-    // exactly as it always has — no block — the send
-    // still goes out, and the open now names the
-    // substitute so the switch is never silent.
+fn a6d_fix_deleted_pick_refuses_as_an_undefined_profile_provider() {
+    // A legacy pick naming a provider that is not defined migrates to
+    // the default profile; profile resolution then refuses explicitly
+    // and transmits nothing instead of silently falling through.
     let (url, bodies) = ai_stub_recording(vec![ai_sse(&["Fallback answer."])]);
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let text = format!(
@@ -320,32 +315,18 @@ fn a6d_fix_deleted_pick_falls_through_with_a_substitution_notice() {
         ..gev_ai::aistate::AiSlice::default()
     };
     let (_home, mut m) = a6a_open_panel("fix-deleted", Some(&text), &state);
-    let cfg = m.ai.session.config().expect("a config is applied");
-    assert_eq!(cfg.provider_name, "Local");
-    assert_eq!(cfg.base_url, url);
-    let notices = ai_notices(&m);
-    assert_eq!(
-        notices.len(),
-        1,
-        "exactly the substitution notice: {notices:?}"
+    assert!(m.ai.session.config().is_none(), "no config for an undefined provider");
+    assert!(
+        m.ai.config_error.as_deref().is_some_and(|e| e.contains("Gone")),
+        "the error names the missing provider: {:?}",
+        m.ai.config_error
     );
-    assert_eq!(
-        notices[0],
-        "selected provider \"Gone\" is unavailable — \"Local\" is active instead"
-    );
-    // The fallthrough still sends — to the named
-    // substitute.
     m.ai.input = "What does a do?".to_string();
     m.ai.input_cursor = m.ai.input.chars().count();
     press(&mut m, KeyCode::Enter);
     ai_wait_idle(&mut m);
-    {
-        let bodies = lock_unpoisoned(&bodies);
-        assert_eq!(bodies.len(), 1, "exactly one request left the machine");
-        let body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
-        assert_eq!(body["model"], "l/1", "the substitute's model was used");
-    }
-    assert_eq!(ai_answers(&m), vec!["Fallback answer.".to_string()]);
+    assert!(lock_unpoisoned(&bodies).is_empty(), "nothing was transmitted");
+    assert!(ai_answers(&m).is_empty());
 }
 
 #[test]
@@ -574,7 +555,7 @@ fn form_add_provider_falls_back_to_state_when_ai_toml_cannot_be_appended() {
     let cfg_dir = dir.join(".config").join("gev");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     std::fs::write(cfg_dir.join("ai.toml"), "[other]\nx = 1\n").unwrap();
-    let state_path = dir.join("state.toml");
+    let state_path = cfg_dir.join("state.toml");
     let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let home_env = EnvRestore::set("HOME", dir.as_os_str());
     let mut m = two_root_model();
@@ -855,15 +836,11 @@ fn a6a_merge_state_pick_selects_a_fallback_provider() {
 }
 
 #[test]
-fn a6a_merge_stale_state_pick_falls_back_to_the_selector() {
-    // Group 1: a remembered pick naming nothing in
-    // the merged list is ignored; the config's
-    // selector decides instead.
+fn a6a_merge_migrated_legacy_selector_selects_beta() {
+    // A legacy ai.toml selector migrates into the default profile at
+    // open; the panel binds its provider just as an ordinary profile.
     let _guard = lock_unpoisoned(&HOME_LOCK);
-    let state = gev_ai::aistate::AiSlice {
-        provider: Some("Gone".to_string()),
-        ..gev_ai::aistate::AiSlice::default()
-    };
+    let state = gev_ai::aistate::AiSlice::default();
     let (_home, m) = a6a_open_panel("a6a-g1-stale", Some(A6A_TWO_PROVIDERS), &state);
     assert_eq!(m.ai.providers.len(), 2);
     assert_eq!(m.ai.active_provider, 1, "the selector's Beta, not index 0");
@@ -937,19 +914,14 @@ fn a6a_merge_duplicate_state_fallbacks_keep_the_first() {
 /// the equivalence.
 fn a6a_engine_config(
     parsed: &ai::AiProviders,
+    profile: &gev_ai::profile::Profile,
     state: &gev_ai::aistate::AiSlice,
 ) -> ai::AiConfig {
-    let merged = parsed.merged_with_state(state);
-    let pick = merged.resolve(state.provider.as_deref(), None).expect("fixture resolves");
-    let mut cfg = merged
-        .resolve(
-            state.provider.as_deref(),
-            state.model_for(&pick.provider_name),
-        )
+    let mut cfg = gev_ai::profile::resolve_profile_config(parsed, state, profile)
         .expect("fixture resolves");
-    // Editor sessions default to shell enabled under the built-in
-    // default profile; the engine's legacy resolve keeps its own default.
-    cfg.capabilities.shell = true;
+    if !profile.shell_explicit {
+        cfg.capabilities.shell = true;
+    }
     cfg
 }
 
@@ -963,9 +935,14 @@ fn a6a_assert_equivalent(
     ai_toml: Option<&str>,
     state: &gev_ai::aistate::AiSlice,
 ) -> (ai::AiConfig, ai::AiConfig) {
-    let (_home, m) = a6a_open_panel(tag, ai_toml, state);
+    let (home, m) = a6a_open_panel(tag, ai_toml, state);
     let parsed = ai::load_providers();
-    let engine = a6a_engine_config(&parsed, state);
+    let profile = gev_ai::profile::load_profile_effective(
+        &home.config_dir().join("profiles"),
+        "default",
+    )
+    .expect("the default profile loads");
+    let engine = a6a_engine_config(&parsed, &profile, state);
     let panel = m
         .ai
         .session
@@ -1153,7 +1130,11 @@ fn se1_f_editor_profile_capability_edit_applies_at_next_send() {
     let profiles = home.config_dir().join("profiles");
     std::fs::create_dir_all(&profiles).unwrap();
     let profile_path = profiles.join("work.toml");
-    std::fs::write(&profile_path, "provider = \"Alpha\"\n").unwrap();
+    std::fs::write(
+        &profile_path,
+        "provider = \"Alpha\"\n[capabilities]\nshell = false\n",
+    )
+    .unwrap();
     let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
     m.open_ai_panel();
     assert_eq!(
@@ -1547,10 +1528,7 @@ fn a6a_equiv_stale_pick_and_blank_override_fall_back() {
     // hold) is ignored by both — the provider's own
     // model stands.
     let _guard = lock_unpoisoned(&HOME_LOCK);
-    let mut state = gev_ai::aistate::AiSlice {
-        provider: Some("Gone".to_string()),
-        ..gev_ai::aistate::AiSlice::default()
-    };
+    let mut state = gev_ai::aistate::AiSlice::default();
     state.set_model("Beta", "   ");
     let (panel, _engine) = a6a_assert_equivalent("a6a-g2-blank", Some(A6A_TWO_PROVIDERS), &state);
     assert_eq!(panel.provider_name, "Beta");
@@ -1621,9 +1599,14 @@ fn a6a_equiv_padded_model_override_unified_trimmed() {
         ..gev_ai::aistate::AiSlice::default()
     };
     state.set_model("Pad", "  picked/padded  ");
-    let (_home, m) = a6a_open_panel("a6a-g2-pad", Some(text), &state);
+    let (home, m) = a6a_open_panel("a6a-g2-pad", Some(text), &state);
     let parsed = ai::load_providers();
-    let engine = a6a_engine_config(&parsed, &state);
+    let profile = gev_ai::profile::load_profile_effective(
+        &home.config_dir().join("profiles"),
+        "default",
+    )
+    .expect("the default profile loads");
+    let engine = a6a_engine_config(&parsed, &profile, &state);
     let panel = m.ai.session.config().expect("a config").clone();
     // Same provider, same everything — and, since
     // the A6b correction, the same model: both paths
@@ -1792,7 +1775,7 @@ fn form_trims_every_field_and_strips_trailing_url_slashes() {
     let cfg_dir = dir.join(".config").join("gev");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     std::fs::write(cfg_dir.join("ai.toml"), "[other]\nx = 1\n").unwrap();
-    let state_path = dir.join("state.toml");
+    let state_path = cfg_dir.join("state.toml");
     let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let home_env = EnvRestore::set("HOME", dir.as_os_str());
     let mut m = two_root_model();
@@ -2022,10 +2005,12 @@ fn a6f1_shadowed_fallback_survives_a_panel_state_write() {
     press(&mut m, KeyCode::Char('f'));
     press(&mut m, KeyCode::Char('r'));
     press(&mut m, KeyCode::Enter);
+    let profiles = home.config_dir().join("profiles");
+    let default = gev_ai::profile::load_profile_effective(&profiles, "default").unwrap();
     assert_eq!(
-        m.state_ai.model_for("Local"),
+        default.model.as_deref(),
         Some("vendor/free-one:free"),
-        "the model pick landed"
+        "the model pick landed in the default profile"
     );
     let back = crate::state::load_from_path(&state_path);
     assert_eq!(
@@ -2038,9 +2023,8 @@ fn a6f1_shadowed_fallback_survives_a_panel_state_write() {
         )],
         "the shadowed fallback survived the write, fields intact"
     );
-    assert_eq!(
-        back.ai.model_for("Local"),
-        Some("vendor/free-one:free"),
-        "and the pick landed beside it"
+    assert!(
+        back.ai.models.is_empty(),
+        "the pick is recorded in the profile, not legacy state"
     );
 }

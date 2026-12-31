@@ -525,43 +525,40 @@ mod tests {
     }
 
     #[test]
-    fn default_legacy_fields_route_to_ai_root_and_named_profiles_stay_local() {
+    fn default_profile_edits_land_in_default_toml_and_named_profiles_stay_local() {
         let home = Home::new("default-routing");
         let ai_path = home.root.join("ai.toml");
         let default_file = home.paths().2.join("default.toml");
         let ai_before = std::fs::read_to_string(&ai_path).unwrap();
         assert!(ai_before.contains("provider = \"Alpha\""));
-        // Remove the root provider so the set below is observable.
         let ai_without_provider = ai_before.replace("provider = \"Alpha\"\n\n", "");
         std::fs::write(&ai_path, &ai_without_provider).unwrap();
 
-        for (key, value, expected) in [
-            ("provider", "Beta", "provider = \"Beta\""),
-            ("model", "b-1", "model = \"b-1\""),
-            ("system_prompt_extra", "be terse", "system_prompt_extra = \"be terse\""),
+        for (key, value) in [
+            ("provider", "Beta"),
+            ("model", "b-1"),
+            ("system_prompt_extra", "be terse"),
         ] {
             let (code, prompt) = home.run(&["set", "default", key, value]);
             assert_eq!(code, 0, "{key}: {:?}", prompt.notes);
             assert!(prompt.notes.is_empty(), "{key} warns: {:?}", prompt.notes);
-            let text = std::fs::read_to_string(&ai_path).unwrap();
-            let table: toml::Value = toml::from_str(&text).unwrap();
-            let table = table.as_table().unwrap();
-            assert_eq!(
-                table.get(key).and_then(|value| value.as_str()),
-                Some(value),
+            let text = std::fs::read_to_string(&default_file).unwrap();
+            assert!(
+                text.contains(&format!("{key} = \"{value}\"")),
                 "{key}: {text}"
             );
-            assert!(text.contains(expected), "{key}: {text}");
-            assert!(!default_file.exists(), "{key} created default.toml");
         }
-        let text = std::fs::read_to_string(&ai_path).unwrap();
-        assert!(text.contains("# settings comment"), "{text}");
+        let ai_text = std::fs::read_to_string(&ai_path).unwrap();
+        assert!(ai_text.contains("# settings comment"), "{ai_text}");
+        let ai_table: toml::Value = toml::from_str(&ai_text).unwrap();
+        let ai_root = ai_table.as_table().unwrap();
+        assert!(!ai_root.contains_key("system_prompt_extra"), "{ai_text}");
+        assert!(!ai_root.contains_key("provider"), "{ai_text}");
+        assert!(!ai_root.contains_key("model"), "{ai_text}");
 
         let (code, prompt) = home.run(&["list", "default", "--json"]);
         assert_eq!(code, 0, "{:?}", prompt.notes);
         assert!(prompt.notes.is_empty(), "{:?}", prompt.notes);
-        // JSON goes to stdout in production; verify the same routing through
-        // the shared store's source tags.
         let store = SettingsStore::new(home.paths().2, ai_path.clone());
         for key in ["provider", "model", "system_prompt_extra"] {
             let state = store
@@ -570,22 +567,18 @@ mod tests {
                 .into_iter()
                 .find(|state| state.def.key == key)
                 .unwrap();
-            assert_eq!(state.source, Source::Global, "{key}");
+            assert_eq!(state.source, Source::Profile, "{key}");
         }
 
-        for key in ["provider", "model", "system_prompt_extra"] {
+        for key in ["model", "provider", "system_prompt_extra"] {
             let (code, prompt) = home.run(&["unset", "default", key]);
             assert_eq!(code, 0, "{key}: {:?}", prompt.notes);
         }
-        let text = std::fs::read_to_string(&ai_path).unwrap();
-        let table: toml::Value = toml::from_str(&text).unwrap();
-        let table = table.as_table().unwrap();
+        let text = std::fs::read_to_string(&default_file).unwrap();
         for key in ["provider", "model", "system_prompt_extra"] {
-            assert!(!table.contains_key(key), "{key} remained: {text}");
+            assert!(!text.contains(&format!("{key} =")), "{key} remained: {text}");
         }
-        assert!(!default_file.exists());
 
-        // Named profile still writes profiles/<name>.toml.
         let (code, prompt) = home.run(&["set", "work", "system_prompt_extra", "named"]);
         assert_eq!(code, 0, "{:?}", prompt.notes);
         let work = std::fs::read_to_string(home.paths().2.join("work.toml")).unwrap();

@@ -364,25 +364,24 @@ fn c32_assignment_without_a_state_file_is_disclosed_not_saved() {
 }
 
 #[test]
-fn c32_default_profile_rows_are_display_only() {
+fn c32_default_profile_rows_edit_its_ordinary_profile_file() {
     let _guard = lock_unpoisoned(&HOME_LOCK);
     let (home, mut m, _state_path) = a7f2_panel("c32-default-rows", A6A_TWO_PROVIDERS, "");
     m.open_ai_panel();
-    assert!(m.ai.profile.is_default(), "the built-in default profile is bound");
+    assert!(m.ai.profile.is_default(), "the default profile is bound");
     c31_run(&mut m, "/settings/ai/context");
     c32_e1_present(&mut m);
     press(&mut m, KeyCode::Right);
     let notice = c32_settings(&m).notice.clone().unwrap_or_default();
     assert!(
-        notice.contains("ai.toml"),
-        "default context policy names its ai.toml home: {notice}"
+        notice.contains("context policy: folded") && notice.contains("applies from the next turn"),
+        "default context policy edits its profile: {notice}"
     );
-    // No profile file was created for the built-in:
-    // the default never acquires a writable file.
-    assert!(
-        !home.config_dir().join("profiles").join("default.toml").exists(),
-        "no implicit default profile file"
-    );
+    let text = std::fs::read_to_string(
+        home.config_dir().join("profiles").join("default.toml"),
+    )
+    .unwrap();
+    assert!(text.contains("context_policy = \"folded\""), "{text}");
 }
 
 #[test]
@@ -404,11 +403,17 @@ fn c32_theme_and_compact_are_editor_preferences() {
     let text = std::fs::read_to_string(&state_path).unwrap();
     assert!(text.contains("Midnight"), "the theme persisted:\n{text}");
     assert!(text.contains("compact = true"), "compact persisted:\n{text}");
-    // Appearance changes never touch AI profiles:
-    // no profiles directory was created at all.
+    // Appearance changes never touch the default profile's contents:
+    // the only profile text is the migration of ai.toml's legacy selector.
+    let default_text = std::fs::read_to_string(
+        home.config_dir().join("profiles").join("default.toml"),
+    )
+    .unwrap_or_default();
     assert!(
-        !home.config_dir().join("profiles").exists(),
-        "appearance edits created no profile state"
+        default_text.contains("provider = \"Beta\"")
+            && !default_text.contains("reasoning")
+            && !default_text.contains("context_policy"),
+        "appearance edits left the default profile alone: {default_text}"
     );
 }
 
@@ -618,8 +623,8 @@ fn c32_e1_settings_scope_visible_at_80x24() {
         drawn.join("\n")
     );
     assert!(
-        flat.contains("no editor operation"),
-        "the default context limitation (its scope line) renders:\n{}",
+        flat.contains("profile 'default' file"),
+        "the default profile's scope line renders:\n{}",
         drawn.join("\n")
     );
 }
@@ -651,18 +656,18 @@ fn c32_e1_settings_selection_and_feedback_visible_when_constrained() {
     press(&mut m, KeyCode::Right);
     let notice = c32_settings(&m).notice.clone().unwrap_or_default();
     assert!(
-        notice.contains("ai.toml"),
-        "the explaining notice was produced: {notice}"
+        notice.contains("context policy: folded"),
+        "the update notice was produced: {notice}"
     );
     let drawn = c31_e3_draw(&mut m, 60, 16);
     let flat = c31_e2_squash(&drawn);
     assert!(
-        flat.contains("context policy: view"),
-        "at 60x16 the selected row renders beside the feedback:\n{}",
+        flat.contains("context policy: folded"),
+        "at 60x16 the selected row renders its new value:\n{}",
         drawn.join("\n")
     );
     assert!(
-        flat.contains("context policy lives in ai.toml"),
+        flat.contains("applies from the next turn"),
         "at 60x16 the feedback renders too:\n{}",
         drawn.join("\n")
     );

@@ -1494,39 +1494,12 @@ impl AiProviders {
         merged
     }
 
-    /// Resolve the effective config for use (A7e):
-    /// the thin form over [`AiProviders::merged_with_state`]
-    /// for hosts that need only the config. The
-    /// selection is the snapshot's remembered pick
-    /// (the config's own `provider` selector stands
-    /// behind it, per `resolve`'s walk), and the
-    /// model override is the snapshot's remembered
-    /// override for that pick — the established
-    /// host-shape semantics (A6h), canonised.
-    ///
-    /// A host that applies its own per-provider
-    /// override at a second step instead (the
-    /// editor's panel: `resolve(pick, None)` at
-    /// re-resolve, then `config_for` with the
-    /// displayed provider's override) uses the
-    /// builder and `resolve` directly — that
-    /// difference is deliberate and named, not a
-    /// divergence this operation papers over.
-    pub fn resolve_for_use(&self, slice: &crate::aistate::AiSlice) -> Result<AiConfig, String> {
-        self.merged_with_state(slice).resolve(
-            slice.provider.as_deref(),
-            slice.provider.as_deref().and_then(|p| slice.model_for(p)),
-        )
-    }
-
     /// Resolve the effective config over THIS set.
-    /// A host resolving against persisted state
-    /// belongs on [`AiProviders::resolve_for_use`]
-    /// (or the [`AiProviders::merged_with_state`]
-    /// builder when it also needs the set): those
-    /// are the paths where the state's fallback
-    /// definitions and removal blocks are part of
-    /// the input. Resolving a set assembled without
+    /// A host resolving under a profile belongs on
+    /// [`crate::profile::resolve_profile_config`]
+    /// (over [`AiProviders::merged_with_state`]),
+    /// where the state's fallback definitions and
+    /// removal blocks are part of the input. Resolving a set assembled without
     /// them — a bare parse — resolves the file's
     /// facts alone, which is the documented
     /// config-only behaviour

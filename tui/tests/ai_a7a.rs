@@ -34,6 +34,7 @@
 
 use gev::ai::{AiProviders, AuthMethod};
 use gev_ai::aistate::{AddedProvider, AiSlice, BlockedSelection};
+use gev_ai::profile::{load_profile_effective, parse_profile, resolve_profile_config};
 use std::path::PathBuf;
 
 fn test_dir(tag: &str) -> gev_ai::temp::TestDir {
@@ -75,7 +76,8 @@ fn a7e_snapshot_assembly_resolves_the_selector_and_a_fallback_pick() {
     let slice = AiSlice::default();
     let (dir, ai) = fixture("selector");
     let parsed = AiProviders::load_from(&ai);
-    let cfg = parsed.resolve_for_use(&slice).unwrap();
+    let profile = load_profile_effective(&dir.join("profiles"), "default").unwrap();
+    let cfg = resolve_profile_config(&parsed, &slice, &profile).unwrap();
     assert_eq!(cfg.provider_name, "Alpha");
     assert_eq!(cfg.base_url, "https://alpha.test/v1");
     assert_eq!(cfg.model, "alpha/m1");
@@ -99,7 +101,8 @@ fn a7e_snapshot_assembly_resolves_the_selector_and_a_fallback_pick() {
     let merged = parsed.merged_with_state(&slice);
     let names: Vec<&str> = merged.list.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["Alpha", "Beta", "Gamma"]);
-    let cfg = parsed.resolve_for_use(&slice).unwrap();
+    let profile = parse_profile("default", "provider = \"Gamma\"\n").unwrap();
+    let cfg = resolve_profile_config(&parsed, &slice, &profile).unwrap();
     assert_eq!(cfg.provider_name, "Gamma");
     assert_eq!(cfg.base_url, "https://gamma.test/v1");
     assert_eq!(cfg.model, "gamma/m1");
@@ -151,8 +154,8 @@ fn a7e_snapshot_assembly_blocks_a_removed_selection() {
     assert_eq!(standing.base_url, "https://beta.test/v1");
     assert_eq!(merged.selection_blocks.len(), 1);
     assert_eq!(merged.selection_blocks[0].provider_name, "Beta");
-    let error = parsed
-        .resolve_for_use(&slice)
+    let profile = parse_profile("default", "provider = \"Beta\"\n").unwrap();
+    let error = resolve_profile_config(&parsed, &slice, &profile)
         .expect_err("blocked selection is an ordinary configuration error");
     assert!(error.contains("Beta") && error.contains("removed; a twin stands in"), "{error}");
     std::fs::remove_dir_all(&dir).ok();
@@ -172,21 +175,17 @@ fn a7e_resolve_for_use_applies_the_remembered_override() {
     // definition's model. Everything else about
     // the two configs is the established Alpha
     // resolution.
-    let mut slice = AiSlice {
-        provider: Some("Alpha".to_string()),
-        ..AiSlice::default()
-    };
-    slice.set_model("Alpha", "alpha/override");
+    let slice = AiSlice::default();
     let (dir, ai) = fixture("override");
     let parsed = AiProviders::load_from(&ai);
-    let for_use = parsed.resolve_for_use(&slice).unwrap();
+    let with_override =
+        parse_profile("default", "provider = \"Alpha\"\nmodel = \"alpha/override\"\n").unwrap();
+    let for_use = resolve_profile_config(&parsed, &slice, &with_override).unwrap();
     assert_eq!(for_use.provider_name, "Alpha");
-    assert_eq!(for_use.model, "alpha/override", "the remembered override");
+    assert_eq!(for_use.model, "alpha/override", "the profile's model override");
     assert_eq!(for_use.base_url, "https://alpha.test/v1");
-    let panel_shape = parsed
-        .merged_with_state(&slice)
-        .resolve(slice.provider.as_deref(), None)
-        .unwrap();
+    let without_override = parse_profile("default", "provider = \"Alpha\"\n").unwrap();
+    let panel_shape = resolve_profile_config(&parsed, &slice, &without_override).unwrap();
     assert_eq!(panel_shape.provider_name, "Alpha");
     assert_eq!(panel_shape.model, "alpha/m1", "the definition's model");
     let mut for_use_rest = for_use.clone();

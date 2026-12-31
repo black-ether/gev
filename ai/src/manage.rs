@@ -159,6 +159,97 @@ pub use self::edit::*;
 pub use self::remove::*;
 pub use self::selection::*;
 
+/// Migrate every readable profile that names `old` as its provider to
+/// `new`, using the ordinary profile editor so formatting, comments and
+/// validation follow the shared path. Runs under the management lock.
+pub(super) fn migrate_profile_selections(
+    ai_path: &Path,
+    old: &str,
+    new: &str,
+) -> SelectionHalf {
+    let Some(dir) = ai_path.parent().map(|parent| parent.join("profiles")) else {
+        return SelectionHalf::NotApplicable;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return SelectionHalf::NotApplicable;
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(profile) = crate::profile::parse_profile(stem, &text) {
+            if profile.provider.as_deref() == Some(old) {
+                names.push(stem.to_string());
+            }
+        }
+    }
+    if names.is_empty() {
+        return SelectionHalf::NotApplicable;
+    }
+    for name in names {
+        let changes = crate::profile::ProfileChanges {
+            provider: Some(Some(new.to_string())),
+            ..crate::profile::ProfileChanges::default()
+        };
+        if let Err(e) = crate::profile::update_profile(&dir, &name, &changes) {
+            return SelectionHalf::Failed(e.to_string());
+        }
+    }
+    SelectionHalf::Landed {
+        durability_uncertain: false,
+    }
+}
+
+/// Whether any readable profile selects `name` as its provider.
+/// Read directly from the profile files (no migration or transaction) so
+/// removal logic can run inside its own file transactions.
+pub(super) fn profiles_selecting(ai_path: &Path, name: &str) -> bool {
+    let Some(dir) = ai_path.parent().map(|parent| parent.join("profiles")) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(profile) = crate::profile::parse_profile(stem, &text) {
+            if profile.provider.as_deref() == Some(name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The strict deadline for definition writes:
 /// the persistence classes' management deadline
 /// (the append's and the panel's strict writes

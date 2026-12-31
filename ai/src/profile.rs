@@ -1,25 +1,19 @@
-//! Named configuration profiles (C1): the typed schema,
-//! strict validation, two-regime resolution, and atomic
-//! persistence for `profiles/<name>.toml` under the
-//! configuration root.
+//! Configuration profiles: the typed schema, strict
+//! validation, unified resolution, and atomic persistence
+//! for `profiles/<name>.toml` under the configuration root.
 //!
-//! The two regimes (assessment §9.2):
-//!
-//! - The built-in `default` profile has no file and
-//!   resolves exactly as gev always has — the legacy
-//!   walk over `ai.toml` plus the state slice
-//!   ([`crate::client::AiProviders::resolve_for_use`]).
-//! - A named profile is a CLOSED resolution: provider
-//!   and model selection, the user system-prompt layer
-//!   and the context policy come from the profile alone.
-//!   Mutable global behavioral state — the remembered
-//!   state pick, the remembered per-provider model
-//!   overrides, and `ai.toml`'s selector /
-//!   `system_prompt_extra` / `context_policy` — is never
-//!   consulted. Shared infrastructure still applies:
-//!   provider *definitions* (endpoint, auth, credential
-//!   reference), the credential store, and the
-//!   removal/auth-rejection selection blocks.
+//! Every profile — including `default` — is an ordinary profile
+//! file. The default name is only distinguished by automatic
+//! selection when no profile is specified; when its file has not
+//! been materialised yet it resolves as an empty profile (intrinsic
+//! defaults). Provider and model selection, the user system-prompt
+//! layer, the context policy and all behavioral limits come from
+//! the profile alone. Shared infrastructure still applies: provider
+//! *definitions* (endpoint, auth, credential reference), the
+//! credential store, and the removal/auth-rejection selection
+//! blocks. Legacy `ai.toml` profile fields and the legacy default
+//! state pick are migrated once into `profiles/default.toml` by
+//! [`load_profile`].
 //!
 //! A profile file can never carry key material: the
 //! schema is a whitelist — the four scalar keys plus
@@ -71,8 +65,8 @@ use crate::client::{
 };
 use crate::persist::{self, TransactOpts};
 
-/// The built-in profile's name. Reserved: no file in
-/// `profiles/` may use it.
+/// The automatically selected profile name when no profile is
+/// specified. It is an ordinary profile like any other.
 pub const DEFAULT_PROFILE: &str = "default";
 
 /// A frontend that can hold a profile assignment.
@@ -103,13 +97,11 @@ impl Frontend {
     }
 }
 
-/// One named profile: the four behavioral fields, each
-/// optional in the file, plus the typed capability
-/// configuration (C2). Under the closed regime an
-/// absent field takes its intrinsic default (see
-/// [`resolve_profile_config`]), never a legacy value;
-/// an absent capability likewise takes its intrinsic
-/// default (enabled).
+/// One profile: the behavioral fields, each optional in
+/// the file, plus the typed capability configuration.
+/// An absent field takes its intrinsic default (see
+/// [`resolve_profile_config`]); an absent capability
+/// likewise takes its intrinsic default (disabled).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Profile {
     pub name: String,
@@ -200,8 +192,8 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// The built-in default profile: no fields set, no
-    /// file behind it.
+    /// The empty default profile used when no
+    /// `profiles/default.toml` has been materialised yet.
     pub fn builtin_default() -> Profile {
         Profile {
             name: DEFAULT_PROFILE.to_string(),
@@ -221,22 +213,6 @@ impl Profile {
     }
 }
 
-/// Where a profile's definition came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProfileSource {
-    Builtin,
-    File,
-}
-
-impl ProfileSource {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            ProfileSource::Builtin => "builtin",
-            ProfileSource::File => "file",
-        }
-    }
-}
-
 /// Why a profile could not be loaded or used. Every
 /// variant is a refusal before dispatch (D4): no
 /// fallback to another profile ever happens implicitly.
@@ -245,9 +221,6 @@ pub enum ProfileError {
     /// The name violates the grammar or is a Windows
     /// reserved device name (C1.3).
     InvalidName { name: String, reason: String },
-    /// `default` names the built-in; it cannot be
-    /// created, overwritten or removed as a file.
-    ReservedName,
     /// The name is valid but no file exists for it.
     NotFound { name: String, path: PathBuf },
     /// The file exists but fails strict validation.
@@ -269,9 +242,6 @@ impl std::fmt::Display for ProfileError {
         match self {
             ProfileError::InvalidName { name, reason } => {
                 write!(f, "invalid profile name '{name}': {reason}")
-            }
-            ProfileError::ReservedName => {
-                write!(f, "'default' is the built-in profile and has no file")
             }
             ProfileError::NotFound { name, path } => write!(
                 f,
@@ -307,8 +277,7 @@ const WINDOWS_RESERVED: [&str; 22] = [
 /// Validate a profile name (assessment §2.2 + C1.3):
 /// `^[a-z0-9][a-z0-9_-]{0,63}$`, and not a Windows
 /// reserved device name. `default` is grammatically
-/// valid; callers that operate on files refuse it
-/// separately as [`ProfileError::ReservedName`].
+/// valid and is an ordinary profile name.
 pub fn validate_profile_name(name: &str) -> Result<(), ProfileError> {
     let invalid = |reason: &str| ProfileError::InvalidName {
         name: name.to_string(),
@@ -399,9 +368,6 @@ pub fn profiles_dir_problem(dir: &Path) -> Option<String> {
 /// root's `profiles/` as resolved by the caller).
 pub fn resolve_profile_path(dir: &Path, name: &str) -> Result<PathBuf, ProfileError> {
     validate_profile_name(name)?;
-    if name == DEFAULT_PROFILE {
-        return Err(ProfileError::ReservedName);
-    }
     guard_profiles_dir(dir)?;
     let path = profile_path(dir, name);
     let meta = match std::fs::symlink_metadata(&path) {
@@ -943,17 +909,255 @@ pub fn parse_profile(name: &str, text: &str) -> Result<Profile, ProfileError> {
     })
 }
 
-/// Load a profile by name from `dir`. `default` yields
-/// the built-in without touching the filesystem.
+/// Load a profile by name from `dir`. Every profile is an
+/// ordinary file under `profiles/`; the default name is
+/// auto-selected when no profile is specified and resolves as
+/// an empty profile before its first write or migration.
 pub fn load_profile(dir: &Path, name: &str) -> Result<Profile, ProfileError> {
+    migrate_legacy_default_profile(dir)?;
+    load_profile_raw(dir, name)
+}
+
+/// The raw file loader used after migration (and by migration
+/// itself), with no legacy `ai.toml`/state fallback.
+fn load_profile_raw(dir: &Path, name: &str) -> Result<Profile, ProfileError> {
     validate_profile_name(name)?;
-    if name == DEFAULT_PROFILE {
-        return Ok(Profile::builtin_default());
+    let path = profile_path(dir, name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let path = resolve_profile_path(dir, name)?;
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| ProfileError::Io(format!("profile '{name}': {e}")))?;
+            parse_profile(name, &text)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == DEFAULT_PROFILE => {
+            Ok(Profile::builtin_default())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(ProfileError::NotFound {
+            name: name.to_string(),
+            path,
+        }),
+        Err(e) => Err(ProfileError::Io(format!("profile '{name}': {e}"))),
     }
-    let path = resolve_profile_path(dir, name)?;
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| ProfileError::Io(format!("profile '{name}': {e}")))?;
-    parse_profile(name, &text)
+}
+
+fn valid_provider_name(value: Option<&toml::Value>) -> Option<String> {
+    value
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// One-time, non-destructive migration of legacy profile fields
+/// from `ai.toml` (and the legacy default-profile state pick)
+/// into `profiles/default.toml`. Existing explicit profile fields
+/// win and are never overwritten; a conflicting legacy key is
+/// left in `ai.toml` rather than silently discarded. Legacy keys
+/// are removed only after the profile write succeeds and only
+/// when their value is represented in the profile. After the
+/// first run the migrated keys are gone and this is a no-op.
+fn migrate_legacy_default_profile(dir: &Path) -> Result<(), ProfileError> {
+    let Some(root) = dir.parent() else {
+        return Ok(());
+    };
+    let ai_path = root.join("ai.toml");
+    let state_path = root.join("state.toml");
+    let default_path = profile_path(dir, DEFAULT_PROFILE);
+
+    let existing = match std::fs::symlink_metadata(&default_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Ok(());
+            }
+            let text = std::fs::read_to_string(&default_path)
+                .map_err(|e| ProfileError::Io(format!("profile 'default': {e}")))?;
+            match parse_profile(DEFAULT_PROFILE, &text) {
+                Ok(profile) => profile,
+                // A malformed existing profile is surfaced by the
+                // loader; never migrate over it or strip its source.
+                Err(_) => return Ok(()),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Profile::builtin_default(),
+        Err(e) => return Err(ProfileError::Io(format!("profile 'default': {e}"))),
+    };
+
+    let mut ai_provider: Option<String> = None;
+    let mut ai_model: Option<String> = None;
+    let mut ai_prompt: Option<String> = None;
+    let mut ai_policy: Option<ContextPolicy> = None;
+    let mut flat_provider = false;
+    let mut parsed_ai = false;
+    if let Ok(text) = std::fs::read_to_string(&ai_path) {
+        if let Ok(toml::Value::Table(table)) = toml::from_str::<toml::Value>(&text) {
+            parsed_ai = true;
+            let has_providers = table.get("providers").is_some();
+            flat_provider = ["base_url", "api_key_env", "auth", "credential"]
+                .iter()
+                .any(|key| table.contains_key(*key))
+                || (table.contains_key("model") && !has_providers);
+            ai_provider = valid_provider_name(table.get("provider"));
+            if !flat_provider {
+                ai_model = table
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            if let Some(text) = table
+                .get("system_prompt_extra")
+                .and_then(|v| v.as_str())
+            {
+                ai_prompt = Some(text.to_string());
+            }
+            if let Some(raw) = table
+                .get("context_policy")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+            {
+                ai_policy = match raw {
+                    "view" => Some(ContextPolicy::View),
+                    "folded" => Some(ContextPolicy::Folded),
+                    "full" => Some(ContextPolicy::Full),
+                    _ => None,
+                };
+            }
+        }
+    }
+
+    let mut state_provider: Option<String> = None;
+    let mut state_models: Vec<(String, String)> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(&state_path) {
+        if let Ok(toml::Value::Table(table)) = toml::from_str::<toml::Value>(&text) {
+            state_provider = valid_provider_name(table.get("ai_provider"));
+            if let Some(models) = table.get("ai_models").and_then(|v| v.as_table()) {
+                for (provider, value) in models {
+                    if let Some(model) = value
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        state_models.push((provider.clone(), model.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut changes = ProfileChanges::default();
+
+    let mut final_provider = existing.provider.clone();
+    if final_provider.is_none() {
+        if let Some(provider) = state_provider.clone().or_else(|| ai_provider.clone()) {
+            final_provider = Some(provider.clone());
+            changes.provider = Some(Some(provider));
+        }
+    }
+
+    let mut final_model = existing.model.clone();
+    if final_model.is_none() {
+        if let Some(provider) = final_provider.as_deref() {
+            let state_model = if state_provider
+                .as_deref()
+                .map_or(true, |picked| picked == provider)
+            {
+                state_models
+                    .iter()
+                    .find(|(name, _)| name == provider)
+                    .map(|(_, model)| model.clone())
+            } else {
+                None
+            };
+            if let Some(model) = state_model.or_else(|| ai_model.clone()) {
+                final_model = Some(model.clone());
+                changes.model = Some(Some(model));
+            }
+        }
+    }
+
+    let mut final_prompt = existing.system_prompt_extra.clone();
+    if final_prompt.is_none() {
+        if let Some(prompt) = ai_prompt.clone() {
+            final_prompt = Some(prompt.clone());
+            changes.system_prompt_extra = Some(Some(prompt));
+        }
+    }
+
+    let mut final_policy = existing.context_policy;
+    if final_policy.is_none() {
+        if let Some(policy) = ai_policy {
+            final_policy = Some(policy);
+            changes.context_policy = Some(Some(policy));
+        }
+    }
+
+    let mut remove_keys: Vec<&str> = Vec::new();
+    if parsed_ai {
+        if let Some(legacy) = &ai_provider {
+            if final_provider.as_deref() == Some(legacy.as_str()) {
+                remove_keys.push("provider");
+            }
+        }
+        if !flat_provider {
+            if let Some(legacy) = &ai_model {
+                if final_model.as_deref() == Some(legacy.as_str()) {
+                    remove_keys.push("model");
+                }
+            }
+        }
+        if let Some(legacy) = &ai_prompt {
+            if final_prompt.as_deref() == Some(legacy.as_str()) {
+                remove_keys.push("system_prompt_extra");
+            }
+        }
+        if let Some(legacy) = ai_policy {
+            if final_policy == Some(legacy) {
+                remove_keys.push("context_policy");
+            }
+        }
+    }
+
+    if changes != ProfileChanges::default() {
+        apply_profile_changes(dir, DEFAULT_PROFILE, &changes, true)?;
+    }
+    if !remove_keys.is_empty() {
+        remove_legacy_ai_profile_keys(&ai_path, &remove_keys)?;
+    }
+    Ok(())
+}
+
+fn remove_legacy_ai_profile_keys(ai_path: &Path, keys: &[&str]) -> Result<(), ProfileError> {
+    let opts = TransactOpts::default();
+    let result = persist::transact(
+        ai_path,
+        &opts,
+        |current: Option<&str>| -> Result<Option<String>, ProfileError> {
+            let Some(text) = current else {
+                return Ok(None);
+            };
+            let mut edited = text.to_string();
+            for key in keys {
+                edited = edit_top_level_scalar(&edited, key, None);
+            }
+            if edited == text {
+                return Ok(None);
+            }
+            toml::from_str::<toml::Value>(&edited).map_err(|e| {
+                ProfileError::Io(format!("ai.toml at {}: {e}", ai_path.display()))
+            })?;
+            Ok(Some(edited))
+        },
+    );
+    match result {
+        Ok(_) => Ok(()),
+        Err(persist::PersistError::Aborted(e)) => Err(e),
+        Err(e) => Err(ProfileError::Io(format!(
+            "ai.toml at {}: {e}",
+            ai_path.display()
+        ))),
+    }
 }
 
 /// One entry from enumerating the profiles directory.
@@ -974,18 +1178,24 @@ impl ProfileEntry {
     }
 }
 
-/// Enumerate profiles: the built-in first, then every
-/// `*.toml` file in `dir`, sorted by name. Files that
-/// cannot stand as profiles — malformed contents, an
-/// invalid or reserved name, a `default.toml` trying
-/// to shadow the built-in, a symlink — are reported
-/// as malformed entries, never silently omitted (D4,
-/// E1). A missing directory enumerates as just the
-/// built-in; a symlinked directory is not followed
-/// and also enumerates as just the built-in (its
-/// problem is reported by [`profiles_dir_problem`]).
+/// Enumerate profiles: `default` first (as the virtual empty
+/// entry when no file exists yet, otherwise as its ordinary
+/// file), then every other `*.toml` file in `dir`, sorted by
+/// name. Files that cannot stand as profiles — malformed
+/// contents, an invalid name, a symlink — are reported as
+/// malformed entries, never silently omitted (D4, E1). A
+/// missing directory enumerates as just the virtual default;
+/// a symlinked directory is not followed and also enumerates
+/// as just the default (its problem is reported by
+/// [`profiles_dir_problem`]).
 pub fn list_profiles(dir: &Path) -> Vec<ProfileEntry> {
-    let mut out = vec![ProfileEntry::Builtin];
+    let _ = migrate_legacy_default_profile(dir);
+    let has_default_file = std::fs::symlink_metadata(profile_path(dir, DEFAULT_PROFILE))
+        .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink());
+    let mut out = Vec::new();
+    if !has_default_file {
+        out.push(ProfileEntry::Builtin);
+    }
     if guard_profiles_dir(dir).is_err() {
         return out;
     }
@@ -1005,13 +1215,6 @@ pub fn list_profiles(dir: &Path) -> Vec<ProfileEntry> {
     names.sort();
     names.dedup();
     for name in names {
-        if name == DEFAULT_PROFILE {
-            out.push(ProfileEntry::Malformed {
-                name,
-                reason: "a file named 'default.toml' cannot shadow the built-in default profile; rename or remove it".to_string(),
-            });
-            continue;
-        }
         if let Err(e) = validate_profile_name(&name) {
             out.push(ProfileEntry::Malformed {
                 name,
@@ -1019,7 +1222,7 @@ pub fn list_profiles(dir: &Path) -> Vec<ProfileEntry> {
             });
             continue;
         }
-        match load_profile(dir, &name) {
+        match load_profile_raw(dir, &name) {
             Ok(p) => out.push(ProfileEntry::Valid(p)),
             Err(ProfileError::Malformed { reason, .. }) => {
                 out.push(ProfileEntry::Malformed { name, reason })
@@ -1380,9 +1583,6 @@ pub fn profile_template(name: &str) -> String {
 /// Never overwrites (the `create_new_file` discipline).
 pub fn create_profile_file(dir: &Path, name: &str, contents: &str) -> Result<PathBuf, ProfileError> {
     validate_profile_name(name)?;
-    if name == DEFAULT_PROFILE {
-        return Err(ProfileError::ReservedName);
-    }
     // Validate before writing: a created profile is
     // never born malformed.
     parse_profile(name, contents)?;
@@ -1403,10 +1603,11 @@ pub fn create_profile_file(dir: &Path, name: &str, contents: &str) -> Result<Pat
     }
 }
 
-/// Remove a profile file. Removing `default` is
-/// refused; removing a missing profile is `NotFound`.
-/// Assignments or sessions naming the removed profile
-/// are NOT rewritten — they refuse at resolution (D4).
+/// Remove a profile file. Removing a missing profile is
+/// `NotFound`; removing `default` simply leaves the virtual
+/// empty default profile. Assignments or sessions naming the
+/// removed profile are NOT rewritten — they refuse at
+/// resolution (D4).
 ///
 /// The removal runs under the profile's persistence
 /// lock, so a cooperating process's concurrent update
@@ -1416,9 +1617,6 @@ pub fn create_profile_file(dir: &Path, name: &str, contents: &str) -> Result<Pat
 /// a symlinked profiles *directory* still refuses.
 pub fn remove_profile(dir: &Path, name: &str) -> Result<(), ProfileError> {
     validate_profile_name(name)?;
-    if name == DEFAULT_PROFILE {
-        return Err(ProfileError::ReservedName);
-    }
     guard_profiles_dir(dir)?;
     let path = profile_path(dir, name);
     let meta = match std::fs::symlink_metadata(&path) {
@@ -1541,76 +1739,95 @@ pub fn update_profile(
     name: &str,
     changes: &ProfileChanges,
 ) -> Result<Profile, ProfileError> {
-    let path = resolve_profile_path(dir, name)?;
+    apply_profile_changes(dir, name, changes, name == DEFAULT_PROFILE)
+}
+
+/// Shared locked profile edit path. Named profiles must already
+/// exist unless `create_if_absent`; the default profile may
+/// materialise its file from the template header on first write.
+fn checked_profile_write_path(dir: &Path, name: &str) -> Result<PathBuf, ProfileError> {
+    validate_profile_name(name)?;
+    guard_profiles_dir(dir)?;
+    let path = profile_path(dir, name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(ProfileError::Symlink {
+                name: name.to_string(),
+                path,
+            })
+        }
+        Ok(meta) if !meta.is_file() => Err(ProfileError::Io(format!(
+            "profile '{name}' at {} is not a regular file",
+            path.display()
+        ))),
+        Ok(_) => Ok(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path),
+        Err(e) => Err(ProfileError::Io(format!("profile '{name}': {e}"))),
+    }
+}
+
+fn apply_profile_changes(
+    dir: &Path,
+    name: &str,
+    changes: &ProfileChanges,
+    create_if_absent: bool,
+) -> Result<Profile, ProfileError> {
+    let path = checked_profile_write_path(dir, name)?;
     let changes = changes.clone();
     let name_owned = name.to_string();
     let outcome = persist::transact(
         &path,
         &TransactOpts::default(),
         |current: Option<&str>| -> Result<Option<String>, ProfileError> {
-            let text = current.ok_or_else(|| ProfileError::NotFound {
-                name: name_owned.clone(),
-                path: path.clone(),
-            })?;
-            // The standing file must itself be valid
-            // before it is edited.
-            parse_profile(&name_owned, text)?;
-            let edited = edit_profile_text(text, &changes);
-            let parsed = parse_profile(&name_owned, &edited)?;
-            let _ = parsed;
-            Ok(Some(edited))
+            let (base, existed) = match current {
+                Some(text) => {
+                    parse_profile(&name_owned, text)?;
+                    (text.to_string(), true)
+                }
+                None => {
+                    if !create_if_absent {
+                        if name_owned == DEFAULT_PROFILE {
+                            return Ok(None);
+                        }
+                        return Err(ProfileError::NotFound {
+                            name: name_owned.clone(),
+                            path: path.clone(),
+                        });
+                    }
+                    (profile_template_header(&name_owned), false)
+                }
+            };
+            let edited = edit_profile_text(&base, &changes);
+            parse_profile(&name_owned, &edited)?;
+            if existed && edited == base {
+                Ok(None)
+            } else if !existed && !create_if_absent {
+                Ok(None)
+            } else {
+                Ok(Some(edited))
+            }
         },
     );
     match outcome {
-        Ok(_) => load_profile(dir, name),
+        Ok(_) => load_profile_raw(dir, name),
         Err(persist::PersistError::Aborted(e)) => Err(e),
         Err(e) => Err(ProfileError::Io(format!("profile '{name}': {e}"))),
     }
 }
 
-/// Load a profile for the settings core and runtime resolution: named
-/// profiles use the normal loader; the built-in `default` reads a
-/// materialised `default.toml` when one exists and otherwise yields the
-/// built-in profile.
+/// Load a profile for runtime resolution: identical to [`load_profile`]
+/// for every profile, including the one-time legacy migration.
 pub fn load_profile_effective(dir: &Path, name: &str) -> Result<Profile, ProfileError> {
-    load_profile_for_settings(dir, name)
+    load_profile(dir, name)
 }
 
-/// Load a profile for the settings core: named profiles use the normal
-/// loader; the built-in `default` reads a materialised `default.toml` when
-/// one exists and otherwise yields the built-in profile.
+/// Load a profile for the settings core; every profile uses the
+/// same loader, including the one-time legacy migration.
 pub(crate) fn load_profile_for_settings(
     dir: &Path,
     name: &str,
 ) -> Result<Profile, ProfileError> {
-    validate_profile_name(name)?;
-    if name != DEFAULT_PROFILE {
-        return load_profile(dir, name);
-    }
-    guard_profiles_dir(dir)?;
-    let path = profile_path(dir, name);
-    let meta = match std::fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Profile::builtin_default())
-        }
-        Err(e) => return Err(ProfileError::Io(format!("profile '{name}': {e}"))),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(ProfileError::Symlink {
-            name: name.to_string(),
-            path,
-        });
-    }
-    if !meta.is_file() {
-        return Err(ProfileError::Io(format!(
-            "profile '{name}' at {} is not a regular file",
-            path.display()
-        )));
-    }
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| ProfileError::Io(format!("profile '{name}': {e}")))?;
-    parse_profile(name, &text)
+    load_profile(dir, name)
 }
 
 /// Settings-core profile update: named profiles go through
@@ -1624,63 +1841,7 @@ pub(crate) fn apply_profile_changes_for_settings(
     changes: &ProfileChanges,
     create_if_absent: bool,
 ) -> Result<Profile, ProfileError> {
-    validate_profile_name(name)?;
-    if name != DEFAULT_PROFILE {
-        return update_profile(dir, name, changes);
-    }
-    guard_profiles_dir(dir)?;
-    let path = profile_path(dir, name);
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(ProfileError::Symlink {
-                name: name.to_string(),
-                path,
-            })
-        }
-        Ok(meta) if !meta.is_file() => {
-            return Err(ProfileError::Io(format!(
-                "profile '{name}' at {} is not a regular file",
-                path.display()
-            )))
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(ProfileError::Io(format!("profile '{name}': {e}"))),
-    }
-    let changes = changes.clone();
-    let name_owned = name.to_string();
-    let outcome = persist::transact(
-        &path,
-        &TransactOpts::default(),
-        |current: Option<&str>| -> Result<Option<String>, ProfileError> {
-            let base = match current {
-                Some(text) => {
-                    parse_profile(&name_owned, text)?;
-                    text.to_string()
-                }
-                None => {
-                    if !create_if_absent {
-                        return Ok(None);
-                    }
-                    profile_template_header(&name_owned)
-                }
-            };
-            let edited = edit_profile_text(&base, &changes);
-            parse_profile(&name_owned, &edited)?;
-            if current.is_some() && current == Some(edited.as_str()) {
-                Ok(None)
-            } else if current.is_none() && !create_if_absent {
-                Ok(None)
-            } else {
-                Ok(Some(edited))
-            }
-        },
-    );
-    match outcome {
-        Ok(_) => load_profile_for_settings(dir, name),
-        Err(persist::PersistError::Aborted(e)) => Err(e),
-        Err(e) => Err(ProfileError::Io(format!("profile '{name}': {e}"))),
-    }
+    apply_profile_changes(dir, name, changes, create_if_absent)
 }
 
 /// Edit one top-level scalar in `ai.toml` text with the same
@@ -2902,7 +3063,7 @@ fn find_assignment(text: &str, key: &str) -> Option<AssignmentSpan> {
     None
 }
 
-/// Record a provider/model selection INTO a named
+/// Record a provider/model selection INTO a
 /// profile (the profile-scoped write of §9.3): the
 /// provider is set; an explicit model is set with it;
 /// with no explicit model, the profile's model is
@@ -2917,7 +3078,7 @@ pub fn record_selection(
     provider: &str,
     model: Option<&str>,
 ) -> Result<Profile, ProfileError> {
-    let path = resolve_profile_path(dir, name)?;
+    let path = checked_profile_write_path(dir, name)?;
     let name_owned = name.to_string();
     let provider_owned = provider.to_string();
     let model_owned = model.map(str::to_string);
@@ -2927,15 +3088,22 @@ pub fn record_selection(
     // INSIDE the transaction, under its lock (E1:
     // deciding from a load taken before the lock let
     // a concurrent edit be silently overridden).
+    let allow_new = name == DEFAULT_PROFILE;
     let outcome = persist::transact(
         &path,
         &TransactOpts::default(),
         |current: Option<&str>| -> Result<Option<String>, ProfileError> {
-            let text = current.ok_or_else(|| ProfileError::NotFound {
-                name: name_owned.clone(),
-                path: path.clone(),
-            })?;
-            let current_profile = parse_profile(&name_owned, text)?;
+            let (text, existed) = match current {
+                Some(text) => (text.to_string(), true),
+                None if allow_new => (profile_template_header(&name_owned), false),
+                None => {
+                    return Err(ProfileError::NotFound {
+                        name: name_owned.clone(),
+                        path: path.clone(),
+                    })
+                }
+            };
+            let current_profile = parse_profile(&name_owned, &text)?;
             let provider_changed = current_profile.provider.as_deref()
                 != Some(provider_owned.as_str());
             let changes = ProfileChanges {
@@ -2947,9 +3115,13 @@ pub fn record_selection(
                 },
                 ..ProfileChanges::default()
             };
-            let edited = edit_profile_text(text, &changes);
+            let edited = edit_profile_text(&text, &changes);
             parse_profile(&name_owned, &edited)?;
-            Ok(Some(edited))
+            if existed && edited == text {
+                Ok(None)
+            } else {
+                Ok(Some(edited))
+            }
         },
     );
     match outcome {
@@ -2986,7 +3158,7 @@ pub enum ModelPick {
     },
 }
 
-/// Persist a model pick INTO a named profile — the
+/// Persist a model pick INTO a profile — the
 /// ONE model-selection persistence operation both
 /// hosts use (E2/N2). The provider association is
 /// validated from the file's contents INSIDE the
@@ -3003,20 +3175,27 @@ pub fn record_model_pick(
     provider: &str,
     model: &str,
 ) -> Result<ModelPick, ProfileError> {
-    let path = resolve_profile_path(dir, name)?;
+    let path = checked_profile_write_path(dir, name)?;
     let name_owned = name.to_string();
     let provider_owned = provider.to_string();
     let model_owned = model.to_string();
     let mut outcome = ModelPick::ModelOnly;
+    let allow_new = name == DEFAULT_PROFILE;
     let result = persist::transact(
         &path,
         &TransactOpts::default(),
         |current: Option<&str>| -> Result<Option<String>, ProfileError> {
-            let text = current.ok_or_else(|| ProfileError::NotFound {
-                name: name_owned.clone(),
-                path: path.clone(),
-            })?;
-            let current_profile = parse_profile(&name_owned, text)?;
+            let (text, existed) = match current {
+                Some(text) => (text.to_string(), true),
+                None if allow_new => (profile_template_header(&name_owned), false),
+                None => {
+                    return Err(ProfileError::NotFound {
+                        name: name_owned.clone(),
+                        path: path.clone(),
+                    })
+                }
+            };
+            let current_profile = parse_profile(&name_owned, &text)?;
             let changes = match current_profile.provider.as_deref() {
                 Some(named) if named == provider_owned => {
                     outcome = ModelPick::ModelOnly;
@@ -3040,9 +3219,13 @@ pub fn record_model_pick(
                     }
                 }
             };
-            let edited = edit_profile_text(text, &changes);
+            let edited = edit_profile_text(&text, &changes);
             parse_profile(&name_owned, &edited)?;
-            Ok(Some(edited))
+            if existed && edited == text {
+                Ok(None)
+            } else {
+                Ok(Some(edited))
+            }
         },
     );
     match result {
@@ -3152,29 +3335,19 @@ fn apply_profile_limits(cfg: &mut AiConfig, profile: &Profile) {
         .unwrap_or_default();
 }
 
-/// Resolve the effective configuration under a
-/// profile — the ONE profile-aware resolution entry
-/// every host uses.
-///
-/// - `default`: the legacy walk, unchanged
-///   ([`AiProviders::resolve_for_use`]).
-/// - Named: the closed regime of §9.2. The result's
-///   `profile_name` records the profile; a blocked or
-///   rejected selected provider yields the blocked
-///   stand-in (carrying the profile's own prompt layer
-///   and policy); a profile naming an undefined
-///   provider is an `Err` — never a fallthrough (D4).
+/// Resolve the effective configuration under a profile — the
+/// ONE profile-aware resolution entry every host uses, for
+/// `default` and named profiles alike. The result's
+/// `profile_name` records the profile; a blocked or rejected
+/// selected provider yields an `Err`; a profile naming an
+/// undefined provider is an `Err` — never a fallthrough (D4).
+/// The profile's prompt layer, context policy, limits and
+/// capabilities apply uniformly.
 pub fn resolve_profile_config(
     providers: &AiProviders,
     slice: &AiSlice,
     profile: &Profile,
 ) -> Result<AiConfig, String> {
-    if profile.is_default() {
-        let mut cfg = providers.resolve_for_use(slice)?;
-        cfg.profile_name = DEFAULT_PROFILE.to_string();
-        apply_profile_limits(&mut cfg, profile);
-        return Ok(cfg);
-    }
     let merged = providers.merged_with_state(slice);
     let extra = profile.system_prompt_extra.as_deref().unwrap_or_default();
     let policy = profile.context_policy.unwrap_or_default();
@@ -3195,6 +3368,18 @@ pub fn resolve_profile_config(
             "the selected provider '{}' is blocked: {}",
             block.provider_name, block.reason
         ));
+    }
+    if profile.provider.is_none() {
+        if let Some(block) = merged
+            .selection_blocks
+            .iter()
+            .find(|b| merged.provider_named(&b.provider_name).is_none())
+        {
+            return Err(format!(
+                "the selected provider '{}' is blocked: {}",
+                block.provider_name, block.reason
+            ));
+        }
     }
     let Some(provider) = merged.provider_named(&name) else {
         if let Some(rejection) = merged.auth_rejections.iter().find(|r| r.name == name) {
@@ -3234,12 +3419,9 @@ pub fn resolve_profile_config(
 /// An explicit `--model` always wins. A `--provider`
 /// naming a DIFFERENT provider than the config's
 /// resolves that provider with ITS OWN definition
-/// default model under a named profile — the previous
-/// provider's model (the profile's included) never
-/// carries over. Under the default profile the legacy
-/// A8f semantics apply (the caller uses
-/// `crate::client`'s walk instead); this function is
-/// the named-profile path.
+/// default model — the previous provider's model
+/// (the profile's included) never carries over. Every
+/// profile, including `default`, uses this same path.
 pub fn apply_profile_overrides(
     providers: &AiProviders,
     slice: &AiSlice,
@@ -3805,7 +3987,7 @@ mod tests {
     }
 
     #[test]
-    fn closed_regime_ignores_legacy_state() {
+    fn every_profile_ignores_legacy_state() {
         let mut slice = AiSlice::default();
         slice.provider = Some("Beta".to_string());
         slice.set_model("Alpha", "legacy-override");
@@ -3828,9 +4010,10 @@ mod tests {
         assert_eq!(cfg.model, "a-1");
         assert_eq!(cfg.system_prompt_extra, "");
         assert_eq!(cfg.context_policy, ContextPolicy::View);
-        // The default profile keeps the legacy walk.
+        // The default profile uses the same resolution, not the legacy pick.
         let cfg = resolve_profile_config(&providers, &slice, &Profile::builtin_default()).unwrap();
-        assert_eq!(cfg.provider_name, "Beta");
+        assert_eq!(cfg.provider_name, "Alpha");
+        assert_eq!(cfg.model, "a-1");
         assert_eq!(cfg.profile_name, "default");
     }
 
@@ -4217,7 +4400,7 @@ mod tests {
     }
 
     #[test]
-    fn e1_enumeration_surfaces_reserved_and_builtin_files() {
+    fn e1_enumeration_surfaces_invalid_and_default_files() {
         let dir = crate::temp::TestDir::new("gev-e1-enum");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("con.toml"), "provider = \"Alpha\"\n").unwrap();
@@ -4228,8 +4411,12 @@ mod tests {
             "{entries:?}"
         );
         assert!(
-            entries.iter().any(|e| matches!(e, ProfileEntry::Malformed { name, .. } if name == "default")),
+            entries.iter().any(|e| matches!(e, ProfileEntry::Valid(p) if p.name == "default")),
             "{entries:?}"
+        );
+        assert!(
+            !entries.iter().any(|e| matches!(e, ProfileEntry::Builtin)),
+            "default is enumerated as its ordinary file: {entries:?}"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -4288,9 +4475,147 @@ mod tests {
         ));
         assert!(matches!(
             remove_profile(&pdir, "default"),
-            Err(ProfileError::ReservedName)
+            Err(ProfileError::NotFound { .. })
         ));
+        // default is an ordinary profile name for create/remove.
+        create_profile_file(&pdir, "default", "").unwrap();
+        assert!(load_profile(&pdir, "default").is_ok());
+        remove_profile(&pdir, "default").unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    fn fixture(tag: &str) -> (crate::temp::TestDir, PathBuf, PathBuf, PathBuf) {
+        let root = crate::temp::TestDir::new(tag);
+        let profiles = root.join("profiles");
+        let ai = root.join("ai.toml");
+        let state = root.join("state.toml");
+        (root, profiles, ai, state)
+    }
+
+    const PROVIDERS: &str = "[[providers]]\nname = \"Alpha\"\nbase_url = \"http://a/v1\"\nmodel = \"a-1\"\nauth = \"none\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"http://b/v1\"\nmodel = \"b-1\"\nauth = \"none\"\n";
+
+    #[test]
+    fn legacy_ai_toml_profile_fields_migrate_non_destructively_and_idempotently() {
+        let (_root, profiles, ai, _state) = fixture("gev-migrate-ai");
+        std::fs::create_dir_all(&profiles).unwrap();
+        let ai_text = format!(
+            "# keep\nprovider = \"Beta\"\nmodel = \"b-custom\"\nsystem_prompt_extra = \"be brief\"\ncontext_policy = \"folded\"\nsfx = \"on\"\n\n{PROVIDERS}"
+        );
+        std::fs::write(&ai, &ai_text).unwrap();
+        let default_file = profiles.join("default.toml");
+        assert!(!default_file.exists());
+
+        let loaded = load_profile(&profiles, "default").unwrap();
+        assert_eq!(loaded.provider.as_deref(), Some("Beta"));
+        assert_eq!(loaded.model.as_deref(), Some("b-custom"));
+        assert_eq!(loaded.system_prompt_extra.as_deref(), Some("be brief"));
+        assert_eq!(loaded.context_policy, Some(ContextPolicy::Folded));
+        assert!(default_file.exists());
+
+        let ai_after = std::fs::read_to_string(&ai).unwrap();
+        let value: toml::Value = toml::from_str(&ai_after).unwrap();
+        let table = value.as_table().unwrap();
+        for key in ["provider", "model", "system_prompt_extra", "context_policy"] {
+            assert!(!table.contains_key(key), "{key} remained: {ai_after}");
+        }
+        assert_eq!(table.get("sfx").and_then(|v| v.as_str()), Some("on"));
+        assert!(ai_after.contains("# keep"), "{ai_after}");
+        assert!(ai_after.contains("[[providers]]"), "{ai_after}");
+
+        // Idempotent: another load changes neither file.
+        let profile_before = std::fs::read_to_string(&default_file).unwrap();
+        let loaded_again = load_profile(&profiles, "default").unwrap();
+        assert_eq!(loaded_again, loaded);
+        assert_eq!(std::fs::read_to_string(&default_file).unwrap(), profile_before);
+        assert_eq!(std::fs::read_to_string(&ai).unwrap(), ai_after);
+
+        // Resolution uses the migrated profile fields.
+        let providers = AiProviders::from_toml_str_checked(&ai_after).unwrap();
+        let cfg =
+            resolve_profile_config(&providers, &AiSlice::default(), &loaded_again).unwrap();
+        assert_eq!(cfg.provider_name, "Beta");
+        assert_eq!(cfg.model, "b-custom");
+        assert_eq!(cfg.system_prompt_extra, "be brief");
+        assert_eq!(cfg.context_policy, ContextPolicy::Folded);
+    }
+
+    #[test]
+    fn existing_default_profile_wins_and_conflicting_legacy_keys_are_kept() {
+        let (_root, profiles, ai, _state) = fixture("gev-migrate-conflict");
+        std::fs::create_dir_all(&profiles).unwrap();
+        let default_file = profiles.join("default.toml");
+        let existing = "provider = \"Alpha\"\nmodel = \"a-1\"\nsystem_prompt_extra = \"old\"\ncontext_policy = \"folded\"\n";
+        std::fs::write(&default_file, existing).unwrap();
+        let ai_text = format!(
+            "provider = \"Beta\"\nmodel = \"b-custom\"\nsystem_prompt_extra = \"new\"\ncontext_policy = \"full\"\n{PROVIDERS}"
+        );
+        std::fs::write(&ai, &ai_text).unwrap();
+
+        let loaded = load_profile(&profiles, "default").unwrap();
+        assert_eq!(loaded.provider.as_deref(), Some("Alpha"));
+        assert_eq!(loaded.model.as_deref(), Some("a-1"));
+        assert_eq!(loaded.system_prompt_extra.as_deref(), Some("old"));
+        assert_eq!(loaded.context_policy, Some(ContextPolicy::Folded));
+        assert_eq!(std::fs::read_to_string(&default_file).unwrap(), existing);
+
+        let ai_after = std::fs::read_to_string(&ai).unwrap();
+        let value: toml::Value = toml::from_str(&ai_after).unwrap();
+        let table = value.as_table().unwrap();
+        assert_eq!(table.get("provider").and_then(|v| v.as_str()), Some("Beta"));
+        assert_eq!(table.get("model").and_then(|v| v.as_str()), Some("b-custom"));
+        assert_eq!(
+            table.get("system_prompt_extra").and_then(|v| v.as_str()),
+            Some("new")
+        );
+        assert_eq!(
+            table.get("context_policy").and_then(|v| v.as_str()),
+            Some("full")
+        );
+        assert!(ai_after.contains("[[providers]]"), "{ai_after}");
+    }
+
+    #[test]
+    fn legacy_state_pick_and_model_migrate_and_only_missing_fields_are_filled() {
+        let (_root, profiles, ai, state) = fixture("gev-migrate-state");
+        std::fs::create_dir_all(&profiles).unwrap();
+        let ai_text = format!("system_prompt_extra = \"legacy\"\n{PROVIDERS}");
+        std::fs::write(&ai, ai_text).unwrap();
+        std::fs::write(
+            &state,
+            "ai_provider = \"Beta\"\n\n[ai_models]\n\"Beta\" = \"b-override\"\n\"Alpha\" = \"a-override\"\n",
+        )
+        .unwrap();
+        let state_before = std::fs::read_to_string(&state).unwrap();
+
+        let loaded = load_profile(&profiles, "default").unwrap();
+        assert_eq!(loaded.provider.as_deref(), Some("Beta"));
+        assert_eq!(loaded.model.as_deref(), Some("b-override"));
+        assert_eq!(loaded.system_prompt_extra.as_deref(), Some("legacy"));
+        assert_eq!(
+            std::fs::read_to_string(&state).unwrap(),
+            state_before,
+            "migration leaves the legacy state source intact"
+        );
+        let ai_after = std::fs::read_to_string(&ai).unwrap();
+        assert!(!ai_after.contains("system_prompt_extra"), "{ai_after}");
+
+        // A profile provider already present is not overwritten by a
+        // conflicting legacy state pick; its missing model can still
+        // receive a state override keyed by that provider.
+        std::fs::write(profiles.join("default.toml"), "provider = \"Alpha\"\n").unwrap();
+        std::fs::write(
+            &state,
+            "ai_provider = \"Alpha\"\n\n[ai_models]\n\"Alpha\" = \"a-state\"\n",
+        )
+        .unwrap();
+        let loaded = load_profile(&profiles, "default").unwrap();
+        assert_eq!(loaded.provider.as_deref(), Some("Alpha"));
+        assert_eq!(loaded.model.as_deref(), Some("a-state"));
     }
 }
 

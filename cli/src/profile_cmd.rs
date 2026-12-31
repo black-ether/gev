@@ -44,8 +44,8 @@ opt-out, and shell = true states the default explicitly. For a
 one-invocation opt-out without editing a profile, use
 `gev --no-shell \"task\"`; -a/--agent is accepted and does nothing.
 Provider definitions and credentials
-are shared and stay under `gev model`. The built-in 'default' profile is
-gev's historical behavior and has no file.
+are shared and stay under `gev model`. The 'default' profile is an
+ordinary profile, selected automatically when no other profile is chosen.
 ";
 
 /// The route entry: resolve the configuration paths,
@@ -103,7 +103,7 @@ pub fn profile_command(
             &args[2..],
         ),
         "copy" if args.len() == 3 => {
-            copy_profile_cmd(prompt, ai_path, state_path, profiles_dir, &args[1], &args[2])
+            copy_profile_cmd(prompt, profiles_dir, &args[1], &args[2])
         }
         "rm" if args.len() == 2 => remove_profile_cmd(prompt, state_path, profiles_dir, &args[1]),
         "use" if args.len() == 2 || args.len() == 3 => assign_profile_cmd(
@@ -134,8 +134,8 @@ fn load_slice(prompt: &mut dyn Prompt, state_path: Option<&Path>) -> Result<AiSl
 
 fn list_profiles(prompt: &mut dyn Prompt, paths: Option<(&Path, Option<&Path>, Option<&Path>)>) -> i32 {
     let Some((_, state_path, profiles_dir)) = paths else {
-        // No resolvable config root: only the built-in exists.
-        println!("  default (built-in)");
+        // No resolvable config root: only the virtual default exists.
+        println!("  default (no file yet)");
         return 0;
     };
     let slice = match load_slice(prompt, state_path) {
@@ -155,7 +155,7 @@ fn list_profiles(prompt: &mut dyn Prompt, paths: Option<(&Path, Option<&Path>, O
     }
     for entry in profile::list_profiles(&dir) {
         match &entry {
-            ProfileEntry::Builtin => println!("  default (built-in)"),
+            ProfileEntry::Builtin => println!("  default (no file yet)"),
             ProfileEntry::Valid(p) => {
                 let provider = p.provider.as_deref().unwrap_or("(first defined)");
                 println!("  {} — provider {provider}", p.name);
@@ -190,44 +190,29 @@ fn show_profile(
             return 1;
         }
     };
-    let default_file = profiles_dir.join("default.toml").exists();
-    if loaded.is_default() {
-        if default_file {
-            println!(
-                "profile 'default' ({})",
-                profile::profile_path(profiles_dir, name).display()
-            );
-        } else {
-            println!("profile 'default' (built-in — gev's historical behavior, no file)");
-        }
-    } else {
-        println!(
-            "profile '{}' ({})",
-            loaded.name,
-            profile::profile_path(profiles_dir, name).display()
-        );
-    }
-    let show_rows = !loaded.is_default() || default_file;
-    if show_rows {
-        let mut group: Option<gev_ai::settings::Group> = None;
-        for state in states
-            .iter()
-            .filter(|state| state.def.scope == Scope::Profile)
-        {
-            if group != Some(state.def.group) {
-                group = Some(state.def.group);
-                if let Some(note) =
-                    gev_ai::settings::group_status_note(&states, state.def.group)
-                {
-                    println!("  [{note}]");
-                }
+    println!(
+        "profile '{}' ({})",
+        loaded.name,
+        profile::profile_path(profiles_dir, name).display()
+    );
+    let mut group: Option<gev_ai::settings::Group> = None;
+    for state in states
+        .iter()
+        .filter(|state| state.def.scope == Scope::Profile)
+    {
+        if group != Some(state.def.group) {
+            group = Some(state.def.group);
+            if let Some(note) =
+                gev_ai::settings::group_status_note(&states, state.def.group)
+            {
+                println!("  [{note}]");
             }
-            println!(
-                "  {}: {}",
-                state.def.key,
-                crate::config_cmd::profile_show_value(state)
-            );
         }
+        println!(
+            "  {}: {}",
+            state.def.key,
+            crate::config_cmd::profile_show_value(state)
+        );
     }
     // The effective resolution, when a configuration
     // exists to resolve against.
@@ -272,10 +257,6 @@ fn create_profile_cmd(
         prompt.note(&format!("gev: {e}"));
         return 1;
     }
-    if name == DEFAULT_PROFILE {
-        prompt.note("gev: 'default' is the built-in profile and cannot be created.");
-        return 1;
-    }
     enum Source {
         Template,
         Effective,
@@ -295,17 +276,8 @@ fn create_profile_cmd(
     let contents = match source {
         Source::Template => profile::profile_template(name),
         Source::From(other) => {
-            if other == DEFAULT_PROFILE {
-                return capture_effective(prompt, ai_path, state_path, profiles_dir, name);
-            }
-            // E1: a capture writes the source's
-            // EFFECTIVE values, frozen — never its
-            // raw omissions. Rendering the source's
-            // fields directly wrote `provider = ""`
-            // for an omitted provider under a header
-            // claiming a frozen snapshot, while the
-            // result still resolved dynamically to
-            // whatever provider was first defined.
+            // A capture writes the source's EFFECTIVE values, frozen —
+            // never its raw omissions, for default and named profiles alike.
             return capture_from_profile(
                 prompt, ai_path, state_path, profiles_dir, name, &other,
             );
@@ -364,26 +336,6 @@ fn capture_effective(
             return 1;
         }
     };
-    let source_is_default = cfg.profile_name == DEFAULT_PROFILE;
-    // C1.2 disclosure: under the default profile the
-    // CLI never applies system_prompt_extra to its
-    // asks (the legacy pin), while a named profile
-    // applies it in both hosts. Capturing a non-empty
-    // prompt from the default profile therefore
-    // CHANGES CLI wire behavior under the new profile;
-    // say so.
-    let disclosure = if source_is_default && !cfg.system_prompt_extra.is_empty() {
-        Some(
-            "Note: this capture carries a system_prompt_extra. Under the default \
-             profile, gev's CLI asks do not apply it (only gev-editor does); under \
-             this named profile it WILL apply in both gev and gev-editor. The \
-             captured values are the resolved configuration — CLI behavior under \
-             the new profile differs in exactly this respect."
-                .to_string(),
-        )
-    } else {
-        None
-    };
     let captured = Profile {
         name: name.to_string(),
         provider: Some(cfg.provider_name.clone()),
@@ -427,7 +379,7 @@ fn capture_effective(
         capabilities: cfg.capabilities,
         shell_explicit: true,
     };
-    let contents = profile::render_capture(&captured, disclosure.as_deref());
+    let contents = profile::render_capture(&captured, None);
     match profile::create_profile_file(profiles_dir, name, &contents) {
         Ok(path) => {
             println!(
@@ -436,9 +388,6 @@ fn capture_effective(
                 cfg.provider_name,
                 if cfg.model.is_empty() { "(no model)" } else { &cfg.model }
             );
-            if let Some(note) = &disclosure {
-                println!("gev: {note}");
-            }
             0
         }
         Err(e) => {
@@ -551,37 +500,33 @@ fn capture_from_profile(
 
 fn copy_profile_cmd(
     prompt: &mut dyn Prompt,
-    ai_path: &Path,
-    state_path: Option<&Path>,
     profiles_dir: &Path,
     from: &str,
     to: &str,
 ) -> i32 {
-    if from == DEFAULT_PROFILE {
-        // §9.6 as contracted (E1): copying FROM the
-        // built-in default IS the capture — the
-        // effective configuration under the default
-        // regime, frozen into the new profile (with
-        // the C1.2 disclosure when it applies).
-        return capture_effective(prompt, ai_path, state_path, profiles_dir, to);
-    }
-    let source_path = match profile::resolve_profile_path(profiles_dir, from) {
-        Ok(path) => path,
+    // Validate the source before duplicating it: a copy is never born
+    // malformed either. An unmaterialised default copies as its empty
+    // profile representation; a missing named profile refuses.
+    let loaded = match profile::load_profile(profiles_dir, from) {
+        Ok(profile) => profile,
         Err(e) => {
             prompt.note(&format!("gev: {e}"));
             return 1;
         }
     };
-    // Validate the source before duplicating it: a copy
-    // is never born malformed either.
-    if let Err(e) = profile::load_profile(profiles_dir, from) {
-        prompt.note(&format!("gev: {e}"));
-        return 1;
-    }
-    let text = match std::fs::read_to_string(&source_path) {
-        Ok(text) => text,
+    let text = match profile::resolve_profile_path(profiles_dir, from) {
+        Ok(source_path) => match std::fs::read_to_string(&source_path) {
+            Ok(text) => text,
+            Err(e) => {
+                prompt.note(&format!("gev: profile '{from}' could not be read: {e}"));
+                return 1;
+            }
+        },
+        Err(profile::ProfileError::NotFound { .. }) if from == DEFAULT_PROFILE => {
+            profile::render_profile(&loaded, None)
+        }
         Err(e) => {
-            prompt.note(&format!("gev: profile '{from}' could not be read: {e}"));
+            prompt.note(&format!("gev: {e}"));
             return 1;
         }
     };
@@ -804,7 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn capture_discloses_the_cli_prompt_difference() {
+    fn capture_freezes_the_default_prompt_without_a_stale_disclosure() {
         let home = Home::new("capture");
         let (code, _) = home.run(&["create", "snap", "--from-effective"]);
         assert_eq!(code, 0);
@@ -812,10 +757,9 @@ mod tests {
         // Resolved values are captured explicitly...
         assert!(text.contains("provider = \"Alpha\""), "{text}");
         assert!(text.contains("system_prompt_extra = \"legacy prompt\""), "{text}");
-        // ...and the C1.2 disclosure rides in the file:
-        // under default the CLI does not apply the
-        // prompt; under this profile it will.
-        assert!(text.contains("do not apply it"), "{text}");
+        // The default CLI now applies the same prompt layer,
+        // so no CLI-difference disclosure is emitted.
+        assert!(!text.contains("do not apply it"), "{text}");
         let loaded = profile::load_profile(&home.paths().2, "snap").unwrap();
         assert_eq!(loaded.provider.as_deref(), Some("Alpha"));
         assert_eq!(loaded.system_prompt_extra.as_deref(), Some("legacy prompt"));
@@ -823,28 +767,26 @@ mod tests {
     }
 
     #[test]
-    fn copy_and_reserved_names() {
+    fn copy_and_default_name_are_ordinary() {
         let home = Home::new("copy");
+        assert_eq!(home.run(&["create", "default"]).0, 0);
         assert_eq!(home.run(&["create", "one"]).0, 0);
         assert_eq!(home.run(&["copy", "one", "two"]).0, 0);
         assert_eq!(home.run(&["create", "default"]).0, 1);
-        assert_eq!(home.run(&["rm", "default"]).0, 1);
+        assert_eq!(home.run(&["rm", "default"]).0, 0);
         std::fs::remove_dir_all(&home.root).ok();
     }
 
     #[test]
-    fn e1_copy_default_is_the_capture() {
-        // §9.6 as contracted (E1): `copy default`
-        // captures the effective configuration —
-        // it does not refuse with a pointer.
+    fn copy_default_copies_the_migrated_default_profile_file() {
         let home = Home::new("e1-copy-default");
         assert_eq!(home.run(&["copy", "default", "three"]).0, 0);
         let loaded = profile::load_profile(&home.paths().2, "three").unwrap();
-        assert_eq!(loaded.provider.as_deref(), Some("Alpha"));
+        assert_eq!(loaded.provider.as_deref(), None);
         assert_eq!(
             loaded.system_prompt_extra.as_deref(),
             Some("legacy prompt"),
-            "the capture froze the effective values"
+            "the default profile's migrated contents were copied"
         );
         std::fs::remove_dir_all(&home.root).ok();
     }

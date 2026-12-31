@@ -298,7 +298,18 @@ fn add_first_run_provider(
     state_path: &Path,
     provider: &gev_ai::client::Provider,
 ) -> Option<i32> {
-    let outcome = gev_ai::manage::add_provider(ai_path, state_path, provider);
+    let slice = gev_ai::aistate::load_from_path(state_path);
+    let profile_name = gev_ai::profile::active_profile_name(
+        &slice,
+        gev_ai::profile::Frontend::Cli,
+        None,
+    )
+    .unwrap_or_else(|_| gev_ai::profile::DEFAULT_PROFILE.to_string());
+    let profiles_dir = ai_path
+        .parent()
+        .map(|dir| dir.join("profiles"))
+        .unwrap_or_default();
+    let outcome = gev_ai::manage::add_provider_for_profile(ai_path, state_path, provider);
     use gev_ai::manage::{AddDefinition, SelectionHalf};
     match &outcome.definition {
         AddDefinition::Appended { .. }
@@ -323,7 +334,20 @@ fn add_first_run_provider(
         );
         return Some(1);
     }
-    prompt.note(&format!("gev: provider {} added and selected.", provider.name));
+    if let Err(e) =
+        gev_ai::profile::record_selection(&profiles_dir, &profile_name, &provider.name, None)
+    {
+        prompt.note(&format!(
+            "gev: the provider was added, but selecting it for profile '{profile_name}' \
+             could not be saved: {e} — select it with `gev model use {}`.",
+            provider.name
+        ));
+        return Some(1);
+    }
+    prompt.note(&format!(
+        "gev: provider {} added and selected for profile '{profile_name}'.",
+        provider.name
+    ));
     None
 }
 
@@ -423,63 +447,43 @@ pub(super) fn ensure_model(
     // looped forever against the freshness gate); a
     // profile naming a different provider makes the
     // pick run-only (C1.1).
-    if cfg.profile_name != gev_ai::profile::DEFAULT_PROFILE {
-        let profiles_dir = state_path
-            .parent()
-            .map(|d| d.join("profiles"))
-            .unwrap_or_default();
-        use gev_ai::profile::ModelPick;
-        match gev_ai::profile::record_model_pick(
-            &profiles_dir,
-            &cfg.profile_name,
-            &cfg.provider_name,
-            &model,
-        ) {
-            Ok(ModelPick::ModelOnly) => {
-                prompt.note(&format!(
-                    "gev: model {model} remembered for {} in profile '{}'.",
-                    cfg.provider_name, cfg.profile_name
-                ));
-            }
-            Ok(ModelPick::ProviderAndModel) => {
-                prompt.note(&format!(
-                    "gev: model {model} remembered for {} in profile '{}' — the \
-                     profile named no provider, so {} is now written into it \
-                     with the model.",
-                    cfg.provider_name, cfg.profile_name, cfg.provider_name
-                ));
-            }
-            Ok(ModelPick::DifferentProvider { named }) => {
-                prompt.note(&format!(
-                    "gev: model {model} chosen for {} for this run only — profile \
-                     '{}' selects {named}, so nothing was saved.",
-                    cfg.provider_name, cfg.profile_name
-                ));
-            }
-            Err(e) => {
-                prompt.note(&format!("gev: the model choice could not be saved: {e}"));
-                return Err(1);
-            }
-        }
-        cfg.model = model;
-        return Ok(());
-    }
-    let ops = [gev_ai::aistate::AiStateOp::SetAiModel {
-        provider: cfg.provider_name.clone(),
-        model: model.clone(),
-    }];
-    if let Err(e) = gev_ai::aistate::transact_state(
-        state_path,
-        &gev_ai::persist::TransactOpts::default(),
-        &ops,
+    let profiles_dir = state_path
+        .parent()
+        .map(|d| d.join("profiles"))
+        .unwrap_or_default();
+    use gev_ai::profile::ModelPick;
+    match gev_ai::profile::record_model_pick(
+        &profiles_dir,
+        &cfg.profile_name,
+        &cfg.provider_name,
+        &model,
     ) {
-        prompt.note(&format!("gev: the model choice could not be saved: {e}"));
-        return Err(1);
+        Ok(ModelPick::ModelOnly) => {
+            prompt.note(&format!(
+                "gev: model {model} remembered for {} in profile '{}'.",
+                cfg.provider_name, cfg.profile_name
+            ));
+        }
+        Ok(ModelPick::ProviderAndModel) => {
+            prompt.note(&format!(
+                "gev: model {model} remembered for {} in profile '{}' — the \
+                 profile named no provider, so {} is now written into it \
+                 with the model.",
+                cfg.provider_name, cfg.profile_name, cfg.provider_name
+            ));
+        }
+        Ok(ModelPick::DifferentProvider { named }) => {
+            prompt.note(&format!(
+                "gev: model {model} chosen for {} for this run only — profile \
+                 '{}' selects {named}, so nothing was saved.",
+                cfg.provider_name, cfg.profile_name
+            ));
+        }
+        Err(e) => {
+            prompt.note(&format!("gev: the model choice could not be saved: {e}"));
+            return Err(1);
+        }
     }
-    prompt.note(&format!(
-        "gev: model {model} remembered for {}.",
-        cfg.provider_name
-    ));
     cfg.model = model;
     Ok(())
 }

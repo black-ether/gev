@@ -1163,10 +1163,8 @@ fn resolve_selection_applies_overrides_for_one_invocation() {
     let cfg = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles")).unwrap();
     assert_eq!(cfg.provider_name, "Alpha");
     assert_eq!(cfg.model, "stub/alpha-9");
-    // A remembered per-provider model in state
-    // still applies under --provider when no
-    // --model is given (resolve_for_use's rule,
-    // one step over).
+    // Legacy state model overrides are no longer read: --provider Beta
+    // resolves Beta's own definition model when no --model is given.
     let slice = gev_ai::aistate::AiSlice {
         models: vec![("Beta".to_string(), "stub/beta-7".to_string())],
         ..Default::default()
@@ -1178,7 +1176,7 @@ fn resolve_selection_applies_overrides_for_one_invocation() {
         shell: None,
     };
     let cfg = resolve_selection(&providers, &slice, &sel, std::path::Path::new("/nonexistent-profiles")).unwrap();
-    assert_eq!(cfg.model, "stub/beta-7");
+    assert_eq!(cfg.model, "stub/beta-1");
 }
 
 #[test]
@@ -2005,6 +2003,22 @@ fn flow_ask(
     }
 }
 
+fn default_profile(home: &FlowHome) -> gev_ai::profile::Profile {
+    let profiles = home
+        .ai()
+        .parent()
+        .unwrap()
+        .join("profiles");
+    gev_ai::profile::load_profile_effective(&profiles, "default").unwrap()
+}
+
+fn resolve_default(home: &FlowHome) -> gev_ai::client::AiConfig {
+    let slice = gev_ai::aistate::load_from_path(&home.state());
+    let providers = AiProviders::load_from(&home.ai());
+    let profile = default_profile(home);
+    gev_ai::profile::resolve_profile_config(&providers, &slice, &profile).unwrap()
+}
+
 /// A home with one Stored provider at the stub,
 /// staged through the management layer (the
 /// editor's own operations), with the given
@@ -2052,10 +2066,10 @@ fn a8b_first_run_custom_provider_completes_and_answers() {
     // with a generated credential id…
     let providers = AiProviders::load_from(&home.ai());
     assert!(providers.list.iter().any(|p| p.name == "Stub Custom"));
-    // …the model pick persisted through the
-    // shared state transaction…
-    let slice = gev_ai::aistate::load_from_path(&home.state());
-    assert_eq!(slice.model_for("Stub Custom"), Some("stub/beta-2"));
+    // …the model pick persisted into the default profile…
+    let profile = default_profile(&home);
+    assert_eq!(profile.provider.as_deref(), Some("Stub Custom"));
+    assert_eq!(profile.model.as_deref(), Some("stub/beta-2"));
     // …discovery and the chat both carried the
     // stored key…
     let heads = stub.heads();
@@ -2104,9 +2118,10 @@ fn a8b_first_run_ollama_provider_completes_and_answers_keylessly() {
     assert_eq!(added.auth, gev_ai::client::AuthMethod::None);
     assert!(added.credential.is_empty());
     assert!(added.api_key_env.is_empty());
-    // …the discovery pick persisted…
-    let slice = gev_ai::aistate::load_from_path(&home.state());
-    assert_eq!(slice.model_for("Ollama"), Some("stub/beta-2"));
+    // …the discovery pick persisted into the default profile…
+    let profile = default_profile(&home);
+    assert_eq!(profile.provider.as_deref(), Some("Ollama"));
+    assert_eq!(profile.model.as_deref(), Some("stub/beta-2"));
     // …and the chat went out with NO key.
     let chat = stub.chat_heads();
     assert_eq!(chat.len(), 1);
@@ -2201,8 +2216,9 @@ fn a8b_discovery_failure_falls_back_to_manual_model_entry() {
         "the failure was announced before the fallback: {}",
         prompt.notes_text()
     );
-    let slice = gev_ai::aistate::load_from_path(&home.state());
-    assert_eq!(slice.model_for("Stub Manual"), Some("stub/manual-1"));
+    let profile = default_profile(&home);
+    assert_eq!(profile.provider.as_deref(), Some("Stub Manual"));
+    assert_eq!(profile.model.as_deref(), Some("stub/manual-1"));
 }
 
 #[test]
@@ -2273,9 +2289,7 @@ fn a8b_cli_setup_is_usable_by_the_editor_surface() {
     let (code, _) = flow_ask(&mut prompt, &home, "first question");
     assert_eq!(code, 0, "notes: {}", prompt.notes_text());
 
-    let slice = gev_ai::aistate::load_from_path_checked(&home.state()).unwrap();
-    let providers = AiProviders::load_from(&home.ai());
-    let cfg = providers.resolve_for_use(&slice).unwrap();
+    let cfg = resolve_default(&home);
     assert_eq!(cfg.provider_name, "Stub Interop");
     let store = gev_ai::gevcard::installed_store(&home.ai())
         .unwrap()
@@ -3286,12 +3300,10 @@ fn a8e_model_add_stored_provider_completes_and_answers() {
         .expect("the provider was added");
     assert_eq!(added.auth, gev_ai::client::AuthMethod::Stored);
     assert!(!added.credential.is_empty());
-    // …the discovery pick persisted as the
-    // model override through the shared state
-    // transaction…
-    let slice = gev_ai::aistate::load_from_path(&home.state());
-    assert_eq!(slice.provider.as_deref(), Some("Stub Added"));
-    assert_eq!(slice.model_for("Stub Added"), Some("stub/alpha-1"));
+    // …the discovery pick persisted into the default profile…
+    let profile = default_profile(&home);
+    assert_eq!(profile.provider.as_deref(), Some("Stub Added"));
+    assert_eq!(profile.model.as_deref(), Some("stub/alpha-1"));
     // …the key resolves through the engine's
     // own surface (the editor's resolution)…
     assert_eq!(
@@ -3344,9 +3356,9 @@ fn ollama_model_add_takes_the_default_url_and_never_asks_a_key() {
     assert_eq!(added.auth, gev_ai::client::AuthMethod::None);
     assert!(added.credential.is_empty());
     assert!(added.api_key_env.is_empty());
-    let slice = gev_ai::aistate::load_from_path(&home.state());
-    assert_eq!(slice.provider.as_deref(), Some("Ollama"));
-    assert_eq!(slice.model_for("Ollama"), Some("llama3.2"));
+    let profile = default_profile(&home);
+    assert_eq!(profile.provider.as_deref(), Some("Ollama"));
+    assert_eq!(profile.model.as_deref(), Some("llama3.2"));
 }
 
 #[test]
@@ -3463,28 +3475,28 @@ fn a8e_model_use_switches_provider_and_sets_model() {
     let mut prompt = ScriptedPrompt::new();
     let code = model_run(&mut prompt, &home, &["use", "Flow Alpha"]);
     assert_eq!(code, 0, "notes: {}", prompt.notes_text());
-    let slice = gev_ai::aistate::load_from_path(&home.state());
-    assert_eq!(slice.provider.as_deref(), Some("Flow Alpha"));
+    let profile = default_profile(&home);
+    assert_eq!(profile.provider.as_deref(), Some("Flow Alpha"));
 
     let mut prompt = ScriptedPrompt::new();
     let code = model_run(&mut prompt, &home, &["use", "Flow Beta", "stub/beta-2"]);
     assert_eq!(code, 0, "notes: {}", prompt.notes_text());
-    let slice = gev_ai::aistate::load_from_path(&home.state());
-    assert_eq!(slice.provider.as_deref(), Some("Flow Beta"));
-    assert_eq!(slice.model_for("Flow Beta"), Some("stub/beta-2"));
-    // Resolution sees the remembered model.
-    let cfg = AiProviders::load_from(&home.ai()).resolve_for_use(&slice).unwrap();
+    let profile = default_profile(&home);
+    assert_eq!(profile.provider.as_deref(), Some("Flow Beta"));
+    assert_eq!(profile.model.as_deref(), Some("stub/beta-2"));
+    // Resolution sees the profile's model.
+    let cfg = resolve_default(&home);
     assert_eq!(cfg.provider_name, "Flow Beta");
     assert_eq!(cfg.model, "stub/beta-2");
 
     // An unknown provider is refused by name
-    // and the pick does not move.
+    // and the selection does not move.
     let mut prompt = ScriptedPrompt::new();
     let code = model_run(&mut prompt, &home, &["use", "No Such"]);
     assert_eq!(code, 1);
     assert!(prompt.notes_text().contains("no provider named 'No Such'"));
-    let slice = gev_ai::aistate::load_from_path(&home.state());
-    assert_eq!(slice.provider.as_deref(), Some("Flow Beta"));
+    let profile = default_profile(&home);
+    assert_eq!(profile.provider.as_deref(), Some("Flow Beta"));
 }
 
 /// Stage the A6f-3 promotion scenario: a file
@@ -3578,7 +3590,7 @@ fn a8e_model_use_lifts_a_removal_block() {
     );
     let slice = gev_ai::aistate::load_from_path(&home.state());
     assert!(slice.blocked.is_empty(), "the block record is gone");
-    let cfg = AiProviders::load_from(&home.ai()).resolve_for_use(&slice).unwrap();
+    let cfg = resolve_default(&home);
     assert_eq!(cfg.provider_name, "Twin");
     assert_eq!(
         cfg.base_url, twin_stub.base_url,

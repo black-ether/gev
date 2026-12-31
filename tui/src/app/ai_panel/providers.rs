@@ -977,18 +977,11 @@ impl Model {
             }
         }
         use gev_ai::manage::{AddDefinition, ManageFailure};
-        // E1: under a named profile the add takes
-        // the profile-scoped form — no global
-        // activation (the remembered pick and every
-        // removal block are legacy state the profile
-        // regime never reads and must not move); the
-        // selection is recorded into the profile by
-        // `ai_scoped_select` in the landing below.
-        let outcome = if self.ai_profile_regime() {
-            gev_ai::manage::add_provider_for_profile(&ai_path, &state_path, &provider)
-        } else {
-            gev_ai::manage::add_provider(&ai_path, &state_path, &provider)
-        };
+        // Always profile-scoped: the definition lands and only this
+        // provider's own block lifts; the selection is recorded into the
+        // active profile by `ai_scoped_select` in the landing below.
+        let outcome =
+            gev_ai::manage::add_provider_for_profile(&ai_path, &state_path, &provider);
         if let Some(backup) = &outcome.state_backup {
             self.ai_notice(format!(
                 "the state file was malformed and was backed up to {}",
@@ -1089,27 +1082,10 @@ impl Model {
         // one and open the dropdown on it with its
         // models loading.
         self.ai_reload_state();
-        if self.ai_profile_regime() {
-            // The scoped landing: the selection is
-            // recorded into the bound profile (which
-            // also lifts the new provider's own
-            // removal block if one stood), and the
-            // resolution refreshes through the one
-            // path — the session lands on the new
-            // provider because the PROFILE now names
-            // it, not because any global state moved.
-            self.ai_scoped_select(&name, &state_path);
-        } else {
-            let _ = self.ai_reresolve();
-            if let Some(idx) = self.ai.providers.iter().position(|p| p.name == name) {
-                self.ai.active_provider = idx;
-            }
-            if !self.ai_named_profile() {
-                self.state_ai.provider = Some(name.clone());
-            }
-            self.ai.config_error = None;
-            self.ai_apply_provider();
-        }
+        // Record the selection into the active profile (which also lifts
+        // the new provider's own removal block if one stood); resolution
+        // refreshes through the one profile path.
+        self.ai_scoped_select(&name, Some(&state_path));
         // The same-page key store (follow-up 5):
         // a Stored add whose page carried a typed
         // key stores it NOW, through the shared

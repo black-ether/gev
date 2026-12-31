@@ -624,72 +624,6 @@ impl SettingState {
 
 }
 
-/// The four legacy fields that the built-in default profile resolves from
-/// `ai.toml` root keys rather than from `profiles/default.toml`.
-fn is_default_profile_legacy_key(key: &str) -> bool {
-    matches!(key, "provider" | "model" | "system_prompt_extra")
-}
-
-/// Read one default-profile legacy field from the pinned `ai.toml` root keys.
-/// `None` when the key is absent, so callers fall back to the profile default.
-fn default_root_setting_state(
-    def: &'static SettingDef,
-    snapshot: &AiSnapshot,
-) -> Option<SettingState> {
-    if !is_default_profile_legacy_key(def.key) {
-        return None;
-    }
-    let table = snapshot.raw.as_ref()?.as_table()?;
-    if !table.contains_key(def.key) {
-        return None;
-    }
-    let value = match def.key {
-        "provider" => {
-            let provider = snapshot.providers.preferred.clone()?;
-            SettingValue::Text(provider)
-        }
-        "model" => {
-            let model = table
-                .get("model")?
-                .as_str()?
-                .trim()
-                .to_string();
-            if model.is_empty() {
-                return None;
-            }
-            SettingValue::Text(model)
-        }
-        "system_prompt_extra" => {
-            SettingValue::Text(snapshot.providers.system_prompt_extra.clone())
-        }
-        _ => return None,
-    };
-    let display = format_value(def, &value);
-    Some(SettingState {
-        def,
-        value,
-        source: Source::Global,
-        display,
-        status: SettingStatus::Active,
-    })
-}
-
-fn render_default_root_value(
-    def: &SettingDef,
-    value: &SettingValue,
-) -> Result<String, ProfileError> {
-    let text = match (def.key, value) {
-        ("provider" | "model" | "system_prompt_extra", SettingValue::Text(text)) => text,
-        _ => {
-            return Err(ProfileError::Io(format!(
-                "setting '{}' cannot be written to the ai.toml root",
-                def.key
-            )))
-        }
-    };
-    Ok(crate::statefile::basic_string(text))
-}
-
 /// The one group-level status note a frontend should render once for a
 /// group instead of repeating it on every row (the six Context rows share
 /// one context-window status). Rows stay clean.
@@ -1375,13 +1309,6 @@ impl SettingsStore {
             .filter(|s| !s.is_empty())
         {
             Some(name) => Some(name.to_string()),
-            None if profile.is_default() => providers
-                .preferred
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| providers.list.first().map(|p| p.name.clone())),
             None => providers.list.first().map(|p| p.name.clone()),
         };
         let model = match profile
@@ -1688,15 +1615,7 @@ impl SettingsStore {
 
     /// All settings in registry order, read fresh from disk.
     pub fn state(&self, profile: &str) -> Result<Vec<SettingState>, ProfileError> {
-        let mut profile_data = self.load_profile(profile)?;
-        let is_default = profile == DEFAULT_PROFILE;
-        if is_default {
-            // Default resolution reads these four from ai.toml root keys,
-            // never from a legacy profiles/default.toml.
-            profile_data.provider = None;
-            profile_data.model = None;
-            profile_data.system_prompt_extra = None;
-        }
+        let profile_data = self.load_profile(profile)?;
         let snapshot = self.ai_snapshot()?;
         let (effective_provider, effective_model) =
             Self::effective_provider_model(&profile_data, &snapshot.providers);
@@ -1718,11 +1637,6 @@ impl SettingsStore {
                     &context_status,
                 ),
                 Scope::Global => self.global_state(def, &snapshot)?,
-            };
-            let state = if is_default {
-                default_root_setting_state(def, &snapshot).unwrap_or(state)
-            } else {
-                state
             };
             out.push(state);
         }
@@ -1837,11 +1751,6 @@ impl SettingsStore {
         if matches!(canonical, SettingValue::Unset) {
             return self.reset(profile, key);
         }
-        if profile == DEFAULT_PROFILE && is_default_profile_legacy_key(def.key) {
-            let rendered = render_default_root_value(def, &canonical)?;
-            self.write_ai_top_level(def.key, Some(rendered))?;
-            return self.state_for_key(profile, key);
-        }
         match def.scope {
             Scope::Global => {
                 self.set_global(def, &canonical)?;
@@ -1873,10 +1782,6 @@ impl SettingsStore {
         key: &str,
     ) -> Result<SettingState, ProfileError> {
         let def = setting_def(key).ok_or_else(|| unknown_setting_error(key))?;
-        if profile == DEFAULT_PROFILE && is_default_profile_legacy_key(def.key) {
-            self.reset_global(def)?;
-            return self.state_for_key(profile, key);
-        }
         match def.scope {
             Scope::Global => {
                 self.reset_global(def)?;
@@ -2864,15 +2769,19 @@ mod tests {
     }
 
     #[test]
-    fn default_legacy_fields_route_to_ai_root_without_creating_default_file() {
-        let (dir, store) = make_store("gev-settings-default-root");
-        let ai = "# keep\nprovider = \"Alpha\"\n\n[[providers]]\nname = \"Alpha\"\nbase_url = \"http://a/v1\"\nmodel = \"a-1\"\nauth = \"none\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"http://b/v1\"\nmodel = \"b-1\"\nauth = \"none\"\n";
+    fn default_profile_writes_its_own_file_and_resolves_like_named() {
+        let (dir, store) = make_store("gev-settings-default-profile");
+        let ai = "# keep\n[[providers]]\nname = \"Alpha\"\nbase_url = \"http://a/v1\"\nmodel = \"a-1\"\nauth = \"none\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"http://b/v1\"\nmodel = \"b-1\"\nauth = \"none\"\n";
         std::fs::write(&store.ai_path, ai).unwrap();
         let default_file = store.profiles_dir.join("default.toml");
+
         let initial = store.state("default").unwrap();
-        assert_eq!(find_state(&initial, "provider").source, Source::Global);
-        assert_eq!(find_state(&initial, "provider").value, SettingValue::Text("Alpha".to_string()));
-        assert_eq!(find_state(&initial, "model").source, Source::Default);
+        assert_eq!(find_state(&initial, "provider").source, Source::Default);
+        assert_eq!(
+            find_state(&initial, "provider").value,
+            SettingValue::Text("Alpha".to_string())
+        );
+        assert!(!default_file.exists());
 
         let prompt = store
             .set(
@@ -2882,108 +2791,110 @@ mod tests {
             )
             .unwrap();
         assert_eq!(prompt.value, SettingValue::Text("be terse".to_string()));
-        assert_eq!(prompt.source, Source::Global);
+        assert_eq!(prompt.source, Source::Profile);
         let provider = store
             .set("default", "provider", SettingValue::Text("Beta".to_string()))
             .unwrap();
         assert_eq!(provider.value, SettingValue::Text("Beta".to_string()));
-        assert_eq!(provider.source, Source::Global);
+        assert_eq!(provider.source, Source::Profile);
         let model = store
             .set("default", "model", SettingValue::Text("b-1".to_string()))
             .unwrap();
-        assert_eq!(model.source, Source::Global);
-        assert!(!default_file.exists(), "default.toml is never created");
-        let text = std::fs::read_to_string(&store.ai_path).unwrap();
-        assert!(text.contains("# keep"), "{text}");
-        let table: toml::Value = toml::from_str(&text).unwrap();
-        let table = table.as_table().unwrap();
-        assert_eq!(table.get("system_prompt_extra").and_then(|v| v.as_str()), Some("be terse"));
-        assert_eq!(table.get("provider").and_then(|v| v.as_str()), Some("Beta"));
-        assert_eq!(table.get("model").and_then(|v| v.as_str()), Some("b-1"));
+        assert_eq!(model.source, Source::Profile);
 
-        // Default resolution reads the root keys.
-        let providers =
-            AiProviders::from_toml_str_checked(&text).unwrap();
-        let profile = profile::Profile::builtin_default();
-        let cfg =
-            profile::resolve_profile_config(&providers, &crate::aistate::AiSlice::default(), &profile)
-                .unwrap();
+        let text = std::fs::read_to_string(&default_file).unwrap();
+        assert!(text.contains("provider = \"Beta\""), "{text}");
+        assert!(text.contains("model = \"b-1\""), "{text}");
+        assert!(text.contains("system_prompt_extra = \"be terse\""), "{text}");
+        let ai_after = std::fs::read_to_string(&store.ai_path).unwrap();
+        assert!(ai_after.contains("# keep"), "{ai_after}");
+        assert!(!ai_after.contains("system_prompt_extra ="), "{ai_after}");
+        assert!(!ai_after.contains("provider ="), "{ai_after}");
+
+        let providers = AiProviders::from_toml_str_checked(&ai_after).unwrap();
+        let profile = profile::load_profile_effective(&store.profiles_dir, "default").unwrap();
+        let cfg = profile::resolve_profile_config(
+            &providers,
+            &crate::aistate::AiSlice::default(),
+            &profile,
+        )
+        .unwrap();
         assert_eq!(cfg.system_prompt_extra, "be terse");
         assert_eq!(cfg.provider_name, "Beta");
         assert_eq!(cfg.model, "b-1");
 
-        // Unset removes root keys and still leaves default.toml alone.
-        for key in ["provider", "model", "system_prompt_extra"] {
+        for key in ["model", "provider", "system_prompt_extra"] {
             let state = store.reset("default", key).unwrap();
             assert_eq!(state.source, Source::Default, "{key}");
         }
-        let text = std::fs::read_to_string(&store.ai_path).unwrap();
-        let table: toml::Value = toml::from_str(&text).unwrap();
-        let table = table.as_table().unwrap();
-        for key in ["provider", "model", "system_prompt_extra"] {
-            assert!(!table.contains_key(key), "{key} remained: {text}");
-        }
-        assert!(text.contains("# keep"), "{text}");
-        assert!(!default_file.exists());
+        let text = std::fs::read_to_string(&default_file).unwrap();
+        assert!(!text.contains("provider ="), "{text}");
+        assert!(!text.contains("model ="), "{text}");
+        assert!(!text.contains("system_prompt_extra ="), "{text}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn default_model_routes_to_root_and_resolves_through_flat_provider() {
+    fn flat_provider_definition_stays_in_ai_toml_and_default_resolves_it() {
         let (dir, store) = make_store("gev-settings-default-model");
         let ai = "base_url = \"http://a/v1\"\nmodel = \"old-model\"\nauth = \"none\"\n";
         std::fs::write(&store.ai_path, ai).unwrap();
-        let set = store
-            .set("default", "model", SettingValue::Text("new-model".to_string()))
-            .unwrap();
-        assert_eq!(set.value, SettingValue::Text("new-model".to_string()));
-        assert_eq!(set.source, Source::Global);
-        let text = std::fs::read_to_string(&store.ai_path).unwrap();
-        assert!(text.contains("model = \"new-model\""), "{text}");
+        let states = store.state("default").unwrap();
+        assert_eq!(
+            find_state(&states, "model").value,
+            SettingValue::Text("old-model".to_string())
+        );
         assert!(!store.profiles_dir.join("default.toml").exists());
-        let providers = AiProviders::from_toml_str_checked(&text).unwrap();
-        let profile = profile::Profile::builtin_default();
-        let cfg =
-            profile::resolve_profile_config(&providers, &crate::aistate::AiSlice::default(), &profile)
-                .unwrap();
-        assert_eq!(cfg.model, "new-model");
+        let providers = AiProviders::from_toml_str_checked(ai).unwrap();
+        let profile = profile::load_profile_effective(&store.profiles_dir, "default").unwrap();
+        let cfg = profile::resolve_profile_config(
+            &providers,
+            &crate::aistate::AiSlice::default(),
+            &profile,
+        )
+        .unwrap();
+        assert_eq!(cfg.model, "old-model");
+
+        // model without provider is refused by the profile schema and writes nothing.
+        let before = std::fs::read_to_string(&store.ai_path).unwrap();
+        assert!(store
+            .set("default", "model", SettingValue::Text("new-model".to_string()))
+            .is_err());
+        assert_eq!(std::fs::read_to_string(&store.ai_path).unwrap(), before);
+        assert!(!store.profiles_dir.join("default.toml").exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn old_default_file_is_left_alone_and_legacy_root_keys_win() {
+    fn existing_default_profile_wins_and_conflicting_legacy_keys_are_preserved() {
         let (dir, store) = make_store("gev-settings-default-old");
-        write_named(&store, "default", "provider = \"Alpha\"\nsystem_prompt_extra = \"old\"\n");
+        write_named(
+            &store,
+            "default",
+            "provider = \"Alpha\"\nsystem_prompt_extra = \"old\"\n",
+        );
         let ai = "provider = \"Beta\"\nsystem_prompt_extra = \"root\"\n\n[[providers]]\nname = \"Alpha\"\nbase_url = \"http://a/v1\"\nmodel = \"a-1\"\nauth = \"none\"\n\n[[providers]]\nname = \"Beta\"\nbase_url = \"http://b/v1\"\nmodel = \"b-1\"\nauth = \"none\"\n";
         std::fs::write(&store.ai_path, ai).unwrap();
-        let old = std::fs::read_to_string(store.profiles_dir.join("default.toml")).unwrap();
         let states = store.state("default").unwrap();
-        assert_eq!(find_state(&states, "provider").value, SettingValue::Text("Beta".to_string()));
-        assert_eq!(find_state(&states, "system_prompt_extra").value, SettingValue::Text("root".to_string()));
-        assert_eq!(find_state(&states, "provider").source, Source::Global);
-        store
-            .set("default", "provider", SettingValue::Text("Alpha".to_string()))
-            .unwrap();
-        store.reset("default", "system_prompt_extra").unwrap();
         assert_eq!(
-            std::fs::read_to_string(store.profiles_dir.join("default.toml")).unwrap(),
-            old,
-            "legacy default.toml is untouched by routing writes/unset"
+            find_state(&states, "provider").value,
+            SettingValue::Text("Alpha".to_string())
         );
-        // Named profiles still write their own file.
-        write_named(&store, "work", "provider = \"Alpha\"\n");
-        let set = store
-            .set(
-                "work",
-                "system_prompt_extra",
-                SettingValue::Text("named".to_string()),
-            )
+        assert_eq!(
+            find_state(&states, "system_prompt_extra").value,
+            SettingValue::Text("old".to_string())
+        );
+        assert_eq!(find_state(&states, "provider").source, Source::Profile);
+        let ai_after = std::fs::read_to_string(&store.ai_path).unwrap();
+        assert!(ai_after.contains("provider = \"Beta\""), "{ai_after}");
+        assert!(ai_after.contains("system_prompt_extra = \"root\""), "{ai_after}");
+
+        store
+            .set("default", "provider", SettingValue::Text("Beta".to_string()))
             .unwrap();
-        assert_eq!(set.source, Source::Profile);
-        let work = std::fs::read_to_string(store.profiles_dir.join("work.toml")).unwrap();
-        assert!(work.contains("system_prompt_extra = \"named\""), "{work}");
-        let text = std::fs::read_to_string(&store.ai_path).unwrap();
-        assert!(!text.contains("system_prompt_extra ="), "{text}");
+        assert!(!std::fs::read_to_string(&store.profiles_dir.join("default.toml"))
+            .unwrap()
+            .contains("Alpha"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

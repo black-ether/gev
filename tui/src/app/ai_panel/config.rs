@@ -90,19 +90,26 @@ impl Model {
             .and_then(|p| p.parent().map(|d| d.join("profiles")))
     }
 
-    /// Whether the panel currently stands under a
-    /// named profile (C1 closed regime).
-    pub(super) fn ai_named_profile(&self) -> bool {
-        !self.ai.profile.name.is_empty() && !self.ai.profile.is_default()
+    /// The active profile's name, defaulting to `default` when the
+    /// panel was seeded directly without a profile load.
+    pub(super) fn current_profile_name(&self) -> String {
+        if self.ai.profile.name.is_empty() {
+            gev_ai::profile::DEFAULT_PROFILE.to_string()
+        } else {
+            self.ai.profile.name.clone()
+        }
     }
 
-    /// Whether the panel stands under the profile
-    /// regime: a named profile is bound, or a profile
-    /// load failure is outstanding. In this regime the
-    /// shared resolver's result is the only config the
-    /// panel may install (see `resolved_cfg`).
-    pub(super) fn ai_profile_regime(&self) -> bool {
-        self.ai.profile_error.is_some() || self.ai_named_profile()
+    /// Whether profile edits can persist to the coherent configuration
+    /// home (bound/open production panel, or a state file beside ai.toml).
+    pub(super) fn profile_storage_ready(&self) -> bool {
+        let Some(state) = &self.state_path else {
+            return false;
+        };
+        if self.ai.bound_profile.is_some() {
+            return true;
+        }
+        Self::profiles_dir().is_some_and(|dir| dir.parent() == state.parent())
     }
 
     /// (Re)load the session's BOUND profile into
@@ -160,27 +167,25 @@ impl Model {
         self.ai_load_profile();
         let merged = parsed.merged_with_state(&self.state_ai);
         self.ai.providers = merged.list.clone();
-        self.ai.system_extra = merged.system_prompt_extra.clone();
-        self.ai.context_policy = merged.context_policy;
         self.ai.log_dir_cfg = merged.log_dir.clone();
         self.ai.segment_retention = merged.segment_retention;
-        let requested = self
-            .state_ai
-            .provider
-            .clone()
-            .or_else(|| merged.preferred.clone());
+        let requested = self.ai.profile.provider.clone();
         let selected = if let Some(error) = self.ai.profile_error.clone() {
             self.ai.system_extra = String::new();
+            self.ai.context_policy = ai::ContextPolicy::default();
             self.ai.config_error = Some(error.clone());
             self.ai.resolved_cfg = None;
             Err(error)
-        } else if self.ai_named_profile() {
+        } else {
             match gev_ai::profile::resolve_profile_config(
                 &parsed,
                 &self.state_ai,
                 &self.ai.profile,
             ) {
                 Ok(mut cfg) => {
+                    if !self.ai.profile.shell_explicit {
+                        cfg.capabilities.shell = true;
+                    }
                     self.ai_stamp_cache_path(&mut cfg);
                     self.ai.system_extra = cfg.system_prompt_extra.clone();
                     self.ai.context_policy = cfg.context_policy;
@@ -189,28 +194,15 @@ impl Model {
                     Ok(cfg)
                 }
                 Err(reason) => {
-                    let extra = self
+                    self.ai.system_extra = self
                         .ai
                         .profile
                         .system_prompt_extra
                         .clone()
                         .unwrap_or_default();
-                    let policy = self.ai.profile.context_policy.unwrap_or_default();
-                    self.ai.system_extra = extra;
-                    self.ai.context_policy = policy;
+                    self.ai.context_policy = self.ai.profile.context_policy.unwrap_or_default();
                     self.ai.config_error = Some(reason.clone());
                     self.ai.resolved_cfg = None;
-                    Err(reason)
-                }
-            }
-        } else {
-            match merged.resolve(self.state_ai.provider.as_deref(), None) {
-                Ok(cfg) => {
-                    self.ai.config_error = None;
-                    Ok(cfg)
-                }
-                Err(reason) => {
-                    self.ai.config_error = Some(reason.clone());
                     Err(reason)
                 }
             }
@@ -226,7 +218,8 @@ impl Model {
             }
             Err(_) => {
                 self.ai.active_provider = self
-                    .state_ai
+                    .ai
+                    .profile
                     .provider
                     .as_deref()
                     .and_then(|name| self.ai.providers.iter().position(|p| p.name == name))
@@ -238,48 +231,46 @@ impl Model {
         (selected, auth_errors, requested)
     }
 
-    /// Resolve the panel's effective config from the
-    /// active provider plus the remembered per-provider
-    /// model override through the engine's resolution
-    /// implementation. Named profiles install the shared
-    /// resolver's config; resolution errors clear it.
+    /// Install the shared profile resolver's config for the
+    /// session; unresolved or unreliable configuration clears it.
     pub(super) fn ai_apply_provider(&mut self) {
         if self.ai.state_unreliable.is_some() || self.ai.config_error.is_some() {
             self.ai.session.clear_config();
             return;
         }
-        if self.ai_profile_regime() {
-            if let Some(cfg) = self.ai.resolved_cfg.clone() {
-                self.ai.session.set_config(cfg);
-            } else {
-                self.ai.session.clear_config();
-            }
-            return;
+        if let Some(cfg) = self.ai.resolved_cfg.clone() {
+            self.ai.session.set_config(cfg);
+        } else {
+            self.ai.session.clear_config();
         }
-        let Some(provider) = self.ai.providers.get(self.ai.active_provider) else {
+    }
+
+    /// In-memory fallback for a panel whose config home is not attached
+    /// (tests and non-persistent hosts): apply the indexed provider with
+    /// any in-memory model override, using the active profile's behavioral
+    /// fields. Production panels use the shared profile resolver path.
+    pub(super) fn ai_apply_in_memory_provider(&mut self) {
+        let Some(provider) = self.ai.providers.get(self.ai.active_provider).cloned() else {
             self.ai.session.clear_config();
             return;
         };
-        let provider = provider.clone();
         let mut cfg = ai::config_for(
             &provider,
             self.state_ai.model_for(&provider.name),
             &self.ai.system_extra,
             self.ai.context_policy,
         );
-        cfg.capabilities.shell = true;
+        cfg.profile_name = self.current_profile_name();
+        cfg.capabilities.shell = if self.ai.profile.shell_explicit {
+            self.ai.profile.capabilities.shell
+        } else {
+            true
+        };
         cfg.segment_retention = self.ai.segment_retention;
         cfg.log_dir = self.ai.log_dir_cfg.clone();
         self.ai_stamp_cache_path(&mut cfg);
         self.ai.profile.apply_limits(&mut cfg);
-        cfg.context_window = self
-            .ai
-            .providers
-            .iter()
-            .find(|p| p.name == provider.name)
-            .and_then(|_| {
-                ai::load_providers().context_window_for(&cfg.provider_name, &cfg.model)
-            });
+        self.ai.resolved_cfg = Some(cfg.clone());
         self.ai.session.set_config(cfg);
     }
 
@@ -581,50 +572,8 @@ impl Model {
             self.ai.pending_select = Some(pending);
             return;
         };
-        if self.ai_profile_regime() {
-            // A pending selection under a named
-            // profile retries through the scoped
-            // write — never the global pick (E1).
-            self.ai_scoped_select(&pending.name.clone(), &state_path);
-            return;
-        }
-        match gev_ai::manage::select_provider(&ai_path, &state_path, &pending.name) {
-            gev_ai::manage::SelectOutcome::Landed {
-                lifted_block,
-                durability_uncertain,
-            } => {
-                self.ai_reload_state();
-                if lifted_block {
-                    self.ai_notice(format!(
-                        "{} selected — its removal block is lifted",
-                        pending.name
-                    ));
-                }
-                if durability_uncertain {
-                    self.ai_notice(format!(
-                        "the selection of {} was saved — durability unconfirmed",
-                        pending.name
-                    ));
-                }
-            }
-            gev_ai::manage::SelectOutcome::Pending { .. } => {
-                pending.attempts += 1;
-                if pending.attempts >= 30 {
-                    self.ai_notice(format!(
-                        "the selection of {} could not be saved after repeated attempts — it is not recorded, and any block on it still stands",
-                        pending.name
-                    ));
-                } else {
-                    self.ai.pending_select = Some(pending);
-                }
-            }
-            gev_ai::manage::SelectOutcome::Failed(failure) => {
-                self.ai_notice(format!(
-                    "the selection of {} could not be saved: {failure}",
-                    pending.name
-                ));
-            }
-        }
+        let _ = ai_path;
+        self.ai_scoped_select(&pending.name.clone(), Some(&state_path));
     }
 
     /// The key a config resolves to through the
@@ -678,30 +627,28 @@ impl Model {
                 return false;
             }
         };
-        if self.ai_named_profile() {
-            if let Some((pname, pmodel)) = self.ai.pending_override.take() {
-                let parsed = ai::load_providers();
-                match gev_ai::profile::apply_profile_overrides(
-                    &parsed,
-                    &self.state_ai,
-                    &self.ai.profile,
-                    &base,
-                    Some(&pname),
-                    pmodel.as_deref(),
-                ) {
-                    Ok(mut cfg) => {
-                        self.ai_stamp_cache_path(&mut cfg);
-                        self.ai.session.set_config(cfg);
-                    }
-                    Err(reason) => {
-                        self.ai_notice(format!(
-                            "the session-only pick of {pname} for this ask is no longer \
-                             valid ({reason}) — this send was refused and nothing was \
-                             sent; the pick is dropped, and the profile's own \
-                             selection stands for the next ask"
-                        ));
-                        return false;
-                    }
+        if let Some((pname, pmodel)) = self.ai.pending_override.take() {
+            let parsed = ai::load_providers();
+            match gev_ai::profile::apply_profile_overrides(
+                &parsed,
+                &self.state_ai,
+                &self.ai.profile,
+                &base,
+                Some(&pname),
+                pmodel.as_deref(),
+            ) {
+                Ok(mut cfg) => {
+                    self.ai_stamp_cache_path(&mut cfg);
+                    self.ai.session.set_config(cfg);
+                }
+                Err(reason) => {
+                    self.ai_notice(format!(
+                        "the session-only pick of {pname} for this ask is no longer \
+                         valid ({reason}) — this send was refused and nothing was \
+                         sent; the pick is dropped, and the profile's own \
+                         selection stands for the next ask"
+                    ));
+                    return false;
                 }
             }
         }

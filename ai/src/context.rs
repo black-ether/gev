@@ -138,11 +138,9 @@ pub fn system_content(cfg: &AiConfig) -> String {
 }
 
 /// Join the two system-prompt layers (C1 composition
-/// contract, assessment §9.4): layer 1 — the user's
-/// instructions (the active profile's
-/// `system_prompt_extra`, or `ai.toml`'s under the
-/// default profile) — first, then layer 2 — the
-/// host/capability instructions. An empty layer
+/// contract, assessment §9.4): layer 1 — the active
+/// profile's `system_prompt_extra` — first, then
+/// layer 2 — the host/capability instructions. An empty layer
 /// contributes nothing and no separator. This join is
 /// the ONLY composition rule; `system_content` above
 /// is its editor special case (layer 2 = the protocol
@@ -170,8 +168,7 @@ pub enum HostPromptKind {
     /// string, a dedicated blank prompt).
     Cli,
     /// The CLI command-generation prompt (`gev -c`):
-    /// a capability contract that takes no layer 1 in
-    /// either regime (D6).
+    /// a capability contract that takes no layer 1 (D6).
     CliCommand,
 }
 

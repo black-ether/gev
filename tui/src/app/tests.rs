@@ -956,7 +956,39 @@ fn a6a_open_panel(
     // the ambient environment: the merge and the
     // resolution are what is being characterized.
     let _log_env = EnvRestore::remove("GEV_AI_LOG_DIR");
+    let state_path = home.config_dir().join("state.toml");
+    std::fs::create_dir_all(home.config_dir()).unwrap();
+    let mut ops = Vec::new();
+    if state.provider.is_some() {
+        ops.push(gev_ai::aistate::AiStateOp::SetAiProvider(
+            state.provider.clone(),
+        ));
+    }
+    for (provider, model) in &state.models {
+        ops.push(gev_ai::aistate::AiStateOp::SetAiModel {
+            provider: provider.clone(),
+            model: model.clone(),
+        });
+    }
+    if !state.providers.is_empty() {
+        ops.push(gev_ai::aistate::AiStateOp::SetAiProviders(
+            state.providers.clone(),
+        ));
+    }
+    if !state.blocked.is_empty() {
+        ops.push(gev_ai::aistate::AiStateOp::SetAiBlocked(
+            state.blocked.clone(),
+        ));
+    }
+    if !ops.is_empty() {
+        let _ = gev_ai::aistate::transact_state(
+            &state_path,
+            &gev_ai::persist::TransactOpts::default(),
+            &ops,
+        );
+    }
     let mut m = two_root_model();
+    m.attach_state(Some(state_path.clone()), PersistedState::default(), false);
     m.state_ai = state.clone();
     m.open_ai_panel();
     assert!(m.ai.open, "the panel opened");

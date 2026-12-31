@@ -858,7 +858,7 @@ fn a6c2_transactions_per_user_action() {
     let cfg_dir = dir.join(".config").join("gev");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     std::fs::write(cfg_dir.join("ai.toml"), "[other]\nx = 1\n").unwrap();
-    let state_path = dir.join("state.toml");
+    let state_path = cfg_dir.join("state.toml");
     let _home_guard = lock_unpoisoned(&HOME_LOCK);
     let _home_env = EnvRestore::set("HOME", dir.as_os_str());
     let mut m = two_root_model();
@@ -881,10 +881,15 @@ fn a6c2_transactions_per_user_action() {
     );
     let back = crate::state::load_from_path(&state_path);
     assert_eq!(back.ai.providers.len(), 1, "the definition landed");
+    let default = gev_ai::profile::load_profile_effective(
+        &cfg_dir.join("profiles"),
+        "default",
+    )
+    .unwrap();
     assert_eq!(
-        back.ai.provider.as_deref(),
+        default.provider.as_deref(),
         Some("Local"),
-        "the pick landed"
+        "the pick landed in the default profile"
     );
     std::fs::remove_dir_all(&dir).ok();
 }

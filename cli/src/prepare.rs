@@ -134,32 +134,16 @@ pub(super)     const NONE: Selection = Selection {
     }
 }
 
-/// Resolve the invocation's config: with no
-/// provider override, the established
-/// `resolve_for_use` over the checked slice (a
-/// `--model` override then replaces the resolved
-/// model for this invocation). With a provider
-/// override, the merged set resolves with the
-/// named provider as the explicit selection —
-/// `AiProviders::resolve`'s own walk, so a name
-/// under a removal block or an auth rejection
-/// resolves to the blocked stand-in and refuses
-/// in `prepare` exactly as a blocked selection
-/// does; the override never lifts a block and
-/// never falls through to a substitute. A name
-/// that is none of those — not listed, not
-/// blocked, not rejected — is an unknown provider:
-/// an error, not a fallthrough.
+/// Resolve the invocation's config through the ONE profile-aware
+/// resolution every host uses: load the selected profile (default when
+/// no profile is named), resolve its provider/model/prompt/policy over
+/// the shared provider set, then apply invocation-local overrides.
 pub(super) fn resolve_selection(
     providers: &AiProviders,
     slice: &gev_ai::aistate::AiSlice,
     sel: &Selection,
     profiles_dir: &Path,
 ) -> Result<AiConfig, String> {
-    // C1: the profile regime is decided first. The
-    // default profile takes the legacy walk below,
-    // byte-for-byte; a named profile takes the closed
-    // resolution in gev-ai and never reaches it.
     let profile_name = gev_ai::profile::active_profile_name(
         slice,
         gev_ai::profile::Frontend::Cli,
@@ -168,40 +152,15 @@ pub(super) fn resolve_selection(
     .map_err(|e| e.to_string())?;
     let profile = gev_ai::profile::load_profile_effective(profiles_dir, &profile_name)
         .map_err(|e| e.to_string())?;
-    let mut cfg = if !profile.is_default() {
-        let base = gev_ai::profile::resolve_profile_config(providers, slice, &profile)?;
-        gev_ai::profile::apply_profile_overrides(
-            providers,
-            slice,
-            &profile,
-            &base,
-            sel.provider.as_deref(),
-            sel.model.as_deref(),
-        )?
-    } else if let Some(name) = &sel.provider {
-        let merged = providers.merged_with_state(slice);
-        let known = merged.provider_named(name).is_some()
-            || merged
-                .selection_blocks
-                .iter()
-                .any(|b| &b.provider_name == name)
-            || merged.auth_rejections.iter().any(|r| &r.name == name);
-        if !known {
-            return Err(format!(
-                "no provider named '{name}' is configured — see `gev model \
-                 list`. Nothing was sent."
-            ));
-        }
-        let model_override = sel.model.as_deref().or_else(|| slice.model_for(name));
-        merged.resolve(Some(name), model_override)?
-    } else {
-        let mut cfg = providers.resolve_for_use(slice)?;
-        if let Some(model) = &sel.model {
-            cfg.model = model.clone();
-        }
-        cfg.context_window = providers.context_window_for(&cfg.provider_name, &cfg.model);
-        cfg
-    };
+    let base = gev_ai::profile::resolve_profile_config(providers, slice, &profile)?;
+    let mut cfg = gev_ai::profile::apply_profile_overrides(
+        providers,
+        slice,
+        &profile,
+        &base,
+        sel.provider.as_deref(),
+        sel.model.as_deref(),
+    )?;
     profile.apply_limits(&mut cfg);
     cfg.capabilities.shell = match sel.shell {
         Some(on) => on,

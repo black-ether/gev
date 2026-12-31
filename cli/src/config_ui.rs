@@ -20,7 +20,6 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use gev_ai::profile::DEFAULT_PROFILE;
 use gev_ai::settings::{
     self, Group, Kind, SettingOption, SettingState, SettingValue, SettingsStore, Source,
 };
@@ -700,12 +699,6 @@ impl ConfigPage {
     }
 
     fn request_delete(&mut self, target: &str) -> Mode {
-        if target == DEFAULT_PROFILE {
-            self.error = Some(
-                "cannot delete 'default' — it is the built-in profile".to_string(),
-            );
-            return Mode::Browse;
-        }
         if target == self.assigned_profile {
             self.error = Some(format!(
                 "cannot delete '{target}' — it is assigned to gev; assign another profile first"
@@ -723,7 +716,7 @@ impl ConfigPage {
     }
 
     fn confirm_delete(&mut self, target: &str) -> Mode {
-        if target == DEFAULT_PROFILE || target == self.assigned_profile {
+        if target == self.assigned_profile {
             return self.request_delete(target);
         }
         match gev_ai::profile::remove_profile(&self.store.profiles_dir, target) {
@@ -756,14 +749,6 @@ impl ConfigPage {
         let name = input;
         if let Err(error) = gev_ai::profile::validate_profile_name(name) {
             self.error = Some(error.to_string());
-            return Mode::NewProfile(NewProfileState {
-                input: input.to_string(),
-            });
-        }
-        if name == DEFAULT_PROFILE {
-            self.error = Some(
-                "'default' is the built-in profile and cannot be created.".to_string(),
-            );
             return Mode::NewProfile(NewProfileState {
                 input: input.to_string(),
             });
@@ -3364,10 +3349,16 @@ mod tests {
 
         clear_new_and_type(&mut page, "default");
         page.on_key(PageKey::Enter);
+        assert_eq!(page.mode_variant(), "Browse");
+        assert!(page.error.is_none(), "{:?}", page.error);
+        assert_eq!(
+            std::fs::read_to_string(page.store.profiles_dir.join("default.toml")).unwrap(),
+            ""
+        );
+        assert_eq!(page.profile(), "default");
+        // Open the new-profile entry again for the next name.
+        page.on_key(PageKey::Char('n'));
         assert_eq!(page.mode_variant(), "NewProfile");
-        let err = page.error.clone().unwrap_or_default();
-        assert!(err.contains("built-in profile"), "{err}");
-
         clear_new_and_type(&mut page, "fresh");
         page.on_key(PageKey::Enter);
         assert_eq!(page.mode_variant(), "Browse");
@@ -3460,13 +3451,13 @@ mod tests {
         let lines = render_lines(&mut page, 120, 24);
         assert!(!lines[3].contains("work"), "{lines:#?}");
 
-        // Cannot delete default.
+        // default is an ordinary profile: when unassigned it can be deleted.
         page.on_key(PageKey::Left);
         assert_eq!(page.profile(), "default");
         page.on_key(PageKey::Char('d'));
+        assert_eq!(page.mode_variant(), "ConfirmDelete");
+        page.on_key(PageKey::Esc);
         assert_eq!(page.mode_variant(), "Browse");
-        let err = page.error.clone().unwrap_or_default();
-        assert!(err.contains("cannot delete 'default'"), "{err}");
         // Cannot delete the assigned profile.
         page.on_key(PageKey::Right);
         assert_eq!(page.profile(), "agent");
@@ -4032,7 +4023,7 @@ mod tests {
     }
 
     #[test]
-    fn default_profile_longtext_writes_ai_root_without_warning() {
+    fn default_profile_longtext_writes_default_profile_without_warning() {
         let dir = gev_ai::temp::TestDir::new("gev-config-ui-default-root");
         let profiles = dir.join("profiles");
         std::fs::create_dir_all(&profiles).unwrap();
@@ -4042,6 +4033,7 @@ mod tests {
             "# keep\n[[providers]]\nname = \"Alpha\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"a-1\"\nauth = \"none\"\n",
         )
         .unwrap();
+        let ai_before = std::fs::read_to_string(&ai).unwrap();
         let store = SettingsStore::new(&profiles, ai.clone());
         let mut page = ConfigPage::new(store, "default", true).unwrap();
         page.select_key(Some("system_prompt_extra"));
@@ -4053,25 +4045,23 @@ mod tests {
         page.on_key(PageKey::Paste("be terse".to_string()));
         page.on_key(PageKey::Ctrl('s'));
         assert_eq!(page.mode_variant(), "Browse");
-        let text = std::fs::read_to_string(&ai).unwrap();
-        assert!(text.contains("# keep"), "{text}");
+        let text = std::fs::read_to_string(profiles.join("default.toml")).unwrap();
         assert!(text.contains("system_prompt_extra = \"be terse\""), "{text}");
-        assert!(!profiles.join("default.toml").exists());
+        assert_eq!(std::fs::read_to_string(&ai).unwrap(), ai_before);
         let state = page
             .states
             .iter()
             .find(|state| state.def.key == "system_prompt_extra")
             .unwrap();
         assert_eq!(state.def.label, "System prompt");
-        assert_eq!(state.source, Source::Global);
+        assert_eq!(state.source, Source::Profile);
         assert_eq!(state.value, SettingValue::Text("be terse".to_string()));
 
-        // Unset removes the root key and never creates default.toml.
+        // Unset removes the key from default.toml.
         page.select_key(Some("system_prompt_extra"));
         page.on_key(PageKey::Char('r'));
-        let text = std::fs::read_to_string(&ai).unwrap();
+        let text = std::fs::read_to_string(profiles.join("default.toml")).unwrap();
         assert!(!text.contains("system_prompt_extra ="), "{text}");
-        assert!(!profiles.join("default.toml").exists());
     }
 
     #[test]

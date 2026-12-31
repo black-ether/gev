@@ -60,7 +60,6 @@ pub(crate) fn daemon_client_filter_policy(
     selection: &crate::prepare::Selection,
 ) -> (Vec<String>, Vec<OsString>) {
     let providers = AiProviders::load_from(ai_path);
-    let config = providers.resolve(None, None).unwrap_or_default();
     let state_path = ai_path.parent().map(|dir| dir.join("state.toml"));
     let slice = state_path
         .as_deref()
@@ -70,17 +69,22 @@ pub(crate) fn daemon_client_filter_policy(
         .parent()
         .map(|dir| dir.join("profiles"))
         .unwrap_or_default();
-    let allowlist = gev_ai::profile::active_profile_name(
+    let profile = gev_ai::profile::active_profile_name(
         &slice,
         gev_ai::profile::Frontend::Cli,
         selection.profile.as_deref(),
     )
     .ok()
-    .and_then(|name| {
-        gev_ai::profile::load_profile_effective(&profiles_dir, &name).ok()
-    })
-    .and_then(|profile| profile.shell_env_allow)
-    .unwrap_or_default();
+    .and_then(|name| gev_ai::profile::load_profile_effective(&profiles_dir, &name).ok());
+    let allowlist = profile
+        .as_ref()
+        .and_then(|profile| profile.shell_env_allow.clone())
+        .unwrap_or_default();
+    let config = profile
+        .and_then(|profile| {
+            gev_ai::profile::resolve_profile_config(&providers, &slice, &profile).ok()
+        })
+        .unwrap_or_default();
     let names = match credential_names(ai_path, state_path.as_deref(), &config) {
         Ok(names) => names,
         Err(_) => {
