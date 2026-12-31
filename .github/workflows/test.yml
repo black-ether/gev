@@ -88,16 +88,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
       - name: rrg (root package)
-        run: cargo test --all --no-fail-fast
+        run: cargo nextest run --all --no-fail-fast
       - name: gev-editor (tui package)
         if: ${{ !cancelled() }}
         working-directory: tui
-        run: cargo test --all --no-fail-fast
+        run: cargo nextest run --all --no-fail-fast
       - name: gev-ai (ai package)
         if: ${{ !cancelled() }}
         working-directory: ai
-        run: cargo test --all --no-fail-fast
+        run: cargo nextest run --all --no-fail-fast
       - name: gev-ai dependency boundary (resolved closure)
         if: ${{ !cancelled() }}
         shell: bash
@@ -111,7 +112,7 @@ jobs:
       - name: gev (cli package)
         if: ${{ !cancelled() }}
         working-directory: cli
-        run: cargo test --all --no-fail-fast
+        run: cargo nextest run --all --no-fail-fast
       - name: gev dependency boundary (resolved closure)
         if: ${{ !cancelled() }}
         shell: bash
