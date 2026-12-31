@@ -18,8 +18,8 @@ mod agent;
 pub(super) mod command;
 mod shell;
 mod storage;
-use agent::AgentJob;
-use shell::{RunResult, ShellJob};
+use agent::{AgentJob, AgentRun};
+use shell::{run_state_for, JobRun, RunResult, RunState, ShellJob, UsageRecord};
 use storage::Storage;
 
 const CAPACITY: usize = 256;
@@ -42,7 +42,11 @@ impl Payload {
 
 enum Work {
     Shell(ShellJob, ExecControl),
-    Agent { job: AgentJob, bounded_runs: bool },
+    Agent {
+        job: AgentJob,
+        bounded_runs: bool,
+        run: AgentRun,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -96,7 +100,7 @@ impl State {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Job {
     id: String,
@@ -119,6 +123,16 @@ struct Job {
     agent: Option<AgentJob>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_run: Option<RunResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    runs: Vec<JobRun>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usage: Option<UsageRecord>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    recording_incomplete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recording_error: Option<String>,
 }
 
 impl Job {
@@ -196,6 +210,10 @@ struct Entry {
     deadline: Instant,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn due_at(now_ms: u64, delay_seconds: u64) -> Option<u64> {
     delay_seconds
         .checked_mul(1_000)
@@ -206,13 +224,19 @@ impl Registry {
     #[cfg(test)]
     fn submit(&mut self, delay_seconds: u64, action: Action, now_ms: u64) -> Result<Job, JobError> {
         assert_eq!(action, Action::Tada);
-        self.submit_job(ScheduleTrigger::Once { delay: delay_seconds }, Payload::Tada, now_ms)
+        self.submit_job(
+            ScheduleTrigger::Once { delay: delay_seconds },
+            Payload::Tada,
+            None,
+            now_ms,
+        )
     }
 
     fn submit_job(
         &mut self,
         trigger: ScheduleTrigger,
         payload: Payload,
+        origin_session_id: Option<String>,
         now_ms: u64,
     ) -> Result<Job, JobError> {
         if self.stopping {
@@ -265,6 +289,11 @@ impl Registry {
             shell,
             agent,
             last_run: None,
+            origin_session_id,
+            runs: Vec::new(),
+            usage: None,
+            recording_incomplete: false,
+            recording_error: None,
         };
         self.records.insert(
             job.id.clone(),
@@ -349,10 +378,60 @@ impl Registry {
         Ok(job.clone())
     }
 
+    fn start_run(&mut self, id: &str, run_number: u64, session_id: String, started_at_ms: u64) {
+        let job = &mut self.records.get_mut(id).expect("running job is retained").job;
+        job.runs.push(JobRun {
+            run_number,
+            session_id,
+            state: RunState::Running,
+            started_at_ms,
+            finished_at_ms: None,
+            outcome: None,
+            error: None,
+            incomplete: true,
+            recording_error: None,
+            usage: None,
+            report_file: None,
+        });
+    }
+
     fn finish_attempt(&mut self, id: &str, mut result: RunResult, now_ms: u64, now: Instant) {
         let entry = self.records.get_mut(id).expect("running job is retained");
         let job = &mut entry.job;
         debug_assert_eq!(job.state, State::Running);
+        let run_state = run_state_for(&result);
+        if let Some(run) = job.runs.iter_mut().rev().find(|run| {
+            run.state == RunState::Running
+                && result
+                    .session_id
+                    .as_deref()
+                    .is_none_or(|session| run.session_id == session)
+                && result
+                    .run_number
+                    .is_none_or(|number| run.run_number == number)
+        }) {
+            if result.session_id.is_none() {
+                result.session_id = Some(run.session_id.clone());
+            }
+            if result.run_number.is_none() {
+                result.run_number = Some(run.run_number);
+            }
+            run.state = run_state;
+            run.finished_at_ms = Some(now_ms);
+            run.outcome = Some(result.outcome.clone());
+            run.error = result.error.clone();
+            run.incomplete = run_state == RunState::Incomplete;
+            run.recording_error = result.recording_error.clone();
+            run.usage = result.usage.clone();
+            run.report_file = result.report_file.clone();
+        }
+        if let Some(usage) = &result.usage {
+            job.usage
+                .get_or_insert_with(UsageRecord::default)
+                .absorb(usage);
+        }
+        job.recording_incomplete = result.recording_incomplete;
+        job.recording_error = result.recording_error.clone();
         let repeat = job.repeat.as_ref();
         if repeat.is_some_and(|repeat| repeat.cancel_requested) && result.outcome != "provider_auth" {
             job.state = State::Cancelled;
@@ -425,6 +504,8 @@ enum Request {
         shell: Option<ShellJob>,
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
         agent: Option<AgentJob>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        origin_session_id: Option<String>,
     },
     Get { id: String },
     List {},
@@ -544,7 +625,12 @@ impl Queue {
         self.start(lifecycle, crate::sfx::play_scheduled_tada, move |work, id| {
             match work {
                 Work::Shell(shell, control) => shell.execute(&root, &executor, control),
-                Work::Agent { job, bounded_runs } => job.execute(&root, &executor, id, bounded_runs),
+                Work::Agent { job, bounded_runs, run } => {
+                    if run.job_id != id {
+                        return RunResult::failure("uncertain", "job worker identity mismatch");
+                    }
+                    job.execute(&root, &executor, run, bounded_runs)
+                }
             }
         })
     }
@@ -609,6 +695,20 @@ impl Queue {
             let job = next
                 .transition(&id, Transition::Claim, fired_at_ms)
                 .expect("the worker selected a pending job under the registry lock");
+            let agent_run = if job.action == Action::Agent {
+                let run_number = job.repeat.as_ref().map_or(1, |repeat| repeat.runs);
+                let session_id = new_session_id();
+                next.start_run(&id, run_number, session_id.clone(), fired_at_ms);
+                Some(AgentRun {
+                    job_id: id.clone(),
+                    run_number,
+                    session_id,
+                    trigger: job.trigger().to_string(),
+                    origin_session_id: job.origin_session_id.clone(),
+                })
+            } else {
+                None
+            };
             if self.commit(&mut registry, next, &id).is_err() {
                 drop(registry);
                 drop(permit);
@@ -636,6 +736,7 @@ impl Queue {
                 Work::Agent {
                     job: job.agent.expect("validated agent job"),
                     bounded_runs: job.repeat.is_some_and(|repeat| repeat.max_runs.is_some()),
+                    run: agent_run.expect("agent claim created a run context"),
                 }
             };
             // A failed spawn drops the permit in this thread. Release the
@@ -735,8 +836,16 @@ impl Queue {
                     max_runs,
                     shell,
                     agent,
-                    ..
+                    origin_session_id,
+                    action: _,
                 } => {
+                    if origin_session_id.as_ref().is_some_and(|id| {
+                        id.is_empty()
+                            || id.len() > 128
+                            || id.chars().any(char::is_control)
+                    }) {
+                        return Err(JobError::invalid("invalid originating session ID"));
+                    }
                     let trigger = match (delay_seconds, interval_seconds, max_runs) {
                         (Some(delay), None, None) => ScheduleTrigger::Once { delay },
                         (None, Some(interval), max_runs) => ScheduleTrigger::Every { interval, max_runs },
@@ -748,7 +857,12 @@ impl Queue {
                         (_, Some(agent)) => Payload::Agent(agent),
                         _ => Payload::Tada,
                     };
-                    let job = next.submit_job(trigger, payload, epoch_ms()?)?;
+                    let job = next.submit_job(
+                        trigger,
+                        payload,
+                        origin_session_id,
+                        epoch_ms()?,
+                    )?;
                     self.commit(&mut registry, next, &job.id)?;
                     self.changed.notify_one();
                     Ok(Reply::Job(job.public()))
@@ -854,6 +968,7 @@ mod tests {
                 .submit_job(
                     ScheduleTrigger::Once { delay: 1 },
                     Payload::Agent(agent),
+                    None,
                     epoch_ms().unwrap(),
                 )
                 .unwrap();
@@ -1040,6 +1155,56 @@ mod tests {
         if let Some(failure) = failure {
             panic!("{failure}");
         }
+    }
+
+    #[test]
+    fn recovery_marks_the_interrupted_agent_run_incomplete_and_rearms_the_repeat() {
+        let root = gev_ai::temp::TestDir::new("gev-agent-run-recovery");
+        let now = 10_000_000;
+        let instant = Instant::now();
+        let mut saved = Registry::default();
+        let cwd_path = std::env::current_dir().unwrap();
+        let cwd = super::super::encode_environment_os(cwd_path.as_os_str());
+        let agent = serde_json::from_value::<AgentJob>(json!({
+            "prompt": "test agent prompt",
+            "profile": "default",
+            "cwd": cwd,
+            "environment": {"entries": []},
+        }))
+        .unwrap();
+        let job = saved
+            .submit_job(
+                ScheduleTrigger::Every { interval: 3, max_runs: Some(2) },
+                Payload::Agent(agent),
+                Some("0123456789abcdef".into()),
+                now - 1_000,
+            )
+            .unwrap();
+        saved.transition(&job.id, Transition::Claim, now - 500).unwrap();
+        saved.start_run(&job.id, 1, "fedcba9876543210".into(), now - 500);
+        Storage::open(root.path()).unwrap().write(&saved).unwrap();
+
+        let restored = Storage::open(root.path())
+            .unwrap()
+            .load(|| Ok((now, instant)))
+            .unwrap();
+        let state = restored.get(&job.id).unwrap();
+        assert_eq!(state.state, State::Pending);
+        assert_eq!(state.origin_session_id.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(state.runs.len(), 1);
+        assert_eq!(state.runs[0].state, RunState::Incomplete);
+        assert_eq!(state.runs[0].incomplete, true);
+        assert_eq!(state.runs[0].session_id, "fedcba9876543210");
+        assert_eq!(state.runs[0].outcome.as_deref(), Some("interrupted"));
+        assert!(state.runs[0]
+            .recording_error
+            .as_deref()
+            .is_some_and(|error| error.contains("interrupted")));
+        let last = state.last_run.unwrap();
+        assert_eq!(last.session_id.as_deref(), Some("fedcba9876543210"));
+        assert_eq!(last.run_number, Some(1));
+        assert_eq!(last.outcome, "interrupted");
+        assert!(last.recording_incomplete);
     }
 
     #[test]
@@ -1309,9 +1474,9 @@ mod tests {
         assert_eq!(storage.load(clock).unwrap().get(&legacy.id).unwrap(), legacy);
 
         let repeat = |max_runs| ScheduleTrigger::Every { interval: 3, max_runs };
-        let missed = saved.submit_job(repeat(None), Payload::Tada, now - 10_000).unwrap();
-        let interrupted = saved.submit_job(repeat(Some(2)), Payload::Tada, now - 10_000).unwrap();
-        let exhausted = saved.submit_job(repeat(Some(1)), Payload::Tada, now - 10_000).unwrap();
+        let missed = saved.submit_job(repeat(None), Payload::Tada, None, now - 10_000).unwrap();
+        let interrupted = saved.submit_job(repeat(Some(2)), Payload::Tada, None, now - 10_000).unwrap();
+        let exhausted = saved.submit_job(repeat(Some(1)), Payload::Tada, None, now - 10_000).unwrap();
         for id in [&interrupted.id, &exhausted.id] {
             saved.transition(id, Transition::Claim, now - 7000).unwrap();
         }

@@ -39,7 +39,7 @@ fn schedule_mixed_batch_orders_submissions_and_waits_for_every_result() {
     );
     let (submitted, requests) = mpsc::channel();
     session
-        .attach_schedule_submitter(Arc::new(move |request, cancelled| {
+        .attach_schedule_submitter(Arc::new(move |request, _origin, cancelled| {
             let (finish, result) = mpsc::channel();
             submitted.send((request, cancelled, finish)).unwrap();
             Ok(result)
@@ -140,7 +140,7 @@ fn schedule_disabled_and_unsolicited_calls_have_no_side_effect() {
             Some(mock.clone()),
         );
         session
-            .attach_schedule_submitter(Arc::new(|_, _| panic!("schedule was disabled")))
+            .attach_schedule_submitter(Arc::new(|_, _, _| panic!("schedule was disabled")))
             .unwrap();
         assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
         let events = wait_turn_end(&mut session);
@@ -190,7 +190,7 @@ fn schedule_disabled_and_unsolicited_calls_have_no_side_effect() {
         Some(mock.clone()),
     );
     session
-        .attach_schedule_submitter(Arc::new(|_, _| panic!("no schedule call")))
+        .attach_schedule_submitter(Arc::new(|_, _, _| panic!("no schedule call")))
         .unwrap();
     assert_eq!(send(&mut session, &cfg, "go"), SendOutcome::Dispatched);
     wait_turn_end(&mut session);
@@ -227,7 +227,7 @@ fn schedule_cancellation_signals_the_worker_and_never_starts_queued_calls() {
     let mut session = shell_session(&cfg, scope(&tmp, shell_file(&tmp)), None, None);
     let (submitted, requests) = mpsc::channel();
     session
-        .attach_schedule_submitter(Arc::new(move |_, cancelled| {
+        .attach_schedule_submitter(Arc::new(move |_, _, cancelled| {
             let (finish, result) = mpsc::channel();
             submitted.send((cancelled, finish)).unwrap();
             Ok(result)

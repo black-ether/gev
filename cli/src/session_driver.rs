@@ -168,6 +168,25 @@ impl Driver {
         driver
     }
 
+    pub(crate) fn new_embedded_with_id(
+        cfg: AiConfig,
+        store: Option<Store>,
+        system_prompt: &str,
+        session_id: String,
+        kind: gev_ai::context::HostPromptKind,
+        setting: Setting,
+    ) -> Self {
+        let mut driver = Self::with_session(
+            Session::with_id(session_id),
+            cfg,
+            store,
+            system_prompt,
+            kind,
+        );
+        driver.recording = Recording::new(setting);
+        driver
+    }
+
     /// A driver over an existing (resumed or retained) Session for the
     /// continuous chat loop, with a resolved recording setting or Off when
     /// the caller already attached a logger to the session directory.
@@ -191,6 +210,44 @@ impl Driver {
         window: FlushWindow,
     ) -> FinalIo {
         self.recording.finish(&self.session, sink, warning, window)
+    }
+
+    pub(crate) fn set_recording_extra(&mut self, extra: serde_json::Value) {
+        self.recording.set_extra(extra);
+    }
+
+    pub(crate) fn set_host_prompt(
+        &mut self,
+        content: String,
+        kind: gev_ai::context::HostPromptKind,
+    ) {
+        self.session.set_host_prompt(content, kind);
+    }
+
+    pub(crate) fn set_job_metadata(&mut self, job: gev_ai::session::state::PersistedJobMeta) {
+        self.session.set_job_metadata(job);
+    }
+
+    pub(crate) fn set_job_run_state(
+        &mut self,
+        run_state: &str,
+        incomplete: bool,
+        recording_error: Option<String>,
+    ) {
+        self.session
+            .set_job_run_state(run_state, incomplete, recording_error);
+    }
+
+    pub(crate) fn attach_recording_required(
+        &mut self,
+        sink: Option<&Diagnostics>,
+    ) -> Result<(), String> {
+        self.recording.set_allow_unresolved_key();
+        self.recording.attach_required(&mut self.session, sink)
+    }
+
+    pub(crate) fn save_session_state(&mut self) -> Result<(), String> {
+        self.session.save_state()
     }
 
     #[cfg(test)]
@@ -337,6 +394,31 @@ impl Driver {
         capture: impl FnMut(&[Outcome], &Session),
     ) {
         self.drive_inner(question, first_message, target, None, sink, true, cancelled, emit, observe, capture);
+    }
+
+    /// Recorded daemon job turns use the embedded Recording path (the job
+    /// already attached it before starting) with the shell-aware budget.
+    pub(crate) fn drive_recorded_shell(
+        &mut self,
+        question: &str,
+        first_message: String,
+        target: &TargetInfo,
+        cancelled: impl FnMut() -> bool,
+        emit: impl FnMut(Event) -> bool,
+        observe: impl FnMut(Boundary),
+    ) {
+        self.drive_inner(
+            question,
+            first_message,
+            target,
+            None,
+            None,
+            true,
+            cancelled,
+            emit,
+            observe,
+            |_, _| {},
+        );
     }
 
     /// Daemon shell turns keep the connection's legacy research-logging

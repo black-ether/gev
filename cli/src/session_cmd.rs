@@ -528,6 +528,7 @@ mod tests {
                 last_active: last_active.into(),
                 last_provider: Some("P".into()),
                 last_model: Some("M".into()),
+                job: gev_ai::session::state::PersistedJobMeta::default(),
             },
         }
     }

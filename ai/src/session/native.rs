@@ -1470,6 +1470,17 @@ impl Session {
                     Ok(receipt) => {
                         let text = serde_json::json!({"job_id": receipt.job_id}).to_string();
                         self.record_slot_at(slot, ToolStatus::Succeeded, None, text, None, ArtifactStatus::None, Some(outcomes));
+                        if let Some(log) = &self.log {
+                            let turn = self.active_turn.unwrap_or(self.turn_seq);
+                            log.native_activity(
+                                turn,
+                                "job_scheduled",
+                                &serde_json::json!({
+                                    "turn_id": turn,
+                                    "job_id": receipt.job_id,
+                                }),
+                            );
+                        }
                         outcomes.push(Outcome::ScheduleAccepted(receipt));
                     }
                     Err(ScheduleError::Failed(reason)) => self.record_schedule_outcome(
@@ -1496,7 +1507,8 @@ impl Session {
             .schedule_submitter
             .as_ref()
             .expect("schedule was advertised");
-        match submit(request, cancelled.clone()) {
+        let origin_session_id = self.log.as_ref().map(|log| log.session_id().to_string());
+        match submit(request, origin_session_id, cancelled.clone()) {
             Ok(result) => {
                 self.schedule_in_flight = Some(ScheduleInFlight {
                     slot: Some(slot),

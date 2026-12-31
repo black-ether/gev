@@ -12,20 +12,34 @@ use gev_ai::exec::{env_names_equal, ExecDialect, ExecScope};
 use gev_ai::persist::{transact_bytes, TransactOpts};
 use gev_ai::profile::validate_profile_name;
 use gev_ai::schedule::validate_prompt;
+use gev_ai::session::state::PersistedJobMeta;
 use gev_ai::session::{AnswerSink, Outcome};
+use gev_ai::usage::UsageSums;
 use serde::{Deserialize, Serialize};
 
 use super::super::{
     decode_environment_os, encode_environment_os, resolve_configuration, EncodedEnvironment,
     ProcessExecutor,
 };
-use super::shell::{authorized_job_profile, filter_job_environment, RunResult};
+use super::shell::{
+    authorized_job_profile, filter_job_environment, run_state_for, RunResult, RunState,
+    UsageRecord,
+};
 use crate::prepare::shell_scope;
-use crate::session_driver::{Driver, Event, LogSetting};
+use crate::recording::Setting;
+use crate::session_driver::{Driver, Event};
 use crate::setup::{install_store, key_resolution_text};
 use crate::{Selection, Store};
 
 pub(super) const REPORT_DIR: &str = "daemon-job-reports";
+
+pub(super) struct AgentRun {
+    pub(super) job_id: String,
+    pub(super) run_number: u64,
+    pub(super) session_id: String,
+    pub(super) trigger: String,
+    pub(super) origin_session_id: Option<String>,
+}
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -77,6 +91,12 @@ impl AgentJob {
         Ok(cwd)
     }
 
+    fn cwd_text(&self) -> String {
+        decode_environment_os(&self.cwd)
+            .map(|value| PathBuf::from(value).to_string_lossy().into_owned())
+            .unwrap_or_else(|_| self.cwd.clone())
+    }
+
     pub(super) fn prepare_to_store(&mut self, root: &Path) -> Result<(), String> {
         self.validate()?;
         authorized_job_profile(root, Some(&self.profile))?;
@@ -87,65 +107,207 @@ impl AgentJob {
         self,
         root: &Path,
         executor: &ProcessExecutor,
-        id: &str,
+        run: AgentRun,
         bounded_runs: bool,
     ) -> RunResult {
-        let (mut result, answer) = match self.run_turn(root, executor, id, bounded_runs) {
-            Ok(answer) => (RunResult::complete(), Some(answer)),
-            Err(failure) => (failure, None),
-        };
-        let report = Report {
-            job_id: id,
-            outcome: &result.outcome,
-            answer: answer.as_deref(),
-            error: result.error.as_deref(),
-        };
-        match report.write(root) {
-            Ok(file) => {
-                result.report_file = Some(file);
-                result
-            }
-            Err(error) => {
-                eprintln!("gev: job {id}: could not write agent report: {error}");
-                if result.error.is_some() {
-                    result
-                } else {
-                    RunResult::failure("report_failed", "could not write the agent job report")
-                }
-            }
-        }
+        self.run_turn(root, executor, run, bounded_runs)
     }
 
     fn run_turn(
-        self,
+        &self,
         root: &Path,
         executor: &ProcessExecutor,
-        id: &str,
+        run: AgentRun,
         bounded_runs: bool,
-    ) -> Result<String, RunResult> {
+    ) -> RunResult {
         let refusal = |reason: &str| RunResult::failure("refused", reason);
-        let cwd = self.cwd().map_err(refusal)?;
+        let cwd_result = self.cwd();
+        let cwd_text = self.cwd_text();
         let selection = Selection {
-            profile: Some(self.profile),
+            profile: Some(self.profile.clone()),
             ..Selection::default()
         };
-        let (mut config, keys_enabled) =
-            resolve_configuration(root, &selection).map_err(|reason| refusal(&reason))?;
-        if !config.capabilities.shell {
-            return Err(refusal("the submitting profile disables SHELL"));
-        }
-        let store = provider_store(root, &config, keys_enabled, bounded_runs)?;
-        let keyed = store.is_some();
+        let (mut config, keys_enabled) = match resolve_configuration(root, &selection) {
+            Ok(resolved) => resolved,
+            Err(reason) => {
+                let mut result = refusal(&reason);
+                result.session_id = Some(run.session_id.clone());
+                result.run_number = Some(run.run_number);
+                result.recording_incomplete = true;
+                result.recording_error =
+                    Some("the job session could not start without a resolved configuration".into());
+                self.write_report(root, &run, &mut result, None);
+                return result;
+            }
+        };
+
+        let store_result = if !config.capabilities.shell {
+            Err(refusal("the submitting profile disables SHELL"))
+        } else {
+            provider_store(root, &config, keys_enabled, bounded_runs)
+        };
+        let keyed = matches!(&store_result, Ok(Some(_)));
         if keyed {
             // Provider output can echo credentials. Keep unredacted
             // intermediate turn content out of local artifacts.
             config.context_management = ContextManagement::Off;
             config.intelligent_tool_result_trim = IntelligentToolResultTrim::Off;
         }
+        let store = store_result.as_ref().ok().and_then(Clone::clone);
 
-        if !cwd.is_dir() {
-            return Err(refusal("the pinned working directory is unavailable"));
+        let setting = Setting::resolve(
+            &config,
+            HostPromptKind::Cli,
+            true,
+            false,
+            config.log_dir.as_deref(),
+            &crate::env_get,
+        );
+        let meta = PersistedJobMeta {
+            job_id: Some(run.job_id.clone()),
+            run_number: Some(run.run_number),
+            trigger: Some(run.trigger.clone()),
+            profile: Some(config.profile_name.clone()),
+            cwd: Some(cwd_text.clone()),
+            origin_session_id: run.origin_session_id.clone(),
+            run_state: Some(RunState::Running.as_str().to_string()),
+            recording_error: None,
+            incomplete: true,
+        };
+        let mut extra = serde_json::json!({
+            "job_id": run.job_id,
+            "run_number": run.run_number,
+            "trigger": run.trigger,
+            "profile": config.profile_name,
+            "cwd": cwd_text,
+        });
+        if let Some(origin) = &run.origin_session_id {
+            extra["origin_session_id"] = origin.clone().into();
         }
+        let mut driver = Driver::new_embedded_with_id(
+            config.clone(),
+            store,
+            "",
+            run.session_id.clone(),
+            HostPromptKind::Cli,
+            setting,
+        );
+        driver.set_job_metadata(meta);
+        driver.set_recording_extra(extra);
+
+        let mut recording_error: Option<String> = None;
+        let attached = match driver.attach_recording_required(None) {
+            Ok(()) => true,
+            Err(error) => {
+                push_recording_error(&mut recording_error, error);
+                false
+            }
+        };
+        if attached {
+            if let Err(error) = driver.save_session_state() {
+                push_recording_error(&mut recording_error, error);
+            }
+        }
+
+        let mut setup_failure = match store_result {
+            Err(failure) => Some(failure),
+            Ok(_) => None,
+        };
+        let cwd = match cwd_result {
+            Ok(cwd) if cwd.is_dir() => Some(cwd),
+            Ok(_) => {
+                if setup_failure.is_none() {
+                    setup_failure = Some(refusal("the pinned working directory is unavailable"));
+                }
+                None
+            }
+            Err(reason) => {
+                if setup_failure.is_none() {
+                    setup_failure = Some(refusal(reason));
+                }
+                None
+            }
+        };
+
+        let mut answer = None;
+        let mut usage = UsageSums::default();
+        let mut result = if let Some(failure) = setup_failure {
+            failure
+        } else {
+            match self.drive_turn(
+                &mut driver,
+                root,
+                executor,
+                &config,
+                cwd.expect("validated working directory"),
+                &run,
+                keyed,
+                &mut usage,
+            ) {
+                Ok(text) => {
+                    answer = Some(text);
+                    RunResult::complete()
+                }
+                Err(failure) => failure,
+            }
+        };
+        result.session_id = Some(run.session_id.clone());
+        result.run_number = Some(run.run_number);
+        result.usage = UsageRecord::from_sums(&usage);
+
+        self.write_report(root, &run, &mut result, answer.as_deref());
+
+        let final_io = driver.finish_recording(None, None, crate::diagnostics::FlushWindow(std::time::Instant::now()));
+        if let Some(error) = final_io.recording_error {
+            push_recording_error(&mut recording_error, error);
+        }
+        result.recording_incomplete = recording_error.is_some()
+            || matches!(
+                result.outcome.as_str(),
+                "interrupted" | "uncertain" | "incomplete"
+            );
+        result.recording_error = recording_error.clone();
+
+        let mut save_result = Ok(());
+        if attached {
+            let run_state = run_state_for(&result);
+            driver.set_job_run_state(
+                run_state.as_str(),
+                result.recording_incomplete,
+                recording_error.clone(),
+            );
+            save_result = driver.save_session_state();
+        }
+        if let Err(error) = save_result {
+            push_recording_error(&mut recording_error, error);
+            result.recording_incomplete = true;
+            result.recording_error = recording_error.clone();
+            if attached {
+                let run_state = run_state_for(&result);
+                driver.set_job_run_state(
+                    run_state.as_str(),
+                    true,
+                    recording_error.clone(),
+                );
+                let _ = driver.save_session_state();
+            }
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drive_turn(
+        &self,
+        driver: &mut Driver,
+        root: &Path,
+        executor: &ProcessExecutor,
+        config: &AiConfig,
+        cwd: PathBuf,
+        run: &AgentRun,
+        keyed: bool,
+        usage: &mut UsageSums,
+    ) -> Result<String, RunResult> {
+        let refusal = |reason: &str| RunResult::failure("refused", reason);
         let mut env = self
             .environment
             .decode()
@@ -154,7 +316,7 @@ impl AgentJob {
             std::env::current_exe().map_err(|_| refusal("the gev executable is unavailable"))?;
         for (name, value) in [
             (gev_ai::paths::CONFIG_DIR_ENV, root.as_os_str()),
-            ("GEV_JOB_ID", OsStr::new(id)),
+            ("GEV_JOB_ID", OsStr::new(&run.job_id)),
             ("GEV_JOB_GEV", gev.as_os_str()),
         ] {
             let name = OsStr::new(name);
@@ -162,7 +324,7 @@ impl AgentJob {
             env.push((OsString::from(name), value.to_owned()));
         }
         let names =
-            shell_scope::job_credential_names(root, &config).map_err(|reason| refusal(&reason))?;
+            shell_scope::job_credential_names(root, config).map_err(|reason| refusal(&reason))?;
         let scope = shell_scope::pin_with_allowlist(cwd, env, names, &config.api_key_env, &[])
             .map_err(refusal)?;
         let gev = match scope.shell.dialect {
@@ -170,9 +332,10 @@ impl AgentJob {
             ExecDialect::Bash | ExecDialect::Sh => r#""$GEV_JOB_GEV""#,
         };
         let host_prompt = format!(
-            "You are running scheduled gev job {id}. If this is a repeating job and its task is complete, use the shell to run `{gev} jobs cancel {id}` to stop future runs. If the prompt requests a desktop notification, use `{gev} notify <title> <body>`."
+            "You are running scheduled gev job {}. If this is a repeating job and its task is complete, use the shell to run `{gev} jobs cancel {}` to stop future runs. If the prompt requests a desktop notification, use `{gev} notify <title> <body>`.",
+            run.job_id, run.job_id
         );
-        let mut driver = Driver::new(config, store, &host_prompt, HostPromptKind::Cli);
+        driver.set_host_prompt(host_prompt, HostPromptKind::Cli);
         if keyed {
             driver.protect_shell_credentials();
         }
@@ -185,7 +348,7 @@ impl AgentJob {
 
         let mut answer = AnswerSink::new();
         let mut error = None;
-        driver.drive_daemon_shell(
+        driver.drive_recorded_shell(
             &self.prompt,
             self.prompt.clone(),
             &TargetInfo {
@@ -193,12 +356,32 @@ impl AgentJob {
                 ranges: Vec::new(),
                 breadcrumb: String::new(),
             },
-            &LogSetting::Off,
             || false,
             |event| {
                 match event {
                     Event::Engine(Outcome::Disconnected) => {
                         error = Some(RunResult::failure("failed", "the provider disconnected"));
+                    }
+                    Event::Engine(Outcome::AnswerCompleted {
+                        usage: round_usage,
+                        disposition,
+                    }) => {
+                        if let Some(round_usage) = &round_usage {
+                            let raw = match &round_usage.raw {
+                                Some(raw) => raw.clone(),
+                                None => serde_json::json!({
+                                    "prompt_tokens": round_usage.prompt_tokens,
+                                    "completion_tokens": round_usage.completion_tokens,
+                                    "cost": round_usage.cost,
+                                    "raw_omitted": true,
+                                }),
+                            };
+                            usage.add(&raw);
+                        }
+                        answer.apply(&Outcome::AnswerCompleted {
+                            usage: round_usage,
+                            disposition,
+                        });
                     }
                     Event::Engine(outcome) => answer.apply(&outcome),
                     Event::Failed(reason) => error = Some(refusal(&reason)),
@@ -232,6 +415,49 @@ impl AgentJob {
                     .unwrap_or("the agent turn ended without an answer");
                 RunResult::failure("failed", reason)
             })
+    }
+
+    fn write_report(
+        &self,
+        root: &Path,
+        run: &AgentRun,
+        result: &mut RunResult,
+        answer: Option<&str>,
+    ) {
+        let report = Report {
+            job_id: &run.job_id,
+            session_id: &run.session_id,
+            outcome: &result.outcome,
+            answer,
+            error: result.error.as_deref(),
+        };
+        match report.write(root) {
+            Ok(file) => result.report_file = Some(file),
+            Err(error) => {
+                eprintln!("gev: job {}: could not write agent report: {error}", run.job_id);
+                result.report_file = None;
+                if result.error.is_none() {
+                    let session_id = result.session_id.clone();
+                    let run_number = result.run_number;
+                    let usage = result.usage.clone();
+                    *result = RunResult::failure("report_failed", "could not write the agent job report");
+                    result.session_id = session_id;
+                    result.run_number = run_number;
+                    result.usage = usage;
+                }
+            }
+        }
+    }
+}
+
+fn push_recording_error(slot: &mut Option<String>, error: String) {
+    match slot {
+        Some(existing) if !existing.contains(&error) => {
+            existing.push_str("; ");
+            existing.push_str(&error);
+        }
+        Some(_) => {}
+        None => *slot = Some(error),
     }
 }
 
@@ -268,6 +494,7 @@ fn provider_store(
 #[derive(Serialize)]
 struct Report<'a> {
     job_id: &'a str,
+    session_id: &'a str,
     outcome: &'a str,
     answer: Option<&'a str>,
     error: Option<&'a str>,

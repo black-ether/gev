@@ -57,7 +57,7 @@ fn add(args: &[OsString]) -> i32 {
                 ))
             }
         };
-        submit(&path, trigger, payload, None)
+        submit(&path, trigger, payload, None, None)
     })();
     match result {
         Ok(receipt) => {
@@ -77,7 +77,7 @@ pub(crate) fn submitter(
     let shell_context = scope
         .filter(|_| config.capabilities.shell)
         .map(|scope| (scope.clone(), config.clone()));
-    Arc::new(move |schedule, cancelled| {
+    Arc::new(move |schedule, origin_session_id, cancelled| {
         let path = path
             .as_ref()
             .map_err(|error| io::Error::new(error.kind(), error.to_string()))?
@@ -100,7 +100,14 @@ pub(crate) fn submitter(
             .name("gev-schedule-submit".into())
             .spawn(move || {
                 let result = payload.and_then(|payload| {
-                    submit(&path, trigger, payload, Some(&cancelled)).map_err(|error| match error {
+                    submit(
+                        &path,
+                        trigger,
+                        payload,
+                        origin_session_id.clone(),
+                        Some(&cancelled),
+                    )
+                    .map_err(|error| match error {
                         ClientError::Unconfirmed(reason) => ScheduleError::Unconfirmed(reason),
                         other => ScheduleError::Failed(other.to_string()),
                     })
@@ -115,6 +122,7 @@ fn submit(
     path: &Path,
     trigger: ScheduleTrigger,
     payload: Payload,
+    origin_session_id: Option<String>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<ScheduleReceipt, ClientError> {
     let (delay_seconds, interval_seconds, max_runs) = match trigger {
@@ -129,6 +137,7 @@ fn submit(
         action,
         shell,
         agent,
+        origin_session_id,
     };
     match send_request(path, job, cancelled)? {
         Reply::Job(job) => Ok(ScheduleReceipt {
@@ -181,6 +190,30 @@ fn list() -> i32 {
             };
             println!("  attempts {}{cancelling}", repeat.runs);
         }
+        if let Some(origin) = &job.origin_session_id {
+            println!("  origin session {origin}");
+        }
+        if let Some(run) = job.runs.last() {
+            let incomplete = if run.incomplete { " · incomplete" } else { "" };
+            println!(
+                "  latest session {} · run {} · run state {}{}",
+                run.session_id,
+                run.run_number,
+                run.state.as_str(),
+                incomplete
+            );
+            if let Some(error) = &run.recording_error {
+                println!("  recording error {error}");
+            }
+        } else if let Some(result) = &job.last_run {
+            if let (Some(session), Some(number)) = (&result.session_id, result.run_number) {
+                let state = super::shell::run_state_for(result);
+                println!(
+                    "  latest session {session} · run {number} · run state {}",
+                    state.as_str()
+                );
+            }
+        }
         if let Some(result) = job.last_run {
             let code = result
                 .exit_code
@@ -190,6 +223,9 @@ fn list() -> i32 {
                 .filter(|reason| !error.ends_with(reason))
                 .map_or_else(String::new, |reason| format!(" · {reason}"));
             println!("  last run {}{code}{reason}", result.outcome);
+            if let Some(error) = result.recording_error {
+                println!("  recording error {error}");
+            }
             if let Some(file) = result.report_file {
                 println!("  report {}", report_dir.join(file).display());
             }

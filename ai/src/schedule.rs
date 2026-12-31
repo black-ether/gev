@@ -170,7 +170,7 @@ pub type ScheduleResult = Result<ScheduleReceipt, ScheduleError>;
 /// The host starts a bounded submission worker and returns its result receiver.
 /// The worker checks the cancellation flag before sending any request.
 pub type ScheduleSubmitter = Arc<
-    dyn Fn(ScheduleRequest, Arc<AtomicBool>) -> std::io::Result<mpsc::Receiver<ScheduleResult>>
+    dyn Fn(ScheduleRequest, Option<String>, Arc<AtomicBool>) -> std::io::Result<mpsc::Receiver<ScheduleResult>>
         + Send
         + Sync,
 >;

@@ -39,12 +39,26 @@ impl RecordingClose {
 
     /// The host begins close before sharing its remaining wait with this receipt.
     pub fn wait(self, remaining: Duration) -> RecordingStatus {
-        match self.done.recv_timeout(remaining.min(Duration::from_millis(100))) {
-            Ok(true) if self.errors.load(Ordering::Acquire) == 0 => RecordingStatus::Complete,
+        self.wait_detailed(remaining).0
+    }
+
+    /// Wait for the writer to finish and return both the status and the
+    /// first diagnosed error (when one was recorded).
+    pub fn wait_detailed(self, remaining: Duration) -> (RecordingStatus, Option<String>) {
+        let result = self.done.recv_timeout(remaining.min(Duration::from_millis(100)));
+        let errors = self.errors.load(Ordering::Acquire);
+        let status = match result {
+            Ok(true) if errors == 0 => RecordingStatus::Complete,
             Ok(true) => RecordingStatus::Degraded,
             Err(mpsc::RecvTimeoutError::Timeout) => RecordingStatus::Timeout,
             _ => RecordingStatus::Failed,
-        }
+        };
+        let error = self
+            .first_error
+            .lock()
+            .ok()
+            .and_then(|held| held.clone());
+        (status, error)
     }
 }
 impl Drop for RecordingClose {

@@ -441,7 +441,7 @@ const REPLY: &str = "Alpha answers from the CLI.";
 /// Fixtures that deliberately speak a STALE version
 /// (3, 5) keep their literals — they pin the refusal
 /// of old protocols, not the current one.
-const PROTOCOL_VERSION: u64 = 16;
+const PROTOCOL_VERSION: u64 = 17;
 
 /// A home whose one Stored provider points at the
 /// stub, credential stored under the file backend.
@@ -5641,6 +5641,7 @@ fn schedule_embedded_ask_round_trips_the_persisted_id_in_both_drivers() {
             serde_json::from_slice(&std::fs::read(cfg.join("daemon-jobs.json")).unwrap()).unwrap();
         assert_eq!(snapshot["jobs"].as_array().unwrap().len(), 1);
         let id = snapshot["jobs"][0]["id"].as_str().unwrap();
+        assert!(snapshot["jobs"][0].get("origin_session_id").is_none());
         assert_eq!(returned, serde_json::json!({"job_id": id}));
         let line = format!("gev: scheduled · tada in 60s · id {id}");
         assert_eq!(
@@ -5762,8 +5763,11 @@ fn scheduled_agent_waits_for_admission_then_self_cancels_and_reports() {
     let file = completed["last_run"]["report_file"].as_str().unwrap();
     let report_path = daemon_config_dir(&home).join("daemon-job-reports").join(file);
     let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report_path).unwrap()).unwrap();
+    let session_id = completed["last_run"]["session_id"].as_str().unwrap();
+    assert_eq!(completed["runs"][0]["session_id"], session_id);
     assert_eq!(report, json!({
         "job_id": id,
+        "session_id": session_id,
         "outcome": "completed",
         "answer": "The marker was read and the repeat was cancelled.",
         "error": null
@@ -5782,6 +5786,8 @@ fn scheduled_agent_waits_for_admission_then_self_cancels_and_reports() {
     let listed = daemon_cmd(&home, &["jobs"]);
     let listing = stdout(&listed);
     assert!(listing.contains("report ") && listing.contains(file), "{listing}");
+    assert!(listing.contains(session_id), "{listing}");
+    assert!(listing.contains("run state completed"), "{listing}");
     assert!(!listing.contains("Read job-marker.txt"), "{listing}");
 }
 
@@ -5815,6 +5821,23 @@ fn scheduled_agent_persists_provider_auth_failure_and_handles_unwritable_reports
             std::fs::write(home.ai(), provider.replace("auth = \"none\"", "auth = \"stored\"")).unwrap();
         }
         let failed = wait_for_agent_job(&home, "failed");
+        let id = failed["id"].as_str().unwrap();
+        let session_id = failed["last_run"]["session_id"].as_str().unwrap();
+        assert_eq!(failed["runs"][0]["session_id"], session_id);
+        assert_eq!(failed["runs"][0]["state"], "failed");
+        assert_eq!(failed["runs"][0]["incomplete"], false);
+        let dir = session_dir_for_id(&home, session_id);
+        let meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("meta.json")).unwrap()).unwrap();
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+        for document in [&meta, &state] {
+            assert_eq!(document["job_id"], id);
+            assert_eq!(document["run_number"], 1);
+            assert_eq!(document["run_state"], "failed");
+            assert!(document["incomplete"] != true);
+        }
+        assert!(dir.join("events.jsonl").is_file());
         if auth_failure {
             assert_eq!(failed["last_run"]["outcome"], "provider_auth");
             assert_eq!(failed["repeat"]["runs"], 1);
@@ -5822,11 +5845,13 @@ fn scheduled_agent_persists_provider_auth_failure_and_handles_unwritable_reports
             let file = failed["last_run"]["report_file"].as_str().unwrap();
             let report: serde_json::Value = serde_json::from_slice(&std::fs::read(report_dir.join(file)).unwrap()).unwrap();
             assert_eq!(report["outcome"], "provider_auth");
+            assert_eq!(report["session_id"], session_id);
             assert!(report["answer"].is_null());
             assert_eq!(stub.bodies().len(), 2);
         } else {
             assert_eq!(failed["last_run"]["outcome"], "report_failed");
             assert!(failed["last_run"].get("report_file").is_none());
+            assert_eq!(failed["last_run"]["usage"]["input_tokens"], 42);
             assert_eq!(stub.bodies().len(), 3);
         }
         assert_eq!(stub.dropped(), 0);
@@ -5895,13 +5920,66 @@ fn scheduled_agent_reads_a_stored_key_at_fire_and_honors_the_global_switch() {
             assert_eq!(report["error"], "daemon_provider_keys is off");
         }
         assert!(!home.root.join("work").join("credential-leak.txt").exists());
+        let listing = stdout(&daemon_cmd(&home, &["jobs"]));
         for artifact in [
             report_text,
             std::fs::read_to_string(config_dir.join("daemon-jobs.json")).unwrap(),
             std::fs::read_to_string(config_dir.join("daemon.log")).unwrap(),
-            stdout(&daemon_cmd(&home, &["jobs"])),
+            listing.clone(),
         ] {
             assert!(!artifact.contains(ROTATED_KEY));
+        }
+        let sessions_root = home.home.join(".gev").join("sessions");
+        let session_files = recorded_files_under(&sessions_root);
+        assert!(!session_files.is_empty(), "the job run wrote a recorded session");
+        for (path, text) in &session_files {
+            assert!(
+                !text.contains(ROTATED_KEY),
+                "key leaked into session file {}: {text}",
+                path.display()
+            );
+        }
+        for (path, text) in recorded_files_under(&config_dir) {
+            if path.file_name().is_some_and(|name| name == "gevcard.toml") {
+                continue; // The plaintext credential store fixture is the source itself.
+            }
+            assert!(
+                !text.contains(ROTATED_KEY),
+                "key leaked into config file {}: {text}",
+                path.display()
+            );
+        }
+        let session_meta_files: Vec<&(PathBuf, String)> = session_files
+            .iter()
+            .filter(|(path, _)| path.file_name().is_some_and(|name| name == "meta.json"))
+            .collect();
+        assert_eq!(session_meta_files.len(), 1, "one job session exists: {session_meta_files:?}");
+        let meta: serde_json::Value = serde_json::from_str(&session_meta_files[0].1).unwrap();
+        assert_eq!(meta["job_id"], completed["id"]);
+        assert_eq!(meta["run_number"], 1);
+        assert!(enabled || meta["run_state"] == "failed");
+        if enabled {
+            let events = session_files
+                .iter()
+                .find(|(path, _)| path.file_name().is_some_and(|name| name == "events.jsonl"))
+                .map(|(_, text)| text.as_str())
+                .unwrap();
+            assert!(
+                events.contains("\"redacted\":true"),
+                "key redaction was marked in events: {events}"
+            );
+            assert!(
+                session_files
+                    .iter()
+                    .any(|(_, text)| text.contains("[redacted]")),
+                "a scrubbed payload/state/recording marks the key as [redacted]"
+            );
+            let state = session_files
+                .iter()
+                .find(|(path, _)| path.file_name().is_some_and(|name| name == "state.json"))
+                .map(|(_, text)| text.as_str())
+                .unwrap();
+            assert!(state.contains("[redacted]"), "state redacted echoed key: {state}");
         }
         assert_eq!(stub.dropped(), 0);
     }
@@ -5927,6 +6005,366 @@ fn scheduled_agent_reports_environment_provider_auth_as_unavailable() {
     assert!(failed["error"].as_str().unwrap().contains("environment-variable providers"));
     assert_eq!(stub.bodies().len(), 2);
     assert_eq!(stub.dropped(), 0);
+}
+
+fn recorded_files_under(dir: &Path) -> Vec<(PathBuf, String)> {
+    fn visit(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                visit(&path, out);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                out.push((path, String::from_utf8_lossy(&bytes).into_owned()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(dir, &mut out);
+    out
+}
+
+fn sessions_root_for(home: &TempHome) -> PathBuf {
+    home.home.join(".gev").join("sessions")
+}
+
+fn session_dir_for_id(home: &TempHome, session_id: &str) -> PathBuf {
+    let root = sessions_root_for(home);
+    let suffix = format!("-{session_id}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(&suffix))
+                {
+                    return path;
+                }
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no session directory for {session_id} under {}",
+            root.display()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn job_session_metas(home: &TempHome, job_id: &str) -> Vec<(PathBuf, serde_json::Value)> {
+    let root = sessions_root_for(home);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let meta_path = dir.join("meta.json");
+        let Ok(bytes) = std::fs::read(&meta_path) else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        if meta["job_id"] == job_id {
+            out.push((dir, meta));
+        }
+    }
+    out.sort_by_key(|(_, meta)| meta["run_number"].as_u64().unwrap_or(0));
+    out
+}
+
+#[test]
+fn scheduled_agent_repeat_records_linked_sessions_meta_usage_and_reports() {
+    use std::time::Instant;
+    use serde_json::json;
+
+    let stub = start_response_stub(
+        vec![
+            schedule_call_arguments(json!({"interval": 2, "max_runs": 2, "prompt": "Record two runs."})),
+            sse_reply("Agent scheduled."),
+            sse_reply("First run answer."),
+            sse_reply("Second run answer."),
+        ],
+        |_, stream, response| stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok(),
+    );
+    let home = daemon_fixture("agent-session-repeat", &stub, "auth = \"none\"");
+    let _cleanup = StopTestDaemon(&home);
+    let submit_dir = home.root.join("agent-recorded-cwd");
+    std::fs::create_dir(&submit_dir).unwrap();
+    let submitted = home
+        .base_command(Path::new(env!("CARGO_BIN_EXE_gev")))
+        .current_dir(&submit_dir)
+        .args(["--no-sfx", "--quiet", "schedule the recorded repeat"])
+        .output_gated()
+        .unwrap();
+    assert_eq!(submitted.status.code(), Some(0), "{}", stderr(&submitted));
+    let origin_id = stderr(&submitted)
+        .lines()
+        .find_map(|line| line.strip_prefix("gev session resume "))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .expect("the recorded submitting ask names its session ID")
+        .to_string();
+    let pending = agent_job_snapshot(&home);
+    let id = pending["id"].as_str().unwrap().to_string();
+    assert_eq!(pending["origin_session_id"], origin_id);
+    let origin_dir = session_dir_for_id(&home, &origin_id);
+    let origin_events = std::fs::read_to_string(origin_dir.join("events.jsonl")).unwrap();
+    assert!(
+        origin_events.lines().any(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            event["kind"] == "job_scheduled" && event["job_id"] == id
+        }),
+        "origin session links to the job: {origin_events}"
+    );
+    let origin_state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(origin_dir.join("state.json")).unwrap()).unwrap();
+    assert!(origin_state.to_string().contains(&id), "origin session history carries the job ID");
+
+    let completed = wait_for_agent_job(&home, "done");
+    assert_eq!(completed["repeat"]["runs"], 2);
+    let runs = completed["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    let configured_cwd = submit_dir.canonicalize().unwrap();
+    for (index, run) in runs.iter().enumerate() {
+        let run_number = index as u64 + 1;
+        let session_id = run["session_id"].as_str().unwrap();
+        assert_eq!(run["run_number"], run_number);
+        assert_eq!(run["state"], "completed");
+        assert_eq!(run["incomplete"], false);
+        assert_eq!(run["usage"]["input_tokens"], 42);
+        assert_eq!(run["usage"]["output_tokens"], 6);
+        let dir = session_dir_for_id(&home, session_id);
+        let meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("meta.json")).unwrap()).unwrap();
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+        for document in [&meta, &state] {
+            assert_eq!(document["job_id"], id);
+            assert_eq!(document["run_number"], run_number);
+            assert_eq!(document["profile"], "default");
+            assert!(document["trigger"].as_str().unwrap().contains("every 2s"));
+            assert_eq!(
+                std::fs::canonicalize(document["cwd"].as_str().unwrap()).unwrap(),
+                configured_cwd
+            );
+            assert_eq!(document["origin_session_id"], origin_id);
+            assert_eq!(document["run_state"], "completed");
+            assert!(document["incomplete"] != true);
+        }
+        let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let kinds: Vec<String> = events
+            .lines()
+            .map(|line| {
+                let event: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert_eq!(event["session_id"], session_id);
+                event["kind"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(kinds.first().map(String::as_str), Some("session_start"));
+        assert_eq!(kinds.last().map(String::as_str), Some("session_end"));
+        assert!(
+            kinds.iter().any(|kind| kind == "request_start")
+                && kinds.iter().any(|kind| kind == "turn_end"),
+            "{kinds:?}"
+        );
+        let file = run["report_file"].as_str().unwrap();
+        let report: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(daemon_config_dir(&home).join("daemon-job-reports").join(file)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["job_id"], id);
+        assert_eq!(report["session_id"], session_id);
+        assert_eq!(report["outcome"], "completed");
+        assert_eq!(
+            report["answer"],
+            if index == 0 { "First run answer." } else { "Second run answer." }
+        );
+    }
+    assert_ne!(runs[0]["session_id"], runs[1]["session_id"]);
+    assert_eq!(completed["last_run"]["session_id"], runs[1]["session_id"]);
+    assert_eq!(completed["last_run"]["run_number"], 2);
+    assert_eq!(completed["last_run"]["usage"]["input_tokens"], 42);
+    assert_eq!(completed["usage"]["input_tokens"], 84);
+    assert_eq!(completed["usage"]["output_tokens"], 12);
+    assert_eq!(job_session_metas(&home, &id).len(), 2, "both run sessions accumulate");
+
+    let listed = daemon_cmd(&home, &["jobs"]);
+    let listing = stdout(&listed);
+    assert!(listing.contains(runs[1]["session_id"].as_str().unwrap()), "{listing}");
+    assert!(listing.contains("run state completed"), "{listing}");
+    assert!(listing.contains(&format!("origin session {origin_id}")), "{listing}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while stub.bodies().len() < 4 {
+        assert!(Instant::now() < deadline, "the repeat dispatched every run");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(stub.bodies().len(), 4);
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn scheduled_agent_recording_failure_is_incomplete_but_job_completes() {
+    use serde_json::json;
+
+    let stub = start_response_stub(
+        vec![
+            schedule_call_arguments(json!({"delay": 1, "prompt": "Record a failing run."})),
+            sse_reply("Agent scheduled."),
+            sse_reply("Completed despite a recording failure."),
+        ],
+        |_, stream, response| stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok(),
+    );
+    let home = daemon_fixture("agent-recording-failure", &stub, "auth = \"none\"");
+    let _cleanup = StopTestDaemon(&home);
+    let blocked = home.root.join("blocked-log-dir");
+    std::fs::write(&blocked, "not a directory").unwrap();
+    let blocked_logs = blocked.join("sessions");
+    home.set_top_level(&format!("log_dir = '{}'", blocked_logs.display()));
+    let submitted = daemon_cmd(&home, &["--no-log", "--no-sfx", "--quiet", "schedule the failing record"]);
+    assert_eq!(submitted.status.code(), Some(0), "{}", stderr(&submitted));
+    let completed = wait_for_agent_job(&home, "done");
+    assert_eq!(completed["last_run"]["outcome"], "completed");
+    assert_eq!(completed["last_run"]["recording_incomplete"], true);
+    assert_eq!(completed["recording_incomplete"], true);
+    assert!(completed["recording_error"].as_str().unwrap().contains("could not be created"));
+    let recording_error = completed["last_run"]["recording_error"].as_str().unwrap();
+    assert!(recording_error.contains("could not be created"), "{recording_error}");
+    let run = &completed["runs"][0];
+    assert_eq!(run["state"], "incomplete");
+    assert_eq!(run["incomplete"], true);
+    assert_eq!(run["outcome"], "completed");
+    assert_eq!(run["recording_error"], recording_error);
+    assert_eq!(run["usage"]["input_tokens"], 42);
+    let session_id = completed["last_run"]["session_id"].as_str().unwrap();
+    let file = completed["last_run"]["report_file"].as_str().unwrap();
+    let report: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(daemon_config_dir(&home).join("daemon-job-reports").join(file)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["session_id"], session_id);
+    assert_eq!(report["outcome"], "completed");
+    assert!(!blocked_logs.exists());
+    assert!(job_session_metas(&home, completed["id"].as_str().unwrap()).is_empty());
+    let listing = stdout(&daemon_cmd(&home, &["jobs"]));
+    assert!(listing.contains(session_id), "{listing}");
+    assert!(listing.contains("run state incomplete"), "{listing}");
+    assert!(listing.contains("recording error"), "{listing}");
+    assert_eq!(stub.bodies().len(), 3);
+    assert_eq!(stub.dropped(), 0);
+}
+
+#[test]
+fn scheduled_agent_crash_leaves_an_incomplete_session_and_recovers_the_job() {
+    use serde_json::json;
+    use std::sync::mpsc;
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let stub = start_response_stub(
+        vec![
+            schedule_call_arguments(json!({"delay": 1, "prompt": "Crash mid-run."})),
+            sse_reply("Agent scheduled."),
+            sse_reply("Never delivered."),
+        ],
+        move |served, stream, response| {
+            if served == 2 {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(15));
+            }
+            stream.write_all(response.as_bytes()).is_ok() && stream.flush().is_ok()
+        },
+    );
+    let home = daemon_fixture("agent-crash", &stub, "auth = \"none\"");
+    let mut daemon = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let submitted = daemon_cmd(&home, &["--no-log", "--no-sfx", "--quiet", "schedule the crash"]);
+    assert_eq!(submitted.status.code(), Some(0), "{}", stderr(&submitted));
+    entered_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("the agent job reached the provider");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let (id, session_id) = loop {
+        let job = agent_job_snapshot(&home);
+        if job["state"] == "running"
+            && job["runs"][0]["state"] == "running"
+            && job["runs"][0]["session_id"].is_string()
+        {
+            break (
+                job["id"].as_str().unwrap().to_string(),
+                job["runs"][0]["session_id"].as_str().unwrap().to_string(),
+            );
+        }
+        assert!(std::time::Instant::now() < deadline, "job did not enter running state: {job}");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let dir = session_dir_for_id(&home, &session_id);
+    let meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("meta.json")).unwrap()).unwrap();
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+    for document in [&meta, &state] {
+        assert_eq!(document["job_id"], id);
+        assert_eq!(document["run_number"], 1);
+        assert_eq!(document["run_state"], "running");
+        assert_eq!(document["incomplete"], true);
+    }
+    assert!(dir.join("events.jsonl").is_file());
+
+    let _ = daemon.0.kill();
+    let _ = daemon.0.wait();
+    let _ = release_tx.send(());
+    drop(daemon);
+    let crashed: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(daemon_config_dir(&home).join("daemon-jobs.json")).unwrap(),
+    )
+    .unwrap();
+    let crashed_job = crashed["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["id"] == id.as_str())
+        .unwrap();
+    assert_eq!(crashed_job["state"], "running");
+    assert_eq!(crashed_job["runs"][0]["state"], "running");
+
+    let _recovered = DaemonChild::start(&home, Path::new(env!("CARGO_BIN_EXE_gev")));
+    let recovered = wait_for_agent_job(&home, "failed");
+    assert_eq!(recovered["last_run"]["outcome"], "interrupted");
+    assert_eq!(recovered["last_run"]["session_id"], session_id);
+    assert_eq!(recovered["last_run"]["recording_incomplete"], true);
+    let run = &recovered["runs"][0];
+    assert_eq!(run["state"], "incomplete");
+    assert_eq!(run["incomplete"], true);
+    assert_eq!(run["session_id"], session_id);
+    assert!(run["recording_error"].as_str().unwrap().contains("interrupted"));
+    assert!(run.get("report_file").is_none());
+    let meta_after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("meta.json")).unwrap()).unwrap();
+    let state_after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+    for document in [&meta_after, &state_after] {
+        assert_eq!(document["incomplete"], true);
+        assert_eq!(document["run_state"], "incomplete");
+        assert!(document["recording_error"]
+            .as_str()
+            .unwrap()
+            .contains("interrupted"));
+    }
+    assert!(dir.join("events.jsonl").is_file());
+    assert!(!daemon_config_dir(&home)
+        .join("daemon-job-reports")
+        .read_dir()
+        .map(|entries| entries.flatten().any(|entry| entry.path().is_file()))
+        .unwrap_or(false));
+    let listing = stdout(&daemon_cmd(&home, &["jobs"]));
+    assert!(listing.contains(&session_id), "{listing}");
+    assert!(listing.contains("run state incomplete"), "{listing}");
+    // The killed daemon's provider connection is expected to drop.
+    assert!(stub.dropped() <= 1, "unexpected extra dropped connections: {}", stub.dropped());
 }
 
 #[test]
@@ -6192,6 +6630,8 @@ fn daemon_shell_jobs_pin_submitter_context_and_run_in_parallel() {
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
         let jobs = saved["jobs"].as_array().unwrap();
         let run = jobs.iter().find(|job| job["id"] == id).unwrap();
+        assert!(run.get("origin_session_id").is_none(), "CLI-added jobs have no originating session");
+        assert!(run.get("runs").is_none() || run["runs"].as_array().unwrap().is_empty());
         if run["state"] == "failed" {
             assert_eq!(run["repeat"]["runs"], 2);
             assert_eq!(run["last_run"]["exit_code"], 7);

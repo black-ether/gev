@@ -90,6 +90,9 @@ pub(crate) struct Recording {
     close: Option<RecordingClose>,
     explicit: bool,
     warned: bool,
+    extra: Option<serde_json::Value>,
+    allow_unresolved_key: bool,
+    error: Option<String>,
     #[cfg(test)]
     pub(crate) fault: Option<ailog::RecordingFault>,
 }
@@ -107,22 +110,73 @@ impl Recording {
             close: None,
             explicit,
             warned: false,
+            extra: None,
+            allow_unresolved_key: false,
+            error: None,
             #[cfg(test)]
             fault: None,
         }
     }
 
+    pub(crate) fn set_extra(&mut self, extra: serde_json::Value) {
+        self.extra = Some(extra);
+    }
+
+    pub(crate) fn set_allow_unresolved_key(&mut self) {
+        self.allow_unresolved_key = true;
+    }
+
     pub(crate) fn attach(&mut self, session: &mut Session, sink: Option<&Diagnostics>) {
+        let _ = self.attach_inner(session, sink);
+    }
+
+    pub(crate) fn attach_required(
+        &mut self,
+        session: &mut Session,
+        sink: Option<&Diagnostics>,
+    ) -> Result<(), String> {
+        self.attach_inner(session, sink)
+    }
+
+    fn attach_inner(
+        &mut self,
+        session: &mut Session,
+        sink: Option<&Diagnostics>,
+    ) -> Result<(), String> {
         match std::mem::replace(&mut self.setting, Setting::Off) {
-            Setting::Off => {}
-            Setting::MissingDirectory { .. } => self.warn(sink, DIRECTORY_GUIDANCE),
+            Setting::Off => Ok(()),
+            Setting::MissingDirectory { .. } => {
+                self.warn(sink, DIRECTORY_GUIDANCE);
+                let error = DIRECTORY_GUIDANCE.to_string();
+                self.error = Some(error.clone());
+                Err(error)
+            }
             Setting::Directory { path, .. } => {
+                let extra = self.extra.clone();
+                let allow_unresolved_key = self.allow_unresolved_key;
                 let produce = || {
                     let key = logging_key(session);
-                    if !matches!(key, KeyResolution::Key(_) | KeyResolution::NoKey) {
+                    if !allow_unresolved_key
+                        && !matches!(key, KeyResolution::Key(_) | KeyResolution::NoKey)
+                    {
                         return None;
                     }
-                    Some(start_record(session, &path.to_string_lossy(), key))
+                    let mut host_extra =
+                        serde_json::json!({"host": "gev-cli", "title": session.title()});
+                    if let (Some(base), Some(extra)) = (host_extra.as_object_mut(), extra.as_ref())
+                    {
+                        if let Some(extra) = extra.as_object() {
+                            for (name, value) in extra {
+                                base.insert(name.clone(), value.clone());
+                            }
+                        }
+                    }
+                    Some(start_record_with_extra(
+                        session,
+                        &path.to_string_lossy(),
+                        key,
+                        host_extra,
+                    ))
                 };
                 #[cfg(test)]
                 let created = match self.fault.take() {
@@ -135,15 +189,24 @@ impl Recording {
                 let created = ailog::bootstrap_embedded_logger(&path, session.id(), produce);
                 let Some((log, close)) = created else {
                     self.warn(sink, "the private research log could not be created");
-                    return;
+                    let error = format!(
+                        "the private research log could not be created under {}",
+                        path.display()
+                    );
+                    self.error = Some(error.clone());
+                    return Err(error);
                 };
                 if session.attach_logger(log.clone()).is_err() {
                     self.warn(sink, "the research logger could not be attached");
                     close.begin_close();
-                } else {
-                    session.enable_state_persistence();
+                    self.close = Some(close);
+                    let error = "the research logger could not be attached".to_string();
+                    self.error = Some(error.clone());
+                    return Err(error);
                 }
+                session.enable_state_persistence();
                 self.close = Some(close);
+                Ok(())
             }
         }
     }
@@ -185,6 +248,7 @@ pub(crate) struct FinalIo {
     pub(crate) elapsed: Duration,
     pub(crate) diagnostics: bool,
     pub(crate) recording: Option<RecordingStatus>,
+    pub(crate) recording_error: Option<String>,
     #[cfg(test)]
     pub(crate) recording_wait: Duration,
 }
@@ -204,11 +268,33 @@ impl Recording {
         let receipt = sink.and_then(|sink| sink.begin_close(warning));
         let diagnostics = receipt.is_some_and(|receipt| receipt.wait(window.remaining()));
         let remaining = window.remaining();
-        let recording = self.close.take().map(|close| close.wait(remaining));
+        let (recording, completed_error) = match self.close.take() {
+            Some(close) => {
+                let (status, first_error) = close.wait_detailed(remaining);
+                let error = if status == RecordingStatus::Complete && first_error.is_none() {
+                    None
+                } else {
+                    Some(first_error.unwrap_or_else(|| match status {
+                        RecordingStatus::Degraded => "the research log is incomplete".to_string(),
+                        RecordingStatus::Failed => "the research log could not be written".to_string(),
+                        RecordingStatus::Timeout => "the research log did not finish".to_string(),
+                        RecordingStatus::Complete => "the research log is incomplete".to_string(),
+                    }))
+                };
+                (Some(status), error)
+            }
+            None => (None, None),
+        };
+        let recording_error = match (completed_error, self.error.clone()) {
+            (Some(first), Some(second)) if first != second => Some(format!("{first}; {second}")),
+            (Some(first), _) => Some(first),
+            (None, second) => second,
+        };
         FinalIo {
             elapsed: window.0.elapsed(),
             diagnostics,
             recording,
+            recording_error,
             #[cfg(test)]
             recording_wait: remaining,
         }
@@ -252,13 +338,27 @@ fn start_record(
     label: &str,
     resolution: KeyResolution,
 ) -> (Vec<Option<String>>, serde_json::Value) {
+    start_record_with_extra(
+        session,
+        label,
+        resolution,
+        serde_json::json!({"host": "gev-cli", "title": session.title()}),
+    )
+}
+
+fn start_record_with_extra(
+    session: &Session,
+    label: &str,
+    resolution: KeyResolution,
+    extra: serde_json::Value,
+) -> (Vec<Option<String>>, serde_json::Value) {
     let key = resolution.into_key();
     let record = ailog::session_start_record(
         session.config().expect("the driver installs a config"),
         env!("CARGO_PKG_VERSION"),
         key.is_some(),
         label,
-        serde_json::json!({"host": "gev-cli", "title": session.title()}),
+        extra,
     );
     (vec![key], record)
 }

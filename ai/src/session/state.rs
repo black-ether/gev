@@ -25,6 +25,34 @@ use crate::exec::ArtifactReference;
 /// Current on-disk state schema version.
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 
+/// Optional job provenance carried by a daemon agent job run session.
+/// Serialized flat into both `state.json` and `meta.json`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PersistedJobMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_error: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub incomplete: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Full persisted session state (`state.json`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PersistedState {
@@ -51,6 +79,9 @@ pub struct PersistedState {
     /// rules. Absent in state written before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_env_allow: Option<Vec<String>>,
+    /// Optional daemon-job provenance, serialized as flat top-level fields.
+    #[serde(flatten)]
+    pub job: PersistedJobMeta,
 }
 
 /// Listing sidecar (`meta.json`) with only the summary fields.
@@ -64,6 +95,9 @@ pub struct PersistedMeta {
     pub last_active: String,
     pub last_provider: Option<String>,
     pub last_model: Option<String>,
+    /// Optional daemon-job provenance, serialized as flat top-level fields.
+    #[serde(flatten)]
+    pub job: PersistedJobMeta,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -211,6 +245,7 @@ impl PersistedState {
             last_active: self.last_active.clone(),
             last_provider: self.last_provider.clone(),
             last_model: self.last_model.clone(),
+            job: self.job.clone(),
         }
     }
 }
@@ -219,6 +254,52 @@ impl PersistedMeta {
     pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
         serde_json::from_slice(bytes).map_err(|error| format!("invalid meta JSON: {error}"))
     }
+}
+
+fn scrub_json_value(value: &mut Value, secrets: &[String]) {
+    match value {
+        Value::String(text) => {
+            let (clean, hits) = crate::ailog::redact_with(secrets, text);
+            if hits > 0 {
+                *text = clean;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_json_value(item, secrets);
+            }
+        }
+        Value::Object(fields) => {
+            let scrub_key = |key: &str| {
+                if secrets.iter().any(|secret| key.contains(secret)) {
+                    Some(crate::ailog::redact_with(secrets, key).0)
+                } else {
+                    None
+                }
+            };
+            let keys: Vec<(String, String)> = fields
+                .keys()
+                .filter_map(|key| scrub_key(key).map(|clean| (key.clone(), clean)))
+                .collect();
+            for (old, new) in keys {
+                if let Some(value) = fields.remove(&old) {
+                    fields.insert(new, value);
+                }
+            }
+            for value in fields.values_mut() {
+                scrub_json_value(value, secrets);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn serialize_scrubbed<T: Serialize>(value: &T, secrets: &[String]) -> Result<Vec<u8>, String> {
+    let mut json = serde_json::to_value(value).map_err(|error| error.to_string())?;
+    if !secrets.is_empty() {
+        scrub_json_value(&mut json, secrets);
+    }
+    serde_json::to_vec_pretty(&json).map_err(|error| error.to_string())
 }
 
 /// Read and validate `state.json` from a session directory or state path.
@@ -677,6 +758,7 @@ impl Session {
         session.last_turn_model = state.last_model;
         session.last_turn_profile = state.last_profile;
         session.shell_env_allow = state.shell_env_allow;
+        session.job = state.job;
         session.pinned_session_dir = Some(dir);
         session.state_persistence = true;
         session._session_lock = Some(lock_file);
@@ -723,18 +805,38 @@ impl Session {
             last_model: self.last_turn_model.clone(),
             last_profile: self.last_turn_profile.clone(),
             shell_env_allow: self.shell_env_allow.clone(),
+            job: self.job.clone(),
         }
+    }
+
+    /// Set the job provenance fields persisted into state.json and meta.json.
+    pub fn set_job_metadata(&mut self, job: PersistedJobMeta) {
+        self.job = job;
+    }
+
+    /// Update the job run state and recording completeness fields.
+    pub fn set_job_run_state(
+        &mut self,
+        run_state: &str,
+        incomplete: bool,
+        recording_error: Option<String>,
+    ) {
+        self.job.run_state = Some(run_state.to_string());
+        self.job.incomplete = incomplete;
+        self.job.recording_error = recording_error;
     }
 
     fn save_state_at(&mut self, now: SystemTime) -> Result<PersistedState, String> {
         let dir = self.session_base_dir()?;
         self.last_active = now;
         let state = self.build_persisted_state(&dir, now);
-        let bytes = state.to_json()?;
+        let secrets = self.secrets.snapshot();
+        let bytes = serialize_scrubbed(&state, &secrets)
+            .map_err(|error| format!("could not serialize state: {error}"))?;
         atomic_write_json(&dir.join("state.json"), &bytes)
             .map_err(|error| format!("could not write state.json in {}: {error}", dir.display()))?;
         let meta = state.meta();
-        let meta_bytes = serde_json::to_vec_pretty(&meta)
+        let meta_bytes = serialize_scrubbed(&meta, &secrets)
             .map_err(|error| format!("could not serialize session metadata: {error}"))?;
         atomic_write_json(&dir.join("meta.json"), &meta_bytes)
             .map_err(|error| format!("could not write meta.json in {}: {error}", dir.display()))?;
@@ -1813,6 +1915,50 @@ mod tests {
             .unwrap();
         assert_eq!(saved_path.parent().unwrap(), dir.join("artifacts"));
         assert!(!other_log_dir.exists());
+    }
+
+    #[test]
+    fn job_metadata_is_flat_in_state_and_meta_and_secrets_are_scrubbed() {
+        let tmp = crate::temp::TestDir::new("state-job-meta");
+        let logger = AiLogger::create(&tmp.join("logs")).unwrap();
+        let cfg = sample_config(&tmp);
+        let mut session = Session::new();
+        session.set_config(cfg);
+        session.attach_logger(logger.clone()).unwrap();
+        session.enable_state_persistence();
+        session.add_secret(Some("sk-state-job-canary"));
+        session.history.push(Message::user("question sk-state-job-canary"));
+        session.last_answer = Some("answer sk-state-job-canary".into());
+        session.set_job_metadata(PersistedJobMeta {
+            job_id: Some("job-123".into()),
+            run_number: Some(2),
+            trigger: Some("every 2s · up to 3 runs".into()),
+            profile: Some("default".into()),
+            cwd: Some("C:\\work".into()),
+            origin_session_id: Some("0123456789abcdef".into()),
+            run_state: Some("running".into()),
+            recording_error: None,
+            incomplete: true,
+        });
+        session.save_state().unwrap();
+        let dir = logger.session_dir();
+        let state_text = std::fs::read_to_string(dir.join("state.json")).unwrap();
+        let meta_text = std::fs::read_to_string(dir.join("meta.json")).unwrap();
+        for text in [&state_text, &meta_text] {
+            assert!(!text.contains("sk-state-job-canary"), "secret leaked: {text}");
+        }
+        assert!(state_text.contains("[redacted]"), "state scrub mark missing: {state_text}");
+        for bytes in [state_text.as_bytes(), meta_text.as_bytes()] {
+            let value: Value = serde_json::from_slice(bytes).unwrap();
+            assert_eq!(value["job_id"], "job-123");
+            assert_eq!(value["run_number"], 2);
+            assert_eq!(value["trigger"], "every 2s · up to 3 runs");
+            assert_eq!(value["profile"], "default");
+            assert_eq!(value["cwd"], "C:\\work");
+            assert_eq!(value["origin_session_id"], "0123456789abcdef");
+            assert_eq!(value["run_state"], "running");
+            assert_eq!(value["incomplete"], true);
+        }
     }
 
     #[test]

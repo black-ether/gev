@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 use gev_ai::persist::{acquire_lock_guard, transact_bytes, LockGuard, PersistError, TransactOpts};
 use serde::{Deserialize, Serialize};
 
-use super::shell::{RunResult, OUTPUT_BYTES};
+use super::shell::{RunResult, RunState, OUTPUT_BYTES};
 use super::{due_at, Action, Entry, Job, Registry, State, Transition, CAPACITY};
 
-const SCHEMA_VERSION: u64 = 3;
+const SCHEMA_VERSION: u64 = 4;
 const EXPIRY_MS: u64 = 3_600_000;
 const SNAPSHOT: &str = "daemon-jobs.json";
 
@@ -61,7 +61,7 @@ impl Storage {
             Err(error) => return Err(self.diagnostic(error)),
         };
         let saved: Snapshot = serde_json::from_slice(&bytes).map_err(|e| self.diagnostic(e))?;
-        if !matches!(saved.schema_version, 1 | 2 | SCHEMA_VERSION) {
+        if !matches!(saved.schema_version, 1 | 2 | 3 | SCHEMA_VERSION) {
             return Err(self.diagnostic(format!(
                 "unsupported job schema version {}",
                 saved.schema_version
@@ -118,14 +118,36 @@ impl Storage {
                     .expect("validated pending job recovery transition");
             }
             for id in running {
-                let job = &registry.records[&id].job;
-                if job.action == Action::Tada && job.repeat.is_none() {
+                let (tada, run) = {
+                    let job = &registry.records[&id].job;
+                    let run = job
+                        .runs
+                        .iter()
+                        .rev()
+                        .find(|run| run.state == RunState::Running)
+                        .map(|run| (run.session_id.clone(), run.run_number));
+                    (job.action == Action::Tada && job.repeat.is_none(), run)
+                };
+                if tada {
                     registry.transition(&id, Transition::Fail("interrupted; playback outcome unknown"), now)
                         .expect("validated running job recovery transition");
                 } else {
-                    registry.finish_attempt(&id, RunResult::failure(
+                    let mut failure = RunResult::failure(
                         "interrupted", "interrupted; job outcome unknown",
-                    ), now, instant);
+                    );
+                    if let Some((session_id, run_number)) = run {
+                        mark_session_incomplete(
+                            self.path.parent().unwrap_or_else(|| Path::new(".")),
+                            &session_id,
+                            "interrupted; job outcome unknown",
+                        );
+                        failure.session_id = Some(session_id);
+                        failure.run_number = Some(run_number);
+                        failure.recording_incomplete = true;
+                        failure.recording_error =
+                            Some("interrupted; job outcome unknown".into());
+                    }
+                    registry.finish_attempt(&id, failure, now, instant);
                 }
             }
             self.write(&registry)
@@ -163,6 +185,73 @@ impl Storage {
     }
 }
 
+/// Best-effort update of a crashed run's session sidecars so the on-disk
+/// session also names the run incomplete and why.
+fn mark_session_incomplete(root: &Path, session_id: &str, error: &str) {
+    let configured = gev_ai::client::AiProviders::load_from(&root.join("ai.toml")).log_dir;
+    let Some(sessions) = crate::recording::sessions_root_with(configured.as_deref(), &crate::env_get)
+    else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&sessions) else {
+        return;
+    };
+    let suffix = format!("-{session_id}");
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let matches = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(&suffix));
+        if !matches {
+            continue;
+        }
+        for name in ["state.json", "meta.json"] {
+            let path = dir.join(name);
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                continue;
+            };
+            if value.get("session_id").and_then(|v| v.as_str()) != Some(session_id) {
+                continue;
+            }
+            value["run_state"] = serde_json::Value::String("incomplete".into());
+            value["incomplete"] = serde_json::Value::Bool(true);
+            value["recording_error"] = serde_json::Value::String(error.into());
+            let opts = TransactOpts::default();
+            let _ = transact_bytes(&path, &opts, |_| {
+                serde_json::to_vec_pretty(&value).map(Some)
+            });
+        }
+    }
+}
+
+fn valid_report_file(file: &str) -> bool {
+    file.strip_suffix(".json").is_some_and(|id| {
+        id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+fn validate_recording_text(value: Option<&str>) -> Result<(), &'static str> {
+    if let Some(value) = value {
+        if value.is_empty() || value.len() > 1024 {
+            return Err("invalid recording error");
+        }
+    }
+    Ok(())
+}
+
+fn validate_usage(value: Option<&super::shell::UsageRecord>) -> Result<(), &'static str> {
+    if let Some(value) = value {
+        if value.cost.is_some_and(|cost| !cost.is_finite() || cost < 0.0) {
+            return Err("invalid usage record");
+        }
+    }
+    Ok(())
+}
+
 fn validate(job: &Job, version: u64) -> Result<(), &'static str> {
     if job.id.is_empty() {
         return Err("job ID is required");
@@ -175,11 +264,62 @@ fn validate(job: &Job, version: u64) -> Result<(), &'static str> {
     if version == 1 && (job.repeat.is_some() || job.action != Action::Tada || job.last_run.is_some()) {
         return Err("snapshot v1 only supports one-shot sound jobs");
     }
+    if version < 4
+        && (job.origin_session_id.is_some()
+            || !job.runs.is_empty()
+            || job.usage.is_some()
+            || job.recording_incomplete
+            || job.recording_error.is_some())
+    {
+        return Err("snapshot version does not support job sessions or usage");
+    }
     match (job.action, &job.shell, &job.agent) {
         (Action::Tada, None, None) => {}
         (Action::Shell, Some(shell), None) => shell.validate()?,
-        (Action::Agent, None, Some(agent)) if version == SCHEMA_VERSION => agent.validate()?,
+        (Action::Agent, None, Some(agent)) if version >= 3 => agent.validate()?,
         _ => return Err("job action and parameters disagree"),
+    }
+    if job.origin_session_id.as_deref().is_some_and(|id| {
+        id.is_empty() || id.len() > 128 || id.chars().any(char::is_control)
+    }) {
+        return Err("invalid originating session ID");
+    }
+    for run in &job.runs {
+        if run.run_number == 0
+            || run.session_id.len() != 16
+            || !run.session_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err("invalid job run identity");
+        }
+        if let Some(file) = run.report_file.as_deref() {
+            if job.action != Action::Agent || !valid_report_file(file) {
+                return Err("invalid agent report filename");
+            }
+        }
+        if run.incomplete
+            != matches!(run.state, RunState::Running | RunState::Incomplete)
+        {
+            return Err("invalid job run completeness");
+        }
+        match run.state {
+            RunState::Running => {
+                if run.finished_at_ms.is_some() || run.outcome.is_some() {
+                    return Err("invalid running job run state");
+                }
+            }
+            RunState::Completed | RunState::Cancelled | RunState::Failed | RunState::Incomplete => {
+                if run.finished_at_ms.is_none() || run.outcome.is_none() {
+                    return Err("invalid finished job run state");
+                }
+            }
+        }
+        validate_recording_text(run.recording_error.as_deref())?;
+    }
+    validate_usage(job.usage.as_ref())?;
+    validate_recording_text(job.recording_error.as_deref())?;
+    if let Some(result) = &job.last_run {
+        validate_usage(result.usage.as_ref())?;
+        validate_recording_text(result.recording_error.as_deref())?;
     }
     if let Some(repeat) = &job.repeat {
         if (job.state == State::Pending && (repeat.cancel_requested || repeat.exhausted()))
@@ -193,9 +333,7 @@ fn validate(job: &Job, version: u64) -> Result<(), &'static str> {
         return Err("job result output exceeds its limit");
     }
     if let Some(file) = job.last_run.as_ref().and_then(|result| result.report_file.as_deref()) {
-        if job.action != Action::Agent || !file.strip_suffix(".json").is_some_and(|id| {
-            id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
-        }) {
+        if job.action != Action::Agent || !valid_report_file(file) {
             return Err("invalid agent report filename");
         }
     }

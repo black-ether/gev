@@ -8,6 +8,7 @@ use gev_ai::exec::{
 };
 use gev_ai::profile::{load_profile_effective, Profile};
 use gev_ai::schedule::validate_command;
+use gev_ai::usage::UsageSums;
 use serde::{Deserialize, Serialize};
 
 use super::super::{
@@ -191,6 +192,11 @@ impl ShellJob {
             error: error.map(str::to_owned),
             stop_repeat: result.cleanup != CleanupStatus::Complete || outcome == "uncertain",
             report_file: None,
+            session_id: None,
+            run_number: None,
+            usage: None,
+            recording_incomplete: false,
+            recording_error: None,
         }
     }
 }
@@ -232,7 +238,110 @@ fn profile(root: &Path, name: &str) -> Result<Profile, String> {
     load_profile_effective(&root.join("profiles"), name).map_err(|error| error.to_string())
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RunState {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    Incomplete,
+}
+
+impl RunState {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Incomplete => "incomplete",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UsageRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cache_write_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reasoning_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cost: Option<f64>,
+}
+
+impl UsageRecord {
+    pub(super) fn from_sums(sums: &UsageSums) -> Option<Self> {
+        if sums.input.is_none()
+            && sums.output.is_none()
+            && sums.cache_read.is_none()
+            && sums.cache_write.is_none()
+            && sums.reasoning.is_none()
+            && sums.cost.is_none()
+        {
+            return None;
+        }
+        Some(Self {
+            input_tokens: sums.input,
+            output_tokens: sums.output,
+            cache_read_tokens: sums.cache_read,
+            cache_write_tokens: sums.cache_write,
+            reasoning_tokens: sums.reasoning,
+            cost: sums.cost.filter(|cost| cost.is_finite()),
+        })
+    }
+
+    pub(super) fn absorb(&mut self, other: &UsageRecord) {
+        fn add(slot: &mut Option<u64>, value: Option<u64>) {
+            if let Some(value) = value {
+                *slot = Some(slot.unwrap_or(0).saturating_add(value));
+            }
+        }
+        add(&mut self.input_tokens, other.input_tokens);
+        add(&mut self.output_tokens, other.output_tokens);
+        add(&mut self.cache_read_tokens, other.cache_read_tokens);
+        add(&mut self.cache_write_tokens, other.cache_write_tokens);
+        add(&mut self.reasoning_tokens, other.reasoning_tokens);
+        if let Some(cost) = other.cost.filter(|cost| cost.is_finite()) {
+            let sum = self.cost.unwrap_or(0.0) + cost;
+            if sum.is_finite() {
+                self.cost = Some(sum);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct JobRun {
+    pub(super) run_number: u64,
+    pub(super) session_id: String,
+    pub(super) state: RunState,
+    pub(super) started_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) finished_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) error: Option<String>,
+    #[serde(default)]
+    pub(super) incomplete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) recording_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) usage: Option<UsageRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) report_file: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RunResult {
     pub(super) outcome: String,
@@ -243,6 +352,33 @@ pub(super) struct RunResult {
     pub(super) stop_repeat: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) report_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) run_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) usage: Option<UsageRecord>,
+    #[serde(default)]
+    pub(super) recording_incomplete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) recording_error: Option<String>,
+}
+
+pub(super) fn run_state_for(result: &RunResult) -> RunState {
+    if result.recording_incomplete
+        || matches!(
+            result.outcome.as_str(),
+            "interrupted" | "uncertain" | "incomplete"
+        )
+    {
+        RunState::Incomplete
+    } else if result.outcome == "completed" {
+        RunState::Completed
+    } else if result.outcome == "cancelled" {
+        RunState::Cancelled
+    } else {
+        RunState::Failed
+    }
 }
 
 impl RunResult {
@@ -255,6 +391,11 @@ impl RunResult {
             error: None,
             stop_repeat: false,
             report_file: None,
+            session_id: None,
+            run_number: None,
+            usage: None,
+            recording_incomplete: false,
+            recording_error: None,
         }
     }
 

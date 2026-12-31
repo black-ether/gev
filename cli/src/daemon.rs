@@ -406,8 +406,9 @@ use crate::{Selection, Turn};
 /// 13 makes submission schedule playback and defines list and cancel.
 /// 14 makes scheduled jobs durable across daemon restarts.
 /// 15 adds repeat triggers and shell jobs to the job control protocol.
-/// 16 adds agent jobs and report locations.
-const VERSION: u16 = 16;
+/// 16 adds agent jobs and report locations. 17 adds the originating session
+/// ID on job submissions and records job run sessions and usage.
+const VERSION: u16 = 17;
 const VERSION_REFUSAL: &str = "incompatible AI daemon protocol version";
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);

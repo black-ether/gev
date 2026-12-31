@@ -652,6 +652,8 @@ pub struct Session {
     /// at turn end and clean exit. Off for unrecorded, editor and daemon
     /// sessions.
     state_persistence: bool,
+    /// Optional daemon-job provenance persisted in state.json/meta.json.
+    job: crate::session::state::PersistedJobMeta,
     /// Last time the session persisted state (or was created).
     last_active: SystemTime,
     /// Resumed sessions pin their directory here so state saves, segment
@@ -922,6 +924,7 @@ impl Session {
             tool_trims: tool_trims::Tracker::new(),
             segment_retention: SegmentRetention::Keep,
             state_persistence: false,
+            job: crate::session::state::PersistedJobMeta::default(),
             last_active: started_at,
             pinned_session_dir: None,
             _session_lock: None,
