@@ -323,8 +323,10 @@ fn console_parent_shares_console_hidden_gets_private_console() {
         assert!(!value.starts_with("err:"), "parent child {key}={value}");
     }
     let shared_count: usize = child_obs(&parent, "console_process_count").parse().unwrap();
+    // Console-wide count churns under parallel test processes;
+    // shared means >1 (private console counts exactly 1, below).
     assert!(
-        shared_count >= parent_count + 1,
+        shared_count > 1,
         "parent child should share the console: parent={parent_count} child={shared_count}"
     );
     assert_eq!(child_obs(&parent, "control_event"), "skipped-shared");
