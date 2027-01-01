@@ -1,0 +1,364 @@
+//! Resolve the target and replace its contents through an owned staging file.
+
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use super::diagnostic::{file_refusal, refusal};
+
+pub(super) struct Snapshot {
+    requested: PathBuf,
+    pub(super) path: PathBuf,
+    pub(super) bytes: Vec<u8>,
+    permissions: Permissions,
+    identity: FileIdentity,
+}
+
+impl Snapshot {
+    pub(super) fn read(path: &str, base: Option<&Path>) -> Result<Self, String> {
+        let requested = resolve(Path::new(path), base)?;
+        let path = fs::canonicalize(&requested)
+            .map_err(|error| io_refusal(&requested, "resolve target", error))?;
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| io_refusal(&requested, "inspect target", error))?;
+        if metadata.is_dir() {
+            return Err(file_refusal(
+                &requested,
+                "The target is a directory. Name an existing regular file.",
+            ));
+        }
+        if !metadata.is_file() {
+            return Err(file_refusal(
+                &requested,
+                "The target must be a regular file.",
+            ));
+        }
+        if metadata.permissions().readonly() {
+            return Err(file_refusal(&requested, "The target is read-only."));
+        }
+        let mut file = open_target(&path)
+            .map_err(|error| io_refusal(&requested, "open target for editing", error))?;
+        let (identity, permissions) = attributes(&file)
+            .map_err(|error| io_refusal(&requested, "inspect open target", error))?;
+        if permissions.readonly() {
+            return Err(file_refusal(&requested, "The target is read-only."));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|error| io_refusal(&requested, "read target", error))?;
+        Ok(Self {
+            requested,
+            path,
+            bytes,
+            permissions,
+            identity,
+        })
+    }
+
+    pub(super) fn commit(
+        &self,
+        bytes: &[u8],
+        write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+        before_recheck: impl FnOnce(),
+    ) -> Result<(), String> {
+        let parent = self.path.parent().expect("a regular file has a parent");
+        let (stage, mut file) =
+            Stage::create(parent).map_err(|error| self.io_refusal("create staging file", error))?;
+        write(&mut file, bytes)
+            .and_then(|()| file.set_permissions(self.permissions.clone()))
+            .and_then(|()| file.flush())
+            .map_err(|error| self.io_refusal("write staging file", error))?;
+        drop(file);
+
+        before_recheck();
+        self.recheck()?;
+        stage.replace(&self.path).map_err(|error| {
+            #[cfg(windows)]
+            let error = classify_replace_error(&self.path, error);
+            self.io_refusal("replace target", error)
+        })
+    }
+
+    fn recheck(&self) -> Result<(), String> {
+        let mut file = self.open_same_target()?;
+        let mut buffer = [0; 16 * 1024];
+        for expected in self.bytes.chunks(buffer.len()) {
+            let actual = &mut buffer[..expected.len()];
+            match file.read_exact(actual) {
+                Ok(()) if actual == expected => {}
+                Ok(()) => return Err(self.stale()),
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(self.stale());
+                }
+                Err(error) => return Err(self.io_refusal("recheck target bytes", error)),
+            }
+        }
+        if file
+            .read(&mut buffer[..1])
+            .map_err(|error| self.io_refusal("recheck target length", error))?
+            != 0
+        {
+            return Err(self.stale());
+        }
+        // The open handle could still be readable if the name was replaced
+        // during the byte comparison. Check the name again before closing.
+        drop(self.open_same_target()?);
+        Ok(())
+    }
+
+    fn open_same_target(&self) -> Result<File, String> {
+        let path = fs::canonicalize(&self.requested)
+            .map_err(|error| self.recheck_error("resolve target again", error))?;
+        if path != self.path {
+            return Err(self.stale());
+        }
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| self.recheck_error("inspect target again", error))?;
+        if !metadata.is_file() || metadata.permissions() != self.permissions {
+            return Err(self.stale());
+        }
+        let file =
+            open_target(&path).map_err(|error| self.recheck_error("open target again", error))?;
+        let (identity, permissions) = attributes(&file)
+            .map_err(|error| self.recheck_error("verify target binding", error))?;
+        if identity != self.identity || permissions != self.permissions {
+            return Err(self.stale());
+        }
+        Ok(file)
+    }
+
+    fn recheck_error(&self, action: &str, error: io::Error) -> String {
+        #[cfg(unix)]
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return self.stale();
+        }
+        match error.kind() {
+            io::ErrorKind::NotFound
+            | io::ErrorKind::NotADirectory
+            | io::ErrorKind::IsADirectory
+            | io::ErrorKind::InvalidInput => self.stale(),
+            _ => self.io_refusal(action, error),
+        }
+    }
+
+    fn stale(&self) -> String {
+        file_refusal(
+            &self.requested,
+            "The target changed during the edit. Reread the relevant part before retrying.",
+        )
+    }
+
+    fn io_refusal(&self, action: &str, error: io::Error) -> String {
+        io_refusal(&self.requested, action, error)
+    }
+}
+
+fn resolve(path: &Path, base: Option<&Path>) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err(refusal("\"path\" must name one existing file."));
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if !path.is_absolute()
+            && matches!(
+                path.components().next(),
+                Some(Component::RootDir | Component::Prefix(_))
+            )
+        {
+            return Err(file_refusal(
+                path,
+                "Use a fully qualified Windows path or a path relative to the pinned directory.",
+            ));
+        }
+        if matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::DeviceNS(_) | Prefix::Verbatim(_))
+        ) || path.components().any(|part| {
+            matches!(part, Component::Normal(name) if name.as_encoded_bytes().contains(&b':'))
+        }) {
+            return Err(file_refusal(path, "Use a regular Windows file path without a device or stream name."));
+        }
+    }
+    if path.is_absolute() {
+        return Ok(path.to_owned());
+    }
+    let base = base
+        .filter(|base| base.is_absolute() && base.is_dir())
+        .ok_or_else(|| {
+            file_refusal(
+                path,
+                "No valid pinned directory is available. Use an absolute path.",
+            )
+        })?;
+    Ok(base.join(path))
+}
+
+fn open_target(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // The canonical path can change after inspection. Avoid following a
+        // newly planted final symlink or blocking on a newly planted FIFO.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
+}
+
+fn attributes(file: &File) -> io::Result<(FileIdentity, Permissions)> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the open target is not a regular file",
+        ));
+    }
+    Ok((file_identity(file, &metadata)?, metadata.permissions()))
+}
+
+type FileIdentity = (u64, u128);
+
+#[cfg(unix)]
+fn file_identity(_file: &File, metadata: &fs::Metadata) -> io::Result<FileIdentity> {
+    use std::os::unix::fs::MetadataExt as _;
+    Ok((metadata.dev(), u128::from(metadata.ino())))
+}
+
+#[cfg(windows)]
+fn file_identity(file: &File, _metadata: &fs::Metadata) -> io::Result<FileIdentity> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: the file keeps the handle live and info is writable for the call.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        info.VolumeSerialNumber,
+        u128::from_le_bytes(info.FileId.Identifier),
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_identity(_file: &File, _metadata: &fs::Metadata) -> io::Result<FileIdentity> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "target identity is unavailable",
+    ))
+}
+
+fn io_refusal(path: &Path, action: &str, error: io::Error) -> String {
+    #[cfg(windows)]
+    {
+        if sharing_error(&error) {
+            return file_refusal(path, &format!("Target is locked. Close handles blocking the edit and retry. Could not {action}."));
+        }
+    }
+    let reason = match error.kind() {
+        io::ErrorKind::NotFound => "Missing file or directory. ",
+        io::ErrorKind::PermissionDenied => "Permission denied. ",
+        _ => "",
+    };
+    file_refusal(path, &format!("{reason}Could not {action} ({error})."))
+}
+
+#[cfg(windows)]
+fn sharing_error(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE,
+    };
+    error.raw_os_error().is_some_and(|code| {
+        matches!(
+            code as u32,
+            ERROR_LOCK_VIOLATION | ERROR_SHARING_VIOLATION | ERROR_USER_MAPPED_FILE
+        )
+    })
+}
+
+#[cfg(windows)]
+fn classify_replace_error(path: &Path, error: io::Error) -> io::Error {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT};
+    // Windows can report ACCESS_DENIED from rename when another handle
+    // withholds share-delete. A DELETE-access open distinguishes that case
+    // from a permission refusal. It does not modify the target.
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        if let Err(probe) = OpenOptions::new()
+            .access_mode(DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            if sharing_error(&probe) {
+                return probe;
+            }
+        }
+    }
+    error
+}
+
+struct Stage {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl Stage {
+    fn create(parent: &Path) -> io::Result<(Self, File)> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        crate::temp::private_file_mode(&mut options);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            options.share_mode(0);
+        }
+        loop {
+            let path = parent.join(format!(".gev-edit-{}.tmp", crate::temp::unique_suffix()));
+            match options.open(&path) {
+                Ok(file) => {
+                    return Ok((
+                        Self {
+                            path,
+                            committed: false,
+                        },
+                        file,
+                    ))
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn replace(mut self, target: &Path) -> io::Result<()> {
+        fs::rename(&self.path, target)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}

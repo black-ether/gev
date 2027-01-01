@@ -144,7 +144,7 @@ pub fn runtime_root() -> Option<PathBuf> {
     resolve_runtime_root_with(&env_get)
 }
 
-fn unique_suffix() -> String {
+pub(crate) fn unique_suffix() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
